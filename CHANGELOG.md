@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.189] - 2026-12-01
+
+- A node whose only advice is a helper marked for explicit installation (KERVAX_SETUP_MANUAL, such as docker-origin-setup) is no longer listed in kervax_outdated or in the fleet helper update. kervax_helpers.yml never installs such helpers in bulk, it only updates them where they are already installed, so these nodes stayed in the group and every run passed over them without changes. The advice and its install command stay on the node page, and the outdated list in the Ansible API names only what the playbook will update.
+
 ## [1.8.188] - 2026-12-01
 
 - A newly failed one-off Kubernetes Job now alerts only after it has stayed failed in fresh reports for 15 minutes. Test runs that are deleted, fixed and started again (-v2, -v3 and so on) no longer send a message for every attempt. Time without fresh reports does not count toward the hold and does not reset it. The failed Job still appears on the home page and in the Kubernetes section right away.

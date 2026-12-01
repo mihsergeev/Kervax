@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
 
 from app import docker_exposure, settings_store
-from app.api.servers import _helper_advice, _is_online, helper_rollout
+from app.api.servers import _helper_advice, _is_online, helper_rollout, playbook_advice
 from app.collector import bsrv_extra, bsrv_restic_old
 from app.config import get_settings
 from app.deps import SessionDep
@@ -58,7 +58,7 @@ def node_of(s: Server, cur: dict[str, str], now: datetime) -> AnsibleNodeOut | N
         ips=[ip for ip in dict.fromkeys([s.external_ip, s.agent_ip, s.local_ip]) if ip],
         online=online, enabled=bool(s.enabled),
         rollout=online and helper_rollout(s, advice),
-        outdated=advice, skip_kervax_updates=bool(s.skip_kervax_updates),
+        outdated=playbook_advice(advice), skip_kervax_updates=bool(s.skip_kervax_updates),
         watchdog_off=((rep.get("caps") or {}).get("watchdog") is False),
         issues=issues,
         sock=docker_exposure.exposed(rep) if "docker_sock" in issues else [],

@@ -51,6 +51,27 @@ def current_setup_versions() -> dict[str, str]:
     return out
 
 
+_MANUAL: dict[str, tuple[float, bool]] = {}
+
+
+def setup_manual(name: str) -> bool:
+    """Helper "только явной установкой" (KERVAX_SETUP_MANUAL=1: kube-setup, docker-origin-setup).
+    Плейбук kervax_helpers.yml массово его не ставит, а только обновляет уже стоящий, так что
+    неустановленный такой helper - совет человеку, а не повод звать ноду в прогон. Файл читаем
+    при смене mtime: вызывается на каждую ноду списка."""
+    path = os.path.join(get_settings().agent_dist_dir, f"{name}.sh")
+    try:
+        mtime = os.stat(path).st_mtime
+        hit = _MANUAL.get(path)
+        if hit is None or hit[0] != mtime:
+            with open(path, encoding="utf-8") as f:
+                hit = (mtime, re.search(r"^KERVAX_SETUP_MANUAL=1", f.read(), re.MULTILINE) is not None)
+            _MANUAL[path] = hit
+    except OSError:
+        return False
+    return hit[1]
+
+
 def setup_needed(name: str, rep: dict, mutes: list[str] | None = None, relay: bool = False,
                  gre: bool = False, mirror: bool = False) -> bool:
     """Нужен ли helper этой ноде; mutes - решения человека по ноде (alert_mutes сервера),

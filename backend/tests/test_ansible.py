@@ -339,3 +339,64 @@ async def test_window_sees_the_inventory_with_details(client, auth_headers, monk
     token = (await client.post("/api/settings/ansible", headers=auth_headers)).json()["token"]
     r = await client.get("/api/ansible/servers", headers={"Authorization": f"Bearer {token}"})
     assert [(x["name"], x["rollout"], x["outdated"]) for x in r.json()["servers"]] == [("web-a", True, ["timesync-setup"])]
+
+
+async def test_manual_helper_not_installed_does_not_call_node_to_rollout(client, auth_headers, monkeypatch):
+    """Helper "только явной установкой" (KERVAX_SETUP_MANUAL) плейбук массово не ставит, только
+    обновляет стоящий. Нода, где он лишь советуется, в kervax_outdated не идет: прогон по ней
+    проходил вхолостую, а нода из группы не уходила. В карточке совет остается."""
+    cur = {"timesync-setup": "0.3", "demo-manual-setup": "0.2"}
+    for where in ("app.api.ansible.current_setup_versions", "app.api.servers._current_setup_versions"):
+        monkeypatch.setattr(where, lambda: cur)
+    monkeypatch.setattr("app.api.servers.setup_manual", lambda name: name == "demo-manual-setup")
+    nodes = {
+        "only-manual": {"timesync-setup": "0.3"},
+        "manual-old": {"timesync-setup": "0.3", "demo-manual-setup": "0.1"},
+        "manual-and-old": {"timesync-setup": "0.2"},
+    }
+    for name, sv in nodes.items():
+        r = await client.post("/api/servers", json={"name": name}, headers=auth_headers)
+        await _report(client, r.json()["token"], hostname=name, setup_versions=sv)
+    # установщик давно закончил: отсутствие helper'а - уже совет (servers.FRESH_NODE)
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import update
+
+    from app.models import Server
+    async with client._transport.app.state.session_factory() as session:
+        await session.execute(update(Server).values(first_report_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+        await session.commit()
+    r = await client.post("/api/settings/ansible", headers=auth_headers)
+    token = r.json()["token"]
+    r = await client.get("/api/ansible/servers", headers={"Authorization": f"Bearer {token}"})
+    rows = {x["name"]: (x["rollout"], x["outdated"]) for x in r.json()["servers"]}
+    assert rows == {
+        "only-manual": (False, []),
+        "manual-old": (True, ["demo-manual-setup"]),
+        "manual-and-old": (True, ["timesync-setup"]),
+    }
+    r = await client.get("/api/servers", headers=auth_headers)
+    srv = {x["name"]: x for x in r.json()}
+    assert srv["only-manual"]["helper_rollout"] is False
+    assert [a["name"] for a in srv["only-manual"]["helper_advice"]] == ["demo-manual-setup"]
+    assert srv["manual-old"]["helper_rollout"] is True
+
+
+def test_setup_manual_reads_marker(tmp_path, monkeypatch):
+    from app import setup_scripts
+    from app.config import get_settings
+
+    (tmp_path / "demo-manual-setup.sh").write_text("#!/bin/bash\nKERVAX_SETUP_VERSION=0.1\nKERVAX_SETUP_MANUAL=1\n",
+                                                   encoding="utf-8")
+    (tmp_path / "demo-setup.sh").write_text("#!/bin/bash\nKERVAX_SETUP_VERSION=0.1\n", encoding="utf-8")
+    monkeypatch.setattr(get_settings(), "agent_dist_dir", str(tmp_path))
+    assert setup_scripts.setup_manual("demo-manual-setup") is True
+    assert setup_scripts.setup_manual("demo-setup") is False
+    assert setup_scripts.setup_manual("missing-setup") is False
+    # все настоящие KERVAX_SETUP_MANUAL из репо распознаются
+    from pathlib import Path
+    agent = Path(__file__).resolve().parents[2] / "agent"
+    monkeypatch.setattr(get_settings(), "agent_dist_dir", str(agent))
+    marked = sorted(p.stem for p in agent.glob("*.sh") if "\nKERVAX_SETUP_MANUAL=1" in p.read_text(encoding="utf-8"))
+    assert "docker-origin-setup" in marked
+    assert all(setup_scripts.setup_manual(n) for n in marked)

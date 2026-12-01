@@ -85,6 +85,7 @@ from app.collector import (
 )
 from app.setup_scripts import (
     current_setup_versions as _current_setup_versions,
+    setup_manual,
     setup_needed as _setup_needed,
     setup_scripts as _setup_scripts,
 )
@@ -858,11 +859,20 @@ _SETUP_LABEL = {
 }
 
 
+def playbook_advice(advice: list[HelperAdvice]) -> list[HelperAdvice]:
+    """Что из советов поставит прогон kervax_helpers.yml: helper "только явной установкой"
+    (setup_manual) он лишь обновляет, если тот уже стоит. Не поставленный такой helper остается
+    советом в карточке ноды, но в kervax_outdated ноду не зовет: прогон по ней проходил
+    вхолостую, а нода из группы не уходила никогда."""
+    return [a for a in advice if a.installed is not None or not setup_manual(a.name)]
+
+
 def helper_rollout(server: Server, advice: list[HelperAdvice]) -> bool:
-    """Поменяет ли прогон kervax_helpers.yml что-то на ноде: устарел helper или агент
-    говорит, что watchdog не включен (его ставит helper agent-watchdog)."""
+    """Поменяет ли прогон kervax_helpers.yml что-то на ноде: устарел helper, который плейбук
+    ставит (playbook_advice), или агент говорит, что watchdog не включен (его ставит helper
+    agent-watchdog)."""
     caps = (server.last_report or {}).get("caps") or {}
-    return not server.skip_kervax_updates and (bool(advice) or caps.get("watchdog") is False)
+    return not server.skip_kervax_updates and (bool(playbook_advice(advice)) or caps.get("watchdog") is False)
 
 
 # Первые минуты после первого отчета установщик еще ставит helper'ы и прокси Docker: агент он
