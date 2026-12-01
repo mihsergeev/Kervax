@@ -28,9 +28,12 @@
 # set -u, and exit status 0 with a line on stderr (journalctl skips a journal file truncated by an
 # unclean shutdown and says so) counted as a failed read: the cursor stood still and the report
 # said journal=false. A staging directory left by a killed run is removed after an hour.
+#
+# 0.5: systemd before 231 (CentOS 7) has no -o short-unix and failed every journal read: the
+# journal is read there as short-iso, its time turned into epoch seconds before parsing.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a cron daemon it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -208,11 +211,40 @@ while IFS=$'\t' read -r tag P KIND ARGS; do
 done < "$TMPD/tree"
 
 # -- the journal of the host cron: starts of each job and outputs thrown away, by cursor --
+# short-iso (2026-12-01T14:45:05+0300, +03:00 or Z) -> the epoch seconds.microseconds of short-unix
+# at the start of a line; other lines as they are. Plain arithmetic, no mktime: mawk and busybox
+# awk have none or their own (days from civil, proleptic Gregorian).
+JISO_AWK='
+function civil(y, m, d,   era, yoe, doy) {
+  y -= (m <= 2); era = int((y >= 0 ? y : y - 399) / 400); yoe = y - era * 400
+  doy = int((153 * (m > 2 ? m - 3 : m + 9) + 2) / 5) + d - 1
+  return era * 146097 + yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy - 719468 }
+match($0, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?(Z|[+-][0-9][0-9]:?[0-9][0-9]) /) {
+  t = substr($0, 1, RLENGTH - 1); z = substr(t, 20); us = "000000"
+  if (substr(z, 1, 1) == ".") { f = z; sub(/[Z+-].*$/, "", f); z = substr(z, length(f) + 1); us = substr(substr(f, 2) "000000", 1, 6) }
+  s = civil(substr(t, 1, 4) + 0, substr(t, 6, 2) + 0, substr(t, 9, 2) + 0) * 86400
+  s += substr(t, 12, 2) * 3600 + substr(t, 15, 2) * 60 + substr(t, 18, 2)
+  if (z != "Z") { gsub(/:/, "", z); o = substr(z, 2, 2) * 3600 + substr(z, 4, 2) * 60; s += (substr(z, 1, 1) == "-") ? o : -o }
+  $0 = sprintf("%.0f.%s", s, us) substr($0, RLENGTH) }
+{ print }'
+# systemd before 231 (CentOS 7 has 219) knows no short-unix: it says so and exits 1 on every read.
+# Asked once per run; any other answer (a timeout, an unreadable journal) keeps short-unix.
+# Its answer is kept, not piped: under pipefail the exit 1 would fail a "journalctl | grep" test.
+jfmt() {
+  local e
+  e=$(timeout 10 journalctl -n 0 -o short-unix --no-pager 2>&1 >/dev/null) || true
+  case $e in
+    *'Unknown output format'*) echo short-iso ;;
+    *) echo short-unix ;;
+  esac
+}
+JFMT=short-unix
 cron_journal() {
   local limit=$1 rc=0
   shift
-  timeout "$limit" journalctl -t CRON -t CROND "$@" -o short-unix --no-pager --show-cursor \
+  timeout "$limit" journalctl -t CRON -t CROND "$@" -o "$JFMT" --no-pager --show-cursor \
     > "$TMPD/j" 2> "$TMPD/j.err" || rc=$?
+  if [ "$JFMT" = short-iso ]; then awk "$JISO_AWK" "$TMPD/j" > "$TMPD/j.u" && mv -f "$TMPD/j.u" "$TMPD/j"; fi
   # Exit status 0 is a read even with lines on stderr: after an unclean shutdown journalctl skips
   # a truncated or corrupted journal file, says so there and reads the rest.
   [ "$rc" != 0 ] || return 0
@@ -233,6 +265,7 @@ JCAP=0
 JFAST=0
 JMAX=1000
 if [ "$HOSTCRON" = 1 ] && command -v journalctl >/dev/null 2>&1; then
+  JFMT=$(jfmt)
   cts=$(awk -F'	' '$1 == "C" { print $2; exit }' "$CACHE")
   cur=$(awk -F'	' '$1 == "C" { print $3; exit }' "$CACHE")
   cts=${cts:-0}

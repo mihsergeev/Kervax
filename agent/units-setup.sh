@@ -34,9 +34,12 @@
 # 0.8: exit status 0 of journalctl with a line on stderr (it skips a journal file truncated by an
 # unclean shutdown and says so) counted as a failed read: the OOM cursor stood still and the
 # report went stale. A scan directory left by a killed run is removed after an hour.
+#
+# 0.9: systemd before 231 (CentOS 7) has no -o short-unix and failed every OOM read, so oom.json
+# was never written: the journal is read there as short-iso, its time turned into epoch seconds.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads systemctl and the journal
 
 HELPER_DIR=/lib65/kervax
@@ -429,11 +432,40 @@ END {
 OOM_JSON_EOF
 )
 
+# short-iso (2026-12-01T14:45:05+0300, +03:00 or Z) -> the epoch seconds.microseconds of short-unix
+# at the start of a line; other lines as they are. Plain arithmetic, no mktime: mawk and busybox
+# awk have none or their own (days from civil, proleptic Gregorian).
+JISO_AWK='
+function civil(y, m, d,   era, yoe, doy) {
+  y -= (m <= 2); era = int((y >= 0 ? y : y - 399) / 400); yoe = y - era * 400
+  doy = int((153 * (m > 2 ? m - 3 : m + 9) + 2) / 5) + d - 1
+  return era * 146097 + yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy - 719468 }
+match($0, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?(Z|[+-][0-9][0-9]:?[0-9][0-9]) /) {
+  t = substr($0, 1, RLENGTH - 1); z = substr(t, 20); us = "000000"
+  if (substr(z, 1, 1) == ".") { f = z; sub(/[Z+-].*$/, "", f); z = substr(z, length(f) + 1); us = substr(substr(f, 2) "000000", 1, 6) }
+  s = civil(substr(t, 1, 4) + 0, substr(t, 6, 2) + 0, substr(t, 9, 2) + 0) * 86400
+  s += substr(t, 12, 2) * 3600 + substr(t, 15, 2) * 60 + substr(t, 18, 2)
+  if (z != "Z") { gsub(/:/, "", z); o = substr(z, 2, 2) * 3600 + substr(z, 4, 2) * 60; s += (substr(z, 1, 1) == "-") ? o : -o }
+  $0 = sprintf("%.0f.%s", s, us) substr($0, RLENGTH) }
+{ print }'
+# systemd before 231 (CentOS 7 has 219) knows no short-unix: it says so and exits 1 on every read.
+# Asked once per run; any other answer (a timeout, an unreadable journal) keeps short-unix.
+# Its answer is kept, not piped: under pipefail the exit 1 would fail a "journalctl | grep" test.
+jfmt() {
+  local e
+  e=$(timeout 10 journalctl -n 0 -o short-unix --no-pager 2>&1 >/dev/null) || true
+  case $e in
+    *'Unknown output format'*) echo short-iso ;;
+    *) echo short-unix ;;
+  esac
+}
+JFMT=short-unix
 oom_journal() {
   local limit=$1 rc=0
   shift
-  timeout "$limit" journalctl "$@" -o short-unix --no-pager \
+  timeout "$limit" journalctl "$@" -o "$JFMT" --no-pager \
     > "$tmp/j" 2> "$tmp/j.err" || rc=$?
+  if [ "$JFMT" = short-iso ]; then awk "$JISO_AWK" "$tmp/j" > "$tmp/j.u" && mv -f "$tmp/j.u" "$tmp/j"; fi
   # Exit status 0 is a read even with lines on stderr: after an unclean shutdown journalctl skips
   # a truncated or corrupted journal file, says so there and reads the rest.
   [ "$rc" != 0 ] || return 0
@@ -470,6 +502,7 @@ oom_scan() (
   cut=$((now - OOM_KEEP))
   pg=$(( $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024 ))
   [ "$pg" -ge 1 ] || pg=4
+  JFMT=$(jfmt)
   set -- _TRANSPORT=kernel + MESSAGE_ID=$OOM_MSGID + UNIT_RESULT=oom-kill + SYSLOG_IDENTIFIER=systemd-oomd
 
   until=

@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.187] - 2026-12-01
+
+- On systems with systemd older than 231, such as CentOS 7, journalctl has no short-unix output format, so cron and out-of-memory journal reads always failed there. Earlier helper versions hid the error and reported nothing; 1.8.186 stopped refreshing the report instead. cron-setup 0.5 and units-setup 0.9 detect this once per run and read the journal in short-iso, converting its timestamps to epoch seconds, so cron job runs and out-of-memory kills are reported on these systems.
+
 ## [1.8.186] - 2026-12-01
 
 - Helpers on bash 4.2 systems such as CentOS 7 no longer stop on empty lists. cron-setup 0.4 and units-setup 0.8 read the journal again there, so cron job counts and out-of-memory events are reported. The same fix covers backup-setup 0.55 (valid unit report without excludes), webfiles-setup 0.10 (git comparison for root-owned repositories), backupserver-setup 0.45, gitlab-setup 0.2, workers-setup 0.6 and webserver-setup 0.31 (web server configuration checks ran on bash 4.4+ only).

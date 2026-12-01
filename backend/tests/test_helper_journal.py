@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -48,12 +49,21 @@ def journal(tmp_path):
         if os.name == "nt":
             body = 'install() { mkdir -p "${@: -1}"; }\n' + body
         script.write_text(f'''\
-set -u
+set -u -o pipefail  # as the helpers run: pipefail changes what a pipeline in a condition answers
 export LC_ALL=C
 JOURNAL_TEST_DIR=$PWD
 date() {{ printf '%s\\n' {NOW}; }}
 timeout() {{ shift; "$@"; }}
 journalctl() {{
+  # systemd 219 (CentOS 7) knows no short-unix: the test leaves the iso-only mark
+  case " $* " in
+    *' -n 0 '*)
+      printf '%s\\n' "$*" >> "$JOURNAL_TEST_DIR/probes"
+      [ ! -f "$JOURNAL_TEST_DIR/iso-only" ] || {{ echo "Unknown output format 'short-unix'." >&2; return 1; }}
+      return 0 ;;
+    *' -o short-unix '*)
+      [ ! -f "$JOURNAL_TEST_DIR/iso-only" ] || {{ echo "Unknown output format 'short-unix'." >&2; return 1; }} ;;
+  esac
   printf '%s\\n' "$*" >> "$JOURNAL_TEST_DIR/calls"
   local mode=tail
   case " $* " in
@@ -542,3 +552,114 @@ def test_agent_script_runs_on_bash_42(script):
     code = "\n".join(x for x in source.splitlines() if not x.lstrip().startswith("#"))
     for construct in ("declare -n", "local -n", "mapfile -d", "readarray -d", "wait -n", "@Q}", "@E}", "@P}", "@A}"):
         assert construct not in code, construct
+
+
+# -- systemd 219 (CentOS 7): no -o short-unix, the journal is read as short-iso --
+MSK = timezone(timedelta(hours=3))
+
+
+def _iso(when, tz=MSK):
+    """Строка времени short-iso systemd 219: 2026-12-01T14:45:05+0300."""
+    return datetime.fromtimestamp(when, tz).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _iso_awk():
+    programs = {name: _helper(name).split("JISO_AWK='", 1)[1].split("\n{ print }'", 1)[0] + "\n{ print }"
+                for name in ("cron", "units")}
+    assert programs["cron"] == programs["units"]
+    return programs["cron"]
+
+
+def _to_unix(lines):
+    awk = shutil.which("awk")
+    if not awk:
+        pytest.skip("нужен awk")
+    result = subprocess.run([awk, _iso_awk()], input="".join(lines), capture_output=True, text=True,
+                            encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+@pytest.mark.parametrize("stamp", [
+    "2026-12-01T14:45:05+0300", "2026-12-01T14:45:05-0500", "2026-12-01T14:45:05+00:00",
+    "2026-12-01T14:45:05+05:30", "2026-12-01T14:45:05Z", "2026-12-31T23:59:59-0500",
+    "2027-01-01T00:00:00+0300", "2028-02-29T12:00:00+0300", "2024-02-29T23:30:00-0100",
+    "2100-03-01T00:00:00Z", "1970-01-01T00:00:00Z", "2038-01-19T03:14:08Z", "2026-12-01T14:45:05.123456+03:00",
+])
+def test_short_iso_time_becomes_epoch(stamp):
+    expected = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    [line] = _to_unix([f"{stamp} node kernel: Out of memory\n"])
+    seconds, rest = line.split(" ", 1)
+    assert re.fullmatch(r"[0-9]+\.[0-9]{6}", seconds) and rest == "node kernel: Out of memory"
+    assert float(seconds) == pytest.approx(expected, abs=1e-6)
+
+
+def test_short_iso_leaves_other_lines_alone():
+    lines = [LEGACY_HEADER, "-- cursor: s=0123;i=42\n", "-- No entries --\n",
+             "    continuation 2026-12-01T14:45:05+0300 x\n", "2026-12-01 14:45:05 not iso\n"]
+    assert _to_unix(lines) == [x.rstrip("\n") for x in lines]
+
+
+def test_cron_reads_short_iso_where_short_unix_is_unknown(tmp_path, cron):
+    cache, response, collect = cron
+    (tmp_path / "iso-only").touch()
+    row = f"{_iso(NOW - 5)} node CROND[7]: (root) CMD ({JOB})\n"
+    cache.write_text(f"L\thost|{JOB}\t{LAST}\t{LAST // 3600}:2\nX\t\n", encoding="utf-8", newline="\n")
+    response("since", 0, LEGACY_HEADER + row + "-- cursor: first\n")
+
+    calls, report = collect()
+    assert len(calls) == 1 and f"--since @{NOW - 86400} -o short-iso " in calls[0]
+    assert (tmp_path / "probes").read_text(encoding="utf-8").count("\n") == 1
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tfirst"
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 3
+    assert report["jobs"][0]["last"] == NOW - 5
+
+    response("cursor", 0, row + "-- cursor: second\n")
+    calls, report = collect()
+    assert calls == ["-t CRON -t CROND --after-cursor=first -o short-iso --no-pager --show-cursor"]
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tsecond"
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 4
+
+    response("cursor", 1, LEGACY_HEADER + "-- No entries --\n")
+    calls, report = collect()
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tsecond"
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 4
+
+
+def test_oom_reads_short_iso_where_short_unix_is_unknown(tmp_path, oom):
+    state, path, response, collect = oom
+    (tmp_path / "iso-only").touch()
+    (state / "cursor").write_text("before\n", encoding="utf-8")
+    kill = (f"{_iso(NOW - 51)} node kernel: Memory cgroup out of memory: Killed process 42 (worker) "
+            "total-vm:100kB, anon-rss:50kB, UID:1000\n")
+    unit = f"{_iso(NOW - 50)} node systemd[1]: worker.service: Failed with result 'oom-kill'.\n"
+    response("cursor", 0, LEGACY_HEADER + kill + unit + "-- cursor: after\n")
+
+    calls = collect()
+
+    assert len(calls) == 1 and "--after-cursor=before --show-cursor -o short-iso " in calls[0]
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == "after"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert [(k["ts"], k["pid"], k["name"]) for k in report["kills"]] == [(NOW - 51, 42, "worker")]
+    assert [(u["ts"], u["unit"]) for u in report["units"]] == [(NOW - 50, "worker.service")]
+
+    # окно по дате (первый запуск без курсора) тоже читается в short-iso
+    (state / "cursor").unlink()
+    (state / "kills.tsv").unlink()
+    response("since", 0, f"{_iso(WEEK_START + 10)} node systemd[1]: old.service: Failed with result 'oom-kill'.\n")
+    calls = collect()
+    assert len(calls) == 1 and "-o short-iso " in calls[0]
+    assert (state / "backfill_until").read_text(encoding="utf-8").strip() == str(WEEK_START + 86400)
+    assert f"U\t{WEEK_START + 10}.000000\told.service" in (state / "kills.tsv").read_text(encoding="utf-8")
+
+
+def test_short_unix_stays_where_journalctl_knows_it(tmp_path, oom):
+    state, path, response, collect = oom
+    (state / "cursor").write_text("before\n", encoding="utf-8")
+    response("cursor", 0, _unit_line(NOW - 5, "new") + "-- cursor: after\n")
+
+    calls = collect()
+
+    assert len(calls) == 1 and "-o short-unix " in calls[0]
+    assert (tmp_path / "probes").read_text(encoding="utf-8").splitlines() == ["-n 0 -o short-unix --no-pager"]
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == "after"
