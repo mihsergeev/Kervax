@@ -755,7 +755,7 @@ def test_merge_group_renames_an_old_group_by_hand():
     src = (Path(__file__).resolve().parents[2] / "agent" / "backupserver-setup.sh").read_text(encoding="utf-8")
     fn = src[src.index("cmd_merge_group() {"):]
     fn = fn[:fn.index("\n}\n")]
-    rewrite = 'rewrite "${rl[@]}" --new-host "$to" --forget "${ids[@]}"'
+    rewrite = 'rewrite ${rl[@]+"${rl[@]}"} --new-host "$to" --forget "${ids[@]}"'
     assert rewrite in fn and 'len(tag_sets) != 1' in fn
     assert fn.index('"$apply" != "--apply"') < fn.index(rewrite)
     assert "7 * 86400" in fn and "nothing to merge into" in fn and 'rm -f "$GROUPS_DIR/$repo.json"' in fn

@@ -109,7 +109,9 @@ fi
 # 0.42: exact tag groups and explicit snapshot IDs for manual cleanup
 # 0.43: create-only provisioning cannot rotate an existing repository's credentials
 # 0.44: Restic 0.20.0 and a dry-run estimate for the configured retention policy.
-KERVAX_SETUP_VERSION=0.44  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.45: empty argument lists (restic without --retry-lock, an all-zero legacy policy) expand
+#       safely under set -u on bash 4.2 (CentOS 7)
+KERVAX_SETUP_VERSION=0.45  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
 # helper lands where it belongs without anyone editing the playbook.
@@ -1178,8 +1180,8 @@ legacy_dry() {  # name start end kl kd kw km
   today="$(mktemp)"; after="$(mktemp)"
   (
     legacy_env "$name" "$2" "$3" || exit 3
-    "$RESTIC_BIN" --no-lock --no-cache forget --dry-run --json "${keep[@]}" > "$today" 2>/dev/null
-    "$RESTIC_BIN" --no-lock --no-cache forget --dry-run --json --group-by host,tags "${keep[@]}" > "$after" 2>/dev/null
+    "$RESTIC_BIN" --no-lock --no-cache forget --dry-run --json ${keep[@]+"${keep[@]}"} > "$today" 2>/dev/null
+    "$RESTIC_BIN" --no-lock --no-cache forget --dry-run --json --group-by host,tags ${keep[@]+"${keep[@]}"} > "$after" 2>/dev/null
   )
   local rc=$?
   if [ "$rc" -eq 3 ]; then
@@ -2315,7 +2317,7 @@ for t, i in rows:
     [ "${#ids[@]}" -eq "$n" ] || exit 2
     rl=()
     if "$bin" forget --help 2>/dev/null | grep -q -- "--retry-lock"; then rl=(--retry-lock 20m); fi
-    "$bin" forget "${rl[@]}" "${ids[@]}" || { echo "restic forget failed" >&2; exit 2; }
+    "$bin" forget ${rl[@]+"${rl[@]}"} "${ids[@]}" || { echo "restic forget failed" >&2; exit 2; }
     rm -f "$GROUPS_DIR/$repo.json"  # the next prune writes it anew
     echo "removed $n snapshots of $host from $repo; the space comes back with the next nightly prune"
   )
@@ -2403,7 +2405,7 @@ for _, ident in rows:
     [ "${#ids[@]}" -eq "$n" ] || exit 2
     rl=()
     case "$rw" in *--retry-lock*) rl=(--retry-lock 20m) ;; esac
-    "$bin" rewrite "${rl[@]}" --new-host "$to" --forget "${ids[@]}" || { echo "restic rewrite failed" >&2; exit 2; }
+    "$bin" rewrite ${rl[@]+"${rl[@]}"} --new-host "$to" --forget "${ids[@]}" || { echo "restic rewrite failed" >&2; exit 2; }
     rm -f "$GROUPS_DIR/$repo.json"  # the next prune writes it anew
     echo "the $n snapshots of $host now belong to $to: the nightly cleanup applies the policy to them and gives the space back"
   )

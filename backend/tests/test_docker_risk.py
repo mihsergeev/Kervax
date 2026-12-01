@@ -1,6 +1,8 @@
 """Контейнер с ключами от хоста: privileged, опасные capabilities, docker-сокет, корень хоста на запись."""
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from app import collector, docker_risk
 from app.api import servers
 from app.config import Settings
@@ -291,3 +293,174 @@ async def test_docker_risk_ingest_panel_and_telegram(client, auth_headers, monke
     assert messages[-1] == "✅ node-docker-risk: ранее подтвержденных контейнеров с root на хосте больше нет"
     await report(44)
     assert len(messages) == 2
+
+
+def _run(server, start, end, rep_at, **kw):
+    """Отчет в минуту: (есть ли алерт, пришел бы отбой) после каждого."""
+    out = []
+    for minute in range(start, end):
+        _sample(server, rep_at(minute), NOW + timedelta(minutes=minute), **kw)
+        out.append((bool(docker_risk.advice(server)), docker_risk.recovered(server.last_report, collector._SETTLE_S)))
+    return out
+
+
+@pytest.mark.calm
+def test_docker_risk_grace_covers_recovery_hold():
+    assert docker_risk.GRACE_SECONDS >= collector._SETTLE_S
+
+
+@pytest.mark.calm
+def test_docker_risk_crash_loop_of_confirmed_container_keeps_alert():
+    run = _c("app", "example/app:1", id="0123456789ab", priv=True)
+    s = _srv({})
+    assert _run(s, 0, 11, lambda m: _rep(run))[-1] == (True, False)
+    # Тот же id раз в 6 минут в restarting: отчет без ключей не снимает подтверждение.
+    seen = _run(s, 11, 60, lambda m: _rep({**run, "state": "restarting"} if m % 6 == 0 else run))
+    assert seen == [(m % 6 != 0, False) for m in range(11, 60)]
+    # Ненадолго exited - то же.
+    seen = _run(s, 60, 70, lambda m: _rep({**run, "state": "exited"} if m in (62, 63, 64) else run))
+    assert seen == [(m not in (62, 63, 64), False) for m in range(60, 70)]
+
+
+@pytest.mark.calm
+def test_docker_risk_flag_flicker_of_confirmed_container_keeps_alert():
+    # privileged с сокетом: priv то ключ, то нет - смотря чем занят docker внутри
+    base = {"id": "0123456789ab", "priv": True, "binds": ["/var/run/docker.sock"]}
+    idle = _c("runner", "example/runner:1", dind={"dockerd": True, "up": 9 * 86400}, **base)
+    live = {**idle, "dind": {"dockerd": True, "up": 9 * 86400, "run": 2}}
+    assert [x["flags"] for x in docker_risk._view(_rep(idle), [])] == [["priv", "sock"]]
+    assert [x["flags"] for x in docker_risk._view(_rep(live), [])] == [["sock"]]
+    s = _srv({})
+    _run(s, 0, 11, lambda m: _rep(idle))
+    seen = _run(s, 11, 60, lambda m: _rep(live if m % 8 < 4 else idle))
+    assert seen == [(True, False)] * len(seen)
+    assert docker_risk.advice(s)[0]["text"] == "docker-сокет"  # текст по нынешним ключам
+    # Опасные caps то у главного процесса, то только на старт: в эти минуты ключей нет вовсе.
+    root = _c("tool", "example/tool:1", id="0123456789cd", caps=["SYS_ADMIN"], proc={"uid": 0, "nnp": True})
+    dropped = {**root, "proc": {"uid": 10001, "nnp": True}}
+    s = _srv({})
+    _run(s, 0, 11, lambda m: _rep(root))
+    seen = _run(s, 11, 60, lambda m: _rep(dropped if m % 8 < 4 else root))
+    assert seen == [(m % 8 >= 4, False) for m in range(11, 60)]
+    # Без ключей с 56-й минуты насовсем: настоящий отбой через выдержку.
+    seen = _run(s, 60, 80, lambda m: _rep(dropped))
+    assert seen == [(False, m >= 71) for m in range(60, 80)]
+
+
+@pytest.mark.calm
+def test_docker_risk_removed_container_recovers_and_is_forgotten():
+    run = _c("app", "example/app:1", id="0123456789ab", priv=True)
+    s = _srv({})
+    _run(s, 0, 11, lambda m: _rep(run))
+    seen = _run(s, 11, 30, lambda m: _rep())
+    assert seen == [(False, m >= 26) for m in range(11, 30)]
+    # Подтверждение не залипает: после льготного срока экземпляр снова ждет 10 минут.
+    assert s.last_report[docker_risk.OBSERVATIONS]["members"] == {}
+    seen = _run(s, 30, 41, lambda m: _rep(run))
+    assert [alert for alert, _rec in seen] == [m == 40 for m in range(30, 41)]
+
+
+@pytest.mark.calm
+def test_docker_risk_recreated_container():
+    run = _c("app", "example/app:1", id="0123456789ab", priv=True)
+    s = _srv({})
+    _run(s, 0, 11, lambda m: _rep(run))
+    # Пересоздан без доступа к хосту: отбой после выдержки.
+    seen = _run(s, 11, 30, lambda m: _rep({**run, "id": "0123456789ef", "priv": False}))
+    assert seen == [(False, m >= 26) for m in range(11, 30)]
+    # Пересоздан с доступом: новый экземпляр ждет обычные 10 минут, прежний не дает отбоя.
+    s = _srv({})
+    _run(s, 0, 11, lambda m: _rep(run))
+    seen = _run(s, 11, 30, lambda m: _rep({**run, "id": "0123456789ef"}))
+    assert seen == [(m >= 21, False) for m in range(11, 30)]
+
+
+@pytest.mark.calm
+def test_docker_risk_candidate_survives_short_report_gap():
+    bad = _c("app", "example/app:1", id="0123456789ab", priv=True)
+
+    def rep(m):
+        c = bad if m < 40 else {**bad, "priv": False}
+        return {**_rep(c), "uptime_seconds": 86400 + m * 60}
+
+    s = _srv({})
+    # Панель перезапускалась 5 минут: выдержка кандидата идет дальше.
+    for minute in (0, 1, 2, 7, 8, 9, 10):
+        _sample(s, rep(minute), NOW + timedelta(minutes=minute))
+        assert bool(docker_risk.advice(s)) == (minute == 10)
+    # Разрыв дольше выдержки начинает ее заново.
+    s = _srv({})
+    for minute in (0, 1, 2, *range(13, 24)):
+        _sample(s, rep(minute), NOW + timedelta(minutes=minute))
+        assert bool(docker_risk.advice(s)) == (minute == 23)
+    # Выдержке отбоя разрыв не засчитывается.
+    for minute in (40, 41, *range(47, 63)):
+        _sample(s, rep(minute), NOW + timedelta(minutes=minute))
+        assert docker_risk.recovered(s.last_report, collector._SETTLE_S) == (minute == 62)
+
+
+def test_docker_risk_upgrades_members_keyed_by_flags():
+    bad = _c("app", "example/app:1", id="0123456789ab", priv=True, binds=["/var/run/docker.sock"])
+    rep = _rep(bad)
+    rep[docker_risk.OBSERVATIONS] = {
+        "valid": True, "at": (NOW - timedelta(minutes=1)).timestamp(), "unknown": False, "clean_since": None,
+        "members": {"id:0123456789ab:priv": {"ready": True},
+                    "id:0123456789ab:priv,sock": {"first": (NOW - timedelta(minutes=1)).timestamp(), "n": 1}}}
+    s = _srv(rep)
+    assert [x["name"] for x in docker_risk.split(s)[0]] == ["app"]
+    _sample(s, _rep(bad), NOW)
+    assert docker_risk.advice(s)
+    assert s.last_report[docker_risk.OBSERVATIONS]["members"] == {"id:0123456789ab": {"ready": True}}
+
+
+@pytest.mark.calm
+async def test_docker_risk_crash_loop_and_flicker_send_no_recovery(client, auth_headers, monkeypatch):
+    sid, agent_headers = await _server(client, auth_headers, "node-docker-loop")
+    r = await client.post(f"/api/servers/{sid}/onboard/done", headers=auth_headers)
+    assert r.status_code == 200, r.text
+    factory = client._transport.app.state.session_factory
+    cfg = Settings(alert_telegram_token="123456:fake-token-example", alert_telegram_chat="-1000000000001")
+    start = datetime.now(timezone.utc)
+    current = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(servers, "datetime", Clock)
+    messages = []
+
+    async def send(cfg, text, parse_mode=None):
+        if getattr(text, "kind", "") == "docker_risk":
+            messages.append(str(text))
+        return []
+
+    monkeypatch.setattr(collector.alerts, "send_alert", send)
+
+    async def report(minute, *containers):
+        nonlocal current
+        current = start + timedelta(minutes=minute)
+        body = _report(clock_unix=int(current.timestamp()), uptime_seconds=86400 + minute * 60,
+                       docker={"present": True, "access": True, "containers_complete": True,
+                               "containers": list(containers)})
+        r = await client.post("/api/agent/report", headers=agent_headers, json=body)
+        assert r.status_code == 200, r.text
+        await collector.evaluate_servers(factory, cfg, current)
+
+    app = _c("app", "example/app:1", id="0123456789ab", priv=True, binds=["/var/run/docker.sock"], compose={})
+    for minute in range(11):
+        await report(minute, app)
+    assert len(messages) == 1
+    for minute in range(11, 60):
+        # crash-loop того же id и мигающий privileged
+        await report(minute, {**app, "state": "restarting"} if minute % 6 == 0 else {**app, "priv": minute % 8 < 4})
+    assert not [m for m in messages if m.startswith("✅")], messages
+    async with factory() as db:
+        assert (await db.get(Server, sid)).alert_state["docker_risk"] == 1
+    for minute in range(60, 77):
+        await report(minute)
+    # Другой набор ключей того же контейнера - одна новость (sig - имя и ключи), отбоя нет.
+    assert messages == ["⚠️🐳 node-docker-loop\n<b>Контейнер с root на хосте</b>\napp (privileged, docker-сокет)",
+                        "⚠️🐳 node-docker-loop\n<b>Контейнер с root на хосте</b>\napp (docker-сокет)",
+                        "✅ node-docker-loop: контейнеров с root на хосте нет"]

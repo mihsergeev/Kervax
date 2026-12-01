@@ -134,7 +134,7 @@ def test_own_unit_does_not_alert():
 
 def test_helper_script():
     src = (Path(__file__).resolve().parents[2] / "agent" / "workers-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.5" in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
+    assert "KERVAX_SETUP_VERSION=0.6" in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
     # 0.4: ничего, на что указал процесс, не запускается от root: supervisord спрашивает curl хоста,
     # node pm2 - от владельца демона, root контейнера - docker exec или nobody
     assert '-m -n -- "$py"' not in src and '-m -n -- "$exe"' not in src

@@ -1084,6 +1084,10 @@ button.home-queue-row:active { transform: none; }
 }
 .home-queue-row-end > [aria-hidden] { font-size: 1.1rem; line-height: 1; }
 .home-queue-row[aria-current='true'] .home-queue-row-end { color: var(--triage-green); }
+/* на подсвеченной строке приглушенный текст теряет контраст: в темной теме было 4,2:1 */
+.home-queue-row[aria-current='true'] :is(.home-queue-row-meta, .home-queue-row-age) {
+  color: color-mix(in srgb, var(--text-muted) 80%, var(--text));
+}
 .home-queue-inspector {
   position: sticky;
   inset-block-start: 0.75rem;
@@ -1149,6 +1153,20 @@ button.home-queue-inspector-close { display: none; }
 }
 .home-queue-inspector-meta dd { margin: 0; color: var(--text); text-align: end; }
 .home-queue-inspector-empty { margin: 0; }
+/* пометка в карточке: проблема пропала из очереди или переехала в другую строку */
+.home-queue-inspector-notice {
+  display: grid;
+  justify-items: start;
+  gap: 0.35rem;
+  margin: 0 0 0.7rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--triage-green);
+  border-radius: 7px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+.home-queue-inspector-notice > span { color: var(--text-muted); }
 .home-queue-group-summary {
   margin: 0.35rem 0 0;
   color: var(--text-muted);

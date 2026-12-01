@@ -29,8 +29,8 @@ const issue = (queue, text) => rows(queue).filter({ hasText: text })
 const inspector = (queue) => queue.locator('.home-queue-inspector')
 const recheck = (queue) => inspector(queue).getByRole('button', { name: 'Исправил: перепроверить', exact: true })
 
-async function fixture(handler, verify) {
-  const page = await browser.newPage({ viewport: { width: 1400, height: 950 } })
+async function fixture(handler, verify, viewport = { width: 1400, height: 950 }) {
+  const page = await browser.newPage({ viewport })
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
   try {
@@ -341,9 +341,209 @@ async function rolloutWaitsForServers() {
   console.log('PASS fleet status waits for the first server list and resumes after an outage')
 }
 
+const viewports = [{ width: 1440, height: 900 }, { width: 375, height: 812 }]
+const notice = (queue) => inspector(queue).locator('.home-queue-inspector-notice')
+const current = (queue) => queue.locator('button.home-queue-row[aria-current="true"]')
+const focused = (page) => page.evaluate(() => {
+  const element = document.activeElement
+  return { tag: element?.tagName, id: element?.id, label: element?.getAttribute('aria-label') }
+})
+
+async function warningsOnly() {
+  const host = { id: 42, name: 'Demo host', online: true, last_report: {}, problems: [
+    { kind: 'mem_leak', level: 1, text: 'Demo memory leak', mute: 'leak:proc:demo' },
+    { kind: 'docker_restarts', level: 1, text: 'Demo container restarts', mute: 'restarts:docker:demo' },
+  ] }
+  for (const viewport of viewports) {
+    let critical = false
+    await fixture((route, pathname, fallback) => {
+      if (pathname === '/api/servers') return route.fulfill({ json: [host] })
+      if (pathname === '/api/checks/overview' && !critical) {
+        return route.fulfill({ json: { ...overview, total: 0, down: 0, checks: [] } })
+      }
+      return fallback()
+    }, async (page, queue) => {
+      const details = queue.locator('details.home-queue-warnings')
+      const first = rows(queue).first()
+      await issue(queue, 'Demo memory leak').waitFor()
+      await issue(queue, 'Demo container restarts').waitFor()
+      assert.equal(await details.evaluate((element) => element.open), true, 'Without critical issues warnings are expanded')
+      assert.equal(await first.getAttribute('aria-current'), 'true', 'The first warning is selected')
+      assert.equal(await current(queue).count(), 1)
+      assert.equal(await queue.getByText('Выберите проблему в очереди').count(), 0)
+      if (viewport.width < 768) {
+        await inspector(queue).waitFor({ state: 'hidden' })
+        await first.click()
+      }
+      const title = await first.locator('.home-queue-row-title').innerText()
+      assert.equal(await inspector(queue).locator('.home-queue-inspector-title').innerText(), title)
+      if (viewport.width < 768) return
+
+      // A list the user collapsed stays collapsed, also after a critical issue appears.
+      await details.locator('summary').click()
+      await page.clock.fastForward(15_000)
+      await page.clock.runFor(100)
+      assert.equal(await details.evaluate((element) => element.open), false, 'A refresh must not reopen collapsed warnings')
+      critical = true
+      await page.clock.fastForward(15_000)
+      await issue(queue, check.name).waitFor()
+      assert.equal(await details.evaluate((element) => element.open), false, 'The user choice survives new critical issues')
+      assert.equal(await issue(queue, check.name).getAttribute('aria-current'), 'true')
+    }, viewport)
+  }
+  console.log('PASS warnings-only queue shows and selects the first warning at 1440 and 375px')
+}
+
+async function selectedIssueResolved() {
+  const second = { ...check, id: 11, name: 'Second demo monitor', target: 'https://second.example.test', last_message: 'HTTP 502' }
+  for (const viewport of viewports) {
+    const mobile = viewport.width < 768
+    let fixed = false
+    await fixture((route, pathname, fallback) => {
+      if (pathname !== '/api/checks/overview') return fallback()
+      const checks = [check, fixed ? { ...second, last_status: 'up' } : second]
+      return route.fulfill({ json: { ...overview, total: 2, up: Number(fixed), down: 2 - Number(fixed), checks } })
+    }, async (page, queue) => {
+      const card = inspector(queue)
+      const target = issue(queue, second.name)
+      await target.click()
+      await card.getByText(second.name, { exact: true }).waitFor()
+      // The user aims at a card action while the poll removes the issue.
+      await recheck(queue).focus()
+      fixed = true
+      await page.clock.fastForward(15_000)
+      await target.waitFor({ state: 'detached' })
+      await notice(queue).getByText('Проблема решена или изменилась').waitFor()
+      assert(await card.getByText(second.name, { exact: true }).isVisible(), 'The card keeps the last snapshot')
+      assert.equal(await recheck(queue).count(), 0, 'A resolved issue keeps no actions')
+      assert.equal(await card.getByRole('button', { name: 'Открыть объект', exact: true }).count(), 0)
+      assert.equal(await current(queue).count(), 0, 'Another issue must not be selected silently')
+      const focus = await focused(page)
+      assert.notEqual(focus.tag, 'BODY', `Focus must stay in the queue at ${viewport.width}px`)
+      if (mobile) assert.equal(focus.label, 'Закрыть подробности')
+      else assert.equal(focus.id, 'home-issue-queue-title')
+
+      await card.getByRole('button', { name: 'К очереди', exact: true }).click()
+      await notice(queue).waitFor({ state: 'detached' })
+      const first = issue(queue, check.name)
+      assert.equal(await first.getAttribute('aria-current'), 'true')
+      assert.equal(await first.evaluate((element) => element === document.activeElement), true, 'Closing returns to the queue')
+      if (mobile) await card.waitFor({ state: 'hidden' })
+    }, viewport)
+  }
+  console.log('PASS resolved selected issue keeps a snapshot without actions and keeps focus at 1440 and 375px')
+}
+
+async function ownMuteMovesOn() {
+  const problems = [
+    { kind: 'mem_leak', level: 1, text: 'Demo memory leak', mute: 'leak:proc:demo' },
+    { kind: 'docker_restarts', level: 1, text: 'Demo container restarts', mute: 'restarts:docker:demo' },
+  ]
+  for (const viewport of viewports) {
+    let mutes = []
+    await fixture((route, pathname, fallback) => {
+      const host = { id: 42, name: 'Demo host', online: true, last_report: {}, problems, alert_mutes: mutes }
+      if (pathname === '/api/servers') return route.fulfill({ json: [host] })
+      if (pathname !== '/api/servers/42/alert-mutes') return fallback()
+      mutes = [...mutes, ...route.request().postDataJSON().add]
+      return route.fulfill({ json: { ...host, alert_mutes: mutes } })
+    }, async (page, queue) => {
+      const card = inspector(queue)
+      const target = issue(queue, problems[0].text)
+      const rest = issue(queue, problems[1].text)
+      await selectWarnings(page)
+      await target.click()
+      await card.getByRole('button', { name: 'Не алертить', exact: true }).click()
+      await target.waitFor({ state: 'detached' })
+      await page.clock.runFor(100)
+      assert.equal(await notice(queue).count(), 0, 'The own action needs no resolved notice')
+      assert.equal(await rest.getAttribute('aria-current'), 'true', 'The queue moves on to the next issue')
+      assert.equal(await rest.evaluate((element) => element === document.activeElement), true, 'Focus moves to the next row')
+      if (viewport.width < 768) await card.waitFor({ state: 'hidden' })
+      else await card.getByText(problems[1].text, { exact: false }).first().waitFor()
+    }, viewport)
+  }
+  console.log('PASS own mute moves on to the next issue without a notice at 1440 and 375px')
+}
+
+async function issueRegrouped() {
+  const memory = (id, name, mib) => ({
+    id, name, online: true, last_report: {},
+    problems: [{ kind: 'mem', level: 1, sec: 'mem', text: `Demo memory low - ${mib} MiB` }],
+  })
+  const other = { ...memory(44, 'Demo other host', 0), problems: [{ kind: 'mem_leak', level: 1, text: 'Demo memory leak' }] }
+  const one = [memory(42, 'Demo host one', 120), other]
+  let hosts = one
+  await fixture((route, pathname, fallback) => pathname === '/api/servers' ? route.fulfill({ json: hosts }) : fallback(),
+    async (page, queue) => {
+      const card = inspector(queue)
+      const memoryRow = issue(queue, 'Demo memory low')
+      await selectWarnings(page)
+      await memoryRow.click()
+      await card.getByText('Demo host one', { exact: true }).waitFor()
+      hosts = [one[0], memory(43, 'Demo host two', 96), other]
+      await page.clock.fastForward(15_000)
+      const group = memoryRow.filter({ hasText: 'серверов: 2' })
+      await group.waitFor()
+      assert.equal(await group.getAttribute('aria-current'), 'true', 'The group with the selected issue is selected')
+      await notice(queue).getByText('Проблема теперь в другой строке очереди').waitFor()
+      await card.getByText('Demo host two', { exact: true }).waitFor()
+      assert.equal(await card.getByText('Проблема решена или изменилась').count(), 0)
+      assert.equal(await group.evaluate((element) => element === document.activeElement), true, 'Focus follows the new row')
+
+      hosts = one
+      await page.clock.fastForward(15_000)
+      await group.waitFor({ state: 'detached' })
+      assert.equal(await memoryRow.getAttribute('aria-current'), 'true', 'The remaining issue is selected again')
+      await notice(queue).getByText('Проблема теперь в другой строке очереди').waitFor()
+      await issue(queue, 'Demo memory leak').click()
+      await notice(queue).waitFor({ state: 'detached' })
+    })
+  console.log('PASS a selected issue follows its row when it joins or leaves a group')
+}
+
+async function groupMuteSurvivesReselect() {
+  const workers = [31, 32].map((id) => ({
+    id, name: `worker-0${id - 30}`, online: true, home_mutes: { 'd-acc': 'home:d-acc' },
+    last_report: { docker: { present: true, access: false } },
+  }))
+  const started = Promise.withResolvers(), finish = Promise.withResolvers()
+  const writes = []
+  await fixture(async (route, pathname, fallback) => {
+    if (pathname === '/api/servers') return route.fulfill({ json: workers })
+    if (!/^\/api\/servers\/\d+\/alert-mutes$/.test(pathname)) return fallback()
+    writes.push(pathname)
+    started.resolve()
+    await finish.promise
+    return route.fulfill({ json: workers[0] })
+  }, async (page, queue) => {
+    const card = inspector(queue)
+    const docker = issue(queue, 'Docker без доступа')
+    const box = (name) => card.getByRole('checkbox', { name, exact: true })
+    const bulk = card.getByRole('button', { name: /^заглушить выбранные/ })
+    await selectWarnings(page)
+    await docker.click()
+    await box('worker-01').check()
+    await bulk.click()
+    await started.promise
+    // The card is recreated when another issue is selected and the group is selected again.
+    await page.getByRole('group', { name: 'Фильтр по важности' }).getByRole('button', { name: /^Все/ }).click()
+    await issue(queue, check.name).click()
+    await selectWarnings(page)
+    await docker.click()
+    await box('worker-02').check()
+    assert(await bulk.isDisabled(), 'A pending group mute must survive a selection change')
+    finish.resolve()
+    await bulk.waitFor()
+    assert.deepEqual(writes, ['/api/servers/31/alert-mutes'])
+  })
+  console.log('PASS a pending group mute stays busy after reselecting the group')
+}
+
 try {
   const results = await Promise.allSettled([
     staleRecheck(), missingRecheck(), overviewErrors(), retireRace(), parallelMutes(), servicesScope(), rolloutWaitsForServers(),
+    warningsOnly(), selectedIssueResolved(), ownMuteMovesOn(), issueRegrouped(), groupMuteSurvivesReselect(),
   ])
   const failures = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : [])
   if (failures.length) throw new AggregateError(failures, 'Home refresh regressions')

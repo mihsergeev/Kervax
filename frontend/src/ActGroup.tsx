@@ -22,6 +22,7 @@ export function ActGroup<I extends ActGroupItem>({
   items,
   muted,
   canMute,
+  busy,
   onOpen,
   onMute,
   recheckItem,
@@ -30,13 +31,14 @@ export function ActGroup<I extends ActGroupItem>({
   items: I[] // живые, не заглушенные
   muted: I[]
   canMute: boolean
+  // идет заглушка в этой группе: держит HomePage, карточка пересоздается при смене выбора, а повторный запрос не нужен
+  busy: boolean
   onOpen: (it: I) => void
   onMute: (list: I[], on: boolean) => Promise<unknown>
   recheckItem?: (it: I) => ReactNode
 }) {
   const { t } = useI18n()
   const [sel, setSel] = useState<Set<string>>(() => new Set())
-  const [busy, setBusy] = useState(false)
   const [mOpen, setMOpen] = useState(false)
   const mutedId = useId()
   const tip = grpMuteTip(grp, t)
@@ -52,11 +54,7 @@ export function ActGroup<I extends ActGroupItem>({
     })
   const run = (list: I[], on: boolean) => {
     if (!list.length || busy) return
-    setBusy(true)
-    onMute(list, on).finally(() => {
-      setBusy(false)
-      pick(list.map((x) => x.key), false)
-    })
+    onMute(list, on).finally(() => pick(list.map((x) => x.key), false))
   }
   const row = (it: I, low = false) => {
     const canMuteItem = !low && canMute && !!it.mute

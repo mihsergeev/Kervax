@@ -156,7 +156,9 @@ AGENT_USER=kervax
 # 0.52: standalone Qdrant snapshots from a single Kubernetes pod.
 # 0.53: verify the latest snapshot of this host across changes to backup paths.
 # 0.54: install and update Restic from the verified 0.20.0 release.
-KERVAX_SETUP_VERSION=0.54  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.55: bash 4.2 (CentOS 7) calls an empty array unbound under set -u: a unit runner without
+#       exclusions got invalid backup-unit.json ("excludes":}). Empty lists expand safely.
+KERVAX_SETUP_VERSION=0.55  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -2096,7 +2098,7 @@ unit_restic_check() {
     [ -n "$f" ] && props+=(-p "EnvironmentFile=$f")
   done < <(sd_prop "$svc" EnvironmentFiles || true)
   # a unit without EnvironmentFile: the runner reads the env itself
-  printf '%s\n' "${props[@]}" | grep -q '^EnvironmentFile=' || props+=(-p "EnvironmentFile=$PROV_ENV")
+  printf '%s\n' ${props[@]+"${props[@]}"} | grep -q '^EnvironmentFile=' || props+=(-p "EnvironmentFile=$PROV_ENV")
   timeout 180 systemd-run --wait --pipe --collect -q -p RuntimeMaxSec=150 "${props[@]}" -- \
     "$RESTIC_BIN" --no-cache --no-lock cat config < /dev/null > /dev/null
 }
@@ -2191,7 +2193,7 @@ restic_cmd_parse() {
     out+=("$w"); i=$((i + 1))
   done
   local in=0 seen=0 skip="" opt
-  for w in "${out[@]}" ";"; do
+  for w in ${out[@]+"${out[@]}"} ";"; do
     if [ "$w" = ";" ]; then in=0; seen=0; skip=""; continue; fi
     if [ "$in" = 0 ]; then
       b="${w##*/}"
@@ -2343,7 +2345,7 @@ unit_report() {
   fi
   printf '{"v":1,"runner":"unit","service":"%s","source":"%s","script":"%s","parsed":%s,"mode":"%s","includes":%s,"excludes":%s,"exclude_files":%s,"files_from":%s,"flags":%s,"adopt":%s}\n' \
     "$(json_escape "$svc")" "$src" "$(json_escape "$script")" "$parsed" "$mode" \
-    "$(json_list "${inc2[@]:0:$UNIT_LIST_MAX}")" "$(json_list "${exc[@]:0:$UNIT_LIST_MAX}")" \
+    "$(json_list ${inc2[@]+"${inc2[@]:0:$UNIT_LIST_MAX}"})" "$(json_list ${exc[@]+"${exc[@]:0:$UNIT_LIST_MAX}"})" \
     "$(json_list "${efiles[@]+"${efiles[@]}"}")" "$(json_list "${ffiles[@]+"${ffiles[@]}"}")" \
     "$(json_list "${flags[@]+"${flags[@]}"}")" "$adopt"
 }
@@ -2795,10 +2797,10 @@ cmd_process_spool() {
     out=""; ok=false
     case "$action" in
       set_schedule) if out="$(cmd_set_schedule "$schedule" 2>&1)"; then ok=true; fi ;;
-      set_paths)    if out="$(cmd_set_paths "$mode" "${paths[@]}" 2>&1)"; then ok=true; fi ;;
+      set_paths)    if out="$(cmd_set_paths "$mode" ${paths[@]+"${paths[@]}"} 2>&1)"; then ok=true; fi ;;
       run_now)      if out="$(cmd_run_now 2>&1)"; then ok=true; fi ;;
       restic_update) if out="$(cmd_restic_update 2>&1)"; then ok=true; fi ;;
-      provision)    if out="$(cmd_provision "$repo_url" "$repopass" "$mode" "$schedule" "$delay" "$ver" "$cacert_b64" "${paths[@]}" 2>&1)"; then ok=true; fi ;;
+      provision)    if out="$(cmd_provision "$repo_url" "$repopass" "$mode" "$schedule" "$delay" "$ver" "$cacert_b64" ${paths[@]+"${paths[@]}"} 2>&1)"; then ok=true; fi ;;
       adopt)        if out="$(cmd_adopt "$ver" 2>&1)"; then ok=true; fi ;;
       get_creds)    if out="$(cmd_get_creds 2>&1)"; then ok=true; fi ;;
       to_https)     if out="$(cmd_to_https "$port" "$cacert_b64" 2>&1)"; then ok=true; fi ;;

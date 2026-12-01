@@ -146,6 +146,7 @@ try {
   await card.getByRole('button', { name: 'напомнить за 7 дней', exact: true }).click()
   await ssl.waitFor({ state: 'detached' })
   await card.waitFor({ state: 'hidden' })
+  assert.equal(await card.locator('.home-queue-inspector-notice').count(), 0, 'The own snooze needs no resolved notice')
   const snoozed = page.locator('.home-disclosure').filter({ has: page.locator('summary', { hasText: 'Заглушенные сроки сайтов' }) })
   await snoozed.locator('summary').click()
   await snoozed.locator('.home-attention-row').filter({ hasText: sslName }).getByRole('button', { name: 'вернуть', exact: true }).click()

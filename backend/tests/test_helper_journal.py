@@ -2,8 +2,10 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,12 @@ WEEK_START = NOW - 7 * 86400
 JOB = "/bin/work"
 CRON_ROW = f"{NOW - 5}.000000 node CRON[7]: (root) CMD ({JOB})\n"
 LEGACY_HEADER = "-- Logs begin at Mon 2026-09-21 00:00:00 UTC, end at Tue 2026-09-22 00:00:00 UTC. --\n"
+NEW_HEADER = "-- Journal begins at Mon 2026-09-21 00:00:00 UTC, ends at Tue 2026-09-22 00:00:00 UTC. --\n"
+# После грязного выключения journalctl пропускает поврежденный файл журнала, пишет об этом в
+# stderr и читает остальное с кодом 0.
+TRUNCATED = "Journal file /var/log/journal/0123/system@0456.journal~ is truncated, ignoring file.\n"
+CORRUPTED = "Journal file /var/log/journal/0123/user-1000@0789.journal~ corrupted, ignoring file.\n"
+READ_ERROR = "Failed to iterate through journal: Input/output error\n"
 
 
 def _helper(name):
@@ -181,6 +189,114 @@ def test_cron_retries_rejected_cursor_from_last_success(cron):
     assert report["journal"] is True and report["jobs"][0]["runs"] == 3
 
 
+def test_cron_second_run_reads_after_cursor_without_cap(cron):
+    """Обычное состояние со второго запуска: курсор есть, ограничения чтения нет (JCAP=0)."""
+    cache, response, collect = cron
+    cache.write_text(f"L\thost|{JOB}\t{LAST}\t{LAST // 3600}:2\nX\t\n", encoding="utf-8", newline="\n")
+    response("since", 0, CRON_ROW + "-- cursor: first\n")
+
+    calls, report = collect()
+    assert len(calls) == 1 and f"--since @{NOW - 86400}" in calls[0]
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tfirst"
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 3
+
+    response("cursor", 0, CRON_ROW + "-- cursor: second\n")
+    calls, report = collect()
+    assert calls == ["-t CRON -t CROND --after-cursor=first -o short-unix --no-pager --show-cursor"]
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tsecond"
+    assert "B\t" not in cache.read_text(encoding="utf-8")
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 4
+
+
+@pytest.mark.parametrize("stderr", [TRUNCATED, CORRUPTED, TRUNCATED + CORRUPTED, "any other note\n"],
+                         ids=["truncated", "corrupted", "both", "other"])
+def test_cron_status_0_with_stderr_is_a_read(cron, stderr):
+    cache, response, collect = cron
+    response("cursor", 0, CRON_ROW + "-- cursor: after\n", stderr)
+
+    calls, report = collect()
+
+    assert len(calls) == 1 and "--after-cursor=before" in calls[0]
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tafter"
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 3
+
+
+@pytest.mark.parametrize(("stdout", "stderr"), [
+    ("", "-- No entries --\n"),
+    ("-- No entries --\n", TRUNCATED),
+    (LEGACY_HEADER, CORRUPTED + "-- No entries --\n"),
+    (NEW_HEADER + "-- No entries --\n", ""),
+], ids=["stderr-marker", "marker-and-note", "header-note-marker", "new-header"])
+def test_cron_status_1_empty_selection_is_not_an_error(cron, stdout, stderr):
+    cache, response, collect = cron
+    response("cursor", 1, stdout, stderr)
+
+    calls, report = collect()
+
+    assert len(calls) == 1
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tbefore"
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 2
+
+
+@pytest.mark.parametrize(("stdout", "stderr"), [
+    ("", READ_ERROR),
+    ("-- No entries --\n", READ_ERROR),
+    ("", TRUNCATED),
+    (CRON_ROW + "-- cursor: partial\n", TRUNCATED),
+], ids=["read-error", "marker-and-error", "note-only", "partial-stdout"])
+def test_cron_status_1_with_a_real_error_keeps_cursor(cron, stdout, stderr):
+    cache, response, collect = cron
+    before = cache.read_bytes()
+    response("cursor", 1, stdout, stderr)
+
+    calls, report = collect()
+
+    assert len(calls) == 1
+    assert cache.read_bytes() == before
+    assert report["journal"] is False and report["jobs"][0]["runs"] == -1
+
+
+def _leftovers(base, prefix):
+    """Каталоги, которые оставляет запуск, убитый SIGKILL: старый и свежий свои, старый чужой."""
+    old, fresh, foreign = (base / f"{prefix}abc123", base / f"{prefix}def456", base / ".other.ghi789")
+    for d in (old, fresh, foreign):
+        d.mkdir()
+        (d / "j").write_text("x", encoding="utf-8")
+    stale = time.time() - 2 * 3600
+    for d in (old, foreign):
+        os.utime(d, (stale, stale))
+    link = None
+    if os.name != "nt":
+        # симлинк на старый чужой каталог: find -H разыменует только стартовую точку, внутри по ссылкам не идет и цель не трогает
+        outside = base.parent / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("x", encoding="utf-8")
+        os.utime(outside, (stale, stale))
+        link = base / f"{prefix}lnk000"
+        link.symlink_to(outside, target_is_directory=True)
+    return old, fresh, foreign, link
+
+
+def _assert_cleaned(base, old, fresh, foreign, link):
+    # остался только свежий свой, чужой и ссылка; каталог самого запуска убран ловушкой EXIT
+    kept = {p.name for p in base.iterdir() if p.name.startswith(".")}
+    assert kept == {fresh.name, foreign.name} | ({link.name} if link else set())
+    if link is not None:
+        assert link.is_symlink() and (base.parent / "outside" / "keep").is_file()
+
+
+def test_cron_removes_only_own_stale_staging_dirs(tmp_path, journal):
+    _, run = journal
+    state = tmp_path / "state"
+    state.mkdir()
+    dirs = _leftovers(state, ".cron.")
+    helper = _helper("cron")
+    start = helper.index("NOW=$(date +%s)\n")
+    run("CACHE=$PWD/state/cron.cache\n" + helper[start:helper.index("\n# -- cron daemons", start)] + "\n")
+
+    _assert_cleaned(state, *dirs)
+
+
 @pytest.fixture
 def oom(tmp_path, journal):
     response, run = journal
@@ -319,3 +435,110 @@ def test_oom_empty_recent_journal_resumes_at_watermark(oom):
 
     calls = collect()
     assert len(calls) == 1 and f"--since @{NOW - 30}" in calls[0]
+
+
+def test_oom_status_0_with_stderr_advances_cursor_and_records_kill(oom):
+    state, path, response, collect = oom
+    (state / "cursor").write_text("before\n", encoding="utf-8")
+    response("cursor", 0, _unit_line(NOW - 5, "new") + "-- cursor: after\n", TRUNCATED + CORRUPTED)
+
+    calls = collect()
+
+    assert len(calls) == 1 and "--after-cursor=before" in calls[0]
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == "after"
+    assert "new.service" in (state / "kills.tsv").read_text(encoding="utf-8")
+    assert [event["unit"] for event in json.loads(path.read_text(encoding="utf-8"))["units"]] == ["new.service"]
+
+
+def test_oom_window_read_with_stderr_advances_watermark(oom):
+    state, path, response, collect = oom
+    response("since", 0, _unit_line(WEEK_START + 10, "old"), TRUNCATED)
+
+    calls = collect()
+
+    assert len(calls) == 1 and f"--since @{WEEK_START} --until @{WEEK_START + 86400}" in calls[0]
+    assert (state / "backfill_until").read_text(encoding="utf-8").strip() == str(WEEK_START + 86400)
+    assert "old.service" in (state / "kills.tsv").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("stdout", "stderr", "empty"), [
+    ("", "-- No entries --\n", True),
+    (LEGACY_HEADER + "-- No entries --\n", TRUNCATED, True),
+    ("", READ_ERROR, False),
+    ("", TRUNCATED, False),
+    (_unit_line(NOW - 5, "new") + "-- cursor: partial\n", TRUNCATED, False),
+], ids=["stderr-marker", "header-marker-note", "read-error", "note-only", "partial-stdout"])
+def test_oom_status_1_tells_empty_selection_from_error(oom, stdout, stderr, empty):
+    state, path, response, collect = oom
+    (state / "cursor").write_text("before\n", encoding="utf-8")
+    response("cursor", 1, stdout, stderr)
+
+    calls = collect()
+
+    assert len(calls) == 1 and "--after-cursor=before" in calls[0]
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == "before"
+    if empty:
+        assert json.loads(path.read_text(encoding="utf-8"))["units"] == []
+    else:
+        assert not path.exists() and not (state / "kills.tsv").exists()
+
+
+def test_oom_removes_only_own_stale_scan_dirs(oom):
+    state, path, response, collect = oom
+    dirs = _leftovers(state, ".scan.")
+    response("since", 0, "-- No entries --\n")
+
+    collect()
+
+    _assert_cleaned(state, *dirs)
+
+
+# Массивы, которые раскрываются под set -u как "${a[@]}" и пустыми там не бывают: константы,
+# проверка длины (или запасной список) прямо перед раскрытием, либо функция под set +u.
+# Все остальные раскрываются как ${a[@]+"${a[@]}"} (срез - ${a[@]+"${a[@]:0:N}"}).
+NON_EMPTY = {
+    "backup-setup.sh": {
+        "SCRIPT_CANDS": "константа", "TIMER_CANDS": "константа", "MY_CNFS": "константа",
+        "UNIT_SVCS": "константа", "CB_PROM_DIRS": "константа", "rules": "константа",
+        "props": "перед systemd-run в нем всегда есть EnvironmentFile",
+        "paths": "проверка длины в cmd_set_paths/cmd_provision, у adopt запасной список",
+        "targets": "проверка длины", "inc": "проверка длины", "dirs": "проверка длины",
+        "CB_CONTAINERS": "cmd_custom_scan идет под set +u", "toks": "cmd_custom_scan идет под set +u",
+        "cron_rows": "cmd_custom_scan идет под set +u", "jobs": "cmd_custom_scan идет под set +u",
+    },
+    "backupserver-setup.sh": {
+        "KEEP": "в созданном скрипте очистки всегда четыре --keep-*",
+        "options": "константа", "retention": "проверка длины", "names": "проверка длины", "old": "проверка длины",
+        "need": "непуст или выход раньше", "details": "mapfile строки, n > 0 проверен",
+        "ids": "длина сверена с n > 0",
+    },
+    "dbstat-setup.sh": {"dirs": "проверка длины"},
+    "fpm-setup.sh": {"args": "проверка длины"},
+    "mirror-setup.sh": {"SSH": "собран из константы", "kvs": "awk всегда печатает десять полей"},
+    "queues-setup.sh": {"args": "всегда содержит -N -B ...", "envs": "всегда содержит PATH и HOME"},
+    "webfiles-setup.sh": {"paths": "список непуст ([ -s ])", "untracked": "проверка длины"},
+    "webserver-setup.sh": {
+        "CFG_ENVS": "проверка длины", "CFG_ARGV": "cfg_find успешен только с непустым",
+        "extra": "проверка длины (haproxy)", "CFG_CMD": "задан, когда cfg_* успешен",
+    },
+}
+SAFE_ARRAY = re.compile(r'\$\{(\w+)\[@\]\+"\$\{\1\[@\](?::[^}"]*)?\}"\}|\$\{[#!]\w+\[@\]\}|\$\{\w+\[\*\]-\}')
+
+
+@pytest.mark.parametrize("script", sorted(p.name for p in AGENT.glob("*.sh")))
+def test_agent_script_runs_on_bash_42(script):
+    """CentOS 7: bash 4.2. Под set -u bash младше 4.4 считает пустой "${a[@]}" несвязанным."""
+    source = (AGENT / script).read_text(encoding="utf-8")
+    allowed = NON_EMPTY.get(script, {})
+    unsafe = set()
+    for line in source.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        unsafe |= set(re.findall(r"\$\{(\w+)\[[@*]\]", SAFE_ARRAY.sub("", line)))
+    assert unsafe <= set(allowed), sorted(unsafe - set(allowed))
+    # исключения не устаревают молча
+    assert set(allowed) <= unsafe, sorted(set(allowed) - unsafe)
+    # и ничего из bash 4.3+
+    code = "\n".join(x for x in source.splitlines() if not x.lstrip().startswith("#"))
+    for construct in ("declare -n", "local -n", "mapfile -d", "readarray -d", "wait -n", "@Q}", "@E}", "@P}", "@A}"):
+        assert construct not in code, construct

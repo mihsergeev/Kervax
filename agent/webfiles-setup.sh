@@ -85,9 +85,12 @@
 # WordPress core and plugin files leave the node, never file contents or other hashes.
 # The helper changes nothing in the roots and keeps its own lists in /var/lib/kervax/webfiles
 # (root only).
+#
+# 0.10: bash 4.2 (CentOS 7) called the empty privilege-drop prefix of a root-owned repository
+# unbound under set -u: git never ran and every file of the site looked untracked.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.9 # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10 # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x nginx || pgrep -x apache2 || pgrep -x httpd || pgrep php-fpm || pgrep -x php || pgrep lsphp || pgrep frankenphp"
 
 HELPER_DIR=/lib65/kervax
@@ -412,7 +415,7 @@ git_check() {
     tree[$f]=${h##* }
   done < <(cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 \
              GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 \
-             "${run[@]}" git -c safe.directory='*' -c protocol.allow=never --literal-pathspecs --git-dir="$gd" \
+             ${run[@]+"${run[@]}"} git -c safe.directory='*' -c protocol.allow=never --literal-pathspecs --git-dir="$gd" \
              ls-tree -z --full-tree HEAD -- "${paths[@]}" 2>/dev/null)
   while IFS= read -r f; do
     [ -f "$root/$f" ] || continue
@@ -430,7 +433,7 @@ git_check() {
     [ -n "${GST[${f#"$pre"}]+x}" ] && GST[${f#"$pre"}]=ignored
   done < <(cd "$top" && printf './%s\0' "${untracked[@]}" | timeout 30 env -i PATH="$PATH" HOME=/nonexistent \
              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 \
-             "${run[@]}" git -c safe.directory='*' -c protocol.allow=never -c core.fsmonitor= \
+             ${run[@]+"${run[@]}"} git -c safe.directory='*' -c protocol.allow=never -c core.fsmonitor= \
              -c core.excludesFile=/dev/null --git-dir="$gd" --work-tree=. \
              check-ignore --no-index -z --stdin 2>/dev/null)
 }

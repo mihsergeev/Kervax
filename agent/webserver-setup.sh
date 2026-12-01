@@ -43,7 +43,9 @@ set -euo pipefail
 #       docker exec through the environment, not argv. No server process - no verdict
 # 0.30: the sixth map column says whether nginx log_format ends in $http_x_forwarded_for.
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
-KERVAX_SETUP_VERSION=0.30  # MAJOR.MINOR; compared component-wise
+# 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
+#       on bash 4.2 (CentOS 7) the configuration test never ran
+KERVAX_SETUP_VERSION=0.31  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -455,7 +457,7 @@ CFG_ARGV=() CFG_ENVS=() CFG_EARGS=() CFG_CMD=()
 # or haproxy master, not a worker) in the pid namespace of PID (1 = the host, or pid 1 of a
 # container) -> CFG_PID, CFG_ARGV
 cfg_find() {
-  local ns p c pp pc
+  local ns p c pp pc a
   CFG_PID="" CFG_ARGV=()
   ns=$(readlink "/proc/$2/ns/pid" 2>/dev/null) || return 1
   for p in /proc/[0-9]*; do
@@ -471,14 +473,15 @@ cfg_find() {
     break
   done
   [ -n "$CFG_PID" ] || return 1
-  mapfile -d '' -t CFG_ARGV 2>/dev/null < "/proc/$CFG_PID/cmdline" || return 1
+  # NUL-separated; the last one may lack its NUL (a title written over argv)
+  while IFS= read -r -d '' a || [ -n "$a" ]; do CFG_ARGV+=("$a"); done 2>/dev/null < "/proc/$CFG_PID/cmdline" || return 1
   [ "${#CFG_ARGV[@]}" -gt 0 ]
 }
 # the environment of CFG_PID -> CFG_ENVS (NAME=value) and CFG_EARGS (-e NAME for docker exec)
 cfg_env() {
   local kv n envs=()
   CFG_ENVS=() CFG_EARGS=()
-  mapfile -d '' -t envs 2>/dev/null < "/proc/$CFG_PID/environ" || return 0
+  while IFS= read -r -d '' kv || [ -n "$kv" ]; do envs+=("$kv"); done 2>/dev/null < "/proc/$CFG_PID/environ" || return 0
   for kv in ${envs[@]+"${envs[@]}"}; do
     [[ $kv == *=* ]] || continue
     n=${kv%%=*}

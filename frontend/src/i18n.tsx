@@ -92,6 +92,11 @@ const EN: Record<string, string> = {
   'Открыть объект': 'Open object',
   'Серверы группы': 'Servers in this group',
   'Выберите проблему в очереди': 'Select an issue from the queue',
+  'Проблема решена или изменилась': 'Issue resolved or changed',
+  'Ее больше нет в очереди, действия недоступны. Выберите следующую проблему.':
+    'It is no longer in the queue, so actions are unavailable. Select the next issue.',
+  'К очереди': 'Back to queue',
+  'Проблема теперь в другой строке очереди': 'This issue is now in another queue row',
   'Отметить как известную': 'Mark as known',
   'Нет активных проблем': 'No active issues',
   'Нет критичных проблем': 'No critical issues',

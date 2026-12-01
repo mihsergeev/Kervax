@@ -682,7 +682,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
   const { data: ov, refresh: refreshSites } = sitesSource
   const { data: servers, refresh: refreshServers, replace: replaceServers } = serversSource
   // отметить проблему сервера известной (📌 в "Что сломано")
-  const [knownFor, setKnownFor] = useState<{ id: number; kind: string; title: string } | null>(null)
+  const [knownFor, setKnownFor] = useState<{ id: number; kind: string; title: string; row: string } | null>(null)
   const [avail, setAvail] = useState('')
   const [relProblem, setRelProblem] = useState('')
   const [probeHints, setProbeHints] = useState<LocalProbeSuggestion[]>([])
@@ -691,8 +691,18 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
   const [queueArea, setQueueArea] = useState<TallyTile | null>(null)
   const queueHeading = useRef<HTMLHeadingElement>(null)
   const focusQueueHeading = useCallback(() => queueHeading.current?.focus(), [])
-  // идет заглушка одиночной строки (у групп свое, ActGroup.tsx)
+  // идет заглушка одиночной строки
   const [actBusy, setActBusy] = useState(false)
+  // группы "Требует действий", где идет заглушка: здесь, а не в ActGroup - карточку пересоздает смена выбора
+  const [grpBusy, setGrpBusy] = useState<ReadonlySet<string>>(() => new Set())
+  // Строки очереди, которые пользователь сам убрал действием из карточки (заглушил, отметил известной, отложил).
+  // Их исчезновение на ближайших опросах ожидаемо: очередь просто переходит к следующей, без плашки "решена".
+  const doneRows = useRef(new Map<string, number>())
+  const markDone = useCallback((ids: string[]) => {
+    for (const id of ids) doneRows.current.set(id, Date.now())
+  }, [])
+  const expectedGone = useCallback((ids: string[]) =>
+    ids.some((id) => Date.now() - (doneRows.current.get(id) ?? -Infinity) < 60_000), [])
 
   useEffect(() => {
     getAgentRelease()
@@ -732,18 +742,20 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
 
   // быстрый мут прямо с главной: приглушить типы алертов сервера навсегда (alert_mutes).
   // Для диска warn ключ 'disk@1' — крит и проблема продолжат алертить (см. _muted).
-  const quickMute = useCallback((id: number, keys: string[]) => {
-    muteServerKeys(id, keys).then(load).catch(toastError)
-  }, [load])
+  const quickMute = useCallback((id: number, keys: string[], row?: string) => {
+    muteServerKeys(id, keys).then(() => {
+      if (row) markDone([row])
+      load()
+    }).catch(toastError)
+  }, [load, markDone])
   // Заглушить до нового (on) или вернуть пункты "Требует действий": ключ пункта в alert_mutes сервера.
   // Прежние заглушки того же вида (до "@") уходят: они про то, чего на сервере уже нет
   const muteActs = async (list: ActItem[], on: boolean) => {
-    const jobs = list.flatMap((it) => {
-      if (it.id == null || !it.mute) return []
-      return [on ? muteServerKeys(it.id, [it.mute], [], true) : muteServerKeys(it.id, [], [it.mute])]
-    })
-    const results = await Promise.allSettled(jobs)
+    const todo = list.filter((it) => it.id != null && it.mute)
+    const results = await Promise.allSettled(todo.map((it) =>
+      on ? muteServerKeys(it.id!, [it.mute!], [], true) : muteServerKeys(it.id!, [], [it.mute!])))
     for (const result of results) if (result.status === 'rejected') toastError(result.reason)
+    if (on) markDone(todo.filter((_, i) => results[i].status === 'fulfilled').map((it) => `action-${it.key}`))
     load()
   }
   // 🔕 с выбором срока: на час, день, неделю (снуз) или постоянно. Ключи без снуза (рост памяти,
@@ -757,10 +769,13 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
   const [wideBusy, setWideBusy] = useState('')
   const oomMuteText = (k: string) =>
     k.startsWith(OOM_MUTE) ? t('не алертить об OOM из-за {n}', { n: oomCulpritLabel(k.slice(OOM_MUTE.length), t, true) }) : null
-  const muteFor = (id: number, key: string, hours: number) => {
+  const muteFor = (id: number, key: string, hours: number, row: string) => {
     setMutePick(null)
-    if (hours < 0) return quickMute(id, [key])
-    snoozeServerAlert(id, key, hours).then(load).catch(toastError)
+    if (hours < 0) return quickMute(id, [key], row)
+    snoozeServerAlert(id, key, hours).then(() => {
+      markDone([row])
+      load()
+    }).catch(toastError)
   }
 
   useEffect(() => {
@@ -947,14 +962,17 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
     return <>
       {!!it.listenPort && it.since && (
         <RetirePortButton id={it.id} port={it.listenPort} since={it.since} onUnauthorized={onUnauthorized}
-          onDone={(port, since) => replaceServers((prev) => prev.map((s) => s.id === it.id ? {
-            ...s, problems: s.problems?.filter((p) => !(p.kind === 'listen_gone' && p.listen_port === port && p.since === since)),
-          } : s))} />
+          onDone={(port, since) => {
+            markDone([`broken-${it.key}`])
+            replaceServers((prev) => prev.map((s) => s.id === it.id ? {
+              ...s, problems: s.problems?.filter((p) => !(p.kind === 'listen_gone' && p.listen_port === port && p.since === since)),
+            } : s))
+          }} />
       )}
       {recheck}
       {it.markable && (
         <button type="button" className="ghost small" title={pinLabel}
-          onClick={() => setKnownFor({ id: it.id, kind: it.kind, title: `${it.name} - ${it.text}` })}>
+          onClick={() => setKnownFor({ id: it.id, kind: it.kind, title: `${it.name} - ${it.text}`, row: `broken-${it.key}` })}>
           <span aria-hidden="true">📌 </span>{t('Отметить как известную')}
         </button>
       )}
@@ -967,7 +985,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
             { h: 24 * 7, l: t('1 неделя') },
             { h: -1, l: t('постоянно') },
           ].map(({ h, l }) => (
-            <button type="button" key={h} className="home-mute-opt" onClick={() => muteFor(it.id, it.mute!, h)}>
+            <button type="button" key={h} className="home-mute-opt" onClick={() => muteFor(it.id, it.mute!, h, `broken-${it.key}`)}>
               {l}
             </button>
           ))}
@@ -978,7 +996,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
         <button type="button" className="ghost small"
           onClick={() => {
             if (snoozable(it.mute!)) setMutePick(pickerKey)
-            else quickMute(it.id, [it.mute!])
+            else quickMute(it.id, [it.mute!], `broken-${it.key}`)
           }}>
           <span aria-hidden="true">🔕 </span>{muteLabel}
         </button>
@@ -1097,7 +1115,10 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
         {off ? (
           <ExpirySnoozeState check={w.check} kind={w.kind} canEdit={!isViewer} onDone={load} />
         ) : !isViewer && warnPick === key ? (
-          <ExpirySnoozePick check={w.check} kind={w.kind} onDone={load}
+          <ExpirySnoozePick check={w.check} kind={w.kind} onDone={() => {
+            markDone([key])
+            load()
+          }}
             onClose={() => setWarnPick((current) => current === key ? null : current)} />
         ) : !isViewer && (
           <button type="button" className="ghost small" onClick={() => setWarnPick(key)}>
@@ -1164,6 +1185,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           actions: () => recheckAction(row.items.map(brokenRef)),
         }, () => brokenMembers(row.items)),
         sectionLabel: sections.join(' · '),
+        ids: row.items.map((it) => `broken-${it.key}`),
       }
     }),
     ...(canSee('sites') ? [
@@ -1182,15 +1204,23 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
       }
       const label = grpLabel(row.grp, t)
       const title = queuePreview(label)
-      return queueRow(`action-group-${row.grp}`, row.items[0].section, false, {
+      const grp = row.grp
+      return { ...queueRow(`action-group-${grp}`, row.items[0].section, false, {
         icon: row.items.some((it) => it.icon === '⛔') ? '⛔' : row.items[0].icon, title,
         name: t('серверов: {n}', { n: row.items.length }),
         context: row.muted.length ? ` · ${t('заглушено {n}', { n: row.muted.length })}` : undefined,
         details: title !== label ? label : undefined,
         actions: () => recheckAction(row.items.flatMap(actRef)),
-      }, () => <ActGroup grp={row.grp} items={row.items} muted={row.muted} canMute={!isViewer}
-        onMute={muteActs} recheckItem={(it) => recheckAction(actRef(it))}
-        onOpen={(it) => onOpen(it.section, it.id, it.srv, it.sec)} />)
+      }, () => <ActGroup grp={grp} items={row.items} muted={row.muted} canMute={!isViewer} busy={grpBusy.has(grp)}
+        onMute={(list, on) => {
+          setGrpBusy((prev) => new Set(prev).add(grp))
+          return muteActs(list, on).finally(() => setGrpBusy((prev) => {
+            const next = new Set(prev)
+            next.delete(grp)
+            return next
+          }))
+        }} recheckItem={(it) => recheckAction(actRef(it))}
+        onOpen={(it) => onOpen(it.section, it.id, it.srv, it.sec)} />), ids: row.items.map((it) => `action-${it.key}`) }
     }),
   ]
   const loadingText = t('загрузка…')
@@ -1256,6 +1286,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           onClose={() => setKnownFor(null)}
           onSave={async (text, days) => {
             await setServerKnown(knownFor.id, knownFor.kind, text, days)
+            markDone([knownFor.row])
             setKnownFor(null)
             load()
           }}
@@ -1315,6 +1346,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
               })}
               <HomeIssueQueue key={`${selectedArea}-${queueSeverity}`} rows={activeFilter.rows} criticalRows={criticalRows}
                 warningRows={warningRows} severity={queueSeverity} loading={queueLoading} focusEmpty={focusQueueHeading}
+                expectedGone={expectedGone}
                 empty={(queueLoading || !queueIncomplete) && (
                   <p className="muted small home-queue-empty" role="status">{queueLoading ? loadingText : activeFilter.empty}</p>
                 )} />

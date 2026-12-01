@@ -169,6 +169,8 @@ async function queueFilters() {
     assert((await edgeSignal.boundingBox()).y < (await edgeName.boundingBox()).y, 'The signal is shown above its object')
     await card.waitFor()
     assert.equal(await selected(queue).count(), 1, 'Desktop selects one issue as soon as data arrives')
+    const meta = await memberColors(selected(queue).locator('.home-queue-row-meta'))
+    assert(contrast(meta.text, meta.background) >= 4.5, 'Selected row metadata contrast in the dark theme')
     assert.equal(await recheck(queue.locator('.home-queue-list')).count(), 0, 'Actions belong to the inspector')
     await snapshot(page, 'queue-implemented')
 
@@ -588,7 +590,7 @@ async function denseWarningGroups() {
     const warnings = warningDetails(queue).locator('summary')
     await warnings.waitFor()
     assert.match(await warnings.innerText(), /9$/)
-    await warnings.press('Enter')
+    assert.equal(await warningDetails(queue).evaluate(element => element.open), true, 'Without critical issues warnings are expanded')
     await queue.getByRole('button', { name: 'Показать еще 4', exact: true }).click()
     assert.equal(await rows(queue).count(), 9)
 

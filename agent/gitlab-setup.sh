@@ -23,9 +23,12 @@
 # Read only: docker inspect, cat and a select in the container, the cron and systemd files, the
 # names, sizes and dates of the backup files. Nothing of the environment of the container is sent
 # but external_url; of a cron line only its schedule and SKIP.
+#
+# 0.2: a container without mounts stopped the path lookup on bash 4.2 (CentOS 7): an empty
+# array is unbound there under set -u.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.1  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR; compared component-wise
 # the panel wants this helper for a compose service named gitlab on an image of its own too
 # (setup_needed); with only the grep the playbook skipped such a node, and it stayed in kervax_outdated
 KERVAX_SETUP_WHEN="command -v docker >/dev/null 2>&1 && (docker ps -a 2>/dev/null | grep -qi -e gitlab-ce -e gitlab-ee || docker ps -aq --filter label=com.docker.compose.service=gitlab 2>/dev/null | grep -q .)"
@@ -172,7 +175,7 @@ while IFS= read -r info <&3; do
   host_of() { # a path inside the container -> on the host, by the longest mount
     local p=$1 best="" src="" m d
     IFS=';' read -ra _m <<< "$mounts"
-    for m in "${_m[@]}"; do
+    for m in ${_m[@]+"${_m[@]}"}; do
       d=${m%%=*}
       [ -n "$d" ] || continue
       case "$p/" in "${d%/}"/*) if [ ${#d} -gt ${#best} ]; then best=$d; src=${m#*=}; fi ;; esac

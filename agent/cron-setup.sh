@@ -23,9 +23,14 @@
 # it reads /proc: the CRON fork of a minute job that just started looked 130 years old, the
 # panel said the job hangs, and that age stayed in the cache as the job's usual duration. An
 # etimes past the uptime is a copy that just started; such durations are dropped from the cache.
+#
+# 0.4: bash 4.2 (CentOS 7) stopped at the empty argument list of the read after the cursor under
+# set -u, and exit status 0 with a line on stderr (journalctl skips a journal file truncated by an
+# unclean shutdown and says so) counted as a failed read: the cursor stood still and the report
+# said journal=false. A staging directory left by a killed run is removed after an hour.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a cron daemon it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -56,6 +61,9 @@ FIRST_S=86400  # the first journal read looks a day back
 exec 9>/run/kervax-cron.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
+# A run killed by SIGKILL leaves its staging directory behind: the EXIT trap never ran.
+find -H "$(dirname -- "$CACHE")" -mindepth 1 -maxdepth 1 -type d -name '.cron.??????' -mmin +60 \
+  -exec rm -rf -- {} + 2>/dev/null || true
 # Keep the staged cache on the same filesystem so publishing it is a rename.
 TMPD=$(mktemp -d -- "$(dirname -- "$CACHE")/.cron.XXXXXX") || exit 0
 trap 'rm -rf "$TMPD"' EXIT
@@ -205,14 +213,16 @@ cron_journal() {
   shift
   timeout "$limit" journalctl -t CRON -t CROND "$@" -o short-unix --no-pager --show-cursor \
     > "$TMPD/j" 2> "$TMPD/j.err" || rc=$?
-  # Older systemd versions can exit 1 with only the journal header or an empty-selection marker.
-  if [ ! -s "$TMPD/j.err" ]; then
-    [ "$rc" != 0 ] || return 0
-    if [ "$rc" = 1 ] && awk '
-      !/^-- Logs begin at .*, end at .*[.] --$/ && $0 != "-- No entries --" { bad = 1 }
-      END { exit (bad || NR == 0) }' "$TMPD/j"; then return 0; fi
-  fi
-  return "$((rc == 0 ? 1 : rc))"
+  # Exit status 0 is a read even with lines on stderr: after an unclean shutdown journalctl skips
+  # a truncated or corrupted journal file, says so there and reads the rest.
+  [ "$rc" != 0 ] || return 0
+  # Older systemd versions can exit 1 with only the journal header or an empty-selection marker,
+  # next to the same notes about skipped files. Anything else on either stream is an error.
+  if [ "$rc" = 1 ] && awk '
+    /^-- (Logs begin at .*, end at|Journal begins at .*, ends at) .*[.] --$/ || $0 == "-- No entries --" { empty = 1; next }
+    !/, ignoring file[.]?$/ { bad = 1 }
+    END { exit (bad || !empty) }' "$TMPD/j" "$TMPD/j.err"; then return 0; fi
+  return "$rc"
 }
 
 [ -f "$CACHE" ] || : > "$CACHE"
@@ -235,7 +245,8 @@ if [ "$HOSTCRON" = 1 ] && command -v journalctl >/dev/null 2>&1; then
     # With --after-cursor, --lines reads the first N matches after the cursor.
     if [ "$JCAP" -gt 0 ]; then args+=(--lines="$JCAP"); limit=20; fi
     began=$SECONDS; rc=0
-    cron_journal "$limit" --after-cursor="$cur" "${args[@]}" || rc=$?
+    # bash before 4.4 calls an empty array unbound under set -u (CentOS 7 has 4.2)
+    cron_journal "$limit" --after-cursor="$cur" ${args[@]+"${args[@]}"} || rc=$?
     if [ "$rc" = 0 ]; then
       JRAN=1
       if [ "$((SECONDS - began))" -lt 10 ]; then JFAST=1; fi

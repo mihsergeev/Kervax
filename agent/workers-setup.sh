@@ -42,9 +42,12 @@
 # 0.5: all numeric fields returned by supervisord or pm2 are normalized before bash arithmetic.
 # A daemon controlled by an unprivileged user could otherwise put a command substitution in
 # "now" or "start", and the root helper would execute it while evaluating $((...)).
+#
+# 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
+# the empty list of include patterns is unbound there under set -u.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -164,7 +167,7 @@ sup_ini() { # pid conf -> "url user password" (tab separated) to try, and "norpc
                       "/proc/$p/root$conf" 2>/dev/null)
   {
     head -c 262144 "/proc/$p/root$conf" 2>/dev/null; echo
-    for pat in "${pats[@]:0:5}"; do
+    for pat in ${pats[@]+"${pats[@]:0:5}"}; do
       case "$pat" in /*) ;; *) pat="$here/$pat" ;; esac
       for f in "/proc/$p/root"$pat; do [ -f "$f" ] && { head -c 262144 "$f" 2>/dev/null; echo; }; done
     done

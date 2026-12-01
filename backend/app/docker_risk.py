@@ -28,7 +28,9 @@ cgroup контейнера, containerd-shim - контейнеры внутри
 Контейнер, который так устроен намеренно, глушится точечно (alert_mutes "dockrisk:<имя>"), весь
 пункт - ключом "docker_risk".
 Предупреждение появляется после 10 минут свежих наблюдений одного экземпляра. До этого
-текущий риск виден в карточке Docker в ожидании подтверждения.
+текущий риск виден в карточке Docker в ожидании подтверждения. Подтверждение держится за экземпляром
+(id контейнера), а не за набором ключей: мигнувший флаг, restarting или короткая пропажа того же
+экземпляра его не снимают, пока его нет дольше выдержки отбоя.
 
 Как исправить (fix): копия compose, правка строки в блоке сервиса, пересоздать сервис, откат. Папка,
 файлы и сервис - из меток compose (агент 2.41, compose_cmd); контейнеры одного проекта с одними
@@ -48,6 +50,12 @@ MUTE_ALL = "docker_risk"
 OBSERVATIONS = "docker_risk_observations"
 CONFIRM_SECONDS = 10 * 60
 MIN_REPORTS = 3
+# Подтвержденный экземпляр без ключей (пропал, restarting, мигнул флаг) остается подтвержденным, пока
+# его нет непрерывно дольше этого. Не меньше выдержки отбоя (collector._SETTLE_S): вернулся до отбоя -
+# та же тревога, а не новый кандидат на 10 минут, при котором отбой прошел бы при живом риске.
+GRACE_SECONDS = 15 * 60
+# members по идентичности экземпляра (_identity). Раньше ключом была идентичность с флагами.
+MEMBERS_V = 2
 
 _SOCK_FILES = ("/docker.sock", "/containerd.sock", "/podman.sock")
 _SOCK_DIRS = frozenset({"/run", "/var/run"})
@@ -271,8 +279,17 @@ def _identity(name: str, container: dict) -> str:
     return f"id:{cid}" if isinstance(cid, str) and cid else f"name:{name}:{container.get('image') or ''}"
 
 
-def _instance(item: dict, container: dict) -> str:
-    return f"{_identity(item['name'], container)}:{','.join(item['flags'])}"
+def _members(obs: dict) -> dict:
+    members = obs.get("members") or {}
+    if obs.get("v") == MEMBERS_V:
+        return members
+    # Старый ключ "<идентичность>:<флаги>": тот же экземпляр с другими флагами - один участник.
+    out: dict = {}
+    for key, item in members.items():
+        ident = key.rpartition(":")[0]
+        if item.get("ready") or ident not in out:
+            out[ident] = item
+    return out
 
 
 _UP_TIME = re.compile(r"^Up (\d{1,5}|(?:About )?an?) (second|minute|hour|day|week|month|year)s?\b")
@@ -317,16 +334,16 @@ def observe(srv: Server, rep: dict, now: datetime, *, interval: int = 15) -> Non
         if seen.tzinfo is None:
             seen = seen.replace(tzinfo=timezone.utc)
         prior, _, _ = report_progress.step(None, _progress_input(prev), seen)
-    members = old.get("members") or {}
+    members = _members(old)
     if not old and _inventory(prev) is not None and (active := _legacy_active(srv)):
         previous_containers = _containers(prev)
-        members = {_instance(item, previous_containers[item["name"]]): {"ready": True}
+        members = {_identity(item["name"], previous_containers[item["name"]]): {"ready": True}
                    for item in _view(prev, []) if signature(item) in active and not item.get("note")}
     max_gap = max(report_progress.MAX_SAME_SECONDS, interval + 60)
     progress, fresh, epoch = report_progress.step(prior, _progress_input(rep), now, max_gap=max_gap)
     # step() допускает повтор снимка для чтения, но повтор не подтверждает длительность.
     if not fresh or (progress and prior and progress.get("at") == prior.get("at")):
-        rep[OBSERVATIONS] = {**old, "valid": False, "progress": progress, "members": members}
+        rep[OBSERVATIONS] = {**old, "valid": False, "progress": progress, "members": members, "v": MEMBERS_V}
         return
 
     stamp = now.timestamp()
@@ -335,6 +352,13 @@ def observe(srv: Server, rep: dict, now: datetime, *, interval: int = 15) -> Non
                   and isinstance(old_at, (int, float)) and 0 < stamp - old_at <= max_gap)
     if progress and prior and not 0 < progress["clock"] - prior["clock"] <= max_gap:
         continuous = False
+    # Разрыв в отчетах короче выдержки (перезапуск панели при выпуске) не сбрасывает выдержку кандидата:
+    # часы ноды идут вперед, uptime не упал, а тот же экземпляр проверяется по id. Отбою разрыв не засчитываем.
+    linked = continuous
+    if not linked and bool(progress) == bool(prior) and isinstance(old_at, (int, float)) \
+            and 0 < stamp - old_at <= CONFIRM_SECONDS:
+        linked = not progress or (0 < progress["clock"] - prior["clock"] <= CONFIRM_SECONDS
+                                  and (progress.get("up") or 0) >= (prior.get("up") or 0))
     updated = {}
     unknown = set()
     active = False
@@ -346,17 +370,16 @@ def observe(srv: Server, rep: dict, now: datetime, *, interval: int = 15) -> Non
         if rep["docker"].get("containers_complete") is True:
             uninspected = {_identity(name, c) for name, c in containers.items()
                            if c["state"] == "running" and not isinstance(c.get("compose"), dict)}
-            unknown = {key for key, item in members.items()
-                       if item.get("ready") and key.rpartition(":")[0] in uninspected}
+            unknown = {key for key, item in members.items() if item.get("ready") and key in uninspected}
         mutes = set(srv.alert_mutes or [])
         for item in _view(rep, []):
             if item.get("note"):
                 continue
             c = containers[item["name"]]
-            key = _instance(item, c)
+            key = _identity(item["name"], c)
             last = members.get(key) or {}
-            first = last.get("first", stamp) if continuous else stamp
-            count = min(MIN_REPORTS, last.get("n", 0) + 1) if continuous else 1
+            first = last.get("first", stamp) if linked else stamp
+            count = min(MIN_REPORTS, last.get("n", 0) + 1) if linked else 1
             ready = _legacy_old_enough(c) and (
                 last.get("ready") or (count >= MIN_REPORTS and stamp - first >= CONFIRM_SECONDS))
             updated[key] = {"ready": True} if ready else {"first": first, "n": count}
@@ -364,6 +387,13 @@ def observe(srv: Server, rep: dict, now: datetime, *, interval: int = 15) -> Non
                 active = True
             unknown.discard(key)
         updated.update((key, members[key]) for key in unknown)
+        # Подтвержденный экземпляр сейчас без ключей (пропал, restarting, флаг мигнул): подтверждение
+        # держим GRACE_SECONDS непрерывного отсутствия. Отбой при этом идет своим clean_since.
+        for key, item in members.items():
+            if item.get("ready") and key not in updated:
+                gone = item.get("gone", stamp) if continuous else stamp
+                if stamp - gone <= GRACE_SECONDS:
+                    updated[key] = {"ready": True, "gone": gone}
     else:
         # Нет снимка: объявленный риск не восстановился, но выдержку нового не засчитываем.
         updated = {key: item for key, item in members.items() if item.get("ready")}
@@ -372,7 +402,7 @@ def observe(srv: Server, rep: dict, now: datetime, *, interval: int = 15) -> Non
     if complete and not unknown and not active:
         clean = (old.get("clean_since") or stamp) if continuous else stamp
     rep[OBSERVATIONS] = {"valid": complete, "progress": progress, "at": stamp, "members": updated,
-                         "unknown": bool(unknown), "clean_since": clean}
+                         "unknown": bool(unknown), "clean_since": clean, "v": MEMBERS_V}
 
 
 def observed(rep: dict) -> bool:
@@ -393,12 +423,12 @@ def split(srv: Server, fix: bool = False) -> tuple[list[dict], list[dict]]:
     """Подтвержденные риски и заметки отдельно от текущих фактов на выдержке."""
     rep = srv.last_report or {}
     obs = rep.get(OBSERVATIONS) or {}
-    members = obs.get("members") or {}
+    members = _members(obs)
     old_sig = _legacy_active(srv) if not obs else set()
     containers = _containers(rep)
     confirmed, pending = [], []
     for item in view(srv):
-        key = _instance(item, containers[item["name"]])
+        key = _identity(item["name"], containers[item["name"]])
         if item.get("note") or signature(item) in old_sig or (members.get(key) or {}).get("ready"):
             confirmed.append(item)
         else:

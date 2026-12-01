@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.186] - 2026-12-01
+
+- Helpers on bash 4.2 systems such as CentOS 7 no longer stop on empty lists. cron-setup 0.4 and units-setup 0.8 read the journal again there, so cron job counts and out-of-memory events are reported. The same fix covers backup-setup 0.55 (valid unit report without excludes), webfiles-setup 0.10 (git comparison for root-owned repositories), backupserver-setup 0.45, gitlab-setup 0.2, workers-setup 0.6 and webserver-setup 0.31 (web server configuration checks ran on bash 4.4+ only).
+- Journal reads that succeed with a warning, such as a truncated journal file that is skipped, now count as successful. Leftover temporary directories from interrupted cron and out-of-memory scans are removed after an hour.
+- A confirmed Docker container with host-level access keeps its alert when it restarts or when its set of flags changes. The alert clears 15 minutes after the container is really gone or recreated without host access.
+- Home issue queue: when there are no critical issues, warnings are shown expanded. If the selected issue disappears on refresh, its card says so and offers no actions; after your own action the queue moves on to the next issue. An issue that becomes part of a group stays selected in its new row.
+
 ## [1.8.185] - 2026-11-27
 
 - The backup helpers now install restic 0.20.0 on supported Linux systems. Managed repositories now offer a read-only retention preview with snapshot IDs, estimated space to reclaim, and data to repack. The same preview is available in cleanup guidance. Older restic versions show the text preview.

@@ -30,9 +30,13 @@
 # first 4 KB are read. The journal of the whole system (sudo commands, every application's lines)
 # is read only where /etc/kervax/fix.conf says journal_all=yes, and values after password=,
 # token=, Bearer and the like and passwords in URLs are hidden in every journal sent.
+#
+# 0.8: exit status 0 of journalctl with a line on stderr (it skips a journal file truncated by an
+# unclean shutdown and says so) counted as a failed read: the OOM cursor stood still and the
+# report went stale. A scan directory left by a killed run is removed after an hour.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads systemctl and the journal
 
 HELPER_DIR=/lib65/kervax
@@ -430,14 +434,16 @@ oom_journal() {
   shift
   timeout "$limit" journalctl "$@" -o short-unix --no-pager \
     > "$tmp/j" 2> "$tmp/j.err" || rc=$?
-  # Older systemd versions can exit 1 with only the journal header or an empty-selection marker.
-  if [ ! -s "$tmp/j.err" ]; then
-    [ "$rc" != 0 ] || return 0
-    if [ "$rc" = 1 ] && awk '
-      !/^-- Logs begin at .*, end at .*[.] --$/ && $0 != "-- No entries --" { bad = 1 }
-      END { exit (bad || NR == 0) }' "$tmp/j"; then return 0; fi
-  fi
-  return "$((rc == 0 ? 1 : rc))"
+  # Exit status 0 is a read even with lines on stderr: after an unclean shutdown journalctl skips
+  # a truncated or corrupted journal file, says so there and reads the rest.
+  [ "$rc" != 0 ] || return 0
+  # Older systemd versions can exit 1 with only the journal header or an empty-selection marker,
+  # next to the same notes about skipped files. Anything else on either stream is an error.
+  if [ "$rc" = 1 ] && awk '
+    /^-- (Logs begin at .*, end at|Journal begins at .*, ends at) .*[.] --$/ || $0 == "-- No entries --" { empty = 1; next }
+    !/, ignoring file[.]?$/ { bad = 1 }
+    END { exit (bad || !empty) }' "$tmp/j" "$tmp/j.err"; then return 0; fi
+  return "$rc"
 }
 
 oom_checkpoint() {
@@ -450,6 +456,9 @@ oom_scan() (
   local watermark saved_span since until start rc span max_span=86400 min_span=60 date_args=()
   now=$(date +%s)
   install -d -m 0700 "$OOM_DIR" || return 0
+  # A run killed by SIGKILL leaves its scan directory behind: the EXIT trap never ran.
+  find -H "$OOM_DIR" -mindepth 1 -maxdepth 1 -type d -name '.scan.??????' -mmin +60 \
+    -exec rm -rf -- {} + 2>/dev/null || true
   tmp=$(mktemp -d "$OOM_DIR/.scan.XXXXXX") || return 0
   trap 'rm -rf -- "$tmp"' EXIT
   cur=$(cat "$OOM_DIR/cursor" 2>/dev/null || true)
@@ -497,7 +506,8 @@ oom_scan() (
     fi
     local began=$SECONDS
     rc=0
-    oom_journal 20 "$@" "${date_args[@]}" || rc=$?
+    # bash before 4.4 calls an empty array unbound under set -u (CentOS 7 has 4.2)
+    oom_journal 20 "$@" ${date_args[@]+"${date_args[@]}"} || rc=$?
     if [ "$rc" != 0 ]; then
       if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
         span=$(((until - since) / 2)); [ "$span" -ge "$min_span" ] || span=$min_span
