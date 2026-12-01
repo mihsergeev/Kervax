@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.188] - 2026-12-01
+
+- A newly failed one-off Kubernetes Job now alerts only after it has stayed failed in fresh reports for 15 minutes. Test runs that are deleted, fixed and started again (-v2, -v3 and so on) no longer send a message for every attempt. Time without fresh reports does not count toward the hold and does not reset it. The failed Job still appears on the home page and in the Kubernetes section right away.
+- On procps-ng 3.3.10, such as CentOS 7, ps read "-o pid=,ppid=,args=" as one column, so helpers saw no processes there. cron-setup 0.6, dbstat-setup 0.20, fpm-setup 0.5, queues-setup 0.8 and workers-setup 0.7 now pass one column per -o option, so cron daemons, PHP-FPM pools, supervisor and pm2 daemons and database servers are found on these systems.
+
 ## [1.8.187] - 2026-12-01
 
 - On systems with systemd older than 231, such as CentOS 7, journalctl has no short-unix output format, so cron and out-of-memory journal reads always failed there. Earlier helper versions hid the error and reported nothing; 1.8.186 stopped refreshing the report instead. cron-setup 0.5 and units-setup 0.9 detect this once per run and read the journal in short-iso, converting its timestamps to epoch seconds, so cron job runs and out-of-memory kills are reported on these systems.
