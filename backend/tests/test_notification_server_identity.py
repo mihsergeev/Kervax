@@ -217,7 +217,7 @@ async def test_one_off_reobservations_are_quiet_but_next_real_event_is_new(panel
             (await session.get(Server, sid)).alert_state = {"kube_jobs_seen": []}
             await session.commit()
     for index in range(2):
-        at = NOW + timedelta(minutes=index * 2)
+        at = NOW + timedelta(minutes=index * (20 if kind == "kube_job" else 2))
         stamp = at.isoformat()
         fields = {}
         rep = report(kind, set(), at)
@@ -232,6 +232,16 @@ async def test_one_off_reobservations_are_quiet_but_next_real_event_is_new(panel
         else:
             rep["kube"] = {"access": True, "failed_jobs": [{"ns": "fixture", "name": "daily",
                 "ts": int(at.timestamp()), "reason": "BackoffLimitExceeded"}]}
+        if kind == "kube_job":
+            # новый упавший Job алертит после выдержки: висит упавшим в отчетах до `at`
+            for left in range(collector._KUBE_JOB_HOLD_S, 0, -60):
+                pre = at - timedelta(seconds=left)
+                async with factory() as session:
+                    row = await session.get(Server, sid)
+                    row.last_seen, row.last_report = pre, {**rep, "clock_unix": int(pre.timestamp())}
+                    await session.commit()
+                await collector.evaluate_servers(factory, SETTINGS, pre)
+            assert len(await events(panel)) == index
         async with factory() as session:
             row = await session.get(Server, sid)
             row.last_seen, row.last_report = at, rep

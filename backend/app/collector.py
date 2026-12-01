@@ -4556,6 +4556,33 @@ def failed_jobs_text(jobs: list[dict], limit: int = 3) -> str:
     return ", ".join(items)
 
 
+# Выдержка нового упавшего разового Job до алерта. Пробный Job (миграция, проверка бэкапа) падает,
+# его удаляют, правят и запускают заново (-v2, -v3...): алерт на каждый приходил раньше, чем
+# успевали поправить. Алерт - только если Job провисел упавшим в свежих отчетах столько; пропавший
+# раньше (удален, пересоздан, снесли namespace) уходит молча. Отсчет - с первой встречи панелью, а
+# не от ts агента: после перерыва агент мог прислать давний провал
+_KUBE_JOB_HOLD_S = 15 * 60
+
+
+def kube_job_hold(pending: dict | None, keys: list[str], tick: object, now: datetime,
+                  observed: bool) -> tuple[dict[str, str], list[str]]:
+    """Выдержка упавших Job: ({ключ: начало выдержки}, дозревшие ключи). pending - alert_state
+    "kube_jobs_pending", keys - новые упавшие, которым положен алерт: остальные из pending уходят.
+    tick - прошлый учтенный тик ("kube_jobs_tick"), observed - этот тик видит свежий отчет без
+    разрыва. Время без наблюдения (нода молчит, отчет несвежий, тиков не было дольше
+    report_progress.MAX_SAME_SECONDS) выдержку не засчитывает и не сбрасывает: начало сдвигается
+    на него вперед."""
+    last = _parse_iso(tick)
+    gap = (now - last).total_seconds() if last is not None else 0.0
+    shift = gap if gap > 0 and (not observed or gap > report_progress.MAX_SAME_SECONDS) else 0.0
+    out: dict[str, str] = {}
+    for k in keys:
+        at = _parse_iso((pending or {}).get(k))
+        out[k] = (now if at is None else at + timedelta(seconds=shift)).isoformat()
+    ripe = [k for k in keys if observed and (now - _parse_iso(out[k])).total_seconds() >= _KUBE_JOB_HOLD_S]
+    return out, ripe
+
+
 # Сеть ноды. TCP - агент 2.26, ошибки и дропы интерфейсов агент шлет давно. Все в секунду,
 # с той же выдержкой, что у CPU и RAM.
 _RETRANS_PCT = 10.0       # % сегментов, ушедших повторно: потери на пути
@@ -9121,37 +9148,59 @@ async def _evaluate_servers_serial(
                 fire_apply.append((s.id, "access_change_at", astamp))
             else:
                 apply(s.id, "access_change_at", astamp)
-        # Упавшие разовые Job кластера - событие на каждый новый провал. Первое знакомство
-        # задает точку отсчета: упавшее за прошлую неделю не шлем пачкой после обновления
+        # Упавшие разовые Job кластера - событие на каждый новый провал, после выдержки
+        # _KUBE_JOB_HOLD_S. Первое знакомство задает точку отсчета: упавшее за прошлую неделю
+        # не шлем пачкой после обновления
         # (агент без failed_jobs в отчете: пустой список он не шлет, старше 2.26 не шлет вовсе)
         k_rep = s.last_report or {}
         if (k_rep.get("kube") or {}).get("access") and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
             jobs = kube_failed_jobs(k_rep)
             keys = sorted(job_logs.job_key(j) for j in jobs)
             seen = st.get("kube_jobs_seen")
+            pend: dict[str, str] = {}  # ждут выдержку: {ключ: начало}, в kube_jobs_seen их еще нет
             if seen is None:
                 apply(s.id, "kube_jobs_seen", keys)
-            elif set(keys) - set(seen):
-                # заглушенные поштучно (kube_job:<ns>/<имя>) учитываются молча
+            else:
+                # заглушенные поштучно (kube_job:<ns>/<имя>) и упавшие до отметки "починили"
+                # (app/fixed.py, их нет и на главной) учитываются молча
                 jm = item_mutes(s, now, "kube_job:")
-                fresh = [j for j in jobs if job_logs.job_key(j) not in set(seen) and job_item(j) not in jm]
+                j_after = fixed_mod.after_ts(s, "kube_job")
                 kj = rules.get("kube_job")
+                j_on = "kube_job" not in mutes and kj and kj["enabled"] and _rule_scope_ok(kj, s)
+                was = st.get("kube_jobs_pending") or {}
                 # Job, упавший на прогреве после включения (база еще не встала), - загрузка: кроны
-                # запустятся снова, а падающий и дальше даст свой алерт
-                if fresh and not warm and "kube_job" not in mutes and kj and kj["enabled"] and _rule_scope_ok(kj, s):
-                    # хвост лога пода просит стадия "логи упавших Job"; пока агент не ответил
-                    # (до job_logs._WAIT), алерт ждет следующего тика, kube_jobs_seen не трогаем
-                    logs = job_logs.collect(s.id, k_rep, fresh, now.timestamp())
+                # запустятся снова, а падающий и дальше даст свой алерт. Ждавший выдержку до
+                # прогрева ждет дальше: перерыв в отчетах выдержку не сбрасывает
+                hold = [j for j in jobs if j_on and job_logs.job_key(j) not in set(seen) and job_item(j) not in jm
+                        and (not j_after or _int(j.get("ts")) > j_after) and (not warm or job_logs.job_key(j) in was)]
+                if hold:
+                    pend, ripe = kube_job_hold(was, [job_logs.job_key(j) for j in hold], st.get("kube_jobs_tick"),
+                                               now, talking and report_fresh and not report_epoch)
+                    ripe_jobs = [j for j in hold if job_logs.job_key(j) in ripe]
+                    # хвост лога пода просит стадия "логи упавших Job" (с первой встречи: к концу
+                    # выдержки пода может уже не быть); пока агент не ответил (до job_logs._WAIT),
+                    # алерт ждет следующего тика, kube_jobs_seen не трогаем
+                    logs = job_logs.collect(s.id, k_rep, ripe_jobs, now.timestamp()) if ripe_jobs else None
                     if logs is not None:
                         fires.append(job_logs.attach(srv_fire(s, "kube_job", kj, {
-                            "detail": ("упал Job: " if len(fresh) == 1 else "упали Job: ")
-                            + failed_jobs_text(fresh, 5), "items": fresh,
-                            "_occurrence": "kube-jobs:" + json.dumps(sorted(job_logs.job_key(j) for j in fresh))}), logs))
-                        fire_apply.append((s.id, "kube_jobs_seen", keys))
-                else:
-                    apply(s.id, "kube_jobs_seen", keys)
-            elif sorted(seen) != keys:
-                apply(s.id, "kube_jobs_seen", keys)  # старые ушли из списка
+                            "detail": ("упал Job: " if len(ripe_jobs) == 1 else "упали Job: ")
+                            + failed_jobs_text(ripe_jobs, 5), "items": ripe_jobs,
+                            "_occurrence": "kube-jobs:" + json.dumps(sorted(ripe))}), logs))
+                        # еще ждущие в сообщение не вошли и в seen не идут: их алерт впереди
+                        rest = {k: v for k, v in pend.items() if k not in ripe}
+                        fire_apply.append((s.id, "kube_jobs_seen", [k for k in keys if k not in rest]))
+                        fire_apply.append((s.id, "kube_jobs_pending", rest or None))
+                        fire_apply.append((s.id, "kube_jobs_tick", now.isoformat() if rest else None))
+                # остальные новые (алерт не положен) - молча в seen, старые, ушедшие из списка, - из него
+                quiet = [k for k in keys if k not in pend]
+                if quiet != sorted(seen):
+                    apply(s.id, "kube_jobs_seen", quiet)
+            # пропавшие до конца выдержки (удален, пересоздан, снесли namespace) уходят молча
+            if (pend or None) != (st.get("kube_jobs_pending") or None):
+                apply(s.id, "kube_jobs_pending", pend or None)
+            j_tick = now.isoformat() if pend else None
+            if j_tick != st.get("kube_jobs_tick"):
+                apply(s.id, "kube_jobs_tick", j_tick)
         # OOM: эпизод из журнала ядра (helper units-setup 0.5) - кого убили, кто съел память,
         # какие юниты упали; без helper'а - по росту счетчика ядра (oom_total копится в
         # ingest'е). Событие, отбоя нет; повторы за час - одним сообщением (app/oom.py)
@@ -9711,7 +9760,8 @@ async def _evaluate_servers_serial(
     # parse_mode=HTML: имя сервера идёт ссылкой <a href> (как у сайтов). Контент экранирован.
     # Исторические имена полей состояния, отличающиеся от вида сообщения.
     state_kinds = {
-        "kube_jobs_seen": "kube_job", "rotation_stale": "backup_rotation",
+        "kube_jobs_seen": "kube_job", "kube_jobs_pending": "kube_job",
+        "kube_jobs_tick": "kube_job", "rotation_stale": "backup_rotation",
         "backup_locks": "backup_lock", "backup_checks": "backup_check", "backup_prunes": "backup_prune",
         "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo",
     }
