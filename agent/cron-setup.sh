@@ -33,7 +33,7 @@
 # journal is read there as short-iso, its time turned into epoch seconds before parsing.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a cron daemon it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -74,7 +74,7 @@ trap 'rm -rf "$TMPD"' EXIT
 # -- cron daemons and the jobs they run now: one ps. A daemon is a cron process whose parent is
 # not one (Debian cron forks "CRON" per job, cronie "crond", busybox and supercronic start the
 # shell directly); a job is the shell under it with all its children --
-ps -e -o pid=,ppid=,etimes=,time=,args= > "$TMPD/ps" 2>/dev/null
+ps -e -o pid= -o ppid= -o etimes= -o time= -o args= > "$TMPD/ps" 2>/dev/null
 # read after ps: no process it listed can be older than this
 UP=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
 awk -v OFS='\t' -v up="${UP:-0}" '

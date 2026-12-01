@@ -47,7 +47,7 @@
 # the empty list of include patterns is unbound there under set -u.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -80,7 +80,7 @@ NOW=$(date +%s)
 
 # -- daemons: one ps; supervisord (also "python -m supervisor.supervisord"), the pm2 God daemon
 # and pm2-runtime, which runs the God daemon inside itself (docker images) --
-DAEMONS=$(ps -e -o pid=,args= 2>/dev/null | awk '
+DAEMONS=$(ps -e -o pid= -o args= 2>/dev/null | awk '
   { a = $0; sub(/^ *[0-9]+ /, "", a) }
   a ~ /(^|[ \/])supervisord( |$)|supervisor\.supervisord/ && a !~ /supervisorctl/ { print $1 "\tsupervisor"; next }
   a ~ /^PM2 v[0-9.]+: God Daemon/ || a ~ /(^|[ \/])pm2-runtime( |$)/ { print $1 "\tpm2" }')

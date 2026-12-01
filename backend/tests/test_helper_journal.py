@@ -663,3 +663,13 @@ def test_short_unix_stays_where_journalctl_knows_it(tmp_path, oom):
     assert len(calls) == 1 and "-o short-unix " in calls[0]
     assert (tmp_path / "probes").read_text(encoding="utf-8").splitlines() == ["-n 0 -o short-unix --no-pager"]
     assert (state / "cursor").read_text(encoding="utf-8").strip() == "after"
+
+
+@pytest.mark.parametrize("script", sorted(p.name for p in AGENT.glob("*.sh")))
+def test_agent_script_ps_columns_one_per_option(script):
+    """procps-ng 3.3.10 (CentOS 7) reads "-o pid=,ppid=,args=" as one column: pid with the header
+    ",ppid=,args=". The helpers then saw no process at all (no crond, php-fpm or supervisord there).
+    Each column with an empty header needs its own -o."""
+    src = (AGENT / script).read_text(encoding="utf-8")
+    bad = re.findall(r"-o +[a-z_]+=,[a-z_]", src)
+    assert not bad, f"{script}: {bad}"

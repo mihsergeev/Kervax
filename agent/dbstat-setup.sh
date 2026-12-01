@@ -79,7 +79,7 @@
 # 0.18: estimate Qdrant snapshot space from its storage directory, before any snapshot exists.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.19  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.20  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -1257,7 +1257,7 @@ fi
 HOSTMNT=$(readlink /proc/1/ns/mnt)
 HOSTENG=""
 SEEN=""
-PROCS=$(ps -e -o pid=,ppid=,comm= 2>/dev/null)
+PROCS=$(ps -e -o pid= -o ppid= -o comm= 2>/dev/null)
 # pids of the given process names whose parent has another name: a postmaster, not its hundreds of backends
 roots() { # name...
   printf '%s\n' "$PROCS" | awk -v names=" $* " '{ c[$1] = $3; p[$1] = $2; n[NR] = $1 }

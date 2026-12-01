@@ -79,7 +79,7 @@
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -832,7 +832,7 @@ declare -A DBSEEN DBPID
 [ -r "$DBCACHE" ] && while IFS=$'\t' read -r t k line; do [ "$t" = P ] && DBPID[$k]=$line; done < "$DBCACHE"
 # one ps for all: a node with forty PostgreSQL has five hundred backends, and a few commands per
 # process took eight seconds
-for P in $(ps -e -o pid=,ppid=,comm= 2>/dev/null | awk '{ c[$1] = $3; pp[$1] = $2 }
+for P in $(ps -e -o pid= -o ppid= -o comm= 2>/dev/null | awk '{ c[$1] = $3; pp[$1] = $2 }
              END { for (p in c) if (c[p] ~ /^(postgres|postmaster|mysqld|mariadbd)$/ && c[pp[p]] !~ /^(postgres|postmaster)$/) print p }'); do
   case "$(cat "/proc/$P/comm" 2>/dev/null)" in
     postgres|postmaster) ENG=pg ;;

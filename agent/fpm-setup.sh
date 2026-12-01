@@ -28,7 +28,7 @@
 # is skipped fail-closed; host FPM and container stderr logs keep working.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.4 # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.5 # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without php-fpm it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -61,7 +61,7 @@ exec 9>/run/kervax-fpm.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
 
-MASTERS=$(ps -e -o pid=,args= 2>/dev/null | awk '{ a = $0; sub(/^ *[0-9]+ /, "", a) } a ~ /^php-fpm[0-9.]*: master process/ { print $1 }')
+MASTERS=$(ps -e -o pid= -o args= 2>/dev/null | awk '{ a = $0; sub(/^ *[0-9]+ /, "", a) } a ~ /^php-fpm[0-9.]*: master process/ { print $1 }')
 if [ -z "$MASTERS" ]; then
   mkdir -p "${OUT%/*}"
   printf '{"v":1,"ts":%s,"pools":[],"skipped":[]}\n' "$NOW" > "$OUT.tmp.$$" && chmod 0644 "$OUT.tmp.$$" && mv -f "$OUT.tmp.$$" "$OUT"
@@ -367,7 +367,7 @@ tzoff_of() {
 
 # -- each master: where, config, pools. Rows: "P master where pool listen pm max slow term status"
 # and "L master logfile how where"; children per pool from ps --
-ps -e -o pid=,ppid=,args= 2>/dev/null | awk '{ a = $0; sub(/^ *[0-9]+ +[0-9]+ /, "", a) }
+ps -e -o pid= -o ppid= -o args= 2>/dev/null | awk '{ a = $0; sub(/^ *[0-9]+ +[0-9]+ /, "", a) }
   a ~ /^php-fpm[0-9.]*: pool / { sub(/^php-fpm[0-9.]*: pool /, "", a); sub(/ .*/, "", a); print $2 "\t" a }' \
   | sort | uniq -c | awk '{ print $2 "\t" $3 "\t" $1 }' > "$TMPD/kids"
 : > "$TMPD/pools"
