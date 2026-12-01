@@ -149,11 +149,11 @@ def test_job_hold_counts_only_observed_time():
         pend, ripe = collector.kube_job_hold(pend, ["a"], t.isoformat(), t + timedelta(minutes=1), False)
         t += timedelta(minutes=1)
         assert ripe == []
-    # тиков не было 5 минут (сборщик стоял): тоже не в счет
+    # тиков не было 5 минут (сборщик стоял): в счет только report_progress.MAX_SAME_SECONDS
     pend, ripe = collector.kube_job_hold(pend, ["a"], t.isoformat(), t + timedelta(minutes=5), True)
     t += timedelta(minutes=5)
-    assert (t - datetime.fromisoformat(pend["a"])).total_seconds() == 300 and ripe == []
-    for _ in range(9):
+    assert (t - datetime.fromisoformat(pend["a"])).total_seconds() == 420 and ripe == []
+    for _ in range(7):
         pend, ripe = collector.kube_job_hold(pend, ["a"], t.isoformat(), t + timedelta(minutes=1), True)
         t += timedelta(minutes=1)
     assert ripe == []
@@ -161,6 +161,20 @@ def test_job_hold_counts_only_observed_time():
     assert ripe == ["a"] and pend["b"] == (t + timedelta(minutes=1)).isoformat()
     # пропавший из отчета уходит
     assert collector.kube_job_hold(pend, ["b"], t.isoformat(), t, True)[0] == {"b": pend["b"]}
+
+
+def test_job_hold_ripens_on_slow_panel():
+    """Тики реже report_progress.MAX_SAME_SECONDS (тяжелая панель): каждый засчитывается частично,
+    но Job дозревает, а не ждет вечно."""
+    step = timedelta(seconds=150)
+    t = NOW
+    pend, ripe = collector.kube_job_hold(None, ["a"], None, t, True)
+    for n in range(1, 20):
+        pend, ripe = collector.kube_job_hold(pend, ["a"], t.isoformat(), t + step, True)
+        t += step
+        if ripe:
+            break
+    assert ripe == ["a"] and n * 120 >= _HOLD > (n - 1) * 120
 
 
 async def test_failed_job_event(tmp_path, monkeypatch):
@@ -286,16 +300,67 @@ async def test_report_gap_does_not_count_toward_hold(tmp_path, monkeypatch):
     assert at > first + timedelta(seconds=_HOLD)
     assert not _jobs(sent)
     assert list((await _state(factory))["kube_jobs_pending"]) == [_key(job)]
-    # снова на связи: первый отчет после перерыва - начало нового наблюдения, дальше копится
-    # оставшееся. Последний отчет перед перерывом считался текущим еще 2 минуты (offline_after_seconds
-    # и report_progress.MAX_SAME_SECONDS): в счет 5 + 2 минуты, а не все 15
+    # снова на связи, дальше копится оставшееся. Последний отчет перед перерывом считался текущим
+    # еще 2 минуты (offline_after_seconds и report_progress.MAX_SAME_SECONDS), и тик с первым отчетом
+    # после перерыва засчитывает минуту до себя: в счет 5 + 2 + 1 минуты, а не все 15. Разрыв
+    # report_progress здесь не помогает: на панели с тиками реже 2 минут он стоит на каждом тике
     back = at
-    while at < back + timedelta(seconds=_HOLD - 300 - 120):
+    while at < back + timedelta(seconds=_HOLD - 300 - 120 - 60):
         await _tick(factory, cfg, at, _rep(at, now, [job]))
         at += timedelta(minutes=1)
     assert not _jobs(sent)
     await _tick(factory, cfg, at, _rep(at, now, [job]))
     assert len(_jobs(sent)) == 1
+    await engine.dispose()
+
+
+async def test_kind_snooze_freezes_hold(tmp_path, monkeypatch):
+    """Вид заглушили посреди выдержки: ждущий Job не теряется, время снуза не засчитано, после
+    снятия Job добирает остаток и алертит."""
+    now = datetime.now(timezone.utc)
+    engine, factory, sent, cfg = await _cluster(tmp_path, monkeypatch, now)
+    await _tick(factory, cfg, now, _rep(now, now))
+    job = _job("db-migrate", now.timestamp())
+    first = now + timedelta(minutes=1)
+    at = first
+    for _ in range(6):  # 5 минут выдержки
+        await _tick(factory, cfg, at, _rep(at, now, [job]))
+        at += timedelta(minutes=1)
+    for _ in range(20):  # вид заглушен
+        await _tick(factory, cfg, at, _rep(at, now, [job]), alert_mutes=["kube_job"])
+        at += timedelta(minutes=1)
+    assert not _jobs(sent)
+    assert list((await _state(factory))["kube_jobs_pending"]) == [_key(job)]
+    back = at
+    while at < back + timedelta(seconds=_HOLD - 360):
+        await _tick(factory, cfg, at, _rep(at, now, [job]), alert_mutes=[])
+        at += timedelta(minutes=1)
+    assert not _jobs(sent)
+    for _ in range(2):
+        await _tick(factory, cfg, at, _rep(at, now, [job]), alert_mutes=[])
+        at += timedelta(minutes=1)
+    assert len(_jobs(sent)) == 1
+    await engine.dispose()
+
+
+async def test_job_logs_asked_for_every_waiting_job(tmp_path, monkeypatch):
+    """Три Job упали разом: лог спрашивается у каждого, а не только у первых двух, пока они ждут
+    выдержку (к ее концу пода может уже не быть)."""
+    from app.models import KubeCommand
+
+    now = datetime.now(timezone.utc)
+    engine, factory, sent, cfg = await _cluster(tmp_path, monkeypatch, now)
+    await _tick(factory, cfg, now, _rep(now, now))
+    names = ("db-migrate", "backup-check", "seed-data")
+    jobs = [_job(n, now.timestamp()) for n in names]
+    pods = [{"ns": _NS, "name": f"{n}-x7k2p", "owner": "Job", "phase": "Failed", "reason": "Error"} for n in names]
+    at = now
+    for _ in range(3):
+        at += timedelta(minutes=1)
+        await _tick(factory, cfg, at, _rep(at, now, jobs, pods))
+    async with factory() as s:
+        asked = sorted(c.name for c in (await s.execute(select(KubeCommand))).scalars())
+    assert asked == sorted(f"{n}-x7k2p" for n in names)
     await engine.dispose()
 
 

@@ -126,6 +126,12 @@ def ask(sid: int, rep: dict, job: dict, now_ts: float) -> tuple[str, str] | None
     return str(job.get("ns")), r["pod"]
 
 
+def requested(sid: int, job: dict) -> bool:
+    """Лог этого Job уже спрошен или его не будет (пода нет)."""
+    r = _reqs.get((sid, job_key(job)))
+    return bool(r and (r["asked"] or r["done"]))
+
+
 def asked(sid: int, job: dict, cmd_id: int) -> None:
     _reqs[(sid, job_key(job))]["cmd"] = cmd_id
 

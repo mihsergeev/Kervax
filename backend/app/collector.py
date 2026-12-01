@@ -4568,13 +4568,14 @@ def kube_job_hold(pending: dict | None, keys: list[str], tick: object, now: date
                   observed: bool) -> tuple[dict[str, str], list[str]]:
     """Выдержка упавших Job: ({ключ: начало выдержки}, дозревшие ключи). pending - alert_state
     "kube_jobs_pending", keys - новые упавшие, которым положен алерт: остальные из pending уходят.
-    tick - прошлый учтенный тик ("kube_jobs_tick"), observed - этот тик видит свежий отчет без
-    разрыва. Время без наблюдения (нода молчит, отчет несвежий, тиков не было дольше
-    report_progress.MAX_SAME_SECONDS) выдержку не засчитывает и не сбрасывает: начало сдвигается
-    на него вперед."""
+    tick - прошлый учтенный тик ("kube_jobs_tick"), observed - этот тик видит свежий отчет при
+    включенном правиле. Время без наблюдения (нода молчит, отчет несвежий, вид заглушен) выдержку не
+    засчитывает и не сбрасывает: начало сдвигается на него вперед. Тиков не было дольше
+    report_progress.MAX_SAME_SECONDS (перезапуск, тяжелый тик) - засчитывается не больше него: на
+    медленной панели каждый тик дольше, и сдвиг на весь промежуток не дал бы Job дозреть никогда."""
     last = _parse_iso(tick)
-    gap = (now - last).total_seconds() if last is not None else 0.0
-    shift = gap if gap > 0 and (not observed or gap > report_progress.MAX_SAME_SECONDS) else 0.0
+    gap = max((now - last).total_seconds(), 0.0) if last is not None else 0.0
+    shift = gap if not observed else max(gap - report_progress.MAX_SAME_SECONDS, 0.0)
     out: dict[str, str] = {}
     for k in keys:
         at = _parse_iso((pending or {}).get(k))
@@ -9170,12 +9171,13 @@ async def _evaluate_servers_serial(
                 was = st.get("kube_jobs_pending") or {}
                 # Job, упавший на прогреве после включения (база еще не встала), - загрузка: кроны
                 # запустятся снова, а падающий и дальше даст свой алерт. Ждавший выдержку до
-                # прогрева ждет дальше: перерыв в отчетах выдержку не сбрасывает
-                hold = [j for j in jobs if j_on and job_logs.job_key(j) not in set(seen) and job_item(j) not in jm
-                        and (not j_after or _int(j.get("ts")) > j_after) and (not warm or job_logs.job_key(j) in was)]
+                # прогрева, снуза вида или выключения правила ждет дальше: это время не засчитывается
+                hold = [j for j in jobs if job_logs.job_key(j) not in set(seen) and job_item(j) not in jm
+                        and (not j_after or _int(j.get("ts")) > j_after)
+                        and (job_logs.job_key(j) in was or (j_on and not warm))]
                 if hold:
                     pend, ripe = kube_job_hold(was, [job_logs.job_key(j) for j in hold], st.get("kube_jobs_tick"),
-                                               now, talking and report_fresh and not report_epoch)
+                                               now, bool(j_on) and talking and report_fresh)
                     ripe_jobs = [j for j in hold if job_logs.job_key(j) in ripe]
                     # хвост лога пода просит стадия "логи упавших Job" (с первой встречи: к концу
                     # выдержки пода может уже не быть); пока агент не ответил (до job_logs._WAIT),
@@ -10215,7 +10217,10 @@ async def request_job_logs(session_factory: async_sessionmaker[AsyncSession], no
             snoozed = _parse_iso((s.alert_snoozes or {}).get("kube_job") or "")
             if snoozed is not None and snoozed > now:
                 continue
-            fresh = [j for j in kube_failed_jobs(rep) if job_logs.job_key(j) not in set(seen)]
+            # уже спрошенные пропускаем: Job на выдержке висит непросмотренным 15 минут, и первые
+            # места заняли бы одни и те же, а лог следующих пришел бы, когда пода уже нет
+            fresh = [j for j in kube_failed_jobs(rep) if job_logs.job_key(j) not in set(seen)
+                     and not job_logs.requested(s.id, j)]
             for j in fresh[:job_logs._JOBS]:
                 pod = job_logs.ask(s.id, rep, j, now_ts)
                 if pod is None:
