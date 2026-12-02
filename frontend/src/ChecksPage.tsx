@@ -19,7 +19,7 @@ import { EXPIRY_WARN_DAYS, expiryText, expiryTone } from './checkUtils'
 import { ExpirySnoozePick, expEntry, expHidden, expSnoozeText, expSnoozeTip, type ExpKind } from './ExpirySnooze'
 import { useUrlCard } from './deeplink'
 import { AdoptSitesModal } from './AdoptSitesModal'
-import { domainSuggestionsEnabled, newDiscoveredDomains, setDomainSuggestionsEnabled } from './domainDiscovery'
+import { newDiscoveredDomains, useDomainSuggestionsEnabled } from './domainDiscovery'
 import { AddMonitor } from './AddMonitor'
 import { StatusBar } from './charts/StatusBar'
 import { ImportModal } from './ImportModal'
@@ -78,7 +78,7 @@ const warnBadge = expiryTone
 export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onConsumed }: Props) {
   const { t } = useI18n()
   const { isViewer, username } = useAuth()
-  const [homeSuggestions, setHomeSuggestions] = useState(() => domainSuggestionsEnabled(username))
+  const [homeSuggestions, setHomeSuggestions] = useDomainSuggestionsEnabled(username)
   const [ov, setOv] = useState<ChecksOverview | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [moveErr, setMoveErr] = useState<string | null>(null)
@@ -681,10 +681,7 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
       )}
 
       {!isViewer && !homeSuggestions && (
-        <button className="ghost small" onClick={() => {
-          setDomainSuggestionsEnabled(username, true)
-          setHomeSuggestions(true)
-        }}>
+        <button className="ghost small" onClick={() => setHomeSuggestions(true)}>
           {t('Показывать новые домены на главной')}
         </button>
       )}

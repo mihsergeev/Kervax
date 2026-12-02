@@ -33,8 +33,9 @@ import { ProblemModal } from './ProblemModal'
 import { PanelErrorsModal } from './PanelErrorsModal'
 import { clearClientLog, setUiSection } from './errorLog'
 import { Toasts } from './toast'
+import { homeViewKey, readHomeView, saveHomeView, type HomeView } from './homeView'
+import { UiSettingsModal, type PanelWidth, type Theme } from './UiSettingsModal'
 
-type PanelWidth = 'narrow' | 'medium' | 'wide'
 const widthKey = (owner: string) => `kervax_panel_width:${owner}`
 const parseWidth = (value: string | null): PanelWidth =>
   value === 'narrow' || value === 'wide' ? value : 'medium'
@@ -48,6 +49,7 @@ function readPanelWidth(owner: string): PanelWidth {
 }
 
 type Modal =
+  | 'ui'
   | 'account'
   | 'about'
   | 'alerts'
@@ -284,10 +286,16 @@ export default function App() {
     return () => { active = false; window.clearInterval(id) }
   }, [authed, role, userId, modal])
   const [panelWidth, setPanelWidth] = useState<PanelWidth>('medium')
+  // вид главной (командный центр, карта парка, инбокс) - как ширина, на владельца учетки
+  const [homeView, setHomeView] = useState<HomeView>('command')
   const widthOwner = imp?.by ?? username
-  const [theme, setThemeState] = useState<'dark' | 'light'>(
-    () => (localStorage.getItem('kervax_theme') as 'dark' | 'light') || 'dark',
-  )
+  const [theme, setThemeState] = useState<Theme>(() => {
+    try {
+      return localStorage.getItem('kervax_theme') === 'light' ? 'light' : 'dark'
+    } catch {
+      return 'dark'
+    }
+  })
 
 
   // Вернуться к себе: токен админа на место и страница заново - в памяти страниц не должно
@@ -316,6 +324,7 @@ export default function App() {
         setLogsOpen(!!u.can_read_logs)
         setSections(u.sections ?? [])
         setPanelWidth(readPanelWidth(u.impersonator || u.username))
+        setHomeView(readHomeView(u.impersonator || u.username))
         setUsername(u.username)
         setUserId(u.id)
         setImp(
@@ -407,17 +416,17 @@ export default function App() {
   useEffect(() => {
     if (!authed || !widthOwner) return
     const key = widthKey(widthOwner)
+    const viewKey = homeViewKey(widthOwner)
     const syncWidth = (event: StorageEvent) => {
-      if (event.storageArea === localStorage && (event.key === key || event.key === null)) {
-        setPanelWidth(readPanelWidth(widthOwner))
-      }
+      if (event.storageArea !== localStorage) return
+      if (event.key === key || event.key === null) setPanelWidth(readPanelWidth(widthOwner))
+      if (event.key === viewKey || event.key === null) setHomeView(readHomeView(widthOwner))
     }
     window.addEventListener('storage', syncWidth)
     return () => window.removeEventListener('storage', syncWidth)
   }, [authed, widthOwner])
 
-  const changeWidth = (value: string) => {
-    const next = parseWidth(value)
+  const changeWidth = (next: PanelWidth) => {
     setPanelWidth(next)
     try {
       localStorage.setItem(widthKey(widthOwner), next)
@@ -426,13 +435,23 @@ export default function App() {
     }
   }
 
-  const toggleTheme = () => {
-    const next = theme === 'dark' ? 'light' : 'dark'
+  const changeHomeView = (next: HomeView) => {
+    setHomeView(next)
+    // без хранилища выбор живет до перезагрузки вкладки
+    saveHomeView(widthOwner, next)
+  }
+
+  const applyTheme = (next: Theme) => {
     setThemeState(next)
-    localStorage.setItem('kervax_theme', next)
+    try {
+      localStorage.setItem('kervax_theme', next)
+    } catch {
+      // Without storage the theme lasts until the page is reloaded.
+    }
     if (next === 'light') document.documentElement.setAttribute('data-theme', 'light')
     else document.documentElement.removeAttribute('data-theme')
   }
+  const toggleTheme = () => applyTheme(theme === 'dark' ? 'light' : 'dark')
 
   // editor правит объекты, но учётки и настройки панели остаются за админом
   return (
@@ -578,14 +597,15 @@ export default function App() {
                   onClick={() => setMenuOpen(false)}
                 />
                 <div className="menu-pop menu-pop-right">
-                  <label className="menu-width">
-                    {t('Ширина панели')}
-                    <select value={panelWidth} onChange={(event) => changeWidth(event.target.value)}>
-                      <option value="narrow">{t('Узкая')}</option>
-                      <option value="medium">{t('Средняя')}</option>
-                      <option value="wide">{t('Широкая')}</option>
-                    </select>
-                  </label>
+                  <button
+                    className="menu-item"
+                    onClick={() => {
+                      setModal('ui')
+                      setMenuOpen(false)
+                    }}
+                  >
+                    {t('Настройки интерфейса')}
+                  </button>
                   <div className="menu-divider" />
                   {role === 'viewer' && (
                     <>
@@ -760,7 +780,7 @@ export default function App() {
         )}
         <ErrorBoundary resetKey={section} onReport={() => setModal('problem')}>
         {section === 'home' ? (
-          <HomePage onNavigate={setSection} onOpen={openTarget} onUnauthorized={logout} />
+          <HomePage view={homeView} onNavigate={setSection} onOpen={openTarget} onUnauthorized={logout} />
         ) : section === 'sites' ? (
           <ChecksPage
             onUnauthorized={logout}
@@ -838,6 +858,17 @@ export default function App() {
         <LoginPage onLogin={loadMe} branding={branding} />
       )}
 
+      {modal === 'ui' && (
+        <UiSettingsModal
+          onClose={() => setModal(null)}
+          homeView={homeView}
+          onHomeView={changeHomeView}
+          panelWidth={panelWidth}
+          onWidth={changeWidth}
+          theme={theme}
+          onTheme={applyTheme}
+        />
+      )}
       {modal === 'account' && <AccountModal onClose={() => setModal(null)} onUnauthorized={logout} />}
       {modal === 'about' && (
         <AboutModal onClose={() => setModal(null)} onBrandingChanged={applyBranding} />

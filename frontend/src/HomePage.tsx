@@ -36,12 +36,15 @@ import { CountryFlag } from './CountryFlag'
 import { ActGroup } from './ActGroup'
 import { HomeIssueMember } from './HomeIssueMember'
 import { grpLabel, grpMuteTip } from './homeGroups'
-import { HomeIssueQueue, type QueueIssue, type QueueRow, type QueueSeverity } from './HomeIssueQueue'
-import { HomeDomainSuggestions } from './HomeDomainSuggestions'
+import { HomeDomainSuggestions, useDomainSuggestions } from './HomeDomainSuggestions'
+import type { BulkMute, HomeArea, HomeBlock, HomeFailure, HomeModel, HomeView, MapObject, MuteTarget, QueueIssue, QueueRow } from './homeView'
+import { bulkPlan, byServer } from './homeView'
+import { HomeCommand } from './HomeCommand'
+import { HomeMap } from './HomeMap'
+import { HomeInbox } from './HomeInbox'
 import { backupProblems, dockerProblems, type ProbItem } from './sectionIssues'
 import { AgentUpdRow, HelperUpdRow, UpdateAllButton, agentBehind, rolloutHosts as fleetHosts, useFleetRollout } from './FleetUpdate'
 
-const ATTENTION_LIMIT = 15
 const QUEUE_PREVIEW_LIMIT = 110
 const SIGNAL_PREVIEW_LIMIT = 82
 
@@ -138,14 +141,6 @@ function useOverviewSource<T>(request: () => Promise<T>, onUnauthorized: () => v
   return { ...state, refresh, replace }
 }
 
-function HomeDisclosure({ title, count, children }: { title: string; count: number; children: ReactNode }) {
-  return (
-    <details className="home-disclosure">
-      <summary><span>{title}</span><span className="net-n">{count}</span></summary>
-      <div className="home-disclosure-body">{children}</div>
-    </details>
-  )
-}
 // иконка проблемы по ее виду - чтобы список читался, не вчитываясь
 const ISSUE_ICON: Record<string, string> = {
   offline: '🔥', cpu: '🧮', mem: '🧠', disk: '🗄', temp: '🌡', throttle: '🥵', cpu_cap: '🔌', conntrack: '🔗',
@@ -287,13 +282,7 @@ function MuteHint({
     }
   }
   return (
-    <div className="chart-card net-card net-card-wide home-block home-attention-mute">
-      <div className="net-head">
-        <div className="chart-cap net-cap">
-          {t('Алерты не придут')}
-          <span className="net-n net-n-warn">{items.length}</span>
-        </div>
-      </div>
+    <>
       <div className="muted small home-attention-note">
         {t('По этим объектам не сработает ни один алерт: они не попадают ни в одну область действия правил. Метрики собираются и графики рисуются — но когда что-то сломается, не придёт ничего.')}
         {fixable.length > 0 &&
@@ -301,7 +290,7 @@ function MuteHint({
             t('Кнопка дописывает объект в область всех включённых правил: уведомления по нему пойдут туда же, куда по остальным.')}
       </div>
       <div className="home-attention-list">
-        {items.slice(0, ATTENTION_LIMIT).map((m) => (
+        {items.map((m) => (
           <div key={`${m.kind}-${m.id}`} className="home-attention-row">
             <span className="lk-dot lk-dot-warn" />
             <span className="home-attention-ico">{m.kind === 'server' ? '🖥' : '🌐'}</span>
@@ -329,11 +318,6 @@ function MuteHint({
             </button>
           </div>
         ))}
-        {items.length > ATTENTION_LIMIT && (
-          <div className="muted small home-attention-more">
-            {t('…и ещё {n}', { n: items.length - ATTENTION_LIMIT })}
-          </div>
-        )}
       </div>
       {fixable.length > 1 && (
         <button className="ghost" disabled={busy} onClick={() => fix(fixable)}>
@@ -341,7 +325,7 @@ function MuteHint({
         </button>
       )}
       {err && <div className="muted small">{err}</div>}
-    </div>
+    </>
   )
 }
 
@@ -576,6 +560,7 @@ function wideMutes(s: Server, t: T, now = Date.now()): WideMute[] {
 }
 
 type Props = {
+  view: HomeView
   onNavigate: (s: Section) => void
   onOpen: (s: Section, id?: number, srv?: boolean, sec?: string) => void
   onUnauthorized: () => void
@@ -663,7 +648,7 @@ function RetirePortButton({ id, port, since, onDone, onUnauthorized }: {
   </span>
 }
 
-export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
+export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   const { lang, t } = useI18n()
   // Главная — витрина всех разделов, поэтому она обязана уважать нарезку доступа:
   // иначе учётка без «Бэкапов» видит на ней и карточку бэкапов, и пункты, ведущие
@@ -687,22 +672,20 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
   const [relProblem, setRelProblem] = useState('')
   const [probeHints, setProbeHints] = useState<LocalProbeSuggestion[]>([])
   const [mutes, setMutes] = useState<MuteWarning[]>([])
-  const [queueSeverity, setQueueSeverity] = useState<QueueSeverity>('all')
-  const [queueArea, setQueueArea] = useState<TallyTile | null>(null)
-  const queueHeading = useRef<HTMLHeadingElement>(null)
-  const focusQueueHeading = useCallback(() => queueHeading.current?.focus(), [])
   // идет заглушка одиночной строки
   const [actBusy, setActBusy] = useState(false)
   // группы "Требует действий", где идет заглушка: здесь, а не в ActGroup - карточку пересоздает смена выбора
   const [grpBusy, setGrpBusy] = useState<ReadonlySet<string>>(() => new Set())
-  // Строки очереди, которые пользователь сам убрал действием из карточки (заглушил, отметил известной, отложил).
-  // Их исчезновение на ближайших опросах ожидаемо: очередь просто переходит к следующей, без плашки "решена".
+  // Строки, которые пользователь сам убрал действием (заглушил, отметил известной, отложил). Их исчезновение
+  // на ближайших опросах ожидаемо: подробности просто закрываются, без плашки "решена".
   const doneRows = useRef(new Map<string, number>())
   const markDone = useCallback((ids: string[]) => {
     for (const id of ids) doneRows.current.set(id, Date.now())
   }, [])
   const expectedGone = useCallback((ids: string[]) =>
     ids.some((id) => Date.now() - (doneRows.current.get(id) ?? -Infinity) < 60_000), [])
+  // новые домены с серверов: предложение добавить мониторы, учетке только для просмотра не нужно
+  const domains = useDomainSuggestions(username, !isViewer && showSites)
 
   useEffect(() => {
     getAgentRelease()
@@ -727,13 +710,21 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
     else setMutes([])
   }, [refreshSites, refreshServers, showSites, showServerData, isAdmin])
   const rechecks = useAlertRechecks(load)
+  // почему свежую проверку сейчас не запросить (агент старый, сервер молчит, вид без проверки)
+  const recheckBlocked = (refs: RecheckRef[]): Record<string, string> => Object.fromEntries(refs.flatMap((r) => {
+    const reason = recheckUnavailable(r, (servers ?? []).find((s) => s.id === r.object_id),
+      !!ov?.checks.find((c) => c.id === r.object_id)?.probe_local)
+    return reason ? [[recheckKey(r), reason]] : []
+  }))
+  // проверки, которые реально можно запросить: по ним массовая перепроверка и клавиша r
+  const eligible = (refs: RecheckRef[]): RecheckRef[] => {
+    if (isViewer || !refs.length) return []
+    const blocked = recheckBlocked(refs)
+    return refs.filter((r) => !blocked[recheckKey(r)])
+  }
   const recheckAction = (refs: RecheckRef[]) => {
     if (isViewer || !refs.length) return null
-    const blocked = Object.fromEntries(refs.flatMap((r) => {
-      const reason = recheckUnavailable(r, (servers ?? []).find((s) => s.id === r.object_id),
-        !!ov?.checks.find((c) => c.id === r.object_id)?.probe_local)
-      return reason ? [[recheckKey(r), reason]] : []
-    }))
+    const blocked = recheckBlocked(refs)
     if (refs.every((ref) => blocked[recheckKey(ref)])) return null
     return <RecheckButton refs={refs} jobs={rechecks.jobs} run={rechecks.run} blocked={blocked} />
   }
@@ -763,9 +754,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
   const [mutePick, setMutePick] = useState<string | null>(null)
   // сроки сайтов: у какой строки открыт выбор "напомнить за"
   const [warnPick, setWarnPick] = useState<string | null>(null)
-  // блок "заглушено на время": раскрыт ли и какой ключ сейчас снимается ('*' - все, где тихо); то же
-  // у блока "заглушка кончилась"
-  const [wideOpen, setWideOpen] = useState(false)
+  // какой ключ блока "заглушено на время" сейчас снимается ('*' - все, где тихо); то же у блока "заглушка кончилась"
   const [wideBusy, setWideBusy] = useState('')
   const oomMuteText = (k: string) =>
     k.startsWith(OOM_MUTE) ? t('не алертить об OOM из-за {n}', { n: oomCulpritLabel(k.slice(OOM_MUTE.length), t, true) }) : null
@@ -831,20 +820,22 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
   const backupServers = srvList.filter((s) => s.last_report?.backup_server?.present)
   const backupProbs = backupProblems(srvList, t)
 
-  // Строки ведут в раздел, где можно разобраться с проблемой.
+  // Строки ведут в раздел, где можно разобраться с проблемой. obj - плитка карты парка, которую красит
+  // строка: проблемы Docker, Kubernetes и бэкапов - их сервер
   type Broken = {
     key: string; id: number; name: string; cc?: string; tone: 't-down' | 't-degraded'; text: string
     kind: string; section: Section; srv?: boolean; sec?: string; mute?: string; since?: string | null
     note?: string
     listenPort?: number
     markable?: boolean // можно отметить известной: вид, который панель сейчас видит у сервера
+    obj?: string
   }
   const fromProbs = (items: ProbItem[], section: Section): Broken[] =>
     canSee(section)
       ? items.map((p) => ({
           key: p.key, id: p.id ?? 0, name: p.name ?? '', cc: p.cc, tone: p.down ? 't-down' : 't-degraded',
           text: p.name && p.text.startsWith(p.name + ': ') ? p.text.slice(p.name.length + 2) : p.text,
-          kind: section, section, srv: p.srv, sec: p.sec, since: p.since,
+          kind: section, section, srv: p.srv, sec: p.sec, since: p.since, obj: p.id != null ? `srv:${p.id}` : undefined,
         }))
       : []
   // сервер молчит вместе со шлюзом, за которым стоит: причина в строке, свой алерт он ждет
@@ -871,7 +862,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           text: parent ? `${i.text} · ⛓ ${t('за {srv}, он тоже молчит', { srv: parent })}` : i.text,
           kind: i.kind ?? 'server', section: i.section ?? 'servers', srv: i.srv ?? true,
           sec: i.sec, mute: i.mute, since: i.since, note: s.note, listenPort: i.listenPort,
-          markable: !!i.kind && i.kind !== 'offline' && !!s.alert_since?.[i.kind],
+          markable: !!i.kind && i.kind !== 'offline' && !!s.alert_since?.[i.kind], obj: `srv:${s.id}`,
         }
       }).filter((i) => canSee(i.section))
     }),
@@ -887,7 +878,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           .map((c): Broken => ({
             key: `tm-${c.id}`, id: c.id, name: c.name, tone: c.tamper!.level === 'hack' ? 't-down' : 't-degraded',
             text: c.tamper!.summary, kind: 'tamper', section: 'sites', srv: false, sec: 'tamper',
-            since: c.tamper!.since,
+            since: c.tamper!.since, obj: `site:${c.id}`,
           }))
       : []),
   ].sort((a, b) => (a.tone === b.tone ? a.name.localeCompare(b.name) : a.tone === 't-down' ? -1 : 1))
@@ -952,13 +943,14 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
   // У нескольких строк одного сервера может быть общий ключ заглушки, например disk_health.
   const brokenRef = (it: Broken): RecheckRef =>
     ({ object_type: it.section === 'sites' ? 'check' : 'server', object_id: it.id, kind: it.kind })
+  const pickerKey = (it: Broken) => JSON.stringify([it.key, it.mute])
   const brokenActions = (it: Broken) => {
     if (isViewer) return null
     const recheck = recheckAction([brokenRef(it)])
     if (!recheck && !it.markable && !it.mute && !(it.listenPort && it.since)) return null
     const pinLabel = t('Известная проблема: алерт молчит, пока не станет хуже')
     const muteLabel = it.mute ? oomMuteText(it.mute) ?? t('Не алертить') : ''
-    const pickerKey = JSON.stringify([it.key, it.mute])
+    const picker = pickerKey(it)
     return <>
       {!!it.listenPort && it.since && (
         <RetirePortButton id={it.id} port={it.listenPort} since={it.since} onUnauthorized={onUnauthorized}
@@ -976,15 +968,16 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           <span aria-hidden="true">📌 </span>{t('Отметить как известную')}
         </button>
       )}
-      {it.mute && mutePick === pickerKey && (
-        <span className="home-mute-pick">
+      {it.mute && mutePick === picker && (
+        <span className="home-mute-pick" role="group" aria-label={t('не алертить:')}>
           <span className="muted">{oomMuteText(it.mute) ? `${oomMuteText(it.mute)}:` : t('не алертить:')}</span>
           {[
             { h: 1, l: t('1 час') },
             { h: 24, l: t('1 день') },
             { h: 24 * 7, l: t('1 неделя') },
             { h: -1, l: t('постоянно') },
-          ].map(({ h, l }) => (
+            // ключ без снуза на время понимает только "постоянно" (выбор открыли клавишей m в инбоксе)
+          ].filter(({ h }) => h < 0 || snoozable(it.mute!)).map(({ h, l }) => (
             <button type="button" key={h} className="home-mute-opt" onClick={() => muteFor(it.id, it.mute!, h, `broken-${it.key}`)}>
               {l}
             </button>
@@ -992,10 +985,10 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           <button type="button" className="home-mute-opt muted" aria-label={t('Закрыть')} onClick={() => setMutePick(null)}>✕</button>
         </span>
       )}
-      {it.mute && mutePick !== pickerKey && (
+      {it.mute && mutePick !== picker && (
         <button type="button" className="ghost small"
           onClick={() => {
-            if (snoozable(it.mute!)) setMutePick(pickerKey)
+            if (snoozable(it.mute!)) setMutePick(picker)
             else quickMute(it.id, [it.mute!], `broken-${it.key}`)
           }}>
           <span aria-hidden="true">🔕 </span>{muteLabel}
@@ -1027,6 +1020,10 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
     const text = name && it.text.startsWith(namePrefix) ? it.text.slice(namePrefix.length) : it.text
     return { name, text, preview: queuePreview(text) }
   }
+  const muteAct = (it: ActItem) => {
+    setActBusy(true)
+    muteActs([it], true).finally(() => setActBusy(false))
+  }
   const actActions = (it: ActItem, useLabel = false) => {
     if (isViewer) return null
     const tip = it.grp ? grpMuteTip(it.grp, t) : ''
@@ -1034,10 +1031,7 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
       {recheckAction(actRef(it))}
       {it.mute && it.grp && (
         <button type="button" className={useLabel ? 'ghost small' : 'quick-mute'} title={tip} aria-label={tip} disabled={actBusy}
-          onClick={() => {
-            setActBusy(true)
-            muteActs([it], true).finally(() => setActBusy(false))
-          }}>
+          onClick={() => muteAct(it)}>
           <span aria-hidden="true">🔕</span>{useLabel && ` ${t('Не алертить')}`}
         </button>
       )}
@@ -1167,12 +1161,27 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
     sites: t('Сайты'), servers: t('Серверы'), services: t('Сервисы'),
     docker: 'Docker', kuber: 'Kubernetes', backups: t('Бэкапы'),
   }
-  const queueRow = (key: string, section: Section, critical: boolean, issue: QueueIssue, members?: QueueRow['members']): QueueRow =>
-    ({ ...issue, key, area: tallyTile(section), critical, sectionLabel: sectionLabels[section] ?? section, members })
+  type RowExtra = Pick<QueueRow, 'objects' | 'recheck' | 'mutes'>
+    & Partial<Pick<QueueRow, 'members' | 'ids' | 'muteKey' | 'mutePicker' | 'markKnown'>>
+  const queueRow = (key: string, section: Section, critical: boolean, issue: QueueIssue, extra: RowExtra): QueueRow =>
+    ({ ...issue, key, area: tallyTile(section), critical, sectionLabel: sectionLabels[section] ?? section, ...extra })
+  // ключи заглушки строк для массовых действий; учетка только для просмотра не глушит ничего
+  const brokenMute = (it: Broken): MuteTarget[] =>
+    !isViewer && it.mute ? [{ server: it.id, key: it.mute, mode: 'alert', snooze: snoozable(it.mute) }] : []
+  const actMute = (it: ActItem): MuteTarget[] =>
+    !isViewer && it.id != null && it.mute && it.grp ? [{ server: it.id, key: it.mute, mode: 'new', snooze: false }] : []
+  const objs = (list: (string | undefined)[]) => [...new Set(list.filter((x): x is string => !!x))]
   const queueRows: QueueRow[] = [
     ...brokenRows.map((row) => {
       if ('one' in row) {
-        return queueRow(`broken-${row.one.key}`, row.one.section, row.one.tone === 't-down', brokenIssue(row.one))
+        const it = row.one
+        return queueRow(`broken-${it.key}`, it.section, it.tone === 't-down', brokenIssue(it), {
+          objects: objs([it.obj]), recheck: eligible([brokenRef(it)]), mutes: brokenMute(it),
+          muteKey: !isViewer && it.mute ? () => setMutePick(pickerKey(it)) : undefined, mutePicker: true,
+          markKnown: !isViewer && it.markable
+            ? () => setKnownFor({ id: it.id, kind: it.kind, title: `${it.name} - ${it.text}`, row: `broken-${it.key}` })
+            : undefined,
+        })
       }
       const first = row.items[0]
       const sections = [...new Set(row.items.map((it) => sectionLabels[it.section] ?? it.section))]
@@ -1183,46 +1192,98 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           name: t('серверов: {n}', { n: new Set(row.items.map((it) => it.id)).size }),
           details: title !== row.head ? row.head : undefined,
           actions: () => recheckAction(row.items.map(brokenRef)),
-        }, () => brokenMembers(row.items)),
+        }, {
+          objects: objs(row.items.map((it) => it.obj)), recheck: eligible(row.items.map(brokenRef)),
+          mutes: row.items.flatMap(brokenMute), members: () => brokenMembers(row.items),
+          ids: row.items.map((it) => `broken-${it.key}`),
+        }),
         sectionLabel: sections.join(' · '),
-        ids: row.items.map((it) => `broken-${it.key}`),
       }
     }),
     ...(canSee('sites') ? [
-      ...downChecks.map((c) => queueRow(`check-${c.id}`, 'sites', c.last_status === 'down', siteStatusIssue(c))),
-      ...warns.map((w) => queueRow(`${w.kind}-${w.id}`, 'sites', w.days <= 3, expiryIssue(w))),
+      ...downChecks.map((c) => queueRow(`check-${c.id}`, 'sites', c.last_status === 'down', siteStatusIssue(c), {
+        objects: [`site:${c.id}`], recheck: eligible([{ object_type: 'check', object_id: c.id, kind: 'status' }]), mutes: [],
+      })),
+      ...warns.map((w) => queueRow(`${w.kind}-${w.id}`, 'sites', w.days <= 3, expiryIssue(w), {
+        objects: w.members.map((id) => `site:${id}`),
+        recheck: eligible(w.members.map((id) => ({ object_type: 'check', object_id: id, kind: w.kind }))), mutes: [],
+        muteKey: !isViewer ? () => setWarnPick(`${w.kind}-${w.id}`) : undefined, mutePicker: true,
+      })),
     ] : []),
     ...actionRows.map((row) => {
       if ('one' in row) {
         const it = row.one
         const { name, text, preview } = actContent(it)
+        const mutes = actMute(it)
         return queueRow(`action-${it.key}`, it.section, false, {
           icon: it.icon, title: preview, name, country: it.cc, actions: () => actActions(it, true),
           details: [preview !== text && text, it.tip && it.tip !== text && it.tip].filter(Boolean).join('\n'),
           onOpen: () => onOpen(it.section, it.id, it.srv, it.sec),
+        }, {
+          objects: objs([it.id != null ? `srv:${it.id}` : undefined]), recheck: eligible(actRef(it)), mutes,
+          // до нового глушится сразу, как 🔕 у строки: вернуть можно в карточке сервера
+          muteKey: mutes.length && !actBusy ? () => muteAct(it) : undefined,
         })
       }
       const label = grpLabel(row.grp, t)
       const title = queuePreview(label)
       const grp = row.grp
-      return { ...queueRow(`action-group-${grp}`, row.items[0].section, false, {
+      return queueRow(`action-group-${grp}`, row.items[0].section, false, {
         icon: row.items.some((it) => it.icon === '⛔') ? '⛔' : row.items[0].icon, title,
         name: t('серверов: {n}', { n: row.items.length }),
         context: row.muted.length ? ` · ${t('заглушено {n}', { n: row.muted.length })}` : undefined,
         details: title !== label ? label : undefined,
         actions: () => recheckAction(row.items.flatMap(actRef)),
-      }, () => <ActGroup grp={grp} items={row.items} muted={row.muted} canMute={!isViewer} busy={grpBusy.has(grp)}
-        onMute={(list, on) => {
-          setGrpBusy((prev) => new Set(prev).add(grp))
-          return muteActs(list, on).finally(() => setGrpBusy((prev) => {
-            const next = new Set(prev)
-            next.delete(grp)
-            return next
-          }))
-        }} recheckItem={(it) => recheckAction(actRef(it))}
-        onOpen={(it) => onOpen(it.section, it.id, it.srv, it.sec)} />), ids: row.items.map((it) => `action-${it.key}`) }
+      }, {
+        objects: objs(row.items.map((it) => it.id != null ? `srv:${it.id}` : undefined)),
+        recheck: eligible(row.items.flatMap(actRef)), mutes: row.items.flatMap(actMute),
+        members: () => <ActGroup grp={grp} items={row.items} muted={row.muted} canMute={!isViewer} busy={grpBusy.has(grp)}
+          onMute={(list, on) => {
+            setGrpBusy((prev) => new Set(prev).add(grp))
+            return muteActs(list, on).finally(() => setGrpBusy((prev) => {
+              const next = new Set(prev)
+              next.delete(grp)
+              return next
+            }))
+          }} recheckItem={(it) => recheckAction(actRef(it))}
+          onOpen={(it) => onOpen(it.section, it.id, it.srv, it.sec)} />,
+        ids: row.items.map((it) => `action-${it.key}`),
+      })
     }),
   ]
+
+  // Массовая заглушка из инбокса: только ключи, которые понимает выбранный способ (bulkPlan). Сервер за
+  // сервером параллельно, ключи одного сервера по очереди (byServer)
+  const bulkMute = async (rows: QueueRow[], how: BulkMute) => {
+    const plan = bulkPlan(rows)
+    const targets = how === 'new' ? plan.untilNew : how === 'forever' ? plan.forever : plan.snooze
+    const hours = how === 'hour' ? 1 : how === 'day' ? 24 : 24 * 7
+    const done = new Set<string>()
+    let failed = 0
+    await Promise.all(byServer(targets).map(async (list) => {
+      for (const m of list) {
+        try {
+          if (how === 'new') await muteServerKeys(m.server, [m.key], [], true)
+          else if (how === 'forever') await muteServerKeys(m.server, [m.key])
+          else await snoozeServerAlert(m.server, m.key, hours)
+          done.add(`${m.server}|${m.key}`)
+        } catch (e) {
+          failed++
+          if (e instanceof ApiError && e.status === 401) onUnauthorized()
+          else toastError(e)
+        }
+      }
+    }))
+    // строка уходит ожидаемо, только если заглушены все ее ключи этого способа
+    const applies = (m: MuteTarget) => how === 'new' ? m.mode === 'new' : m.mode === 'alert' && (how === 'forever' || m.snooze)
+    markDone(rows.filter((r) => {
+      const own = r.mutes.filter(applies)
+      return own.length > 0 && own.every((m) => done.has(`${m.server}|${m.key}`))
+    }).flatMap((r) => r.ids ?? [r.key]))
+    load()
+    return { done: done.size, failed }
+  }
+
   const loadingText = t('загрузка…')
   const unavailableText = t('Данные недоступны')
   const siteSummary = ov
@@ -1235,49 +1296,268 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
     mutedDomainText,
     ov && ov.open_incidents > 0 && t('открытых инцидентов: {n}', { n: ov.open_incidents }),
   ].filter(Boolean).join(' · ')
-  const tiles: { area: TallyTile; label: string; icon: ReactNode; summary: string; title?: string }[] = [
-    { area: 'sites', label: t('Сайты'), icon: <IconSites />, summary: siteSummary, title: siteDetails },
-    { area: 'servers', label: t(showServicesTile ? 'Сервисы' : 'Серверы'), icon: <IconServers />,
+  // total - сколько объектов у раздела: полоска плитки показывает долю тех, где беда
+  const tiles: { area: TallyTile; label: string; icon: ReactNode; summary: string; title?: string; total: number }[] = [
+    { area: 'sites', label: t('Сайты'), icon: <IconSites />, summary: siteSummary, title: siteDetails, total: ov?.total ?? 0 },
+    { area: 'servers', label: t(showServicesTile ? 'Сервисы' : 'Серверы'), icon: <IconServers />, total: srvTotal,
       summary: servers ? showServicesTile ? '' : t('онлайн {n} из {total}', { n: srvOnline, total: srvTotal }) : loadingText },
-    { area: 'docker', label: 'Docker', icon: <IconDocker />,
+    { area: 'docker', label: 'Docker', icon: <IconDocker />, total: dockerHosts.length,
       summary: servers ? t('запущено: {n}', { n: dockerRunning }) : loadingText },
-    { area: 'kuber', label: 'Kubernetes', icon: <IconKube />,
+    { area: 'kuber', label: 'Kubernetes', icon: <IconKube />, total: kubeHosts.length,
       summary: servers ? t('подов: {n}', { n: kubePods }) : loadingText },
-    { area: 'backups', label: t('Бэкапы'), icon: <IconBackups />,
+    { area: 'backups', label: t('Бэкапы'), icon: <IconBackups />, total: backupClients.length + backupServers.length,
       summary: servers ? t('под бэкапом: {n}', { n: backupClients.length }) : loadingText,
       title: servers ? t('серверов бэкапа: {n}', { n: backupServers.length }) : undefined },
   ]
-  const areas = tiles.filter(({ area }) => canSee(area) || (area === 'servers' && showServicesTile))
-  const selectedArea = areas.some(({ area }) => area === queueArea) ? queueArea : null
-  const areaRows = selectedArea ? queueRows.filter((row) => row.area === selectedArea) : queueRows
-  const criticalRows = areaRows.filter((row) => row.critical)
-  const warningRows = areaRows.filter((row) => !row.critical)
-  const severityFilters = [
-    { key: 'all', label: t('Все'), title: t('Все проблемы'), rows: areaRows, empty: t('Нет активных проблем') },
-    { key: 'critical', label: t('Критичные'), title: t('Критичные'), rows: criticalRows, empty: t('Нет критичных проблем') },
-    { key: 'warnings', label: t('Предупреждения'), title: t('Предупреждения'), rows: warningRows, empty: t('Нет предупреждений') },
-  ] as const
-  const activeFilter = severityFilters.find(({ key }) => key === queueSeverity) ?? severityFilters[0]
   const sourceFor = (area: TallyTile) => area === 'sites' ? sitesSource : serversSource
-  const queueSources = [...new Set(areas.filter(({ area }) => !selectedArea || selectedArea === area)
-    .map(({ area }) => sourceFor(area)))]
-  const failedSources = queueSources.filter((source) => source.failed)
-  const queueLoading = queueSources.some((source) => source.data === null && !source.failed)
-  const queueIncomplete = queueLoading || failedSources.length > 0
-  const issueCount = (n: number) => n || (queueIncomplete ? '—' : 0)
-  const triageTone = criticalRows.length ? 'critical' : warningRows.length ? 'warnings' : queueIncomplete ? 'pending' : ''
+  const areas: HomeArea[] = tiles.filter(({ area }) => canSee(area) || (area === 'servers' && showServicesTile))
+    .map(({ area, label, icon, summary, title, total }) => {
+      const { data, failed } = sourceFor(area)
+      return {
+        area, label, icon, total, title: data !== null ? title : undefined,
+        summary: failed ? data !== null ? `${summary} · ${t('данные устарели')}` : unavailableText : summary,
+        incomplete: failed || data === null,
+        open: () => onNavigate(area === 'servers' && showServicesTile ? 'services' : area),
+      }
+    })
+  const sources = [...new Set(areas.map(({ area }) => sourceFor(area)))]
+  const failures: HomeFailure[] = sources.filter((source) => source.failed).map((source) => {
+    const sites = source === sitesSource
+    const time = source.updatedAt !== null ? ` · ${t('Данные на {time}', {
+      time: new Date(source.updatedAt).toLocaleString(lang, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }),
+    })}` : ''
+    return {
+      key: sites ? 'sites' : 'servers', retry: source.refresh,
+      text: t(sites ? 'Не удалось обновить данные о сайтах' : 'Не удалось обновить данные о серверах') + time,
+    }
+  })
+  const loading = sources.some((source) => source.data === null && !source.failed)
 
-  // шапка карточки блока: подпись и счетчик, тон счетчика - по самому тяжелому в блоке
-  const cap = (title: string, n?: number, tone?: 'bad' | 'warn' | 'info') => (
-    <div className="net-head">
-      <div className="chart-cap net-cap">
-        {title}
-        {n ? <span className={`net-n${tone ? ` net-n-${tone}` : ''}`}>{n}</span> : null}
+  // Второстепенные блоки: во всех видах раскрыты целиком, без "показать еще"
+  const blocks: HomeBlock[] = []
+  if (knownRows.length > 0) blocks.push({
+    key: 'known', icon: '📌', title: t('Известные проблемы'), count: knownRows.length, tone: 'soft',
+    body: (
+      <div className="home-attention-list">
+        {knownRows.map((it) => (
+          <button
+            key={it.key}
+            className="home-attention-row"
+            onClick={() => onOpen(it.section, it.id, it.srv, it.sec)}
+          >
+            <span className="lk-dot" />
+            <span className="home-attention-ico">{it.check ? '🌐' : (ISSUE_ICON[it.kind] ?? '⚠️')}</span>
+            <span className="home-attention-txt">
+              <CountryFlag code={it.cc} /> <b>{it.name}</b> - {it.text}
+              <span className="muted">
+                {' '}· {knownText(it.known, t)}
+                {knownMeta(it.known, t) ? ` (${knownMeta(it.known, t)})` : ''}
+              </span>
+            </span>
+            {!isViewer && (
+              <span className="quick-mute" title={t('Снять отметку: если проблема осталась, придет алерт')}
+                onClick={(e) => { e.stopPropagation(); dropKnown(it) }}>
+                ✕
+              </span>
+            )}
+            <span className="home-open">→</span>
+          </button>
+        ))}
       </div>
-    </div>
-  )
+    ),
+  })
+  if (updN > 0) blocks.push({
+    key: 'updates', icon: '⬆️', title: t('Обновления'), count: updN, tone: 'info',
+    body: (
+      <>
+        {canUpd && <div className="home-queue-actions"><UpdateAllButton servers={srvList} avail={avail} fleet={fleetRun} /></div>}
+        <div className="home-attention-list">
+          {showSrv && (
+            <AgentUpdRow servers={srvList} avail={avail} fleet={fleetRun} canUpd={canUpd}
+              onOpen={() => onOpen('servers')} onOpenNode={(id) => onOpen('servers', id)} />
+          )}
+          {showSrv && (
+            <HelperUpdRow servers={srvList} fleet={fleetRun} canUpd={canUpd}
+              onOpen={() => onOpen('servers')} onOpenNode={(id) => onOpen('servers', id)} />
+          )}
+          {fleet.map(actRow)}
+        </div>
+        {fleetRun.err && <div className="upd-err">{fleetRun.err}</div>}
+      </>
+    ),
+  })
+  // Заглушка кончилась, а проблема есть: алерты придержаны, решение за человеком
+  if (overRows.length > 0) blocks.push({
+    key: 'over', icon: '🔕', title: t('Заглушка кончилась, а проблема есть'), count: overRows.length, tone: 'warn',
+    body: (
+      <>
+        <div className="muted small home-attention-note">
+          {t('Алерты по ним панель придержала: придут, если станет хуже. Проблема уйдет - строка пропадет сама')}
+        </div>
+        <div className="home-attention-list">
+          {overRows.map(({ s, i }) => {
+            const busy = wideBusy === `over|${s.id}|${i.key}`
+            return (
+              <div key={`${s.id}|${i.key}`} role="button" tabIndex={0} className="home-attention-row"
+                onClick={() => onOpen('servers', s.id, undefined, 'alerts')}
+                onKeyDown={(ev) => ev.key === 'Enter' && ev.target === ev.currentTarget && onOpen('servers', s.id, undefined, 'alerts')}>
+                <span className="lk-dot lk-dot-warn" />
+                <span className="home-attention-ico">🔕</span>
+                <span className="home-attention-txt">
+                  <CountryFlag code={s.country} /> <b>{s.name}</b> - {i.label}
+                  <span className="muted"> ({t('кончилась {d}', { d: muteDate(i.over!) })})</span>
+                  <span className="muted small home-over-what">{muteLiveText(i, t)}</span>
+                  {!isViewer && (
+                    <span className="home-over-acts" onClick={(e) => e.stopPropagation()}>
+                      {busy ? (
+                        <span className="muted small">...</span>
+                      ) : (
+                        <>
+                          <button className="linklike small" disabled={!!wideBusy} onClick={() => overAct(s, i, 24)}>
+                            {t('на день')}
+                          </button>
+                          <button className="linklike small" disabled={!!wideBusy} onClick={() => overAct(s, i, 24 * 7)}>
+                            {t('на неделю')}
+                          </button>
+                          {i.key !== '' && !i.key.includes('@') && (
+                            <button className="linklike small" disabled={!!wideBusy} onClick={() => overAct(s, i, -1)}>
+                              {t('насовсем')}
+                            </button>
+                          )}
+                          <button className="linklike small" disabled={!!wideBusy}
+                            title={t('Снять заглушку: алерт придет на следующей проверке')}
+                            onClick={() => overAct(s, i, 0)}>
+                            {t('вернуть алерты')}
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  )}
+                </span>
+                <span className="home-open">→</span>
+              </div>
+            )
+          })}
+        </div>
+      </>
+    ),
+  })
+  if (mutes.length > 0 && isAdmin) blocks.push({
+    key: 'coverage', icon: '🔇', title: t('Алерты не придут'), count: mutes.length, tone: 'warn',
+    body: <MuteHint items={mutes} onOpen={onOpen} onDone={load} />,
+  })
+  // подсказка - предложение поменять мониторы, учетке только для просмотра не нужна
+  if (probeHints.length > 0 && !isViewer) blocks.push({
+    key: 'probe', icon: '🧱', title: t('Похоже на белый список'), count: probeHints.length, tone: 'warn',
+    body: <LocalProbeHint items={probeHints} onDone={load} />,
+  })
+  // Мягкие уведомления (НЕ алерты, не в Telegram): бэкап вышел за ночное окно. Это «к сведению»
+  if (late.length > 0) blocks.push({
+    key: 'late', icon: '⌛', title: t('Бэкап вышел за окно'), count: late.length, tone: 'soft',
+    body: (
+      <div className="home-attention-list">
+        {late.map(({ s, note }) => (
+          <button key={s.id} className="home-attention-row" onClick={() => onOpen('backups', s.id)}>
+            <span className="lk-dot" />
+            <span className="home-attention-ico">💾</span>
+            <span className="home-attention-txt">
+              <CountryFlag code={s.country} /> <b>{s.name}</b> - {note}
+            </span>
+            <span className="home-open">→</span>
+          </button>
+        ))}
+      </div>
+    ),
+  })
+  if (canSee('sites') && warnsOff.length > 0) blocks.push({
+    key: 'expmuted', icon: '⏳', title: t('Заглушенные сроки сайтов'), count: warnsOff.length, tone: 'soft',
+    body: <div className="home-attention-list">{warnsOff.map(mutedExpiryRow)}</div>,
+  })
+  // Заглушено на время целиком: к сведению, не беда
+  if (wideRows.length > 0) blocks.push({
+    key: 'wide', icon: '🔕', title: t('Заглушено на время'), count: wideRows.length, tone: 'soft',
+    body: (
+      <>
+        <div className="muted small home-attention-note">
+          {t('Алерты этого вида не приходят ни по одной вещи на сервере, в том числе по новым. Где тихо сутки, заглушка снимется сама')}
+        </div>
+        <div className="home-attention-list">
+          {wideRows.map(({ s, items }) => (
+            <div key={s.id} role="button" tabIndex={0} className="home-attention-row home-attention-muted"
+              onClick={() => onOpen('servers', s.id)}
+              onKeyDown={(ev) => ev.key === 'Enter' && ev.target === ev.currentTarget && onOpen('servers', s.id)}>
+              <span className="lk-dot" />
+              <span className="home-attention-ico">🔕</span>
+              <span className="home-attention-txt">
+                <CountryFlag code={s.country} /> <b>{s.name}</b>
+                {' - '}
+                {items.map((i, n) => {
+                  const id = `${s.id}|${i.key}|${i.until ?? ''}`
+                  const live = muteLiveText(i, t)
+                  return (
+                    <span key={id}>
+                      {n > 0 && ', '}
+                      {i.label}
+                      <span className="muted"> ({t('до {d}', { d: whenText(i.until!) })}{live ? `, ${live}` : ''})</span>
+                      {!isViewer && (
+                        <>
+                          {' '}
+                          <button className="linklike small" disabled={!!wideBusy}
+                            title={t('Вернуть алерты этого вида на сервере')}
+                            onClick={(e) => { e.stopPropagation(); liftWide(s, i) }}>
+                            {wideBusy === id ? '...' : t('вернуть')}
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  )
+                })}
+              </span>
+              <span className="home-open">→</span>
+            </div>
+          ))}
+        </div>
+        {!isViewer && wideQuiet.length > 0 && (
+          <div className="home-sel-foot">
+            <button className="linklike small" disabled={!!wideBusy} onClick={liftQuiet}
+              title={wideQuiet.map(({ s, i }) => `${s.name} - ${i.label}`).join('\n')}>
+              {wideBusy === '*' ? '...' : t('вернуть все, где тихо ({n})', { n: wideQuiet.length })}
+            </button>
+          </div>
+        )}
+      </>
+    ),
+  })
+  if (!isViewer && canSee('sites') && domains.candidates.length > 0) blocks.push({
+    key: 'domains', icon: '🧭', title: t('Новые домены'), count: domains.candidates.length, tone: 'info',
+    body: <HomeDomainSuggestions state={domains} onAdded={load} onOpenCheck={(id) => onOpen('sites', id)} />,
+  })
+
+  // Карта парка: все серверы и сайты, известная проблема без живых - своим цветом
+  const knownObjects = new Set(knownRows.map((it) => `${it.check ? 'site' : 'srv'}:${it.id}`))
+  const mapServers: MapObject[] = showServerData
+    ? srvList.map((s) => ({ key: `srv:${s.id}`, name: s.name, known: knownObjects.has(`srv:${s.id}`) })) : []
+  const mapSites: MapObject[] = showSites
+    ? (ov?.checks ?? []).filter((c) => c.enabled)
+        .map((c) => ({ key: `site:${c.id}`, name: c.name, known: knownObjects.has(`site:${c.id}`) }))
+    : []
+  // сервер открываем в первом разделе, который учетке виден
+  const srvSection: Section = showSrv ? 'servers' : showServicesTile ? 'services'
+    : canSee('docker') ? 'docker' : canSee('kuber') ? 'kuber' : 'backups'
+  const openObject = (key: string) => {
+    const [kind, id] = key.split(':')
+    onOpen(kind === 'site' ? 'sites' : srvSection, Number(id))
+  }
+
+  const model: HomeModel = {
+    rows: queueRows, areas, blocks, failures, loading, incomplete: loading || failures.length > 0,
+    servers: mapServers, sites: mapSites, showServers: showServerData, showSites, canAct: !isViewer,
+    recheck: rechecks.run,
+    recheckBusy: (refs) => refs.some((r) => rechecks.jobs[recheckKey(r)]?.status === 'checking'),
+    bulkMute, expectedGone, openObject,
+  }
   return (
-    <div>
+    <div className="home-page" data-home-view={view}>
       <p className="tagline">{t('Мониторинг инфраструктуры')}</p>
       <RecheckSummary refs={rechecks.last} jobs={rechecks.jobs} err={rechecks.err} />
       {knownFor && (
@@ -1292,299 +1572,9 @@ export function HomePage({ onNavigate, onOpen, onUnauthorized }: Props) {
           }}
         />
       )}
-      {areas.length > 0 && (
-        <>
-          <div className={`home-triage${triageTone ? ` home-triage--${triageTone}` : ''}`}>
-            <section className="chart-card home-triage__nav" aria-labelledby="home-triage-title">
-              <h2 id="home-triage-title" className="home-triage__title">{t('Активные проблемы')}</h2>
-              <div className="home-triage__total" aria-live="polite">{issueCount(areaRows.length)}</div>
-              <div className="home-triage__bar" aria-hidden="true">
-                {criticalRows.length > 0 && (
-                  <span className="home-triage__segment--critical" style={{ flexGrow: criticalRows.length }} />
-                )}
-                {warningRows.length > 0 && (
-                  <span className="home-triage__segment--warnings" style={{ flexGrow: warningRows.length }} />
-                )}
-              </div>
-              <div className="home-triage__filters" role="group" aria-label={t('Фильтр по важности')}>
-                {severityFilters.map(({ key, label, rows }) => (
-                  <button key={key} type="button" className={`home-triage__filter home-triage__filter--${key}`}
-                    aria-pressed={queueSeverity === key} aria-controls="home-issue-queue" onClick={() => setQueueSeverity(key)}>
-                    <span className="home-triage__mark" aria-hidden="true">{key === 'all' ? '≡' : ''}</span>
-                    <span className="home-triage__filter-label">{label}</span>
-                    <strong className="home-triage__filter-count">{issueCount(rows.length)}</strong>
-                  </button>
-                ))}
-              </div>
-            </section>
-            <section id="home-issue-queue" className="chart-card home-queue home-triage__queue" aria-labelledby="home-issue-queue-title">
-              <div className="home-queue-head">
-                <h2 id="home-issue-queue-title" ref={queueHeading} tabIndex={-1}>
-                  {activeFilter.title} <span className="net-n">{issueCount(activeFilter.rows.length)}</span>
-                </h2>
-                {selectedArea && (
-                  <div className="home-queue-actions">
-                    <button type="button" className="ghost small" onClick={() => setQueueArea(null)}>{t('Все разделы')}</button>
-                    <button type="button" className="ghost small"
-                      onClick={() => onNavigate(selectedArea === 'servers' && showServicesTile ? 'services' : selectedArea)}>
-                      {t('Открыть раздел')} →
-                    </button>
-                  </div>
-                )}
-              </div>
-              {failedSources.map((source) => {
-                const sites = source === sitesSource
-                return <div key={sites ? 'sites' : 'servers'} className="home-queue-error small">
-                  <span role="status">
-                    {t(sites ? 'Не удалось обновить данные о сайтах' : 'Не удалось обновить данные о серверах')}
-                    {source.updatedAt !== null && ` · ${t('Данные на {time}', {
-                      time: new Date(source.updatedAt).toLocaleString(lang, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }),
-                    })}`}
-                  </span>
-                  <button type="button" className="ghost small" onClick={source.refresh}>{t('Повторить запрос')}</button>
-                </div>
-              })}
-              <HomeIssueQueue key={`${selectedArea}-${queueSeverity}`} rows={activeFilter.rows} criticalRows={criticalRows}
-                warningRows={warningRows} severity={queueSeverity} loading={queueLoading} focusEmpty={focusQueueHeading}
-                expectedGone={expectedGone}
-                empty={(queueLoading || !queueIncomplete) && (
-                  <p className="muted small home-queue-empty" role="status">{queueLoading ? loadingText : activeFilter.empty}</p>
-                )} />
-            </section>
-          </div>
-          <div className="home-queue-filters" role="group" aria-label={t('Фильтр по разделам')}>
-            {areas.map(({ area, label, icon, summary, title }) => {
-              const rows = queueRows.filter((row) => row.area === area)
-              const critical = rows.some((row) => row.critical)
-              const { data, failed } = sourceFor(area)
-              return (
-                <button key={area} type="button" className="home-queue-filter"
-                  aria-pressed={selectedArea === area} aria-controls="home-issue-queue"
-                  onClick={() => setQueueArea(selectedArea === area ? null : area)}>
-                  <span className="home-queue-filter-head">
-                    {icon}<strong>{label}</strong>
-                    {rows.length > 0 && (
-                      <span className={'net-n ' + (critical ? 'net-n-bad' : 'net-n-warn')}
-                        aria-label={t('Активных проблем: {n}', { n: rows.length })}>{rows.length}</span>
-                    )}
-                  </span>
-                  <span className="home-queue-filter-summary muted" title={data !== null ? title : undefined}>
-                    {failed ? data !== null ? `${summary} · ${t('данные устарели')}` : unavailableText : summary}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
-        </>
-      )}
-      {(knownRows.length > 0 || updN > 0 || (canSee('sites') && warnsOff.length > 0)) && (
-        <div className="home-queue-secondary">
-          {knownRows.length > 0 && (
-            <HomeDisclosure title={t('Известные проблемы')} count={knownRows.length}>
-              <div className="home-attention-list">
-                {knownRows.map((it) => (
-                  <button
-                    key={it.key}
-                    className="home-attention-row"
-                    onClick={() => onOpen(it.section, it.id, it.srv, it.sec)}
-                  >
-                    <span className="lk-dot" />
-                    <span className="home-attention-ico">{it.check ? '🌐' : (ISSUE_ICON[it.kind] ?? '⚠️')}</span>
-                    <span className="home-attention-txt">
-                      <CountryFlag code={it.cc} /> <b>{it.name}</b> - {it.text}
-                      <span className="muted">
-                        {' '}· {knownText(it.known, t)}
-                        {knownMeta(it.known, t) ? ` (${knownMeta(it.known, t)})` : ''}
-                      </span>
-                    </span>
-                    {!isViewer && (
-                      <span className="quick-mute" title={t('Снять отметку: если проблема осталась, придет алерт')}
-                        onClick={(e) => { e.stopPropagation(); dropKnown(it) }}>
-                        ✕
-                      </span>
-                    )}
-                    <span className="home-open">→</span>
-                  </button>
-                ))}
-              </div>
-            </HomeDisclosure>
-          )}
-          {updN > 0 && (
-            <HomeDisclosure title={t('Обновления')} count={updN}>
-              {canUpd && <div className="home-queue-actions"><UpdateAllButton servers={srvList} avail={avail} fleet={fleetRun} /></div>}
-              <div className="home-attention-list">
-                {showSrv && (
-                  <AgentUpdRow servers={srvList} avail={avail} fleet={fleetRun} canUpd={canUpd}
-                    onOpen={() => onOpen('servers')} onOpenNode={(id) => onOpen('servers', id)} />
-                )}
-                {showSrv && (
-                  <HelperUpdRow servers={srvList} fleet={fleetRun} canUpd={canUpd}
-                    onOpen={() => onOpen('servers')} onOpenNode={(id) => onOpen('servers', id)} />
-                )}
-                {fleet.map(actRow)}
-              </div>
-              {fleetRun.err && <div className="upd-err">{fleetRun.err}</div>}
-            </HomeDisclosure>
-          )}
-          {canSee('sites') && warnsOff.length > 0 && (
-            <HomeDisclosure title={t('Заглушенные сроки сайтов')} count={warnsOff.length}>
-              <div className="home-attention-list">{warnsOff.map(mutedExpiryRow)}</div>
-            </HomeDisclosure>
-          )}
-        </div>
-      )}
-      <div className="net-cards home-blocks">
-      {mutes.length > 0 && isAdmin && <MuteHint items={mutes} onOpen={onOpen} onDone={load} />}
-      {/* Заглушка кончилась, а проблема есть: алерты придержаны, решение за человеком */}
-      {overRows.length > 0 && (
-        <div className="chart-card net-card net-card-wide home-block home-attention-over">
-          {cap(t('Заглушка кончилась, а проблема есть'), overRows.length, 'warn')}
-          <div className="muted small home-attention-note">
-            {t('Алерты по ним панель придержала: придут, если станет хуже. Проблема уйдет - строка пропадет сама')}
-          </div>
-          <div className="home-attention-list">
-            {overRows.map(({ s, i }) => {
-              const busy = wideBusy === `over|${s.id}|${i.key}`
-              return (
-                <div key={`${s.id}|${i.key}`} role="button" tabIndex={0} className="home-attention-row"
-                  onClick={() => onOpen('servers', s.id, undefined, 'alerts')}
-                  onKeyDown={(ev) => ev.key === 'Enter' && ev.target === ev.currentTarget && onOpen('servers', s.id, undefined, 'alerts')}>
-                  <span className="lk-dot lk-dot-warn" />
-                  <span className="home-attention-ico">🔕</span>
-                  <span className="home-attention-txt">
-                    <CountryFlag code={s.country} /> <b>{s.name}</b> - {i.label}
-                    <span className="muted"> ({t('кончилась {d}', { d: muteDate(i.over!) })})</span>
-                    <span className="muted small home-over-what">{muteLiveText(i, t)}</span>
-                    {!isViewer && (
-                      <span className="home-over-acts" onClick={(e) => e.stopPropagation()}>
-                        {busy ? (
-                          <span className="muted small">...</span>
-                        ) : (
-                          <>
-                            <button className="linklike small" disabled={!!wideBusy} onClick={() => overAct(s, i, 24)}>
-                              {t('на день')}
-                            </button>
-                            <button className="linklike small" disabled={!!wideBusy} onClick={() => overAct(s, i, 24 * 7)}>
-                              {t('на неделю')}
-                            </button>
-                            {i.key !== '' && !i.key.includes('@') && (
-                              <button className="linklike small" disabled={!!wideBusy} onClick={() => overAct(s, i, -1)}>
-                                {t('насовсем')}
-                              </button>
-                            )}
-                            <button className="linklike small" disabled={!!wideBusy}
-                              title={t('Снять заглушку: алерт придет на следующей проверке')}
-                              onClick={() => overAct(s, i, 0)}>
-                              {t('вернуть алерты')}
-                            </button>
-                          </>
-                        )}
-                      </span>
-                    )}
-                  </span>
-                  <span className="home-open">→</span>
-                </div>
-              )
-            })}
-          </div>
-        </div>
-      )}
-      {/* подсказка - предложение поменять мониторы, учетке только для просмотра не нужна */}
-      {probeHints.length > 0 && !isViewer && (
-        <div className="chart-card net-card home-block home-attention-probe">
-          {cap(t('Похоже на белый список'), probeHints.length)}
-          <LocalProbeHint items={probeHints} onDone={load} />
-        </div>
-      )}
-      {/* Мягкие уведомления (НЕ алерты, не в Telegram): бэкап вышел за ночное окно.
-          Приглушённо - это «к сведению», а не «требует действий». */}
-      {late.length > 0 && (
-        <div className="chart-card net-card home-block home-attention-soft">
-          {cap(t('Бэкап вышел за окно'), late.length)}
-          <div className="home-attention-list">
-            {late.slice(0, 6).map(({ s, note }) => (
-              <button key={s.id} className="home-attention-row" onClick={() => onOpen('backups', s.id)}>
-                <span className="lk-dot" />
-                <span className="home-attention-ico">💾</span>
-                <span className="home-attention-txt">
-                  <CountryFlag code={s.country} /> <b>{s.name}</b> - {note}
-                </span>
-                <span className="home-open">→</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-      {/* Заглушено на время целиком: свернуто, внизу - это к сведению, не беда */}
-      {wideRows.length > 0 && (
-        <div className="chart-card net-card net-card-wide home-block home-attention-soft">
-          <div className="home-sel-foot">
-            <button className="linklike muted small" onClick={() => setWideOpen(!wideOpen)}>
-              {t('заглушено на время: {list}', { list: shortList(wideRows.map((x) => x.s.name), t) })}, {wideOpen ? t('скрыть') : t('показать')}
-            </button>
-          </div>
-          {wideOpen && (
-            <>
-              <div className="muted small home-attention-note">
-                {t('Алерты этого вида не приходят ни по одной вещи на сервере, в том числе по новым. Где тихо сутки, заглушка снимется сама')}
-              </div>
-              <div className="home-attention-list">
-                {wideRows.map(({ s, items }) => (
-                  <div key={s.id} role="button" tabIndex={0} className="home-attention-row home-attention-muted"
-                    onClick={() => onOpen('servers', s.id)}
-                    onKeyDown={(ev) => ev.key === 'Enter' && ev.target === ev.currentTarget && onOpen('servers', s.id)}>
-                    <span className="lk-dot" />
-                    <span className="home-attention-ico">🔕</span>
-                    <span className="home-attention-txt">
-                      <CountryFlag code={s.country} /> <b>{s.name}</b>
-                      {' - '}
-                      {items.map((i, n) => {
-                        const id = `${s.id}|${i.key}|${i.until ?? ''}`
-                        const live = muteLiveText(i, t)
-                        return (
-                          <span key={id}>
-                            {n > 0 && ', '}
-                            {i.label}
-                            <span className="muted"> ({t('до {d}', { d: whenText(i.until!) })}{live ? `, ${live}` : ''})</span>
-                            {!isViewer && (
-                              <>
-                                {' '}
-                                <button className="linklike small" disabled={!!wideBusy}
-                                  title={t('Вернуть алерты этого вида на сервере')}
-                                  onClick={(e) => { e.stopPropagation(); liftWide(s, i) }}>
-                                  {wideBusy === id ? '...' : t('вернуть')}
-                                </button>
-                              </>
-                            )}
-                          </span>
-                        )
-                      })}
-                    </span>
-                    <span className="home-open">→</span>
-                  </div>
-                ))}
-              </div>
-              {!isViewer && wideQuiet.length > 0 && (
-                <div className="home-sel-foot">
-                  <button className="linklike small" disabled={!!wideBusy} onClick={liftQuiet}
-                    title={wideQuiet.map(({ s, i }) => `${s.name} - ${i.label}`).join('\n')}>
-                    {wideBusy === '*' ? '...' : t('вернуть все, где тихо ({n})', { n: wideQuiet.length })}
-                  </button>
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      )}
-      </div>
-      {!isViewer && canSee('sites') && (
-        <HomeDomainSuggestions
-          key={username}
-          username={username}
-          onAdded={load}
-          onOpenCheck={(id) => onOpen('sites', id)}
-        />
-      )}
+      {view === 'map' ? <HomeMap model={model} />
+        : view === 'inbox' ? <HomeInbox model={model} />
+          : <HomeCommand model={model} />}
     </div>
   )
 }

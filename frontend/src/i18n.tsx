@@ -112,6 +112,54 @@ const EN: Record<string, string> = {
   'Открыть раздел': 'Open section',
   'Показать еще {n}': 'Show {n} more',
   'Заглушенные сроки сайтов': 'Muted site expirations',
+  'Настройки интерфейса': 'Interface settings',
+  'Применяется сразу и запоминается в этом браузере': 'Applies at once and is remembered in this browser',
+  'Разделы плитками сверху, ниже критичные, предупреждения и то, что ждет разбора': 'Section tiles on top, then critical issues, warnings and what is waiting for review',
+  'Все серверы и сайты на одной карте, цвет - худшая проблема объекта': 'All servers and sites on one map, the color is the worst issue of the object',
+  'Полный список с выбором строк, массовыми действиями и клавишами': 'Full list with row selection, bulk actions and keyboard shortcuts',
+  'Темная': 'Dark',
+  'Светлая': 'Light',
+  'Подсказки новых доменов на главной': 'New domain hints on the home page',
+  'Показывать домены, которые агенты нашли на серверах, но которых нет в мониторинге': 'Show domains that agents found on servers but that are not monitored',
+  'Вид главной': 'Home view',
+  'Командный центр': 'Command center',
+  'Карта парка': 'Fleet map',
+  'Инбокс разбора': 'Triage inbox',
+  'Фильтр: {name}': 'Filter: {name}',
+  'За мной': 'On me',
+  'не горит, но надо разобрать': 'not urgent, but needs sorting out',
+  'Разбирать нечего': 'Nothing to sort out',
+  'Запрошена свежая проверка: {n}': 'Fresh check requested: {n}',
+  'Заглушено: {n}, с ошибкой: {f}': 'Muted: {n}, failed: {f}',
+  'Заглушено: {n}': 'Muted: {n}',
+  'Для этой строки свежая проверка недоступна': 'A fresh check is not available for this row',
+  'Эту строку отсюда не заглушить': 'This row cannot be muted from here',
+  'Заглушено до нового: {name}': 'Muted until something new: {name}',
+  'Эту строку нельзя отметить известной': 'This row cannot be marked as known',
+  '{n} из {total}': '{n} of {total}',
+  'Виды инбокса': 'Inbox views',
+  'Все активные': 'All active',
+  'Выбрать все': 'Select all',
+  'Действия с выбранными': 'Actions for selected',
+  'Перепроверить': 'Recheck',
+  'Не алертить на время': 'Mute for a while',
+  'Для выбранных строк массовых действий нет': 'No bulk actions apply to the selected rows',
+  'Снять выбор': 'Clear selection',
+  'Выбрать: {name}': 'Select: {name}',
+  'вниз/вверх': 'down/up',
+  'известная': 'known',
+  'Ее больше нет в списке, действия недоступны.': 'It is no longer in the list, so actions are unavailable.',
+  'Выберите проблему в списке': 'Select an issue from the list',
+  'известная проблема': 'known issue',
+  '{n} · с проблемами {bad}': '{n} · with issues {bad}',
+  '(включая Docker, Kubernetes, бэкапы)': '(including Docker, Kubernetes, backups)',
+  'Серверов нет': 'No servers',
+  'Мониторов нет': 'No monitors',
+  'На этом объекте проблем нет': 'No issues on this object',
+  'Заглушено на время': 'Muted for a while',
+  'Не алертить: выбрать срок': 'Mute: choose a duration',
+  'Не алертить до нового': 'Mute until something new',
+  'Критичные: {n}': 'Critical: {n}',
   'Qdrant: недоступен или ошибка коллекции': 'Qdrant: unavailable or collection error',
   'Нет данных': 'No data',
   'Службы Windows': 'Windows services',
@@ -7905,12 +7953,20 @@ let _curLang: Lang = (localStorage.getItem('kervax_lang') as Lang) || 'ru'
 export const currentLang = (): Lang => _curLang
 
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const [lang, setLangState] = useState<Lang>(
-    () => (localStorage.getItem('kervax_lang') as Lang) || 'ru',
-  )
+  const [lang, setLangState] = useState<Lang>(() => {
+    try {
+      return localStorage.getItem('kervax_lang') === 'en' ? 'en' : 'ru'
+    } catch {
+      return 'ru'
+    }
+  })
   _curLang = lang
   const setLang = useCallback((l: Lang) => {
-    localStorage.setItem('kervax_lang', l)
+    try {
+      localStorage.setItem('kervax_lang', l)
+    } catch {
+      // Without storage the language lasts until the page is reloaded.
+    }
     _curLang = l
     setLangState(l)
   }, [])
