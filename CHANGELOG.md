@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.190] - 2026-12-03
+
+- The home page comes in three views, chosen in the new Interface settings window under the gear menu: Command center (default), Fleet map and Triage inbox. Every issue is listed at once, with no five-row queue and no collapsed blocks. Command center shows section tiles that filter the lists, critical issues as cards with their actions, warnings as compact rows and a column with known issues, updates, expired mutes, allowlist hints, late backups and new domains. Fleet map shows every server and site colored by its worst issue; a click on a tile filters the issue list. Triage inbox lists every issue with row selection, bulk recheck and mute limited to what each row supports, a detail pane and j/k/x/Enter/r/m/e keys.
+- The Interface settings window, available to every role, holds the home view, panel width, theme, language and new domain hints. Changes apply at once and are kept in this browser. The panel width selector moved there from the gear menu.
+
 ## [1.8.189] - 2026-12-01
 
 - A node whose only advice is a helper marked for explicit installation (KERVAX_SETUP_MANUAL, such as docker-origin-setup) is no longer listed in kervax_outdated or in the fleet helper update. kervax_helpers.yml never installs such helpers in bulk, it only updates them where they are already installed, so these nodes stayed in the group and every run passed over them without changes. The advice and its install command stay on the node page, and the outdated list in the Ansible API names only what the playbook will update.
