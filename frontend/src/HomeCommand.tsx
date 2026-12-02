@@ -1,9 +1,9 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { CountryFlag } from './CountryFlag'
 import { useI18n } from './i18n'
 import type { TallyTile } from './serverUtils'
 import { barParts, countBySeverity, rowsInArea, shownCount, toggleFilter, type HomeModel, type QueueRow } from './homeView'
-import { HomeDrawer, HomeIssueDetail, useIssuePick } from './HomeIssueDetail'
+import { HomeDrawer, HomeIssueDetail, useFocusRescue, useIssuePick } from './HomeIssueDetail'
 import { BlockCard, EmptyNote, Failures, IssueLine, RowQuick, SevCounts } from './HomeParts'
 
 // Командный центр (вид по умолчанию): плитки разделов - фильтр колонок, критичные карточками с
@@ -16,16 +16,18 @@ export function HomeCommand({ model }: { model: HomeModel }) {
   const crit = rows.filter((row) => row.critical)
   const warn = rows.filter((row) => !row.critical)
   const pick = useIssuePick(model.rows, model.expectedGone)
+  const root = useRef<HTMLDivElement>(null)
+  const rescue = useFocusRescue(root)
   const incomplete = selected ? selected.incomplete : model.incomplete
   const openDetail = (row: QueueRow) => pick.open(row)
   // 🔕 у строки: выбор срока виден в подробностях, до нового - сразу
   const onMute = (row: QueueRow) => {
-    row.muteKey?.()
+    void row.muteKey?.()
     if (row.mutePicker) pick.open(row)
   }
 
   return (
-    <div className="home-cmd">
+    <div className="home-cmd" ref={root} onFocus={rescue.onFocus} onBlur={rescue.onBlur}>
       {model.areas.length > 0 && (
         <div className="home-ktiles" role="group" aria-label={t('Фильтр по разделам')}>
           {model.areas.map((a) => {
@@ -110,7 +112,7 @@ export function HomeCommand({ model }: { model: HomeModel }) {
             : <p className="muted small home-empty">{t('Разбирать нечего')}</p>}
         </section>
       </div>
-      <HomeDrawer open={!!pick.key} onClose={pick.close} label={t('Карточка проблемы')}>
+      <HomeDrawer open={!!pick.key} onClose={pick.close} label={t('Карточка проблемы')} contentKey={pick.key}>
         <HomeIssueDetail row={pick.row} gone={pick.gone} moved={pick.moved} onClose={pick.close} />
       </HomeDrawer>
     </div>

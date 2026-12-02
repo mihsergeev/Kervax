@@ -2,8 +2,8 @@
 // клавиши инбокса. Гоняет backend/tests/test_home_views_front.py (сборка rolldown + node), печатает JSON
 import {
   barParts, bulkPlan, byServer, countBySeverity, followFocus, inboxAction, inboxRows, isTextEntry, mapTiles, moveIndex,
-  orderRows, parseHomeView, pruneSelection, readHomeView, rowsInArea, rowsOfObject, saveHomeView, shownCount, toggleFilter,
-  type MuteTarget, type QueueRow,
+  objectArea, orderRows, parseHomeView, pruneSelection, readHomeView, rowsInArea, rowsOfObject, sameSnapshot, saveHomeView,
+  shownCount, snapshotOf, toggleFilter, visibleObjects, type MuteTarget, type QueueRow,
 } from '../src/homeView'
 
 const store = () => {
@@ -40,8 +40,10 @@ const tiles = mapTiles([
 ], rows)
 const plan = bulkPlan([rows[0], rows[1], rows[3], rows[4]])
 
-const press = (key: string, target: Record<string, unknown> | null = null, modal = false, mods = {}, onRow = false) =>
-  inboxAction({ key, ...mods }, { target, modal, onRow })
+const press = (key: string, target: Record<string, unknown> | null = null, modal = false, mods = {}, onRow = false, inList = false) =>
+  inboxAction({ key, ...mods }, { target, modal, onRow, inList })
+const full = (key: string, title: string, age: string, ids?: string[]) =>
+  ({ key, title, age, icon: '!', sectionLabel: 'S', critical: false, ids, area: 'servers', objects: [], recheck: [], mutes: [] }) as unknown as QueueRow
 
 console.log(JSON.stringify({
   view: {
@@ -110,5 +112,30 @@ console.log(JSON.stringify({
       jOnButton: press('j', { tagName: 'BUTTON' }),
     },
     textEntry: [isTextEntry(null), isTextEntry({ tagName: 'INPUT' }), isTextEntry({ tagName: 'INPUT', type: 'radio' })],
+    // стрелки - только в списке инбокса; на кнопках шапки они прокручивают страницу
+    arrows: {
+      inList: [press('ArrowDown', { tagName: 'BUTTON' }, false, {}, true, true), press('ArrowUp', null, false, {}, false, true)],
+      header: [press('ArrowDown', { tagName: 'BUTTON' }), press('ArrowUp', null)],
+    },
+    // Enter на галке строки - не "открыть", x на ней - выбрать; Ctrl+j и Alt+j молчат
+    enterCheckbox: press('Enter', { tagName: 'INPUT', type: 'checkbox' }, false, {}, false, true),
+    xCheckbox: press('x', { tagName: 'INPUT', type: 'checkbox' }, false, {}, false, true),
+    altJ: press('j', null, false, { altKey: true }),
+    ctrlJ: press('j', null, false, { ctrlKey: true }),
+  },
+  snapshot: {
+    same: sameSnapshot(snapshotOf(full('a', 'Disk 90%', '5 min')), snapshotOf(full('a', 'Disk 90%', '5 min'))),
+    // текст и длительность живой строки меняются - снимок обновляется
+    title: sameSnapshot(snapshotOf(full('a', 'Disk 90%', '5 min')), snapshotOf(full('a', 'Disk 95%', '5 min'))),
+    age: sameSnapshot(snapshotOf(full('a', 'Disk 90%', '5 min')), snapshotOf(full('a', 'Disk 90%', '6 min'))),
+    ids: sameSnapshot(snapshotOf(full('g', 'Group', '1 h', ['x', 'y'])), snapshotOf(full('g', 'Group', '1 h', ['x']))),
+    none: sameSnapshot(null, snapshotOf(full('a', 'A', '1'))),
+  },
+  rights: {
+    // без раздела "Серверы": только серверы из строк доступных разделов и известных
+    limited: visibleObjects([{ key: 'srv:1', name: 'a' }, { key: 'srv:2', name: 'b' }, { key: 'srv:3', name: 'c' },
+      { key: 'srv:4', name: 'd', known: true }, { key: 'srv:5', name: 'e' }], rows, false).map((o) => o.key),
+    all: visibleObjects([{ key: 'srv:1', name: 'a' }, { key: 'srv:9', name: 'z' }], rows, true).length,
+    area: [objectArea(rows, 'srv:2'), objectArea(rows, 'srv:3'), objectArea(rows, 'srv:9')],
   },
 }))

@@ -238,6 +238,8 @@ export default function App() {
     document.title = companyName ? `${companyName} · Kervax` : 'Kervax'
   }, [companyName])
   const [menuOpen, setMenuOpen] = useState(false)
+  // кнопка ⚙: окно настроек интерфейса возвращает фокус на нее
+  const gearRef = useRef<HTMLButtonElement>(null)
   const [modal, setModal] = useState<Modal>(null)
   // Ctrl+K (на любой раскладке - по коду клавиши) или "/" вне поля ввода - поиск по парку
   useEffect(() => {
@@ -579,6 +581,7 @@ export default function App() {
         {authed && (
           <div className="menu-wrap">
             <button
+              ref={gearRef}
               className="ghost icon-btn"
               onClick={() => setMenuOpen((v) => !v)}
               aria-label={t('Меню')}
@@ -860,7 +863,10 @@ export default function App() {
 
       {modal === 'ui' && (
         <UiSettingsModal
-          onClose={() => setModal(null)}
+          onClose={() => {
+            gearRef.current?.focus()
+            setModal(null)
+          }}
           homeView={homeView}
           onHomeView={changeHomeView}
           panelWidth={panelWidth}

@@ -113,6 +113,10 @@ const EN: Record<string, string> = {
   'Показать еще {n}': 'Show {n} more',
   'Заглушенные сроки сайтов': 'Muted site expirations',
   'Настройки интерфейса': 'Interface settings',
+  'Здесь пусто: все разобрано': 'Nothing here: everything is sorted out',
+  'К списку': 'Back to the list',
+  'Не удалось заглушить: {n}': 'Could not mute: {n}',
+  'идет заглушка…': 'muting…',
   'Применяется сразу и запоминается в этом браузере': 'Applies at once and is remembered in this browser',
   'Разделы плитками сверху, ниже критичные, предупреждения и то, что ждет разбора': 'Section tiles on top, then critical issues, warnings and what is waiting for review',
   'Все серверы и сайты на одной карте, цвет - худшая проблема объекта': 'All servers and sites on one map, the color is the worst issue of the object',
@@ -7948,18 +7952,20 @@ function fill(s: string, params?: Record<string, string | number>): string {
 
 // Текущий язык на уровне модуля — чтобы не-React форматтеры (байты, время «назад»)
 // тоже локализовались. Синхронизируется из провайдера; смена языка ре-рендерит.
-let _curLang: Lang = (localStorage.getItem('kervax_lang') as Lang) || 'ru'
+// язык при загрузке модуля: без хранилища - русский, страница не падает
+function storedLang(): Lang {
+  try {
+    return localStorage.getItem('kervax_lang') === 'en' ? 'en' : 'ru'
+  } catch {
+    return 'ru'
+  }
+}
+let _curLang: Lang = storedLang()
 // eslint-disable-next-line react-refresh/only-export-components
 export const currentLang = (): Lang => _curLang
 
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const [lang, setLangState] = useState<Lang>(() => {
-    try {
-      return localStorage.getItem('kervax_lang') === 'en' ? 'en' : 'ru'
-    } catch {
-      return 'ru'
-    }
-  })
+  const [lang, setLangState] = useState<Lang>(storedLang)
   _curLang = lang
   const setLang = useCallback((l: Lang) => {
     try {

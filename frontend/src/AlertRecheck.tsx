@@ -139,7 +139,9 @@ export function RecheckButton({ refs, jobs, run, blocked = {} }: {
   const failed = rows.some((r) => r.status === 'unavailable')
   const label = busy ? 'Проверяю' : still ? 'Проблема осталась' : failed ? 'Не удалось проверить' : 'Исправил'
   const title = failed ? rows.find((r) => r.status === 'unavailable')?.message : 'Исправил: запросить свежую проверку. Алерт исчезнет только после подтверждения.'
-  return <span className="home-recheck-wrap" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+  return <span className="home-recheck-wrap" onClick={(e) => e.stopPropagation()}
+    // Esc и Tab нужны панели подробностей (закрыть, удержать фокус), остальное строке вокруг не отдаем
+    onKeyDown={(e) => { if (e.key !== 'Escape' && e.key !== 'Tab') e.stopPropagation() }}>
     <button type="button" className={`home-recheck ${still || failed ? 'has-result' : ''}`} disabled={busy}
       title={t(title || '')} aria-label={t('Исправил: перепроверить')} onClick={() => run(eligible)}>
       <span aria-hidden="true">{busy ? '◌' : '☑'}</span> {t(label)}

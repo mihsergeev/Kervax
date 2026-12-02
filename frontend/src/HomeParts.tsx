@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { CountryFlag } from './CountryFlag'
 import { useI18n } from './i18n'
-import type { HomeBlock, HomeFailure, HomeModel, QueueRow } from './homeView'
+import type { HomeArea, HomeBlock, HomeFailure, HomeModel, QueueRow } from './homeView'
 
 // Строка проблемы в списках видов: клик - подробности, справа быстрые действия
 export function IssueLine({ row, current, onSelect, select, quick, inboxRow }: {
@@ -51,7 +51,7 @@ export function RowQuick({ row, model, onMute }: { row: QueueRow; model: HomeMod
         </button>
       )}
       {row.muteKey && (
-        <button type="button" className="home-quick" onClick={() => onMute(row)}
+        <button type="button" className="home-quick" disabled={row.muteBusy} onClick={() => onMute(row)}
           title={row.mutePicker ? t('Не алертить: выбрать срок') : t('Не алертить до нового')}
           aria-label={row.mutePicker ? t('Не алертить: выбрать срок') : t('Не алертить до нового')}>
           <span aria-hidden="true">🔕</span>
@@ -118,5 +118,50 @@ export function EmptyNote({ model, text }: { model: Pick<HomeModel, 'loading' | 
     <p className="muted small home-empty" role="status">
       {model.loading ? t('загрузка…') : model.incomplete ? t('Данные недоступны') : text}
     </p>
+  )
+}
+
+// Сводка раздела, как на плитке командного центра: "работают N из M", "онлайн", "запущено", "подов",
+// "под бэкапом" и подсказка (частично, известных, открытых инцидентов), плюс переход в раздел
+function areaText(area: Pick<HomeArea, 'summary' | 'title'>): string {
+  const { summary, title } = area
+  if (!title) return summary
+  return title.startsWith(summary) ? title : [summary, title].filter(Boolean).join(' · ')
+}
+
+export function AreaSummary({ area, className }: { area: HomeArea; className?: string }) {
+  const { t } = useI18n()
+  return (
+    <div className={`home-area-summary${className ? ` ${className}` : ''}`}>
+      <span className="muted small">{areaText(area)}</span>
+      <button type="button" className="ghost small" onClick={area.open}>
+        {t('Открыть раздел')} <span aria-hidden="true">→</span>
+      </button>
+    </div>
+  )
+}
+
+// Компактная строка разделов над картой: значок, имя, счетчики и сводка; клик - в раздел
+export function AreaStrip({ areas, rows }: { areas: HomeArea[]; rows: Pick<QueueRow, 'area' | 'critical'>[] }) {
+  const { t } = useI18n()
+  if (!areas.length) return null
+  return (
+    <div className="home-area-strip" role="group" aria-label={t('Разделы')}>
+      {areas.map((a) => {
+        const own = rows.filter((row) => row.area === a.area)
+        const crit = own.filter((row) => row.critical).length
+        return (
+          <button key={a.area} type="button" className="home-area-chip" onClick={a.open} title={areaText(a)}
+            aria-label={`${a.label}: ${areaText(a)}. ${t('Открыть раздел')}`}>
+            <span className="home-area-chip-head">
+              <span className="home-ktile-icon" aria-hidden="true">{a.icon}</span>
+              <strong>{a.label}</strong>
+              <SevCounts crit={crit} warn={own.length - crit} incomplete={a.incomplete} />
+            </span>
+            <span className="home-area-chip-sum">{areaText(a)}</span>
+          </button>
+        )
+      })}
+    </div>
   )
 }

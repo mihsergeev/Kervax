@@ -1,4 +1,6 @@
+import { useLayoutEffect, useRef } from 'react'
 import { useAuth } from './auth'
+import { trapTab } from './HomeIssueDetail'
 import { useDomainSuggestionsEnabled } from './domainDiscovery'
 import type { HomeView } from './homeView'
 import { useI18n, type Lang } from './i18n'
@@ -32,6 +34,12 @@ export function UiSettingsModal({ onClose, homeView, onHomeView, panelWidth, onW
   // подсказки доменов показываются на главной только тем, кто может добавить сайт
   const showDomains = !isViewer && (sections.length === 0 || sections.includes('sites'))
   useEscape(onClose)
+  // фокус сразу внутрь окна - на выбранный вид главной; Tab не уходит наружу. Вернуть фокус на ⚙ -
+  // забота onClose (кнопка, открывшая окно, - пункт меню, его уже нет)
+  const box = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    box.current?.querySelector<HTMLElement>('input[name="ui-home-view"]:checked')?.focus()
+  }, [])
 
   const seg = <T extends string>(name: string, value: T, options: { value: T; label: string }[], on: (v: T) => void) => (
     <div className="ui-set-seg">
@@ -47,8 +55,8 @@ export function UiSettingsModal({ onClose, homeView, onHomeView, panelWidth, onW
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="card modal ui-set-modal" role="dialog" aria-modal="true" aria-labelledby="ui-set-title"
-        onClick={(e) => e.stopPropagation()}>
+      <div ref={box} className="card modal ui-set-modal" role="dialog" aria-modal="true" aria-labelledby="ui-set-title"
+        onClick={(e) => e.stopPropagation()} onKeyDown={(e) => trapTab(e, box.current)}>
         <div className="al-head">
           <h3 id="ui-set-title">{t('Настройки интерфейса')}</h3>
           <button type="button" className="ghost icon-btn ui-set-close" onClick={onClose}

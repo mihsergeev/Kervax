@@ -1058,19 +1058,53 @@ button.home-quick:active { transform: none; }
 .home-xblock-body { min-width: 0; overflow-wrap: anywhere; }
 .home-xblock-body .home-domain-suggestions { margin: 0; padding: 0; border: 0; background: none; }
 .home-xblock-body .home-queue-entry > .home-queue-row { padding-inline: 0.3rem; }
-.home-xblocks {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr));
-  align-items: start;
-  gap: 0.75rem;
-  margin-block-start: 0.75rem;
-}
-.home-xblocks > .home-xblock {
+/* второстепенные блоки карты: одной колонкой под картой */
+.home-map-blocks { grid-area: blocks; display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; }
+.home-map-blocks > .home-xblock {
   border: 1px solid color-mix(in srgb, var(--tone) 30%, var(--border));
   border-radius: 12px;
   background: color-mix(in srgb, var(--tone) 4%, var(--bg-card));
 }
-:root[data-theme='light'] .home-xblocks > .home-xblock { box-shadow: var(--shadow-card); }
+:root[data-theme='light'] .home-map-blocks > .home-xblock { box-shadow: var(--shadow-card); }
+
+/* сводка раздела: в шапке вида раздела инбокса и строкой над картой */
+.home-area-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.3rem 0.75rem;
+  padding: 0.45rem var(--triage-gutter);
+  border-block-end: 1px solid var(--border);
+}
+.home-area-summary > .muted { min-width: 0; overflow-wrap: anywhere; }
+.home-area-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.5rem;
+  margin-block-end: 0.75rem;
+}
+button.home-area-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.15rem;
+  min-width: 0;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card);
+  color: var(--text);
+  box-shadow: none;
+  font: inherit;
+  text-align: start;
+}
+:root[data-theme='light'] button.home-area-chip { box-shadow: var(--shadow-card); }
+button.home-area-chip:hover { border-color: var(--border-strong); background: var(--card-hover); }
+.home-area-chip-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.45rem; font-size: 0.88rem; }
+.home-area-chip-head > .home-n, .home-area-chip-head > .home-ns { margin-inline-start: auto; }
+.home-area-chip-sum { color: var(--text-muted); font-size: 0.76rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-detail-back { align-self: flex-start; margin-block-start: 0.35rem; }
 
 /* Командный центр */
 .home-ktiles {
@@ -1165,12 +1199,17 @@ button.home-ccard-title:active { transform: none; }
 .home-ccard-acts.home-queue-inspector-actions { margin: 0.15rem 0 0; padding: 0; border: 0; }
 
 /* Карта парка */
+/* слева карта и под ней блоки, справа список во всю высоту: пустого места под картой нет */
 .home-map-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  grid-template-areas: 'map list' 'blocks list';
   align-items: start;
   gap: 0.75rem;
 }
+.home-map-grid > .home-map-card { grid-area: map; }
+.home-map-grid > .home-map-list { grid-area: list; }
 .home-page .home-map-card { padding: 0.4rem var(--triage-gutter) 0.8rem; }
 .home-map-head {
   display: flex;
@@ -1362,7 +1401,9 @@ button.home-detail-close {
   .home-inbox-grid, .home-inbox[data-pane] .home-inbox-grid { grid-template-columns: 11rem minmax(0, 1fr); }
 }
 @media (max-width: 860px) {
-  .home-cmd-cols, .home-map-grid { grid-template-columns: minmax(0, 1fr); }
+  .home-cmd-cols { grid-template-columns: minmax(0, 1fr); }
+  /* узко: карта, список, блоки */
+  .home-map-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'map' 'list' 'blocks'; }
   .home-map-list { position: static; }
   .home-inbox-grid, .home-inbox[data-pane] .home-inbox-grid { grid-template-columns: minmax(0, 1fr); }
   /* навигация инбокса - лентой со своей прокруткой, страница вбок не едет */
@@ -1372,7 +1413,7 @@ button.home-detail-close {
   .home-inbox-nav-label { overflow: visible; }
 }
 @media (max-width: 560px) {
-  .home-ktiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.45rem; }
+  .home-ktiles, .home-area-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.45rem; }
   .home-line-age { display: none; }
   .home-map-tiles--srv { grid-template-columns: repeat(auto-fill, minmax(4.4rem, 1fr)); }
   .home-drawer {

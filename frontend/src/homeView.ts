@@ -64,9 +64,11 @@ export type QueueRow = QueueIssue & {
   recheck: RecheckRef[]
   mutes: MuteTarget[]
   // 🔕 у строки и клавиша m: открыть выбор срока (mutePicker - его надо показать в подробностях) или,
-  // у пунктов "Требует действий", заглушить до нового сразу, как кнопка 🔕 в строке
-  muteKey?: () => void
+  // у пунктов "Требует действий", заглушить до нового сразу, как кнопка 🔕 в строке. Сразу - промис:
+  // true, когда сервер подтвердил; muteBusy - такая заглушка уже идет
+  muteKey?: () => void | Promise<boolean>
   mutePicker?: boolean
+  muteBusy?: boolean
   // 📌 и клавиша e: отметить известной (окно с текстом и сроком)
   markKnown?: () => void
 }
@@ -103,10 +105,24 @@ export type HomeModel = {
   canAct: boolean
   recheck: (refs: RecheckRef[]) => Promise<void>
   recheckBusy: (refs: RecheckRef[]) => boolean
-  bulkMute: (rows: QueueRow[], how: BulkMute) => Promise<{ done: number; failed: number }>
+  // done и failed - строки, а не ключи; stopped - вход протух (401), серия остановлена
+  bulkMute: (rows: QueueRow[], how: BulkMute) => Promise<{ done: number; failed: number; stopped: boolean }>
   expectedGone: (ids: string[]) => boolean
   openObject: (key: string) => void
 }
+
+// Снимок выбранной проблемы: если строка пропадет, карточка покажет последнее, что о ней знала. Пока
+// строка жива, снимок обновляется (текст, длительность, состав группы)
+export type Snapshot = Pick<QueueRow, 'key' | 'icon' | 'title' | 'name' | 'country' | 'age' | 'details' | 'note' | 'sectionLabel'
+  | 'critical'> & { ids: string[]; group: boolean }
+
+export const snapshotOf = (row: QueueRow): Snapshot => ({
+  key: row.key, icon: row.icon, title: row.title, name: row.name, country: row.country, age: row.age, details: row.details,
+  note: row.note, sectionLabel: row.sectionLabel, critical: row.critical, ids: row.ids ?? [row.key], group: !!row.members,
+})
+
+export const sameSnapshot = (a: Snapshot | null | undefined, b: Snapshot): boolean => !!a &&
+  (Object.keys(b) as (keyof Snapshot)[]).every((k) => k === 'ids' ? a.ids.join('\n') === b.ids.join('\n') : a[k] === b[k])
 
 // счетчик: пока данные не пришли или источник недоступен, ноль не показываем
 export const shownCount = (n: number, incomplete: boolean): number | string => n || (incomplete ? '—' : 0)
@@ -163,6 +179,19 @@ export function mapTiles(objects: MapObject[], rows: Pick<QueueRow, 'key' | 'cri
 
 export const rowsOfObject = <R extends Pick<QueueRow, 'objects'>>(rows: R[], object: string | null): R[] =>
   object ? rows.filter((row) => row.objects.includes(object)) : rows
+
+// Серверы на карте у учетки без раздела "Серверы": только те, что она и так видит в строках доступных
+// ей разделов (и в известных проблемах), - не весь парк по именам
+export function visibleObjects(objects: MapObject[], rows: Pick<QueueRow, 'objects'>[], all: boolean): MapObject[] {
+  if (all) return objects
+  const seen = new Set(rows.flatMap((row) => row.objects))
+  return objects.filter((o) => seen.has(o.key) || o.known)
+}
+
+// Раздел, где у объекта реально есть данные: раздел первой его строки (Docker, Kubernetes, бэкапы...)
+export function objectArea(rows: Pick<QueueRow, 'objects' | 'area'>[], object: string): TallyTile | null {
+  return rows.find((row) => row.objects.includes(object))?.area ?? null
+}
 
 // ---- инбокс
 export type InboxView = 'all' | 'critical' | 'warnings' | `area:${TallyTile}` | `block:${string}`
@@ -258,13 +287,16 @@ export function isTextEntry(el: KeyTarget): boolean {
 
 export function inboxAction(
   e: { key: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean },
-  // onRow - фокус на самой строке списка: Enter там открывает строку, как и без фокуса
-  ctx: { target: KeyTarget; modal: boolean; onRow?: boolean },
+  // onRow - фокус на самой строке списка: Enter там открывает строку, как и без фокуса.
+  // inList - фокус внутри списка инбокса: только там стрелки двигают курсор, а не прокручивают страницу.
+  // modal - модалка или открытое меню ⚙: клавиши молчат
+  ctx: { target: KeyTarget; modal: boolean; onRow?: boolean; inList?: boolean },
 ): InboxAction | null {
   if (ctx.modal || e.ctrlKey || e.metaKey || e.altKey || isTextEntry(ctx.target)) return null
   const tag = ctx.target?.tagName?.toUpperCase()
-  // Enter на кнопке или ссылке - сама кнопка, а не "открыть строку"
-  if (e.key === 'Enter' && !ctx.onRow && (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY')) return null
+  // Enter на кнопке, ссылке или галке - сама кнопка, а не "открыть строку"
+  if (e.key === 'Enter' && !ctx.onRow && (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || tag === 'INPUT')) return null
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !ctx.inList) return null
   switch (e.key) {
     case 'j': case 'ArrowDown': return 'down'
     case 'k': case 'ArrowUp': return 'up'

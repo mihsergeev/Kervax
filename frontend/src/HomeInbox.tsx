@@ -1,53 +1,69 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useI18n } from './i18n'
 import {
-  bulkPlan, followFocus, inboxAction, inboxRows, moveIndex, orderRows, rowsInArea, shownCount,
-  type BulkMute, type HomeModel, type InboxAction, type InboxView, type QueueRow,
+  bulkPlan, followFocus, inboxAction, inboxRows, moveIndex, orderRows, pruneSelection, rowsInArea, sameSnapshot, shownCount,
+  snapshotOf, type BulkMute, type HomeModel, type InboxAction, type InboxView, type QueueRow, type Snapshot,
 } from './homeView'
-import { HomeDrawer, HomeIssueDetail, modalOpen, useMedia } from './HomeIssueDetail'
-import { BlockCard, EmptyNote, Failures, IssueLine } from './HomeParts'
+import { HomeDrawer, HomeIssueDetail, modalOpen, useFocusRescue, useMedia } from './HomeIssueDetail'
+import { AreaSummary, BlockCard, EmptyNote, Failures, IssueLine } from './HomeParts'
 
 type Cursor = { key: string; index: number; ids: string[] }
 const cursorOf = (row: QueueRow, index: number): Cursor => ({ key: row.key, index, ids: row.ids ?? [row.key] })
-const snapOf = (row: QueueRow) => ({
-  key: row.key, icon: row.icon, title: row.title, name: row.name, country: row.country, age: row.age, details: row.details,
-  note: row.note, sectionLabel: row.sectionLabel, critical: row.critical, ids: row.ids ?? [row.key], group: !!row.members,
-})
+const rowButton = (key: string) =>
+  document.querySelector<HTMLElement>(`.home-inbox-list [data-row-key="${CSS.escape(key)}"] .home-line-main`)
 
 // Инбокс разбора: слева виды и разделы со счетчиками, второстепенные блоки - отдельными видами,
 // в центре полный список с галками и массовыми действиями, справа всегда подробности выбранной.
-// Клавиши j/k (стрелки), x, Enter, r, m, e - когда фокус не в поле ввода и нет модалки
+// Клавиши j/k (стрелки - только в списке), x, Enter, r, m, e - когда фокус не в поле ввода и нет
+// модалки или меню. Действие идет к строке с фокусом; фокус и курсор - одно и то же
 export function HomeInbox({ model }: { model: HomeModel }) {
   const { t } = useI18n()
   const narrow = useMedia('(max-width: 1100px)')
   const [view, setView] = useState<InboxView>('all')
+  // заголовок выбранного блока: блок может на время опустеть и пропасть из модели, вид остается
+  const [blockMeta, setBlockMeta] = useState<{ key: string; icon: string; title: string } | null>(null)
   const [cursor, setCursor] = useState<Cursor | null>(null)
   const [moved, setMoved] = useState<string | null>(null)
-  const [snap, setSnap] = useState<ReturnType<typeof snapOf> | null>(null)
+  const [snap, setSnap] = useState<Snapshot | null>(null)
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set())
   const [drawer, setDrawer] = useState(false)
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [focusPicker, setFocusPicker] = useState(0)
+  // j/k и "К списку" переносят фокус на строку курсора после рендера
+  const [focusReq, setFocusReq] = useState<{ key: string; n: number } | null>(null)
+  const root = useRef<HTMLDivElement>(null)
   const pane = useRef<HTMLElement>(null)
 
-  const block = view.startsWith('block:') ? model.blocks.find((b) => `block:${b.key}` === view) : undefined
-  // блок опустел (все разобрали) - обратно ко всем проблемам
-  if (view.startsWith('block:') && !block) setView('all')
-  const list = block ? [] : orderRows(inboxRows(model.rows, view))
+  const isBlock = view.startsWith('block:')
+  const block = isBlock ? model.blocks.find((b) => `block:${b.key}` === view) : undefined
+  const area = view.startsWith('area:') ? model.areas.find((a) => `area:${a.area}` === view) : undefined
+  // в виде раздела "—" и "данные недоступны" - по источнику этого раздела, а не всей главной
+  const incomplete = area ? area.incomplete : model.incomplete
+  const list = isBlock ? [] : orderRows(inboxRows(model.rows, view))
   const pos = followFocus(list, cursor, model.expectedGone)
   const current = pos.gone ? undefined : list[pos.index]
   if (current && (cursor?.key !== current.key || cursor.index !== pos.index)) {
     if (pos.moved) setMoved(current.key)
+    // строку убрало свое действие (заглушка, известная): панель на узком экране закрывается, фокус -
+    // на строку, вставшую на ее место
+    else if (cursor && cursor.key !== current.key && drawer) setDrawer(false)
     setCursor(cursorOf(current, pos.index))
   }
-  if (current && snap?.key !== current.key) setSnap(snapOf(current))
+  // снимок свежий, пока строка жива: пропавшая покажет последнее состояние
+  if (current && !sameSnapshot(snap, snapshotOf(current))) setSnap(snapshotOf(current))
   const gone = pos.gone && snap && cursor?.key === snap.key ? snap : null
+  const rescue = useFocusRescue(root, '.home-line-main', current?.key)
+  // пропавшие строки уходят и из выбора: массовое действие не уйдет к тому, чего уже нет
+  const pruned = pruneSelection(selected, list)
+  if (pruned.size !== selected.size) setSelected(pruned)
   const chosen = list.filter((row) => selected.has(row.key))
   const plan = bulkPlan(chosen)
 
   const pickView = (next: InboxView) => {
     setView(next)
+    const b = next.startsWith('block:') ? model.blocks.find((x) => `block:${x.key}` === next) : undefined
+    setBlockMeta(b ? { key: b.key, icon: b.icon, title: b.title } : null)
     setCursor(null)
     setSelected(new Set())
     setStatus('')
@@ -56,6 +72,10 @@ export function HomeInbox({ model }: { model: HomeModel }) {
   const focusRow = (row: QueueRow, index: number) => {
     setCursor(cursorOf(row, index))
     setMoved(null)
+  }
+  const moveFocusTo = (row: QueueRow, index: number) => {
+    focusRow(row, index)
+    setFocusReq((prev) => ({ key: row.key, n: (prev?.n ?? 0) + 1 }))
   }
   const toggle = (key: string) => setSelected((prev) => {
     const next = new Set(prev)
@@ -72,24 +92,49 @@ export function HomeInbox({ model }: { model: HomeModel }) {
   }
   const runMute = async (how: BulkMute) => {
     setBusy(true)
-    const { done, failed } = await model.bulkMute(chosen, how)
+    const { done, failed, stopped } = await model.bulkMute(chosen, how)
     setBusy(false)
+    if (stopped) return
     setSelected(new Set())
     setStatus(failed ? t('Заглушено: {n}, с ошибкой: {f}', { n: done, f: failed }) : t('Заглушено: {n}', { n: done }))
   }
+  const muteOne = (row: QueueRow) => {
+    if (row.muteBusy) {
+      setStatus(t('идет заглушка…'))
+      return
+    }
+    if (!row.muteKey) {
+      setStatus(t('Эту строку отсюда не заглушить'))
+      return
+    }
+    const result = row.muteKey()
+    if (row.mutePicker) {
+      if (narrow) setDrawer(true)
+      setFocusPicker((n) => n + 1)
+      return
+    }
+    // до нового: успех - только когда сервер ответил
+    const name = row.name || row.title
+    setStatus(t('идет заглушка…'))
+    void Promise.resolve(result).then((ok) => setStatus(ok === false ? '' : t('Заглушено до нового: {name}', { name })))
+  }
 
-  // клавиши читают свежее состояние через ref: подписка на документ одна на весь вид
-  const handle = (action: InboxAction): boolean => {
-    if (block) return false
-    const row = current
+  // клавиши читают свежее состояние через ref: подписка на документ одна на весь вид.
+  // rowKey - строка, где стоит фокус (сама строка или ее галка): действие к ней, а не к курсору
+  const handle = (action: InboxAction, rowKey: string | null): boolean => {
+    if (isBlock) return false
+    const at = rowKey ? list.findIndex((r) => r.key === rowKey) : -1
+    const row = at >= 0 ? list[at] : current
+    if (at >= 0 && row && cursor?.key !== row.key) focusRow(row, at)
     switch (action) {
       case 'down':
       case 'up': {
         if (!list.length) return false
         // проблема пропала: ее место заняла следующая, вниз - на нее
-        const base = gone && action === 'down' ? pos.index - 1 : pos.index
+        const from = at >= 0 ? at : pos.index
+        const base = at < 0 && gone && action === 'down' ? from - 1 : from
         const index = moveIndex(base, action === 'down' ? 1 : -1, list.length)
-        focusRow(list[index], index)
+        moveFocusTo(list[index], index)
         return true
       }
       case 'toggle':
@@ -108,15 +153,7 @@ export function HomeInbox({ model }: { model: HomeModel }) {
         return true
       case 'mute':
         if (!row) return false
-        if (!row.muteKey) {
-          setStatus(t('Эту строку отсюда не заглушить'))
-          return true
-        }
-        row.muteKey()
-        if (row.mutePicker) {
-          if (narrow) setDrawer(true)
-          setFocusPicker((n) => n + 1)
-        } else setStatus(t('Заглушено до нового: {name}', { name: row.name || row.title }))
+        muteOne(row)
         return true
       case 'known':
         if (!row) return false
@@ -132,17 +169,27 @@ export function HomeInbox({ model }: { model: HomeModel }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target instanceof HTMLElement ? e.target : null
-      const action = inboxAction(e, { target, modal: modalOpen(), onRow: !!target?.closest('[data-inbox-row]') })
-      if (action && handler.current(action)) e.preventDefault()
+      const inList = !!target?.closest('.home-inbox-list')
+      const rowKey = inList ? target?.closest<HTMLElement>('[data-row-key]')?.dataset.rowKey ?? null : null
+      const action = inboxAction(e, { target, modal: modalOpen(), onRow: !!target?.closest('[data-inbox-row]'), inList })
+      if (action && handler.current(action, rowKey)) e.preventDefault()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [])
-  // строка под курсором видна, даже если ее увели клавишами за край экрана
+  // j/k: фокус на строку курсора (она же видна на экране)
+  useEffect(() => {
+    if (focusReq) rowButton(focusReq.key)?.focus()
+  }, [focusReq])
+  // строка под курсором видна, даже если ее увели за край экрана
   const currentKey = current?.key
   useEffect(() => {
     if (!currentKey) return
     document.querySelector(`.home-inbox-list [data-row-key="${CSS.escape(currentKey)}"]`)?.scrollIntoView?.({ block: 'nearest' })
+  }, [currentKey])
+  // другая проблема в панели - читать с начала
+  useLayoutEffect(() => {
+    if (pane.current) pane.current.scrollTop = 0
   }, [currentKey])
   // m открыл выбор срока: фокус на первый вариант, чтобы выбрать с клавиатуры
   useEffect(() => {
@@ -160,14 +207,24 @@ export function HomeInbox({ model }: { model: HomeModel }) {
       {extra}<span className="home-inbox-nav-label">{label}</span><span className="home-inbox-nav-n">{n}</span>
     </button>
   )
+  // "К списку": на узком экране панель закрывается, фокус - на строку, вставшую на место пропавшей
+  const back = () => {
+    const row = list[pos.index]
+    setDrawer(false)
+    if (row) moveFocusTo(row, pos.index)
+    else setCursor(null)
+  }
   const detail = (onClose?: () => void) => (
-    <HomeIssueDetail row={current} gone={gone} moved={!!current && moved === current.key} onClose={onClose} />
+    <HomeIssueDetail row={current} gone={gone} moved={!!current && moved === current.key} onClose={onClose} onBack={back} />
   )
   const allOn = model.canAct && list.length > 0 && chosen.length === list.length
   const of = (n: number) => (n < chosen.length ? ` · ${t('{n} из {total}', { n, total: chosen.length })}` : '')
+  // блок опустел и пропал из модели: в навигации он остается, пока на нем стоят
+  const lostBlock = isBlock && !block && blockMeta && `block:${blockMeta.key}` === view ? blockMeta : null
 
   return (
-    <div className="home-inbox" data-pane={!block && !narrow ? true : undefined}>
+    <div className="home-inbox" ref={root} data-pane={!isBlock && !narrow ? true : undefined}
+      onFocus={rescue.onFocus} onBlur={rescue.onBlur}>
       <Failures failures={model.failures} />
       <div className="home-inbox-grid">
         <nav className="chart-card home-inbox-nav" aria-label={t('Виды инбокса')}>
@@ -180,16 +237,31 @@ export function HomeInbox({ model }: { model: HomeModel }) {
           {model.areas.map((a) => navItem(`area:${a.area}`, a.label,
             shownCount(rowsInArea(model.rows, a.area).length, a.incomplete),
             <span className="home-inbox-nav-icon" aria-hidden="true">{a.icon}</span>))}
-          {model.blocks.length > 0 && <hr />}
+          {(model.blocks.length > 0 || lostBlock) && <hr />}
           {model.blocks.map((b) => navItem(`block:${b.key}`, b.title, b.count,
             <span className="home-inbox-nav-icon" aria-hidden="true">{b.icon}</span>))}
+          {lostBlock && navItem(`block:${lostBlock.key}`, lostBlock.title, 0,
+            <span className="home-inbox-nav-icon" aria-hidden="true">{lostBlock.icon}</span>)}
         </nav>
-        {block ? (
+        {isBlock ? (
           <section className="chart-card home-inbox-list home-inbox-block">
-            <BlockCard block={block} headingLevel={2} />
+            {block ? <BlockCard block={block} headingLevel={2} /> : (
+              <section className="home-xblock home-xblock--soft" aria-label={lostBlock?.title}>
+                <h2 className="home-xblock-head">
+                  <span aria-hidden="true">{lostBlock?.icon}</span> {lostBlock?.title} <span className="net-n">0</span>
+                </h2>
+                <p className="muted small home-empty" role="status">{t('Здесь пусто: все разобрано')}</p>
+              </section>
+            )}
           </section>
         ) : (
-          <section className="chart-card home-inbox-list" aria-labelledby="home-inbox-head">
+          <section className="chart-card home-inbox-list" aria-labelledby="home-inbox-head"
+            onFocus={(e) => {
+              // Tab или клик по строке: курсор туда же, где фокус
+              const key = e.target.closest<HTMLElement>('[data-row-key]')?.dataset.rowKey
+              const index = key ? list.findIndex((r) => r.key === key) : -1
+              if (index >= 0 && cursor?.key !== key) focusRow(list[index], index)
+            }}>
             <div className="home-inbox-head">
               {model.canAct && list.length > 0 && (
                 <label className="home-inbox-check" title={t('Выбрать все')}>
@@ -199,11 +271,11 @@ export function HomeInbox({ model }: { model: HomeModel }) {
               )}
               <h2 id="home-inbox-head">
                 {view === 'all' ? t('Все активные') : view === 'critical' ? t('Критичные')
-                  : view === 'warnings' ? t('Предупреждения')
-                    : model.areas.find((a) => `area:${a.area}` === view)?.label}
-                {' '}<span className="net-n">{shownCount(list.length, model.incomplete)}</span>
+                  : view === 'warnings' ? t('Предупреждения') : area?.label}
+                {' '}<span className="net-n">{shownCount(list.length, incomplete)}</span>
               </h2>
             </div>
+            {area && <AreaSummary area={area} className="home-inbox-area" />}
             {chosen.length > 0 && (
               <div className="home-bulk" role="toolbar" aria-label={t('Действия с выбранными')}>
                 <b>{t('Выбрано: {n}', { n: chosen.length })}</b>
@@ -258,7 +330,7 @@ export function HomeInbox({ model }: { model: HomeModel }) {
                     )} />
                 ))}
               </div>
-            ) : <EmptyNote model={model} text={t('Нет активных проблем')} />}
+            ) : <EmptyNote model={{ loading: model.loading, incomplete }} text={t('Нет активных проблем')} />}
             <div className="home-inbox-keys small">
               <span><kbd>j</kbd>/<kbd>k</kbd> {t('вниз/вверх')}</span>
               {model.canAct && <span><kbd>x</kbd> {t('выбрать')}</span>}
@@ -272,14 +344,15 @@ export function HomeInbox({ model }: { model: HomeModel }) {
             </div>
           </section>
         )}
-        {!block && !narrow && (
+        {!isBlock && !narrow && (
           <aside ref={pane} className="chart-card home-inbox-pane" aria-label={t('Карточка проблемы')}>
             {detail()}
           </aside>
         )}
       </div>
-      {!block && narrow && (
-        <HomeDrawer open={drawer && (!!current || !!gone)} onClose={() => setDrawer(false)} label={t('Карточка проблемы')}>
+      {!isBlock && narrow && (
+        <HomeDrawer open={drawer && (!!current || !!gone)} onClose={() => setDrawer(false)} label={t('Карточка проблемы')}
+          contentKey={current?.key ?? gone?.key}>
           {detail(() => setDrawer(false))}
         </HomeDrawer>
       )}

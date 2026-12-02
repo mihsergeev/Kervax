@@ -119,10 +119,34 @@ def test_mutes_of_one_server_run_in_sequence(result):
 
 def test_inbox_keys(result):
     k = result["inbox"]["keys"]
-    assert k["plain"] == ["down", "up", "down", "up", "toggle", "open", "recheck", "mute", "known", None, None]
+    # стрелки без фокуса в списке не перехватываются: страница прокручивается как обычно
+    assert k["plain"] == ["down", "up", None, None, "toggle", "open", "recheck", "mute", "known", None, None]
     for name in ("textInput", "search", "textarea", "select", "editable", "modal", "ctrl", "meta", "enterButton"):
         assert k[name] is None, name
     assert k["checkbox"] == "toggle"
     assert k["enterRow"] == "open"
     assert k["jOnButton"] == "down"
     assert result["inbox"]["textEntry"] == [False, True, False]
+
+
+def test_inbox_arrows_only_in_list_and_checkbox_keys(result):
+    i = result["inbox"]
+    assert i["arrows"]["inList"] == ["down", "up"]
+    assert i["arrows"]["header"] == [None, None]
+    assert i["enterCheckbox"] is None
+    assert i["xCheckbox"] == "toggle"
+    assert i["altJ"] is None and i["ctrlJ"] is None
+
+
+def test_snapshot_follows_live_row(result):
+    s = result["snapshot"]
+    assert s == {"same": True, "title": False, "age": False, "ids": False, "none": False}
+
+
+def test_map_respects_section_rights(result):
+    r = result["rights"]
+    # srv:1, srv:2, srv:3 есть в строках, srv:4 - известная проблема, srv:5 учетке не виден
+    assert r["limited"] == ["srv:1", "srv:2", "srv:3", "srv:4"]
+    assert r["all"] == 2
+    # у srv:3 первая строка - группа ПО в "Серверах"
+    assert r["area"] == ["docker", "servers", None]

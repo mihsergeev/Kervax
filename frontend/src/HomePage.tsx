@@ -38,7 +38,7 @@ import { HomeIssueMember } from './HomeIssueMember'
 import { grpLabel, grpMuteTip } from './homeGroups'
 import { HomeDomainSuggestions, useDomainSuggestions } from './HomeDomainSuggestions'
 import type { BulkMute, HomeArea, HomeBlock, HomeFailure, HomeModel, HomeView, MapObject, MuteTarget, QueueIssue, QueueRow } from './homeView'
-import { bulkPlan, byServer } from './homeView'
+import { bulkPlan, byServer, objectArea, visibleObjects } from './homeView'
 import { HomeCommand } from './HomeCommand'
 import { HomeMap } from './HomeMap'
 import { HomeInbox } from './HomeInbox'
@@ -639,7 +639,9 @@ function RetirePortButton({ id, port, since, onDone, onUnauthorized }: {
       setBusy(false)
     }
   }
-  return <span className="home-recheck-wrap" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+  return <span className="home-recheck-wrap" onClick={(e) => e.stopPropagation()}
+    // Esc и Tab нужны панели подробностей (закрыть, удержать фокус), остальное строке вокруг не отдаем
+    onKeyDown={(e) => { if (e.key !== 'Escape' && e.key !== 'Tab') e.stopPropagation() }}>
     <button type="button" className="home-recheck" disabled={busy} onClick={retire}
       title={t('Если порт снова появится, панель начнет отслеживать его заново')}>
       {busy ? t('Снимаем алерт…') : t('Порт больше не нужен')}
@@ -741,13 +743,15 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   }, [load, markDone])
   // Заглушить до нового (on) или вернуть пункты "Требует действий": ключ пункта в alert_mutes сервера.
   // Прежние заглушки того же вида (до "@") уходят: они про то, чего на сервере уже нет
-  const muteActs = async (list: ActItem[], on: boolean) => {
+  // сколько пунктов сервер подтвердил: клавиша m пишет успех только после ответа
+  const muteActs = async (list: ActItem[], on: boolean): Promise<number> => {
     const todo = list.filter((it) => it.id != null && it.mute)
     const results = await Promise.allSettled(todo.map((it) =>
       on ? muteServerKeys(it.id!, [it.mute!], [], true) : muteServerKeys(it.id!, [], [it.mute!])))
     for (const result of results) if (result.status === 'rejected') toastError(result.reason)
     if (on) markDone(todo.filter((_, i) => results[i].status === 'fulfilled').map((it) => `action-${it.key}`))
     load()
+    return results.filter((r) => r.status === 'fulfilled').length
   }
   // 🔕 с выбором срока: на час, день, неделю (снуз) или постоянно. Ключи без снуза (рост памяти,
   // перезапуски, пропавший порт - их бэкенд читает только из alert_mutes) глушатся сразу постоянно
@@ -1020,9 +1024,9 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     const text = name && it.text.startsWith(namePrefix) ? it.text.slice(namePrefix.length) : it.text
     return { name, text, preview: queuePreview(text) }
   }
-  const muteAct = (it: ActItem) => {
+  const muteAct = (it: ActItem): Promise<boolean> => {
     setActBusy(true)
-    muteActs([it], true).finally(() => setActBusy(false))
+    return muteActs([it], true).then((n) => n > 0).finally(() => setActBusy(false))
   }
   const actActions = (it: ActItem, useLabel = false) => {
     if (isViewer) return null
@@ -1031,7 +1035,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
       {recheckAction(actRef(it))}
       {it.mute && it.grp && (
         <button type="button" className={useLabel ? 'ghost small' : 'quick-mute'} title={tip} aria-label={tip} disabled={actBusy}
-          onClick={() => muteAct(it)}>
+          onClick={() => void muteAct(it)}>
           <span aria-hidden="true">🔕</span>{useLabel && ` ${t('Не алертить')}`}
         </button>
       )}
@@ -1162,7 +1166,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     docker: 'Docker', kuber: 'Kubernetes', backups: t('Бэкапы'),
   }
   type RowExtra = Pick<QueueRow, 'objects' | 'recheck' | 'mutes'>
-    & Partial<Pick<QueueRow, 'members' | 'ids' | 'muteKey' | 'mutePicker' | 'markKnown'>>
+    & Partial<Pick<QueueRow, 'members' | 'ids' | 'muteKey' | 'mutePicker' | 'muteBusy' | 'markKnown'>>
   const queueRow = (key: string, section: Section, critical: boolean, issue: QueueIssue, extra: RowExtra): QueueRow =>
     ({ ...issue, key, area: tallyTile(section), critical, sectionLabel: sectionLabels[section] ?? section, ...extra })
   // ключи заглушки строк для массовых действий; учетка только для просмотра не глушит ничего
@@ -1222,7 +1226,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
         }, {
           objects: objs([it.id != null ? `srv:${it.id}` : undefined]), recheck: eligible(actRef(it)), mutes,
           // до нового глушится сразу, как 🔕 у строки: вернуть можно в карточке сервера
-          muteKey: mutes.length && !actBusy ? () => muteAct(it) : undefined,
+          muteKey: mutes.length ? () => muteAct(it) : undefined, muteBusy: actBusy,
         })
       }
       const label = grpLabel(row.grp, t)
@@ -1259,29 +1263,43 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     const targets = how === 'new' ? plan.untilNew : how === 'forever' ? plan.forever : plan.snooze
     const hours = how === 'hour' ? 1 : how === 'day' ? 24 : 24 * 7
     const done = new Set<string>()
-    let failed = 0
+    const errors: string[] = []
+    // первый 401 останавливает серию: вход протух, остальные запросы ушли бы впустую
+    let stopped = false
     await Promise.all(byServer(targets).map(async (list) => {
       for (const m of list) {
+        if (stopped) return
         try {
           if (how === 'new') await muteServerKeys(m.server, [m.key], [], true)
           else if (how === 'forever') await muteServerKeys(m.server, [m.key])
           else await snoozeServerAlert(m.server, m.key, hours)
           done.add(`${m.server}|${m.key}`)
         } catch (e) {
-          failed++
-          if (e instanceof ApiError && e.status === 401) onUnauthorized()
-          else toastError(e)
+          if (e instanceof ApiError && e.status === 401) {
+            if (!stopped) {
+              stopped = true
+              onUnauthorized()
+            }
+            return
+          }
+          errors.push(e instanceof Error && e.message ? e.message : t('Ошибка'))
         }
       }
     }))
-    // строка уходит ожидаемо, только если заглушены все ее ключи этого способа
+    // строка уходит ожидаемо, только если заглушены все ее ключи этого способа; счет - строками
     const applies = (m: MuteTarget) => how === 'new' ? m.mode === 'new' : m.mode === 'alert' && (how === 'forever' || m.snooze)
-    markDone(rows.filter((r) => {
-      const own = r.mutes.filter(applies)
-      return own.length > 0 && own.every((m) => done.has(`${m.server}|${m.key}`))
-    }).flatMap((r) => r.ids ?? [r.key]))
+    const touched = rows.filter((r) => r.mutes.some(applies))
+    const full = touched.filter((r) => r.mutes.filter(applies).every((m) => done.has(`${m.server}|${m.key}`)))
+    markDone(full.flatMap((r) => r.ids ?? [r.key]))
+    if (stopped) return { done: full.length, failed: touched.length - full.length, stopped }
+    // ошибки - одним сообщением, а не по тосту на ключ
+    if (errors.length) {
+      const reasons = [...new Set(errors)]
+      toastError(t('Не удалось заглушить: {n}', { n: errors.length }) + ' - ' + reasons.slice(0, 3).join('; ')
+        + (reasons.length > 3 ? '…' : ''))
+    }
     load()
-    return { done: done.size, failed }
+    return { done: full.length, failed: touched.length - full.length, stopped }
   }
 
   const loadingText = t('загрузка…')
@@ -1535,8 +1553,10 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
 
   // Карта парка: все серверы и сайты, известная проблема без живых - своим цветом
   const knownObjects = new Set(knownRows.map((it) => `${it.check ? 'site' : 'srv'}:${it.id}`))
+  // без раздела "Серверы" на карте только серверы, которые учетка и так видит в строках своих разделов
   const mapServers: MapObject[] = showServerData
-    ? srvList.map((s) => ({ key: `srv:${s.id}`, name: s.name, known: knownObjects.has(`srv:${s.id}`) })) : []
+    ? visibleObjects(srvList.map((s) => ({ key: `srv:${s.id}`, name: s.name, known: knownObjects.has(`srv:${s.id}`) })),
+        queueRows, showSrv) : []
   const mapSites: MapObject[] = showSites
     ? (ov?.checks ?? []).filter((c) => c.enabled)
         .map((c) => ({ key: `site:${c.id}`, name: c.name, known: knownObjects.has(`site:${c.id}`) }))
@@ -1544,9 +1564,13 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   // сервер открываем в первом разделе, который учетке виден
   const srvSection: Section = showSrv ? 'servers' : showServicesTile ? 'services'
     : canSee('docker') ? 'docker' : canSee('kuber') ? 'kuber' : 'backups'
+  // сервер - в раздел, где у него есть строка (Docker, Kubernetes, бэкапы), иначе в первый видимый
   const openObject = (key: string) => {
     const [kind, id] = key.split(':')
-    onOpen(kind === 'site' ? 'sites' : srvSection, Number(id))
+    if (kind === 'site') return onOpen('sites', Number(id))
+    const area = objectArea(queueRows, key) ?? knownRows.find((k) => !k.check && `srv:${k.id}` === key)?.section
+    const section: Section = area === 'servers' ? srvSection : (area as Section | undefined) ?? srvSection
+    onOpen(canSee(section) ? section : srvSection, Number(id))
   }
 
   const model: HomeModel = {
