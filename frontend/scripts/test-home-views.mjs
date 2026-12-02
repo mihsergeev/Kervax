@@ -580,10 +580,12 @@ scenario('settings-panel-width', async (page) => {
 // ---------- 3. command center and map: tiles filter without requests ----------
 scenario('command-tile-filter', async (page, { calls }) => {
   await fleetReady(page, 'command')
+  // count only after the servers arrived: the checks may come first
+  await page.locator('.home-cmd-cols').getByText('app-worker-03').first().waitFor()
+  await page.waitForLoadState('networkidle')
   const all = page.locator('.home-cmd-cols .home-ccard, .home-cmd-cols .home-line')
   const before = await all.count()
   const docker = page.locator('button.home-ktile', { hasText: 'Docker' })
-  await page.waitForLoadState('networkidle')
   const requests = calls.length
   await docker.click()
   assert.equal(await docker.getAttribute('aria-pressed'), 'true')
@@ -642,7 +644,7 @@ scenario('map-layout-and-sections', async (page) => {
   assert(await noHScroll(page), 'Map at 375 px: ' + await hOverflow(page))
   await page.setViewportSize({ width: 1600, height: 1000 })
   await sites.click()
-  await page.getByRole('heading', { name: 'Мониторы', exact: true }).waitFor()
+  await page.locator('.navlink-active', { hasText: 'Сайты' }).waitFor()
 }, { ...fleet, view: 'map', viewport: { width: 1600, height: 1000 } })
 
 // an account without "Серверы" sees only servers with rows in its sections; a tile leads where the data is
@@ -900,14 +902,160 @@ scenario('inbox-block-stays-when-empty', async (page, state) => {
   assert.equal(await rows.count(), 2)
   await rows.first().locator('.quick-mute').click()
   await waitFor(async () => (await rows.count()) === 1, 'One known problem left')
+  await waitFor(() => isFocused(rows.first()), 'Focus moves to the next row of the block')
   await rows.first().locator('.quick-mute').click()
   await block.getByText('Здесь пусто: все разобрано').waitFor()
+  await waitFor(() => isFocused(block.locator('.home-xblock-head')), 'Focus moves to the heading of the emptied block')
   assert.equal(await nav.getAttribute('aria-current'), 'true', 'The block view stays')
   assert.match(await nav.innerText(), /0\s*$/)
   assert.deepEqual(state.writes.filter((w) => w.method === 'DELETE').map((w) => w.pathname).sort(),
     ['/api/checks/7/known', '/api/servers/9/known/mem'])
   await shot(page, 'inbox-1600-dark-block-empty', false)
 }, { ...fleet, view: 'inbox', viewport: { width: 1600, height: 1000 } })
+
+// an action in a block keeps focus in that block: never a jump back to the problem rows
+const blockServers = [
+  server(61, 'quiet-a', { alert_snoozes: { cpu: ahead(180) }, problems: [prob('disk', 1, 'Disk /data is 85% full')] }),
+  server(62, 'quiet-b', { alert_snoozes: { mem: ahead(240) }, problems: [prob('ntp', 1, 'Clock is off by 3 s')] }),
+  server(63, 'known-a', { problems: [prob('mem', 1, 'Memory is 90% used')],
+    known_issues: { mem: { text: 'Planned upgrade', at: ago(60), by: 'demo-admin' } } }),
+  server(64, 'known-b', { problems: [prob('mem', 1, 'Memory is 92% used')],
+    known_issues: { mem: { text: 'Planned upgrade', at: ago(60), by: 'demo-admin' } } }),
+]
+const activeInfo = (page) => page.evaluate(() => {
+  const el = document.activeElement
+  return { tag: el?.tagName, head: !!el?.classList.contains('home-xblock-head'), home: el?.hasAttribute('data-blocks-home') ?? false,
+    block: el?.closest('[data-block-key]')?.getAttribute('data-block-key') ?? null, row: el?.closest('[data-row-key]') ? 1 : 0 }
+})
+for (const view of ['command', 'map']) {
+  scenario(`block-action-keeps-focus-${view}`, async (page) => {
+    const issue = page.locator(view === 'map' ? '.home-map-list .home-line-main' : '.home-col--warn .home-line-main').first()
+    await issue.waitFor()
+    // the last problem row with focus: the old code sent focus back here
+    await issue.focus()
+    const known = page.locator('[data-block-key="known"]')
+    const rows = known.locator('.home-attention-row')
+    await waitFor(async () => (await rows.count()) === 2, 'Two known problems')
+    await rows.first().locator('.quick-mute').click()
+    await waitFor(async () => (await rows.count()) === 1, 'One known problem left')
+    await waitFor(() => isFocused(rows.first()), 'Focus moves to the next row of the block')
+    await rows.first().locator('.quick-mute').click()
+    await known.waitFor({ state: 'detached' })
+    await waitFor(async () => (await activeInfo(page)).head, 'Focus on a block heading')
+    let info = await activeInfo(page)
+    assert.equal(info.row, 0, 'Focus does not jump to a problem row')
+    assert.equal(info.block, 'wide', 'The emptied block is gone: the heading of the block in its place')
+
+    const wide = page.locator('[data-block-key="wide"]')
+    const wideRows = wide.locator('.home-attention-row')
+    assert.equal(await wideRows.count(), 2)
+    await wideRows.first().getByRole('button', { name: 'вернуть', exact: true }).click()
+    await waitFor(async () => (await wideRows.count()) === 1, 'One snooze left')
+    await waitFor(() => isFocused(wideRows.first()), '"вернуть" keeps focus in the block: the next row')
+    await wideRows.first().getByRole('button', { name: 'вернуть', exact: true }).click()
+    await wide.waitFor({ state: 'detached' })
+    await waitFor(async () => (await activeInfo(page)).home, 'No blocks left: focus on the place of the blocks')
+    info = await activeInfo(page)
+    assert.notEqual(info.tag, 'BODY')
+    assert.equal(info.row, 0, 'Focus does not jump to a problem row')
+  }, { view, viewport: { width: 1440, height: 900 }, servers: blockServers })
+}
+
+// a viewer: r, m, e and x change nothing and send nothing
+scenario('viewer-keys-inbox', async (page, state) => {
+  await fleetReady(page, 'inbox')
+  await mainOf(lines(page).first()).focus()
+  for (let i = 0; i < 6; i++) {
+    for (const key of ['r', 'm', 'e', 'x']) await page.keyboard.press(key)
+    await page.keyboard.press('j')
+  }
+  await page.waitForTimeout(300)
+  const writes = state.calls.filter((c) => ['POST', 'PATCH', 'PUT', 'DELETE'].includes(c.method) && c.pathname !== '/api/panel-errors/front')
+  assert.deepEqual(writes.map((c) => `${c.method} ${c.pathname}`), [], 'A viewer sends no writes from the keyboard')
+  assert.equal(await page.locator('.modal-backdrop, .home-mute-pick').count(), 0, 'No dialogs or mute options')
+  assert.equal(await toolbar(page).count(), 0)
+}, { ...fleet, role: 'viewer', view: 'inbox', viewport: { width: 1600, height: 1000 } })
+
+// a bulk mute with one failure and no 401: one toast, rows counted, the muted row goes, the failed one stays selected
+scenario('inbox-bulk-mute-partial-failure', async (page, state) => {
+  const ok = inboxLine(page, 'CPU load 93%')
+  const bad = inboxLine(page, 'Queue orders.created')
+  await ok.waitFor()
+  for (const row of [ok, bad]) await row.locator('.home-sel-box').check()
+  await toolbar(page).getByText('Выбрано: 2').waitFor()
+  await toolbar(page).getByRole('button', { name: '1 день', exact: true }).click()
+  await page.locator('.home-inbox-status').getByText('Заглушено: 1, с ошибкой: 1').waitFor()
+  const toasts = page.locator('.toast')
+  await toasts.first().waitFor()
+  assert.equal(await toasts.count(), 1, 'One toast for all errors')
+  assert.match(await toasts.first().innerText(), /Не удалось заглушить: 1/)
+  await ok.waitFor({ state: 'detached' })
+  assert(await bad.isVisible(), 'The failed row stays')
+  assert(await bad.locator('.home-sel-box').isChecked(), 'The failed row stays selected')
+  await toolbar(page).getByText('Выбрано: 1').waitFor()
+  assert.equal(await page.evaluate(() => window.__tokenDrops), 0)
+  assert.deepEqual(state.writes.map((w) => w.pathname), ['/api/servers/13/snooze-alert'])
+}, { view: 'inbox', viewport: { width: 1440, height: 900 }, servers: [
+  server(12, 'queue-01', { problems: [prob('queue', 1, 'Queue orders.created: 12 400 messages waiting')] }),
+  server(13, 'mail-01', { problems: [prob('cpu', 1, 'CPU load 93% for 15 min')] }),
+], handler: (route, pathname, fallback) => (pathname === '/api/servers/12/snooze-alert'
+  ? route.fulfill({ status: 500, json: { detail: 'Synthetic failure' } }) : fallback()) })
+
+// a row that disappears from a poll leaves the selection and comes back unselected
+scenario('inbox-selection-pruned', async (page, state) => {
+  const row = keyLine(page, 'check-11')
+  await row.locator('.home-sel-box').check()
+  await toolbar(page).getByText('Выбрано: 1').waitFor()
+  state.checks[1].last_status = 'up'
+  await page.clock.fastForward(15_000)
+  await row.waitFor({ state: 'detached' })
+  await toolbar(page).waitFor({ state: 'detached' })
+  state.checks[1].last_status = 'down'
+  await page.clock.fastForward(15_000)
+  await row.waitFor()
+  assert.equal(await row.locator('.home-sel-box').isChecked(), false, 'The returned row is not selected')
+  assert.equal(await toolbar(page).count(), 0, 'Nothing is selected')
+}, { view: 'inbox', clock: true, viewport: { width: 1440, height: 900 },
+  checks: [demo, check(11, 'Second demo monitor', { last_status: 'down', last_message: 'HTTP 502' })] })
+
+// the map list sticks beside the map and scrolls by itself; on a phone it is part of the page
+scenario('map-list-sticky-1600', async (page) => {
+  await fleetReady(page, 'map')
+  const list = page.locator('.home-map-list')
+  const count = await list.locator('.home-line').count()
+  assert(count >= 24, `24 problems on the map: ${count}`)
+  // the page scrolls only past the header to the top of the list; the blocks on the left stay where they are
+  const top = Math.round((await list.boundingBox()).y)
+  await page.evaluate((y) => scrollTo(0, y), top)
+  await page.waitForTimeout(100)
+  const box = await list.boundingBox()
+  assert(box.y >= 0 && box.y + box.height <= 1000 + 1, `The list fits the viewport: ${JSON.stringify(box)}`)
+  assert(await list.evaluate((el) => el.scrollHeight > el.clientHeight), '24 rows scroll inside the list')
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight })
+  const last = await list.locator('.home-line').last().boundingBox()
+  assert(last.y >= box.y - 1 && last.y + last.height <= box.y + box.height + 1, 'The last row is reachable inside the list')
+  assert(await page.evaluate((y) => scrollY <= y + 1, top), 'The page did not scroll further')
+  const blocks = await page.locator('.home-map-blocks').boundingBox()
+  assert(blocks.y + blocks.height > 1000, 'The blocks on the left go below the viewport, the list does not need them scrolled')
+  await list.evaluate((el) => { el.scrollTop = 0 })
+  // down to the end of the blocks on the left: the list is still beside them
+  await page.evaluate(() => {
+    const blocks = document.querySelector('.home-map-blocks').getBoundingClientRect()
+    scrollTo(0, scrollY + blocks.bottom - innerHeight)
+  })
+  await page.waitForTimeout(100)
+  const stuck = await list.boundingBox()
+  assert(stuck.y >= 0 && stuck.y + stuck.height <= 1000 + 1, `The list stays in view below the blocks: ${JSON.stringify(stuck)}`)
+  await shot(page, 'map-1600-dark-sticky', false)
+}, { ...fleet, view: 'map', viewport: { width: 1600, height: 1000 } })
+
+scenario('map-list-375', async (page) => {
+  await fleetReady(page, 'map')
+  const list = page.locator('.home-map-list')
+  assert.equal(await list.evaluate((el) => getComputedStyle(el).position), 'static', 'No sticky list on a phone')
+  assert(await list.evaluate((el) => el.scrollHeight <= el.clientHeight + 1), 'No inner scroll on a phone')
+  assert(await noHScroll(page))
+}, { ...fleet, view: 'map', viewport: { width: 375, height: 812 } })
 
 // ---------- 5. focus and the selected problem when rows disappear ----------
 const ownMuteProblems = [
@@ -952,8 +1100,24 @@ for (const [view, width] of [['inbox', 1440], ['inbox', 375], ['command', 1440]]
     const focus = await focusInfo(page)
     assert.notEqual(focus.tag, 'BODY', `Focus stays on the page at ${width}px`)
     if (inPane) {
-      assert.equal(focus.row, 'check-10', 'Focus moves to the row in its place')
-      assert.equal(await keyLine(page, 'check-10').getAttribute('aria-current'), 'true', 'The cursor follows focus')
+      // the poll took the problem, not the user: the pane shows the snapshot and focus waits on "К списку"
+      await notice(card).getByText('Проблема решена или изменилась').waitFor()
+      const back = card.getByRole('button', { name: 'К списку', exact: true })
+      assert(await isFocused(back), 'Focus moves to "К списку" in the pane')
+      assert.equal(await page.locator('.home-inbox-list .home-line[aria-current="true"]').count(), 0,
+        'Another issue must not be selected silently')
+      assert(await card.getByText(second, { exact: true }).isVisible(), 'The pane keeps the last snapshot')
+      assert.equal(await recheck(card).count(), 0, 'A resolved problem keeps no actions')
+      const before = state.calls.length
+      for (const key of ['r', 'm', 'e']) await page.keyboard.press(key)
+      await page.waitForTimeout(200)
+      assert.deepEqual(state.calls.slice(before).filter((c) => c.method !== 'GET').map((c) => c.pathname), [],
+        'r/m/e after the loss send nothing to the neighbour')
+      assert.equal(state.jobs.length, 0, 'No recheck for the neighbour')
+      assert.equal(await page.locator('.modal-backdrop').count(), 0)
+      await back.click()
+      assert(await isFocused(rowOpener('check-10')), 'Back to the list focuses the row in its place')
+      assert.equal(await keyLine(page, 'check-10').getAttribute('aria-current'), 'true', 'Now the cursor is on it')
       return
     }
     await notice(card).getByText('Проблема решена или изменилась').waitFor()
@@ -967,6 +1131,29 @@ for (const [view, width] of [['inbox', 1440], ['inbox', 375], ['command', 1440]]
   }, { view, clock: true, viewport: { width, height: 900 },
     checks: [demo, check(11, 'Second demo monitor', { target: 'https://second.example.test', last_status: 'down', last_message: 'HTTP 502' })] })
 }
+
+// focus on the row itself in the list: the poll takes it, focus goes to "К списку", not to the next row
+scenario('selected-issue-resolved-inbox-1440-row-focus', async (page, state) => {
+  await mainOf(keyLine(page, 'check-11')).click()
+  const card = pane(page)
+  await card.getByText('Second demo monitor', { exact: true }).waitFor()
+  assert(await isFocused(mainOf(keyLine(page, 'check-11'))))
+  state.checks[1].last_status = 'up'
+  await page.clock.fastForward(15_000)
+  await keyLine(page, 'check-11').waitFor({ state: 'detached' })
+  await notice(card).getByText('Проблема решена или изменилась').waitFor()
+  assert(await isFocused(card.getByRole('button', { name: 'К списку', exact: true })), 'Focus moves to "К списку"')
+  assert.equal(await page.locator('.home-inbox-list .home-line[aria-current="true"]').count(), 0,
+    'Another issue must not be selected silently')
+  const before = state.calls.length
+  await page.keyboard.press('r')
+  await page.waitForTimeout(200)
+  assert.deepEqual(state.calls.slice(before).filter((c) => c.method !== 'GET').map((c) => c.pathname), [])
+  // j goes on from the place of the lost row
+  await page.keyboard.press('j')
+  assert.equal(await cursorKey(page), 'check-10')
+}, { view: 'inbox', clock: true, viewport: { width: 1440, height: 900 },
+  checks: [demo, check(11, 'Second demo monitor', { target: 'https://second.example.test', last_status: 'down', last_message: 'HTTP 502' })] })
 
 scenario('detail-snapshot-follows-live-row', async (page, state) => {
   const target = keyLine(page, 'check-11')

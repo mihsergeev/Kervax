@@ -1291,7 +1291,8 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     const touched = rows.filter((r) => r.mutes.some(applies))
     const full = touched.filter((r) => r.mutes.filter(applies).every((m) => done.has(`${m.server}|${m.key}`)))
     markDone(full.flatMap((r) => r.ids ?? [r.key]))
-    if (stopped) return { done: full.length, failed: touched.length - full.length, stopped }
+    const failedKeys = touched.filter((r) => !full.includes(r)).map((r) => r.key)
+    if (stopped) return { done: full.length, failed: failedKeys.length, stopped, failedKeys }
     // ошибки - одним сообщением, а не по тосту на ключ
     if (errors.length) {
       const reasons = [...new Set(errors)]
@@ -1299,7 +1300,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
         + (reasons.length > 3 ? '…' : ''))
     }
     load()
-    return { done: full.length, failed: touched.length - full.length, stopped }
+    return { done: full.length, failed: failedKeys.length, stopped, failedKeys }
   }
 
   const loadingText = t('загрузка…')

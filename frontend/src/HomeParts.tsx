@@ -70,8 +70,8 @@ export function RowQuick({ row, model, onMute }: { row: QueueRow; model: HomeMod
 export function BlockCard({ block, headingLevel = 3 }: { block: HomeBlock; headingLevel?: 2 | 3 }) {
   const H = headingLevel === 2 ? 'h2' : 'h3'
   return (
-    <section className={`home-xblock home-xblock--${block.tone}`} aria-label={block.title}>
-      <H className="home-xblock-head">
+    <section className={`home-xblock home-xblock--${block.tone}`} aria-label={block.title} data-block-key={block.key}>
+      <H className="home-xblock-head" tabIndex={-1}>
         <span aria-hidden="true">{block.icon}</span> {block.title}
         <span className={`net-n${block.tone === 'warn' ? ' net-n-warn' : block.tone === 'info' ? ' net-n-info' : ''}`}>{block.count}</span>
       </H>

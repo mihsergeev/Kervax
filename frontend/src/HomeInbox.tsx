@@ -53,7 +53,11 @@ export function HomeInbox({ model }: { model: HomeModel }) {
   // снимок свежий, пока строка жива: пропавшая покажет последнее состояние
   if (current && !sameSnapshot(snap, snapshotOf(current))) setSnap(snapshotOf(current))
   const gone = pos.gone && snap && cursor?.key === snap.key ? snap : null
-  const rescue = useFocusRescue(root, '.home-line-main', current?.key)
+  // выбранная пропала при опросе: фокус на "К списку" в панели, соседнюю строку молча не выбираем
+  // (следующее r/m/e ушло бы к ней). После своего действия - на строку, вставшую на место
+  const rescue = useFocusRescue(root, {
+    rowSelector: '.home-line-main', prefer: current?.key, lost: gone && !narrow ? '.home-inbox-pane .home-detail-back' : null,
+  })
   // пропавшие строки уходят и из выбора: массовое действие не уйдет к тому, чего уже нет
   const pruned = pruneSelection(selected, list)
   if (pruned.size !== selected.size) setSelected(pruned)
@@ -92,10 +96,11 @@ export function HomeInbox({ model }: { model: HomeModel }) {
   }
   const runMute = async (how: BulkMute) => {
     setBusy(true)
-    const { done, failed, stopped } = await model.bulkMute(chosen, how)
+    const { done, failed, stopped, failedKeys } = await model.bulkMute(chosen, how)
     setBusy(false)
     if (stopped) return
-    setSelected(new Set())
+    // не заглушенные строки остаются выбранными: можно повторить или разобрать по одной
+    setSelected(new Set(failedKeys))
     setStatus(failed ? t('Заглушено: {n}, с ошибкой: {f}', { n: done, f: failed }) : t('Заглушено: {n}', { n: done }))
   }
   const muteOne = (row: QueueRow) => {
@@ -123,6 +128,8 @@ export function HomeInbox({ model }: { model: HomeModel }) {
   // rowKey - строка, где стоит фокус (сама строка или ее галка): действие к ней, а не к курсору
   const handle = (action: InboxAction, rowKey: string | null): boolean => {
     if (isBlock) return false
+    // наблюдатель: r/m/e ничего не меняют и запросов не шлют
+    if (!model.canAct && (action === 'recheck' || action === 'mute' || action === 'known')) return false
     const at = rowKey ? list.findIndex((r) => r.key === rowKey) : -1
     const row = at >= 0 ? list[at] : current
     if (at >= 0 && row && cursor?.key !== row.key) focusRow(row, at)
@@ -246,8 +253,8 @@ export function HomeInbox({ model }: { model: HomeModel }) {
         {isBlock ? (
           <section className="chart-card home-inbox-list home-inbox-block">
             {block ? <BlockCard block={block} headingLevel={2} /> : (
-              <section className="home-xblock home-xblock--soft" aria-label={lostBlock?.title}>
-                <h2 className="home-xblock-head">
+              <section className="home-xblock home-xblock--soft" aria-label={lostBlock?.title} data-block-key={lostBlock?.key}>
+                <h2 className="home-xblock-head" tabIndex={-1}>
                   <span aria-hidden="true">{lostBlock?.icon}</span> {lostBlock?.title} <span className="net-n">0</span>
                 </h2>
                 <p className="muted small home-empty" role="status">{t('Здесь пусто: все разобрано')}</p>
@@ -255,7 +262,7 @@ export function HomeInbox({ model }: { model: HomeModel }) {
             )}
           </section>
         ) : (
-          <section className="chart-card home-inbox-list" aria-labelledby="home-inbox-head"
+          <section className="chart-card home-inbox-list" aria-labelledby="home-inbox-head" data-issue-area
             onFocus={(e) => {
               // Tab или клик по строке: курсор туда же, где фокус
               const key = e.target.closest<HTMLElement>('[data-row-key]')?.dataset.rowKey
@@ -345,7 +352,7 @@ export function HomeInbox({ model }: { model: HomeModel }) {
           </section>
         )}
         {!isBlock && !narrow && (
-          <aside ref={pane} className="chart-card home-inbox-pane" aria-label={t('Карточка проблемы')}>
+          <aside ref={pane} className="chart-card home-inbox-pane" aria-label={t('Карточка проблемы')} data-issue-area>
             {detail()}
           </aside>
         )}

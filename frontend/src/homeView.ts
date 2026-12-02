@@ -106,7 +106,8 @@ export type HomeModel = {
   recheck: (refs: RecheckRef[]) => Promise<void>
   recheckBusy: (refs: RecheckRef[]) => boolean
   // done и failed - строки, а не ключи; stopped - вход протух (401), серия остановлена
-  bulkMute: (rows: QueueRow[], how: BulkMute) => Promise<{ done: number; failed: number; stopped: boolean }>
+  // failedKeys - строки, где заглушилось не все: они остаются выбранными
+  bulkMute: (rows: QueueRow[], how: BulkMute) => Promise<{ done: number; failed: number; stopped: boolean; failedKeys: string[] }>
   expectedGone: (ids: string[]) => boolean
   openObject: (key: string) => void
 }

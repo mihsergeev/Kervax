@@ -1265,7 +1265,14 @@ button.home-map-tile[aria-pressed='true'] { outline: 2px solid var(--accent); ou
 .home-map-legend i[data-tone='warn'] { background: var(--home-warn); }
 .home-map-legend i[data-tone='known'] { background: color-mix(in srgb, var(--home-known) 18%, var(--bg-card)); border: 1px solid var(--home-known); }
 .home-map-legend i[data-tone='ok'] { background: color-mix(in srgb, var(--home-ok) 16%, var(--bg-card)); border: 1px solid var(--home-ok); }
-.home-map-list { position: sticky; inset-block-start: 0.75rem; }
+/* список справа прилипает и прокручивается сам: все строки доступны, не листая карту и блоки слева */
+.home-page .home-map-list {
+  position: sticky;
+  inset-block-start: 0.75rem;
+  max-block-size: calc(100dvh - 1.5rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .home-map-picked { min-width: 0; overflow-wrap: anywhere; }
 
 /* Инбокс разбора */
@@ -1404,7 +1411,7 @@ button.home-detail-close {
   .home-cmd-cols { grid-template-columns: minmax(0, 1fr); }
   /* узко: карта, список, блоки */
   .home-map-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'map' 'list' 'blocks'; }
-  .home-map-list { position: static; }
+  .home-page .home-map-list { position: static; max-block-size: none; overflow: visible; }
   .home-inbox-grid, .home-inbox[data-pane] .home-inbox-grid { grid-template-columns: minmax(0, 1fr); }
   /* навигация инбокса - лентой со своей прокруткой, страница вбок не едет */
   .home-page .home-inbox-nav { position: static; display: flex; overflow-x: auto; gap: 0.25rem; scrollbar-width: thin; }

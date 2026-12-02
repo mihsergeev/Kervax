@@ -80,8 +80,9 @@ export function HomeMap({ model }: { model: HomeModel }) {
             <span><i data-tone="ok" />{t('в порядке')}</span>
           </div>
         </section>
-        <section className="chart-card home-map-list" aria-labelledby="home-map-list-head">
-          <h2 id="home-map-list-head" className="home-col-head">
+        <section className="chart-card home-map-list" aria-labelledby="home-map-list-head" data-issue-area>
+          {/* блоков не осталось: фокус после действия в последнем блоке - сюда */}
+          <h2 id="home-map-list-head" className="home-col-head" tabIndex={-1} data-blocks-home>
             {picked ? <>
               <span className="home-map-picked">{picked.name}</span>
               <span className="muted small">{rows.length ? t('проблем: {n}', { n: rows.length }) : pickedEmpty}</span>

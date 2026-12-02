@@ -60,7 +60,7 @@ export function HomeCommand({ model }: { model: HomeModel }) {
       )}
       <Failures failures={model.failures} />
       <div className="home-cmd-cols">
-        <section className="chart-card home-col home-col--crit" aria-labelledby="home-col-crit">
+        <section className="chart-card home-col home-col--crit" aria-labelledby="home-col-crit" data-issue-area>
           <h2 id="home-col-crit" className="home-col-head">
             <span className="home-sev-mark" data-severity="critical" aria-hidden="true" />
             {t('Критичные')} <span className="home-n home-n-crit">{shownCount(crit.length, incomplete)}</span>
@@ -88,7 +88,7 @@ export function HomeCommand({ model }: { model: HomeModel }) {
             </article>
           )) : <EmptyNote model={{ loading: model.loading, incomplete }} text={t('Нет критичных проблем')} />}
         </section>
-        <section className="chart-card home-col home-col--warn" aria-labelledby="home-col-warn">
+        <section className="chart-card home-col home-col--warn" aria-labelledby="home-col-warn" data-issue-area>
           <h2 id="home-col-warn" className="home-col-head">
             <span className="home-sev-mark" data-severity="warnings" aria-hidden="true" />
             {t('Предупреждения')} <span className="home-n home-n-warn">{shownCount(warn.length, incomplete)}</span>
@@ -103,7 +103,7 @@ export function HomeCommand({ model }: { model: HomeModel }) {
           ) : <EmptyNote model={{ loading: model.loading, incomplete }} text={t('Нет предупреждений')} />}
         </section>
         <section className="chart-card home-col home-col--mine" aria-labelledby="home-col-mine">
-          <h2 id="home-col-mine" className="home-col-head">
+          <h2 id="home-col-mine" className="home-col-head" tabIndex={-1} data-blocks-home>
             <span aria-hidden="true">🧰</span> {t('За мной')}
             <span className="muted small home-col-sub">{t('не горит, но надо разобрать')}</span>
           </h2>

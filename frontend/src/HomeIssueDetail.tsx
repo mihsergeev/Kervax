@@ -164,7 +164,7 @@ export function HomeDrawer({ open, onClose, label, contentKey, children }: {
   return (
     <div className="home-drawer-layer">
       <div className="home-drawer-backdrop" onClick={onClose} aria-hidden="true" />
-      <aside ref={panel} className="home-drawer" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
+      <aside ref={panel} className="home-drawer" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} data-issue-area
         onKeyDown={(e) => trapTab(e, panel.current)}>
         {children}
       </aside>
@@ -172,22 +172,53 @@ export function HomeDrawer({ open, onClose, label, contentKey, children }: {
   )
 }
 
-// Фокус не теряется на body, когда обновление убрало строку, на которой он был (своя заглушка,
-// "Исправил", известная): он переходит на строку, вставшую на то же место, или на предыдущую, если
-// ушла последняя. Так делала старая очередь. Пока открыта панель подробностей, фокус остается в ней.
-// Фокус, который человек увел сам (клик мимо, Tab наружу), не возвращаем
+// Фокус не теряется на body, когда обновление убрало элемент, на котором он был.
+// - Строка проблемы ушла от своего действия (заглушка, "Исправил", известная): фокус на строку, вставшую
+//   на то же место, или на предыдущую, если ушла последняя. Так делала старая очередь.
+// - Строка проблемы пропала сама (lost): фокус туда, куда скажет вид, - соседнюю строку молча не выбираем.
+// - Действие в блоке ("✕" у известной, "вернуть"): фокус остается в том же блоке - на строке, вставшей на
+//   место, или на заголовке блока, если он опустел; блок пропал целиком - на заголовок соседнего блока.
+// Пока открыта панель подробностей, фокус остается в ней. Фокус, который человек увел сам (клик мимо, Tab
+// наружу), не возвращаем
 const rowsOf = (list: Element) => [...list.children].filter((r) => r.matches('[data-row-key]'))
-// prefer - строка, куда ушел выбор (проблема перешла в группу): фокус на нее, а не на то же место
+const blockRows = (block: Element) => [...block.querySelectorAll('.home-attention-row')]
+const focusables = (box: Element) => [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.getClientRects().length > 0)
+const focusInto = (el: Element | undefined) => {
+  if (!el) return false
+  const target = el.matches(FOCUSABLE) ? el as HTMLElement : el.querySelector<HTMLElement>(FOCUSABLE)
+  target?.focus()
+  return !!target
+}
+const headOf = (block: Element) => block.querySelector<HTMLElement>('.home-xblock-head')
+// где фокус был последний раз: строка проблемы (ее список и место) или блок (его ключ, место среди блоков,
+// строка в блоке, элемент в блоке)
+type Place =
+  | { kind: 'issue'; list: Element; index: number }
+  | { kind: 'block'; key: string; at: number; row: number; item: number }
 // eslint-disable-next-line react-refresh/only-export-components
-export function useFocusRescue(root: RefObject<HTMLElement | null>, rowSelector = '.home-line-main, .home-ccard-title',
-  prefer?: string | null) {
-  const last = useRef<Element | null>(null)
+export function useFocusRescue(root: RefObject<HTMLElement | null>, { rowSelector = '.home-line-main, .home-ccard-title', prefer, lost }: {
+  rowSelector?: string
+  // строка, куда ушел выбор (проблема перешла в группу): фокус на нее, а не на то же место
+  prefer?: string | null
+  // выбранная проблема пропала не от действия человека: куда перевести фокус вместо соседней строки
+  lost?: string | null
+} = {}) {
+  const last = useRef<HTMLElement | null>(null)
   const lastDialog = useRef<HTMLElement | null>(null)
-  // строка, где фокус был последний раз: ее список и место среди строк
-  const lastRow = useRef<{ list: Element | null; index: number } | null>(null)
+  const lastPlace = useRef<Place | null>(null)
+  const held = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
     const el = last.current
-    if (!el || el.isConnected || (document.activeElement && document.activeElement !== document.body)) return
+    if (!el || (document.activeElement && document.activeElement !== document.body)) return
+    if (el.isConnected) {
+      // кнопку заблокировали на время запроса и фокус ушел на body: вернем, когда она снова доступна
+      if (held.current === el && !el.matches(':disabled')) {
+        held.current = null
+        last.current = null
+        el.focus()
+      }
+      return
+    }
     last.current = null
     const dialog = lastDialog.current
     if (dialog?.isConnected) {
@@ -195,24 +226,58 @@ export function useFocusRescue(root: RefObject<HTMLElement | null>, rowSelector 
       return
     }
     const box = root.current
-    const place = lastRow.current
+    const place = lastPlace.current
     if (!box || !place) return
-    const list = place.list?.isConnected ? place.list : box.querySelector('.home-lines')
+    if (place.kind === 'block') {
+      const blocks = [...box.querySelectorAll<HTMLElement>('[data-block-key]')]
+      const block = blocks.find((b) => b.dataset.blockKey === place.key)
+      if (block) {
+        const rows = blockRows(block)
+        const items = focusables(block)
+        const done = place.row >= 0
+          ? focusInto(rows[Math.min(place.row, rows.length - 1)])
+          : focusInto(items[Math.min(place.item, items.length - 1)])
+        if (!done) headOf(block)?.focus()
+        return
+      }
+      const next = blocks[Math.min(place.at, blocks.length - 1)]
+      ;(next ? headOf(next) : box.querySelector<HTMLElement>('[data-blocks-home]'))?.focus()
+      return
+    }
+    const target = lost ? box.querySelector<HTMLElement>(lost) : null
+    if (target) {
+      target.focus()
+      return
+    }
+    const list = place.list.isConnected ? place.list : box.querySelector('.home-lines')
     const rows = list ? rowsOf(list) : []
     const row = (prefer && rows.find((r) => (r as HTMLElement).dataset.rowKey === prefer)) || rows[Math.min(place.index, rows.length - 1)]
     row?.querySelector<HTMLElement>(rowSelector)?.focus()
   })
   return {
     onFocus: (e: FocusEvent) => {
-      last.current = e.target
-      lastDialog.current = e.target.closest<HTMLElement>('[role="dialog"]')
-      const row = e.target.closest('[data-row-key]')
-      if (row?.parentElement) lastRow.current = { list: row.parentElement, index: rowsOf(row.parentElement).indexOf(row) }
+      const target = e.target as HTMLElement
+      last.current = target
+      lastDialog.current = target.closest<HTMLElement>('[role="dialog"]')
+      const row = target.closest('[data-row-key]')
+      const block = target.closest<HTMLElement>('[data-block-key]')
+      if (row?.parentElement) lastPlace.current = { kind: 'issue', list: row.parentElement, index: rowsOf(row.parentElement).indexOf(row) }
+      else if (block && root.current) {
+        const blocks = [...root.current.querySelectorAll('[data-block-key]')]
+        lastPlace.current = {
+          kind: 'block', key: block.dataset.blockKey ?? '', at: blocks.indexOf(block),
+          row: blockRows(block).findIndex((r) => r.contains(target)), item: focusables(block).indexOf(target),
+        }
+      // панель подробностей, массовые действия и заголовок списка - при строке проблем; остальное место забывает
+      } else if (!target.closest('[data-issue-area]')) lastPlace.current = null
     },
     onBlur: (e: FocusEvent) => {
-      const target = e.target
-      // элемент убран из DOM - его обработает эффект выше; увели фокус сами - забываем
-      window.setTimeout(() => { if (last.current === target && target.isConnected) last.current = null })
+      const target = e.target as HTMLElement
+      // элемент убран из DOM или заблокирован на время запроса - его обработает эффект выше; увели фокус сами - забываем
+      held.current = target.matches(':disabled') ? target : null
+      window.setTimeout(() => {
+        if (last.current === target && target.isConnected && held.current !== target) last.current = null
+      })
     },
   }
 }
