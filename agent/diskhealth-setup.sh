@@ -10,7 +10,7 @@
 # can tell a VM from a dedicated server and show what the VM has.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without RAID or SMART it reports an empty block
 
 HELPER_DIR=/lib65/kervax
@@ -372,11 +372,87 @@ EOF_NEW
   mv -f "$STATE/seen.tmp" "$STATE/seen"
 fi
 
+# -- the journal files one read opens --
+# journalctl without --file opens every file of the journal, and opening one maps its header, hash
+# tables and the entry arrays it seeks in. With the 8 MB read-ahead of some virtual disks that is
+# most of the file: on a 2 GB VPN node with a 2.7 GB journal every call read 0.5 GB from disk and
+# took 12-16 s, whatever it asked for. jfiles SINCE [UNTIL] [KIND] [AT] puts into JF a --file= for
+# each active file and for each archived one that can hold entries from SINCE to UNTIL: an archived
+# file is written last when it is closed, so its mtime is its last entry, and its name carries the
+# time of its first one. An hour of slack on both sides. KIND "all" adds the users' journals (a
+# service with User= logs there). AT, the time of the entry of a cursor, adds the files around it:
+# journalctl before 255 skips the first entry after a cursor whose own entry is in no file it was
+# given. No journal directory of this machine: JF stays empty, journalctl opens all.
+jfiles() {
+  local since=${1:-0} until=${2:-} kind=${3:-system} at=${4:-} lo dirs d f n h hs mid
+  JF=(); JACT=
+  case $since in ''|*[!0-9]*) since=0 ;; esac
+  case $until in *[!0-9]*) until= ;; esac
+  case $at in *[!0-9]*|0) at= ;; esac
+  since=$((since - 3600)); [ "$since" -gt 0 ] || since=0
+  lo=$since
+  if [ -n "$at" ] && [ $((at - 3600)) -lt "$lo" ]; then lo=$((at - 3600)); [ "$lo" -gt 0 ] || lo=0; fi
+  if [ -n "${KERVAX_JOURNAL_DIRS+x}" ]; then dirs=$KERVAX_JOURNAL_DIRS
+  else
+    mid=$(cat /etc/machine-id 2>/dev/null) || mid=
+    case $mid in ''|*[!0-9a-f]*) return 0 ;; esac
+    dirs="/run/log/journal/$mid /var/log/journal/$mid"
+  fi
+  for d in $dirs; do
+    [ -d "$d" ] || continue
+    while IFS= read -r f; do
+      n=${f##*/}
+      case $n in
+        system.journal|system@*) ;;
+        user-[0-9]*) [ "$kind" = all ] || continue ;;
+        *) continue ;;
+      esac
+      case $n in
+        *@*)
+          # name@<seqnum id>-<first seqnum>-<first time, us>.journal; a .journal~ has no time
+          h=${n%.journal}; h=${h##*-}; hs=
+          if [ "${#h}" = 16 ]; then case $h in *[!0-9a-f]*) ;; *) hs=$((16#$h / 1000000)) ;; esac; fi
+          if [ -n "$hs" ]; then
+            [ -z "$until" ] || [ "$hs" -le $((until + 3600)) ] || continue
+            # closed before SINCE: only a file that began by AT holds the entry of the cursor
+            [ "$lo" = "$since" ] || [ "$hs" -le $((at + 3600)) ] \
+              || [ "$(stat -L -c %Y -- "$f" 2>/dev/null || echo 0)" -ge "$since" ] || continue
+          fi ;;
+        *) JACT="$JACT $f|$(stat -L -c %i -- "$f" 2>/dev/null)" ;;
+      esac
+      JF+=("--file=$f")
+    done < <(find -H "$d" -maxdepth 1 -type f \( -name '*.journal' -o -name '*.journal~' \) \
+               \( ! -name '*@*' -o -newermt "@$lo" \) 2>/dev/null | sort)
+  done
+  return 0
+}
+# jctl SECONDS ARGS: journalctl with the files in JF, under timeout. Given files, journalctl stops
+# at the first one it cannot open (cut short by a crash, removed by a vacuum since jfiles), where a
+# read of the directories skips it with a note: then the files that open are read, and the
+# directories, as before, when none does.
+jctl() {
+  local t=$1 e rc f ok=()
+  shift
+  [ ${#JF[@]} -gt 0 ] || { timeout "$t" journalctl "$@"; return; }
+  e=$(mktemp 2>/dev/null) || { timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@"; return; }
+  timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@" 2> "$e"; rc=$?
+  if [ "$rc" = 1 ] && grep -q '^Failed to open files' "$e"; then
+    for f in ${JF[@]+"${JF[@]}"}; do timeout 10 journalctl "$f" -n 0 -q > /dev/null 2>&1 && ok+=("$f"); done
+    JF=(${ok[@]+"${ok[@]}"})
+    timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@" 2> "$e"; rc=$?
+  fi
+  cat "$e" >&2; rm -f "$e"
+  return "$rc"
+}
+
 # -- I/O errors in the kernel log over the last 10 minutes --
+# 0.6: only the journal files of the last 10 minutes (with every file it read 0.5 GB of a small
+# VPN node's disk each time) and a timeout
 IOC=0
 IOL=""
 if ! $container && command -v journalctl >/dev/null 2>&1; then
-  journalctl -k --since "-10 min" -q -o cat 2>/dev/null \
+  jfiles $(($(date +%s) - 600))
+  jctl 30 -k --since "-10 min" -q -o cat 2>/dev/null \
     | grep -E -i 'I/O error|blk_update_request|critical medium error|medium error|nvme[0-9]+.*(timeout|failed|reset|abort)|ata[0-9.]+:.*(failed command|exception emask|hard resetting|link is slow)|EXT4-fs error|XFS .*(error|corrupt)|BTRFS (error|critical)|BTRFS warning.*csum failed|md/raid.*(failure|faulty)|SError' \
     | grep -E -v -i 'Shutdown timeout set|APST|\b(sr|fd|loop|nbd|rbd|zram)[0-9]+' \
     > "$STATE/io.tmp"

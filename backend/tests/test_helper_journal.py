@@ -52,9 +52,23 @@ def journal(tmp_path):
 set -u -o pipefail  # as the helpers run: pipefail changes what a pipeline in a condition answers
 export LC_ALL=C
 JOURNAL_TEST_DIR=$PWD
+# the journal directory of the test (jfiles): none unless the test writes its path to "jdirs"
+KERVAX_JOURNAL_DIRS=$(cat "$JOURNAL_TEST_DIR/jdirs" 2>/dev/null)
 date() {{ printf '%s\\n' {NOW}; }}
 timeout() {{ shift; "$@"; }}
 journalctl() {{
+  # given files, journalctl stops at the first one it cannot open: the test writes "broken" in it
+  local a
+  for a in "$@"; do
+    case $a in
+      --file=*)
+        if [ ! -e "${{a#--file=}}" ] || [ "$(cat "${{a#--file=}}")" = broken ]; then
+          printf '%s\\n' "$*" >> "$JOURNAL_TEST_DIR/opened"
+          echo "Failed to open files: No data available" >&2
+          return 1
+        fi ;;
+    esac
+  done
   # systemd 219 (CentOS 7) knows no short-unix: the test leaves the iso-only mark
   case " $* " in
     *' -n 0 '*)
@@ -65,6 +79,12 @@ journalctl() {{
       [ ! -f "$JOURNAL_TEST_DIR/iso-only" ] || {{ echo "Unknown output format 'short-unix'." >&2; return 1; }} ;;
   esac
   printf '%s\\n' "$*" >> "$JOURNAL_TEST_DIR/calls"
+  # journald closes the active file while the read goes on
+  if [ -f "$JOURNAL_TEST_DIR/rotate" ]; then
+    rm -f "$JOURNAL_TEST_DIR/rotate"
+    mv "$KERVAX_JOURNAL_DIRS/system.journal" "$KERVAX_JOURNAL_DIRS/system@rotated.journal"
+    : > "$KERVAX_JOURNAL_DIRS/system.journal"
+  fi
   local mode=tail
   case " $* " in
     *' --after-cursor='*) mode=cursor ;;
@@ -673,3 +693,349 @@ def test_agent_script_ps_columns_one_per_option(script):
     src = (AGENT / script).read_text(encoding="utf-8")
     bad = re.findall(r"-o +[a-z_]+=,[a-z_]", src)
     assert not bad, f"{script}: {bad}"
+
+
+# -- the journal files one read opens (units-setup 0.10, cron-setup 0.7) --
+# journalctl without --file opens every journal file; on a small VM with an 8 MB disk read-ahead
+# that read 0.5 GB of a 2.7 GB journal per call. The helpers name the files a read can need.
+SEQID = "0123456789abcdef0123456789abcdef"
+JOURNAL_HELPERS = ("units", "cron", "fpm", "diskhealth", "changes")
+
+
+def _archived(d, first, last, kind="system", seq=1):
+    """Archived file: the time of its first entry is in its name, the mtime is its last entry."""
+    f = d / f"{kind}@{SEQID}-{seq:016x}-{first * 1_000_000:016x}.journal"
+    f.write_bytes(b"x")
+    os.utime(f, (last, last))
+    return f.name
+
+
+def _jdir(tmp_path):
+    d = tmp_path / "jdir"
+    d.mkdir()
+    for name in ("system.journal", "user-1000.journal"):
+        (d / name).write_bytes(b"x")
+        os.utime(d / name, (NOW, NOW))
+    (tmp_path / "jdirs").write_text("jdir", encoding="utf-8")
+    return d
+
+
+def _files(call):
+    return sorted(a.split("/")[-1] for a in call.split() if a.startswith("--file="))
+
+
+def _function(src, name):
+    return re.search(rf"\n{name}\(\) \{{\n.*?\n\}}\n", src, re.S).group(0)
+
+
+def _units():
+    return _helper("units").split('\ncase "${1:-scan}"', 1)[0]
+
+
+def test_journal_file_functions_are_the_same_in_every_helper():
+    sources = {n: _helper(n) for n in JOURNAL_HELPERS}
+    for fn, where in (("jfiles", JOURNAL_HELPERS), ("jctl", JOURNAL_HELPERS),
+                      ("jsame", ("units", "cron", "fpm")), ("jcur_ts", ("units", "cron", "fpm"))):
+        texts = {_function(sources[n], fn) for n in where}
+        assert len(texts) == 1, fn
+
+
+def test_every_journal_read_of_a_minute_helper_names_its_files():
+    # the first fill of the SSH logins in changes-setup reads the whole history once per node
+    once = {"since=$(timeout 20 journalctl -o short-unix --no-pager 2>/dev/null | head -1 | cut -d. -f1)",
+            'timeout 60 journalctl -r -u ssh -u sshd -o short-unix --no-pager 2>/dev/null | lastseen_parse > "$raw"'}
+    for name in JOURNAL_HELPERS:
+        src = _helper(name)
+        assert re.search(r"\bjctl [0-9\"$]", src), name
+        for line in src.replace(_function(src, "jctl"), "\n").splitlines():
+            line = line.strip()
+            if line.startswith("#") or "journalctl" not in line or "command -v journalctl" in line:
+                continue
+            assert line in once, f"{name}: {line}"
+
+
+def test_jfiles_picks_files_by_time(tmp_path, journal):
+    d = _jdir(tmp_path)
+    old = _archived(d, NOW - 10 * 86400, NOW - 9 * 86400, seq=1)
+    day = _archived(d, NOW - 86400, NOW - 1800, seq=2)
+    user_old = _archived(d, NOW - 10 * 86400, NOW - 9 * 86400, kind="user-1000", seq=3)
+    user_day = _archived(d, NOW - 86400, NOW - 1800, kind="user-1000", seq=4)
+    broken = d / "system@00000000000abcde-0000000000012345.journal~"
+    broken.write_bytes(b"x")
+    os.utime(broken, (NOW - 600, NOW - 600))
+    for name in ("system.journal.tmp", "notes.txt"):
+        (d / name).write_bytes(b"x")
+    _, run = journal
+    run(_units() + f'''
+pick() {{ jfiles "$@"; printf '%s\\n' "${{JF[*]-}}" >> picked; }}
+pick {NOW - 60}
+pick {NOW - 60} "" all
+pick {NOW - 9 * 86400 - 100} {NOW - 9 * 86400 + 100}
+pick 0
+pick {NOW - 60}x
+''')
+    lines = (tmp_path / "picked").read_text(encoding="utf-8").splitlines()
+    assert _files(lines[0]) == sorted(["system.journal", day, broken.name])
+    assert _files(lines[1]) == sorted(["system.journal", day, broken.name, "user-1000.journal", user_day])
+    # around a moment 9 days ago: the file that ends then, not the one that begins later
+    assert _files(lines[2]) == sorted(["system.journal", old, broken.name])
+    assert _files(lines[3]) == sorted(["system.journal", old, day, broken.name])
+    # anything but a number reads everything rather than nothing
+    assert _files(lines[4]) == _files(lines[3])
+    assert user_old not in " ".join(lines)
+
+
+def test_jfiles_without_a_journal_directory_opens_everything(tmp_path, journal):
+    (tmp_path / "jdirs").write_text("missing", encoding="utf-8")
+    _, run = journal
+    run(_units() + f'\njfiles {NOW}; printf "%s|%s\\n" "${{#JF[@]}}" "${{JF[*]-}}" > picked\n')
+    assert (tmp_path / "picked").read_text(encoding="utf-8") == "0|\n"
+
+
+@pytest.mark.parametrize(("cursor", "seconds"), [
+    (f"s={SEQID};i=454fa1;b={SEQID};m=16d103d6e40;t=661bcbf1bc9c6;x=df30fb9b1f5a48a9", 0x661bcbf1bc9c6 // 1_000_000),
+    ("before", 0), ("s=1;t=;x=2", 0), ("s=1;t=zz;x=2", 0),
+])
+def test_cursor_time(tmp_path, journal, cursor, seconds):
+    _, run = journal
+    run(_units() + f"\njcur_ts '{cursor}' > ts\n")
+    assert int((tmp_path / "ts").read_text(encoding="utf-8")) == seconds
+
+
+def test_cron_cursor_read_opens_files_since_the_last_read(tmp_path, cron):
+    cache, response, collect = cron
+    d = _jdir(tmp_path)
+    old = _archived(d, NOW - 3 * 86400, NOW - 2 * 86400, seq=1)
+    recent = _archived(d, NOW - 86400, LAST - 600, seq=2)
+    response("cursor", 0, CRON_ROW + "-- cursor: after\n")
+
+    calls, report = collect()
+
+    assert len(calls) == 1 and "--after-cursor=before" in calls[0]
+    assert _files(calls[0]) == sorted(["system.journal", recent]) and old not in calls[0]
+    assert (tmp_path / "probes").read_text(encoding="utf-8").startswith("--file=jdir/system.journal ")
+    assert report["journal"] is True and report["jobs"][0]["runs"] == 3
+
+    # the first read looks a day back: the files of that day
+    cache.write_text(f"L\thost|{JOB}\t{LAST}\t{LAST // 3600}:2\nX\t\n", encoding="utf-8", newline="\n")
+    response("since", 0, CRON_ROW + "-- cursor: first\n")
+    calls, _ = collect()
+    assert f"--since @{NOW - 86400}" in calls[0] and _files(calls[0]) == sorted(["system.journal", recent])
+
+
+def test_cron_rotation_during_the_read_keeps_the_cursor(tmp_path, cron):
+    cache, response, collect = cron
+    _jdir(tmp_path)
+    before = cache.read_bytes()
+    (tmp_path / "rotate").touch()
+    response("cursor", 0, CRON_ROW + "-- cursor: after\n")
+
+    calls, report = collect()
+
+    assert len(calls) == 1 and cache.read_bytes() == before
+    assert report["journal"] is False and report["jobs"][0]["runs"] == -1
+    # the next run reads after the same cursor, with the file just closed
+    calls, report = collect()
+    assert "--after-cursor=before" in calls[0] and "system@rotated.journal" in calls[0]
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == f"C\t{NOW}\tafter"
+    assert report["journal"] is True
+
+
+def test_oom_cursor_read_opens_files_since_the_last_read(tmp_path, oom):
+    state, path, response, collect = oom
+    d = _jdir(tmp_path)
+    old = _archived(d, NOW - 4 * 86400, NOW - 3 * 86400 + 600, seq=1)
+    cursor = f"s={SEQID};i=1;t={(NOW - 3 * 86400) * 1_000_000:x};x=2"
+    (state / "cursor").write_text(cursor + "\n", encoding="utf-8")
+    response("cursor", 1, "-- No entries --\n")
+
+    # no read since the cursor is known: the files from the cursor on
+    calls = collect()
+    assert len(calls) == 1 and f"--after-cursor={cursor}" in calls[0]
+    assert _files(calls[0]) == sorted(["system.journal", "user-1000.journal", old])
+    assert (state / "read_at").read_text(encoding="utf-8").strip() == str(NOW)
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == cursor
+
+    # then the read that went to the end is the floor, and the file of the cursor's entry stays:
+    # journalctl before 255 skips the first entry after a cursor it cannot find
+    calls = collect()
+    assert _files(calls[0]) == sorted(["system.journal", "user-1000.journal", old])
+
+
+def test_oom_rotation_during_the_read_keeps_the_cursor(tmp_path, oom):
+    state, path, response, collect = oom
+    _jdir(tmp_path)
+    (state / "cursor").write_text("before\n", encoding="utf-8")
+    (state / "read_at").write_text(f"{LAST}\n", encoding="utf-8")
+    (tmp_path / "rotate").touch()
+    response("cursor", 0, _unit_line(NOW - 5, "new") + "-- cursor: after\n")
+
+    collect()
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == "before"
+    assert (state / "read_at").read_text(encoding="utf-8").strip() == str(LAST)
+    assert not path.exists()
+
+    calls = collect()
+    assert "system@rotated.journal" in calls[0]
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == "after"
+    assert [e["unit"] for e in json.loads(path.read_text(encoding="utf-8"))["units"]] == ["new.service"]
+
+
+def test_oom_date_window_opens_the_files_of_the_window(tmp_path, oom):
+    state, path, response, collect = oom
+    d = _jdir(tmp_path)
+    first = _archived(d, WEEK_START - 86400, WEEK_START + 3600, seq=1)
+    later = _archived(d, WEEK_START + 3 * 86400, WEEK_START + 4 * 86400, seq=2)
+    # the systemd of a user notes in its own journal which of its units lost a process
+    user = _archived(d, WEEK_START - 86400, WEEK_START + 3600, kind="user-1000", seq=3)
+    response("since", 0, "-- No entries --\n")
+
+    calls = collect()
+
+    assert f"--since @{WEEK_START} --until @{WEEK_START + 86400}" in calls[0]
+    assert _files(calls[0]) == sorted(["system.journal", "user-1000.journal", first, user])
+    assert later not in calls[0]
+
+
+def test_failed_unit_log_is_read_once_per_failure(tmp_path, journal):
+    response, run = journal
+    d = _jdir(tmp_path)
+    failed = NOW - 10 * 86400
+    around = _archived(d, failed - 7200, failed + 3600, seq=1)
+    before = _archived(d, failed - 5 * 86400, failed - 3 * 86400, seq=2)
+    after = _archived(d, failed + 2 * 86400, failed + 3 * 86400, seq=3)
+    user = _archived(d, failed - 7200, failed + 3600, kind="user-1000", seq=4)
+    hours_before = _archived(d, failed - 86400, failed - 3 * 3600, seq=5)
+    response("tail", 0, "worker: cannot open /srv/data: Permission denied\n")
+
+    calls = run(_units() + f'''
+LOG_DIR=$PWD/ulog
+install -d -m 0700 "$LOG_DIR"
+failed_log worker.service one {failed} 555
+failed_log worker.service two {failed} 555
+failed_log worker.service three {failed + 60} 777
+''')
+
+    assert len(calls) == 2 and all("-u worker.service -n 40" in c for c in calls)
+    assert _files(calls[0]) == sorted(["system.journal", "user-1000.journal", around, user])
+    assert before not in calls[0] and after not in calls[0] and hours_before not in calls[0]
+    for name in ("one", "two", "three"):
+        assert (tmp_path / name).read_text(encoding="utf-8") == "worker: cannot open /srv/data: Permission denied\n"
+    assert (tmp_path / "ulog" / "worker.service").read_text(encoding="utf-8").splitlines()[0] == "777"
+
+
+def test_helper_units_run_at_low_io_priority_with_a_soft_memory_limit():
+    for name in ("units", "cron"):
+        src = (AGENT / f"{name}-setup.sh").read_text(encoding="utf-8")
+        unit = src.split(f"cat > /etc/systemd/system/kervax-{name}.service <<", 1)[1].split("\nEOF\n", 1)[0]
+        assert "IOSchedulingClass=best-effort" in unit and "IOSchedulingPriority=7" in unit
+        assert "MemoryHigh=256M" in unit and "MemoryMax" not in unit
+
+
+def test_jfiles_adds_the_files_around_a_cursor(tmp_path, journal):
+    d = _jdir(tmp_path)
+    at = NOW - 2 * 86400
+    holds = _archived(d, at - 7200, at + 600, seq=1)
+    before = _archived(d, at - 86400, at - 7200, seq=2)
+    after = _archived(d, at + 3 * 3600, at + 5 * 3600, seq=3)
+    recent = _archived(d, NOW - 86400, NOW - 1800, seq=4)
+    _, run = journal
+    run(_units() + f'''
+pick() {{ jfiles "$@"; printf '%s\\n' "${{JF[*]-}}" >> picked; }}
+pick {NOW - 60} "" system {at}
+pick {NOW - 60} "" system {NOW - 120}
+pick {NOW - 60} "" system 0
+''')
+    lines = (tmp_path / "picked").read_text(encoding="utf-8").splitlines()
+    assert _files(lines[0]) == sorted(["system.journal", holds, recent])
+    assert before not in lines[0] and after not in lines[0]
+    assert _files(lines[1]) == _files(lines[2]) == sorted(["system.journal", recent])
+
+
+def test_cron_cursor_read_opens_the_file_of_the_cursor(tmp_path, cron):
+    cache, response, collect = cron
+    d = _jdir(tmp_path)
+    at = NOW - 3 * 3600
+    holds = _archived(d, at - 600, at + 600, seq=1)
+    cursor = f"s={SEQID};i=5;t={at * 1_000_000:x};x=6"
+    cache.write_text(cache.read_text(encoding="utf-8").replace("\tbefore\n", f"\t{cursor}\n"),
+                     encoding="utf-8", newline="\n")
+    response("cursor", 0, CRON_ROW + "-- cursor: after\n")
+
+    calls, report = collect()
+
+    assert f"--after-cursor={cursor}" in calls[0] and _files(calls[0]) == sorted(["system.journal", holds])
+    assert report["journal"] is True
+
+
+def test_a_journal_file_that_does_not_open_is_left_out(tmp_path, journal):
+    response, run = journal
+    d = _jdir(tmp_path)
+    good = _archived(d, NOW - 7200, NOW - 1800, seq=1)
+    bad = d / "system@00000000000abcde-0000000000012345.journal~"
+    bad.write_text("broken", encoding="utf-8")
+    response("tail", 0, "kernel: something\n")
+
+    calls = run(_units() + f'''
+jfiles {NOW - 60}
+jctl 30 -k -n 5 -o cat > out1 2> err1; echo $? > rc1
+''')
+    # the files that open are read, the one that does not is left out
+    assert _files(calls[0]) == sorted(["system.journal", good])
+    assert bad.name in (tmp_path / "opened").read_text(encoding="utf-8")
+    assert (tmp_path / "out1").read_text(encoding="utf-8") == "kernel: something\n"
+    assert (tmp_path / "rc1").read_text(encoding="utf-8").strip() == "0"
+    assert (tmp_path / "err1").read_text(encoding="utf-8") == ""
+
+    # none opens: the directories, as before
+    for f in d.iterdir():
+        f.write_text("broken", encoding="utf-8")
+    (tmp_path / "calls").unlink()
+    calls = run(_units() + f"\njfiles {NOW - 60}\njctl 30 -k -n 5 -o cat > out2\n")
+    assert calls == ["-k -n 5 -o cat"]
+
+    # an error of the read itself is the caller's
+    response("tail", 1, "", "Failed to iterate through journal: Input/output error\n")
+    for f in d.iterdir():
+        f.write_text("x", encoding="utf-8")
+    calls = run(_units() + f"\njfiles {NOW - 60}\njctl 30 -k > out3 2> err3; echo $? > rc3\n")
+    assert len(calls) == 1 and (tmp_path / "rc3").read_text(encoding="utf-8").strip() == "1"
+    assert "Input/output error" in (tmp_path / "err3").read_text(encoding="utf-8")
+
+
+def test_fpm_kernel_read_is_repeated_after_a_rotation(tmp_path, journal):
+    response, run = journal
+    _jdir(tmp_path)
+    src = _helper("fpm")
+    funcs = "".join(_function(src, f) for f in ("jfiles", "jctl", "jsame", "jcur_ts"))
+    section = src.split('\n: > "$TMPD/kern"\n', 1)[1].split("\n# -- together:", 1)[0]
+    (tmp_path / "state").write_text(f"KC\tbefore\nKT\t{LAST}\n", encoding="utf-8", newline="\n")
+    (tmp_path / "rotate").touch()
+    response("cursor", 0, f"{NOW - 5}.000000 node kernel: php-fpm[42]: segfault at 0 ip 0 sp 0\n-- cursor: after\n")
+
+    calls = run(funcs + f'''
+NOW={NOW}
+TMPD=$PWD
+STATE=$PWD/state
+: > "$TMPD/kern"
+''' + section)
+
+    assert len(calls) == 2 and all("--after-cursor=before" in c for c in calls)
+    assert "system@rotated.journal" not in calls[0] and "system@rotated.journal" in calls[1]
+    kern = (tmp_path / "kern").read_text(encoding="utf-8").splitlines()
+    assert kern[0] == "N\t1" and kern[-1] == "C\tafter"
+
+
+def test_failed_unit_log_with_a_time_ahead_of_the_clock_reads_every_file(tmp_path, journal):
+    response, run = journal
+    d = _jdir(tmp_path)
+    old = _archived(d, NOW - 10 * 86400, NOW - 9 * 86400, seq=1)
+    response("tail", 0, "worker: failed\n")
+
+    calls = run(_units() + f'''
+LOG_DIR=$PWD/ulog
+install -d -m 0700 "$LOG_DIR"
+failed_log worker.service one {NOW + 7200} 555
+''')
+
+    assert old in calls[0]

@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.191] - 2026-12-03
+
+- Helpers that read the systemd journal every few minutes no longer starve small nodes for disk I/O. journalctl without a file list opens every journal file, and with a large disk read-ahead (8 MB on some virtual disks) each call read most of every file: on a 2 GB node with a 2.7 GB journal one call read about 0.5 GB from disk and took 12-16 seconds, whatever it asked for. units-setup 0.10, cron-setup 0.7, fpm-setup 0.6, diskhealth-setup 0.6 and changes-setup 0.9 now pass journalctl only the files that can hold the entries they need: the active files, and archived files by their last write time and the start time in their name. A read by cursor opens only the files written since the last complete read and the file that holds the entry of the cursor, which journalctl before systemd 255 needs to return the first entry after it; a rotation during such a read keeps the cursor for the next run. A journal file that journalctl cannot open, such as one cut short by a crash, is left out of the read instead of failing it. The log lines of a failed unit are read once per failure and kept. Out-of-memory kills, failed units, crash loops and cron job runs are detected as before.
+- The units and cron helper services run at the lowest best-effort I/O priority with a soft memory limit (MemoryHigh=256M).
+
 ## [1.8.190] - 2026-12-03
 
 - The home page comes in three views, chosen in the new Interface settings window under the gear menu: Command center (default), Fleet map and Triage inbox. Every issue is listed at once, with no five-row queue and no collapsed blocks. Command center shows section tiles that filter the lists, critical issues as cards with their actions, warnings as compact rows and a column with known issues, updates, expired mutes, allowlist hints, late backups and new domains. Fleet map shows every server and site colored by its worst issue; a click on a tile filters the issue list. Triage inbox lists every issue with row selection, bulk recheck and mute limited to what each row supports, a detail pane and j/k/x/Enter/r/m/e keys.

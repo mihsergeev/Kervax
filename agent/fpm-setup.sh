@@ -26,9 +26,11 @@
 # Python one component at a time with dir_fd + O_NOFOLLOW. A rename/symlink race therefore cannot
 # turn a read by the root helper into a read from the host root. Without host Python container FPM
 # is skipped fail-closed; host FPM and container stderr logs keep working.
+# 0.6: the kernel journal read opened every journal file, 0.5 GB of disk reads a minute on a small
+# VPN node with a large journal; it now opens only the files written since the last run (jfiles).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.5 # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.6 # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without php-fpm it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -539,6 +541,94 @@ function ltime(l, s, tzo,   D, x, a) {
   return -1 }
 '
 
+# -- the journal files one read opens --
+# journalctl without --file opens every file of the journal, and opening one maps its header, hash
+# tables and the entry arrays it seeks in. With the 8 MB read-ahead of some virtual disks that is
+# most of the file: on a 2 GB VPN node with a 2.7 GB journal every call read 0.5 GB from disk and
+# took 12-16 s, whatever it asked for. jfiles SINCE [UNTIL] [KIND] [AT] puts into JF a --file= for
+# each active file and for each archived one that can hold entries from SINCE to UNTIL: an archived
+# file is written last when it is closed, so its mtime is its last entry, and its name carries the
+# time of its first one. An hour of slack on both sides. KIND "all" adds the users' journals (a
+# service with User= logs there). AT, the time of the entry of a cursor, adds the files around it:
+# journalctl before 255 skips the first entry after a cursor whose own entry is in no file it was
+# given. No journal directory of this machine: JF stays empty, journalctl opens all.
+jfiles() {
+  local since=${1:-0} until=${2:-} kind=${3:-system} at=${4:-} lo dirs d f n h hs mid
+  JF=(); JACT=
+  case $since in ''|*[!0-9]*) since=0 ;; esac
+  case $until in *[!0-9]*) until= ;; esac
+  case $at in *[!0-9]*|0) at= ;; esac
+  since=$((since - 3600)); [ "$since" -gt 0 ] || since=0
+  lo=$since
+  if [ -n "$at" ] && [ $((at - 3600)) -lt "$lo" ]; then lo=$((at - 3600)); [ "$lo" -gt 0 ] || lo=0; fi
+  if [ -n "${KERVAX_JOURNAL_DIRS+x}" ]; then dirs=$KERVAX_JOURNAL_DIRS
+  else
+    mid=$(cat /etc/machine-id 2>/dev/null) || mid=
+    case $mid in ''|*[!0-9a-f]*) return 0 ;; esac
+    dirs="/run/log/journal/$mid /var/log/journal/$mid"
+  fi
+  for d in $dirs; do
+    [ -d "$d" ] || continue
+    while IFS= read -r f; do
+      n=${f##*/}
+      case $n in
+        system.journal|system@*) ;;
+        user-[0-9]*) [ "$kind" = all ] || continue ;;
+        *) continue ;;
+      esac
+      case $n in
+        *@*)
+          # name@<seqnum id>-<first seqnum>-<first time, us>.journal; a .journal~ has no time
+          h=${n%.journal}; h=${h##*-}; hs=
+          if [ "${#h}" = 16 ]; then case $h in *[!0-9a-f]*) ;; *) hs=$((16#$h / 1000000)) ;; esac; fi
+          if [ -n "$hs" ]; then
+            [ -z "$until" ] || [ "$hs" -le $((until + 3600)) ] || continue
+            # closed before SINCE: only a file that began by AT holds the entry of the cursor
+            [ "$lo" = "$since" ] || [ "$hs" -le $((at + 3600)) ] \
+              || [ "$(stat -L -c %Y -- "$f" 2>/dev/null || echo 0)" -ge "$since" ] || continue
+          fi ;;
+        *) JACT="$JACT $f|$(stat -L -c %i -- "$f" 2>/dev/null)" ;;
+      esac
+      JF+=("--file=$f")
+    done < <(find -H "$d" -maxdepth 1 -type f \( -name '*.journal' -o -name '*.journal~' \) \
+               \( ! -name '*@*' -o -newermt "@$lo" \) 2>/dev/null | sort)
+  done
+  return 0
+}
+# jctl SECONDS ARGS: journalctl with the files in JF, under timeout. Given files, journalctl stops
+# at the first one it cannot open (cut short by a crash, removed by a vacuum since jfiles), where a
+# read of the directories skips it with a note: then the files that open are read, and the
+# directories, as before, when none does.
+jctl() {
+  local t=$1 e rc f ok=()
+  shift
+  [ ${#JF[@]} -gt 0 ] || { timeout "$t" journalctl "$@"; return; }
+  e=$(mktemp 2>/dev/null) || { timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@"; return; }
+  timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@" 2> "$e"; rc=$?
+  if [ "$rc" = 1 ] && grep -q '^Failed to open files' "$e"; then
+    for f in ${JF[@]+"${JF[@]}"}; do timeout 10 journalctl "$f" -n 0 -q > /dev/null 2>&1 && ok+=("$f"); done
+    JF=(${ok[@]+"${ok[@]}"})
+    timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@" 2> "$e"; rc=$?
+  fi
+  cat "$e" >&2; rm -f "$e"
+  return "$rc"
+}
+# The active files are still the ones jfiles listed: a rotation in between leaves the tail of the
+# file just closed out of a read by cursor, and the cursor would move past it.
+jsame() {
+  local p
+  for p in $JACT; do
+    [ "$(stat -L -c %i -- "${p%|*}" 2>/dev/null)" = "${p##*|}" ] || return 1
+  done
+  return 0
+}
+# the time of a journal cursor (t=, hex microseconds) in seconds, 0 without one
+jcur_ts() {
+  local t
+  case $1 in *';t='*) t=${1#*;t=}; t=${t%%;*} ;; *) echo 0; return 0 ;; esac
+  case $t in ''|*[!0-9a-f]*) echo 0 ;; *) echo $((16#$t / 1000000)) ;; esac
+}
+
 # -- the kernel journal since the last run: php processes killed by a fault (the kernel prints
 # "php-fpm[PID]: segfault at" and "traps: php-fpm[PID] general protection fault" for any container
 # or pod). Rows: N count | E ts example | C cursor; no cursor - since the last run, or the last
@@ -548,11 +638,19 @@ if command -v journalctl >/dev/null 2>&1; then
   kc=$(awk -F'\t' '$1 == "KC" { print $2; exit }' "$STATE")
   kt=$(awk -F'\t' '$1 == "KT" { print $2 + 0; exit }' "$STATE")
   case "$kc" in *[!A-Za-z0-9=\;]*) kc="" ;; esac
-  if [ -n "$kc" ]; then set -- "--after-cursor=$kc"
-  elif [ "${kt:-0}" -gt $((NOW - 3600)) ]; then set -- "--since=@$kt"
-  else set -- --since=-5min; fi
-  timeout 30 journalctl -k -q --no-pager -o short-unix --show-cursor "$@" > "$TMPD/kj" 2>/dev/null
-  js=$?
+  # the files: written since the last run (KT) or since the cursor, whichever is later
+  if [ -n "$kc" ]; then set -- "--after-cursor=$kc"; kf=$(jcur_ts "$kc"); [ "${kt:-0}" -le "$kf" ] || kf=$kt
+  elif [ "${kt:-0}" -gt $((NOW - 3600)) ]; then set -- "--since=@$kt"; kf=$kt
+  else set -- --since=-5min; kf=$((NOW - 300)); fi
+  # rotated during the read: the tail of the file just closed was not read, read again; rotated
+  # twice, nothing was read and the old cursor stays
+  for try in 1 2; do
+    jfiles "$kf" "" system "$(jcur_ts "$kc")"
+    jctl 30 -k -q --no-pager -o short-unix --show-cursor "$@" > "$TMPD/kj" 2>/dev/null
+    js=$?
+    if [ "$js" != 0 ] || jsame; then break; fi
+    : > "$TMPD/kj"
+  done
   awk -v OFS='\t' '
     /^-- cursor: / { c = substr($0, 12); next }
     { s = $0; ts = $1 + 0; sub(/^[0-9.]+ +[^ ]+ +kernel: +/, "", s); sub(/^traps: +/, "", s) }

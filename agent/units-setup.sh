@@ -37,9 +37,16 @@
 #
 # 0.9: systemd before 231 (CentOS 7) has no -o short-unix and failed every OOM read, so oom.json
 # was never written: the journal is read there as short-iso, its time turned into epoch seconds.
+#
+# 0.10: every journalctl call opened every journal file. On a 2 GB VPN node with a 2.7 GB journal
+# and an 8 MB disk read-ahead one call read 0.5 GB from disk whatever it asked for, a run took a
+# minute and 0.9 GB of page cache, and the node starved for I/O. Each read now names the files that
+# can hold what it asks for (jfiles): a read by cursor opens the active file. The log of a failed
+# unit is read once per failure and kept. The service runs at the lowest best-effort I/O priority
+# with a soft memory limit.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads systemctl and the journal
 
 HELPER_DIR=/lib65/kervax
@@ -85,16 +92,124 @@ unit_ok() {
   return 0
 }
 
+# -- the journal files one read opens --
+# journalctl without --file opens every file of the journal, and opening one maps its header, hash
+# tables and the entry arrays it seeks in. With the 8 MB read-ahead of some virtual disks that is
+# most of the file: on a 2 GB VPN node with a 2.7 GB journal every call read 0.5 GB from disk and
+# took 12-16 s, whatever it asked for. jfiles SINCE [UNTIL] [KIND] [AT] puts into JF a --file= for
+# each active file and for each archived one that can hold entries from SINCE to UNTIL: an archived
+# file is written last when it is closed, so its mtime is its last entry, and its name carries the
+# time of its first one. An hour of slack on both sides. KIND "all" adds the users' journals (a
+# service with User= logs there). AT, the time of the entry of a cursor, adds the files around it:
+# journalctl before 255 skips the first entry after a cursor whose own entry is in no file it was
+# given. No journal directory of this machine: JF stays empty, journalctl opens all.
+jfiles() {
+  local since=${1:-0} until=${2:-} kind=${3:-system} at=${4:-} lo dirs d f n h hs mid
+  JF=(); JACT=
+  case $since in ''|*[!0-9]*) since=0 ;; esac
+  case $until in *[!0-9]*) until= ;; esac
+  case $at in *[!0-9]*|0) at= ;; esac
+  since=$((since - 3600)); [ "$since" -gt 0 ] || since=0
+  lo=$since
+  if [ -n "$at" ] && [ $((at - 3600)) -lt "$lo" ]; then lo=$((at - 3600)); [ "$lo" -gt 0 ] || lo=0; fi
+  if [ -n "${KERVAX_JOURNAL_DIRS+x}" ]; then dirs=$KERVAX_JOURNAL_DIRS
+  else
+    mid=$(cat /etc/machine-id 2>/dev/null) || mid=
+    case $mid in ''|*[!0-9a-f]*) return 0 ;; esac
+    dirs="/run/log/journal/$mid /var/log/journal/$mid"
+  fi
+  for d in $dirs; do
+    [ -d "$d" ] || continue
+    while IFS= read -r f; do
+      n=${f##*/}
+      case $n in
+        system.journal|system@*) ;;
+        user-[0-9]*) [ "$kind" = all ] || continue ;;
+        *) continue ;;
+      esac
+      case $n in
+        *@*)
+          # name@<seqnum id>-<first seqnum>-<first time, us>.journal; a .journal~ has no time
+          h=${n%.journal}; h=${h##*-}; hs=
+          if [ "${#h}" = 16 ]; then case $h in *[!0-9a-f]*) ;; *) hs=$((16#$h / 1000000)) ;; esac; fi
+          if [ -n "$hs" ]; then
+            [ -z "$until" ] || [ "$hs" -le $((until + 3600)) ] || continue
+            # closed before SINCE: only a file that began by AT holds the entry of the cursor
+            [ "$lo" = "$since" ] || [ "$hs" -le $((at + 3600)) ] \
+              || [ "$(stat -L -c %Y -- "$f" 2>/dev/null || echo 0)" -ge "$since" ] || continue
+          fi ;;
+        *) JACT="$JACT $f|$(stat -L -c %i -- "$f" 2>/dev/null)" ;;
+      esac
+      JF+=("--file=$f")
+    done < <(find -H "$d" -maxdepth 1 -type f \( -name '*.journal' -o -name '*.journal~' \) \
+               \( ! -name '*@*' -o -newermt "@$lo" \) 2>/dev/null | sort)
+  done
+  return 0
+}
+# jctl SECONDS ARGS: journalctl with the files in JF, under timeout. Given files, journalctl stops
+# at the first one it cannot open (cut short by a crash, removed by a vacuum since jfiles), where a
+# read of the directories skips it with a note: then the files that open are read, and the
+# directories, as before, when none does.
+jctl() {
+  local t=$1 e rc f ok=()
+  shift
+  [ ${#JF[@]} -gt 0 ] || { timeout "$t" journalctl "$@"; return; }
+  e=$(mktemp 2>/dev/null) || { timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@"; return; }
+  timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@" 2> "$e"; rc=$?
+  if [ "$rc" = 1 ] && grep -q '^Failed to open files' "$e"; then
+    for f in ${JF[@]+"${JF[@]}"}; do timeout 10 journalctl "$f" -n 0 -q > /dev/null 2>&1 && ok+=("$f"); done
+    JF=(${ok[@]+"${ok[@]}"})
+    timeout "$t" journalctl ${JF[@]+"${JF[@]}"} "$@" 2> "$e"; rc=$?
+  fi
+  cat "$e" >&2; rm -f "$e"
+  return "$rc"
+}
+# The active files are still the ones jfiles listed: a rotation in between leaves the tail of the
+# file just closed out of a read by cursor, and the cursor would move past it.
+jsame() {
+  local p
+  for p in $JACT; do
+    [ "$(stat -L -c %i -- "${p%|*}" 2>/dev/null)" = "${p##*|}" ] || return 1
+  done
+  return 0
+}
+# the time of a journal cursor (t=, hex microseconds) in seconds, 0 without one
+jcur_ts() {
+  local t
+  case $1 in *';t='*) t=${1#*;t=}; t=${t%%;*} ;; *) echo 0; return 0 ;; esac
+  case $t in ''|*[!0-9a-f]*) echo 0 ;; *) echo $((16#$t / 1000000)) ;; esac
+}
+
 # The last lines of the unit's log that say something: systemd's own "Main process exited",
-# "Failed with result" and the like repeat what the panel already knows.
+# "Failed with result" and the like repeat what the panel already knows. $3 and $4: the time span
+# the lines are in (jfiles).
 unit_log() {
   local raw
-  raw=$(journalctl -u "$1" -n 40 --no-pager -o cat 2>/dev/null | tail -40)
+  jfiles "${3:-0}" "${4:-}" all
+  raw=$(jctl 30 -u "$1" -n 40 --no-pager -o cat 2>/dev/null | tail -40)
   printf '%s\n' "$raw" \
     | grep -v -E '^[^ ]+\.(service|socket|timer|mount|automount|swap|path): (Main process exited|Failed with result|Consumed |Scheduled restart job|Deactivated successfully|Start request repeated|Control process exited|Killing process|Found left-over process|Unit process|Succeeded|Unit entered failed state|Triggering OnFailure)|^(Started|Stopped|Starting|Stopping|Failed to start|Finished|Dependency failed) ' \
     | grep -v '^$' | uniq | tail -5 > "$2"
   # nothing but systemd's lines - show those then, better than nothing
   [ -s "$2" ] || printf '%s\n' "$raw" | grep -v '^$' | uniq | tail -5 > "$2"
+}
+
+# The log of a failed unit does not change while it stays failed: it is read once per failure
+# (the monotonic time of its state change is the key) from the files of the hours around the
+# failure and kept in $LOG_DIR, read again after an hour at most. unit out failed-at mono
+LOG_DIR=/var/lib/kervax/units-log
+failed_log() {
+  local c="$LOG_DIR/$1"
+  if [ -f "$c" ] && [ "$(head -n 1 "$c")" = "$4" ] && [ -n "$(find "$c" -mmin -60 2>/dev/null)" ]; then
+    tail -n +2 "$c" > "$2"
+    return 0
+  fi
+  # a time ahead of the clock (the uptime of a container next to the monotonic time of its host)
+  # bounds nothing
+  if [ "$3" -gt 0 ] && [ "$3" -le "$(date +%s)" ]; then unit_log "$1" "$2" "$3" $(($3 + 3600))
+  else unit_log "$1" "$2"; fi
+  { printf '%s\n' "$4"; cat "$2"; } > "$c.tmp" 2>/dev/null && mv -f "$c.tmp" "$c"
+  return 0
 }
 
 json_lines() {
@@ -110,6 +225,8 @@ scan() {
   now=$(date +%s)
   up=$(awk '{printf "%.0f", $1 * 1000000}' /proc/uptime)
   tmp=$(mktemp)
+  install -d -m 0700 "$LOG_DIR" 2>/dev/null || true
+  find "$LOG_DIR" -maxdepth 1 -type f -mmin +120 -delete 2>/dev/null || true
   while read -r unit; do
     unit_ok "$unit" || continue
     [ "$n" -lt "$MAX_UNITS" ] || break
@@ -123,7 +240,7 @@ scan() {
     # is printed in the local format and time zone
     since=0
     case "$mono" in ''|0|*[!0-9]*) ;; *) since=$(( now - (up - mono) / 1000000 )) ;; esac
-    unit_log "$unit" "$tmp"
+    failed_log "$unit" "$tmp" "$since" "${mono:-0}"
     units="$units${units:+,}{\"unit\":\"$(esc "$unit")\",\"desc\":\"$(esc "$desc")\",\"type\":\"$(esc "$type")\",\"result\":\"$(esc "$result")\",\"status\":$(num "$status"),\"since\":$since,\"restarts\":$(num "$restarts"),\"log\":[$(json_lines "$tmp")]}"
   done <<EOF_U
 $(systemctl list-units --state=failed --all --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}')
@@ -141,7 +258,7 @@ EOF_U
       started=0
       case "$mono" in ''|0|*[!0-9]*) ;; *) started=$(( now - (up - mono) / 1000000 )) ;; esac
       : > "$tmp"
-      [ "$started" -gt 0 ] && [ $(( now - started )) -lt 900 ] && unit_log "$id" "$tmp"
+      [ "$started" -gt 0 ] && [ $(( now - started )) -lt 900 ] && unit_log "$id" "$tmp" $((started - 900))
       restarting="$restarting${restarting:+,}{\"unit\":\"$(esc "$id")\",\"n\":$(num "$nr"),\"active\":\"$(esc "$act")\",\"sub\":\"$(esc "$sub")\",\"result\":\"$(esc "$res")\",\"status\":$(num "$st"),\"started\":$started,\"log\":[$(json_lines "$tmp")]}"
     done <<EOF_R
 $(systemctl show --no-pager -p Id -p NRestarts -p ActiveState -p SubState -p Result -p ExecMainStatus \
@@ -214,8 +331,9 @@ journal_out() {
   [ "$lines" -le 1000 ] || lines=1000
   case "$prio" in err|warning|info) ;; *) prio=info ;; esac
   tmp=$(mktemp)
-  timeout 30 journalctl ${sel[@]+"${sel[@]}"} --since "-${since}min" -n "$lines" -p "$prio" -o short-iso --no-pager \
-    > "$tmp" 2>&1
+  if [ "$unit" = _kernel ]; then jfiles $(($(date +%s) - since * 60)); else jfiles $(($(date +%s) - since * 60)) "" all; fi
+  jctl 30 ${sel[@]+"${sel[@]}"} --since "-${since}min" -n "$lines" -p "$prio" \
+    -o short-iso --no-pager > "$tmp" 2>&1
   # secrets in the lines: values after password=, token= and the like, Bearer and Basic, user:password@
   head -c 300000 "$tmp" | sed -E \
     -e 's/((pass(word|wd)?|secret|token|api[_-]?key|authorization)["'"'"']?[[:space:]]*[=:][[:space:]]*)(bearer[[:space:]]+|basic[[:space:]]+)?[^[:space:]"'"'"',;&]+/\1\4***/Ig' \
@@ -273,7 +391,7 @@ process_spool() {
       # not the value-only flag: systemd older than 230 (CentOS 7) rejects it
       result=$(systemctl show -p Result -- "$unit" 2>/dev/null | sed -n 's/^Result=//p')
       [ "$rc" -eq 0 ] && [ "$state" != failed ] && ok=true
-      unit_log "$unit" "$tmp"
+      unit_log "$unit" "$tmp" $(($(date +%s) - 3600))
       out="{\"op\":\"$op\",\"unit\":\"$(esc "$unit")\",\"state\":\"$(esc "$state")\",\"result\":\"$(esc "$result")\",\"rc\":$rc,\"log\":[$(json_lines "$tmp")]}"
       rm -f "$tmp"
     fi
@@ -449,32 +567,35 @@ match($0, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-
   $0 = sprintf("%.0f.%s", s, us) substr($0, RLENGTH) }
 { print }'
 # systemd before 231 (CentOS 7 has 219) knows no short-unix: it says so and exits 1 on every read.
-# Asked once per run; any other answer (a timeout, an unreadable journal) keeps short-unix.
+# Asked once per run, of the files in JF; any other answer (a timeout, an unreadable journal) keeps
+# short-unix.
 # Its answer is kept, not piped: under pipefail the exit 1 would fail a "journalctl | grep" test.
 jfmt() {
   local e
-  e=$(timeout 10 journalctl -n 0 -o short-unix --no-pager 2>&1 >/dev/null) || true
+  e=$(jctl 10 -n 0 -o short-unix --no-pager 2>&1 >/dev/null) || true
   case $e in
     *'Unknown output format'*) echo short-iso ;;
     *) echo short-unix ;;
   esac
 }
 JFMT=short-unix
+# The files are the ones jfiles put in JF; a rotation during the read is a failed read (75): the
+# next run reads after the same cursor again, with the file just closed.
 oom_journal() {
   local limit=$1 rc=0
   shift
-  timeout "$limit" journalctl "$@" -o "$JFMT" --no-pager \
+  jctl "$limit" "$@" -o "$JFMT" --no-pager \
     > "$tmp/j" 2> "$tmp/j.err" || rc=$?
   if [ "$JFMT" = short-iso ]; then awk "$JISO_AWK" "$tmp/j" > "$tmp/j.u" && mv -f "$tmp/j.u" "$tmp/j"; fi
   # Exit status 0 is a read even with lines on stderr: after an unclean shutdown journalctl skips
   # a truncated or corrupted journal file, says so there and reads the rest.
-  [ "$rc" != 0 ] || return 0
+  if [ "$rc" = 0 ]; then jsame || return 75; return 0; fi
   # Older systemd versions can exit 1 with only the journal header or an empty-selection marker,
   # next to the same notes about skipped files. Anything else on either stream is an error.
   if [ "$rc" = 1 ] && awk '
     /^-- (Logs begin at .*, end at|Journal begins at .*, ends at) .*[.] --$/ || $0 == "-- No entries --" { empty = 1; next }
     !/, ignoring file[.]?$/ { bad = 1 }
-    END { exit (bad || !empty) }' "$tmp/j" "$tmp/j.err"; then return 0; fi
+    END { exit (bad || !empty) }' "$tmp/j" "$tmp/j.err"; then jsame || return 75; return 0; fi
   return "$rc"
 }
 
@@ -484,7 +605,7 @@ oom_checkpoint() {
 
 oom_scan() (
   command -v journalctl >/dev/null 2>&1 || return 0
-  local now cur from cut tmp pg prev next_cursor
+  local now cur from cut tmp pg prev next_cursor floor read_at
   local watermark saved_span since until start rc span max_span=86400 min_span=60 date_args=()
   now=$(date +%s)
   install -d -m 0700 "$OOM_DIR" || return 0
@@ -502,11 +623,19 @@ oom_scan() (
   cut=$((now - OOM_KEEP))
   pg=$(( $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024 ))
   [ "$pg" -ge 1 ] || pg=4
+  jfiles "$now"
   JFMT=$(jfmt)
   set -- _TRANSPORT=kernel + MESSAGE_ID=$OOM_MSGID + UNIT_RESULT=oom-kill + SYSLOG_IDENTIFIER=systemd-oomd
 
   until=
   if [ -n "$cur" ] && [ -z "$watermark$saved_span" ]; then
+    # Entries after the cursor are newer than the cursor and than the last read that went to the
+    # end (read_at): the files closed before both are left out. The users' journals too: the
+    # systemd of a user notes there which of its units lost a process to the OOM killer.
+    floor=$(jcur_ts "$cur")
+    read_at=$(cat "$OOM_DIR/read_at" 2>/dev/null || true)
+    case "$read_at" in ''|*[!0-9]*) ;; *) [ "$read_at" -le "$floor" ] || floor=$read_at ;; esac
+    jfiles "$floor" "" all "$(jcur_ts "$cur")"
     rc=0
     oom_journal 60 "$@" --after-cursor="$cur" --show-cursor || rc=$?
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
@@ -533,9 +662,11 @@ oom_scan() (
     if [ "$until" -lt "$now" ]; then
       # Some versions show a cursor beyond --until. Only take one from an open-ended read.
       date_args+=(--until "@$until")
+      jfiles "$start" "$until" all
     else
       until=$now
       date_args+=(--show-cursor)
+      jfiles "$start" "" all
     fi
     local began=$SECONDS
     rc=0
@@ -574,6 +705,7 @@ oom_scan() (
   if [ -n "$until" ]; then
     if [ "$until" = "$now" ] && [ -n "$next_cursor" ]; then
       oom_checkpoint cursor "$next_cursor" || return 0
+      oom_checkpoint read_at "$now" || return 0
       rm -f "$OOM_DIR/backfill_until" "$OOM_DIR/backfill_span" || return 0
     else
       oom_checkpoint backfill_until "$until" || return 0
@@ -583,8 +715,11 @@ oom_scan() (
       fi
     fi
     [ "$until" = "$now" ] || return 0
-  elif [ -n "$next_cursor" ] && [ "$next_cursor" != "$cur" ]; then
-    oom_checkpoint cursor "$next_cursor" || return 0
+  else
+    if [ -n "$next_cursor" ] && [ "$next_cursor" != "$cur" ]; then
+      oom_checkpoint cursor "$next_cursor" || return 0
+    fi
+    oom_checkpoint read_at "$now" || return 0
   fi
 
   awk -F'\t' -v now="$now" -v from="$from" -v cut="$cut" -v max="$OOM_MAX" "$OOM_JSON" \
@@ -610,6 +745,11 @@ Description=Kervax: failed systemd units (read only)
 Type=oneshot
 ExecStart=$HELPER scan
 Nice=10
+# a read helper waits behind the node's own disk work; MemoryHigh only slows it down (the page
+# cache of its journal reads is reclaimed first), systemd before 231 ignores it with a warning
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryHigh=256M
 TimeoutStartSec=3min
 EOF
 cat > /etc/systemd/system/kervax-units.timer <<'EOF'
