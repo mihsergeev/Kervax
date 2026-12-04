@@ -2,6 +2,9 @@
 таблицы без VACUUM."""
 import os
 import re
+import shutil
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -137,7 +140,7 @@ def test_alert_home_and_view():
 
 def test_helper_writes_health():
     src = (Path(__file__).resolve().parents[2] / "agent" / "dbstat-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.20  # " in src and "health_pg() {" in src and "health_mysql()" in src
+    assert "KERVAX_SETUP_VERSION=0.21  # " in src and "health_pg() {" in src and "health_mysql()" in src
     # 0.7: без роли postgres - под пользователем контейнера в явную базу, а не в базу с его именем
     assert 'psql -d "${d:-postgres}" -Atqc "$q" ${u:+-U "$u"}' in src
     assert "backend_xmin is not null" in src and "idle_xmin" in src
@@ -696,7 +699,8 @@ def test_helper_enters_pods_of_every_engine():
     src = (Path(__file__).resolve().parents[2] / "agent" / "dbstat-setup.sh").read_text(encoding="utf-8")
     body = src.split("HELPER_EOF")[1]
     assert not re.search(r"^[^#\n]*\bkubectl\b", body, re.M) and "admin.conf" not in src
-    assert ("| timeout $TO nsenter -t \"$p\" -m -n -p -S \"$u\" -G \"${g:-$u}\" -- /bin/sh -c 'eval \"$(cat)\"; '\"$s\""
+    assert ("| timeout $TO nsenter -t \"$p\" -m -n -p -S \"$u\" -G \"${g:-$u}\" -- /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; "
+            "eval \"$(cat)\"; '\"$s\""
             in src)
     assert src.count("timeout $TO nsenter") == 1  # один вход в контейнер для всех движков
     for eng in ("PG_POD", "CH_POD", "RD_POD", "MY_SH"):
@@ -713,6 +717,31 @@ def test_helper_enters_pods_of_every_engine():
     assert '"fails":[%s]}' in src and "why=nsenter" in src and "124) why=timeout" in src and "127) why=client" in src
     # имя пода, а не pid: снимки нагрузки и размеры не теряются при перезапуске пода
     assert 'n=$(inst_name "$c")' in src and 'health_pg "$c" "$n"' in src and 'idx_pg "$c" "$n"' in src
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("bash"), reason="bash pod_run")
+def test_pod_shell_loads_env_without_bin_in_helper_path(tmp_path):
+    """0.21: под systemd на хосте с merged-/usr в PATH helper'а нет /bin, а в alpine-образе cat только
+    в /bin. Оболочка в поде получала PATH helper'а: окружение контейнера не загружалось, и PostgreSQL
+    спрашивали как postgres. Здесь "контейнер" - тот же хост, nsenter - заглушка, а PATH helper'а
+    без cat: окружение должно дойти до скрипта."""
+    src = (Path(__file__).resolve().parents[2] / "agent" / "dbstat-setup.sh").read_text(encoding="utf-8")
+    pod_run = re.search(r"^pod_run\(\) \{.*?^\}\n", src.split("HELPER_EOF")[1], re.M | re.S).group(0)
+    dirs = [tmp_path / d for d in ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin")]
+    for d in dirs:
+        d.mkdir(parents=True)
+    for tool in ("timeout", "awk"):
+        (dirs[-1] / tool).symlink_to(shutil.which(tool))
+    fake = dirs[-1] / "nsenter"
+    fake.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+    fake.chmod(0o755)
+    script = tmp_path / "run.sh"
+    script.write_text(pod_run + "pod_env() { printf 'export POSTGRES_USER=app_owner\\n'; }\n"
+                      f"TO=5 PERR={tmp_path}/perr POD_ADD=\n"
+                      f"PATH={':'.join(str(d) for d in dirs)}\n"
+                      "pod_run $$ 'printf \"%s\" \"${POSTGRES_USER:-postgres}\"'\n")
+    r = subprocess.run([shutil.which("bash"), str(script)], capture_output=True, text=True, timeout=30)
+    assert (r.stdout, r.returncode) == ("app_owner", 0), (r.stderr, (tmp_path / "perr").read_text())
 
 
 def _dump(ts, age, *, idle=False, app="pg_dump", db="stat", **kw):

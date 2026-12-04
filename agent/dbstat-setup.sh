@@ -77,9 +77,13 @@
 # When a database in a pod does not answer, the reason goes to the panel ("fails" in db-health.json): no
 # nsenter, no client in the image, the login was refused, no answer in time.
 # 0.18: estimate Qdrant snapshot space from its storage directory, before any snapshot exists.
+# 0.21: the shell in a pod got the helper's PATH, and under systemd on a merged-/usr host it has no /bin:
+# in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
+# was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
+# PATH; the container's own PATH from its environment replaces it.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.20  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.21  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -216,7 +220,7 @@ pod_run() { # pid script args...
   u=$(awk '/^Uid:/ {print $2}' "/proc/$p/status" 2>/dev/null); g=$(awk '/^Gid:/ {print $2}' "/proc/$p/status" 2>/dev/null)
   case "$u" in ''|0) u=65534; g=65534 ;; esac
   { pod_env "$p"; [ -z "$POD_ADD" ] || printf '%s\n' "$POD_ADD"; } \
-    | timeout $TO nsenter -t "$p" -m -n -p -S "$u" -G "${g:-$u}" -- /bin/sh -c 'eval "$(cat)"; '"$s" sh "$@" 2>"$PERR"
+    | timeout $TO nsenter -t "$p" -m -n -p -S "$u" -G "${g:-$u}" -- /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; eval "$(cat)"; '"$s" sh "$@" 2>"$PERR"
   set -- $?
   echo "$1" > "$PERR.rc"
   return "$1"
