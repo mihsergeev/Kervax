@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.192] - 2026-12-04
+
+- An autodeploy job is no longer taken for an own backup because its script runs pg_dump before migrations. A systemd timer or cron job with deploy or rollout in the name of the timer, unit or script, and with no backup word or backup tool in its names, is skipped like an updater (backup-setup 0.56). The panel applies the same rule to timer reports from older helpers. A failed deploy unit now raises the ordinary failed unit alert instead of "own backup failed". A timer that runs pg_dump under its own name, or under a neutral name with pg_dump only in its script, is still watched as a backup.
+- An open "own backup failed" alert whose job was dropped by this rule closes after the usual 15-minute settle without a recovery message; the history keeps a record. A job that disappears for any other reason, such as an empty or failed scan, still ends with the ordinary recovery.
+
 ## [1.8.191] - 2026-12-03
 
 - Helpers that read the systemd journal every few minutes no longer starve small nodes for disk I/O. journalctl without a file list opens every journal file, and with a large disk read-ahead (8 MB on some virtual disks) each call read most of every file: on a 2 GB node with a 2.7 GB journal one call read about 0.5 GB from disk and took 12-16 seconds, whatever it asked for. units-setup 0.10, cron-setup 0.7, fpm-setup 0.6, diskhealth-setup 0.6 and changes-setup 0.9 now pass journalctl only the files that can hold the entries they need: the active files, and archived files by their last write time and the start time in their name. A read by cursor opens only the files written since the last complete read and the file that holds the entry of the cursor, which journalctl before systemd 255 needs to return the first entry after it; a rotation during such a read keeps the cursor for the next run. A journal file that journalctl cannot open, such as one cut short by a crash, is left out of the read instead of failing it. The log lines of a failed unit are read once per failure and kept. Out-of-memory kills, failed units, crash loops and cron job runs are detected as before.
