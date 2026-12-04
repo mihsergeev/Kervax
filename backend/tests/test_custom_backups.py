@@ -161,6 +161,67 @@ def test_deployer_is_not_an_own_backup():
     assert names == {"deploy-backup", "pg-save", "db-dump"}
 
 
+def test_deploy_in_description_or_backup_tool_keeps_a_backup():
+    """deploy решает только в имени таймера, юнита и файла скрипта: у systemd-run в Description
+    лежит команда (/srv/deploy/pgsave.sh), свободный текст пишет "before the deploy window".
+    Инструмент бэкапа в имени оставляет задание бэкапом, обновлялку - нет (restic-update)"""
+    keep = [_timer("run-r5c1d2", desc="/srv/deploy/pgsave.sh", script="/srv/deploy/pgsave.sh"),
+            _timer("pg-copy", desc="PostgreSQL copy before the deploy window", script="/opt/app/pg-copy.sh"),
+            _timer("pgbackrest-deploy", script="/opt/pg/pgbackrest-deploy.sh"),
+            _timer("walg-rollout")]
+    drop = [_timer("restic-update", desc="Update restic"), _timer("app-deploy", script="/opt/app/run.sh")]
+    names = {v.name for v in custom_backups.views(_server(jobs=keep + drop), NOW)}
+    assert names == {"run-r5c1d2", "pg-copy", "pgbackrest-deploy", "walg-rollout"}
+
+
+def _gone_server(jobs, ts=T, ver="0.56"):
+    s = _server(jobs=jobs, report={"setup_versions": {"backup-setup": ver}} if ver else {})
+    s.last_report["extras"]["custom-backups"]["ts"] = ts
+    return s
+
+
+def test_gone_only_when_the_rule_dropped_the_job():
+    """Тихое закрытие алерта "Упал свой бэкап" (без отбоя "снова отрабатывают") - только когда
+    задание перестало считаться бэкапом: (а) старый helper еще отдает автодеплой, (б) задание
+    пропало, а helper с открытия алерта сменил версию. Остальное - обычный отбой"""
+    dep = _timer("app-deploy", script="/opt/app/app-deploy.sh", engines=["PostgreSQL"], enabled=True)
+    real = _jobs()[1]  # neo4j-backup
+    gone = custom_backups.gone
+    # (а) старый helper отдает автодеплой - при любой версии
+    assert gone(_gone_server([dep, real], ver="0.55"), NOW, ["app-deploy"], "0.55")
+    # (б) задание пропало, версия сменилась; алерт открыт панелью до правила - версия неизвестна,
+    # тогда сменой считается helper 0.56 и новее
+    assert gone(_gone_server([real]), NOW, ["app-deploy"], "0.55")
+    assert gone(_gone_server([real]), NOW, ["app-deploy"], None)
+    # пропало при той же версии (скан не увидел юниты, скрипт удалили) - обычный отбой
+    assert not gone(_gone_server([real]), NOW, ["app-deploy"], "0.56")
+    assert not gone(_gone_server([real], ver="0.55"), NOW, ["app-deploy"], None)
+    assert not gone(_gone_server([real], ver=""), NOW, ["app-deploy"], "0.55")
+    assert not gone(_gone_server([real]), NOW, ["app-deploy"], "")
+    # застывший, пропавший блок и пустой список - судить не по чему
+    assert not gone(_gone_server([dep], ts=T - 5 * 3600), NOW, ["app-deploy"], "0.55")
+    s = _gone_server([real])
+    del s.last_report["extras"]["custom-backups"]
+    assert not gone(s, NOW, ["app-deploy"], "0.55")
+    assert not gone(_gone_server([]), NOW, ["app-deploy"], "0.55")
+    # список упирается в предел helper'а: пропавшее могло не уместиться
+    many = [_timer(f"db-{i}-backup") for i in range(40)]
+    assert not gone(_gone_server(many), NOW, ["app-deploy"], "0.55")
+    # частичное: настоящий бэкап из того же алерта на месте и починился - это отбой
+    assert not gone(_gone_server([dep, real], ver="0.55"), NOW, ["app-deploy", "neo4j-backup"], "0.55")
+    assert not gone(_gone_server([real]), NOW, ["app-deploy", "neo4j-backup"], "0.55")
+    assert not gone(_gone_server([dep]), NOW, [], "0.55")
+
+
+def test_alert_names_come_from_jobs():
+    """О ком алерт - имена заданий, а не разбор текста проблемы: " (" в нем (база "shop (eu)")
+    давал имя "pg-dump (последний прогон ... shop" """
+    odd = _jobs()[0] | {"id": "systemd:pg-dump.timer", "name": "pg-dump",
+                        "dbs": [{"name": "shop (eu)", "ok": 0, "ts": 0, "size_bytes": 0}]}
+    s = _server(jobs=[odd])
+    assert collector._server_conditions(s, NOW)["backup_custom"][1]["who"] == ["pg-dump"]
+
+
 def test_frozen_scan_raises_nothing():
     """helper перестал запускаться: застывший снимок не должен через двое суток превратиться
     в «нет свежего бэкапа» по заданиям, которые исправно работают."""

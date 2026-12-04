@@ -5608,6 +5608,8 @@ def _closed_tail(key: str, st: dict) -> list[tuple[str, object]]:
     for suf in ("_calm", "_hush", "_who"):
         if st.get(key + suf):
             out.append((key + suf, None))
+    if st.get(key + "_ver") is not None:  # версия helper'а при открытии своего бэкапа, бывает ""
+        out.append((key + "_ver", None))
     if key == "offline":
         out += [("offline_said", 0), ("offline_probe", None), ("offline_kids", None), ("offline_back", None),
                 ("offline_before", None)]
@@ -5618,10 +5620,11 @@ _OWN_GONE_WHY = "задания больше нет среди своих бэк
 
 
 def _own_backup_gone(s: Server, key: str, st: dict, now: datetime) -> bool:
-    """Свой бэкап: все задания, о которых был алерт, пропали из свежего отчета helper'а (автодеплой
-    с pg_dump перед миграциями с backup-setup 0.56 не бэкап). Ничего не починилось - закрываем без
-    отбоя "свои бэкапы снова отрабатывают", с записью в историю"""
-    return key == "backup_custom" and custom_backups.gone(s, now, st.get(f"{key}_who"))
+    """Свой бэкап: задания, о которых был алерт, больше не считаются бэкапом (автодеплой с pg_dump
+    перед миграциями, custom_backups.gone). Ничего не починилось - закрываем после обычной выдержки
+    без отбоя "свои бэкапы снова отрабатывают", с записью в историю. Версия helper'а при открытии
+    алерта - backup_custom_ver"""
+    return key == "backup_custom" and custom_backups.gone(s, now, st.get(f"{key}_who"), st.get(f"{key}_ver"))
 
 
 def units_hold(s: Server, bad: list[dict], now: datetime, muted: set[str]) -> dict[str, list]:
@@ -7629,7 +7632,7 @@ def _server_conditions(s: Server, now: datetime,
     if online:
         own = custom_backups.problems(s, now)
         out["backup_custom"] = (1 if own else 0, {"jobs": "; ".join(own[:6]), "n": len(own), "items": own,
-                                                  "who": custom_backups.names(own)})
+                                                  "who": custom_backups.problem_names(s, now)})
     # Опасный (2) или служебный (1) порт открыт в интернет (внешняя проверка портов): состояние,
     # пока не закроют файрволом или не отметят порт намеренным. Свежесть - в open_ports.exposed
     if online:
@@ -8506,11 +8509,20 @@ async def _evaluate_servers_serial(
             # ушло совсем - отбой (снуз ставят, чтобы не слышать повторов, а не чтобы не узнать, что
             # починилось). Новое не пишем: после снуза оно придет алертом
             for key, (level, ctx) in conds.items():
+                if key == "backup_custom" and level and st.get(f"{key}_calm"):
+                    apply(s.id, f"{key}_calm", None)  # вернулось, пока ждали тихого закрытия
                 if (not talking and key != "offline") or level >= int(st.get(key, 0)):
                     continue
                 if key != "offline" and (not report_fresh or report_epoch or not ctx.get("_complete", True)):
                     continue
                 if not level and _own_backup_gone(s, key, st, now):
+                    # та же выдержка, что вне снуза: одного скана мало
+                    calm = _parse_iso(str(st.get(f"{key}_calm") or ""))
+                    if calm is None:
+                        apply(s.id, f"{key}_calm", now.isoformat())
+                        continue
+                    if (now - calm).total_seconds() < _SETTLE_S:
+                        continue
                     quiet_closed.append((s, key, _OWN_GONE_WHY))
                     rec_apply.extend((s.id, k2, v2) for k2, v2 in _closed_tail(key, st))
                     continue
@@ -8748,6 +8760,8 @@ async def _evaluate_servers_serial(
                         apply(s.id, f"{key}_told_lvl", int(was.get("lvl") or level))
                         if "sig" not in ctx and _who(ctx):
                             apply(s.id, f"{key}_who", _who(ctx))
+                        if key == "backup_custom":
+                            apply(s.id, f"{key}_ver", custom_backups.helper_version(s))
                         if "sig" in ctx:
                             # перечень сказанного - с прошлой волны: новое в нем придет новостью
                             apply(s.id, f"{key}_sig", sorted(ctx.get("sig") or []))
@@ -9056,6 +9070,10 @@ async def _evaluate_servers_serial(
                     # о ком сказали - для повтора после отбоя (_again_of)
                     fire_apply.append((s.id, f"{key}_who", sorted(set(st.get(f"{key}_who") or [] if prev else [])
                                                                   | set(_who(ctx)))))
+                if key == "backup_custom" and not prev:
+                    # с какой версией helper'а открыт алерт: сменилась - пропажа задания может быть
+                    # новым правилом helper'а, а не починкой (custom_backups.gone)
+                    fire_apply.append((s.id, f"{key}_ver", custom_backups.helper_version(s)))
                 if key in _SRV_UNIT and ctx.get("value") is not None:
                     # запоминаем ОБЪЯВЛЕННОЕ значение — из него отбой построит «было N».
                     # При эскалации перезаписываем: сравнивать надо с последним, что
@@ -9785,7 +9803,7 @@ async def _evaluate_servers_serial(
         "backup_locks": "backup_lock", "backup_checks": "backup_check", "backup_prunes": "backup_prune",
         "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo",
     }
-    state_suffixes = ("_told_lvl", "_sig", "_told", "_calm", "_hush", "_said", "_was", "_who", "_val", "_at")
+    state_suffixes = ("_told_lvl", "_sig", "_told", "_calm", "_hush", "_said", "_was", "_who", "_val", "_at", "_ver")
 
     for collection in (fires, recoveries):
         for message in collection:

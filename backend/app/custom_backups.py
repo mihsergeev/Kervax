@@ -53,38 +53,83 @@ _UPDATER_RE = re.compile(r"upgrade|update|unattended")
 _BACKUP_WORD_RE = re.compile(r"backup|dump|bkp|snapshot")
 # Автодеплой - то же самое: тянет новые образы, перед миграциями снимает pg_dump для своего отката
 # и перезапускает сервисы. Образ еще не собрали, docker pull упал - приходило "Упал свой бэкап
-# app-deploy". helper с 0.56 таких не отдает. Смотрим имена, а не каталоги: /home/deploy - обычный
-# дом настоящего скрипта бэкапа
+# app-deploy". helper с 0.56 таких не отдает. deploy/rollout ищем только в имени таймера, юнита и
+# файла скрипта: не в каталогах (/home/deploy - обычный дом настоящего скрипта бэкапа) и не в
+# описании (systemd-run кладет туда команду, а свободный текст пишет "before the deploy window")
 _DEPLOY_RE = re.compile(r"deploy|rollout")
+# Инструмент бэкапа в любом имени оставляет похожее на деплой задание бэкапом (pgbackrest-deploy).
+# Не для обновлялок: restic-update обновляет сам restic. Не rsync: rsync-deploy выкладывает код
+_KEEP_TOOL_RE = re.compile(r"restic|borg|rclone|duplicity|kopia|pgbackrest|barman|wal-g|walg|xtrabackup|mariabackup")
 
 
 def _own_copy_only(job: dict) -> bool:
-    """Обновлялка или деплойщик: копию делает только для своего отката, это не свой бэкап"""
+    """Обновлялка или деплойщик: копию делает только для своего отката, это не свой бэкап. То же
+    правило, что cb_own_copy_only в helper'е backup-setup"""
     if job.get("kind") != "systemd":
         return False
     text = " ".join(str(job.get(k) or "") for k in ("name", "desc", "unit", "script")).lower()
     if _BACKUP_WORD_RE.search(text):
         return False
+    if _UPDATER_RE.search(text):
+        return True
+    if _KEEP_TOOL_RE.search(text):
+        return False
     script = str(job.get("script") or "").rsplit("/", 1)[-1]
-    names = " ".join(str(job.get(k) or "") for k in ("name", "desc", "unit")).lower() + " " + script.lower()
-    return bool(_UPDATER_RE.search(text) or _DEPLOY_RE.search(names))
+    return bool(_DEPLOY_RE.search(" ".join((str(job.get("name") or ""), str(job.get("unit") or ""), script)).lower()))
+
+
+def _jobs(server) -> list[dict]:
+    jobs = _block(server).get("jobs")
+    return [j for j in (jobs or []) if isinstance(j, dict) and j.get("id")]
 
 
 def jobs_of(server) -> list[dict]:
-    jobs = _block(server).get("jobs")
-    return [j for j in (jobs or []) if isinstance(j, dict) and j.get("id")
-            and not _is_flag(j) and not _own_copy_only(j)]
+    return [j for j in _jobs(server) if not _is_flag(j) and not _own_copy_only(j)]
 
 
-def gone(server, now: datetime, who: list[str] | None) -> bool:
-    """Все задания, о которых был алерт, пропали из свежего отчета helper'а: он больше не считает их
-    бэкапом (автодеплой с 0.56) или задание сняли с ноды. Ничего не починилось - отбой "снова
-    отрабатывают" был бы неправдой. Нет блока или он застыл - судить не по чему"""
+def helper_version(server) -> str:
+    """Версия helper'а backup-setup из отчета агента ("" - агент ее не прислал)"""
+    rep = getattr(server, "last_report", None) or {}
+    return str((rep.get("setup_versions") or {}).get("backup-setup") or "")
+
+
+def _vt(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+# helper бросает задания сверх CUSTOM_MAX_JOBS: в полном списке пропавшее могло просто не уместиться
+_HELPER_MAX_JOBS = 40
+DEPLOY_HELPER = (0, 56)  # backup-setup, с которой автодеплой не отдается своим бэкапом
+
+
+def gone(server, now: datetime, who: list[str] | None, ver_then: str | None) -> bool:
+    """Задания, о которых был алерт, перестали считаться своими бэкапами - ничего не починилось, и
+    отбой "снова отрабатывают" был бы неправдой. Каждое из них:
+    (а) есть в отчете, но правило выше его отсекает (старый helper еще отдает автодеплой), или
+    (б) пропало из свежего полного отчета, а helper с открытия алерта сменил версию (встала 0.56).
+    ver_then - версия при открытии алерта; None - алерт открыт панелью до этого правила, то есть
+    helper'ом старше 0.56. Застывший или пустой блок, полный список, пропажа при той же версии
+    (скан не увидел юниты, скрипт удалили) - обычный отбой"""
     block = _block(server)
-    if not who or not isinstance(block.get("jobs"), list) \
-            or now.timestamp() - int(block.get("ts") or 0) > _SCAN_STALE:
+    raw = _jobs(server)
+    if not who or not raw or now.timestamp() - int(block.get("ts") or 0) > _SCAN_STALE:
         return False
-    return not set(who) & {str(j.get("name") or "")[:200] for j in jobs_of(server)}
+    by_name = {str(j.get("name") or "")[:200]: j for j in raw}
+    ver_now = helper_version(server)
+    changed = bool(ver_now) and len(raw) < _HELPER_MAX_JOBS and (
+        _vt(ver_now) >= DEPLOY_HELPER if ver_then is None else ver_then not in ("", ver_now))
+    for name in who:
+        job = by_name.get(name)
+        if job is None and not changed:
+            return False
+        if job is not None and not _own_copy_only(job):
+            return False
+    return True
+
+
+def problem_names(server, now: datetime) -> list[str]:
+    """Имена заданий, требующих внимания (о ком алерт), - из самих заданий, а не из текста проблемы"""
+    return sorted({v.name for v in views(server, now) if v.status in _PROBLEM})
 
 
 _DOW_NAMES = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
@@ -349,11 +394,6 @@ def _parse(item: str) -> tuple[str, str]:
     """Строка problems() "имя (что не так)" -> (имя, что не так)"""
     m = re.match(r"^(.*) \((.*)\)$", str(item), re.S)
     return (m.group(1), m.group(2)) if m else (str(item), "")
-
-
-def names(own: list[str]) -> list[str]:
-    """Имена заданий из problems(): о ком алерт (повтор с другим заданием - новость)"""
-    return sorted({_parse(x)[0] for x in own})
 
 
 def _short_one(item: str) -> tuple[str, list[str]]:

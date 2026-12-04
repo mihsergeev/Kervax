@@ -2845,10 +2845,14 @@ CB_MAINT_RE='prune|forget|cleanup|clean-up|rotate|rotation|purge|verify|check'
 CB_UPDATER_RE='upgrade|update|unattended'
 # A deployer is the same kind of job: an autodeploy timer pulls new images, runs pg_dump for its own
 # rollback before the migrations and restarts the services. Its failed docker pull came as a failed
-# own backup. Only the names count here, not directories: /home/deploy is a common home of a real
-# backup script.
+# own backup. Only the timer, the unit and the script's file name are told apart by deploy/rollout:
+# not directories (/home/deploy is a common home of a real backup script) and not the description
+# (systemd-run puts the command there, free text says "before the deploy window").
 CB_DEPLOY_RE='deploy|rollout'
 CB_BACKUP_WORD_RE='backup|dump|bkp|snapshot'
+# a backup tool in any name keeps a deployer-looking job a backup (pgbackrest-deploy.timer). Not for
+# updaters: restic-update renews the restic binary. Not rsync: rsync-deploy ships code.
+CB_KEEP_TOOL_RE='restic|borg|rclone|duplicity|kopia|pgbackrest|barman|wal-g|walg|xtrabackup|mariabackup'
 # look-alikes that are not backups, and the panel's own jobs (it already watches those)
 # dpkg-db-backup is the distribution's own copy of the package database, not a data backup
 CB_SKIP_RE='tcpdump|coredump|dumpe2fs|xfsdump|dumpcap|kervax|systemd-rest|restic-backup\.(timer|service)|^restic\.(timer|service)$|dpkg-db-backup'
@@ -2892,10 +2896,12 @@ cb_maintenance_only() {  # $1 names and command, $2 script body
 }
 
 # a job that copies data only for itself: an updater or a deployer by its name, and nothing in
-# the names says backup
-cb_own_copy_only() {  # $1 names, command and unit description; $2 the same without directories
+# the names says backup. The panel keeps the same rule for timers (app/custom_backups.py).
+cb_own_copy_only() {  # $1 names, command and unit description; $2 timer, unit and script file name
   [[ "${1,,}" =~ $CB_BACKUP_WORD_RE ]] && return 1
-  [[ "${1,,}" =~ $CB_UPDATER_RE ]] || [[ "${2,,}" =~ $CB_DEPLOY_RE ]]
+  [[ "${1,,}" =~ $CB_UPDATER_RE ]] && return 0
+  [[ "${1,,}" =~ $CB_KEEP_TOOL_RE ]] && return 1
+  [[ "${2,,}" =~ $CB_DEPLOY_RE ]]
 }
 
 # JSON array of running containers a job refers to. Explicit references first (docker exec
@@ -3358,7 +3364,7 @@ cmd_custom_scan() {
     if ! [[ "${t,,} ${svc,,}" =~ $CB_NAME_RE ]] && ! grep -qiE "$CB_TOOL_RE" <<<"$body" \
        && ! cb_writes_metrics "$execs"$'\n'"$body"; then continue; fi
     cb_maintenance_only "$t $svc $desc" "$body" && continue
-    cb_own_copy_only "$t $svc $desc $script" "$t $svc $desc ${script##*/}" && continue
+    cb_own_copy_only "$t $svc $desc $script" "$t $svc ${script##*/}" && continue
     cal="$(sd_prop "$t" TimersCalendar --timestamp=unix)"
     [ -n "$cal" ] || cal="$(sd_prop "$t" TimersCalendar)"  # systemd < 247: no --timestamp, no next run time
     next="$(printf '%s' "$cal" | sed -n 's/.*next_elapse=@\([0-9]*\).*/\1/p' | head -1)"
