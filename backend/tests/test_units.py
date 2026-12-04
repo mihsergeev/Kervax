@@ -423,6 +423,36 @@ async def test_backup_unit_and_new_server_stay_quiet(tmp_path, monkeypatch):
     await engine.dispose()
 
 
+def test_failed_deploy_unit_is_a_unit_alert_not_an_own_backup():
+    """Автодеплой с pg_dump перед миграциями упал на docker pull. Старый helper отдавал его своим
+    бэкапом: юнит считался покрытым бэкапом и молчал, а приходило "Упал свой бэкап". Теперь это
+    упавший юнит, со старым helper'ом и с новым"""
+    from app import collector
+    from tests.test_reboot_access import NOW, _srv
+
+    ts = int(NOW.timestamp())
+    deploy = dict(CERTBOT, unit="app-deploy.service", desc="App autodeploy", since=ts - 3600,
+                  log=["Error response from daemon: manifest unknown"])
+    job = {"id": "systemd:app-deploy.timer", "kind": "systemd", "name": "app-deploy", "desc": "App autodeploy",
+           "schedule": "*-*-* *:00/5:00", "engines": ["PostgreSQL"], "files": False, "containers": [],
+           "unit": "app-deploy.service", "script": "/opt/app/app-deploy.sh", "ok": 0, "ok_ts": 0,
+           "run_ts": ts - 3600, "result": "exit-code", "running": False, "next_ts": ts + 300, "prev_ts": 0,
+           "enabled": True}
+
+    def report(jobs):
+        return {"clock_unix": ts, "uptime_seconds": 100000,
+                "extras": {"units": {"v": 1, "ts": ts - 30, "units": [deploy], "fix": True},
+                           "custom-backups": {"v": 1, "ts": ts, "jobs": jobs}}}
+
+    for jobs in ([job], []):  # старый helper еще отдает задание, новый - нет
+        srv = _srv(report(jobs))
+        assert "app-deploy.service" not in collector.backup_units(srv, srv.last_report)
+        cond = collector._server_conditions(srv, NOW)
+        assert cond["units"][1]["sig"] == ["app-deploy.service"] and cond["backup_custom"][0] == 0
+        kinds = {p["kind"] for p in collector.server_problems(srv, NOW) if "app-deploy" in p["text"]}
+        assert kinds == {"units"}
+
+
 def test_man_db_is_benign():
     """Ежедневная пересборка индекса man падает и сама повторяет на следующий день - не алерт."""
     from app.collector import benign_unit

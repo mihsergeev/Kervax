@@ -5614,6 +5614,16 @@ def _closed_tail(key: str, st: dict) -> list[tuple[str, object]]:
     return out
 
 
+_OWN_GONE_WHY = "задания больше нет среди своих бэкапов ноды"
+
+
+def _own_backup_gone(s: Server, key: str, st: dict, now: datetime) -> bool:
+    """Свой бэкап: все задания, о которых был алерт, пропали из свежего отчета helper'а (автодеплой
+    с pg_dump перед миграциями с backup-setup 0.56 не бэкап). Ничего не починилось - закрываем без
+    отбоя "свои бэкапы снова отрабатывают", с записью в историю"""
+    return key == "backup_custom" and custom_backups.gone(s, now, st.get(f"{key}_who"))
+
+
 def units_hold(s: Server, bad: list[dict], now: datetime, muted: set[str]) -> dict[str, list]:
     """Юниты для алерта с выдержкой отбоя: {юнит: [с какого момента его нет среди упавших
     или None, уровень]}. Пропавший держится, пока не прошла выдержка; держим только те, про
@@ -8500,6 +8510,10 @@ async def _evaluate_servers_serial(
                     continue
                 if key != "offline" and (not report_fresh or report_epoch or not ctx.get("_complete", True)):
                     continue
+                if not level and _own_backup_gone(s, key, st, now):
+                    quiet_closed.append((s, key, _OWN_GONE_WHY))
+                    rec_apply.extend((s.id, k2, v2) for k2, v2 in _closed_tail(key, st))
+                    continue
                 if level or key in _SILENT_RECOVERY or (key in _FLAP_METRIC_KINDS and st.get(f"flap_{key}_muted")):
                     apply(s.id, key, level)
                     continue
@@ -8743,6 +8757,10 @@ async def _evaluate_servers_serial(
                     # повтор держится часами: это уже не волна, говорим как о новой тревоге
                     prev = 0
                     ctx["_note"] = f"после отбоя вернулось и держится уже {tg_fmt.dur((now - hush).total_seconds())}"
+            if prev and not level and _own_backup_gone(s, key, st, now):
+                quiet_closed.append((s, key, _OWN_GONE_WHY))
+                rec_apply.extend((s.id, k2, v2) for k2, v2 in _closed_tail(key, st))
+                continue
             notice_level = level
             if key == "disk_forecast" and level:
                 members = (ctx.get("notice") or {}).get("members", {})

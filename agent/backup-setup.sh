@@ -158,7 +158,10 @@ AGENT_USER=kervax
 # 0.54: install and update Restic from the verified 0.20.0 release.
 # 0.55: bash 4.2 (CentOS 7) calls an empty array unbound under set -u: a unit runner without
 #       exclusions got invalid backup-unit.json ("excludes":}). Empty lists expand safely.
-KERVAX_SETUP_VERSION=0.55  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.56: an autodeploy (deploy/rollout in its name and no backup word) is no own backup: the
+#       pg_dump it takes before migrations is for its own rollback, and its failed docker pull
+#       came as a failed own backup. Same rule as for updaters, for timers and cron.
+KERVAX_SETUP_VERSION=0.56  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -2840,6 +2843,11 @@ CB_MAINT_RE='prune|forget|cleanup|clean-up|rotate|rotation|purge|verify|check'
 # is no backup to watch. The name decides (update/upgrade and no backup word), not the body: the
 # body of such a script is full of backup tools.
 CB_UPDATER_RE='upgrade|update|unattended'
+# A deployer is the same kind of job: an autodeploy timer pulls new images, runs pg_dump for its own
+# rollback before the migrations and restarts the services. Its failed docker pull came as a failed
+# own backup. Only the names count here, not directories: /home/deploy is a common home of a real
+# backup script.
+CB_DEPLOY_RE='deploy|rollout'
 CB_BACKUP_WORD_RE='backup|dump|bkp|snapshot'
 # look-alikes that are not backups, and the panel's own jobs (it already watches those)
 # dpkg-db-backup is the distribution's own copy of the package database, not a data backup
@@ -2883,9 +2891,11 @@ cb_maintenance_only() {  # $1 names and command, $2 script body
   ! grep -qiE "$CB_TOOL_RE" <<<"$1"$'\n'"$2"
 }
 
-# an updater: the name says update/upgrade and says nothing about a backup
-cb_updater_only() {  # $1 names, command and unit description
-  [[ "${1,,}" =~ $CB_UPDATER_RE ]] && ! [[ "${1,,}" =~ $CB_BACKUP_WORD_RE ]]
+# a job that copies data only for itself: an updater or a deployer by its name, and nothing in
+# the names says backup
+cb_own_copy_only() {  # $1 names, command and unit description; $2 the same without directories
+  [[ "${1,,}" =~ $CB_BACKUP_WORD_RE ]] && return 1
+  [[ "${1,,}" =~ $CB_UPDATER_RE ]] || [[ "${2,,}" =~ $CB_DEPLOY_RE ]]
 }
 
 # JSON array of running containers a job refers to. Explicit references first (docker exec
@@ -3348,7 +3358,7 @@ cmd_custom_scan() {
     if ! [[ "${t,,} ${svc,,}" =~ $CB_NAME_RE ]] && ! grep -qiE "$CB_TOOL_RE" <<<"$body" \
        && ! cb_writes_metrics "$execs"$'\n'"$body"; then continue; fi
     cb_maintenance_only "$t $svc $desc" "$body" && continue
-    cb_updater_only "$t $svc $desc $script" && continue
+    cb_own_copy_only "$t $svc $desc $script" "$t $svc $desc ${script##*/}" && continue
     cal="$(sd_prop "$t" TimersCalendar --timestamp=unix)"
     [ -n "$cal" ] || cal="$(sd_prop "$t" TimersCalendar)"  # systemd < 247: no --timestamp, no next run time
     next="$(printf '%s' "$cal" | sed -n 's/.*next_elapse=@\([0-9]*\).*/\1/p' | head -1)"
@@ -3377,7 +3387,7 @@ cmd_custom_scan() {
     if ! [[ "${cmd,,}" =~ $CB_NAME_RE ]] && ! grep -qiE "$CB_TOOL_RE" <<<"$cmd"$'\n'"$body" \
        && ! cb_writes_metrics "$cmd"$'\n'"$body"; then continue; fi
     cb_maintenance_only "$cmd" "$body" && continue
-    cb_updater_only "$cmd" && continue
+    cb_own_copy_only "$cmd" "${script##*/}" && continue
     # the command is hashed, never sent: it may carry a password
     id="cron:$(printf '%s|%s' "$user" "$cmd" | sha1sum | cut -c1-12)"
     [ -n "${cron_seen[$id]:-}" ] && continue

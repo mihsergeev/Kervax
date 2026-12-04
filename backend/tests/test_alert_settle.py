@@ -147,6 +147,60 @@ async def test_other_job_after_recovery_is_news(tmp_path, monkeypatch):
     await engine.dispose()
 
 
+async def _closed_events(factory) -> list:
+    """Закрытия своего бэкапа в истории алертов"""
+    from app.models import AlertEvent
+
+    async with factory() as s:
+        return [e for e in (await s.execute(select(AlertEvent))).scalars().all()
+                if e.kind == "backup_custom" and e.recovery]
+
+
+async def test_job_gone_from_report_closes_without_recovery(tmp_path, monkeypatch):
+    """Свое задание упало, алерт ушел. Потом helper перестал отдавать его своим бэкапом (так уходит
+    из списка автодеплой с pg_dump перед миграциями) - ничего не починилось, и отбой "свои бэкапы
+    снова отрабатывают" был бы неправдой. Алерт закрывается без сообщения, с записью в историю."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    t0 = datetime(2026, 10, 25, 9, 0, tzinfo=timezone.utc)
+    dump = lambda t: _job(t, "db-dump", 0.5, sched="*-*-* 03:00:00")  # noqa: E731
+    sync = lambda t: _job(t, "app-sync", 0) | {"ok": 0, "result": "exit-code"}  # noqa: E731
+    await _replay(factory, cfg, t0, [(0, lambda t: _own(t, sync(t), dump(t))),
+                                     (10, lambda t: _own(t, dump(t))), (60, lambda t: _own(t, dump(t)))])
+    assert len(_alerts(sent)) == 1 and "app-sync" in sent[0], sent
+    assert _oks(sent) == [], sent
+    st = await _state(factory)
+    assert st["backup_custom"] == 0 and not st.get("backup_custom_who") and not st.get("backup_custom_calm")
+    ev = await _closed_events(factory)
+    assert len(ev) == 1 and "закрыто без отбоя" in ev[0].text
+    # задание вернулось и снова падает - это новая тревога, а не продолжение закрытой
+    await _replay(factory, cfg, t0 + timedelta(minutes=62), [(0, lambda t: _own(t, sync(t), dump(t))),
+                                                             (4, lambda t: _own(t, sync(t), dump(t)))])
+    st = await _state(factory)
+    assert st["backup_custom"] == 1 and st["backup_custom_who"] == ["app-sync"] and not st.get("backup_custom_hush")
+    await engine.dispose()
+
+
+async def test_open_deploy_alert_closes_quietly(tmp_path, monkeypatch):
+    """Панель уже прислала "Упал свой бэкап app-deploy" по автодеплою. На ноде еще старый helper и
+    отдает задание, но бэкапом оно больше не считается: алерт закрывается без отбоя."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    t0 = datetime(2026, 10, 25, 9, 0, tzinfo=timezone.utc)
+    async with factory() as s:
+        srv = (await s.execute(select(Server))).scalars().one()
+        srv.alert_state = {"backup_custom": 1, "backup_custom_who": ["app-deploy"],
+                           "backup_custom_from": (t0 - timedelta(hours=1)).isoformat()}
+        await s.commit()
+    deploy = lambda t: _job(t, "app-deploy", 0) | {  # noqa: E731
+        "ok": 0, "result": "exit-code", "desc": "App autodeploy", "script": "/opt/app/app-deploy.sh"}
+    await _replay(factory, cfg, t0, [(0, lambda t: _own(t, deploy(t))), (40, lambda t: _own(t, deploy(t)))])
+    assert sent == [], sent
+    st = await _state(factory)
+    assert st["backup_custom"] == 0 and not st.get("backup_custom_who")
+    ev = await _closed_events(factory)
+    assert len(ev) == 1 and "закрыто без отбоя" in ev[0].text
+    await engine.dispose()
+
+
 def test_worse_or_other_repeat_is_news():
     """Повтор после отбоя, но хуже, чем было (уровень выше) или с новым в перечне - не волна;
     волна - только в окне _AGAIN_S после отбоя и не дольше _AGAIN_MAX от первого отбоя цепочки."""

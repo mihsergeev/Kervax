@@ -51,19 +51,40 @@ def _is_flag(job: dict) -> bool:
 # ("v-update-sys-queue backup" у HestiaCP - очередь бэкапов), командную строку видит только helper
 _UPDATER_RE = re.compile(r"upgrade|update|unattended")
 _BACKUP_WORD_RE = re.compile(r"backup|dump|bkp|snapshot")
+# Автодеплой - то же самое: тянет новые образы, перед миграциями снимает pg_dump для своего отката
+# и перезапускает сервисы. Образ еще не собрали, docker pull упал - приходило "Упал свой бэкап
+# app-deploy". helper с 0.56 таких не отдает. Смотрим имена, а не каталоги: /home/deploy - обычный
+# дом настоящего скрипта бэкапа
+_DEPLOY_RE = re.compile(r"deploy|rollout")
 
 
-def _is_updater(job: dict) -> bool:
+def _own_copy_only(job: dict) -> bool:
+    """Обновлялка или деплойщик: копию делает только для своего отката, это не свой бэкап"""
     if job.get("kind") != "systemd":
         return False
     text = " ".join(str(job.get(k) or "") for k in ("name", "desc", "unit", "script")).lower()
-    return bool(_UPDATER_RE.search(text)) and not _BACKUP_WORD_RE.search(text)
+    if _BACKUP_WORD_RE.search(text):
+        return False
+    script = str(job.get("script") or "").rsplit("/", 1)[-1]
+    names = " ".join(str(job.get(k) or "") for k in ("name", "desc", "unit")).lower() + " " + script.lower()
+    return bool(_UPDATER_RE.search(text) or _DEPLOY_RE.search(names))
 
 
 def jobs_of(server) -> list[dict]:
     jobs = _block(server).get("jobs")
     return [j for j in (jobs or []) if isinstance(j, dict) and j.get("id")
-            and not _is_flag(j) and not _is_updater(j)]
+            and not _is_flag(j) and not _own_copy_only(j)]
+
+
+def gone(server, now: datetime, who: list[str] | None) -> bool:
+    """Все задания, о которых был алерт, пропали из свежего отчета helper'а: он больше не считает их
+    бэкапом (автодеплой с 0.56) или задание сняли с ноды. Ничего не починилось - отбой "снова
+    отрабатывают" был бы неправдой. Нет блока или он застыл - судить не по чему"""
+    block = _block(server)
+    if not who or not isinstance(block.get("jobs"), list) \
+            or now.timestamp() - int(block.get("ts") or 0) > _SCAN_STALE:
+        return False
+    return not set(who) & {str(j.get("name") or "")[:200] for j in jobs_of(server)}
 
 
 _DOW_NAMES = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}

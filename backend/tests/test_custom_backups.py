@@ -140,6 +140,27 @@ def test_updater_is_not_an_own_backup():
     assert names == {"gitlab-backup", "backup-before-upgrade", "v-update-sys-queue"}
 
 
+def test_deployer_is_not_an_own_backup():
+    """Автодеплой снимает pg_dump перед миграциями только для своего отката. Образ еще не
+    собрали, docker pull упал - пришло "Упал свой бэкап app-deploy". helper с 0.56 таких не
+    отдает, здесь - для нод со старым helper'ом: таймер с deploy/rollout в имени, юните,
+    описании или имени скрипта и без слова про бэкап"""
+    dep = _timer("app-deploy", desc="App autodeploy", script="/opt/app/app-deploy.sh",
+                 engines=["PostgreSQL"], enabled=True, ok=0, run_ts=T - 600, result="exit-code")
+    roll = _timer("web-images", desc="Roll out new images", script="/opt/web/rollout.sh")
+    s = _server(jobs=_jobs() + [dep, roll])
+    names = {v.name for v in custom_backups.views(s, NOW)}
+    assert not {"app-deploy", "web-images"} & names
+    assert "app-deploy" not in " ".join(custom_backups.problems(s, NOW))
+    assert "app-deploy.service" not in collector.backup_units(s, s.last_report)
+    # слово про бэкап решает в пользу бэкапа, каталог deploy - не имя задания
+    keep = [_timer("deploy-backup", script="/opt/app/deploy-backup.sh"),
+            _timer("pg-save", script="/home/deploy/bin/pg-save.sh"),
+            _timer("db-dump", desc="Dump before the nightly deploy window")]
+    names = {v.name for v in custom_backups.views(_server(jobs=keep), NOW)}
+    assert names == {"deploy-backup", "pg-save", "db-dump"}
+
+
 def test_frozen_scan_raises_nothing():
     """helper перестал запускаться: застывший снимок не должен через двое суток превратиться
     в «нет свежего бэкапа» по заданиям, которые исправно работают."""
