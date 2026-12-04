@@ -200,6 +200,45 @@ async def test_job_gone_with_the_same_helper_is_a_recovery(tmp_path, monkeypatch
                                      (40, lambda t: _with_helper("0.56", dump(t))(t))])
     assert len(_alerts(sent)) == 1 and len(_oks(sent)) == 1, sent
     assert await _closed_events(factory) == []
+    st = await _state(factory)
+    assert st["backup_custom"] == 0 and not st.get("backup_custom_ver")  # отбой стирает версию
+    await engine.dispose()
+
+
+async def test_job_gone_after_a_later_helper_update_is_a_recovery(tmp_path, monkeypatch):
+    """Алерт открыт на helper'е 0.56, где правило уже есть. Встала 0.57, и задание пропало: правило
+    его не отсекало, пропажу объясняет что-то другое - обычный отбой."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    t0 = datetime(2026, 10, 25, 9, 0, tzinfo=timezone.utc)
+    dump = lambda t: _job(t, "db-dump", 0.5, sched="*-*-* 03:00:00")  # noqa: E731
+    sync = lambda t: _job(t, "app-sync", 0) | {"ok": 0, "result": "exit-code"}  # noqa: E731
+    await _replay(factory, cfg, t0, [(0, lambda t: _with_helper("0.56", sync(t), dump(t))(t)),
+                                     (10, lambda t: _with_helper("0.57", dump(t))(t)),
+                                     (40, lambda t: _with_helper("0.57", dump(t))(t))])
+    assert len(_alerts(sent)) == 1 and len(_oks(sent)) == 1, sent
+    assert await _closed_events(factory) == []
+    await engine.dispose()
+
+
+async def test_alert_before_the_rule_remembers_an_old_helper(tmp_path, monkeypatch):
+    """Алерт открыт панелью до правила: версии при открытии нет. Пока helper старше 0.56, панель ее
+    запоминает - тихое закрытие будет только после перехода через 0.56, а не при любой пропаже."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    t0 = datetime(2026, 10, 25, 9, 0, tzinfo=timezone.utc)
+    async with factory() as s:
+        srv = (await s.execute(select(Server))).scalars().one()
+        srv.alert_state = {"backup_custom": 1, "backup_custom_who": ["app-sync"],
+                           "backup_custom_from": (t0 - timedelta(hours=1)).isoformat()}
+        await s.commit()
+    dump = lambda t: _job(t, "db-dump", 0.5, sched="*-*-* 03:00:00")  # noqa: E731
+    sync = lambda t: _job(t, "app-sync", 0) | {"ok": 0, "result": "exit-code"}  # noqa: E731
+    await _replay(factory, cfg, t0, [(0, lambda t: _with_helper("0.55", sync(t), dump(t))(t)),
+                                     (4, lambda t: _with_helper("0.55", sync(t), dump(t))(t))])
+    assert (await _state(factory))["backup_custom_ver"] == "0.55"
+    # на той же 0.55 задание пропало (скрипт удалили) - обычный отбой
+    await _replay(factory, cfg, t0 + timedelta(minutes=6), [(0, lambda t: _with_helper("0.55", dump(t))(t)),
+                                                            (30, lambda t: _with_helper("0.55", dump(t))(t))])
+    assert len(_oks(sent)) == 1 and await _closed_events(factory) == [], sent
     await engine.dispose()
 
 

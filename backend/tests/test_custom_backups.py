@@ -193,8 +193,11 @@ def test_gone_only_when_the_rule_dropped_the_job():
     # тогда сменой считается helper 0.56 и новее
     assert gone(_gone_server([real]), NOW, ["app-deploy"], "0.55")
     assert gone(_gone_server([real]), NOW, ["app-deploy"], None)
-    # пропало при той же версии (скан не увидел юниты, скрипт удалили) - обычный отбой
+    # пропало при той же версии (скан не увидел юниты, скрипт удалили) или после 0.56 - обычный отбой:
+    # только переход через версию с правилом объясняет пропажу
     assert not gone(_gone_server([real]), NOW, ["app-deploy"], "0.56")
+    assert not gone(_gone_server([real], ver="0.57"), NOW, ["app-deploy"], "0.56")
+    assert gone(_gone_server([real], ver="0.57"), NOW, ["app-deploy"], "0.55")
     assert not gone(_gone_server([real], ver="0.55"), NOW, ["app-deploy"], None)
     assert not gone(_gone_server([real], ver=""), NOW, ["app-deploy"], "0.55")
     assert not gone(_gone_server([real]), NOW, ["app-deploy"], "")

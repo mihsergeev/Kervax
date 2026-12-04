@@ -106,25 +106,32 @@ def gone(server, now: datetime, who: list[str] | None, ver_then: str | None) -> 
     """Задания, о которых был алерт, перестали считаться своими бэкапами - ничего не починилось, и
     отбой "снова отрабатывают" был бы неправдой. Каждое из них:
     (а) есть в отчете, но правило выше его отсекает (старый helper еще отдает автодеплой), или
-    (б) пропало из свежего полного отчета, а helper с открытия алерта сменил версию (встала 0.56).
-    ver_then - версия при открытии алерта; None - алерт открыт панелью до этого правила, то есть
-    helper'ом старше 0.56. Застывший или пустой блок, полный список, пропажа при той же версии
-    (скан не увидел юниты, скрипт удалили) - обычный отбой"""
+    (б) пропало из свежего полного отчета, а helper с открытия алерта перешел через версию с правилом
+    (был старше 0.56, стал 0.56 и новее).
+    ver_then - версия при открытии алерта; None - алерт открыт панелью до этого правила и версия при
+    открытии неизвестна (панель записывает ее, пока helper старше правила, см. before_rule). Застывший
+    или пустой блок, полный список, пропажа при той же версии или после 0.56 (скан не увидел юниты,
+    скрипт удалили) - обычный отбой"""
     block = _block(server)
     raw = _jobs(server)
     if not who or not raw or now.timestamp() - int(block.get("ts") or 0) > _SCAN_STALE:
         return False
     by_name = {str(j.get("name") or "")[:200]: j for j in raw}
     ver_now = helper_version(server)
-    changed = bool(ver_now) and len(raw) < _HELPER_MAX_JOBS and (
-        _vt(ver_now) >= DEPLOY_HELPER if ver_then is None else ver_then not in ("", ver_now))
+    crossed = bool(ver_now) and len(raw) < _HELPER_MAX_JOBS and _vt(ver_now) >= DEPLOY_HELPER and (
+        ver_then is None or (bool(ver_then) and before_rule(ver_then)))
     for name in who:
         job = by_name.get(name)
-        if job is None and not changed:
+        if job is None and not crossed:
             return False
         if job is not None and not _own_copy_only(job):
             return False
     return True
+
+
+def before_rule(ver: str) -> bool:
+    """helper этой версии еще отдает автодеплой своим бэкапом"""
+    return _vt(ver) < DEPLOY_HELPER
 
 
 def problem_names(server, now: datetime) -> list[str]:

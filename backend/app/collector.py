@@ -8504,6 +8504,13 @@ async def _evaluate_servers_serial(
                 or not conds[key][1].get("_complete", True)
             ):
                 apply(s.id, f"{key}_hold", None)
+        # Алерт своего бэкапа, открытый панелью до правила автодеплоя: версия helper'а при открытии
+        # неизвестна. Пока helper старше правила, запоминаем ее - тихое закрытие будет только после
+        # перехода через 0.56 (custom_backups.gone)
+        if talking and int(st.get("backup_custom", 0)) and st.get("backup_custom_ver") is None:
+            hv = custom_backups.helper_version(s)
+            if hv and custom_backups.before_rule(hv):
+                apply(s.id, "backup_custom_ver", hv)
         if quiet_srv:
             # Сервер в снузе или в окне обслуживания. Стало легче - уровень молча вниз; объявленное
             # ушло совсем - отбой (снуз ставят, чтобы не слышать повторов, а не чтобы не узнать, что
@@ -9137,6 +9144,8 @@ async def _evaluate_servers_serial(
                     rec_apply.append((s.id, f"{key}_was", _was_after(st, key, prev, now)))
                     if st.get(f"{key}_who"):
                         rec_apply.append((s.id, f"{key}_who", None))
+                if st.get(f"{key}_ver") is not None:
+                    rec_apply.append((s.id, f"{key}_ver", None))
                 if key == "offline":
                     rec_apply.append((s.id, "offline_said", 0))
                     rec_apply.append((s.id, "offline_probe", None))
