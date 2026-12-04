@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.193] - 2026-12-04
+
+- dbstat-setup 0.21 loads the environment of a container again when it runs from its systemd timer. The shell it starts in a pod inherited the helper's PATH, and under systemd on a merged-/usr host that PATH has no /bin, where an Alpine image keeps cat. The container environment was not read, so PostgreSQL in such a pod was asked as postgres, and an image with another superuser logged "FATAL: role "postgres" does not exist" on every run, every 15 minutes. The same left MySQL, ClickHouse and Redis in pods without the passwords from their environment. The shell now starts with a full PATH, and the container's own PATH replaces it.
+- A CronJob that starts failing while a CronJob alert is already open for the same node now sends its own message, with the new CronJob first and the ones already reported folded into one line. Before, it only joined the open alert silently. CronJobs that fail within an hour of the last message, as in an outage of a shared registry or database, join it without a message of their own. When every CronJob of the alert is muted, the alert closes without a recovery message. An alert that is open during the update does not repeat what it already reported.
+
 ## [1.8.192] - 2026-12-04
 
 - An autodeploy job is no longer taken for an own backup because its script runs pg_dump before migrations. A systemd timer or cron job with deploy or rollout in the name of the timer, unit or script, and with no backup word or backup tool in its names, is skipped like an updater (backup-setup 0.56). The panel applies the same rule to timer reports from older helpers. A failed deploy unit now raises the ordinary failed unit alert instead of "own backup failed". A timer that runs pg_dump under its own name, or under a neutral name with pg_dump only in its script, is still watched as a backup.
