@@ -5516,7 +5516,7 @@ def _news_first(ctx: dict, fresh: set[str]) -> dict:
     more = len(new) - 3 if len(new) > 3 else 0
     tail = (f"и еще {more + old}, о {old} из них уже сообщали" if more
             else f"и еще {old}, о них уже сообщали")
-    return {**ctx, "detail": sep.join(new[:3]) + sep + tail}
+    return {**ctx, ctx.get("_news_field") or "detail": sep.join(new[:3]) + sep + tail}
 
 
 def _sig_all_quiet(s: Server, key: str, sig: set[str], now: datetime) -> bool:
@@ -5548,6 +5548,9 @@ def _sig_all_quiet(s: Server, key: str, sig: set[str], now: datetime) -> bool:
         return all(k in log_errors.muted_keys(s, now) for k in sig)
     if key == "fpm":
         return all(k in fpm_pools.muted_keys(s, now) for k in sig)
+    if key == "kube_cron":
+        muted = item_mutes(s, now, "kube_cron:")
+        return all(k in muted for k in sig)
     if key == "vpn_torrent":
         return all(k in vpn_flow.muted_torrent(s, now) for k in sig)
     if key == "vpn_heavy":
@@ -5825,6 +5828,7 @@ def tg_mute_keys(key: str, ctx: dict) -> list[str]:
         return []
     if key == "kube_cron":
         items = [str(x.get("name") or "") for x in ctx.get("items") or [] if isinstance(x, dict)]
+        items = [x for x in items if x in (ctx.get("fresh") or ())] or items
     elif key == "kube_pod":
         items = [pod_item(p) for p in ctx.get("items") or [] if isinstance(p, dict)]
     elif key == "kube_job":
@@ -7622,8 +7626,10 @@ def _server_conditions(s: Server, now: datetime,
         cm = item_mutes(s, now, "kube_cron:")
         ki = {n: v for n, v in cron_job_items(rep, now, False, state).items() if n not in cm}
         kc = sorted(f"{n} ({v['why']})" for n, v in ki.items())
+        # sig/parts: упавший новый CronJob при открытом алерте - новость, сначала он (_news_first)
         kctx = {"jobs": "; ".join(kc[:6]) + (f" и еще {len(kc) - 6}" if len(kc) > 6 else ""), "n": len(kc),
-                "items": [{"name": n, **v} for n, v in sorted(ki.items())]}
+                "items": [{"name": n, "key": n, **v} for n, v in sorted(ki.items())], "sig": sorted(ki),
+                "parts": [(n, f"{n} ({v['why']})") for n, v in sorted(ki.items())], "_news_field": "jobs"}
         if len(ki) == 1:
             kctx["url_tail"] = "&cj=" + quote(next(iter(ki)), safe="/") + "&log=1"
         out["kube_cron"] = (1 if kc else 0, kctx)
@@ -8372,10 +8378,12 @@ async def _evaluate_servers_serial(
         # До пообъектного учета открытые алерты не сохраняли sig/told. Первый
         # наблюдаемый набор уже объявлен: обновление панели не новая проблема.
         # Запоминаем его до выдержки, чтобы новый объект затем не потерялся.
-        for nk in ("flux_down", "flux_stale", "disk_forecast"):
+        # У kube_cron перечня CronJob раньше не было тоже: объявленным считаем то, что видно сейчас
+        for nk in ("flux_down", "flux_stale", "disk_forecast", "kube_cron"):
             cx = conds.get(nk, (0, {}))[1]
             if st.get(nk) and f"{nk}_sig" not in st and f"{nk}_told" not in st:
-                members = (set(cx.get("eps") or {}) if nk != "disk_forecast" else {
+                members = (set(cx.get("sig") or []) if nk == "kube_cron"
+                           else set(cx.get("eps") or {}) if nk != "disk_forecast" else {
                     key for key, entry in (cx.get("notice") or {}).get("members", {}).items()
                     if entry.get("active")})
                 if members or cx.get("_complete", False):
@@ -8799,7 +8807,7 @@ async def _evaluate_servers_serial(
             tracks_members = key in ("windows_service", "disk_health", "units", "docker_restarts", "kube_restarts", "mem_leak", "mem_limit", "db_health",
                        "flux_down", "flux_stale", "disk_forecast",
                        "web_config", "web_cert", "webfiles", "listen_gone", "docker_risk", "access_risk", "link", "gpu",
-                       "cf_realip",
+                       "cf_realip", "kube_cron",
                        "queue_stuck", "queue_failed", "workers", "cron_stuck", "log_errors", "fpm", "gitlab", "autoban",
                        "vpn_torrent", "vpn_heavy")
             lvk = f"{key}_told_lvl"

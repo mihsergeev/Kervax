@@ -578,7 +578,7 @@ def _short(key: str, ctx: dict, s, level: int):
             facts = facts[:1] + [f"и еще {len(texts) - 1}"]
         return what, facts
     if key == "kube_cron":
-        return _kube_cron(ctx)
+        return _kube_cron({**ctx, "items": items})  # новое при открытом - только оно
     if key == "kube_job":
         jobs = items or []
         if not jobs:
