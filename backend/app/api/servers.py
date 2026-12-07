@@ -3,6 +3,7 @@ import base64
 import contextlib
 import gzip
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, PlainTextResponse
 from sqlalchemy import delete as sa_delete, func, select, update as sa_update
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import windows_services
 from app import backup_command_result, backup_unit
@@ -26,7 +28,7 @@ from app import gre as gre_mod, relay as relay_mod
 from app import disk_wear
 from app import mute_watch
 from app import drive_mute
-from app import request_watch
+from app import report_data, request_watch
 from app import client_ip as client_ip_mod
 from app import install_watch
 from app import panel_errors
@@ -343,6 +345,32 @@ def _logs_for(o: ServerOut, user) -> ServerOut:
 
 
 def _out(
+    server: Server, now: datetime, cur_versions: dict[str, int] | None = None,
+    pod_names: dict[str, str] | None = None,
+    web_err: tuple[float, float, int, dict, float] | None = None,
+) -> ServerOut:
+    """Сервер для списка и карточки. Разбор кривого отчета упал - сервер без разборов, с пунктом
+    "данные отчета не разобрались" (app/report_data.py): из-за одной ноды список не падает."""
+    try:
+        o = _out_full(server, now, cur_versions, pod_names, web_err)
+        bad = (server.last_report or {}).get(report_data.INGEST_KEY)
+        if bad:
+            o.problems = [*o.problems, report_data.ingest_problem(bad)]
+        return o
+    except Exception as exc:  # noqa: BLE001
+        o = ServerOut.model_validate(server)
+        o.agent_source_guard_enabled = get_settings().agent_source_guard
+        o.online = _is_online(server, now)
+        rep = server.last_report if isinstance(server.last_report, dict) else {}
+        o.agent_can_update = _agent_can_update(server.agent_version, rep.get("platform"))
+        if not o.agent_can_update or server.skip_kervax_updates:
+            o.target_agent_version = ""
+        o.display_external_ip = server.external_ip
+        o.problems = [report_data.problem(server, exc)]
+        return o
+
+
+def _out_full(
     server: Server, now: datetime, cur_versions: dict[str, int] | None = None,
     pod_names: dict[str, str] | None = None,
     web_err: tuple[float, float, int, dict, float] | None = None,
@@ -722,9 +750,9 @@ async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut
     # список, а не результат запроса: его обходят три раза, а результат запроса отдается один раз
     every = servers if not (user.server_groups or []) else list(await session.scalars(select(Server)))
     visible_ids = {s.id for s in servers}
-    index = kube_coverage.build_index(every)
-    names = pod_uid_names(every)
-    panel = panel_server_names(every)
+    index = report_data.fleet(kube_coverage.build_index, every)
+    names = report_data.fleet(pod_uid_names, every)
+    panel = report_data.fleet(panel_server_names, every)
     # ошибки 5xx за 15 минут по всем нодам - двумя запросами на весь список, для "Что сломано"
     web_err = await web_error_window(session, now, fixed.web_after(servers))
     bogus = await request_watch.server_issues(session)
@@ -742,21 +770,26 @@ async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut
             o.onboard |= onboard.destinations(cfg, s.group_name or "")
         if s.id in bogus:
             o.problems = [*o.problems, bogus[s.id]]
-        o.kube_unmonitored = _unmonitored(s, index)
-        # ключи заглушки до нового для пунктов "Требует действий" (app/home_mute.py): нужны только
-        # главной, а она берет этот список
-        o.home_mutes = home_mute.keys(s, now, index)
-        # бэкап по http: на какой сервер бэкапов переводить на https и что мешает (кнопка в окне)
-        o.backup_https = backup_target.https_view(s, every, visible_ids=visible_ids)
-        bs = (s.last_report or {}).get("backup_server") or {}
-        if bs.get("present"):
-            arch = s.backup_repo_archive or {}
-            o.bsrv_unmonitored = backup_unmonitored(bs, set(s.backup_repo_mutes or []), panel, now, arch)
-            ext = bsrv_extra(s.last_report or {})
-            byname = {r.get("name"): r for r in bs.get("repos") or []}
-            o.bsrv_repo_reasons = {
-                n: repo_reason(byname[n], now, ext, panel)
-                for n in _backup_problem_repos(bs, set(s.backup_repo_mutes or []), now, ext, panel, arch)}
+        try:
+            o.kube_unmonitored = _unmonitored(s, index)
+            # ключи заглушки до нового для пунктов "Требует действий" (app/home_mute.py): нужны только
+            # главной, а она берет этот список
+            o.home_mutes = home_mute.keys(s, now, index)
+            # бэкап по http: на какой сервер бэкапов переводить на https и что мешает (кнопка в окне)
+            o.backup_https = backup_target.https_view(s, every, visible_ids=visible_ids)
+            bs = (s.last_report or {}).get("backup_server") or {}
+            if bs.get("present"):
+                arch = s.backup_repo_archive or {}
+                o.bsrv_unmonitored = backup_unmonitored(bs, set(s.backup_repo_mutes or []), panel, now, arch)
+                ext = bsrv_extra(s.last_report or {})
+                byname = {r.get("name"): r for r in bs.get("repos") or []}
+                o.bsrv_repo_reasons = {
+                    n: repo_reason(byname[n], now, ext, panel)
+                    for n in _backup_problem_repos(bs, set(s.backup_repo_mutes or []), now, ext, panel, arch)}
+        except Exception as exc:  # noqa: BLE001 - кривой отчет одного сервера не роняет список
+            p = report_data.problem(s, exc)
+            if not any(x.get("kind") == report_data.KIND for x in o.problems):
+                o.problems = [*o.problems, p]
         outs.append(_logs_for(o, user))
     return outs
 
@@ -2605,14 +2638,43 @@ async def server_metrics(
     return _bin_metrics(rows, span_hours)
 
 
+async def _part(session, server: Server, failed: list[str], fn, *args, **kw):
+    """Часть приема отчета, которая разбирает блок агента или helper'а: кривой блок (строка вместо
+    списка, число вне диапазона) раньше ронял прием целиком - отчет терялся, нода выглядела
+    недоступной. Теперь ошибка - в журнал и в отчет (report_data.INGEST_KEY, пункт в карточке),
+    строки, добавленные этой частью, снимаются, остальной отчет принимается. Ошибку базы не
+    глотаем: после нее сессия уже не годится."""
+    before = set(session.new)
+    try:
+        out = fn(*args, **kw)
+        return await out if inspect.isawaitable(out) else out
+    except SQLAlchemyError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        for obj in set(session.new) - before:
+            session.expunge(obj)
+        report_data.problem(server, exc)
+        failed.append(report_data.where(exc))
+        return None
+
+
+def _mark_failed(server: Server, failed: list[str]) -> None:
+    rep = server.last_report if isinstance(server.last_report, dict) else None
+    if failed and rep is not None:
+        # новым словарем: изменение того же объекта после присваивания JSON-колонке может не уйти в базу
+        server.last_report = {**rep, report_data.INGEST_KEY: sorted(set(failed))[:10]}
+
+
 async def _store_web_errors(session, server: Server, body, now: datetime) -> None:
     """Минуты с ошибками 5xx - в историю, по логу на строку. Блок хелпер обновляет раз в
     минуту, а агент шлёт его с каждым отчётом: повтор отсекаем по ts блока на ноде."""
     if web_rate_total(body.extras, now, body.clock_unix) is None:
         return  # блока нет или он протух
     block = (body.extras or {}).get("web-rate") or {}
-    src = int(block.get("ts") or 0)
-    bad = [x for x in (block.get("logs") or []) if isinstance(x, dict) and (x.get("e5") or 0) > 0]
+    src = report_data.count(block.get("ts"))
+    logs = block.get("logs")
+    bad = [x for x in (logs if isinstance(logs, list) else [])
+           if isinstance(x, dict) and report_data.count(x.get("e5")) > 0]
     if not bad or not src:
         return
     dup = await session.scalar(
@@ -2629,16 +2691,18 @@ async def _store_web_errors(session, server: Server, body, now: datetime) -> Non
         namespaces.update(str(p["ns"]) for p in workloads if isinstance(p, dict) and p.get("ns"))
     for x in bad[:20]:
         codes = x.get("c5") if isinstance(x.get("c5"), dict) else None
-        paths = [p for p in (x.get("p5") or []) if isinstance(p, dict)][:8] or None
-        lines = [str(v)[:500] for v in (x.get("l5") or []) if isinstance(v, str)][:5] or None
+        paths = [p for p in (x.get("p5") if isinstance(x.get("p5"), list) else []) if isinstance(p, dict)][:8] or None
+        lines = [str(v)[:500] for v in (x.get("l5") if isinstance(x.get("l5"), list) else [])
+                 if isinstance(v, str)][:5] or None
         # "-" - строки, из которых домен не достался: в сводке "по доменам" это не домен
-        hosts = [{"h": str(h.get("h"))[:120], "n": int(h.get("e5") or 0)}
-                 for h in (x.get("hosts") or [])
-                 if isinstance(h, dict) and h.get("h") and h.get("h") != "-" and (h.get("e5") or 0) > 0][:10] or None
+        hosts = [{"h": str(h.get("h"))[:120], "n": report_data.count(h.get("e5"))}
+                 for h in (x.get("hosts") if isinstance(x.get("hosts"), list) else [])
+                 if isinstance(h, dict) and h.get("h") and h.get("h") != "-" and report_data.count(h.get("e5")) > 0
+                 ][:10] or None
         session.add(WebErrorSample(
             server_id=server.id, ts=now, src_ts=src,
             log=str(x.get("log") or "")[:512], label=web_log_label(x)[:255],
-            e5=int(x.get("e5") or 0), rpm=int(x.get("rpm") or 0),
+            e5=report_data.count(x.get("e5")), rpm=report_data.count(x.get("rpm")),
             codes=codes, paths=paths, lines=lines, hosts=hosts,
             ups=_web_ups(x, codes, lines, namespaces),
         ))
@@ -4435,8 +4499,10 @@ async def agent_report(
             server.oom_victim = victim
         # журнал OOM-событий: одна запись на отчёт с киллом (когда + кого)
         session.add(OomEvent(server_id=server.id, ts=now, victim=victim, count=oom_delta))
-    await _store_web_errors(session, server, body, now)
-    await autoban_mod.store(session, server, body.extras, now)
+    # блоки, которые пишут в свои таблицы: кривой блок не теряет весь отчет (_part)
+    failed: list[str] = []
+    await _part(session, server, failed, _store_web_errors, session, server, body, now)
+    await _part(session, server, failed, autoban_mod.store, session, server, body.extras, now)
     report_dict = body.model_dump()
     # кривые web_services (sites не список строк) читают все стадии и эндпоинты мониторов парка
     report_dict["web_services"] = probe_scope.web_services(report_dict.get("web_services"))
@@ -4456,9 +4522,10 @@ async def agent_report(
     report_dict["oom_pend"] = 0 if write_metric else oom_pend
     # имена контейнеров по id переносятся из отчета в отчет: OOM называет контейнер по cgroup с id,
     # а после OOM его часто пересоздают с новым (app/oom.py)
-    report_dict[oom_mod.CT_SEEN_KEY] = oom_mod.remember_containers(prev_rep.get(oom_mod.CT_SEEN_KEY), report_dict,
+    report_dict[oom_mod.CT_SEEN_KEY] = await _part(session, server, failed, oom_mod.remember_containers,
+                                                   prev_rep.get(oom_mod.CT_SEEN_KEY), report_dict,
                                                                    now.timestamp())
-    await oom_mod.store(session, server, body.extras, now, report_dict)
+    await _part(session, server, failed, oom_mod.store, session, server, body.extras, now, report_dict)
     if boot:
         report_dict["boot"] = boot
     if gd := going_down.carry(prev_rep, now, rebooted):
@@ -4485,11 +4552,12 @@ async def agent_report(
         report_dict["clock_skew_sec"] = cw["win"][0][1]
     # каким путем пришел отчет (туннель GRE или напрямую) и с каких пор этим путем: для пометки в карточке
     gre_mod.track_path(server, prev_rep, report_dict, via_gre, now)
-    docker_risk.observe(server, report_dict, now, interval=get_settings().server_report_interval)
+    await _part(session, server, failed, docker_risk.observe, server, report_dict, now,
+                interval=get_settings().server_report_interval)
     server.last_report = report_dict
     server.last_seen = now
     if body.pkg_ev:
-        await packages_mod.store_events(session, server, body.pkg_ev, now)
+        await _part(session, server, failed, packages_mod.store_events, session, server, body.pkg_ev, now)
     # отпечаток списка пакетов не совпал с тем, что у панели есть - пусть пришлет список
     want_pkgs = bool(isinstance(body.pkgs, dict) and body.pkgs.get("h")
                      and str(body.pkgs["h"])[:32] != (server.pkg_hash or ""))
@@ -4498,12 +4566,13 @@ async def agent_report(
     if not _agent_can_update(server.agent_version, body.platform):
         server.target_agent_version = ""
     if body.platform == "windows":
+        _mark_failed(server, failed)
         await session.commit()
         return AgentConfigOut(interval=60, checks=[])
 
-    await traffic_mod.ingest(session, server, body.net_ifaces, now)
-    await usage_mod.ingest(session, server, body.net_users, body.disk_writers, now)
-    link_tasks = await netlinks.handle(session, server, body.links, now)
+    await _part(session, server, failed, traffic_mod.ingest, session, server, body.net_ifaces, now)
+    await _part(session, server, failed, usage_mod.ingest, session, server, body.net_users, body.disk_writers, now)
+    link_tasks = await _part(session, server, failed, netlinks.handle, session, server, body.links, now) or []
 
     # Сигнал обновления: только если админ выставил target и агент ещё не на ней.
     # Агент сам проверит подпись/хеш/анти-откат — панель лишь просит.
@@ -4532,11 +4601,13 @@ async def agent_report(
         cmds = await _take_docker_commands(session, server.id)
         kcmds = await _take_kube_commands(session, server.id)
         bcmds = await _take_backup_commands(session, server.id)
-    pending = await _store_site_probes(session, server, body.site_probes or [], now)
+    pending = await _part(session, server, failed, _store_site_probes, session, server, body.site_probes or [],
+                          now) or []
     # Ручные проверки — первыми: агент проходит задания по порядку, и «Проверить
     # сейчас» не должно ждать, пока он переберёт медленные плановые сайты.
     manual = await manual_probe.tasks_for_report(session, server, now)
     probes = manual + await _site_probe_tasks(session, server)
+    _mark_failed(server, failed)
     await session.commit()
     background.add_task(send_alerts_soon, request.app.state.session_factory, pending, now)
 
@@ -4571,6 +4642,10 @@ async def agent_packages(
     return {"ok": True, "done": done}
 
 
+# ответов на проверки сайтов в одном отчете: плановые по мониторам ноды и их путям плюс ручные
+_PROBE_RESULTS_MAX = 2000
+
+
 async def _store_site_probes(session, server: Server, results: list, now) -> list:
     """Кладёт присланные агентом результаты локальных проверок.
 
@@ -4582,11 +4657,20 @@ async def _store_site_probes(session, server: Server, results: list, now) -> lis
         return []
 
     def _id(r) -> int:
+        # номер вне диапазона колонки (1e300) ронял прием всего отчета: такой ответ ни о чем
         try:
-            return int(r.get("id") or 0)
-        except (TypeError, ValueError):
+            v = int(r.get("id") or 0)
+        except (TypeError, ValueError, OverflowError):
             return 0
+        if abs(v) <= report_data.I32 or (
+                v >= manual_probe.PATH_TASK_BASE and manual_probe.path_task_check_id(v) <= report_data.I32):
+            return v
+        return 0
 
+    # по ответу на номер: повторы одного номера - последний, номеров не больше _PROBE_RESULTS_MAX.
+    # Каждый ответ - свой запрос в базу, и отчет на 4 МБ из одних номеров держал базу минутами
+    by_id = {i: r for r in results if isinstance(r, dict) and (i := _id(r))}
+    results = list(by_id.values())[-_PROBE_RESULTS_MAX:]
     server_id = server.id
     pending = await manual_probe.ingest(session, server, [r for r in results if _id(r) < 0], now)
     await _store_path_probes(
@@ -4624,16 +4708,13 @@ async def _store_site_probes(session, server: Server, results: list, now) -> lis
             continue
         row.server_id = server_id
         row.ts = now
-        row.code = int(r.get("code") or 0)
+        row.code = report_data.count(r.get("code"), 999)
         lat = r.get("latency_ms")
-        row.latency_ms = int(lat) if isinstance(lat, (int, float)) else None
+        row.latency_ms = report_data.count(lat) if isinstance(lat, (int, float)) and not isinstance(lat, bool) else None
         row.error = mask_probe_urls(str(r.get("error") or ""))[:512]
         row.kw_up_found = bool(r.get("kw_up_found", True))
         row.kw_down_found = bool(r.get("kw_down_found", False))
-        try:
-            row.cert_expires = int(r.get("cert_expires") or 0)
-        except (TypeError, ValueError):
-            row.cert_expires = 0
+        row.cert_expires = report_data.count(r.get("cert_expires"), 2**53)
         row.cert_issuer = str(r.get("cert_issuer") or "")[:128]
         row.via = str(r.get("via") or "")[:128]
     return pending
@@ -4682,9 +4763,9 @@ async def _store_path_probes(session, server: Server, results: list, now) -> Non
                 continue
             row.server_id = server_id
             row.ts = now
-            row.code = int(r.get("code") or 0)
+            row.code = report_data.count(r.get("code"), 999)
             lat = r.get("latency_ms")
-            row.latency_ms = int(lat) if isinstance(lat, (int, float)) else None
+            row.latency_ms = report_data.count(lat) if isinstance(lat, (int, float)) and not isinstance(lat, bool) else None
             row.error = mask_probe_urls(str(r.get("error") or ""))[:512]
             row.via = str(r.get("via") or "")[:128]
 

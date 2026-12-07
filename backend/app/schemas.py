@@ -2228,6 +2228,15 @@ class AgentReportIn(BaseModel):
     setup_versions: dict | None = None  # версии setup-скриптов на ноде: {backup-setup:1, kube-setup:1,…}
     clock: dict | None = None  # статус синхронизации времени: {synced,ntp,service}
     clock_unix: int = 0  # локальные часы ноды на момент отправки (для расчёта сдвига панелью)
+
+    @field_validator("clock_unix", mode="before")
+    @classmethod
+    def _clock_sane(cls, v):
+        # часы ноды за пределами 0..2**40 - не часы: float(10**400) в разборах блоков ронял прием
+        # отчета. Как у агента без часов (0), сдвиг и свежесть блоков - по часам панели
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 2**40:
+            return 0
+        return int(v)
     # DNS ноды (агент 2.25): {mode, servers:[{addr,ms,err}], miss_ms, miss_err, miss_ts, ts}
     dns: dict | None = None
     # агент 2.26: слушающие сокеты [{p, ip, port, u}], публичные адреса интерфейсов, давление

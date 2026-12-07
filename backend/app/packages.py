@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from app.models import ServerEvent, ServerPackages
+from app.report_data import count
 
 MAX_PARTS = 80
 MAX_ITEMS_PART = 600
@@ -100,8 +101,9 @@ async def store_events(session, server, events: list, now: datetime) -> int:
     keys = set(row.ev_keys or [])
     floor = int((now - _KEEP).timestamp())
     fresh: list[dict] = []
-    for e in sorted((e for e in events[:MAX_EVENTS] if isinstance(e, dict)), key=lambda x: int(x.get("t") or 0)):
-        t, act = int(e.get("t") or 0), _ACT.get(str(e.get("a") or ""))
+    # время строки - число секунд; кривое ("x", список) - 0, такую строку отбросит floor ниже
+    for e in sorted((e for e in events[:MAX_EVENTS] if isinstance(e, dict)), key=lambda x: count(x.get("t"), 2**40)):
+        t, act = count(e.get("t"), 2**40), _ACT.get(str(e.get("a") or ""))
         name = str(e.get("p") or "")[:200]
         if not act or not name or t < floor or t > int(now.timestamp()) + 3600:
             continue

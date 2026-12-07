@@ -15,13 +15,14 @@
 """
 
 import bisect
+from types import SimpleNamespace
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Query
 from sqlalchemy import case, func, or_, select
 
-from app import inventory, maint, settings_store
+from app import inventory, maint, report_data, settings_store
 from app.api.alert_history import _scope as _alert_scope, group_fires, noise_item, target_ids
 from app.collector import offline_extra, seen_online
 from app.config import get_settings
@@ -370,6 +371,15 @@ async def inventory_report(user: CurrentUser, session: SessionDep) -> dict:
     now = datetime.now(timezone.utc)
     rows = (await session.execute(
         scope_query(user, select(Server).where(Server.enabled.is_(True)), Server, "servers"))).scalars().all()
-    out = [inventory.server_row(s, now) for s in rows]
+    out = []
+    for s in rows:
+        try:
+            out.append(inventory.server_row(s, now))
+        except Exception as exc:  # noqa: BLE001 - кривой отчет одного сервера не роняет всю таблицу
+            report_data.problem(s, exc)
+            out.append(inventory.server_row(SimpleNamespace(
+                id=s.id, name=s.name, group_name=s.group_name, enabled=s.enabled, last_seen=s.last_seen,
+                offline_after_seconds=s.offline_after_seconds, last_report=None, os=s.os,
+                external_ip=s.external_ip, local_ip=s.local_ip, agent_ip=s.agent_ip), now))
     out.sort(key=lambda x: (x["group"].lower(), x["name"].lower()))
     return {"servers": out}

@@ -111,7 +111,8 @@ def helper_state(rep: dict, fresh: bool = False) -> str:
 def exposed(rep: dict) -> list[dict]:
     """Работающие внешние прокси ноды с docker-сокетом: [{"name", "image", "kind"}]."""
     out: list[dict] = []
-    for c in ((rep or {}).get("docker") or {}).get("containers") or []:
+    cs = ((rep or {}).get("docker") or {}).get("containers")
+    for c in cs if isinstance(cs, list) else []:
         if not isinstance(c, dict) or c.get("state") != "running":
             continue
         if not _SOCK.intersection(c.get("binds") or []):
@@ -146,7 +147,8 @@ def outdated(rep: dict, now: float) -> list[dict]:
     (latest бывает и вчерашним, и пятилетним), а на ноде может стоять агент постарше или прокси
     агента, который не пускает к списку образов."""
     out: list[dict] = []
-    for c in ((rep or {}).get("docker") or {}).get("containers") or []:
+    cs = ((rep or {}).get("docker") or {}).get("containers")
+    for c in cs if isinstance(cs, list) else []:
         if not isinstance(c, dict) or c.get("state") != "running":
             continue
         kind = proxy_kind(str(c.get("image") or ""))

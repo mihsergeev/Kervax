@@ -674,14 +674,16 @@ def unit_pending(u: dict, b: dict | None, ref: float) -> bool:
 
 
 def units_failed_now(rep: dict) -> set[str]:
-    ub = ((rep or {}).get("extras") or {}).get("units") or {}
-    return {str(u.get("unit")) for u in (ub.get("units") or []) if isinstance(u, dict) and u.get("unit")}
+    ub = ((rep or {}).get("extras") or {}).get("units")
+    units = ub.get("units") if isinstance(ub, dict) else None
+    return {str(u.get("unit")) for u in (units if isinstance(units, list) else []) if isinstance(u, dict) and u.get("unit")}
 
 
 def _ct_now(rep: dict) -> dict[str, dict]:
     """Контейнеры текущего отчета по id (агент 2.46+): имя и откуда запущен (compose)."""
     out = {}
-    for c in ((rep or {}).get("docker") or {}).get("containers") or []:
+    cs = ((rep or {}).get("docker") or {}).get("containers")
+    for c in cs if isinstance(cs, list) else []:
         if isinstance(c, dict) and c.get("id") and c.get("name"):
             cmp = c.get("compose") if isinstance(c.get("compose"), dict) else {}
             out[str(c["id"])[:12]] = {"n": str(c["name"])[:120], "p": str(cmp.get("project") or "")[:80],
