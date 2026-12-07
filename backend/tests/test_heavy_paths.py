@@ -440,6 +440,38 @@ async def test_prune_clears_web_lines_missed_by_the_band(client, auth_headers):
     assert upd and all(q.count("web_error_samples.ts") >= 2 for q in upd)  # полоса: снизу и сверху
 
 
+async def test_prune_batches_continue_after_the_last_id(client, auth_headers, monkeypatch):
+    """Каждая следующая пачка начинается после последнего id предыдущей: обнуление строк 5xx без
+    нижней границы (первый запуск процесса) перечитывало уже обработанное каждой пачкой, и время
+    пачки росло с таблицей. Все строки в окне обнулены, пустые и свежие не тронуты."""
+    from sqlalchemy import Text, and_, cast
+
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "after-id-node")
+    now = datetime.now(timezone.utc)
+    old = now - retention.WEB_LINES_KEEP - timedelta(days=20)
+    async with factory() as s:
+        for i in range(9):
+            s.add(WebErrorSample(server_id=sid, ts=old + timedelta(minutes=i), src_ts=i, e5=3,
+                                 lines=None if i in (2, 5) else [f"GET /{i} 502"]))
+        s.add(WebErrorSample(server_id=sid, ts=now, src_ts=99, e5=3, lines=["GET /new 502"]))
+        await s.commit()
+    W = WebErrorSample
+    cond = and_(W.server_id == sid, W.ts < now - retention.WEB_LINES_KEEP, W.lines.is_not(None),
+                cast(W.lines, Text) != "null")
+    monkeypatch.setattr(retention, "_clock", lambda: 0.0)
+    with _Sql(client) as sql:
+        done, left = await retention.prune_batches(factory, [("lines", W, cond, {"lines": null()})], batch=2)
+    assert done == {"lines": 7} and left == []
+    async with factory() as s:
+        got = {r.src_ts: r.lines for r in await s.scalars(select(W).where(W.server_id == sid))}
+    assert got == {**{i: None for i in range(9)}, 99: ["GET /new 502"]}
+    upd = [q for q in sql.stmts if q.lstrip().upper().startswith("UPDATE WEB_ERROR_SAMPLES")]
+    assert len(upd) == 4  # 2 + 2 + 2 + 1
+    assert "web_error_samples.id >" not in upd[0]
+    assert all("web_error_samples.id >" in q for q in upd[1:])
+
+
 # --- простои в отчете --------------------------------------------------------------------------
 
 def test_overlap_servers_matches_pairwise():

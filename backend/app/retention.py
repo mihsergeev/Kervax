@@ -107,6 +107,10 @@ async def prune_batches(factory, jobs, *, batch: int | None = None,
     batch = max(1, int(PRUNE_BATCH if batch is None else batch))
     deadline = _clock() + max(0.0, float(PRUNE_BUDGET_S if budget is None else budget))
     done = {name: 0 for name, *_rest in jobs}
+    # следующая пачка - после последнего id предыдущей: строки, что не подошли под условие (у
+    # UPDATE это и вся уже обработанная часть), иначе перечитывались бы каждой пачкой заново,
+    # время пачки росло с размером таблицы. Условие по сроку постоянно, новые строки - с большим id
+    after: dict[str, int] = {}
     todo = list(jobs)
     while todo:
         for job in list(todo):
@@ -114,13 +118,18 @@ async def prune_batches(factory, jobs, *, batch: int | None = None,
                 _backlog[factory] = True
                 return done, [name for name, *_rest in todo]
             name, model, cond, values = job
-            ids = select(model.id).where(cond).order_by(model.id).limit(batch)
+            ids = select(model.id).where(cond)
+            if name in after:
+                ids = ids.where(model.id > after[name])
+            ids = ids.order_by(model.id).limit(batch)
             stmt = delete(model) if values is None else update(model).values(**values)
             async with factory() as session:
-                res = await session.execute(stmt.where(model.id.in_(ids))
-                                            .execution_options(synchronize_session=False))
+                got = (await session.execute(stmt.where(model.id.in_(ids)).returning(model.id)
+                                             .execution_options(synchronize_session=False))).scalars().all()
                 await session.commit()
-            n = max(res.rowcount or 0, 0)
+            n = len(got)
+            if got:
+                after[name] = max(got)
             done[name] += n
             if n < batch:
                 todo.remove(job)
