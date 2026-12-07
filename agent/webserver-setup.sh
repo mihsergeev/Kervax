@@ -45,7 +45,14 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
-KERVAX_SETUP_VERSION=0.31  # MAJOR.MINOR; compared component-wise
+# 0.32: the nginx configs of a pod (its domains, whom it believes about the client address, the
+#       upstream names of ingress-nginx) and the static config of Traefik were read through
+#       /proc/PID/root by the host's path walk: an absolute symlink or ".." in a container led
+#       root to a file of the host, and what matched went to the report. They are opened inside
+#       the process' own root now, by kervax-web-rootio.py: one component at a time with
+#       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
+#       the files of a server on the host itself are read
+KERVAX_SETUP_VERSION=0.32  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -60,6 +67,169 @@ if [ "$(id -u)" != 0 ]; then echo "Root required." >&2; exit 1; fi
 # 077, the unprivileged agent cannot enter it and never reads the file — the very bug from
 # kube-setup).
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" "$STATE_DIR/versions" "$STATE_DIR/report.d"
+
+# Files of a server process as the process itself sees them (0.32), for both scripts below
+cat > "$HELPER_DIR/kervax-web-rootio.py.new" <<'ROOTIO_EOF'
+"""Files and sockets of a process as the process itself sees them, read by root of the host.
+
+Through /proc/PID/root an absolute symlink and ".." in a container are resolved by the kernel from
+the root of the host: a container's /etc/nginx/conf.d/x.conf -> /etc/shadow led root to the host's
+file. Here every component is opened relative to an already opened directory with O_NOFOLLOW, a
+symlink is read and resolved against the process' own root, and ".." never goes above it: what
+openat2(RESOLVE_IN_ROOT) does. Nothing of the process is run. Usage:
+  cat PID CAP PATH...       each regular file (the last component may be a pattern), CAP bytes of it
+  sock PID PATH CMD...      runs CMD with @SOCK@ replaced by /proc/self/fd/N of the socket
+"""
+import fcntl
+import fnmatch
+import os
+import stat
+import sys
+
+PROC = os.environ.get("KERVAX_ROOTIO_PROC", "/proc")
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+OPATH = getattr(os, "O_PATH", 0)
+WILD = set("*?[")
+if not NOFOLLOW or not DIRECTORY or not OPATH:
+    raise SystemExit(1)
+
+
+def root_fd(pid):
+    if not pid.isdigit():
+        raise ValueError("bad pid")
+    procfd = os.open(PROC, os.O_RDONLY | DIRECTORY | CLOEXEC)
+    try:
+        pidfd = os.open(pid, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=procfd)
+    finally:
+        os.close(procfd)
+    try:
+        # the magic link of the pinned PID directory: a process that is gone makes this fail
+        return os.open("root", os.O_RDONLY | DIRECTORY | CLOEXEC, dir_fd=pidfd)
+    finally:
+        os.close(pidfd)
+
+
+def parts(path):
+    return [x for x in path.split("/") if x]
+
+
+def resolve(root, path, kind):
+    """An fd of path inside root: kind "dir", "file" (a regular one) or "sock" (O_PATH)."""
+    stack = [os.dup(root)]
+    todo = parts(path)[::-1]
+    links = 0
+    try:
+        while todo:
+            name = todo.pop()
+            if name == ".":
+                continue
+            if name == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                continue
+            st = os.stat(name, dir_fd=stack[-1], follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                links += 1
+                if links > 40:
+                    raise ValueError("too many symlinks")
+                target = os.readlink(name, dir_fd=stack[-1])
+                if target.startswith("/"):
+                    while len(stack) > 1:
+                        os.close(stack.pop())
+                todo.extend(parts(target)[::-1])
+                continue
+            if todo or kind == "dir":
+                stack.append(os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=stack[-1]))
+                continue
+            if kind == "sock":
+                fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
+                ok = stat.S_ISSOCK(os.fstat(fd).st_mode)
+            else:
+                fd = os.open(name, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=stack[-1])
+                ok = stat.S_ISREG(os.fstat(fd).st_mode)
+            if not ok:
+                os.close(fd)
+                raise ValueError("not a " + kind)
+            return fd
+        if kind != "dir":
+            raise ValueError("not a " + kind)
+        return os.dup(stack[-1])
+    finally:
+        for fd in stack:
+            os.close(fd)
+
+
+def expand(root, path):
+    """A pattern in the last component, like the shell: no dot files unless asked for."""
+    ps = parts(path)
+    if not ps or not WILD & set(ps[-1]):
+        return [path]
+    if any(WILD & set(x) for x in ps[:-1]):
+        return []
+    try:
+        dfd = resolve(root, "/" + "/".join(ps[:-1]), "dir")
+    except (OSError, ValueError):
+        return []
+    try:
+        names = sorted(n for n in os.listdir(dfd)
+                       if fnmatch.fnmatchcase(n, ps[-1]) and (ps[-1].startswith(".") or not n.startswith(".")))
+    finally:
+        os.close(dfd)
+    return ["/" + "/".join(ps[:-1] + [n]) for n in names[:256]]
+
+
+def cat(pid, cap, paths):
+    root = root_fd(pid)
+    done = 0
+    try:
+        for path in paths:
+            for one in expand(root, path):
+                try:
+                    fd = resolve(root, one, "file")
+                except (OSError, ValueError):
+                    continue
+                try:
+                    left = cap
+                    while left > 0:
+                        chunk = os.read(fd, min(65536, left))
+                        if not chunk:
+                            break
+                        os.write(1, chunk)
+                        left -= len(chunk)
+                    os.write(1, b"\n")
+                    done += 1
+                finally:
+                    os.close(fd)
+    finally:
+        os.close(root)
+    return 0 if done else 1
+
+
+def sock(pid, path, argv):
+    root = root_fd(pid)
+    try:
+        fd = resolve(root, path, "sock")
+    finally:
+        os.close(root)
+    # inherited by the command; fcntl, not os.set_inheritable: older Pythons fail it on O_PATH
+    fcntl.fcntl(fd, fcntl.F_SETFD, 0)
+    argv = ["/proc/self/fd/%d" % fd if a == "@SOCK@" else a for a in argv]
+    os.execvp(argv[0], argv)
+
+
+try:
+    if sys.argv[1] == "cat":
+        sys.exit(cat(sys.argv[2], int(sys.argv[3]), sys.argv[4:]))
+    elif sys.argv[1] == "sock" and len(sys.argv) > 4:
+        sock(sys.argv[2], sys.argv[3], sys.argv[4:])
+    raise ValueError("usage")
+except (OSError, ValueError, IndexError):
+    sys.exit(1)
+ROOTIO_EOF
+chmod 0644 "$HELPER_DIR/kervax-web-rootio.py.new" && mv -f "$HELPER_DIR/kervax-web-rootio.py.new" "$HELPER_DIR/kervax-web-rootio.py"
+chown root:root "$HELPER_DIR/kervax-web-rootio.py"
 
 # -- refresh script (root, on a timer). Single quotes keep the body literal, no expansion. --
 # Written next to the old one and swapped in with mv: bash reads a running script as it goes,
@@ -338,16 +508,35 @@ nginx_container_ids() {
   done | sort -u -k1,1
 }
 
+# Files of a server process as it sees them: inside its own root, never by the host's path walk
+# through /proc/PID/root (an absolute symlink or ".." in a container leads there to the host).
+# A pattern in the last component is expanded. Without python3 only a server of the host itself
+ROOTIO=/lib65/kervax/kervax-web-rootio.py
+ROOTIO_PY=$(command -v python3 2>/dev/null || true)
+[ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
+[ -f "$ROOTIO" ] || ROOTIO_PY=""
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+root_cat() { # pid path-or-pattern...
+  local p=$1 g f
+  shift
+  if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 4194304 "$@" 2>/dev/null; return; fi
+  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+    && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ] || return 1
+  for g in "$@"; do
+    for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
+  done
+}
+
 # Лог пода по id его контейнера: kubelet держит симлинк
 # /var/log/containers/<под>_<ns>_<контейнер>-<id>.log -> /var/log/pods/.../0.log
-# Домены - из конфига nginx внутри контейнера: читаем его через /proc/<pid>/root, в
+# Домены - из конфига nginx внутри контейнера: читаем его внутри его корня (root_cat), в
 # контейнер ничего не запускаем. У ingress-nginx там все хосты его Ingress, и без них
 # строка в панели называлась только именем пода.
 pod_log_by_id() {
   names=""
   if [ -n "${2:-}" ] && [ -d "/proc/$2/root/etc/nginx" ]; then
-    names=$(cat "/proc/$2/root/etc/nginx/nginx.conf" "/proc/$2/root/etc/nginx/conf.d/"*.conf \
-              "/proc/$2/root/etc/nginx/sites-enabled/"* 2>/dev/null | extract_nginx | sort -u | tr '\n' ' ')
+    names=$(root_cat "$2" /etc/nginx/nginx.conf '/etc/nginx/conf.d/*.conf' '/etc/nginx/sites-enabled/*' \
+              | extract_nginx | sort -u | tr '\n' ' ')
     names=${names% }
   fi
   for l in /var/log/containers/*-"$1".log; do
@@ -745,8 +934,8 @@ collect_realip_nginx() {
     if command -v docker >/dev/null 2>&1 && name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null); then
       docker exec "$id" nginx -T 2>/dev/null | extract_realip | realip_item nginx "${name#/}"
     elif [ -d "/proc/$pid/root/etc/nginx" ]; then
-      cat "/proc/$pid/root/etc/nginx/nginx.conf" "/proc/$pid/root/etc/nginx/conf.d/"*.conf \
-        "/proc/$pid/root/etc/nginx/sites-enabled/"* 2>/dev/null | extract_realip | realip_item nginx "pod $(pod_of "$id")"
+      root_cat "$pid" /etc/nginx/nginx.conf '/etc/nginx/conf.d/*.conf' '/etc/nginx/sites-enabled/*' \
+        | extract_realip | realip_item nginx "pod $(pod_of "$id")"
     fi
     echo
   done
@@ -793,7 +982,7 @@ collect_realip_caddy() {
 # ipStrategy (depth, excludedIPs) is set: only those count as allow/deny that believe the header
 # (docker labels, arguments, the static file).
 collect_realip_traefik() {
-  local p pid cid where args files from acl ports f
+  local p pid cid where args files from acl ports f conf
   for p in /proc/[0-9]*; do
     [ "$(cat "$p/comm" 2>/dev/null)" = traefik ] || continue
     pid=${p#/proc/}
@@ -806,14 +995,14 @@ collect_realip_traefik() {
       where="pod $(pod_of "$cid")"
     fi
     args=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null)
-    files=""
-    for f in $(printf '%s\n' "$args" | sed -n 's/^--configfile=//Ip') /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml; do
-      [ -f "/proc/$pid/root$f" ] && files="$files /proc/$pid/root$f"
-    done
+    # the static config as Traefik sees it, inside its root
+    files=$(printf '%s\n' "$args" | sed -n 's/^--configfile=//Ip')
+    # shellcheck disable=SC2086
+    conf=$(root_cat "$pid" $files /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml)
     from=$(printf '%s\n' "$args" | grep -iE '^--entrypoints\.[^.]+\.forwardedheaders\.trustedips=' | sed 's/^[^=]*=//' | tr ',' ' ')
     printf '%s\n' "$args" | grep -qiE '^--entrypoints\.[^.]+\.forwardedheaders\.insecure(=true)?$' && from="$from *"
-    if [ -n "$files" ]; then
-      from="$from $(cat $files 2>/dev/null | awk '
+    if [ -n "$conf" ]; then
+      from="$from $(printf '%s\n' "$conf" | awk '
         tolower($0) ~ /forwardedheaders/ { left = 8; next }
         left > 0 { left--
           if (tolower($0) ~ /insecure[[:space:]]*[:=][[:space:]]*true/) print "*"
@@ -821,7 +1010,7 @@ collect_realip_traefik() {
     fi
     [ -n "$(printf '%s' "$from" | tr -d ' \n')" ] || continue
     acl=0
-    { printf '%s\n' "$args"; cat $files 2>/dev/null
+    { printf '%s\n' "$args"; printf '%s\n' "$conf"
       command -v docker >/dev/null 2>&1 && for c in $(label_containers); do docker inspect --format '{{json .Config.Labels}}' "$c" 2>/dev/null; done
     } | grep -qi 'ipstrategy' && acl=1
     ports=$(printf '%s\n' "$args" | sed -n 's/^--entrypoints\.[^.]*\.address=.*:\([0-9][0-9]*\).*$/\1/Ip' | sort -u)
@@ -1215,8 +1404,26 @@ ipmap_load() {
   IPMAP=$(docker ps -q 2>/dev/null | xargs -r docker inspect \
           -f '{{.Name}}{{range .NetworkSettings.Networks}} {{.IPAddress}}{{end}}' 2>/dev/null | sed 's#^/##')
 }
+# Files of a server process as it sees them: inside its own root, never by the host's path walk
+# through /proc/PID/root (an absolute symlink or ".." in a container leads there to the host).
+# A pattern in the last component is expanded. Without python3 only a server of the host itself
+ROOTIO=/lib65/kervax/kervax-web-rootio.py
+ROOTIO_PY=$(command -v python3 2>/dev/null || true)
+[ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
+[ -f "$ROOTIO" ] || ROOTIO_PY=""
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+root_cat() { # pid path-or-pattern...
+  local p=$1 g f
+  shift
+  if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 4194304 "$@" 2>/dev/null; return; fi
+  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+    && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ] || return 1
+  for g in "$@"; do
+    for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
+  done
+}
 # Upstream ingress-nginx -> namespace, сервис, Ingress и хосты (0.28): строка "имя TAB ns/сервис
-# TAB ingress TAB хосты". Берем из nginx.conf контроллера через /proc/<pid>/root: у каждого
+# TAB ingress TAB хосты". Берем из nginx.conf контроллера внутри его корня (root_cat): у каждого
 # location там set $namespace, $ingress_name, $service_name и $proxy_upstream_name, а выше -
 # server_name. Только когда есть 503 без upstream, один раз за запуск.
 INGMAP=""
@@ -1226,7 +1433,7 @@ ingmap_load() {
   INGMAP=$(for p in /proc/[0-9]*; do
       [ "$(cat "$p/comm" 2>/dev/null)" = nginx ] || continue
       tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'master process' || continue
-      cat "$p/root/etc/nginx/nginx.conf" 2>/dev/null
+      root_cat "${p#/proc/}" /etc/nginx/nginx.conf
     done | ing_conf)
 }
 # до трех хостов на upstream; только имена из [A-Za-z0-9_.-], иначе JSON отчета сломается

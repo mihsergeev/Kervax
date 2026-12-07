@@ -1,0 +1,367 @@
+"""Границы root-helper'ов при входе в чужие namespace и чтении файлов процесса (аудит 12.2026).
+
+Функции берутся из самих скриптов и гоняются в bash по-настоящему: /proc подменен синтетическим
+деревом, nsenter - заглушкой, которая записывает свои аргументы. Ничего не входит в настоящие
+namespace и не запускается от root."""
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+AGENT = Path(__file__).resolve().parents[2] / "agent"
+BASH = shutil.which("bash")
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux" or not BASH or "system32" in BASH.lower(), reason="нужны Linux, bash и GNU stat")
+PID = "4242"
+HOST_NS = "mnt:[4026531840]"
+OWN_NS = "mnt:[4026532999]"
+
+
+def _src(name):
+    return (AGENT / name).read_text(encoding="utf-8")
+
+
+def _heredoc(src, tag):
+    m = re.search(r"<<'%s'\n(.*?)\n%s\n" % (tag, tag), src, re.S)
+    return m.group(1) if m else ""
+
+
+def _defs(text, *names):
+    """Определения функций по именам; отсутствующей в старой версии скрипта нет и здесь."""
+    lines, out = text.split("\n"), []
+    for name in names:
+        for i, line in enumerate(lines):
+            if not line.startswith(name + "() {"):
+                continue
+            if re.search(r";\s*}\s*(#.*)?$", line):
+                out.append(line)
+            else:
+                j = i + 1
+                while lines[j] != "}":
+                    j += 1
+                out.append("\n".join(lines[i:j + 1]))
+            break
+    return "\n".join(out)
+
+
+def _lines(text, *prefixes):
+    return "\n".join(x for x in text.split("\n") if x.startswith(prefixes))
+
+
+def _proc(tmp, uid=1000, host=False, root="/", **files):
+    """Синтетический /proc: PID 1 и процесс PID со своим (или хостовым) mount namespace."""
+    fake = tmp / "proc"
+    (fake / "1/ns").mkdir(parents=True)
+    (fake / "1/ns/mnt").symlink_to(HOST_NS)
+    p = fake / PID
+    (p / "ns").mkdir(parents=True)
+    (p / "ns/mnt").symlink_to(HOST_NS if host else OWN_NS)
+    (p / "root").symlink_to(root)
+    (p / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    (p / "environ").write_bytes(b"")
+    for name, value in files.items():
+        (p / name).write_bytes(value if isinstance(value, bytes) else value.encode())
+    return fake
+
+
+def _stubs(tmp):
+    """nsenter, который записывает аргументы (через \\x1f, вызов на строку) и с NS_EXEC=1 запускает
+    команду после --."""
+    d = tmp / "stub"
+    d.mkdir()
+    ns = d / "nsenter"
+    ns.write_text('#!/bin/bash\n{ printf \'%s\\x1f\' "$@"; printf \'\\n\'; } >> "$NSLOG"\n'
+                  'if [ "${NS_EXEC:-}" = 1 ]; then\n'
+                  '  while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; exec "$@"\nfi\n'
+                  'cat > /dev/null; echo 1\n')
+    ns.chmod(0o755)
+    return d
+
+
+def _run(tmp, code, env=None):
+    log = tmp / "nsenter.log"
+    log.touch()
+    e = {**os.environ, "PATH": f"{tmp / 'stub'}:{os.environ['PATH']}", "NSLOG": str(log), **(env or {})}
+    r = subprocess.run([BASH, "-c", code], env=e, capture_output=True, text=True, timeout=60,
+                       stdin=subprocess.DEVNULL)
+    calls = [x.split("\x1f")[:-1] for x in log.read_text().splitlines()]
+    return r, calls
+
+
+def _opts(call):
+    return call[:call.index("--")]
+
+
+# ---- queues-setup: клиент БД ----
+
+def _queues(fake):
+    body = _heredoc(_src("queues-setup.sh"), "HELPER_EOF")
+    code = _lines(body, "HOSTMNT=") + "\n" + _defs(
+        body, "on_host", "roots", "ns_as", "in_read", "spec_env", "secret_of", "uid_of", "own_user", "pgrun", "myrun")
+    return "set -u\n" + code.replace("/proc/", f"{fake}/") + "\n"
+
+
+MY = ('P=%s SPEC=%s M_PW="" M_DEF="" M_USER=root M_HOST=/run/mysqld/mysqld.sock M_PORT=3306 TMPD=%s DB_TO=10 '
+      'IPATH=/usr/bin:/bin MY_PRE="set session transaction read only;"\n')
+
+
+@pytest.mark.parametrize("uid", [1000, 0])
+def test_queues_root_never_runs_in_a_mount_namespace_of_somebody_else(tmp_path, uid):
+    # процесс mysqld в своем mount namespace (unshare -Urm) с корнем хоста: проверка "корень тот
+    # же" проходила, клиент хоста от root запускался внутри, где /usr/bin/env подменен
+    fake = _proc(tmp_path, uid=uid)
+    _stubs(tmp_path)
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"\n')
+    assert calls, r.stderr
+    o = _opts(calls[0])
+    assert "-m" in o and "-p" in o, o
+    assert o[o.index("-S") + 1] == ("65534" if uid == 0 else "1000"), o
+    assert o[o.index("-G") + 1] != "0", o
+
+
+def test_queues_host_client_runs_without_entering_a_mount_namespace(tmp_path):
+    fake = _proc(tmp_path, uid=0, host=True)
+    _stubs(tmp_path)
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"\n')
+    assert calls, r.stderr
+    o = _opts(calls[0])
+    # клиент хоста, root-овый: от root (debian.cnf), но в namespace хоста, без -m
+    assert "-m" not in o and o[o.index("-S") + 1] == "0", o
+    # и сервер не может попросить у клиента локальный файл
+    assert "--local-infile=0" in calls[0]
+
+
+@pytest.mark.parametrize("engine", ["pg", "mysql"])
+def test_queues_database_password_is_not_in_any_command_line(tmp_path, engine):
+    fake = _proc(tmp_path)
+    _stubs(tmp_path)
+    spec = tmp_path / "config.json"
+    pws = {"pg": "synthetic-pg-pw-1", "mysql": "synthetic-my-pw-1"}
+    env = [f"{k}={pws[e]}" for k, e in (("POSTGRES_PASSWORD", "pg"), ("MYSQL_ROOT_PASSWORD", "mysql"))]
+    spec.write_text(json.dumps({"process": {"env": env}}))
+    cli = tmp_path / "client"
+    if engine == "pg":
+        cli.write_text('#!/bin/sh\necho "PW=${PGPASSWORD:-}"\necho 1\n')
+        run = (f"P={PID} SPEC={spec} M_PW=POSTGRES_PASSWORD M_CLI={cli} M_HOST=/run/postgresql M_PORT=5432 "
+               f"M_USER=postgres TMPD={tmp_path} DB_TO=10 TAB=x IPATH=/usr/bin:/bin\npgrun postgres 'select 1'\n")
+        pw = pws["pg"]
+    else:
+        cli.write_text('#!/bin/sh\necho "PW=${MYSQL_PWD:-}"\nwhile IFS= read -r l; do echo "SQL=$l"; done\n')
+        run = MY % (PID, spec, tmp_path) + f"M_PW=MYSQL_ROOT_PASSWORD M_CLI={cli}\nmyrun 'select 1'\n"
+        pw = pws["mysql"]
+    cli.chmod(0o755)
+    r, calls = _run(tmp_path, _queues(fake) + run, {"NS_EXEC": "1"})
+    assert calls, r.stderr
+    # ни в аргументах nsenter (их видно в ps, как и у timeout и env), ни где-либо еще
+    assert not any(pw in a for c in calls for a in c), calls
+    # клиент пароль получил, а SQL у mysql пришел целым, без строки пароля
+    assert f"PW={pw}" in r.stdout.splitlines(), r.stdout + r.stderr
+    if engine == "mysql":
+        sql = [x for x in r.stdout.splitlines() if x.startswith("SQL=")]
+        assert len(sql) == 1 and "select 1;" in sql[0] and pw not in sql[0], r.stdout
+
+
+# ---- workers-setup: тот же шаблон ns_as ----
+
+def _workers_code(fake, rootio=None):
+    src = _src("workers-setup.sh")
+    body = _heredoc(src, "HELPER_EOF")
+    code = _lines(body, "HOSTMNT=") + "\n" + _defs(body, "on_host", "roots", "ids_of", "ns_as", "root_cat", "sup_ini",
+                                                   "sup_call")
+    code = "set -u\nCURL_UNIX=1\n" + code.replace("/proc/", f"{fake}/")
+    if rootio:
+        code = f"ROOTIO={rootio}\nROOTIO_PY={sys.executable}\n" + code
+    return code + "\n"
+
+
+def _rootio(tmp, setup):
+    text = _heredoc(_src(setup), "ROOTIO_EOF")
+    if not text:
+        return None  # версия скрипта до rootio
+    f = tmp / "rootio.py"
+    f.write_text(text + "\n", encoding="utf-8")
+    return f
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_workers_root_never_runs_in_a_mount_namespace_of_somebody_else(tmp_path, host):
+    fake = _proc(tmp_path, uid=0, host=host)
+    r = subprocess.run([BASH, "-c", _workers_code(fake) + f"ns_as {PID} /usr/bin/env"], capture_output=True,
+                       text=True, timeout=30)
+    o = r.stdout.split()
+    assert o, r.stderr
+    if host:
+        assert o == ["-n", "-S", "0", "-G", "0"]
+    else:
+        assert o == ["-m", "-n", "-p", "-S", "65534", "-G", "65534"]
+
+
+# ---- чтение файлов процесса внутри его корня ----
+
+def _container(tmp):
+    """Корень контейнера и файлы хоста, на которые контейнер ставит ссылки."""
+    croot = tmp / "croot"
+    host = tmp / "hostfiles"
+    host.mkdir()
+    return croot, host
+
+
+@pytest.mark.parametrize("escape", ["absolute", "dotdot"])
+def test_workers_config_is_read_inside_the_container_root(tmp_path, escape):
+    croot, host = _container(tmp_path)
+    conf = croot / "etc/supervisor"
+    (conf / "conf.d").mkdir(parents=True)
+    (conf / "supervisord.conf").write_text(
+        "[unix_http_server]\nfile=/run/supervisor.sock\n[include]\nfiles = /etc/supervisor/conf.d/*.conf\n")
+    (conf / "conf.d/app.conf").write_text("[program:app]\ncommand=/bin/true\n")
+    # абсолютная ссылка внутри контейнера - на его же файл
+    (croot / "opt/app").mkdir(parents=True)
+    (croot / "opt/app/sup.conf").write_text("[inet_http_server]\nport=127.0.0.1:9001\n")
+    (conf / "conf.d/link.conf").symlink_to("/opt/app/sup.conf")
+    secret = host / "secret.conf"
+    secret.write_text("[supervisorctl]\nserverurl=unix:///run/host.sock\nusername=hostuser\npassword=synthetic-host-pw\n")
+    (conf / "conf.d/evil.conf").symlink_to(str(secret) if escape == "absolute"
+                                           else "../" * 40 + str(secret).lstrip("/"))
+    fake = _proc(tmp_path, root=str(croot))
+    rootio = _rootio(tmp_path, "workers-setup.sh")
+    r = subprocess.run([BASH, "-c", _workers_code(fake, rootio) + f"TMPD={tmp_path}\nsup_ini {PID} "
+                        "/etc/supervisor/supervisord.conf\n"],
+                       capture_output=True, text=True, timeout=30,
+                       env={**os.environ, "KERVAX_ROOTIO_PROC": str(fake)})
+    assert "synthetic-host-pw" not in r.stdout and "/run/host.sock" not in r.stdout, r.stdout
+    assert "unix:///run/supervisor.sock" in r.stdout, r.stdout + r.stderr
+    assert "http://127.0.0.1:9001" in r.stdout, r.stdout + r.stderr
+
+
+class _Sock:
+    """Unix-сокет, который отвечает 200 и запоминает запросы."""
+
+    def __init__(self, path):
+        self.got = []
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.bind(str(path))
+        self.s.listen(4)
+        self.s.settimeout(15)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                c, _ = self.s.accept()
+            except OSError:
+                return
+            with c:
+                c.settimeout(5)
+                data = b""
+                try:
+                    while b"\r\n\r\n" not in data:
+                        chunk = c.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    self.got.append(data)
+                    c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                except OSError:
+                    pass
+
+    def close(self):
+        self.s.close()
+
+
+def _curl_unix():
+    curl = shutil.which("curl")
+    if not curl:
+        return False
+    out = subprocess.run([curl, "-q", "--help", "all"], capture_output=True, text=True).stdout
+    return "--unix-socket" in out
+
+
+@pytest.mark.skipif(not _curl_unix(), reason="нужен curl с --unix-socket")
+def test_workers_socket_is_reached_inside_the_container_root(tmp_path):
+    croot, host = _container(tmp_path)
+    (croot / "run").mkdir(parents=True)
+    hostsock = _Sock(host / "h.sock")   # сокет хоста (другой supervisord)
+    (croot / "run/supervisor.sock").symlink_to(str(host / "h.sock"))
+    own = _Sock(croot / "run/own.sock")
+    (croot / "var/run").mkdir(parents=True)
+    (croot / "var/run/sv.sock").symlink_to("/run/own.sock")   # ссылка внутри контейнера
+    fake = _proc(tmp_path, root=str(croot))
+    rootio = _rootio(tmp_path, "workers-setup.sh")
+    code = _workers_code(fake, rootio) + f"TMPD={tmp_path}\n" + (
+        f"sup_call {PID} unix:///run/supervisor.sock kv synthetic-sock-pw '<x/>'; echo rc=$?\n"
+        f"sup_call {PID} unix:///var/run/sv.sock kv synthetic-sock-pw '<x/>'; echo rc=$?\n")
+    try:
+        r = subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "KERVAX_ROOTIO_PROC": str(fake)})
+    finally:
+        hostsock.close()
+        own.close()
+    assert hostsock.got == [], hostsock.got   # учетные данные контейнера на сокет хоста не ушли
+    assert r.stdout.split() == ["rc=2", "rc=0"], r.stdout + r.stderr
+    assert len(own.got) == 1 and b"Authorization: Basic" in own.got[0]
+
+
+def _web_code(fake, rootio, *names):
+    body = _heredoc(_src("webserver-setup.sh"), "HELPER_EOF")
+    code = _lines(body, "HOSTMNT=") + "\n" + _defs(body, "root_cat", *names)
+    code = "set -u\n" + code.replace("/proc/", f"{fake}/")
+    if rootio:
+        code = f"ROOTIO={rootio}\nROOTIO_PY={sys.executable}\n" + code
+    return code + "\n"
+
+
+def test_webserver_pod_nginx_config_is_read_inside_its_root(tmp_path):
+    croot, host = _container(tmp_path)
+    ng = croot / "etc/nginx"
+    for d in ("conf.d", "sites-enabled", "sites-available"):
+        (ng / d).mkdir(parents=True)
+    (ng / "nginx.conf").write_text("http {\nserver {\nlisten 80;\nserver_name in.example;\n"
+                                   "set_real_ip_from 10.0.0.0/8;\nreal_ip_header X-Forwarded-For;\n}\n}\n")
+    (ng / "sites-available/site").write_text("server {\nlisten 8080;\nset_real_ip_from 192.0.2.0/24;\n"
+                                             "real_ip_header CF-Connecting-IP;\n}\n")
+    (ng / "sites-enabled/site").symlink_to("../sites-available/site")
+    secret = host / "host.conf"
+    secret.write_text("server {\nlisten 81;\nset_real_ip_from 198.51.100.7/32;\nreal_ip_header X-Real-IP;\n}\n")
+    (ng / "conf.d/evil.conf").symlink_to(str(secret))
+    fake = _proc(tmp_path, root=str(croot))
+    rootio = _rootio(tmp_path, "webserver-setup.sh")
+    code = _web_code(fake, rootio, "cesc", "extract_realip", "realip_item", "pod_of", "collect_realip_nginx")
+    code += f"nginx() {{ return 1; }}\nnginx_container_ids() {{ echo {'a' * 64} {PID}; }}\ncollect_realip_nginx\n"
+    r = subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "KERVAX_ROOTIO_PROC": str(fake)})
+    assert "198.51.100.7" not in r.stdout, r.stdout
+    assert "10.0.0.0/8" in r.stdout and "192.0.2.0/24" in r.stdout, r.stdout + r.stderr
+
+
+def test_webserver_traefik_static_config_is_read_inside_its_root(tmp_path):
+    croot, host = _container(tmp_path)
+    (croot / "etc/traefik").mkdir(parents=True)
+    (croot / "etc/traefik/dyn.yml").write_text(
+        "entryPoints:\n  web:\n    forwardedHeaders:\n      trustedIPs:\n        - 10.1.0.0/16\n")
+    secret = host / "traefik.yml"
+    secret.write_text("entryPoints:\n  web:\n    forwardedHeaders:\n      trustedIPs:\n        - 198.51.100.9/32\n")
+    (croot / "etc/traefik/traefik.yml").symlink_to(str(secret))
+    fake = _proc(tmp_path, root=str(croot), comm="traefik\n", cgroup=f"0::/kubepods/pod1/{'b' * 64}\n",
+                 cmdline=b"traefik\0--configfile=/etc/traefik/dyn.yml\0")
+    rootio = _rootio(tmp_path, "webserver-setup.sh")
+    code = _web_code(fake, rootio, "cesc", "realip_item", "words", "pod_of", "label_containers",
+                     "collect_realip_traefik")
+    code += "collect_realip_traefik\n"
+    r = subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "KERVAX_ROOTIO_PROC": str(fake)})
+    assert "198.51.100.9" not in r.stdout, r.stdout
+    assert "10.1.0.0/16" in r.stdout, r.stdout + r.stderr
+
+
+def test_rootio_is_the_same_in_both_helpers():
+    a = _heredoc(_src("workers-setup.sh"), "ROOTIO_EOF")
+    assert a and a == _heredoc(_src("webserver-setup.sh"), "ROOTIO_EOF")

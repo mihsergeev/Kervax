@@ -45,9 +45,19 @@
 #
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
+#
+# 0.8: the config of a supervisord and the files it includes were read, and its control socket
+# reached, through /proc/PID/root by the host's path walk: an absolute symlink or ".." in a
+# container led root to a file or a socket of the host (another supervisord's, with the
+# container's credentials sent to it). They are opened inside the process' own root now, by
+# kervax-workers-rootio.py: one component at a time with O_NOFOLLOW, a symlink resolved against
+# that root (RESOLVE_IN_ROOT). Without python3 only daemons of the host are read. A daemon counts
+# as one of the host only in the mount namespace of PID 1 (a user's own namespace has the host's
+# root too, with his files mounted over it), is entered without -m, and root never runs in a mount
+# namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -59,6 +69,169 @@ if [ "$(id -u)" != 0 ]; then echo "Root required." >&2; exit 1; fi
 
 # The parent /var/lib/kervax is set to 0755 EXPLICITLY (under umask 077 the unprivileged agent could not enter).
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" "$STATE_DIR/versions" "$STATE_DIR/report.d"
+
+# Files and sockets of a process as the process itself sees them (0.8), for the helper below
+cat > "$HELPER_DIR/kervax-workers-rootio.py.new" <<'ROOTIO_EOF'
+"""Files and sockets of a process as the process itself sees them, read by root of the host.
+
+Through /proc/PID/root an absolute symlink and ".." in a container are resolved by the kernel from
+the root of the host: a container's /etc/nginx/conf.d/x.conf -> /etc/shadow led root to the host's
+file. Here every component is opened relative to an already opened directory with O_NOFOLLOW, a
+symlink is read and resolved against the process' own root, and ".." never goes above it: what
+openat2(RESOLVE_IN_ROOT) does. Nothing of the process is run. Usage:
+  cat PID CAP PATH...       each regular file (the last component may be a pattern), CAP bytes of it
+  sock PID PATH CMD...      runs CMD with @SOCK@ replaced by /proc/self/fd/N of the socket
+"""
+import fcntl
+import fnmatch
+import os
+import stat
+import sys
+
+PROC = os.environ.get("KERVAX_ROOTIO_PROC", "/proc")
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+OPATH = getattr(os, "O_PATH", 0)
+WILD = set("*?[")
+if not NOFOLLOW or not DIRECTORY or not OPATH:
+    raise SystemExit(1)
+
+
+def root_fd(pid):
+    if not pid.isdigit():
+        raise ValueError("bad pid")
+    procfd = os.open(PROC, os.O_RDONLY | DIRECTORY | CLOEXEC)
+    try:
+        pidfd = os.open(pid, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=procfd)
+    finally:
+        os.close(procfd)
+    try:
+        # the magic link of the pinned PID directory: a process that is gone makes this fail
+        return os.open("root", os.O_RDONLY | DIRECTORY | CLOEXEC, dir_fd=pidfd)
+    finally:
+        os.close(pidfd)
+
+
+def parts(path):
+    return [x for x in path.split("/") if x]
+
+
+def resolve(root, path, kind):
+    """An fd of path inside root: kind "dir", "file" (a regular one) or "sock" (O_PATH)."""
+    stack = [os.dup(root)]
+    todo = parts(path)[::-1]
+    links = 0
+    try:
+        while todo:
+            name = todo.pop()
+            if name == ".":
+                continue
+            if name == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                continue
+            st = os.stat(name, dir_fd=stack[-1], follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                links += 1
+                if links > 40:
+                    raise ValueError("too many symlinks")
+                target = os.readlink(name, dir_fd=stack[-1])
+                if target.startswith("/"):
+                    while len(stack) > 1:
+                        os.close(stack.pop())
+                todo.extend(parts(target)[::-1])
+                continue
+            if todo or kind == "dir":
+                stack.append(os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=stack[-1]))
+                continue
+            if kind == "sock":
+                fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
+                ok = stat.S_ISSOCK(os.fstat(fd).st_mode)
+            else:
+                fd = os.open(name, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=stack[-1])
+                ok = stat.S_ISREG(os.fstat(fd).st_mode)
+            if not ok:
+                os.close(fd)
+                raise ValueError("not a " + kind)
+            return fd
+        if kind != "dir":
+            raise ValueError("not a " + kind)
+        return os.dup(stack[-1])
+    finally:
+        for fd in stack:
+            os.close(fd)
+
+
+def expand(root, path):
+    """A pattern in the last component, like the shell: no dot files unless asked for."""
+    ps = parts(path)
+    if not ps or not WILD & set(ps[-1]):
+        return [path]
+    if any(WILD & set(x) for x in ps[:-1]):
+        return []
+    try:
+        dfd = resolve(root, "/" + "/".join(ps[:-1]), "dir")
+    except (OSError, ValueError):
+        return []
+    try:
+        names = sorted(n for n in os.listdir(dfd)
+                       if fnmatch.fnmatchcase(n, ps[-1]) and (ps[-1].startswith(".") or not n.startswith(".")))
+    finally:
+        os.close(dfd)
+    return ["/" + "/".join(ps[:-1] + [n]) for n in names[:256]]
+
+
+def cat(pid, cap, paths):
+    root = root_fd(pid)
+    done = 0
+    try:
+        for path in paths:
+            for one in expand(root, path):
+                try:
+                    fd = resolve(root, one, "file")
+                except (OSError, ValueError):
+                    continue
+                try:
+                    left = cap
+                    while left > 0:
+                        chunk = os.read(fd, min(65536, left))
+                        if not chunk:
+                            break
+                        os.write(1, chunk)
+                        left -= len(chunk)
+                    os.write(1, b"\n")
+                    done += 1
+                finally:
+                    os.close(fd)
+    finally:
+        os.close(root)
+    return 0 if done else 1
+
+
+def sock(pid, path, argv):
+    root = root_fd(pid)
+    try:
+        fd = resolve(root, path, "sock")
+    finally:
+        os.close(root)
+    # inherited by the command; fcntl, not os.set_inheritable: older Pythons fail it on O_PATH
+    fcntl.fcntl(fd, fcntl.F_SETFD, 0)
+    argv = ["/proc/self/fd/%d" % fd if a == "@SOCK@" else a for a in argv]
+    os.execvp(argv[0], argv)
+
+
+try:
+    if sys.argv[1] == "cat":
+        sys.exit(cat(sys.argv[2], int(sys.argv[3]), sys.argv[4:]))
+    elif sys.argv[1] == "sock" and len(sys.argv) > 4:
+        sock(sys.argv[2], sys.argv[3], sys.argv[4:])
+    raise ValueError("usage")
+except (OSError, ValueError, IndexError):
+    sys.exit(1)
+ROOTIO_EOF
+chmod 0644 "$HELPER_DIR/kervax-workers-rootio.py.new" && mv -f "$HELPER_DIR/kervax-workers-rootio.py.new" "$HELPER_DIR/kervax-workers-rootio.py"
+chown root:root "$HELPER_DIR/kervax-workers-rootio.py"
 
 # Written next to the old one and swapped in with mv: bash reads a running script as it goes,
 # and rewriting it in place would make a run in progress continue from the same byte offset.
@@ -93,6 +266,10 @@ if [ -z "$DAEMONS" ]; then
 fi
 TMPD=$(mktemp -d /tmp/kervax-workers.XXXXXX) || exit 0
 trap 'rm -rf "$TMPD"' EXIT
+ROOTIO=/lib65/kervax/kervax-workers-rootio.py
+ROOTIO_PY=$(command -v python3 2>/dev/null || true)
+[ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
+[ -f "$ROOTIO" ] || ROOTIO_PY=""
 
 declare -A DNAME
 if command -v docker >/dev/null 2>&1; then
@@ -131,7 +308,14 @@ in_root() { [ -e "/proc/$1/root$2" ]; }  # pid path
 # the file is root's too (it and every directory above it, none writable by anybody else). Anything
 # else runs as the process' own user, root of a container as nobody, and a container is entered
 # with its PID namespace as well.
-on_host() { [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; }
+# On the host means in the mount namespace of PID 1 with its root: the same root alone is what a
+# user's own namespace (unshare -Urm) has too, with his files mounted over the host's. A daemon of
+# the host is entered without -m, and root never runs in a mount namespace that is not the host's.
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+on_host() {
+  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+    && [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]
+}
 roots() { # path -> 0 if root's and nobody else can change it
   local f m
   f=$(readlink -f "$1" 2>/dev/null) && [ -e "$f" ] || return 1
@@ -148,28 +332,42 @@ ns_as() { # pid binary (as seen inside) -> nsenter options
   read -r u g < <(ids_of "$1") && [ -n "$u" ] || return 1
   if on_host "$1"; then
     [ "$u" = 0 ] && ! roots "$2" && { u=65534; g=65534; }
-    printf -- '-m -n -S %s -G %s' "$u" "$g"
+    printf -- '-n -S %s -G %s' "$u" "$g"
   else
     [ "$u" = 0 ] && { u=65534; g=65534; }
     printf -- '-m -n -p -S %s -G %s' "$u" "$g"
   fi
 }
 
-# supervisord is asked by the host's own curl over its XML-RPC socket: a unix socket through
-# /proc/PID/root, an inet one inside its network namespace only. Nothing of the daemon's runs.
-# The credentials go to curl on stdin, not on its command line.
+# supervisord is asked by the host's own curl over its XML-RPC socket: a unix socket opened inside
+# the daemon's root (by the rootio sock), an inet one inside its network namespace only. Nothing of the
+# daemon's runs. The credentials go to curl on stdin, not on its command line.
 curl -q --help all 2>/dev/null | grep -q -- --unix-socket && CURL_UNIX=1 || CURL_UNIX=0
+# Files of a daemon as it sees them: inside its own root, never by the host's path walk through
+# /proc/PID/root (an absolute symlink or ".." there leads to the host). The first 256 KB of each
+# regular file, a pattern in the last component expanded. Without python3 only a daemon of the host
+root_cat() { # pid path-or-pattern...
+  local p=$1 g f
+  shift
+  if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 262144 "$@" 2>/dev/null; return; fi
+  on_host "$p" || return 1
+  for g in "$@"; do
+    for f in $g; do [ -f "$f" ] && { head -c 262144 "$f" 2>/dev/null; echo; }; done
+  done
+}
 sup_ini() { # pid conf -> "url user password" (tab separated) to try, and "norpc" if it has no socket at all
-  local p=$1 conf=$2 here f pat pats=()
+  local p=$1 conf=$2 here pat pats=()
   here=${conf%/*}; here=${here:-/}
+  # not read (not there, not a regular file, or a container's without python3): said so
+  root_cat "$p" "$conf" > "$TMPD/main" || { echo noconf; return 0; }
   # [include] files: a socket may be set in an included file
   read -r -a pats < <(awk '/^[ \t]*\[/ { s = $0; next } s ~ /^[ \t]*\[include\]/ && /^[ \t]*files[ \t]*[=:]/ { sub(/^[^=:]*[=:]/, ""); sub(/[ \t]+;.*$/, ""); print; exit }' \
-                      "/proc/$p/root$conf" 2>/dev/null)
+                      "$TMPD/main" 2>/dev/null)
   {
-    head -c 262144 "/proc/$p/root$conf" 2>/dev/null; echo
+    cat "$TMPD/main"
     for pat in ${pats[@]+"${pats[@]:0:5}"}; do
       case "$pat" in /*) ;; *) pat="$here/$pat" ;; esac
-      for f in "/proc/$p/root"$pat; do [ -f "$f" ] && { head -c 262144 "$f" 2>/dev/null; echo; }; done
+      root_cat "$p" "$pat"
     done
   } > "$TMPD/conf"
   tr '\0' '\n' < "/proc/$p/environ" > "$TMPD/env" 2>/dev/null
@@ -192,15 +390,22 @@ sup_ini() { # pid conf -> "url user password" (tab separated) to try, and "norpc
       if (!has["unix_http_server"] && !has["inet_http_server"] && !has["include"]) print "norpc" }' "$TMPD/conf"
 }
 sup_call() { # pid url user password body -> the reply in $TMPD/x; 0 - answered, 1 - refused (auth), 2 - no answer
-  local p=$1 url=$2 user=$3 pw=$4 body=$5 auth="" code sock
+  local p=$1 url=$2 user=$3 pw=$4 body=$5 auth="" code
   cq() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
   [ -n "$user" ] && auth="user = \"$(cq "$user"):$(cq "$pw")\""
   : > "$TMPD/x"
   case "$url" in
     unix://*)
-      sock="/proc/$p/root${url#unix://}"
-      [ "$CURL_UNIX" = 1 ] && [ -S "$sock" ] || return 2
-      code=$(printf '%s\n' "$auth" | curl -q -s -m 5 -K - --noproxy '*' -o "$TMPD/x" -w '%{http_code}' --unix-socket "$sock" \
+      # the socket opened inside the daemon's root: through /proc/PID/root a symlink to an absolute
+      # path reached a socket of the host, and the container's credentials went there
+      [ "$CURL_UNIX" = 1 ] || return 2
+      if [ -n "$ROOTIO_PY" ]; then
+        set -- "$ROOTIO_PY" -I "$ROOTIO" sock "$p" "${url#unix://}" curl -q --unix-socket @SOCK@
+      else
+        on_host "$p" && [ -S "${url#unix://}" ] || return 2
+        set -- curl -q --unix-socket "${url#unix://}"
+      fi
+      code=$(printf '%s\n' "$auth" | "$@" -s -m 5 -K - --noproxy '*' -o "$TMPD/x" -w '%{http_code}' \
              -H 'Content-Type: text/xml' --data-binary "$body" http://localhost/RPC2 2>/dev/null) ;;
     http://*)
       code=$(printf '%s\n' "$auth" | nsenter -t "$p" -n -- curl -q -s -m 5 -K - --noproxy '*' -o "$TMPD/x" -w '%{http_code}' \
@@ -250,6 +455,7 @@ uint_or_empty() { [ -n "${1:-}" ] && uint "$1"; }
 sup_ask() { # pid conf -> rows like SUP_PY prints, from the host
   local p=$1 conf=$2 url user pw r why=down norpc="" ok="" tag full st start now pid ex desc line m t0=$SECONDS nlog=0
   while IFS=$'\t' read -r url user pw; do
+    [ "$url" = noconf ] && { why=noconf; continue; }
     [ "$url" = norpc ] && { norpc=1; continue; }
     sup_call "$p" "$url" "$user" "$pw" "$SUP_ALL"; r=$?
     [ $r = 1 ] && why=auth

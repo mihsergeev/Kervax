@@ -75,11 +75,22 @@
 # 0.7: psql runs with HOME=/nonexistent, not /tmp: libpq reads ~/.pgpass and ~/.postgresql/* (the
 # service file, client certificates), and any local user could put them in a shared /tmp.
 #
+# 0.9: a process counted as one of the host when its root was the host's; its mount namespace was
+# not compared. A local user's own namespace (unshare -Urm) with his file bind-mounted over
+# /usr/bin/env or the client, and a process named mysqld in it, got that file run by the helper as
+# root. A process is the host's now only in the mount namespace of PID 1; its client runs without
+# entering any mount namespace, and root never runs in a mount namespace of somebody else (a host
+# service with one of its own, MariaDB under ProtectSystem, is asked as its own user: its system
+# account over the socket). The database password went in the arguments of timeout, nsenter and
+# env, seen by anybody in ps; it goes on stdin now, like the Redis one. mysql runs with
+# --local-infile=0: a server cannot ask it for a local file. The server's system user is read from
+# its /etc/passwd inside, not through /proc/PID/root.
+#
 # Only queue names, numbers, job class names and the first line of the last error leave the node:
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -204,7 +215,15 @@ where_of() { # pid id spec -> "container X" | "pod ns/name" | "host"
 # root's (it and every directory above it, none writable by anybody else). Anything else runs as
 # the process' own user, root of a container as nobody, and a container is entered with its PID
 # namespace as well.
-on_host() { [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; }
+# On the host means in the mount namespace of PID 1 with its root: the same root alone is what a
+# user's own namespace (unshare -Urm) has too, with his files mounted over the host's. A process
+# of the host is entered without -m (its files are the helper's own), and root never runs in a
+# mount namespace that is not the host's.
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+on_host() {
+  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+    && [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]
+}
 roots() { # path -> 0 if root's and nobody else can change it
   local f m
   f=$(readlink -f "$1" 2>/dev/null) && [ -e "$f" ] || return 1
@@ -222,7 +241,7 @@ ns_as() { # pid binary [root] -> nsenter options; with "root" a binary of the ho
   if on_host "$1"; then
     if roots "$2"; then [ "${3:-}" = root ] && { u=0; g=0; }
     elif [ "$u" = 0 ]; then u=65534; g=65534; fi
-    printf -- '-m -n -S %s -G %s' "$u" "$g"
+    printf -- '-n -S %s -G %s' "$u" "$g"
   else
     [ "$u" = 0 ] && { u=65534; g=65534; }
     printf -- '-m -n -p -S %s -G %s' "$u" "$g"
@@ -583,34 +602,47 @@ socks_of() { # pid -> "T <port>" and "U <path>" of its listening sockets
       print "T " port }' "/proc/$p/net/tcp" "/proc/$p/net/tcp6" "/proc/$p/net/unix" 2>/dev/null | sort -u
 }
 uid_of() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$1/status" 2>/dev/null; }
+own_user() { # pid -> the name of the server's system user (not root), from its own /etc/passwd read inside
+  local u
+  u=$(uid_of "$1" Uid)
+  [ -n "$u" ] && [ "$u" != 0 ] || return 0
+  in_read "$1" /etc/passwd | awk -F: -v u="$u" '$3 == u { print $1; exit }'
+}
 
 # The instance's own client inside its mount and network namespaces; M_* is the way in: client,
 # host (a socket directory or path, or an address), port, user, the container variable with the
 # password, MySQL's defaults file. psql runs as the server's own user: peer authentication on the
-# socket lets exactly that user in. The password goes in the environment, never on a command line.
+# socket lets exactly that user in. The password is never on a command line: the arguments of
+# timeout, nsenter and env are seen in ps by anybody. It goes on stdin, the first line, to a shell
+# inside that puts it in the client's environment (as REDISCLI_AUTH goes to redis-cli); mysql reads
+# its statements from the rest of stdin.
 pgrun() { # db sql
   local pw="" o
   [ -n "$M_PW" ] && pw=$(secret_of "$P" "$SPEC" "$M_PW")
   o=$(ns_as "$P" "$M_CLI") || return 1
   # shellcheck disable=SC2086
-  timeout -k 2 "$DB_TO" nsenter -t "$P" $o -- /usr/bin/env -i \
-    PATH="$IPATH" HOME=/nonexistent PGPASSWORD="$pw" PGCONNECT_TIMEOUT=5 PGAPPNAME=kervax-queues \
+  printf '%s\n' "$pw" | timeout -k 2 "$DB_TO" nsenter -t "$P" $o -- /usr/bin/env -i \
+    PATH="$IPATH" HOME=/nonexistent PGCONNECT_TIMEOUT=5 PGAPPNAME=kervax-queues \
     PGOPTIONS="-c statement_timeout=5000 -c lock_timeout=2000 -c default_transaction_read_only=on" \
+    /bin/sh -c 'IFS= read -r PGPASSWORD; [ -n "$PGPASSWORD" ] && export PGPASSWORD; exec "$@"' sh \
     "$M_CLI" -X -A -t -q -F "$TAB" -v ON_ERROR_STOP=1 -h "$M_HOST" -p "$M_PORT" -U "$M_USER" -d "$1" -c "$2" 2>"$TMPD/dberr"
 }
 myrun() { # sql
-  local pw="" o envs=(PATH="$IPATH" HOME=/root) args=()
+  local pw="" o args=()
   [ -n "$M_PW" ] && pw=$(secret_of "$P" "$SPEC" "$M_PW")
-  [ -n "$pw" ] && envs+=(MYSQL_PWD="$pw")
   [ -n "$M_DEF" ] && args+=(--defaults-file="$M_DEF")  # has to be the first option
-  args+=(-N -B -r --force --connect-timeout=5)
+  # --local-infile=0: the server (or whatever listens on its socket) cannot ask the client for a file
+  args+=(-N -B -r --force --connect-timeout=5 --local-infile=0)
   [ -n "$M_USER" ] && args+=(-u "$M_USER")
   case "$M_HOST" in /*) args+=(-S "$M_HOST") ;; ?*) args+=(-h "$M_HOST" -P "$M_PORT") ;; esac
   # on stdin: with -e the client stops at the first error even with --force
   # a client of the host that is root's runs as root (debian.cnf is root's), the rest as ns_as says
   o=$(ns_as "$P" "$M_CLI" root) || return 1
   # shellcheck disable=SC2086
-  printf '%s %s;\n' "$MY_PRE" "$1" | timeout -k 2 "$DB_TO" nsenter -t "$P" $o -- /usr/bin/env -i "${envs[@]}" "$M_CLI" "${args[@]}" 2>"$TMPD/dberr"
+  { printf '%s\n' "$pw"; printf '%s %s;\n' "$MY_PRE" "$1"; } | timeout -k 2 "$DB_TO" nsenter -t "$P" $o -- \
+    /usr/bin/env -i PATH="$IPATH" HOME=/root \
+    /bin/sh -c 'IFS= read -r MYSQL_PWD; [ -n "$MYSQL_PWD" ] && export MYSQL_PWD; exec "$@"' sh \
+    "$M_CLI" "${args[@]}" 2>"$TMPD/dberr"
 }
 dbrun() { if [ "$ENG" = pg ]; then pgrun "$@"; else shift; myrun "$@"; fi; }  # db sql
 login_err() { grep -qiE 'authentication|password|access denied|pg_hba|role .* does not exist|not permitted' "$TMPD/dberr" 2>/dev/null; }
@@ -625,8 +657,7 @@ pg_login() {
     M_HOST=$HOST M_PORT=$PORT
     # the image's superuser, postgres, and the server's own system user: peer authentication maps
     # it to the role of the same name (GitLab: gitlab-psql)
-    for u in $(spec_env "$SPEC" POSTGRES_USER) postgres \
-             $(awk -F: -v u="$(uid_of "$P" Uid)" '$3 == u && $1 != "postgres" { print $1; exit }' "/proc/$P/root/etc/passwd" 2>/dev/null); do
+    for u in $(spec_env "$SPEC" POSTGRES_USER) postgres $(own_user "$P" | grep -vx postgres); do
       for d in postgres template1 $(spec_env "$SPEC" POSTGRES_DB); do
         M_USER=$u M_DB=$d
         [ "$(pgrun "$d" "select 1" | head -1)" = 1 ] && return 0
@@ -663,10 +694,12 @@ my_login() {
     login_err && refused=1
   done
   M_DEF=""
+  # last the server's own system user on the socket: MariaDB 10.4+ lets mysql@localhost in by
+  # unix_socket, and a host MariaDB under ProtectSystem (a mount namespace of its own) is asked so
   for pair in root:MYSQL_ROOT_PASSWORD root:MARIADB_ROOT_PASSWORD MYSQL_USER:MYSQL_PASSWORD MARIADB_USER:MARIADB_PASSWORD \
-              MARIADB_USER:MYSQL_PASSWORD root:; do
+              MARIADB_USER:MYSQL_PASSWORD root: own:; do
     u=${pair%%:*} pv=${pair#*:}
-    case "$u" in [A-Z]*) u=$(spec_env "$SPEC" "$u") ;; esac
+    case "$u" in [A-Z]*) u=$(spec_env "$SPEC" "$u") ;; own) u=$(own_user "$P") ;; esac
     [ -n "$u" ] || continue
     [ -z "$pv" ] || [ -n "$(secret_of "$P" "$SPEC" "$pv")" ] || continue
     M_USER=$u M_PW=$pv
