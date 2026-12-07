@@ -623,7 +623,7 @@ def test_workers_without_python_asks_a_container_supervisord_inside_it(tmp_path,
 
 # ---- dbstat-setup: config.json пода ----
 
-@pytest.mark.parametrize("runtime", ["containerd", "crio"])
+@pytest.mark.parametrize("runtime", ["containerd", "crio", "podman"])
 def test_dbstat_pod_spec_only_for_a_process_of_that_container(tmp_path, runtime):
     # 0.21 брал config.json по id из имени cgroup: процесс пользователя в cgroup docker-<id>.scope
     # (systemd-run --user --scope) получал окружение пода с паролями
@@ -634,6 +634,10 @@ def test_dbstat_pod_spec_only_for_a_process_of_that_container(tmp_path, runtime)
     else:
         bundle = tmp_path / "run/containers/storage/overlay-containers" / cid / "userdata"
         pidf = "pidfile"
+    piddir = bundle
+    if runtime == "podman":   # config.json у podman - в /var/lib, pidfile - в /run
+        bundle = tmp_path / "var/lib/containers/storage/overlay-containers" / cid / "userdata"
+        piddir.mkdir(parents=True)
     bundle.mkdir(parents=True)
     (bundle / "config.json").write_text('{"process":{"env":["POSTGRES_PASSWORD=synthetic"]}}')
     body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
@@ -645,10 +649,11 @@ def test_dbstat_pod_spec_only_for_a_process_of_that_container(tmp_path, runtime)
         (fake / "77/ns").mkdir(parents=True)
         (fake / "77/ns/mnt").symlink_to(OWN_NS)
         if pid:
-            (bundle / pidf).write_text("77\n")
-        elif (bundle / pidf).exists():
-            (bundle / pidf).unlink()
-        code = "set -u\n" + _defs(body, "pod_cfg").replace("/proc/", f"{fake}/").replace(" /run/", f" {tmp_path}/run/")
+            (piddir / pidf).write_text("77\n")
+        elif (piddir / pidf).exists():
+            (piddir / pidf).unlink()
+        code = "set -u\n" + (_defs(body, "pod_cfg").replace("/proc/", f"{fake}/").replace(" /run/", f" {tmp_path}/run/")
+                             .replace(" /var/lib/", f" {tmp_path}/var/lib/"))
         r = subprocess.run([BASH, "-c", code + f"\npod_cfg {PID}\n"], capture_output=True, text=True, timeout=30)
         out[name] = r.stdout.strip()
     assert out["same"] == str(bundle / "config.json"), out

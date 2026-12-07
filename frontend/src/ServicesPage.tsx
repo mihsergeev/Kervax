@@ -2316,7 +2316,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                 </div>
                 {(s.workers_skipped ?? []).length > 0 && (
                   <div className="muted small">
-                    {t('Не видны программы этих демонов: {list}.', { list: (s.workers_skipped ?? []).map((x) => `${x.where} - ${x.why}`).join('; ') })}
+                    {t('Не видны программы этих демонов: {list}.', { list: (s.workers_skipped ?? []).map((x) => `${x.where} - ${t(x.why)}`).join('; ') })}
                   </div>
                 )}
                 {wProbN > 0 && wDaemons.length > 1 && (

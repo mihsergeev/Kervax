@@ -188,9 +188,12 @@ pod_cfg() { # pid
   for f in /run/containerd/io.containerd.runtime.v2.task/*/"$id"/config.json \
            /run/*/containerd/io.containerd.runtime.v2.task/*/"$id"/config.json \
            /run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"$id"/config.json \
-           /run/containers/storage/overlay-containers/"$id"/userdata/config.json; do
+           /run/containers/storage/overlay-containers/"$id"/userdata/config.json \
+           /var/lib/containers/storage/overlay-containers/"$id"/userdata/config.json; do
     [ -r "$f" ] || continue
-    i=$(cat "${f%/*}/init.pid" 2>/dev/null || cat "${f%/*}/pidfile" 2>/dev/null)
+    # podman keeps config.json under /var/lib and its pidfile under /run
+    i=$(cat "${f%/*}/init.pid" 2>/dev/null || cat "${f%/*}/pidfile" 2>/dev/null \
+        || cat /run/containers/storage/overlay-containers/"$id"/userdata/pidfile 2>/dev/null)
     i=$(printf '%s' "$i" | head -c 16 | tr -cd '0-9')
     m=$(readlink "/proc/${i:-0}/ns/mnt" 2>/dev/null) || return 0
     [ -n "$i" ] && [ "$m" = "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" ] || return 0
