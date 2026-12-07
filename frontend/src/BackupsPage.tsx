@@ -51,7 +51,7 @@ import { shq } from './shell'
 import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_STORAGE, backupStorageGuard, safeBackupDataDir } from './backupStorageCommand'
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
-import { usePoll } from './poll'
+import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { useI18n, currentLang, tr } from './i18n'
 import { toastError } from './toast'
@@ -3339,6 +3339,8 @@ function SetupProblemRow({ server: s, canAct, onRedo, onChanged, focus }: {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const rowRef = useFocusRow(focus)
+  // окно закрыли - ожидание снятия настройки прекращается
+  const closed = useUnmountSignal()
   const st = s.backup_state
   const helper = s.last_report?.setup_versions?.['backup-setup']
   const can = verAtLeast(s.agent_version, DEPROV_AGENT) && verAtLeast(helper != null ? String(helper) : '', DEPROV_HELPER)
@@ -3346,20 +3348,18 @@ function SetupProblemRow({ server: s, canAct, onRedo, onChanged, focus }: {
     if (!window.confirm(t('Снять с {name} то, что успела поставить настройка бэкапа (юниты, env с паролем, скрипт, restic панели)? Репозиторий на бэкап-сервере останется.', { name: s.name }))) return
     setBusy(true)
     setErr(null)
+    const signal = closed()
     try {
       const c = await backupCommand(s.id, { action: 'deprovision' })
-      let last = c
       // агент за ретранслятором или DPI забирает команду не сразу - ждем до полутора минут
-      for (let i = 0; i < 60 && last.status !== 'done' && last.status !== 'error'; i++) {
-        await new Promise((r) => setTimeout(r, 1500))
-        last = await backupCommandStatus(s.id, c.id)
-      }
+      const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), 60, signal, 1500)
       if (cmdState(last) !== 'ok') setErr(cmdState(last) === 'wait' ? cmdWaitText() : last.result || t('не удалось'))
       onChanged()
     } catch (e) {
+      if (isAbort(e, signal)) return
       setErr(e instanceof Error ? e.message : t('ошибка'))
     } finally {
-      setBusy(false)
+      if (!signal.aborted) setBusy(false)
     }
   }
   return (

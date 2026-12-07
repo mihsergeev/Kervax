@@ -9,6 +9,7 @@ import {
 } from './api'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
+import { isAbort, useUnmountSignal, waitCommand } from './poll'
 import { useAuth } from './auth'
 import { toastError } from './toast'
 import { CountryFlag } from './CountryFlag'
@@ -30,15 +31,11 @@ const MODES: { m: 'on' | 'watch' | 'off'; l: string }[] = [
 const END: Record<string, string> = { expired: 'истек', unban: 'снят вручную', gone: 'снят на ноде' }
 
 // команда в спул helper'а: ждем ответа агента (обычно секунды)
-async function runCmd(serverId: number, op: 'on' | 'watch' | 'off' | 'unban', ip = ''): Promise<string> {
+// signal - закрыли карточку: ожидание прекращается, обещание отклоняется с AbortError
+async function runCmd(serverId: number, op: 'on' | 'watch' | 'off' | 'unban', ip: string, signal: AbortSignal): Promise<string> {
   const c = await autobanCommand(serverId, op, ip)
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 1500))
-    const st = await backupCommandStatus(serverId, c.id)
-    if (st.status === 'done') return ''
-    if (st.status === 'error') return st.result || 'error'
-  }
-  return ''
+  const st = await waitCommand(c, () => backupCommandStatus(serverId, c.id), 60, signal, 1500)
+  return st.status === 'error' ? st.result || 'error' : ''
 }
 
 export function AutobanSection({ server: s, onUnauthorized }: { server: Server; onUnauthorized: () => void }) {
@@ -48,6 +45,8 @@ export function AutobanSection({ server: s, onUnauthorized }: { server: Server; 
   const [busy, setBusy] = useState('')
   const [hist, setHist] = useState(false)
   const [cfgOpen, setCfgOpen] = useState(false)
+  // закрыли карточку - ожидание ответа helper'а прекращается
+  const closed = useUnmountSignal()
   const load = useCallback(() => {
     serverAutoban(s.id)
       .then(setD)
@@ -66,14 +65,16 @@ export function AutobanSection({ server: s, onUnauthorized }: { server: Server; 
   const can = isAdmin && !!v?.agent_ok
   const act = async (op: 'on' | 'watch' | 'off' | 'unban', ip = '') => {
     setBusy(op + ip)
+    const signal = closed()
     try {
-      const err = await runCmd(s.id, op, ip)
+      const err = await runCmd(s.id, op, ip, signal)
       if (err) toastError(new Error(err))
       load()
     } catch (e) {
+      if (isAbort(e, signal)) return
       toastError(e)
     } finally {
-      setBusy('')
+      if (!signal.aborted) setBusy('')
     }
   }
   const head = !v ? t('helper не присылает отчет больше 15 минут: баны на ноде держатся, но панель их не видит')

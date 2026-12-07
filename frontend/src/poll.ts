@@ -223,5 +223,19 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+// Сигнал ухода компонента с экрана (закрыли карточку): ожидание команды агенту на нем перестает
+// опрашивать панель и не пишет итог в закрытое окно. Пока компонент на экране, сигнал не оборван.
+// Эффект, а не ref на весь срок: в dev StrictMode компонент монтируется дважды, и каждый раз нужен
+// живой сигнал
+export function useUnmountSignal(): () => AbortSignal {
+  const ac = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const c = new AbortController()
+    ac.current = c
+    return () => c.abort(new DOMException('Closed', 'AbortError'))
+  }, [])
+  return useCallback(() => ac.current?.signal ?? new AbortController().signal, [])
+}
+
 export const isAbort = (e: unknown, signal?: AbortSignal): boolean =>
   !!signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')

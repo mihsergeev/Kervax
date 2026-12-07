@@ -83,7 +83,7 @@ import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
 import { currentLang, useI18n } from './i18n'
 import { useEscape } from './useEscape'
-import { browserEnv, metricsEvery, startTicker, usePoll } from './poll'
+import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { ServerDeleteDialog } from './ServerDeleteDialog'
 import { toastError } from './toast'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -2574,6 +2574,8 @@ function DiskAnalyze({ server: s, mount, forecast, onChanged }: {
   // отчете разбора его запустили
   const duTs = diskUsage(s.last_report)?.ts
   const [sentAt, setSentAt] = useState<number | undefined>(undefined)
+  // закрыли карточку - ожидание команды прекращается
+  const closed = useUnmountSignal()
   if (isViewer) return null
   if (!s.disk_analyze) {
     return forecast ? (
@@ -2584,23 +2586,21 @@ function DiskAnalyze({ server: s, mount, forecast, onChanged }: {
   }
   const go = async () => {
     setSt('busy')
+    const signal = closed()
     try {
       const c = await backupCommand(s.id, { action: 'disk_fix', mode: 'run', fix: 'analyze', mount })
-      let last = c
-      for (let i = 0; i < 90 && last.status !== 'done' && last.status !== 'error'; i++) {
-        await new Promise((res) => setTimeout(res, 1000))
-        last = await backupCommandStatus(s.id, c.id)
-      }
+      const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), 90, signal, 1000)
       if (last.status === 'done' && last.ok) {
         setSt('sent')
         setSentAt(duTs)
         // du по большому разделу идет минуты, а отчет агент шлет раз в несколько десятков секунд
-        window.setTimeout(onChanged, 45_000)
-        window.setTimeout(onChanged, 150_000)
+        window.setTimeout(() => { if (!signal.aborted) onChanged() }, 45_000)
+        window.setTimeout(() => { if (!signal.aborted) onChanged() }, 150_000)
       } else {
         setSt(last.result || (last.status === 'error' ? t('не удалось') : t('нода не ответила вовремя')))
       }
     } catch (e) {
+      if (isAbort(e, signal)) return
       setSt(e instanceof Error ? e.message : t('не удалось'))
     }
   }
@@ -2693,6 +2693,8 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
   const [open, setOpen] = useState<string | null>(null)
   const [more, setMore] = useState<Record<string, boolean>>({})
   const [cmds, setCmds] = useState<string | null>(null)
+  // закрыли карточку - ожидание очистки (до 16 минут) прекращается
+  const closed = useUnmountSignal()
   const disks = r.disks ?? []
   if (!disks.length) return null
   const du = r.platform === 'windows' ? null : diskUsage(r)
@@ -2733,12 +2735,7 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       fix: it.id,
       container: it.id === 'container-log' ? it.name : undefined,
     })
-    let last = c
-    const t0 = Date.now()
-    while (last.status !== 'done' && last.status !== 'error' && Date.now() - t0 < maxMs) {
-      await new Promise((res) => setTimeout(res, 1000))
-      last = await backupCommandStatus(s.id, c.id)
-    }
+    const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), Math.ceil(maxMs / 1000), closed(), 1000)
     if (last.status === 'done' && last.ok) {
       try {
         return JSON.parse(last.result) as DuFixResult
@@ -2759,6 +2756,7 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
     try {
       set(key, { phase: 'confirm', data: await command(it, 'preview', 150_000) })
     } catch (e) {
+      if (isAbort(e, closed())) return
       set(key, { phase: 'error', msg: fixError(e) })
     }
   }
@@ -2769,6 +2767,7 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       // helper сразу пересчитывает место, новые цифры приедут со следующим отчетом агента
       window.setTimeout(onChanged, 20_000)
     } catch (e) {
+      if (isAbort(e, closed())) return
       set(key, { phase: 'error', msg: fixError(e) })
     }
   }
@@ -2781,6 +2780,7 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       try {
         freed += (await command(it, 'run', 16 * 60_000)).bytes
       } catch (e) {
+        if (isAbort(e, closed())) return
         errs.push(`${duShort(it, t).name}: ${fixError(e)}`)
       }
     }
@@ -4907,6 +4907,8 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
   const [picking, setPicking] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [jr, setJr] = useState<string | null>(null)
+  // закрыли карточку - ожидание перезапуска (до 7 минут) прекращается
+  const closed = useUnmountSignal()
   const r = s.last_report
   const ub = unitsBlock(r)
   if (!ub || !ub.units.length) return null
@@ -4935,16 +4937,12 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
         : t('Сбросить у {u} отметку "упал"? Сам юнит не запустится, алерт по нему закроется.', { u: unit })
     if (!window.confirm(q)) return
     setSt((cur) => ({ ...cur, [key]: { busy: true } }))
+    const signal = closed()
     try {
       let ok = false
       for (const one of units) {
         const c = await backupCommand(s.id, { action: 'unit_fix', mode, unit: one })
-        let last = c
-        const t0 = Date.now()
-        while (last.status !== 'done' && last.status !== 'error' && Date.now() - t0 < 7 * 60_000) {
-          await new Promise((res) => setTimeout(res, 1500))
-          last = await backupCommandStatus(s.id, c.id)
-        }
+        const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), 280, signal, 1500)
         let data: UnitFixResult | null = null
         try {
           data = JSON.parse(last.result || '')
@@ -4958,6 +4956,7 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
       }
       if (ok) window.setTimeout(onChanged, 5000)
     } catch (e) {
+      if (isAbort(e, signal)) return
       setSt((cur) => ({ ...cur, [key]: { ok: false, msg: e instanceof Error ? e.message : String(e) } }))
     }
   }

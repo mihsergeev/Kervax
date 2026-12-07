@@ -232,3 +232,32 @@ def test_clickable_chips_work_from_keyboard(name, code):
 
 def test_query_text_toggles_from_keyboard():
     assert src("ServicesPage.tsx").count("'aria-expanded': open === i, onKeyDown") == 3
+
+
+# --- ожидание команд агенту прекращается с закрытием карточки
+
+
+@pytest.mark.parametrize(("name", "comp"), [
+    ("ServersPage.tsx", "DiskAnalyze"),
+    ("ServersPage.tsx", "DiskSpaceCard"),
+    ("ServersPage.tsx", "FailedUnits"),
+    ("BackupsPage.tsx", "SetupProblemRow"),
+    ("AutobanSection.tsx", "AutobanSection"),
+])
+def test_command_wait_stops_when_card_closes(name, comp):
+    body = components(name)[comp]
+    assert "const closed = useUnmountSignal()" in body
+    # своих циклов опроса статуса больше нет: waitCommand с сигналом закрытия
+    assert "await new Promise((res) => setTimeout(res" not in body
+    assert "await new Promise((r) => setTimeout(r" not in body
+    assert "isAbort(e, " in body
+
+
+def test_autoban_command_wait_takes_signal():
+    run = components("AutobanSection.tsx")["runCmd"]
+    assert "waitCommand(c, () => backupCommandStatus(serverId, c.id), 60, signal, 1500)" in run
+
+
+def test_unmount_signal_is_fresh_per_mount():
+    hook = components("poll.ts")["useUnmountSignal"]
+    assert "const c = new AbortController()" in hook and "return () => c.abort(" in hook
