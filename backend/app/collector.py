@@ -11140,10 +11140,9 @@ async def collector_loop(
                 session_factory, datetime.now(timezone.utc)))
             # Прунинг двигает границу ретеншена медленно — незачем каждый тик гонять
             # DELETE по 3 большим таблицам. Раз в prune_interval_seconds (по умолч. час).
+            # Не уложилась в бюджет - остаток через retention_mod.PRUNE_CATCHUP_S, а не через час.
             now = datetime.now(timezone.utc)
-            if last_prune is None or (
-                now - last_prune
-            ).total_seconds() >= settings.prune_interval_seconds:
+            if retention_mod.prune_due(session_factory, last_prune, now, settings.prune_interval_seconds):
                 await stage("прунинг", _prune(session_factory, settings))
                 last_prune = now
             await stage("учёт непокрытого", _track_uncovered(

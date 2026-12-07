@@ -370,6 +370,33 @@ async def test_prune_commits_each_batch_and_resumes(client, auth_headers, monkey
     assert len(commits) >= 3  # остаток (по строке в двух таблицах) и прочие таблицы - отдельными транзакциями
 
 
+async def test_prune_backlog_reruns_before_the_hour(client, auth_headers, monkeypatch):
+    """Чистка не уложилась в бюджет - следующая через PRUNE_CATCHUP_S, а не через час: остаток
+    после снижения срока хранения по минуте в час разбирался сутками. Доделала - снова раз в час."""
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "backlog-node")
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=4000)
+    async with factory() as s:
+        s.add_all([ServerMetric(server_id=sid, ts=old + timedelta(minutes=i)) for i in range(5)])
+        await s.commit()
+    jobs = [("server_metrics", ServerMetric, ServerMetric.ts < now - timedelta(days=1), None)]
+    hour = 3600
+    soon = now + timedelta(seconds=retention.PRUNE_CATCHUP_S + 1)
+    assert retention.prune_due(factory, None, now, hour)
+    ticks = iter([0.0, 0.0])  # срок и одна пачка, дальше бюджет кончился
+    monkeypatch.setattr(retention, "_clock", lambda: next(ticks, 1e9))
+    _done, left = await retention.prune_batches(factory, jobs, batch=2)
+    assert left == ["server_metrics"]
+    assert not retention.prune_due(factory, now, now + timedelta(seconds=60), hour)
+    assert retention.prune_due(factory, now, soon, hour)
+    monkeypatch.setattr(retention, "_clock", lambda: 0.0)
+    _done, left = await retention.prune_batches(factory, jobs, batch=2)
+    assert left == [] and await _count(factory, ServerMetric) == 0
+    assert not retention.prune_due(factory, now, soon, hour)
+    assert retention.prune_due(factory, now, now + timedelta(seconds=hour), hour)
+
+
 async def test_prune_clears_web_lines_once(client, auth_headers):
     """Строки 5xx старше недели обнуляются один раз: уже пустые (JSON null из ORM или NULL)
     повторно не переписываются, свежие остаются."""

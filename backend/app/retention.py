@@ -10,6 +10,7 @@ TOAST). SQLite без dbstat знает только размер всей ба�
 from __future__ import annotations
 
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select, text, update
@@ -62,7 +63,20 @@ FIXED = [
 # Чистка (collector._prune): строк в одной транзакции и секунд на запуск, остаток - в следующий
 PRUNE_BATCH = 20_000
 PRUNE_BUDGET_S = 60.0
+# Не уложилась в бюджет - следующий запуск через столько секунд, а не через prune_interval_seconds:
+# остаток в час по минуте разбирал бы снижение срока хранения (десятки миллионов строк) сутками
+PRUNE_CATCHUP_S = 300.0
 _clock = time.monotonic
+# остался ли остаток после последней чистки, по фабрике сессий (prune_batches -> prune_due)
+_backlog: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def prune_due(factory, last: datetime | None, now: datetime, interval: float) -> bool:
+    """Пора ли чистка: раз в interval, а с остатком от прошлого запуска - через PRUNE_CATCHUP_S."""
+    if last is None:
+        return True
+    every = min(float(interval), PRUNE_CATCHUP_S) if _backlog.get(factory) else float(interval)
+    return (now - last).total_seconds() >= every
 
 
 async def prune_batches(factory, jobs, *, batch: int | None = None,
@@ -81,6 +95,7 @@ async def prune_batches(factory, jobs, *, batch: int | None = None,
     while todo:
         for job in list(todo):
             if _clock() >= deadline:
+                _backlog[factory] = True
                 return done, [name for name, *_rest in todo]
             name, model, cond, values = job
             ids = select(model.id).where(cond).order_by(model.id).limit(batch)
@@ -93,6 +108,7 @@ async def prune_batches(factory, jobs, *, batch: int | None = None,
             done[name] += n
             if n < batch:
                 todo.remove(job)
+    _backlog.pop(factory, None)
     return done, []
 
 
