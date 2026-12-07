@@ -475,6 +475,14 @@ release by itself: the database may already have a newer schema (`--allow-downgr
 that, restore a matching backup then). The commands below are for
 a panel set up by hand from `main`.
 
+A repeated run keeps what the first one chose: `--local-ca`, the domain and building from
+source (no need to repeat `--build`, `--no-build` moves the panel to the released images).
+Before the new release starts it dumps the database into `data/pre-upgrade-<release>.dump`
+(the last two stay) and prints the commands to go back with it; `--no-dump` skips the dump. A
+dump that fails stops the upgrade before the start. The caddy-docker-proxy in `/srv/caddy` that
+quickstart installed is updated by the same run. A caddy of your own, or a file with your
+changes, is left alone with a warning.
+
 On prebuilt images:
 
 ```bash

@@ -346,7 +346,8 @@ def test_temporary_directory_does_not_outlive_the_install(name, tmp_path):
 TAGS = ["v1.8.155", "v1.9.9", "v1.10.0", "v1.10.1-rc1", "v2.0.0-rc1", "v01.2.3", "vx/refs/tags/v9.9.9", "v1.8.156"]
 
 
-def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor: bool = True, missing: str = ""):
+def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor: bool = True, missing: str = "",
+                env_extra: dict | None = None):
     """quickstart целиком на заглушках: docker, git, curl и прочее только пишут, что их вызвали."""
     b = tmp_path / "bin"
     log = tmp_path / "log"
@@ -365,11 +366,20 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         # режим .env В МОМЕНТ создания копией, до любых chmod
         _stub(b, "cp", f'"{real_cp}" "$@" || exit $?\nfor last; do :; done\n'
                        'case "$last" in *.env) stat -c %a "$last" >> "$MODES" ;; esac\n')
-        _stub(b, "docker", 'echo "docker $*" >> "$LOG"\n'
+        # строка лога: аргументы, KERVAX_DEPS_EPOCH из окружения и каталог, где вызван docker
+        _stub(b, "docker", 'echo "docker $*${KERVAX_DEPS_EPOCH:+ [epoch=$KERVAX_DEPS_EPOCH]} @$PWD" >> "$LOG"\n'
                            'case "$1" in\n'
                            '  --version) echo "Docker version 0.0.0-test" ;;\n'
                            '  network) case "$*" in *EnableIPv6*) echo true ;; *Gateway*) echo "192.0.2.1 " ;; esac ;;\n'
-                           '  ps) echo "caddy-ct lucaslorentz/caddy-docker-proxy:test" ;;\n'
+                           # запущенный caddy и каталог compose, из которого он поднят ($CADDY_WD)
+                           '  ps) [ -n "$NO_CADDY" ] || echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
+                           # контейнер базы ($DB_ID); up, который падает в каталоге $UP_FAIL
+                           '  compose) case "$*" in *" ps -q db"*) [ -z "$DB_ID" ] || echo "$DB_ID" ;;\n'
+                           '    *" up -d"*) [ -n "$UP_FAIL" ] && [ "$PWD" = "$UP_FAIL" ] && exit 1 ;; esac ;;\n'
+                           # дамп выходит только с паролем в окружении; номер миграции базы - $DB_REV
+                           '  exec) case "$*" in *pg_dump*) [ -z "$DUMP_FAIL" ] || exit 1\n'
+                           '      [ -n "$PGPASSWORD" ] && printf "PGDMP synthetic dump" ;;\n'
+                           '    *psql*) [ -z "$DB_REV" ] || echo "$DB_REV" ;; esac ;;\n'
                            # образ в реестре есть, если его нет в $MISSING (имя:версия через пробел)
                            '  manifest) case " $MISSING " in *" ${3##*/} "*) exit 1 ;; esac ;;\n'
                            'esac\nexit 0\n')
@@ -388,7 +398,8 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
     d = tmp_path / "opt" / "kervax"
     env = dict(os.environ, PATH=f"{b.as_posix()}{os.pathsep}{os.environ['PATH']}", LOG=log.as_posix(),
                MODES=(tmp_path / "modes").as_posix(), TAGS=(tmp_path / "tags").as_posix(),
-               TPL=(tmp_path / "tpl").as_posix(), ANCESTOR="0" if ancestor else "1", MISSING=missing)
+               TPL=(tmp_path / "tpl").as_posix(), ANCESTOR="0" if ancestor else "1", MISSING=missing,
+               **(env_extra or {}))
     r = subprocess.run(["sh", "-c", 'umask 022; exec sh "$0" "$@"', (ROOT / "ops" / name).as_posix(),
                         "--domain", "panel.example.test", "--dir", d.as_posix(), *args],
                        capture_output=True, text=True, encoding="utf-8", timeout=60, env=env, stdin=subprocess.DEVNULL)
@@ -591,3 +602,233 @@ def test_quickstart_commands_take_the_released_script():
         text = (root / name).read_text(encoding="utf-8")
         assert not raw.search(text), name
         assert asset.search(text), name
+
+
+# --- повторный quickstart: режим сборки, caddy, дамп базы перед обновлением ---
+
+
+EPOCH = re.compile(r"up -d --build \[epoch=\d{4}-\d{2}\] @")
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_rerun_keeps_building_from_source(name, tmp_path):
+    # Было: повторный запуск без --build уводил панель на образы GHCR, а в них нет ее
+    # KERVAX_AGENT_PUBKEY - самообновление агентов молча выключалось
+    r, d, log = _quickstart(name, tmp_path, ["--build"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    # номер недели, как у ops/deploy.sh: слой пакетов ОС пересобирается раз в неделю
+    assert EPOCH.search(log), log
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "COMPOSE_FILE") == ["COMPOSE_FILE=compose.yml:compose.caddy.yml"]
+    assert EPOCH.search(log) and "--pull always" not in log and "manifest inspect" not in log, log
+    assert "--no-build" in r.stdout
+    # --no-build переводит на образы выпуска, и дальше панель на них и остается
+    r, d, log = _quickstart(name, tmp_path, ["--no-build"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "COMPOSE_FILE") == ["COMPOSE_FILE=compose.yml:compose.ghcr.yml:compose.caddy.yml"]
+    assert "up -d --pull always" in log and "--build" not in log
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0 and "up -d --pull always" in log and "--build" not in log, r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_rerun_builds_an_old_install_with_its_own_agent_key(name, tmp_path):
+    # установка старше COMPOSE_FILE: о сборке говорит ключ агента, он работает только в своем образе
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    env = [x for x in (d / ".env").read_text().splitlines()
+           if not x.startswith(("COMPOSE_FILE=", "KERVAX_AGENT_PUBKEY="))]
+    (d / ".env").write_text("\n".join(env + ["KERVAX_AGENT_PUBKEY=c3ludGhldGljLWtleQ=="]) + "\n")
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert EPOCH.search(log) and _env_lines(d, "COMPOSE_FILE") == ["COMPOSE_FILE=compose.yml:compose.caddy.yml"]
+
+
+def _caddy_template(name: str) -> str:
+    s = (ROOT / "ops" / name).read_text(encoding="utf-8")
+    start = s.index("    cat <<'YML'\n") + len("    cat <<'YML'\n")
+    return s[start:s.index("\nYML\n}\n", start) + 1]
+
+
+# compose-файл caddy, который писал quickstart 1.4.x: образ caddy-docker-proxy с Docker Hub
+OLD_CADDY = r"""services:
+  caddy:
+    image: lucaslorentz/caddy-docker-proxy:2.10-alpine
+    restart: unless-stopped
+    ports: ["0.0.0.0:80:80", "0.0.0.0:443:443"]
+    environment:
+      CADDY_INGRESS_NETWORKS: caddy
+      DOCKER_HOST: tcp://docker-api:2375
+    volumes:
+      - ./data:/data
+    networks: [caddy, docker-api]
+    depends_on: [docker-api]
+  docker-api:
+    image: wollomatic/socket-proxy:1.13.1
+    restart: unless-stopped
+    user: "65534:988"
+    read_only: true
+    mem_limit: 64M
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    command:
+      - -loglevel=warn
+      - -listenip=0.0.0.0
+      - -allowfrom=caddy
+      - -shutdowngracetime=5
+      - -watchdoginterval=600
+      - -stoponwatchdog
+      - -allowHEAD=/_ping
+      - -allowGET=/(v[0-9]+\.[0-9]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)
+networks:
+  caddy:
+    external: true
+  docker-api:
+    internal: true
+"""
+
+
+def _caddy_dir(tmp_path: Path, text: str) -> Path:
+    c = tmp_path / "srv-caddy"
+    c.mkdir(exist_ok=True)
+    (c / "compose.yml").write_text(text)
+    return c
+
+
+def test_both_quickstarts_write_the_same_caddy_file():
+    # файл один на сервер: английский скрипт должен узнать файл русского и наоборот
+    assert _caddy_template("quickstart.sh") == _caddy_template("quickstart-ru.sh")
+    assert "image: local/kervax-caddy-docker-proxy:" in _caddy_template("quickstart.sh")
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_rerun_updates_its_own_caddy(name, tmp_path):
+    # Было: запущенный caddy пропускался, и установка навсегда оставалась на caddy первого запуска
+    c = _caddy_dir(tmp_path, OLD_CADDY)
+    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    new = (c / "compose.yml").read_text()
+    assert "lucaslorentz/caddy-docker-proxy:2.10" not in new and "image: local/kervax-caddy-docker-proxy:" in new
+    # сеть caddy с IPv6 (заглушка): порты без привязки к IPv4, плейсхолдеры подставлены
+    assert 'ports: ["80:80", "443:443"]' in new and "__" not in new
+    assert f"docker compose up -d --build @{c.as_posix()}" in log
+    assert not (c / "compose.yml.prev").exists()
+    # свой файл узнается и в следующий раз
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+    assert r.returncode == 0 and f"up -d --build @{c.as_posix()}" in log, r.stdout + r.stderr
+    assert (c / "compose.yml").read_text() == new
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("case", ["own line", "other directory", "no compose label"])
+def test_quickstart_leaves_someone_elses_caddy_alone(name, case, tmp_path):
+    text = OLD_CADDY + ("  whoami:\n    image: traefik/whoami\n" if case == "own line" else "")
+    c = _caddy_dir(tmp_path, text)
+    wd = {"own line": c.as_posix(), "other directory": "/srv/proxy", "no compose label": ""}[case]
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": wd})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (c / "compose.yml").read_text() == text
+    assert f"@{c.as_posix()}" not in log
+    assert ("WARNING: caddy-docker-proxy" in r.stdout) or ("ВНИМАНИЕ: caddy-docker-proxy" in r.stdout)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_keeps_the_running_caddy_when_its_update_fails(name, tmp_path):
+    c = _caddy_dir(tmp_path, OLD_CADDY)
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={
+        "KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix(), "UP_FAIL": c.as_posix()})
+    # панель ставится, caddy остается на прежнем файле
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (c / "compose.yml").read_text() == OLD_CADDY and not (c / "compose.yml.prev").exists()
+    assert "up -d --pull always" in log
+    assert "caddy" in r.stdout and ("WARNING" in r.stdout or "ВНИМАНИЕ" in r.stdout)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_first_caddy_is_recognized_later(name, tmp_path):
+    c = tmp_path / "srv-caddy"
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    first = (c / "compose.yml").read_text()
+    assert f"docker compose up -d @{c.as_posix()}" in log and "__PORTS__" not in first
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()})
+    assert r.returncode == 0 and f"up -d --build @{c.as_posix()}" in log, r.stdout + r.stderr
+
+
+def _migrations(d: Path, revs: list[str]) -> None:
+    v = d / "backend" / "alembic" / "versions"
+    v.mkdir(parents=True, exist_ok=True)
+    prev = "None"
+    for rev in revs:
+        (v / f"{rev}_step.py").write_text(f'"""step"""\nrevision = "{rev}"\ndown_revision = {prev}\n')
+        prev = f'"{rev}"'
+
+
+def _dumps(d: Path) -> list[str]:
+    return sorted(p.name for p in (d / "data").glob("pre-upgrade-*.dump"))
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_dumps_the_database_before_an_upgrade(name, tmp_path):
+    db = {"DB_ID": "db-ct-fixture"}
+    r, d, log = _quickstart(name, tmp_path, [], tags=["v1.9.9"], env_extra=db)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "pg_dump" not in log  # первая установка: сохранять нечего
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0001"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    dump = d / "data" / "pre-upgrade-1.9.9.dump"
+    assert dump.read_bytes() == b"PGDMP synthetic dump"
+    assert oct(dump.stat().st_mode & 0o777) == "0o600"
+    # до старта новых образов, пароль только через окружение (заглушка без него дамп не отдает)
+    assert "docker exec -e PGPASSWORD db-ct-fixture pg_dump -U kervax -d kervax -Fc" in log
+    assert log.index("pg_dump") < log.index("up -d --pull always") and "synthetic00secret00" not in log
+    # как вернуться: восстановление и тот же скрипт на прежний выпуск
+    assert "pg_restore" in r.stdout and "dropdb" in r.stdout and "--version v1.9.9 --allow-downgrade" in r.stdout
+    assert not list((d / "data").glob(".pre-upgrade.*"))
+    # тот же выпуск и база на последней миграции файлов - дамп не нужен
+    _migrations(d, ["0001", "0002"])
+    os.utime(dump, (1, 1))
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0002"})
+    assert r.returncode == 0 and "pg_dump" not in log, r.stdout + r.stderr
+    # тот же выпуск, а миграция впереди (прошлый старт не удался) - дамп с номером миграции
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0001"})
+    assert r.returncode == 0 and "pg_dump" in log, r.stdout + r.stderr
+    assert _dumps(d) == ["pre-upgrade-1.10.0-0001.dump", "pre-upgrade-1.9.9.dump"]
+    os.utime(d / "data" / "pre-upgrade-1.10.0-0001.dump", (2, 2))
+    # третий дамп вытесняет самый старый: хранятся два
+    r, d, log = _quickstart(name, tmp_path, ["--version", "1.10.1"], env_extra={**db, "DB_REV": "0002"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _dumps(d) == ["pre-upgrade-1.10.0-0001.dump", "pre-upgrade-1.10.0.dump"]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_stops_when_the_dump_before_an_upgrade_fails(name, tmp_path):
+    db = {"DB_ID": "db-ct-fixture", "DB_REV": "0001"}
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    env = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DUMP_FAIL": "1"})
+    # ничего не запущено, .env не тронут: повтор снимет тот же дамп
+    assert r.returncode == 1 and "--no-dump" in r.stderr
+    assert " up -d" not in log and (d / ".env").read_bytes() == env
+    assert not list((d / "data").glob("pre-upgrade-*")) and not list((d / "data").glob(".pre-upgrade.*"))
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=db)
+    assert r.returncode == 0 and _dumps(d) == ["pre-upgrade-1.9.9.dump"], r.stdout + r.stderr
+    # --no-dump - без дампа; без запущенной базы дампа тоже нет
+    r, d, log = _quickstart(name, tmp_path, ["--version", "1.10.1", "--no-dump"], env_extra=db)
+    assert r.returncode == 0 and "pg_dump" not in log, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, ["--version", "1.10.2"])
+    assert r.returncode == 0 and "pg_dump" not in log, r.stdout + r.stderr

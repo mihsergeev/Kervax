@@ -32,9 +32,11 @@
 #                        the LAN address instead of sslip.io (docs/install.md)
 #   --allow-ips "A B"    let only these addresses reach the panel (see below)
 #   --build              build images from source instead of pulling from GHCR
+#                        (a repeated run keeps building; --no-build goes to GHCR)
 #   --dir <path>         install directory (default /opt/kervax)
 #   --version <vX.Y.Z>   this release instead of the latest one
 #   --allow-downgrade    let a repeated run go to an older release (see step 5)
+#   --no-dump            no database dump before an upgrade (see step 6)
 #
 # Russian version of this script: ops/quickstart-ru.sh
 set -eu
@@ -42,22 +44,27 @@ set -eu
 DOMAIN=""
 ALLOW_IPS=""
 BUILD=0
+NO_BUILD=0
 LOCAL_CA=0
 DIR=/opt/kervax
 VERSION=""
 ALLOW_DOWNGRADE=0
+NO_DUMP=0
 REPO=https://github.com/mihsergeev/Kervax.git
+CADDY_DIR="${KERVAX_CADDY_DIR:-/srv/caddy}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain) DOMAIN="$2"; shift 2 ;;
         --allow-ips) ALLOW_IPS="$2"; shift 2 ;;
-        --build) BUILD=1; shift ;;
+        --build) BUILD=1; NO_BUILD=0; shift ;;
+        --no-build) NO_BUILD=1; BUILD=0; shift ;;
         --local-ca) LOCAL_CA=1; shift ;;
         --dir) DIR="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
         --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
-        -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
+        --no-dump) NO_DUMP=1; shift ;;
+        -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -106,8 +113,22 @@ docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (th
 # A repeated run (an upgrade: quickstart without arguments) keeps what the first one
 # chose. Otherwise a panel installed with --local-ca was switched back to Let's Encrypt
 # and to <public-IP>.sslip.io, and the address everyone uses stopped answering.
+# The same goes for --build: such a panel went over to the GHCR images, which carry no
+# KERVAX_AGENT_PUBKEY of its own, and agent self-update stopped without a word.
 if [ -f "$DIR/.env" ]; then
     grep -q '^COMPOSE_FILE=.*compose\.localca\.yml' "$DIR/.env" && LOCAL_CA=1
+    if [ "$BUILD" = 0 ] && [ "$NO_BUILD" = 0 ]; then
+        prev_files=$(grep '^COMPOSE_FILE=' "$DIR/.env" | tail -n 1)
+        if [ -n "$prev_files" ]; then
+            case "$prev_files" in *compose.ghcr.yml*) ;; *) BUILD=1 ;; esac
+        elif grep -q '^KERVAX_AGENT_PUBKEY=..*' "$DIR/.env"; then
+            BUILD=1    # an install older than COMPOSE_FILE: its key works only in an image built here
+        fi
+        if [ "$BUILD" = 1 ]; then
+            say "The panel is built from source: building it again"
+            echo "  (--no-build switches it to the released images from GHCR)"
+        fi
+    fi
     [ -n "$DOMAIN" ] || DOMAIN=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | cut -d= -f2-)
 fi
 if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then
@@ -151,23 +172,14 @@ if [ "$NET_IPV6" = "true" ]; then
 else
     CADDY_PORTS='["0.0.0.0:80:80", "0.0.0.0:443:443"]'
 fi
-if docker ps --format '{{.Image}}' | grep -q caddy-docker-proxy; then
-    say "caddy-docker-proxy is already running"
-    if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-        say "NOTE: the caddy network has no IPv6 and this host has a public one"
-        echo "  An IPv6 client then reaches caddy from the bridge gateway, and the IP"
-        echo "  allow-list cannot stop it. Either publish caddy's ports on 0.0.0.0 only,"
-        echo "  or recreate the network with IPv6 (stop every stack in it, then"
-        echo "  docker network rm caddy && docker network create --ipv6 caddy)."
-    fi
-else
-    say "Starting caddy-docker-proxy (TLS and certificates)"
-    mkdir -p /srv/caddy
-    # caddy faces the internet, so it does not get the docker socket (a hole in caddy would
-    # be root on the host): it reads the container list, networks and events through a
-    # read-only proxy that only caddy may connect to
-    DGID=$(stat -c %g /var/run/docker.sock)
-    cat > /srv/caddy/compose.yml <<'YML'
+# The compose file of caddy as this script writes it; __PORTS__ and __DGID__ are filled in below.
+# caddy faces the internet, so it does not get the docker socket (a hole in caddy would be root
+# on the host): it reads the container list, networks and events through a read-only proxy that
+# only caddy may connect to.
+caddy_template() {
+    cat <<'YML'
+# Written by the Kervax quickstart: a repeated run rewrites this file to update caddy.
+# A file with any line of your own is left alone (the run warns about it instead).
 services:
   caddy:
     image: local/kervax-caddy-docker-proxy:2.11.9
@@ -220,8 +232,71 @@ networks:
   docker-api:
     internal: true
 YML
-    sed -i "s|__PORTS__|$CADDY_PORTS|; s|__DGID__|$DGID|" /srv/caddy/compose.yml
-    (cd /srv/caddy && docker compose up -d >/dev/null) || die "caddy failed to start"
+}
+caddy_write() {     # the filled-in file into $1
+    caddy_template | sed "s|__PORTS__|$CADDY_PORTS|; s|__DGID__|$(stat -c %g /var/run/docker.sock)|" > "$1"
+}
+# Ours is a file every line of which some version of this script wrote: the current template
+# or an older one (their lines below), the ports and the docker group aside. A single line of
+# anyone else's - a site, a volume, a comment - and the file is left as it is.
+caddy_ours() {
+    [ -s "$CADDY_DIR/compose.yml" ] || return 1
+    known=$(caddy_template; cat <<'OLD'
+    image: lucaslorentz/caddy-docker-proxy:2.10-alpine
+    image: lucaslorentz/caddy-docker-proxy:2.13.1-alpine
+    image: wollomatic/socket-proxy:1
+    image: wollomatic/socket-proxy:1.13.1
+    networks: [caddy]
+      - -allowHEAD=^/_ping$$
+      - -allowGET=^/(v[0-9.]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9_.-]+)?)$$
+OLD
+)
+    sed -e 's/^    ports: .*/    ports: __PORTS__/' -e 's/^    user: "65534:[0-9]*"$/    user: "65534:__DGID__"/' \
+        "$CADDY_DIR/compose.yml" | (
+        while IFS= read -r line; do
+            printf '%s\n' "$known" | grep -qxF -e "$line" || exit 1
+        done
+    )
+}
+
+# A repeated run updates caddy too, when it is ours: the compose file in $CADDY_DIR that this
+# script wrote, and the running caddy started from it. Otherwise the caddy of the first install
+# stayed as it was for good. Someone else's caddy is not touched, only named.
+caddy_line=$(docker ps --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.project.working_dir"}}' \
+    | grep caddy-docker-proxy | head -n 1)
+if [ -n "$caddy_line" ]; then
+    caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
+    if [ "$caddy_wd" = "$CADDY_DIR" ] && caddy_ours; then
+        say "Updating caddy-docker-proxy in $CADDY_DIR"
+        cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
+        caddy_write "$CADDY_DIR/compose.yml"
+        # the build goes before the containers are recreated: a failed one leaves caddy running
+        if (cd "$CADDY_DIR" && docker compose up -d --build </dev/null >/dev/null); then
+            rm -f "$CADDY_DIR/compose.yml.prev"
+        else
+            mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
+            (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
+            say "WARNING: caddy could not be updated, the previous one stays"
+            echo "  Its file is back in $CADDY_DIR/compose.yml. The panel is installed all the same;"
+            echo "  run this script again later to update caddy."
+        fi
+    else
+        say "WARNING: caddy-docker-proxy is running, but not from this script's $CADDY_DIR/compose.yml"
+        echo "  (${caddy_wd:-started outside docker compose}). It is not updated here: keep it up to date"
+        echo "  yourself, the panel only needs its 'caddy' network."
+        if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+            say "NOTE: the caddy network has no IPv6 and this host has a public one"
+            echo "  An IPv6 client then reaches caddy from the bridge gateway, and the IP"
+            echo "  allow-list cannot stop it. Either publish caddy's ports on 0.0.0.0 only,"
+            echo "  or recreate the network with IPv6 (stop every stack in it, then"
+            echo "  docker network rm caddy && docker network create --ipv6 caddy)."
+        fi
+    fi
+else
+    say "Starting caddy-docker-proxy (TLS and certificates)"
+    mkdir -p "$CADDY_DIR"
+    caddy_write "$CADDY_DIR/compose.yml"
+    (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null) || die "caddy failed to start"
 fi
 
 # ── 5. Repository ────────────────────────────────────────────────────────────
@@ -334,9 +409,15 @@ fi
 [ "$LOCAL_CA" = "1" ] && COMPOSE_LIST="$COMPOSE_LIST:compose.localca.yml"
 FILES=$(printf -- '-f %s ' $(echo "$COMPOSE_LIST" | tr ':' ' '))
 
+UPGRADE=0
+OLD_VER=""
 if [ -f .env ]; then
     say ".env already exists — leaving it as is"
     ADMIN_PW=$(grep '^KERVAX_ADMIN_PASSWORD=' .env | cut -d= -f2-)
+    # the release the panel runs until the start below (its database is dumped below)
+    UPGRADE=1
+    OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
+    printf '%s\n' "$OLD_VER" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || OLD_VER=""
 else
     say "Writing .env with random secrets"
     # 0600 from the start: with the default umask the copy was readable by everyone until
@@ -351,6 +432,74 @@ else
     set_env KERVAX_PANEL_URL "https://$DOMAIN"
     set_env KERVAX_ALLOW_IPS "$ALLOW_IPS"
     chmod 600 .env
+fi
+
+# Before an upgrade the database is dumped: the backend migrates it at start (alembic upgrade
+# head), and an older release does not start on a newer schema. The dump is made when the
+# release changes or the database is not at the newest migration of the files checked out
+# above, into data/pre-upgrade-<release>.dump; the last two stay. A dump that fails stops the
+# run before .env is changed and anything is started: the running panel stays as it is, and a
+# repeated run makes the same dump again (--no-dump skips it).
+# ops/deploy.sh does not come here: deployments with it keep their own backups.
+alembic_head() {    # the newest migration of the files checked out, if there is exactly one
+    v="$DIR/backend/alembic/versions"
+    [ -d "$v" ] || return 0
+    revs=$(sed -n "s/^revision = [\"']\([A-Za-z0-9_]*\)[\"'].*/\1/p" "$v"/*.py 2>/dev/null)
+    downs=$(sed -n "s/^down_revision = [\"']\([A-Za-z0-9_]*\)[\"'].*/\1/p" "$v"/*.py 2>/dev/null)
+    heads=$(for r in $revs; do printf '%s\n' "$downs" | grep -qxF -e "$r" || printf '%s\n' "$r"; done)
+    [ "$(printf '%s\n' "$heads" | grep -c .)" = 1 ] && printf '%s\n' "$heads"
+    return 0
+}
+DUMP_FILE=""
+pre_upgrade_dump() {
+    db_ct=$(docker compose $FILES ps -q db </dev/null 2>/dev/null | head -n 1)
+    [ -n "$db_ct" ] || { echo "  the database is not running: no dump before the start"; return 0; }
+    envv() { grep "^$1=" .env | tail -n 1 | cut -d= -f2-; }
+    db_user=$(envv KERVAX_DB_USER); db_user=${db_user:-kervax}
+    db_name=$(envv KERVAX_DB_NAME); db_name=${db_name:-kervax}
+    # the password through the environment, not argv: ps shows argv to every user of the host
+    PGPASSWORD=$(envv KERVAX_DB_PASSWORD)
+    export PGPASSWORD
+    rev=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
+        'select version_num from alembic_version' </dev/null 2>/dev/null || true)
+    case "$rev" in *[!A-Za-z0-9_]*) rev="" ;; esac
+    head=$(alembic_head)
+    if [ "$OLD_VER" = "${TAG#v}" ]; then
+        # the same release: only a migration still to run (an earlier start that failed) needs it
+        if [ -z "$rev" ] || [ -z "$head" ] || [ "$rev" = "$head" ]; then
+            unset PGPASSWORD
+            return 0
+        fi
+        name="pre-upgrade-$OLD_VER-$rev.dump"
+    else
+        name="pre-upgrade-${OLD_VER:-unknown}.dump"
+    fi
+    say "Dumping the database before the upgrade: $DIR/data/$name"
+    mkdir -p data
+    # data/ is writable by the panel's container: a random name created with O_EXCL (noclobber),
+    # 0600, no fixed temporary name a planted symlink could redirect
+    tmp=$(mktemp -u "data/.pre-upgrade.XXXXXXXXXX")
+    if ! (umask 077 && set -C && docker exec -e PGPASSWORD "$db_ct" pg_dump -U "$db_user" -d "$db_name" -Fc \
+            </dev/null > "$tmp") || [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        die "the database dump before the upgrade failed (is there room in $DIR/data?).
+  Nothing was started, the panel still runs the previous release. Free some space and run
+  this again, or upgrade without the dump: --no-dump"
+    fi
+    unset PGPASSWORD
+    mv -fT "$tmp" "data/$name"
+    DUMP_FILE="$DIR/data/$name"
+    # the newest two stay
+    ls -1t data/pre-upgrade-*.dump 2>/dev/null | tail -n +3 | while IFS= read -r old; do rm -f -- "$old"; done
+    echo "  To go back to ${OLD_VER:-the previous release} with this data:"
+    echo "    cd $DIR && docker compose stop backend"
+    echo "    docker compose exec -T db dropdb -U $db_user --force $db_name"
+    echo "    docker compose exec -T db createdb -U $db_user $db_name"
+    echo "    docker compose exec -T db pg_restore -U $db_user -d $db_name --no-owner < data/$name"
+    echo "    then this script with --version v${OLD_VER:-X.Y.Z} --allow-downgrade"
+}
+if [ "$UPGRADE" = 1 ] && [ "$NO_DUMP" = 0 ]; then
+    pre_upgrade_dump
 fi
 
 # COMPOSE_FILE is written ALWAYS, including into an existing .env. Without it,
@@ -393,7 +542,9 @@ fi
 sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR" $FILES || die "proxy peer snapshot could not be prepared"
 if [ "$BUILD" = "1" ]; then
     say "Building images from source (a few minutes, needs about 2 GB of RAM)"
-    docker compose $FILES up -d --build || die "the build failed"
+    # the week number, as ops/deploy.sh passes it: the layer of OS packages (apt in the backend,
+    # apk in the frontend) is rebuilt once a week, the build cache keeps everything else
+    env KERVAX_DEPS_EPOCH="$(date -u +%G-%V)" docker compose $FILES up -d --build || die "the build failed"
 else
     say "Pulling released images from GHCR"
     # --pull always is required: without it a repeated run starts the image already
@@ -514,6 +665,7 @@ fi
 printf '  Login:     \033[1madmin\033[0m\n'
 printf '  Password:  \033[1m%s\033[0m\n' "$ADMIN_PW"
 printf '  It is also stored in %s/.env\n' "$DIR"
+[ -z "$DUMP_FILE" ] || printf '  Database before the upgrade: %s (how to go back: above)\n' "$DUMP_FILE"
 if [ "$LOCAL_CA" = "1" ]; then
     printf '\n  The certificate is issued by caddy'"'"'s internal CA, which nobody trusts yet.\n'
     if [ -f "$CA_FILE" ]; then
