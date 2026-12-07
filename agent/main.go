@@ -7642,7 +7642,7 @@ func kubeCronEvents(cl *http.Client, kc *kubeConf, now time.Time) (map[string]ku
 var (
 	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;&]+`)
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretURL   = regexp.MustCompile(`(://[^/\s:@]+):[^@/\s]+@`)
+	secretURL   = regexp.MustCompile(`(://[^/\s:@]*):[^@/\s]+@`) // и без логина: redis://:пароль@
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
 )
 
@@ -7680,7 +7680,7 @@ var (
 var (
 	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--(?:password|passwd|pass|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)[^\s"']+`)
 	logSecretShort = regexp.MustCompile(`(\b(?:sshpass\s+-p|redis-cli\b[^\n]*?\s-a)\s+)[^\s"']+`)
-	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader)\b[^\n]*?\s-p)[^\s"']+`)
+	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader|sshpass)\b[^\n]*?\s-p)[^\s"']+`)
 )
 
 // scrubLog - журнал системы без секретов. Тот же scrubSecrets, кроме правила длинных токенов:
@@ -7714,7 +7714,8 @@ func scrubCmdline(cl string) string {
 			maskNext = true
 		case (prog == "sshpass" && w == "-p") || (prog == "redis-cli" && w == "-a"):
 			maskNext = true
-		case cmdMysqlLike[prog] && strings.HasPrefix(w, "-p") && len(w) > 2 && !strings.HasPrefix(w, "-port"):
+		// sshpass, как и mysql, берет пароль и слитно: sshpass -pПАРОЛЬ
+		case (cmdMysqlLike[prog] || prog == "sshpass") && strings.HasPrefix(w, "-p") && len(w) > 2 && !strings.HasPrefix(w, "-port"):
 			words[i] = "-p***"
 		}
 	}

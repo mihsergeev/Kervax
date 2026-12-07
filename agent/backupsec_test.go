@@ -236,3 +236,26 @@ func TestSpoolRejectsNewlines(t *testing.T) {
 		t.Fatalf("a request was written: %v", ents)
 	}
 }
+
+// Пароль без логина в адресе (redis://:пароль@) и слитный пароль sshpass -pПАРОЛЬ
+func TestScrubPasswordWithoutUserAndAttachedSshpass(t *testing.T) {
+	for in, scrub := range map[string]func(string) string{
+		"celery worker -b redis://:fakepass@redis:6379/0": scrubCmdline,
+		"sshpass -pfakepass ssh -p 2221 host":              scrubCmdline,
+		"/usr/bin/sshpass -pfakepass rsync -a x host:/y":   scrubCmdline,
+		"app: connect redis://:fakepass@cache:6379 failed": scrubSecrets,
+		"sudo: u : COMMAND=/usr/bin/sshpass -pfakepass ssh host\n" +
+			"worker: broker redis://:fakepass@cache:6379/1 lost": scrubLog,
+	} {
+		if got := scrub(in); strings.Contains(got, "fakepass") {
+			t.Errorf("%q -> %q", in, got)
+		}
+	}
+	if got := scrubCmdline("sshpass -pfakepass ssh host"); got != "sshpass -p*** ssh host" {
+		t.Errorf("got %q", got)
+	}
+	if got := scrubSecrets("redis://:fakepass@cache:6379"); got != "redis://:***@cache:6379" {
+		t.Errorf("got %q", got)
+	}
+}
+
