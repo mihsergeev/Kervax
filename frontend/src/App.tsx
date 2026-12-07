@@ -241,7 +241,8 @@ export default function App() {
   // кнопка ⚙: окно настроек интерфейса возвращает фокус на нее
   const gearRef = useRef<HTMLButtonElement>(null)
   const [modal, setModal] = useState<Modal>(null)
-  // Ctrl+K (на любой раскладке - по коду клавиши) или "/" вне поля ввода - поиск по парку
+  // Ctrl+K (на любой раскладке - по коду клавиши) или "/" вне поля ввода - поиск по парку.
+  // Поверх открытого окна поиск не встает: подмена размонтировала бы его без вопроса о несохраненном
   useEffect(() => {
     if (!authed) return
     const onKey = (e: KeyboardEvent) => {
@@ -249,7 +250,7 @@ export default function App() {
       const typing = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') {
         e.preventDefault()
-        setModal('search')
+        setModal((m) => m ?? 'search')
       } else if (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault()
         setModal((m) => m ?? 'search')
@@ -861,6 +862,8 @@ export default function App() {
         <LoginPage onLogin={loadMe} branding={branding} />
       )}
 
+      {/* окно, упавшее при отрисовке, не роняет всю страницу; другое окно снимает поломку */}
+      <ErrorBoundary resetKey={modal ?? ''} onReport={() => setModal('problem')} onClose={() => setModal(null)}>
       {modal === 'ui' && (
         <UiSettingsModal
           onClose={() => {
@@ -987,6 +990,7 @@ export default function App() {
           }}
         />
       )}
+      </ErrorBoundary>
       <Toasts />
     </div>
     </AuthProvider>

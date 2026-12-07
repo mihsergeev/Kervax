@@ -27,6 +27,8 @@ import {
 } from './api'
 import { LlmSection } from './Gpu'
 import { useI18n } from './i18n'
+import { usePoll } from './poll'
+import { useEscape } from './useEscape'
 import { toastError } from './toast'
 import { useAuth } from './auth'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -1841,6 +1843,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
   sites: SitesCtx // «какие домены уже мониторятся» + как завести новый
 }) {
   const { t } = useI18n()
+  useEscape(onClose)
   const { isViewer } = useAuth()
   const s = srv.server
   const [active, setActive] = useState<string>(() => (SVC_SEC_IDS.has(initialSec ?? '') ? initialSec! : 'overview'))
@@ -2056,7 +2059,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -2682,17 +2685,18 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
 
   // ошибка загрузки - текстом, а не вечная "загрузка…" (как в Докере и Кубере)
   const [err, setErr] = useState<string | null>(null)
-  const load = useCallback(() => {
-    listServers()
-      .then((v) => {
-        setServers(v)
-        setErr(null)
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) return onUnauthorized()
-        setErr(e instanceof Error ? e.message : t('Ошибка'))
-      })
-  }, [onUnauthorized, t])
+  const load = usePoll(
+    listServers,
+    (v) => {
+      setServers(v)
+      setErr(null)
+    },
+    (e) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setErr(e instanceof Error ? e.message : t('Ошибка'))
+    },
+    20000,
+  )
 
   const loadHosts = useCallback(() => {
     knownHosts()
@@ -2727,11 +2731,8 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   useUrlCard('services', openId)
 
   useEffect(() => {
-    load()
     loadHosts()
-    const id = window.setInterval(load, 20000)
-    return () => window.clearInterval(id)
-  }, [load, loadHosts])
+  }, [loadHosts])
 
   if (!servers) return err ? <p className="form-error">{err}</p> : <p className="muted">{t('загрузка…')}</p>
   // ноды только с кроном - для окна по ссылке, в списке нод их нет

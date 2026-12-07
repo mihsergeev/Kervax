@@ -17,6 +17,7 @@ import { OsIcon } from './osIcon'
 import { fmtRel } from './ServersPage'
 import { toastError } from './toast'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 import { fmtBytes } from './units'
 import type { RepoTone } from './bsrvRepos'
 import { backupDiskTone } from './bsrvStorage'
@@ -295,9 +296,10 @@ export function MirrorModal({ server: s, servers, canAct, onChanged, onClose }: 
 }) {
   const { t } = useI18n()
   useUrlParam('sec', 'mirror')
+  useEscape(onClose)
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />

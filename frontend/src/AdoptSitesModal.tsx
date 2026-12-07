@@ -12,6 +12,7 @@ import {
   type ProbeStatus,
 } from './api'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 import { adoptable } from './domainDiscovery'
 
 // Мастер «Поставить на мониторинг»: список доменов, найденных агентами на веб-серверах
@@ -314,6 +315,7 @@ export function AdoptSitesModal({
   onOpenCheck?: (id: number) => void
 }) {
   const { t } = useI18n()
+  useEscape(onClose)
   const [q, setQ] = useState('')
   const [group, setGroup] = useState('')
   const [onlyNew, setOnlyNew] = useState(true)
@@ -565,7 +567,7 @@ export function AdoptSitesModal({
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal adopt-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal adopt-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3>{title}</h3>
           <button className="ghost" onClick={onClose}>{t('Закрыть')}</button>

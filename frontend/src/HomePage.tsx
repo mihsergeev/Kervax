@@ -44,6 +44,7 @@ import { HomeMap } from './HomeMap'
 import { HomeInbox } from './HomeInbox'
 import { backupProblems, dockerProblems, type ProbItem } from './sectionIssues'
 import { AgentUpdRow, HelperUpdRow, UpdateAllButton, agentBehind, rolloutHosts as fleetHosts, useFleetRollout } from './FleetUpdate'
+import { browserEnv, startTicker } from './poll'
 
 const QUEUE_PREVIEW_LIMIT = 110
 const SIGNAL_PREVIEW_LIMIT = 82
@@ -121,9 +122,9 @@ function useOverviewSource<T>(request: () => Promise<T>, onUnauthorized: () => v
   })
   const sequence = useRef(0)
   const applied = useRef(0)
-  const refresh = useCallback(() => {
+  const refresh = useCallback((): Promise<void> => {
     const id = ++sequence.current
-    request().then((data) => {
+    return request().then((data) => {
       if (id <= applied.current) return
       applied.current = id
       setState({ data, updatedAt: Date.now(), failed: false })
@@ -695,21 +696,24 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
       .catch(() => { setAvail(''); setRelProblem('') })
   }, [])
 
+  // обещание - когда ответили все: таймер (startTicker) не шлет новый круг, пока этот в пути
   const load = useCallback(() => {
-    if (showSites) refreshSites()
-    if (showServerData) refreshServers()
+    const wait: Promise<unknown>[] = []
+    if (showSites) wait.push(refreshSites())
+    if (showServerData) wait.push(refreshServers())
     // предложения «проверять локально»: тихо, без ошибок в интерфейсе — это подсказка,
     // а не состояние системы, и её недоступность не должна ничего ломать
-    if (showSites) localProbeSuggestions()
+    if (showSites) wait.push(localProbeSuggestions()
       .then((r) => setProbeHints(r.items))
-      .catch(() => setProbeHints([]))
+      .catch(() => setProbeHints([])))
     // объекты, по которым не сработает ни один алерт. Доступно только админу
     // (область действия — часть настроек алертов), остальным просто молчим
     if (isAdmin)
-      alertCoverage()
+      wait.push(alertCoverage()
         .then((r) => setMutes(r.items))
-        .catch(() => setMutes([]))
+        .catch(() => setMutes([])))
     else setMutes([])
+    return Promise.all(wait)
   }, [refreshSites, refreshServers, showSites, showServerData, isAdmin])
   const rechecks = useAlertRechecks(load)
   // почему свежую проверку сейчас не запросить (агент старый, сервер молчит, вид без проверки)
@@ -771,11 +775,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     }).catch(toastError)
   }
 
-  useEffect(() => {
-    load()
-    const id = window.setInterval(load, 15000)
-    return () => window.clearInterval(id)
-  }, [load])
+  useEffect(() => startTicker(load, 15000, browserEnv()), [load])
 
   const warns = ov ? expiryWarnings(ov.checks) : []
   // Отложенные сроки и сроки, за которыми не следим, можно вернуть из отдельного блока.

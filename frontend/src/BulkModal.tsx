@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ApiError, bulkUpdateChecks, type CheckBulk } from './api'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 
 type Props = {
   onClose: () => void
@@ -40,6 +41,13 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
   const [err, setErr] = useState<string | null>(null)
 
   const anyOn = FIELDS.some((f) => on[f.key])
+  // отмеченные и еще не примененные поля не пропадают молча
+  const close = () => {
+    if (busy) return
+    if (anyOn && msg === null && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    onClose()
+  }
+  useEscape(close)
 
   async function apply() {
     setBusy(true)
@@ -67,14 +75,14 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal bulk-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal bulk-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3>
             {ids
               ? t('Применить к выбранным ({n})', { n: ids.length })
               : t('Применить ко всем мониторам')}
           </h3>
-          <button className="ghost" onClick={onClose}>
+          <button className="ghost" onClick={close}>
             {t('Закрыть')}
           </button>
         </div>
@@ -119,7 +127,7 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
         {err && <p className="form-error">{err}</p>}
         {msg && <p className="form-ok">{msg}</p>}
         <div className="modal-actions">
-          <button className="ghost" onClick={onClose}>
+          <button className="ghost" onClick={close}>
             {t('Отмена')}
           </button>
           <button onClick={apply} disabled={!anyOn || busy}>

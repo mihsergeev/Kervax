@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { ApiError, importChecks, type CheckForm, type CheckType } from './api'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 
 type Props = {
   groups?: string[]
@@ -54,6 +55,13 @@ export function ImportModal({ groups = [], onClose, onImported, onUnauthorized }
   const [err, setErr] = useState<string | null>(null)
 
   const items = useMemo(() => parseItems(text, type, group), [text, type, group])
+  // вставленный список не пропадает молча
+  const close = () => {
+    if (busy) return
+    if (text.trim() && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    onClose()
+  }
+  useEscape(close)
 
   async function submit() {
     if (items.length === 0) return
@@ -73,10 +81,10 @@ export function ImportModal({ groups = [], onClose, onImported, onUnauthorized }
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal import-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal import-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3>{t('Массово добавить сайты')}</h3>
-          <button className="ghost" onClick={onClose}>
+          <button className="ghost" onClick={close}>
             {t('Закрыть')}
           </button>
         </div>
@@ -125,7 +133,7 @@ export function ImportModal({ groups = [], onClose, onImported, onUnauthorized }
 
         {err && <p className="form-error">{err}</p>}
         <div className="modal-actions">
-          <button className="ghost" onClick={onClose}>
+          <button className="ghost" onClick={close}>
             {t('Отмена')}
           </button>
           <button onClick={submit} disabled={items.length === 0 || busy}>
