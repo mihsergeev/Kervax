@@ -27,6 +27,8 @@ import {
 } from './api'
 import { LlmSection } from './Gpu'
 import { useI18n } from './i18n'
+import { usePoll } from './poll'
+import { blurField, useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
 import { useAuth } from './auth'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -1056,6 +1058,10 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
   // выключить алерт по очереди: какую очередь сейчас выбирают и идет ли запрос
   const [picking, setPicking] = useState<string | null>(null)
   const [mBusy, setMBusy] = useState(false)
+  // Esc сперва закрывает выбор заглушки и молчит, пока она ставится: карточка под ним остается
+  useEscapeHold(picking !== null || mBusy, () => {
+    if (!mBusy) setPicking(null)
+  })
   const mute = async (kind: string, hours: number) => {
     setMBusy(true)
     try {
@@ -1085,6 +1091,8 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
   // а запись на сервер идёт по уходу фокуса/Enter — иначе каждый набранный знак улетал бы
   // отдельным PATCH'ем, и «100000» сохранилось бы как «1», потом «10» и так далее.
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  // недописанный порог очереди: Esc завершает ввод (порог сохраняется, как по Enter), карточка остается
+  useEscapeHold(Object.keys(drafts).length > 0, blurField)
   // В поле показываем ДЕЙСТВУЮЩИЙ порог: свой, если задан, иначе унаследованный от
   // ноды. Пустое поле значит ровно одно — «не алертить», а не «наследовать».
   const draftOf = (key: string) => drafts[key] ?? (thrOf(key) > 0 ? String(thrOf(key)) : '')
@@ -1297,6 +1305,10 @@ function WorkerList({ server, d, onChanged, onlyProblems }: {
   const { isViewer } = useAuth()
   const [picking, setPicking] = useState<string | null>(null)
   const [mBusy, setMBusy] = useState(false)
+  // Esc сперва закрывает выбор заглушки и молчит, пока она ставится: карточка под ним остается
+  useEscapeHold(picking !== null || mBusy, () => {
+    if (!mBusy) setPicking(null)
+  })
   const mute = async (key: string, hours: number) => {
     const kind = WORKER_MUTE + key
     setMBusy(true)
@@ -1426,6 +1438,10 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
   const { isViewer } = useAuth()
   const [picking, setPicking] = useState<string | null>(null)
   const [mBusy, setMBusy] = useState(false)
+  // Esc сперва закрывает выбор заглушки и молчит, пока она ставится: карточка под ним остается
+  useEscapeHold(picking !== null || mBusy, () => {
+    if (!mBusy) setPicking(null)
+  })
   const mute = async (key: string, hours: number) => {
     const kind = CRON_MUTE + key
     setMBusy(true)
@@ -1570,6 +1586,10 @@ function LogErrList({ server, sources, onChanged, onlySpikes }: {
   const { isViewer } = useAuth()
   const [picking, setPicking] = useState<string | null>(null)
   const [mBusy, setMBusy] = useState(false)
+  // Esc сперва закрывает выбор заглушки и молчит, пока она ставится: карточка под ним остается
+  useEscapeHold(picking !== null || mBusy, () => {
+    if (!mBusy) setPicking(null)
+  })
   const mute = async (key: string, hours: number) => {
     const kind = LOGERR_MUTE + key
     setMBusy(true)
@@ -1694,6 +1714,10 @@ function FpmList({ server, pools, onChanged, onlyProblems }: {
   const { isViewer } = useAuth()
   const [picking, setPicking] = useState<string | null>(null)
   const [mBusy, setMBusy] = useState(false)
+  // Esc сперва закрывает выбор заглушки и молчит, пока она ставится: карточка под ним остается
+  useEscapeHold(picking !== null || mBusy, () => {
+    if (!mBusy) setPicking(null)
+  })
   const mute = async (key: string, hours: number) => {
     const kind = FPM_MUTE + key
     setMBusy(true)
@@ -1857,6 +1881,13 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
   const [saveErr, setSaveErr] = useState<string | null>(null)
   const depth = s.queue_alert_depth ?? 0
   const [draft, setDraft] = useState(String(depth || ''))
+  // Esc: пока порог сохраняется - молчит; недописанный общий порог - завершает ввод (сохранение по
+  // уходу из поля); иначе закрывает карточку
+  useEscape(() => {
+    if (busy) return
+    if (Math.max(0, Math.round(Number(draft) || 0)) !== depth) return blurField()
+    onClose()
+  })
   const save = (body: Parameters<typeof updateServer>[1]) => {
     setBusy(true)
     setSaveErr(null)
@@ -2056,7 +2087,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -2682,17 +2713,18 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
 
   // ошибка загрузки - текстом, а не вечная "загрузка…" (как в Докере и Кубере)
   const [err, setErr] = useState<string | null>(null)
-  const load = useCallback(() => {
-    listServers()
-      .then((v) => {
-        setServers(v)
-        setErr(null)
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) return onUnauthorized()
-        setErr(e instanceof Error ? e.message : t('Ошибка'))
-      })
-  }, [onUnauthorized, t])
+  const load = usePoll(
+    listServers,
+    (v) => {
+      setServers(v)
+      setErr(null)
+    },
+    (e) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setErr(e instanceof Error ? e.message : t('Ошибка'))
+    },
+    20000,
+  )
 
   const loadHosts = useCallback(() => {
     knownHosts()
@@ -2727,11 +2759,8 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   useUrlCard('services', openId)
 
   useEffect(() => {
-    load()
     loadHosts()
-    const id = window.setInterval(load, 20000)
-    return () => window.clearInterval(id)
-  }, [load, loadHosts])
+  }, [loadHosts])
 
   if (!servers) return err ? <p className="form-error">{err}</p> : <p className="muted">{t('загрузка…')}</p>
   // ноды только с кроном - для окна по ссылке, в списке нод их нет

@@ -7929,6 +7929,8 @@ const EN: Record<string, string> = {
   'Куски по {kb} КБ от панели': '{kb} KB pieces from the panel',
   'дошли, мелкие {ok}/{n}': 'got through, small ones {ok}/{n}',
   'Замеры агента раз в 30 минут, своими соединениями: по ним панель и советует GRE': 'Agent measurements every 30 minutes, each over its own connection: the panel suggests GRE based on them',
+  'Панель не смогла отрисоваться': 'The panel failed to render',
+  'Ошибка уже записана в журнал ошибок панели. Перезагрузите страницу. Если ошибка повторится, сообщите администратору панели.': 'The error has already been written to the panel error log. Reload the page. If the error happens again, tell the panel administrator.',
 }
 
 type Ctx = {

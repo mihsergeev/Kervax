@@ -1354,6 +1354,7 @@ function CheckChartModal({
   onClose: () => void
 }) {
   const { t } = useI18n()
+  useEscape(onClose)
   const [hours, setHours] = useState(initialHours)
   const [zoom, setZoom] = useState<{ from: number; to: number } | null>(null)
   const [points, setPoints] = useState<CheckSample[] | null>(null)
@@ -1397,7 +1398,7 @@ function CheckChartModal({
 
   return (
     <div className="modal-backdrop chart-full-backdrop">
-      <div className="card chart-full">
+      <div className="card chart-full" role="dialog" aria-modal="true">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot sdot-${check.last_status}`} />

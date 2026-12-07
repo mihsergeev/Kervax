@@ -8,6 +8,7 @@ import {
   type AutobanBan, type AutobanData, type AutobanSettings, type Server,
 } from './api'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 import { useAuth } from './auth'
 import { toastError } from './toast'
 import { CountryFlag } from './CountryFlag'
@@ -204,18 +205,28 @@ function AutobanSettingsModal({ onClose }: { onClose: () => void }) {
   const { t } = useI18n()
   const [cfg, setCfg] = useState<AutobanSettings | null>(null)
   const [text, setText] = useState('')
+  const [loaded, setLoaded] = useState('') // белый список, как пришел с сервера
   const [digest, setDigest] = useState<'day' | 'hour' | 'off'>('day')
   const [saving, setSaving] = useState(false)
   const [showAuto, setShowAuto] = useState(false)
   useEffect(() => {
     autobanSettings()
       .then((c) => {
+        const allow = c.allow.map((x) => `${x.net}${x.label ? ' ' + x.label : ''}`).join('\n')
         setCfg(c)
-        setText(c.allow.map((x) => `${x.net}${x.label ? ' ' + x.label : ''}`).join('\n'))
+        setText(allow)
+        setLoaded(allow)
         setDigest(c.digest)
       })
       .catch(toastError)
   }, [])
+  // Esc, клик мимо и "Закрыть": правка белого списка не пропадает молча
+  const close = () => {
+    if (saving) return
+    if (cfg && (text !== loaded || digest !== cfg.digest) && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    onClose()
+  }
+  useEscape(close)
   const save = async () => {
     setSaving(true)
     try {
@@ -232,11 +243,11 @@ function AutobanSettingsModal({ onClose }: { onClose: () => void }) {
     }
   }
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={close}>
+      <div className="card modal alerts-modal al-small" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Автобан: белый список и сводка')}</h3>
-          <button className="ghost" onClick={onClose}>{t('Закрыть')}</button>
+          <button className="ghost" onClick={close}>{t('Закрыть')}</button>
         </div>
         {!cfg ? <div className="muted small">{t('Загрузка...')}</div> : (
           <div className="srv-sec">

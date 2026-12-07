@@ -44,6 +44,7 @@ import { HomeMap } from './HomeMap'
 import { HomeInbox } from './HomeInbox'
 import { backupProblems, dockerProblems, type ProbItem } from './sectionIssues'
 import { AgentUpdRow, HelperUpdRow, UpdateAllButton, agentBehind, rolloutHosts as fleetHosts, useFleetRollout } from './FleetUpdate'
+import { browserEnv, startTicker } from './poll'
 
 const QUEUE_PREVIEW_LIMIT = 110
 const SIGNAL_PREVIEW_LIMIT = 82
@@ -115,15 +116,17 @@ function HomeQueueEntry({ name, children, onOpen, dot, icon, actions, details, c
   )
 }
 
-function useOverviewSource<T>(request: () => Promise<T>, onUnauthorized: () => void) {
+function useOverviewSource<T>(request: (signal?: AbortSignal) => Promise<T>, onUnauthorized: () => void) {
   const [state, setState] = useState<{ data: T | null; updatedAt: number | null; failed: boolean }>({
     data: null, updatedAt: null, failed: false,
   })
   const sequence = useRef(0)
   const applied = useRef(0)
-  const refresh = useCallback(() => {
+  // poll - опрос с обрывом по сроку (startTicker), refresh - обновление после действия. refresh без
+  // аргументов: его передают как колбэк, и чужой аргумент не должен попасть в fetch как сигнал
+  const poll = useCallback((signal?: AbortSignal): Promise<void> => {
     const id = ++sequence.current
-    request().then((data) => {
+    return request(signal).then((data) => {
       if (id <= applied.current) return
       applied.current = id
       setState({ data, updatedAt: Date.now(), failed: false })
@@ -134,11 +137,12 @@ function useOverviewSource<T>(request: () => Promise<T>, onUnauthorized: () => v
       else setState((prev) => ({ ...prev, failed: true }))
     })
   }, [request, onUnauthorized])
+  const refresh = useCallback(() => poll(), [poll])
   const replace = useCallback((update: (prev: T) => T) => {
     applied.current = ++sequence.current
     setState((prev) => prev.data === null ? prev : { ...prev, data: update(prev.data) })
   }, [])
-  return { ...state, refresh, replace }
+  return { ...state, refresh, poll, replace }
 }
 
 // иконка проблемы по ее виду - чтобы список читался, не вчитываясь
@@ -666,8 +670,8 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   const showServerData = showSrv || showServicesTile || canSee('docker') || canSee('kuber') || canSee('backups')
   const sitesSource = useOverviewSource(checksOverview, onUnauthorized)
   const serversSource = useOverviewSource(listServers, onUnauthorized)
-  const { data: ov, refresh: refreshSites } = sitesSource
-  const { data: servers, refresh: refreshServers, replace: replaceServers } = serversSource
+  const { data: ov, poll: pollSites } = sitesSource
+  const { data: servers, refresh: refreshServers, poll: pollServers, replace: replaceServers } = serversSource
   // отметить проблему сервера известной (📌 в "Что сломано")
   const [knownFor, setKnownFor] = useState<{ id: number; kind: string; title: string; row: string } | null>(null)
   const [avail, setAvail] = useState('')
@@ -695,22 +699,27 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
       .catch(() => { setAvail(''); setRelProblem('') })
   }, [])
 
-  const load = useCallback(() => {
-    if (showSites) refreshSites()
-    if (showServerData) refreshServers()
+  // обещание - когда ответили все: таймер (startTicker) не шлет новый круг, пока этот в пути, а
+  // зависший круг обрывает по сроку через signal. load - то же без аргументов, для колбэков
+  const fetchAll = useCallback((signal?: AbortSignal) => {
+    const wait: Promise<unknown>[] = []
+    if (showSites) wait.push(pollSites(signal))
+    if (showServerData) wait.push(pollServers(signal))
     // предложения «проверять локально»: тихо, без ошибок в интерфейсе — это подсказка,
     // а не состояние системы, и её недоступность не должна ничего ломать
-    if (showSites) localProbeSuggestions()
+    if (showSites) wait.push(localProbeSuggestions(signal)
       .then((r) => setProbeHints(r.items))
-      .catch(() => setProbeHints([]))
+      .catch(() => setProbeHints([])))
     // объекты, по которым не сработает ни один алерт. Доступно только админу
     // (область действия — часть настроек алертов), остальным просто молчим
     if (isAdmin)
-      alertCoverage()
+      wait.push(alertCoverage(signal)
         .then((r) => setMutes(r.items))
-        .catch(() => setMutes([]))
+        .catch(() => setMutes([])))
     else setMutes([])
-  }, [refreshSites, refreshServers, showSites, showServerData, isAdmin])
+    return Promise.all(wait)
+  }, [pollSites, pollServers, showSites, showServerData, isAdmin])
+  const load = useCallback(() => fetchAll(), [fetchAll])
   const rechecks = useAlertRechecks(load)
   // почему свежую проверку сейчас не запросить (агент старый, сервер молчит, вид без проверки)
   const recheckBlocked = (refs: RecheckRef[]): Record<string, string> => Object.fromEntries(refs.flatMap((r) => {
@@ -771,11 +780,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     }).catch(toastError)
   }
 
-  useEffect(() => {
-    load()
-    const id = window.setInterval(load, 15000)
-    return () => window.clearInterval(id)
-  }, [load])
+  useEffect(() => startTicker(fetchAll, 15000, browserEnv()), [fetchAll])
 
   const warns = ov ? expiryWarnings(ov.checks) : []
   // Отложенные сроки и сроки, за которыми не следим, можно вернуть из отдельного блока.

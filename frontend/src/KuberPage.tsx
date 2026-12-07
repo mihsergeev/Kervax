@@ -32,6 +32,8 @@ import { FixSteps } from './FixSteps'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { KUBE_NAME_RE } from './shell'
 import { useI18n } from './i18n'
+import { isAbort, usePoll, waitCommand } from './poll'
+import { useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
 import { kindLabel, KUBE_WORK_KINDS, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
@@ -145,15 +147,10 @@ async function runAndWait(
   name: string,
   action: KAction,
   opts: { tail?: number; since?: number } = {},
+  signal?: AbortSignal, // окно закрыли: статус больше не спрашиваем
 ): Promise<KubeCommand> {
   const c = await kubeCommand(serverId, ns, kind, name, action, opts)
-  let last = c
-  const maxTries = opts.since ? 200 : 100
-  for (let i = 0; i < maxTries && last.status !== 'done' && last.status !== 'error'; i++) {
-    await new Promise((r) => setTimeout(r, 300))
-    last = await kubeCommandStatus(serverId, c.id)
-  }
-  return last
+  return waitCommand(c, () => kubeCommandStatus(serverId, c.id), opts.since ? 200 : 100, signal)
 }
 
 // Логотип Kubernetes: синий семиугольник + белый штурвал. Двухцветный — чтобы
@@ -223,7 +220,8 @@ function JobLog({ server, pod, onOpen }: { server: Server; pod: KubePod; onOpen:
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => {
     let alive = true
-    runAndWait(server.id, pod.ns, 'pod', pod.name, 'logs', { tail: 40 })
+    const ac = new AbortController() // ушли со страницы: статус команды больше не спрашиваем
+    runAndWait(server.id, pod.ns, 'pod', pod.name, 'logs', { tail: 40 }, ac.signal)
       .then((r) => {
         if (!alive) return
         if (r.status === 'done')
@@ -234,6 +232,7 @@ function JobLog({ server, pod, onOpen }: { server: Server; pod: KubePod; onOpen:
       .catch(() => alive && setErr(t('не удалось получить логи')))
     return () => {
       alive = false
+      ac.abort()
     }
   }, [server.id, pod.ns, pod.name, t])
   return (
@@ -347,13 +346,15 @@ function CronRunModal({
     : null
   const gone = t('Лог не сохранился: Job удален по истории')
   const note = <CronCause cj={cj} issue={issue} canLogs={canLogs} />
+  // с логом пода окно - PodLogsModal, Esc слушает оно
+  useEscape(onClose, !(pod && canLogs))
   if (pod && canLogs) return <PodLogsModal server={server} pod={pod} note={note} goneText={gone} onClose={onClose} onGone={onGone} />
   const keep: string[] = []
   if (cj.fail_keep != null) keep.push(t('упавших Job хранится: {n} (failedJobsHistoryLimit)', { n: cj.fail_keep }))
   if (cj.ttl != null) keep.push(t('Job удаляется через {n} с после конца (ttlSecondsAfterFinished)', { n: cj.ttl }))
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3 className="mono">
             {cj.ns}/{cj.name} <span className="muted small">· <CountryFlag code={server.country} /> {server.name}</span>
@@ -414,6 +415,7 @@ function KubeMuteBar({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
+  useEscapeHold(busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const now = Date.now()
   const perm = new Set(s.alert_mutes ?? [])
@@ -509,14 +511,21 @@ function PodLogsModal({
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<string | null>(null)
   const [range, setRange] = useState<LogRange>('tail')
+  useEscape(onClose)
+  // ожидание логов: новый период или закрытое окно отменяют прошлое
+  const wait = useRef<AbortController | null>(null)
   const load = useCallback(
     async (r: LogRange) => {
+      wait.current?.abort()
+      const ac = new AbortController()
+      wait.current = ac
       setLoading(true)
       setErr(null)
       setRange(r)
       const opts = r === 'tail' ? { tail: 400 } : { since: r === 'hour' ? 3600 : 86400 }
       try {
-        const res = await runAndWait(server.id, pod.ns, 'pod', pod.name, prev ? 'logs_prev' : 'logs', opts)
+        const res = await runAndWait(server.id, pod.ns, 'pod', pod.name, prev ? 'logs_prev' : 'logs', opts, ac.signal)
+        if (ac.signal.aborted) return
         if (res.status === 'done') setLogs(res.result ?? '')
         else if (logsTargetGone(res)) {
           // нажали в списке, загруженном до пересоздания пода: это не сбой, список устарел
@@ -524,15 +533,16 @@ function PodLogsModal({
           gone.current?.()
         } else setErr(cmdState(res) === 'wait' ? cmdWaitText() : logsErrorText(res.result) || t('не удалось получить логи'))
       } catch (e) {
-        setErr(e instanceof Error ? e.message : t('ошибка'))
+        if (!isAbort(e, ac.signal)) setErr(e instanceof Error ? e.message : t('ошибка'))
       } finally {
-        setLoading(false)
+        if (!ac.signal.aborted) setLoading(false)
       }
     },
     [server.id, pod.ns, pod.name, prev, goneText, t],
   )
   useEffect(() => {
-    load('tail')
+    void load('tail')
+    return () => wait.current?.abort()
   }, [load])
   const download = () => {
     const blob = new Blob([logs ?? ''], { type: 'text/plain;charset=utf-8' })
@@ -554,7 +564,7 @@ function PodLogsModal({
   const view = truncated ? logs!.slice(-VIEW_MAX) : logs
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3 className="mono">
             {pod.name} <span className="muted small">· {pod.ns}{prev ? ` · ${t('прошлый запуск')}` : ''} · <CountryFlag code={server.country} /> {server.name}</span>
@@ -623,6 +633,7 @@ function WorkloadRow({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
+  useEscapeHold(busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const kind = w.kind.toLowerCase() as 'deployment' | 'statefulset' | 'daemonset'
   const restart = async () => {
@@ -685,6 +696,7 @@ function PodRow({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
+  useEscapeHold(busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const done = podFinished(p)
   const act = async () => {
@@ -917,6 +929,13 @@ function KubeHostModal({
   const [expBusy, setExpBusy] = useState<string | null>(null)
   const [expErr, setExpErr] = useState<{ key: string; msg: string } | null>(null)
   const [expCopied, setExpCopied] = useState('')
+  // Esc сперва закрывает открытый выбор заглушки, пока идет действие - молчит, потом закрывает карточку
+  useEscape(() => {
+    if (jobBusy || nodeBusy || expBusy) return
+    if (muteOpen) return setMuteOpen(false)
+    if (jobMuting) return setJobMuting(false)
+    onClose()
+  })
   // отметку ставит любой, кроме наблюдателя: доступ панели к kube-api для нее не нужен
   const canMark = !isViewer
   // лог упавшего Job - то же чтение логов пода: нужен доступ панели к kube-api
@@ -1144,7 +1163,7 @@ function KubeHostModal({
   const empty = (text: string) => <div className="srv-empty">{text}</div>
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -1784,23 +1803,18 @@ export function KuberPage({
     localStorage.setItem('kervax_kube_groupby', g)
   }
 
-  const load = useCallback(() => {
-    listServers()
-      .then((s) => {
-        setServers(s)
-        setErr(null)
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) return onUnauthorized()
-        setErr(e instanceof Error ? e.message : t('Ошибка'))
-      })
-  }, [onUnauthorized, t])
-
-  useEffect(() => {
-    load()
-    const id = window.setInterval(load, 12000)
-    return () => window.clearInterval(id)
-  }, [load])
+  const load = usePoll(
+    listServers,
+    (s) => {
+      setServers(s)
+      setErr(null)
+    },
+    (e) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setErr(e instanceof Error ? e.message : t('Ошибка'))
+    },
+    12000,
+  )
 
   // поды, упершиеся в лимит памяти, по всем нодам: агент ноды знает свои поды, а список подов
   // кластера - у той ноды, где kube-api

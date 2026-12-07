@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
@@ -51,6 +51,7 @@ import { shq } from './shell'
 import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_STORAGE, backupStorageGuard, safeBackupDataDir } from './backupStorageCommand'
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
+import { usePoll } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { useI18n, currentLang, tr } from './i18n'
 import { toastError } from './toast'
@@ -3905,23 +3906,18 @@ export function BackupsPage({
     localStorage.setItem('kervax_backup_groupby', g)
   }
 
-  const load = useCallback(() => {
-    return listServers()
-      .then((s) => {
-        setServers(s)
-        setErr(null)
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) return onUnauthorized()
-        setErr(e instanceof Error ? e.message : t('Ошибка'))
-      })
-  }, [onUnauthorized, t])
-
-  useEffect(() => {
-    load()
-    const id = window.setInterval(load, 12000)
-    return () => window.clearInterval(id)
-  }, [load])
+  const load = usePoll(
+    listServers,
+    (s) => {
+      setServers(s)
+      setErr(null)
+    },
+    (e) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setErr(e instanceof Error ? e.message : t('Ошибка'))
+    },
+    12000,
+  )
 
   const backupServers = (servers ?? [])
     .filter((s) => s.last_report?.backup_server?.present || isMirror(s))

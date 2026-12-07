@@ -1,7 +1,7 @@
 import { WindowsServicesCard } from './WindowsServicesCard'
 import { localizeInstallCmd, withGre, withProxy } from './installProxy'
 import { InstallPath, type InstallMode } from './InstallPath'
-import { Fragment, type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   agentUpdate,
@@ -83,6 +83,7 @@ import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
 import { currentLang, useI18n } from './i18n'
 import { useEscape } from './useEscape'
+import { browserEnv, metricsEvery, startTicker, usePoll } from './poll'
 import { ServerDeleteDialog } from './ServerDeleteDialog'
 import { toastError } from './toast'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -5381,27 +5382,21 @@ export function ServersPage({ onUnauthorized, openServerId, openServerSec, onCon
       return n
     })
 
-  const load = useCallback(() => {
-    listServers()
-      .then((s) => {
-        setServers(s)
-        setErr(null)
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) return onUnauthorized()
-        setErr(e instanceof Error ? e.message : t('Ошибка'))
-      })
-  }, [onUnauthorized, t])
-
-  useEffect(() => {
-    load()
-    // не дёргаем список, пока пользователь тащит сервер / сохраняется перенос —
-    // иначе оптимистичное состояние мигнёт назад
-    const id = window.setInterval(() => {
-      if (!busyRef.current) load()
-    }, 12000)
-    return () => window.clearInterval(id)
-  }, [load])
+  // не дёргаем список, пока пользователь тащит сервер / сохраняется перенос —
+  // иначе оптимистичное состояние мигнёт назад
+  const load = usePoll(
+    listServers,
+    (s) => {
+      setServers(s)
+      setErr(null)
+    },
+    (e) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setErr(e instanceof Error ? e.message : t('Ошибка'))
+    },
+    12000,
+    () => busyRef.current,
+  )
 
   // раздел из URL (?sec=diskfill) запоминаем ОТДЕЛЬНО: id ниже сразу «съедается»,
   // и сравнивать с ним на отрисовке уже нельзя — раздел терялся, деталь открывалась
@@ -6763,14 +6758,13 @@ function ServerChartModal({
   useEffect(() => {
     setMetrics(null)
     let alive = true // ответ за прошлый период или зум не перетирает выбранный
-    const run = () =>
-      serverMetrics(server.id, hours, zoom ?? undefined).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
-    run()
-    // на зуме не автообновляем — фиксированное окно
-    const id = zoom ? 0 : window.setInterval(run, 15000)
+    const run = (signal: AbortSignal) =>
+      serverMetrics(server.id, hours, zoom ?? undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+    // на зуме не автообновляем — фиксированное окно; неделя и больше - раз в минуту (poll.ts)
+    const stop = startTicker(run, zoom ? null : metricsEvery(hours, 15000), browserEnv())
     return () => {
       alive = false
-      window.clearInterval(id)
+      stop()
     }
   }, [server.id, hours, zoom])
 
@@ -6936,12 +6930,13 @@ function ServerDetail({
     setMetrics(null)
     // поздний ответ за прошлый период не должен лечь на выбранный ("90д", потом сразу "1ч")
     let alive = true
-    const run = () => serverMetrics(s.id, hours).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
-    run()
-    const id = window.setInterval(run, 12000)
+    const run = (signal: AbortSignal) =>
+      serverMetrics(s.id, hours, undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+    // без наложения и паузой в фоне; неделя и больше - раз в минуту (poll.ts)
+    const stop = startTicker(run, metricsEvery(hours, 12000), browserEnv())
     return () => {
       alive = false
-      window.clearInterval(id)
+      stop()
     }
   }, [s.id, hours])
 

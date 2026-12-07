@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { KnownIssue, Server } from './api'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 import { kindLabel, type TFn } from './mutes'
 import { knownActive, knownMeta, knownText, srvIssuesRaw } from './serverUtils'
 
@@ -50,6 +51,13 @@ export function KnownDialog({
   const [days, setDays] = useState(0)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  // Esc и "Отмена": набранное не пропадает молча
+  const close = () => {
+    if (busy) return
+    if (text.trim() && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    onClose()
+  }
+  useEscape(close)
   const save = async () => {
     setBusy(true)
     setErr('')
@@ -62,7 +70,7 @@ export function KnownDialog({
   }
   return (
     <div className="modal-backdrop">
-      <div className="card known-dialog" onClick={(e) => e.stopPropagation()}>
+      <div className="card known-dialog" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <h3>📌 {t('Известная проблема')}</h3>
         <div className="muted small">{title}</div>
         <textarea
@@ -90,7 +98,7 @@ export function KnownDialog({
           <button disabled={busy || !text.trim()} onClick={save}>
             {t('Отметить')}
           </button>
-          <button className="ghost" disabled={busy} onClick={onClose}>
+          <button className="ghost" disabled={busy} onClick={close}>
             {t('Отмена')}
           </button>
         </div>

@@ -4,6 +4,7 @@ import { backupCommand, backupCommandStatus, type Server } from './api'
 import { useAuth } from './auth'
 import { CountryFlag } from './CountryFlag'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 import { LockedLogs } from './LogsLocked'
 
 // Журнал systemd по запросу (агент 2.29, helper units-setup 0.4): юнит, вся система или ядро,
@@ -63,6 +64,7 @@ const WARN_RE = /\b(warn|warning|deprecated|timeout|timed out|retry)\b/i
 
 export function JournalModal({ server: s, unit: unit0, onClose }: { server: Server; unit: string; onClose: () => void }) {
   const { t } = useI18n()
+  useEscape(onClose)
   const known = useMemo(() => knownUnits(s), [s])
   const first = unit0 === '_all' || unit0 === '_kernel' ? unit0 : normUnit(unit0)
   const [draft, setDraft] = useState(first.startsWith('_') ? '' : first)
@@ -104,6 +106,10 @@ export function JournalModal({ server: s, unit: unit0, onClose }: { server: Serv
         if (my === seq.current) setLoading(false)
       }
     })()
+    // окно закрыли или запросили другое: цикл выше перестает спрашивать статус
+    return () => {
+      seq.current++
+    }
   }, [p, s.id, t])
 
   const set = (patch: Partial<Params>) => setP((cur) => ({ ...cur, ...patch, n: cur.n + 1 }))
@@ -146,7 +152,7 @@ export function JournalModal({ server: s, unit: unit0, onClose }: { server: Serv
   const bySize = !cut && (text?.length ?? 0) >= 80_000
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3 className="mono">
             {title} <span className="muted small">· <CountryFlag code={s.country} /> {s.name}</span>

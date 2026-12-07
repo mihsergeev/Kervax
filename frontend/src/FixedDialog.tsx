@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ApiError } from './api'
 import { useI18n } from './i18n'
+import { useEscape } from './useEscape'
 
 // Виды, у которых есть "Починили" (backend app/fixed.py KINDS, тест сверяет): счет по окну
 // (перезапуски, OOM, 5xx, логи, упавшие Job) начинается с отметки, состояние (диск, юниты, поды)
@@ -36,6 +37,13 @@ export function FixedDialog({
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [still, setStill] = useState('')
+  // Esc и "Отмена": набранное "что сделали" не пропадает молча
+  const close = () => {
+    if (busy) return
+    if (text.trim() && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    onClose()
+  }
+  useEscape(close)
   const save = async () => {
     setBusy(true)
     setErr('')
@@ -52,7 +60,7 @@ export function FixedDialog({
   }
   return (
     <div className="modal-backdrop">
-      <div className="card known-dialog" onClick={(e) => e.stopPropagation()}>
+      <div className="card known-dialog" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <h3>✅ {t('Починили')}</h3>
         <div className="muted small">{title}</div>
         <textarea
@@ -83,7 +91,7 @@ export function FixedDialog({
               📌 {t('Известная проблема')}
             </button>
           )}
-          <button className="ghost" disabled={busy && !still} onClick={onClose}>
+          <button className="ghost" disabled={busy && !still} onClick={close}>
             {t('Отмена')}
           </button>
         </div>

@@ -5,6 +5,7 @@ import './App.css'
 import App from './App.tsx'
 import { I18nProvider } from './i18n'
 import { installErrorHandlers } from './errorLog'
+import { ErrorBoundary } from './ErrorBoundary'
 
 // ошибки интерфейса уходят в журнал ошибок панели (errorLog.ts)
 installErrorHandlers()
@@ -20,7 +21,10 @@ try {
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <I18nProvider>
-      <App />
+      {/* последний рубеж: шапка и все, что вне границ App, без белой страницы */}
+      <ErrorBoundary resetKey="" root>
+        <App />
+      </ErrorBoundary>
     </I18nProvider>
   </StrictMode>,
 )

@@ -21,6 +21,8 @@ import {
 import { useAuth } from './auth'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { useI18n } from './i18n'
+import { isAbort, usePoll, waitCommand } from './poll'
+import { useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
 import { DOCKRISK_MUTE, NOBOOT_MUTE, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
@@ -76,16 +78,11 @@ async function runAndWait(
   container: string,
   action: 'restart' | 'stop' | 'start' | 'logs',
   opts: { tail?: number; since?: number } = {},
+  signal?: AbortSignal, // окно закрыли: статус больше не спрашиваем
 ): Promise<DockerCommand> {
   const c = await dockerCommand(serverId, container, action, opts)
-  let last = c
   // диапазон по времени может тянуть больше — ждём подольше
-  const maxTries = opts.since ? 200 : 100
-  for (let i = 0; i < maxTries && last.status !== 'done' && last.status !== 'error'; i++) {
-    await new Promise((r) => setTimeout(r, 300))
-    last = await dockerCommandStatus(serverId, c.id)
-  }
-  return last
+  return waitCommand(c, () => dockerCommandStatus(serverId, c.id), opts.since ? 200 : 100, signal)
 }
 
 // Внешний прокси с docker-сокетом: что добавить в его compose, чтобы он читал докер через
@@ -321,6 +318,7 @@ function upgradeText(st: UpStep, p: ProxyOld, codes: boolean, t: (k: string, p?:
 function ProxyOldWarning({ server: s, items, canAct, onChanged }: { server: Server; items: ProxyOld[]; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const live = items.filter((p) => !p.muted)
   const muted = items.filter((p) => p.muted)
   const toggle = (key: string, on: boolean) => {
@@ -460,6 +458,7 @@ function StartCapsNote({ items }: { items: DockerRiskStart[] }) {
 function DindNote({ server: s, canAct, onChanged }: { server: Server; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const items = (s.docker_risk ?? []).filter((x) => x.note && !x.muted)
   const facts = (d: DindInfo) => [
     d.run ? t('сейчас контейнеров внутри: {n}', { n: d.run }) : d.ran ? t('внутри запускались контейнеры') : '',
@@ -512,6 +511,7 @@ function DindNote({ server: s, canAct, onChanged }: { server: Server; canAct: bo
 function RiskWarning({ server: s, canAct, onChanged }: { server: Server; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const items = s.docker_risk ?? []
   const pending = s.docker_risk_pending ?? []
   const live = items.filter((x) => !x.muted && !x.note)
@@ -598,6 +598,7 @@ function RiskWarning({ server: s, canAct, onChanged }: { server: Server; canAct:
 function NoBootWarning({ server: s, canAct, onChanged }: { server: Server; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const items = s.noboot?.docker ?? []
   const live = items.filter((x) => !x.muted)
   const muted = items.filter((x) => x.muted)
@@ -705,6 +706,7 @@ function ContainerRow({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState<string | null>(null)
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const act = async (action: 'restart' | 'stop' | 'start') => {
     const label = { restart: t('перезапустить'), stop: t('остановить'), start: t('запустить') }[action]
@@ -844,14 +846,21 @@ function LogsModal({
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<string | null>(null)
   const [range, setRange] = useState<LogRange>('tail')
+  useEscape(onClose)
+  // ожидание логов: новый период или закрытое окно отменяют прошлое
+  const wait = useRef<AbortController | null>(null)
   const load = useCallback(
     async (r: LogRange) => {
+      wait.current?.abort()
+      const ac = new AbortController()
+      wait.current = ac
       setLoading(true)
       setErr(null)
       setRange(r)
       const opts = r === 'tail' ? { tail: 400 } : { since: r === 'hour' ? 3600 : 86400 }
       try {
-        const res = await runAndWait(server.id, container, 'logs', opts)
+        const res = await runAndWait(server.id, container, 'logs', opts, ac.signal)
+        if (ac.signal.aborted) return
         if (res.status === 'done') setLogs(res.result ?? '')
         else if (logsTargetGone(res)) {
           // нажали в списке, загруженном до пересоздания контейнера: это не сбой, список устарел
@@ -859,15 +868,16 @@ function LogsModal({
           gone.current?.()
         } else setErr(cmdState(res) === 'wait' ? cmdWaitText() : res.result || t('не удалось получить логи'))
       } catch (e) {
-        setErr(e instanceof Error ? e.message : t('ошибка'))
+        if (!isAbort(e, ac.signal)) setErr(e instanceof Error ? e.message : t('ошибка'))
       } finally {
-        setLoading(false)
+        if (!ac.signal.aborted) setLoading(false)
       }
     },
     [server.id, container, t],
   )
   useEffect(() => {
-    load('tail')
+    void load('tail')
+    return () => wait.current?.abort()
   }, [load])
   const download = () => {
     const blob = new Blob([logs ?? ''], { type: 'text/plain;charset=utf-8' })
@@ -890,7 +900,7 @@ function LogsModal({
   const view = truncated ? logs!.slice(-VIEW_MAX) : logs
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3 className="mono">
             {container} <span className="muted small">· <CountryFlag code={server.country} /> {server.name}</span>
@@ -976,6 +986,7 @@ function DockerHostModal({
   onChanged: () => void
 }) {
   const { t } = useI18n()
+  useEscape(onClose)
   // логи - тоже команда агенту (POST): учетке только для просмотра - если админ разрешил галкой
   const { canLogs } = useAuth()
   const [logs, setLogs] = useState<string | null>(null)
@@ -1175,7 +1186,7 @@ function DockerHostModal({
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -1532,23 +1543,18 @@ export function DockerPage({
     localStorage.setItem('kervax_docker_groupby', g)
   }
 
-  const load = useCallback(() => {
-    listServers()
-      .then((s) => {
-        setServers(s)
-        setErr(null)
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) return onUnauthorized()
-        setErr(e instanceof Error ? e.message : t('Ошибка'))
-      })
-  }, [onUnauthorized, t])
-
-  useEffect(() => {
-    load()
-    const id = window.setInterval(load, 12000)
-    return () => window.clearInterval(id)
-  }, [load])
+  const load = usePoll(
+    listServers,
+    (s) => {
+      setServers(s)
+      setErr(null)
+    },
+    (e) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setErr(e instanceof Error ? e.message : t('Ошибка'))
+    },
+    12000,
+  )
 
   const allHosts = (servers ?? [])
     .map((s) => ({ s, d: s.last_report?.docker }))

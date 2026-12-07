@@ -21,6 +21,7 @@ import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
+import { untilText } from './dupPause'
 import { AlertDeliveryStatus } from './AlertDeliveryStatus'
 
 type Props = {
@@ -86,7 +87,7 @@ const LEAD: Record<string, string> = {
 const key = (x: unknown) => JSON.stringify(x)
 
 export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryCount, onDeliveryCount }: Props) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   // последний конфиг с сервера: то, что не правится (опрос бота, группы, сбои чатов)
   const [cfg, setCfg] = useState<AlertConfig | null>(null)
   const [f, setF] = useState<Form | null>(null)
@@ -292,7 +293,7 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
           )}
           {paused && cfg && (
             <span className="al-state al-state-pause small" title={t('Копии алертов групп в основной чат не идут')}>
-              {t('⏸ Копии на паузе {when}', { when: untilText(cfg.dup_pause, cfg.tz, t) })}
+              {t('⏸ Копии на паузе {when}', { when: untilText(cfg.dup_pause, cfg.tz, lang, t) })}
             </span>
           )}
           <button className="ghost" onClick={close}>
@@ -580,27 +581,10 @@ function RouteMap({
 
 const pauseOn = (p: DupPause | undefined) => !!p?.on && (!p.until || new Date(p.until).getTime() > Date.now())
 
-// "до 21:30", "до 09:00 30.10" по поясу панели или "пока не включите"
-function untilText(p: DupPause, tz: string, t: (s: string, v?: Record<string, string | number>) => string) {
-  if (!p.until) return t('пока не включите')
-  const d = new Date(p.until)
-  const fmt = (o: Intl.DateTimeFormatOptions) => {
-    try {
-      return d.toLocaleString('ru-RU', { ...o, timeZone: tz || undefined })
-    } catch {
-      return d.toLocaleString('ru-RU', o)
-    }
-  }
-  const hm = fmt({ hour: '2-digit', minute: '2-digit' })
-  const day = fmt({ day: '2-digit', month: '2-digit' })
-  const today = new Date().toLocaleString('ru-RU', { day: '2-digit', month: '2-digit' })
-  return t('до {time}', { time: day === today ? hm : `${hm} ${day}` })
-}
-
 // Пауза копий: человек сидит в чате группы и не хочет видеть те же алерты второй раз в основном
 // чате. На время, сразу, без "Сохранить"; время вышло - копии вернулись сами
 function DupPauseBar({ cfg, onSet }: { cfg: AlertConfig; onSet: (op: '2h' | 'morning' | 'forever' | 'off') => void }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const routed = cfg.routes.chats.some((c) => c.server_groups.length || c.site_groups.length)
   if (!cfg.telegram_token || !cfg.telegram_chat || !routed) return null
   const crit = cfg.tg_buttons
@@ -610,7 +594,7 @@ function DupPauseBar({ cfg, onSet }: { cfg: AlertConfig; onSet: (op: '2h' | 'mor
     return (
       <div className="al-note al-note-warn al-dup">
         <span>
-          <b>{t('⏸ Копии в основной чат на паузе {when}', { when: untilText(cfg.dup_pause, cfg.tz, t) })}</b>
+          <b>{t('⏸ Копии в основной чат на паузе {when}', { when: untilText(cfg.dup_pause, cfg.tz, lang, t) })}</b>
           <br />
           {t('Алерты групп со своим чатом приходят только туда.')} {crit}
         </span>
