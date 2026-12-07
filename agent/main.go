@@ -1418,10 +1418,13 @@ func downloadBinary(base, ver string, art artifact) ([]byte, error) {
 	u := base + "/api/agent/download/" + runtime.GOARCH
 	resumed := false
 	bin, err := httpGetChunkedFrom(u, art.Size, ver, &resumed)
-	if err == nil && resumed && !artifactMatches(bin, art) {
+	key := ver + " " + art.SHA256
+	if err == nil && resumed && !artifactMatches(bin, art) && resumeMismatch.Swap(key) != key {
 		// Огрызок прошлой попытки мог испортиться (сбой питания до записи данных на диск, порча
 		// файла), и склейка с ним не сходится с подписанным sha256. Это еще не подмена: огрызок
-		// выбрасываем и качаем с нуля. Вердикт выносит selfUpdate - по скачанному целиком.
+		// выбрасываем и качаем с нуля. Вердикт выносит selfUpdate - по скачанному целиком или по
+		// второму несовпадению этой версии: на канале, который за попытку файл целиком не тянет,
+		// скачивание с нуля тоже кончается докачкой, и без этого чужой бинарь качался бы по кругу.
 		fmt.Printf("kervax-agent: докачанный бинарь %s не сошелся с подписанным, качаю заново с нуля\n", ver)
 		if pp := partPath(ver, art.Size); pp != "" {
 			os.Remove(pp)
@@ -1431,8 +1434,14 @@ func downloadBinary(base, ver string, art artifact) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("скачивание бинаря: %w", err)
 	}
+	if artifactMatches(bin, art) {
+		resumeMismatch.CompareAndSwap(key, "") // порча была своя: следующая снова получит перекачку
+	}
 	return bin, nil
 }
+
+// resumeMismatch - "<версия> <sha256>", у которой докачка уже раз не сошлась с подписанным
+var resumeMismatch atomic.Value // string
 
 // artifactMatches - размер и sha256 совпали с подписанным манифестом
 func artifactMatches(bin []byte, art artifact) bool {

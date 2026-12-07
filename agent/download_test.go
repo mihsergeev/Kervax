@@ -347,3 +347,75 @@ func TestResumedMismatchRedownloadsFromScratch(t *testing.T) {
 		t.Fatalf("чужой бинарь: err=%v скачиваний с нуля=%d", err, full)
 	}
 }
+
+// Канал за попытку целиком файл не тянет, а панель отдает не тот бинарь: перекачка с нуля тоже
+// кончается докачкой. Второе несовпадение той же версии - вердикт (бинарь уходит в selfUpdate),
+// а не новый круг: иначе нода качала бы чужой бинарь бесконечно. Вердикт - по второй целой копии:
+// 2 x 64 КБ по 40 КБ за цикл - четвертый цикл (первая копия сходится на втором).
+func TestResumedMismatchOnLossyLinkGivesVerdict(t *testing.T) {
+	cleanupParts(t)
+	defer cleanupParts(t)
+	oldB, oldM := dlBackoff, dlBackoffMax
+	dlBackoff, dlBackoffMax = time.Millisecond, 2*time.Millisecond
+	defer func() { dlBackoff, dlBackoffMax = oldB, oldM }()
+	data := make([]byte, 64<<10)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	other := append([]byte{data[0] ^ 1}, data[1:]...)
+	sum := sha256.Sum256(data)
+	art := artifact{SHA256: hex.EncodeToString(sum[:]), Size: len(data)}
+	for cycle := 1; cycle <= 6; cycle++ {
+		var mu sync.Mutex
+		sent := 0 // за цикл канал отдает не больше 40 КБ, дальше 502
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/agent/download-gz/", http.NotFound)
+		mux.HandleFunc("/api/agent/download/", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			left := 40<<10 - sent
+			mu.Unlock()
+			if left <= 0 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			rw := &cutWriter{ResponseWriter: w, left: left}
+			defer func() {
+				mu.Lock()
+				sent += rw.n
+				mu.Unlock()
+			}()
+			http.ServeContent(rw, r, "a", time.Time{}, bytes.NewReader(other))
+		})
+		srv := httptest.NewServer(mux)
+		bin, err := downloadBinary(srv.URL, "9.05", art)
+		srv.Close()
+		if err == nil {
+			if !bytes.Equal(bin, other) {
+				t.Fatalf("цикл %d: скачано не то, что отдала панель", cycle)
+			}
+			if cycle > 4 {
+				t.Fatalf("вердикт только на цикле %d", cycle)
+			}
+			return
+		}
+	}
+	t.Fatal("за 6 циклов вердикта нет: чужой бинарь качается по кругу")
+}
+
+// cutWriter обрывает ответ, отдав left байт
+type cutWriter struct {
+	http.ResponseWriter
+	n, left int
+}
+
+func (c *cutWriter) Write(b []byte) (int, error) {
+	if len(b) > c.left-c.n {
+		k, _ := c.ResponseWriter.Write(b[:c.left-c.n])
+		c.n += k
+		c.ResponseWriter.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	n, err := c.ResponseWriter.Write(b)
+	c.n += n
+	return n, err
+}
