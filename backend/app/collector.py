@@ -10384,63 +10384,65 @@ _ALERT_HISTORY_KEEP = retention_mod.ALERTS_KEEP
 
 async def _prune(
     session_factory: async_sessionmaker[AsyncSession], settings: Settings
-) -> None:
+) -> dict[str, int]:
+    from sqlalchemy import Text, cast, null
+
     async with session_factory() as session:
         ret = await settings_store.get_retention(session, settings)
-        now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(days=ret["sample_days"])
-        srv_cutoff = now - timedelta(days=ret["server_days"])
-        await session.execute(delete(CheckSample).where(CheckSample.ts < cutoff))
-        await session.execute(delete(LocationSample).where(LocationSample.ts < cutoff))
-        await session.execute(delete(CheckIpSample).where(CheckIpSample.ts < cutoff))
-        await session.execute(delete(ServerMetric).where(ServerMetric.ts < srv_cutoff))
-        await session.execute(delete(WebErrorSample).where(WebErrorSample.ts < srv_cutoff))
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=ret["sample_days"])
+    srv_cutoff = now - timedelta(days=ret["server_days"])
+    lines_keep = retention_mod.WEB_LINES_KEEP
+    # docker/kube-команды (с логами) держим коротко — неделя, не тайм-серия
+    cmd_floor = now - retention_mod.COMMANDS_KEEP
+    W = WebErrorSample
+    # Таблицы с историей - пачками, каждая пачка своей транзакцией, с общим бюджетом времени
+    # (retention_mod.prune_batches): после снижения срока или простоя одна транзакция на все
+    # не укладывалась в command_timeout и откатывала всю чистку
+    jobs = [
+        ("check_samples", CheckSample, CheckSample.ts < cutoff, None),
+        ("location_samples", LocationSample, LocationSample.ts < cutoff, None),
+        ("check_ip_samples", CheckIpSample, CheckIpSample.ts < cutoff, None),
+        ("server_metrics", ServerMetric, ServerMetric.ts < srv_cutoff, None),
+        ("web_error_samples", W, W.ts < srv_cutoff, None),
         # Сами строки с 5xx - неделю: в них адреса клиентов и запросы целиком. Обнуляем
-        # полосой в два дня, чтобы не переписывать каждый раз весь месяц истории.
-        lines_keep = retention_mod.WEB_LINES_KEEP
-        await session.execute(
-            update(WebErrorSample)
-            .where(WebErrorSample.ts < now - lines_keep,
-                   WebErrorSample.ts > now - lines_keep - timedelta(days=2))
-            .values(lines=None)
-        )
-        await session.execute(delete(OomEvent).where(OomEvent.ts < srv_cutoff))
+        # полосой в два дня, чтобы не переписывать каждый раз весь месяц истории, и только там,
+        # где они еще есть: None из ORM лежит как JSON null, и без этого условия вся полоса
+        # переписывалась каждый час заново
+        ("web_error_lines", W, and_(W.ts < now - lines_keep, W.ts > now - lines_keep - timedelta(days=2),
+                                    W.lines.is_not(None), cast(W.lines, Text) != "null"), {"lines": null()}),
+        ("oom_events", OomEvent, OomEvent.ts < srv_cutoff, None),
+        ("link_samples", LinkSample, LinkSample.ts < srv_cutoff, None),
+        # история алертов маленькая, а нужна надолго: "как часто это было за квартал"
+        ("alert_events", AlertEvent, AlertEvent.ts < now - _ALERT_HISTORY_KEEP, None),
+        ("audit_log", AuditLog, AuditLog.ts < now - retention_mod.AUDIT_KEEP, None),
+        ("docker_commands", DockerCommand, DockerCommand.created_at < cmd_floor, None),
+        ("kube_commands", KubeCommand, KubeCommand.created_at < cmd_floor, None),
+        ("backup_commands", BackupCommand, BackupCommand.created_at < cmd_floor, None),
+        # ручные проверки нужны ровно на время ожидания ответа — итог уже в журнале
+        ("probe_requests", ProbeRequest, ProbeRequest.created_at < now - retention_mod.PROBES_KEEP, None),
+        # левые запросы к панели: алерту нужны последние 10 минут, окну - сутки
+        ("request_stats", RequestStat, RequestStat.minute < now - retention_mod.REQUESTS_KEEP, None),
+        # баны сканеров: история в карточке сервера
+        ("autoban_bans", AutobanBan, AutobanBan.since < now - retention_mod.AUTOBAN_KEEP, None),
+        # закрытые инциденты старше ретеншена тоже чистим
+        ("check_incidents", CheckIncident,
+         and_(CheckIncident.ended_at.is_not(None), CheckIncident.ended_at < cutoff), None),
+    ]
+    done, left = await retention_mod.prune_batches(session_factory, jobs)
+    if left:
+        log.info("чистка не уложилась в бюджет, остаток в следующий запуск: %s", ", ".join(left))
+    # мелкие таблицы (свои правила, составной ключ) - одной короткой транзакцией
+    async with session_factory() as session:
         await oom_mod.prune(session, now)
-        await session.execute(delete(LinkSample).where(LinkSample.ts < srv_cutoff))
         await session.execute(delete(ServerTraffic).where(ServerTraffic.day < (now - traffic_mod.KEEP).date()))
         await session.execute(delete(ServerUsage).where(
             ServerUsage.hour < int((now - usage_mod.KEEP).timestamp() // 3600)))
-        # история алертов маленькая, а нужна надолго: "как часто это было за квартал"
-        await session.execute(delete(AlertEvent).where(AlertEvent.ts < now - _ALERT_HISTORY_KEEP))
-        await session.execute(delete(AuditLog).where(AuditLog.ts < now - retention_mod.AUDIT_KEEP))
-        # docker/kube-команды (с логами) держим коротко — неделя, не тайм-серия
-        cmd_floor = now - retention_mod.COMMANDS_KEEP
-        await session.execute(delete(DockerCommand).where(DockerCommand.created_at < cmd_floor))
-        await session.execute(delete(KubeCommand).where(KubeCommand.created_at < cmd_floor))
-        await session.execute(delete(BackupCommand).where(BackupCommand.created_at < cmd_floor))
-        # ручные проверки нужны ровно на время ожидания ответа — итог уже в журнале
-        await session.execute(
-            delete(ProbeRequest).where(ProbeRequest.created_at < now - retention_mod.PROBES_KEEP)
-        )
-        # левые запросы к панели: алерту нужны последние 10 минут, окну - сутки
-        await session.execute(
-            delete(RequestStat).where(RequestStat.minute < now - retention_mod.REQUESTS_KEEP)
-        )
-        # баны сканеров: история в карточке сервера
-        await session.execute(
-            delete(AutobanBan).where(AutobanBan.since < now - retention_mod.AUTOBAN_KEEP)
-        )
         # журнал ошибок панели: месяц и не больше panel_errors.MAX_ROWS строк
         await panel_errors.prune(session, now)
         # разовые проверки доменов из мастера живут часы; неделя — с большим запасом
         await session.execute(
             delete(DomainProbe).where(DomainProbe.started_at < now - retention_mod.DOMAIN_PROBES_KEEP)
-        )
-        # закрытые инциденты старше ретеншена тоже чистим
-        await session.execute(
-            delete(CheckIncident).where(
-                CheckIncident.ended_at.is_not(None), CheckIncident.ended_at < cutoff
-            )
         )
         await session.commit()
     # очередь уведомлений - своими короткими пачками, после общего commit: удаление не держит
@@ -10448,6 +10450,7 @@ async def _prune(
     from app import notification_store
     await notification_store.prune(session_factory, now - retention_mod.NOTIFY_KEEP,
                                    now - retention_mod.NOTIFY_STALE_KEEP)
+    return done
 
 
 async def _deliver_pending(session_factory, settings: Settings) -> None:

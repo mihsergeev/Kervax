@@ -9,9 +9,10 @@ TOAST). SQLite без dbstat знает только размер всей ба�
 то, что удаляется."""
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import settings_store
@@ -58,6 +59,43 @@ FIXED = [
     ("panel_errors", panel_errors_mod.KEEP, ["panel_errors"]),
     ("notifications", NOTIFY_KEEP, ["notification_deliveries", "notification_events", "notification_streams"]),
 ]
+# Чистка (collector._prune): строк в одной транзакции и секунд на запуск, остаток - в следующий
+PRUNE_BATCH = 20_000
+PRUNE_BUDGET_S = 60.0
+_clock = time.monotonic
+
+
+async def prune_batches(factory, jobs, *, batch: int | None = None,
+                        budget: float | None = None) -> tuple[dict[str, int], list[str]]:
+    """Удалить (или обновить) строки пачками. jobs - [(имя, модель с id, условие, values)]:
+    values=None - DELETE, иначе UPDATE ... SET values; условие должно перестать выполняться для
+    обработанной строки. Пачка - id в подзапросе с LIMIT и своя транзакция: одна транзакция на
+    десятки миллионов строк (снизили срок хранения, панель стояла) не укладывалась в
+    command_timeout, и откатывалась вся чистка, каждый час заново. По кругу по пачке на таблицу:
+    одна большая таблица не забирает весь бюджет. После budget секунд новая пачка не начинается,
+    остаток доделает следующий запуск. Возвращает строк по именам и имена недоделанных."""
+    batch = max(1, int(PRUNE_BATCH if batch is None else batch))
+    deadline = _clock() + max(0.0, float(PRUNE_BUDGET_S if budget is None else budget))
+    done = {name: 0 for name, *_rest in jobs}
+    todo = list(jobs)
+    while todo:
+        for job in list(todo):
+            if _clock() >= deadline:
+                return done, [name for name, *_rest in todo]
+            name, model, cond, values = job
+            ids = select(model.id).where(cond).order_by(model.id).limit(batch)
+            stmt = delete(model) if values is None else update(model).values(**values)
+            async with factory() as session:
+                res = await session.execute(stmt.where(model.id.in_(ids))
+                                            .execution_options(synchronize_session=False))
+                await session.commit()
+            n = max(res.rowcount or 0, 0)
+            done[name] += n
+            if n < batch:
+                todo.remove(job)
+    return done, []
+
+
 # примерный размер строки с индексами, байт (по продам) - только для оценки в SQLite
 _ROW = {"server_metrics": 1400, "check_samples": 150, "location_samples": 150, "check_ip_samples": 220,
         "web_error_samples": 700, "link_samples": 190, "server_events": 160, "check_incidents": 400}

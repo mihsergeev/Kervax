@@ -2415,6 +2415,162 @@ def _bin_metrics(rows: list[ServerMetric], hours: float) -> list[ServerMetricOut
     return out
 
 
+# Как график метрик сводит строки в точку (бакет) - для расчета в SQL (_metrics_pg). Эталон -
+# _bin_metrics: SQLite считает им, а тест сверяет с ним SQL. Поле ServerMetricOut, которого нет
+# ни в одном списке, ловит тест.
+_METRIC_AVG = (
+    "cpu_percent", "mem_percent", "disk_percent", "load1", "net_rx", "net_tx", "disk_read", "disk_write",
+    "disk_read_iops", "disk_write_iops", "cpu_user", "cpu_system", "cpu_iowait", "cpu_irq", "cpu_freq",
+    "cpu_temp", "cpu_throttle", "mem_cache", "mem_free", "swap_in", "swap_out", "mem_slab", "mem_dirty",
+    "mem_writeback", "conntrack_count", "conntrack_max", "sock_used", "sock_tcp", "sock_tcp_tw", "sock_udp",
+    "web_rpm", "web_5xx",
+)
+# списки [{имя, значения}]: среднее по имени - столбец, ключ имени, значения, знаков после запятой
+_METRIC_NAMED = (
+    ("net_ifaces", "if", ("rx", "tx", "errs", "drops"), 2),
+    ("disk_devs", "dev", ("util", "await", "temp"), 1),
+    ("gpu", "g", ("u", "m", "t", "p"), 1),
+    ("llm", "k", ("run", "wait", "kv", "gen", "req", "ttft", "tpot", "e2e"), 4),
+)
+# разбивка "пятерка за минуту": сумма по имени на все строки бакета с разбивкой (см. avg_parts)
+_METRIC_PARTS = (("web_top", "k", ("r", "e")), ("web_codes", "c", ("n",)))
+
+
+def _metric_step(hours: float) -> int:
+    return max(int(hours * 3600 // 300), 15)
+
+
+def _by_name(acc: dict | None) -> list:
+    """Имена по порядку, как sorted() у _bin_metrics. Имена разных типов он сравнить не мог и
+    падал; здесь они идут по типу."""
+    try:
+        return sorted((acc or {}).items(), key=lambda kv: kv[0])
+    except TypeError:
+        return sorted((acc or {}).items(), key=lambda kv: (type(kv[0]).__name__, str(kv[0])))
+
+
+async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours: float) -> list[ServerMetricOut]:
+    """То же, что _bin_metrics, но бакеты считает PostgreSQL, и в Python приходят готовые точки
+    (до ~300), а не строки окна. За 30-90 дней это 43-130 тыс. строк с JSON-столбцами, их разбор
+    занимал секунды event loop, общего с приемом отчетов. SQL ниже собран только из констант."""
+    from sqlalchemy import JSON, BigInteger, text
+
+    step = _metric_step(hours)
+    b = f"floor(extract(epoch FROM ts) / {step})::bigint"
+    w = "server_id = :sid AND ts >= :lo AND ts <= :hi"
+    p = {"sid": server_id, "lo": lo, "hi": hi}
+
+    # Не массив (NULL, JSON null, объект) - пустой массив, а не ошибка
+    def arr(col: str) -> str:
+        return f"CASE WHEN json_typeof({col}) = 'array' THEN {col} ELSE '[]'::json END"
+
+    # Значение - как его складывал Python: число, true/false - 1/0, прочее мимо. Только через
+    # json: text и float8 падали бы на \u0000 и на true, и одна такая строка роняла весь график
+    def val(x: str) -> str:
+        return (f"CASE json_typeof({x}) WHEN 'number' THEN ({x})::text::float8 "
+                f"WHEN 'boolean' THEN CASE WHEN ({x})::text = 'true' THEN 1::float8 ELSE 0::float8 END END")
+
+    # Разбор списков PostgreSQL оценивает в 100 строк на вызов, считает запрос огромным и
+    # компилирует его JIT: это до секунды на запрос при реальных миллисекундах. Только в этой
+    # транзакции
+    await session.execute(text("SET LOCAL jit = off"))
+    # None у Python - и SQL NULL, и JSON null
+    have = [f"count(*) FILTER (WHERE json_typeof({c}) <> 'null')" for c, _k, _v in _METRIC_PARTS]
+    rows = (await session.execute(text(
+        f"SELECT {b} AS b, {', '.join(f'avg({c})' for c in _METRIC_AVG)}, sum(coalesce(oom_kill, 0)), "
+        f"{', '.join(have)} FROM server_metrics WHERE {w} GROUP BY 1 ORDER BY 1"), p)).all()
+    if not rows:
+        return []
+
+    # по ядрам: среднее i-го ядра по строкам с непустым списком, ядер - как в самом коротком;
+    # не число среди них (Python на нем падал) - ядер у точки нет
+    cores: dict[int, list] = {}
+    for bk, _i, v, n_all, n_num in (await session.execute(text(
+        f"WITH r AS MATERIALIZED (SELECT {b} AS b, cpu_cores_pct AS a FROM server_metrics "
+        f"WHERE {w} AND json_typeof(cpu_cores_pct) = 'array'), "
+        "n AS (SELECT b, min(json_array_length(a)) AS n FROM r WHERE json_array_length(a) > 0 GROUP BY b) "
+        f"SELECT r.b, e.i, avg({val('e.v')}), count(*), count({val('e.v')}) "
+        "FROM r JOIN n ON n.b = r.b, json_array_elements(r.a) WITH ORDINALITY AS e(v, i) "
+        "WHERE e.i <= n.n GROUP BY r.b, e.i ORDER BY r.b, e.i"), p)).all():
+        cores.setdefault(bk, []).append(round(v, 1) if n_num == n_all and v is not None else None)
+
+    # Списки по имени - одним запросом: столбец, бакет, имя сырым JSON и по каждому значению сумма
+    # и число. Не объект в списке дает пустую строку и пропускается. Имя раскодирует Python
+    # (json.loads), он же сводит имена и отбрасывает пустые, как прежний расчет.
+    # \u0000 PostgreSQL не переводит в text и падает на любом разборе полей объекта (json_to_record,
+    # ->, json_each), даже если поле с ним не нужно. Такой объект SQL не разбирает, а отдает текстом
+    # (raw, вместе с числом одинаковых): его считает Python по тем же правилам
+    width = max(len(v) for _c, _k, v, _n in _METRIC_NAMED)
+    lists = [(c, k, v) for c, k, v, _n in _METRIC_NAMED] + list(_METRIC_PARTS)
+    nul = "strpos(j.e::text, '\\u0000') > 0"
+    parts = []
+    for col, key, vals in lists:
+        aggs = []
+        for v in vals:
+            x = f'x."{v}"'
+            aggs.append(f"sum({val(x)}), count({val(x)})")
+        aggs += ["NULL::float8, NULL::bigint"] * (width - len(vals))
+        cols = ", ".join(f'"{f}" json' for f in (key, *vals))
+        # OFFSET 0: подзапрос не разворачивается, бакет считается на строку, а не на элемент
+        parts.append(
+            f"SELECT '{col}' AS src, m.b, x.\"{key}\"::text AS name, CASE WHEN {nul} THEN j.e::text END AS raw, "
+            f"count(*), {', '.join(aggs)} "
+            f"FROM (SELECT {b} AS b, {col} AS c FROM server_metrics WHERE {w} OFFSET 0) m, "
+            f"json_array_elements({arr('m.c')}) AS j(e), "
+            f"json_to_record(CASE WHEN json_typeof(j.e) = 'object' AND NOT {nul} THEN j.e ELSE '{{}}'::json END) "
+            f"AS x({cols}) "
+            f"WHERE x.\"{key}\" IS NOT NULL OR (json_typeof(j.e) = 'object' AND {nul}) GROUP BY 2, 3, 4")
+    spec = {col: (key, vals) for col, key, vals in lists}
+
+    def num(x) -> float | None:  # как val(): число, true/false - 1/0, прочее мимо
+        return float(x) if isinstance(x, (int, float)) else None
+
+    items: dict[tuple[str, int], dict] = {}
+    for src, bk, name_js, raw, dup, *agg in (await session.execute(text(" UNION ALL ".join(parts)), p)).all():
+        try:
+            if raw is None:
+                name = json.loads(name_js)
+            else:
+                key, vals = spec[src]
+                obj = json.loads(raw)
+                name = obj.get(key)
+                agg = [None] * (2 * width)
+                for i, v in enumerate(vals):
+                    x = num(obj.get(v))
+                    if x is not None:
+                        agg[2 * i], agg[2 * i + 1] = x * dup, dup
+            slot = items.setdefault((src, bk), {}).setdefault(name, [0.0, 0] * width) if name else None
+        except (TypeError, ValueError, AttributeError):  # имя-список/объект: прежний расчет на нем падал
+            continue
+        for i, x in enumerate(agg):
+            if slot is not None and x is not None:
+                slot[i] += x
+
+    # заполнение по разделам: последний непустой снимок бакета
+    disks = dict((await session.execute(text(
+        f"SELECT DISTINCT ON (1) {b} AS b, disks FROM server_metrics WHERE {w} "
+        "AND CASE WHEN json_typeof(disks) = 'array' THEN json_array_length(disks) ELSE 0 END > 0 "
+        "ORDER BY 1, ts DESC, id DESC"
+    ).columns(b=BigInteger, disks=JSON), p)).all())
+
+    out: list[ServerMetricOut] = []
+    n_avg = len(_METRIC_AVG)
+    for bk, *vals in rows:
+        rec: dict = {c: None if v is None else round(v, 1) for c, v in zip(_METRIC_AVG, vals)}
+        rec["oom_kill"] = vals[n_avg] or None
+        for col, key, names, nd in _METRIC_NAMED:
+            rec[col] = [{key: name, **{v: round(s[2 * i] / s[2 * i + 1], nd) if s[2 * i + 1] else None
+                                       for i, v in enumerate(names)}}
+                        for name, s in _by_name(items.get((col, bk)))] or None
+        for (col, key, names), cnt in zip(_METRIC_PARTS, vals[n_avg + 1:]):
+            rec[col] = [{key: name, **{v: round(s[2 * i] / cnt, 1) for i, v in enumerate(names)}}
+                        for name, s in _by_name(items.get((col, bk)))] if cnt else None
+        cc = cores.get(bk)
+        rec["cpu_cores_pct"] = cc if cc and None not in cc else None
+        out.append(ServerMetricOut(ts=datetime.fromtimestamp(bk * step, timezone.utc), disks=disks.get(bk), **rec))
+    return out
+
+
 @router.get("/{server_id}/metrics", response_model=list[ServerMetricOut])
 async def server_metrics(
     server_id: int,
@@ -2432,6 +2588,9 @@ async def server_metrics(
         span_hours = max((to_ts - from_ts) / 3600, 0.02)
     else:
         lo, hi, span_hours = now - timedelta(hours=hours), now, float(hours)
+    if session.bind.dialect.name == "postgresql":
+        return await _metrics_pg(session, server_id, lo, hi, span_hours)
+    # SQLite (разработка и тесты): строки окна целиком, бакеты в Python
     rows = list(
         await session.scalars(
             select(ServerMetric)
@@ -2497,6 +2656,9 @@ def _web_ups(x: dict, codes, lines, namespaces: set[str]) -> list[dict] | None:
     return ups[:web_upstream.UP_MAX] or None
 
 
+_WEB_ERR_ROWS = 30_000
+
+
 @router.get("/{server_id}/web-errors", response_model=list[WebErrorOut])
 async def server_web_errors(
     server_id: int,
@@ -2515,11 +2677,19 @@ async def server_web_errors(
     # ключ как у сохраненных строк: подпись обрезана до 255, без подписи - путь лога (до 512)
     live = ({web_label_key(web_log_label(x)[:255] or str(x.get("log") or "")[:512])
              for x in (web.get("logs") or []) if isinstance(x, dict)} if isinstance(web, dict) else None)
-    rows = list(await session.scalars(
-        select(WebErrorSample)
-        .where(WebErrorSample.server_id == server_id, WebErrorSample.ts >= since)
-        .order_by(WebErrorSample.ts)
-    ))
+    # Окно до 720 ч, а у сломанного сайта строка на каждую минуту каждого лога (до 20): строки
+    # целиком с JSON за месяц - сотни тысяч объектов на event loop. Берем только нужные столбцы
+    # (строки лога - только тем, кому их покажем) и не больше _WEB_ERR_ROWS последних строк:
+    # за сутки, которые смотрит карточка, их не бывает больше 1440 * 20, сводка за сутки точная
+    S = WebErrorSample
+    cols = [S.ts, S.log, S.label, S.e5, S.codes, S.paths, S.hosts, S.ups] + ([S.lines] if logs_ok else [])
+    rows = list(reversed((await session.execute(
+        select(*cols)
+        .where(S.server_id == server_id, S.ts >= since)
+        .order_by(S.ts.desc(), S.id.desc())
+        .limit(_WEB_ERR_ROWS)
+    )).all()))
+    truncated = len(rows) >= _WEB_ERR_ROWS  # уперлись в потолок: сводка не за все окно
     acc: dict[str, dict] = {}
     seen: dict[str, set] = {}
     lines: dict[str, list[str]] = {}
@@ -2539,7 +2709,7 @@ async def server_web_errors(
         a["log"] = r.log
         a["last_ts"] = r.ts
         a["label"] = r.label or a["label"]
-        lines.setdefault(k, []).extend(x for x in (r.lines or []) if isinstance(x, str))
+        lines.setdefault(k, []).extend(x for x in (getattr(r, "lines", None) or []) if isinstance(x, str))
         for c, n in (r.codes or {}).items():
             a["codes"][str(c)] = a["codes"].get(str(c), 0) + int(n or 0)
         for it in (r.paths or []):
@@ -2557,7 +2727,7 @@ async def server_web_errors(
                                   "hosts": [{"h": h, "n": n} for h, n in hosts],
                                   "lines": got[-5:], "lines_n": len(got),
                                   "ups": web_upstream.top(ups.get(k) or {}),
-                                  "gone": live is not None and k not in live}))
+                                  "gone": live is not None and k not in live, "truncated": truncated}))
     return out
 
 
@@ -4527,30 +4697,63 @@ async def _site_probe_tasks(session, server: Server) -> list[dict]:
     return [task for c in rows if probe_scope.server_allowed(c, server) for task in manual_probe.planned_tasks(c)]
 
 
+def _poll_server(token_hash: str):
+    """Строка сервера для опроса команд: раз в несколько секунд с каждой ноды, под замком, но только
+    столбцы проверки источника и очереди, без last_report и прочего JSON; из last_report -
+    платформа и умеет ли агент перепроверку. Остальное agent_commands дочитывает, когда есть
+    задания, которым нужен весь сервер. Обращение к незагруженному столбцу падает сразу
+    (raiseload), а не ленивой загрузкой в async, - тест прогоняет по ним проверку источника."""
+    from sqlalchemy.orm import load_only
+
+    return (select(Server, Server.last_report["platform"].as_string(),
+                   Server.last_report[("caps", "alert_recheck")])
+            .options(load_only(Server.id, Server.enabled, Server.agent_ip, Server.agent_source_ips,
+                               Server.gre_enabled, Server.gre_net, Server.relay_via_id,
+                               Server.agent_version, Server.probe_pending_at, raiseload=True))
+            .where(Server.token_hash == token_hash).with_for_update())
+
+
 @agent_router.get("/commands")
 async def agent_commands(
     session: SessionDep, request: Request, authorization: str = Header(default="")
 ) -> dict:
     """Быстрый опрос очереди docker-команд (агент дёргает чаще, чем шлёт метрики) —
     чтобы restart/logs исполнялись за ~3с, а не за интервал отчёта. Тело крошечное."""
+    from app import alert_recheck
+    from app.models import AlertRecheck
+
     token = authorization.removeprefix("Bearer ").strip()
     # Keep the token and its scope stable until all tasks have been selected.
-    server = await session.scalar(
-        select(Server).where(Server.token_hash == hash_agent_token(token)).with_for_update()
-    )
+    row = (await session.execute(_poll_server(hash_agent_token(token)))).first()
+    server, platform, can_recheck = row if row is not None else (None, None, None)
     if server is None or not server.enabled:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный токен агента")
     await require_agent_source(server, request, session)
-    if (server.last_report or {}).get("platform") == "windows":
+    if platform == "windows":
         return {"docker_commands": [], "kube_commands": [], "backup_commands": [],
                 "site_probes": [], "alert_rechecks": []}
+    full = False
+
+    async def load_full() -> None:
+        nonlocal full
+        if not full:
+            await session.scalar(select(Server).where(Server.id == server.id)
+                                 .execution_options(populate_existing=True))
+            full = True
+
     cmds = await _take_docker_commands(session, server.id)
     kcmds = await _take_kube_commands(session, server.id)
     bcmds = await _take_backup_commands(session, server.id)
     # ручная проверка сайта — агенту 2.7+, он ответит через /agent/site-probe-result
+    if server.probe_pending_at is not None:
+        await load_full()
     sprobes = await manual_probe.take_fast_tasks(session, server, datetime.now(timezone.utc))
-    from app import alert_recheck
-    rechecks = await alert_recheck.take_tasks(session, server, datetime.now(timezone.utc))
+    rechecks = []
+    if can_recheck and await session.scalar(select(AlertRecheck.id).where(
+            AlertRecheck.object_type == "server", AlertRecheck.object_id == server.id,
+            AlertRecheck.status == "checking").limit(1)) is not None:
+        await load_full()
+        rechecks = await alert_recheck.take_tasks(session, server, datetime.now(timezone.utc))
     await session.commit()
     return {
         "docker_commands": cmds, "kube_commands": kcmds, "backup_commands": bcmds,

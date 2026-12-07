@@ -2056,6 +2056,8 @@ class WebErrorOut(BaseModel):
     # лога больше нет в отчете: сайты разнесли по своим логам, контейнер удалили. Ошибки за
     # окно остаются видны, но это история, а не то, что падает сейчас
     gone: bool = False
+    # выборка уперлась в потолок строк (servers._WEB_ERR_ROWS): сводка только за последние строки окна
+    truncated: bool = False
 
 
 class OomEventOut(BaseModel):
