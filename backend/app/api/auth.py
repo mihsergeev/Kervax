@@ -89,8 +89,18 @@ async def _lockout_alert(session, settings, ban: LoginBan) -> None:
     if keys:
         lines.append(f"За сутки еще: {tg_fmt.names(keys)}")
     elif ban.logins:
-        lines.append(f"Логины: {ban.logins}")
+        lines.append(f"Логины: {await _known_logins(session, ban.logins)}")
     await alerts.security_alert(session, settings, "\n".join(lines))
+
+
+async def _known_logins(session, logins: str) -> str:
+    """Логины для алерта: только те, что есть в панели. Остальные пишет атакующий (текст в чат
+    алертов), вместо них "?" и сколько их: "admin, ? x3"."""
+    names = [x.strip() for x in logins.split(",") if x.strip()]
+    have = set(await session.scalars(select(User.username).where(User.username.in_(names)))) if names else set()
+    known = [x for x in names if x in have]
+    other = len(names) - len(known)
+    return ", ".join([*known, *([f"? x{other}"] if other else [])])
 
 
 async def _record_failure(

@@ -277,3 +277,13 @@ async def test_guessing_one_login_from_many_addresses_is_slowed_not_locked(clien
     assert r.status_code == 200
     assert (await client.post("/api/auth/login", json=GOOD, headers=_from("203.0.113.9"))).status_code == 200
 
+
+async def test_lockout_alert_names_only_existing_logins(client: httpx.AsyncClient, monkeypatch):
+    """Логины в алерте пишет атакующий: в Telegram - только существующие, остальные "?" и сколько."""
+    sent = await _alerts(monkeypatch)
+    ip = _from("203.0.113.80")
+    for name in ("<b>boss</b>", "root", "root", "admin", "admin"):
+        await client.post("/api/auth/login", json={"username": name, "password": "bad"}, headers=ip)
+    assert len(sent) == 1
+    assert "Логины: admin, ? x2" in sent[0]
+    assert "boss" not in sent[0] and "root" not in sent[0]
