@@ -419,6 +419,27 @@ async def test_prune_clears_web_lines_once(client, auth_headers):
     assert got == {1: None, 2: None, 3: None, 4: ["GET /b 502"]}
 
 
+async def test_prune_clears_web_lines_missed_by_the_band(client, auth_headers):
+    """Чистка не шла дольше двух дней (панель стояла, стадия падала): строки 5xx за пропущенные
+    дни тоже обнуляются, а не живут весь срок хранения метрик. Дальше - полосой с прошлой чистки."""
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "missed-node")
+    now = datetime.now(timezone.utc)
+    missed = now - retention.WEB_LINES_KEEP - timedelta(days=13)  # моложе server_days (30)
+    async with factory() as s:
+        s.add(WebErrorSample(server_id=sid, ts=missed, src_ts=1, e5=3, lines=["GET /a?ip=203.0.113.9 502"]))
+        await s.commit()
+    first = await collector._prune(factory, Settings())
+    assert first["web_error_lines"] == 1
+    async with factory() as s:
+        assert await s.scalar(select(WebErrorSample.lines).where(WebErrorSample.src_ts == 1)) is None
+    assert retention.lines_floor(factory) is not None
+    with _Sql(client) as sql:
+        await collector._prune(factory, Settings())
+    upd = [q for q in sql.stmts if q.lstrip().upper().startswith("UPDATE WEB_ERROR_SAMPLES")]
+    assert upd and all(q.count("web_error_samples.ts") >= 2 for q in upd)  # полоса: снизу и сверху
+
+
 # --- простои в отчете --------------------------------------------------------------------------
 
 def test_overlap_servers_matches_pairwise():

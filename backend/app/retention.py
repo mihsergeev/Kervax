@@ -71,6 +71,22 @@ _clock = time.monotonic
 _backlog: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
+# Строки 5xx обнуляются полосой (collector._prune): докуда дошла последняя доделанная чистка, по
+# фабрике сессий. Полоса - от этой границы с запасом в сутки; до первой доделанной (старт процесса)
+# - от начала. Фиксированная полоса в два дня оставляла строки с адресами клиентов на весь срок
+# хранения метрик, стоило чистке не пройти два дня (панель стояла, стадия падала)
+_lines_done: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def lines_floor(factory) -> datetime | None:
+    done = _lines_done.get(factory)
+    return None if done is None else done - timedelta(days=1)
+
+
+def lines_cleared(factory, until: datetime) -> None:
+    _lines_done[factory] = until
+
+
 def prune_due(factory, last: datetime | None, now: datetime, interval: float) -> bool:
     """Пора ли чистка: раз в interval, а с остатком от прошлого запуска - через PRUNE_CATCHUP_S."""
     if last is None:
