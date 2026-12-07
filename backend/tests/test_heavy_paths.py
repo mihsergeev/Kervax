@@ -208,3 +208,75 @@ async def test_agent_poll_locks_only_light_server_columns(client, auth_headers):
     r = await client.get("/api/agent/commands", headers=agent)
     assert r.json() == {"docker_commands": [], "kube_commands": [], "backup_commands": [],
                         "site_probes": [], "alert_rechecks": []}
+
+
+# --- чистка ------------------------------------------------------------------------------------
+
+async def _count(factory, model, *cond) -> int:
+    async with factory() as s:
+        return await s.scalar(select(func.count()).select_from(model).where(*cond))
+
+
+async def test_prune_commits_each_batch_and_resumes(client, auth_headers, monkeypatch):
+    """Пачка - своя транзакция: кончился бюджет - сделанное остается, остаток доделывает
+    следующий запуск. Свежие строки не трогаются."""
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "prune-node")
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=4000)  # старше любого срока хранения (до 3650 дней)
+    async with factory() as s:
+        s.add_all([ServerMetric(server_id=sid, ts=old + timedelta(minutes=i)) for i in range(7)])
+        s.add_all([ServerMetric(server_id=sid, ts=now - timedelta(minutes=i)) for i in range(2)])
+        s.add_all([WebErrorSample(server_id=sid, ts=old + timedelta(minutes=i), src_ts=i, e5=1) for i in range(4)])
+        await s.commit()
+    day = now - timedelta(days=1)
+    jobs = [("server_metrics", ServerMetric, ServerMetric.ts < day, None),
+            ("web_error_samples", WebErrorSample, WebErrorSample.ts < day, None)]
+    ticks = iter([0.0, 0.0])  # срок и одна пачка, дальше бюджет кончился
+    monkeypatch.setattr(retention, "_clock", lambda: next(ticks, 1e9))
+    done, left = await retention.prune_batches(factory, jobs, batch=3)
+    assert done == {"server_metrics": 3, "web_error_samples": 0}
+    assert left == ["server_metrics", "web_error_samples"]
+    assert await _count(factory, ServerMetric) == 9 - 3  # пачка закоммичена, хоть запуск и не дошел до конца
+    ticks = iter([0.0, 0.0, 0.0])  # две пачки: по кругу, по одной на таблицу
+    done, left = await retention.prune_batches(factory, jobs, batch=3)
+    assert done == {"server_metrics": 3, "web_error_samples": 3} and len(left) == 2
+
+    monkeypatch.setattr(retention, "PRUNE_BATCH", 3)
+    monkeypatch.setattr(retention, "_clock", lambda: 0.0)
+    commits = []
+
+    def on_commit(conn):
+        commits.append(1)
+
+    engine = client._transport.app.state.engine.sync_engine  # noqa: SLF001
+    event.listen(engine, "commit", on_commit)
+    try:
+        await collector._prune(factory, Settings())
+    finally:
+        event.remove(engine, "commit", on_commit)
+    assert await _count(factory, ServerMetric) == 2
+    assert await _count(factory, WebErrorSample) == 0
+    assert len(commits) >= 3  # остаток (по строке в двух таблицах) и прочие таблицы - отдельными транзакциями
+
+
+async def test_prune_clears_web_lines_once(client, auth_headers):
+    """Строки 5xx старше недели обнуляются один раз: уже пустые (JSON null из ORM или NULL)
+    повторно не переписываются, свежие остаются."""
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "lines-node")
+    now = datetime.now(timezone.utc)
+    band = now - retention.WEB_LINES_KEEP - timedelta(days=1)
+    async with factory() as s:
+        s.add(WebErrorSample(server_id=sid, ts=band, src_ts=1, e5=3, lines=["GET /a 502"]))
+        s.add(WebErrorSample(server_id=sid, ts=band, src_ts=2, e5=3, lines=None))
+        s.add(WebErrorSample(server_id=sid, ts=band, src_ts=3, e5=3, lines=null()))
+        s.add(WebErrorSample(server_id=sid, ts=now, src_ts=4, e5=3, lines=["GET /b 502"]))
+        await s.commit()
+    first = await collector._prune(factory, Settings())
+    assert first["web_error_lines"] == 1
+    second = await collector._prune(factory, Settings())
+    assert second["web_error_lines"] == 0
+    async with factory() as s:
+        got = {r.src_ts: r.lines for r in await s.scalars(select(WebErrorSample).where(WebErrorSample.server_id == sid))}
+    assert got == {1: None, 2: None, 3: None, 4: ["GET /b 502"]}
