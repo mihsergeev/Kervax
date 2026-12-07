@@ -22,8 +22,14 @@
 # Debian, Ubuntu and RHEL (EPEL), in versions with different config syntax, and neither limits a
 # CONNECT to one host:port by itself. python3 is on every one of them, and the whole proxy is
 # right here in the repository: ansible copies it from the repository, nothing is downloaded.
+#
+# 0.3: the firewall was opened for the port the panel named as soon as the panel named it, whether
+# the relay got it or not: a port another service of the node listens on (a database on 0.0.0.0,
+# kept from the world by the firewall) was opened to the client addresses. The sync opens it only
+# once the relay's own user is seen listening on it, and refuses a port another process holds:
+# the relay is not restarted onto it, and the rules this helper added for it are removed.
 
-KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
 # Only where the relay is switched on in the panel: asked with this node's agent token, which
 # goes as the request body straight from the agent config (no quotes, braces or backslashes here:
 # the condition travels through the playbook and the panel's helper index as is). Assigned before
@@ -255,10 +261,12 @@ removes the relay completely. Panel unreachable - leaves everything as it is.
 import ipaddress
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -272,6 +280,7 @@ HELPER_DIR = "/lib65/kervax"
 USER = "kervax-relay"
 COMMENT = "kervax-relay"
 SAFE = re.compile(r"^[A-Za-z0-9_.~-]{1,128}$")
+LISTEN_WAIT = 10  # seconds the relay has to start listening after a restart
 
 
 def run(*args, check=False):
@@ -320,6 +329,50 @@ def write_json(path, data, mode, group=None):
 
 def active(unit):
     return run("systemctl", "is-active", "--quiet", unit).returncode == 0
+
+
+def listeners(port, tables=("/proc/net/tcp", "/proc/net/tcp6")):
+    """Owners (uid) of the TCP sockets listening on the port, IPv4 and IPv6, in the node's own
+    network namespace: the relay runs in it too."""
+    uids = set()
+    for name in tables:
+        try:
+            with open(name, encoding="ascii") as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            col = row.split()
+            try:
+                if len(col) > 7 and col[3] == "0A" and int(col[1].rsplit(":", 1)[1], 16) == port:
+                    uids.add(int(col[7]))
+            except ValueError:
+                continue
+    return uids
+
+
+def relay_uid():
+    try:
+        return pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        return None
+
+
+def taken(port):
+    """The port is held by somebody else than the relay."""
+    return bool(listeners(port) - {relay_uid()})
+
+
+def relay_listens(port):
+    """The relay itself is listening on the port, and only it: waits for a restart a little."""
+    deadline = time.monotonic() + LISTEN_WAIT
+    while True:
+        owners = listeners(port)
+        if owners and owners == {relay_uid()}:
+            return True
+        if owners or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
 
 
 def firewall():
@@ -436,19 +489,30 @@ def main():
     want_conf = {"port": port, "dest_host": dest_host, "dest_port": dest_port, "user": user,
                  "password": password, "clients": clients}
     old = read_json(CONF, {})
-    if old != want_conf:
-        write_json(CONF, want_conf, 0o640, USER)
-    if old.get("port") != port or not active("kervax-relay.service"):
-        run("systemctl", "enable", "kervax-relay.service")
-        run("systemctl", "restart", "kervax-relay.service")
-
     kind = firewall()
     have = {(r[0], int(r[1])) for r in state.get("rules") or []}
     if state.get("firewall") and state.get("firewall") != kind:
         fw_apply(state["firewall"], set(), have)   # the firewall changed: drop what we added to the old one
         have = set()
-    want = {(ip, port) for ip in clients} if kind != "none" else set()
-    errors = fw_apply(kind, want, have)
+    errors = []
+    if old.get("port") != port and taken(port):
+        # another process listens there: the relay does not move onto the port, and the firewall
+        # does not open somebody else's service to the clients
+        errors.append("port %d is taken by another process" % port)
+        want = set()
+    else:
+        if old != want_conf:
+            write_json(CONF, want_conf, 0o640, USER)
+        if old.get("port") != port or not active("kervax-relay.service"):
+            run("systemctl", "enable", "kervax-relay.service")
+            run("systemctl", "restart", "kervax-relay.service")
+        # open the port only to the relay listening on it itself
+        if relay_listens(port):
+            want = {(ip, port) for ip in clients} if kind != "none" else set()
+        else:
+            errors.append("the relay is not listening on port %d" % port)
+            want = set()
+    errors += fw_apply(kind, want, have)
     state = {"firewall": kind, "rules": sorted([list(x) for x in want]), "error": "; ".join(errors)[:300]}
     write_json(STATE, state, 0o600)
     return 0
