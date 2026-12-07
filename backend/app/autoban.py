@@ -359,9 +359,10 @@ def _public(ip: str) -> str | None:
 
 
 def panel_allow(cfg: dict, servers: list[Server], locations: list[Location],
-                keep: frozenset[int] = frozenset()) -> list[tuple[str, str]]:
+                keep: frozenset[int] = frozenset(), group: str | None = None) -> list[tuple[str, str]]:
     """Белый список, который панель отдает нодам: свои записи пользователя, адреса всех серверов
-    этой панели (они ходят друг к другу проверками связи) и выходы локаций проверок.
+    этой панели (они ходят друг к другу проверками связи) и выходы локаций проверок. group - для
+    ноды: только серверы ее группы (sync_allow), без него - весь парк (окно настроек админа).
 
     Адрес сервера - только тот, с которого агент пришел по доверенному пути (external_ip_ok:
     проверка источника, адрес за своими прокси, GRE). Отчет агента (local_ip, ips) и самый левый
@@ -374,6 +375,8 @@ def panel_allow(cfg: dict, servers: list[Server], locations: list[Location],
     for x in cfg.get("allow") or []:
         out.setdefault(x["net"], x.get("label") or "панель")
     for s in servers:
+        if group is not None and (s.group_name or "") != group:
+            continue
         ok = s.external_ip_ok or s.id in keep
         p = _public(s.external_ip) if ok and isinstance(s.external_ip, str) else None
         if p:
@@ -479,23 +482,106 @@ def allow_sha(items: list[tuple[str, str]]) -> str:
     return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
+# Ноды, где автобан включил админ из панели (кнопка режима "on"). Белый список уходит только им:
+# по одному отчету ({"extras": {"autoban": {"mode": "on"}}}) нода с украденным токеном получала
+# адреса всего парка. Режим в отчете - самоописание ноды, решение админа - нет. Список в
+# app_settings, а не в командах: те retention чистит через неделю
+ON_KEY = "autoban_on"
+
+
+async def _enrolled(session) -> set[int] | None:
+    """Серверы, где админ включил автобан; None - список еще не заводили (первый старт версии)."""
+    raw = await settings_store.get_raw(session, ON_KEY)
+    if raw is None:
+        return None
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        d = {}
+    ids = d.get("ids") if isinstance(d, dict) else None
+    return {int(x) for x in ids or [] if isinstance(x, int) and not isinstance(x, bool)}
+
+
+async def _seed_enrolled(session, now: datetime) -> set[int]:
+    """Первый запуск версии: автобан уже включен там, где админ нажимал "on" (команды за
+    неделю) или где helper сейчас в режиме on. Иначе на работающих нодах список перестал бы
+    обновляться. Один раз: дальше включает только админ."""
+    servers = list(await session.scalars(select(Server)))
+    on = {s.id for s in servers if str((block(s.last_report, now) or {}).get("mode") or "") == "on"}
+    rows = (await session.execute(
+        select(BackupCommand.server_id, BackupCommand.mode).where(
+            BackupCommand.action == "autoban", BackupCommand.mode.in_(("on", "watch", "off")))
+        .order_by(BackupCommand.id))).all()
+    last = {sid: mode for sid, mode in rows}
+    on |= {sid for sid, mode in last.items() if mode == "on"}
+    on -= {sid for sid, mode in last.items() if mode != "on"}
+    return on
+
+
+async def _load_enrolled(session, now: datetime) -> set[int]:
+    cur = await _enrolled(session)
+    if cur is None:
+        cur = await _seed_enrolled(session, now)
+        await _save_enrolled(session, cur)
+    return cur
+
+
+async def _save_enrolled(session, ids: set[int]) -> None:
+    value = json.dumps({"ids": sorted(ids)})
+    row = await session.get(AppSetting, ON_KEY)
+    if row is None:
+        session.add(AppSetting(key=ON_KEY, value=value))
+    else:
+        row.value = value
+
+
+async def set_enrolled(session, server_id: int, on: bool, now: datetime) -> None:
+    """Админ переключил режим автобана на ноде: "on" - нода получает белый список панели,
+    watch и off - больше нет. Коммит - за вызывающим."""
+    cur = await _load_enrolled(session, now)
+    await _save_enrolled(session, cur | {server_id} if on else cur - {server_id})
+
+
+def node_allow(cfg: dict, node: Server, servers: list[Server], locations: list[Location],
+               keep: frozenset[int] = frozenset()) -> list[str]:
+    """Белый список для одной ноды: только сети, без подписей (имена серверов и пометки админа
+    ноде ни к чему), из серверов - только ее группы, плюс список админа и выходы локаций (их
+    проверки нода и так видит в своих логах)."""
+    return [n for n, _lab in panel_allow(cfg, servers, locations, keep, group=node.group_name or "")]
+
+
+async def allow_command(session, node: Server, now: datetime) -> BackupCommand:
+    """Команда autoban mode=allow со списком для этой ноды (в сессию, без коммита)."""
+    servers = list(await session.scalars(select(Server)))
+    locations = list(await session.scalars(select(Location)))
+    cfg = await load_settings(session)
+    keep = frozenset(s.id for s in servers if _pending(s, now))
+    c = BackupCommand(server_id=node.id, action="autoban", mode="allow",
+                      paths=node_allow(cfg, node, servers, locations, keep), origin="auto")
+    session.add(c)
+    return c
+
+
 async def sync_allow(session_factory, now: datetime) -> int:
-    """Стадия планировщика: белый список панели на ноды, где helper прислал другой отпечаток.
-    Команда autoban mode=allow, не чаще раза в SYNC_EVERY на сервер. Возвращает, сколько поставлено."""
+    """Стадия планировщика: белый список панели на ноды, где админ включил автобан, helper в
+    режиме on и прислал другой отпечаток. Команда autoban mode=allow, не чаще раза в SYNC_EVERY
+    на сервер. Возвращает, сколько поставлено."""
     queued = 0
     async with session_factory() as session:
         servers = list(await session.scalars(select(Server)))
         locations = list(await session.scalars(select(Location)))
         cfg = await load_settings(session)
+        enrolled = await _load_enrolled(session, now)
         # правки админа уходят сразу, а сокращение списка из-за неподтвержденных адресов - нет,
         # пока сервер не отчитался после старта (SETTLE)
         keep = frozenset(s.id for s in servers if _pending(s, now))
-        items = panel_allow(cfg, servers, locations, keep)
-        sha = allow_sha(items)
-        paths = [f"{n} {lab}".strip() for n, lab in items]
         for s in servers:
             b = block(s.last_report, now)
-            if not s.enabled or b is None or not agent_ok(s) or str(b.get("allow_sha") or "") == sha:
+            if (not s.enabled or b is None or not agent_ok(s) or s.id not in enrolled
+                    or str(b.get("mode") or "") != "on"):
+                continue
+            paths = node_allow(cfg, s, servers, locations, keep)
+            if str(b.get("allow_sha") or "") == allow_sha([(n, "") for n in paths]):
                 continue
             last = await session.scalar(
                 select(BackupCommand.created_at).where(

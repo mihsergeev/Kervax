@@ -278,7 +278,65 @@ async def test_sync_allow_pushes_list_once(tmp_path):
     async with factory() as s:
         c = (await s.scalars(select(BackupCommand))).one()
         assert c.action == "autoban" and c.mode == "allow" and c.origin == "auto"
-        assert c.paths == ["192.0.2.50/32 Мой VPN", "192.0.2.77/32 локация Алматы", "198.51.100.20/32 k8s-a"]
+        # только сети: имена серверов и пометки админа ноде не нужны
+        assert c.paths == ["192.0.2.50/32", "192.0.2.77/32", "198.51.100.20/32"]
+    await engine.dispose()
+
+
+async def test_allow_list_only_to_nodes_where_admin_enabled_it_and_only_their_group(tmp_path):
+    """Нода с украденным токеном присылала extras.autoban с режимом on и получала адреса и имена
+    всех серверов, локаций и пометки белого списка админа. Теперь список уходит только туда, где
+    автобан включил админ, без подписей, и из серверов - только группа ноды."""
+    import json
+
+    from app import settings_store
+
+    engine, factory = await _factory(tmp_path)
+    async with factory() as s:
+        node = _srv(_block())
+        node.group_name, node.external_ip, node.external_ip_ok = "shop", "198.51.100.20", True
+        peer = _srv(_block(mode="watch"))
+        peer.id, peer.name, peer.token_hash, peer.group_name = 2, "shop-db", "y", "shop"
+        peer.external_ip, peer.external_ip_ok = "198.51.100.21", True
+        alien = _srv(_block())  # сам пишет mode=on, админ автобан не включал
+        alien.id, alien.name, alien.token_hash, alien.group_name = 3, "bank-a", "z", "bank"
+        alien.external_ip, alien.external_ip_ok = "198.51.100.40", True
+        s.add_all([node, peer, alien, Location(name="Алматы", url="socks5://x", exit_ip="192.0.2.77")])
+        await autoban.save_settings(s, {"allow": [{"net": "192.0.2.50/32", "label": "Мой VPN"}], "digest": "day"})
+        await settings_store.set_raw(s, autoban.ON_KEY, json.dumps({"ids": [1, 2]}))
+    assert await autoban.sync_allow(factory, NOW) == 1  # peer включен админом, но helper в watch
+    async with factory() as s:
+        c = (await s.scalars(select(BackupCommand))).one()
+    assert c.server_id == 1
+    assert c.paths == ["192.0.2.50/32", "192.0.2.77/32", "198.51.100.20/32", "198.51.100.21/32"]
+    # админ выключил автобан на ноде: больше не шлем, даже если нода пишет mode=on
+    async with factory() as s:
+        await autoban.set_enrolled(s, 1, False, NOW)
+        await s.commit()
+    assert await autoban.sync_allow(factory, NOW + timedelta(hours=1)) == 0
+    await engine.dispose()
+
+
+async def test_first_run_keeps_nodes_where_autoban_already_works(tmp_path):
+    """Первый тик после обновления: нода, где helper уже в режиме on, остается в рассылке, нода,
+    где админ последним нажал watch, - нет. Дальше включает только админ."""
+    engine, factory = await _factory(tmp_path)
+    async with factory() as s:
+        on = _srv(_block())
+        on.external_ip, on.external_ip_ok = "198.51.100.20", True
+        off = _srv(_block())
+        off.id, off.name, off.token_hash = 2, "web-b", "y"
+        s.add_all([on, off, BackupCommand(server_id=2, action="autoban", mode="on"),
+                   BackupCommand(server_id=2, action="autoban", mode="watch")])
+        await s.commit()
+    assert await autoban.sync_allow(factory, NOW) == 1
+    async with factory() as s:
+        assert [c.server_id for c in await s.scalars(select(BackupCommand).where(BackupCommand.mode == "allow"))] == [1]
+        late = _srv(_block())
+        late.id, late.name, late.token_hash = 3, "web-c", "z"
+        s.add(late)
+        await s.commit()
+    assert await autoban.sync_allow(factory, NOW + timedelta(minutes=1)) == 0
     await engine.dispose()
 
 
@@ -310,7 +368,8 @@ async def test_api_view_unban_and_settings(client, auth_headers):
     assert r.status_code == 200
     cmds = (await client.get("/api/agent/commands", headers=hdr)).json()
     bk = [c for c in cmds.get("backup_commands") or [] if c["action"] == "autoban"]
-    assert [(c["mode"], c.get("name")) for c in bk] == [("unban", "203.0.113.10"), ("on", None)]
+    # при включении белый список уходит раньше режима
+    assert [(c["mode"], c.get("name")) for c in bk] == [("unban", "203.0.113.10"), ("allow", None), ("on", None)]
 
     r = await client.put("/api/autoban/settings", json={"allow": [{"net": "192.0.2.50", "label": "Мой VPN"},
                                                                   {"net": "192.0.2.50/32"}], "digest": "hour"},
@@ -393,7 +452,7 @@ async def test_sync_allow_keeps_unreported_addresses_after_start(tmp_path, monke
     assert await autoban.sync_allow(factory, NOW) == 2
     async with factory() as s:
         paths = {c.paths.__repr__() for c in await s.scalars(select(BackupCommand))}
-    assert paths == {repr(["192.0.2.50/32 Мой VPN", "198.51.100.20/32 k8s-a"])}
+    assert paths == {repr(["192.0.2.50/32", "198.51.100.20/32"])}
     # сервер уже был подтвержден раньше: обычный рестарт его неподтвержденный адрес не держит
     old.confirmed_ip4 = "198.51.100.20"
     assert not autoban._pending(old, NOW)

@@ -2590,6 +2590,13 @@ async def server_autoban_cmd(server_id: int, body: AutobanCmdIn, user: AdminUser
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "не адрес") from None
         payload = {"name": ip}
         await autoban_mod.mark_unban(session, server.id, ip)
+    else:
+        # белый список панели получают только ноды, где автобан включил админ; при включении
+        # список уходит раньше режима, чтобы первый же бан не задел свои адреса
+        now = datetime.now(timezone.utc)
+        await autoban_mod.set_enrolled(session, server.id, body.op == "on", now)
+        if body.op == "on":
+            await autoban_mod.allow_command(session, server, now)
     c = BackupCommand(server_id=server_id, action="autoban", mode=body.op, payload=payload, created_by=user.username)
     session.add(c)
     await session.commit()
