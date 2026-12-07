@@ -231,6 +231,7 @@ async def test_web_errors_reads_only_newest_rows(client, auth_headers, monkeypat
         await s.commit()
     full = (await client.get(f"/api/servers/{sid}/web-errors?hours=24", headers=auth_headers)).json()
     assert (full[0]["errors"], full[0]["minutes"], full[0]["lines_n"]) == (36, 8, 8)
+    assert all(r["truncated"] is False for r in full)
     monkeypatch.setattr(servers, "_WEB_ERR_ROWS", 5)
     with _Sql(client) as sql:
         r = await client.get(f"/api/servers/{sid}/web-errors?hours=720", headers=auth_headers)
@@ -238,6 +239,7 @@ async def test_web_errors_reads_only_newest_rows(client, auth_headers, monkeypat
     [row] = r.json()
     assert (row["errors"], row["minutes"], row["peak"], row["codes"]) == (4 + 5 + 6 + 7 + 8, 5, 8, {"502": 30})
     assert row["lines"][-1] == "GET /checkout 502 #7" and row["lines_n"] == 5
+    assert row["truncated"] is True  # уперлись в потолок: сводка не за все окно
     [q] = [s for s in sql.stmts if "FROM web_error_samples" in s]
     assert "LIMIT" in q.upper() and "src_ts" not in q and "rpm" not in q
 

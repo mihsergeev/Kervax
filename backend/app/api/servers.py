@@ -2689,6 +2689,7 @@ async def server_web_errors(
         .order_by(S.ts.desc(), S.id.desc())
         .limit(_WEB_ERR_ROWS)
     )).all()))
+    truncated = len(rows) >= _WEB_ERR_ROWS  # уперлись в потолок: сводка не за все окно
     acc: dict[str, dict] = {}
     seen: dict[str, set] = {}
     lines: dict[str, list[str]] = {}
@@ -2726,7 +2727,7 @@ async def server_web_errors(
                                   "hosts": [{"h": h, "n": n} for h, n in hosts],
                                   "lines": got[-5:], "lines_n": len(got),
                                   "ups": web_upstream.top(ups.get(k) or {}),
-                                  "gone": live is not None and k not in live}))
+                                  "gone": live is not None and k not in live, "truncated": truncated}))
     return out
 
 
