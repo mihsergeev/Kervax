@@ -28,8 +28,10 @@
 # kept from the world by the firewall) was opened to the client addresses. The sync opens it only
 # once the relay's own user is seen listening on it, and refuses a port another process holds:
 # the relay is not restarted onto it, and the rules this helper added for it are removed.
+# 0.4: a new port another process holds no longer takes the rules of the old one away: the relay,
+# its config and its rules stay as they were, and the error says why.
 
-KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
 # Only where the relay is switched on in the panel: asked with this node's agent token, which
 # goes as the request body straight from the agent config (no quotes, braces or backslashes here:
 # the condition travels through the playbook and the panel's helper index as is). Assigned before
@@ -496,10 +498,10 @@ def main():
         have = set()
     errors = []
     if old.get("port") != port and taken(port):
-        # another process listens there: the relay does not move onto the port, and the firewall
-        # does not open somebody else's service to the clients
+        # another process listens there: the relay does not move onto the port, the firewall does
+        # not open somebody else's service to the clients, and everything stays as it was
         errors.append("port %d is taken by another process" % port)
-        want = set()
+        want = set(have)
     else:
         if old != want_conf:
             write_json(CONF, want_conf, 0o640, USER)

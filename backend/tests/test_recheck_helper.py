@@ -131,11 +131,19 @@ def test_directory_under_a_request_name_does_not_stop_the_pass(helper, tmp_path,
     helper['receipt'] = lambda request_id, ok, snapshot: done.append((request_id, ok))
     planted = requests / (ID + '.json')
     planted.mkdir()
+    other = requests / 'other.json'   # имя не запроса - тоже каталог
+    other.mkdir()
+    keep = tmp_path / 'keep'
+    keep.mkdir()
+    (keep / 'file').write_text('kept')
     if not empty:
+        # 0.2 оставлял непустой каталог, и PathExistsGlob крутил сервис до лимита запусков
         (planted / 'inside').write_text('x')
+        (planted / 'link').symlink_to(keep, target_is_directory=True)
+        (other / 'inside').write_text('x')
     second = '1' * 32
     (requests / (second + '.json')).write_text(payload(id=second))
     helper['main']()
     assert sorted(done) == [(ID, False), (second, True)]
-    assert planted.exists() is not empty
-    assert not (requests / (second + '.json')).exists()
+    assert list(requests.glob('*.json')) == []
+    assert (keep / 'file').read_text() == 'kept'   # rmtree не пошел по ссылке

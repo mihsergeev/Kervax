@@ -234,6 +234,24 @@ def test_sync_opens_the_firewall_only_to_the_relay_listening_itself(sync):
     assert "ufw delete allow proto tcp from 203.0.113.40 to any port 8790" in calls
 
 
+def test_sync_keeps_the_old_port_when_the_new_one_is_taken(sync):
+    # 0.3 на занятом новом порту снимал правила старого: ретранслятор оставался на старом порту, а
+    # клиенты теряли доступ к нему
+    mod, calls, answer, tmp = sync
+    owners = {8790: {4242}, 8791: {1000}}
+    mod.listeners = lambda port, *a: owners.get(port, set())
+    answer["reply"] = {"enabled": True, "port": 8790, "user": "kervax", "password": "pw-1", "clients": ["203.0.113.40"]}
+    assert mod.main() == 0
+    conf = (tmp / "relay.json").read_text()
+    answer["reply"] = dict(answer["reply"], port=8791)
+    calls.clear()
+    assert mod.main() == 0
+    assert not any(c.startswith(("ufw delete", "ufw allow", "systemctl restart")) for c in calls), calls
+    assert (tmp / "relay.json").read_text() == conf
+    state = json.loads((tmp / "state.json").read_text())
+    assert state["rules"] == [["203.0.113.40", 8790]] and "taken by another process" in state["error"]
+
+
 def test_sync_reads_the_listening_sockets_of_the_node(sync, tmp_path):
     mod = sync[0]
     tcp = tmp_path / "tcp"

@@ -33,6 +33,9 @@
 # (root's file, the boot id and the seconds): all its forward steps of one boot together stay
 # within 6 hours. A step back does not give any of it back. A sync confirmed by the time daemon
 # starts the count over; a reboot does too, and a reboot is not the panel's to make.
+# 0.6: the 6 hours of one boot grow with its uptime, 6 hours more for every 24 hours the node has
+# run (the uptime, not the clock: a step does not change it), so a node up for weeks can still be
+# set right by its panel now and then, and a quick series of requests stays within 6 hours.
 # The lookup of the panel URL in the agent configs no longer ends the helper silently: grep
 # exits 2 on the missing /etc/kervax-agent-*.conf of a node with one agent, and with pipefail the
 # fallback was never reached there.
@@ -45,7 +48,7 @@ REQ_DIR="$STATE_DIR/tsync-req"
 RES_DIR="$STATE_DIR/tsync-res"
 AGENT_USER=kervax
 
-KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node, so it is installed on the first pass too
 if ! getent group "$AGENT_USER" >/dev/null 2>&1; then
   echo "No Kervax agent on this node (group '$AGENT_USER' is missing). Add the node in the panel first." >&2
@@ -88,6 +91,7 @@ FLOOR=/var/lib/kervax/tsync-floor
 # All its forward steps of one boot together stay within MAX_STEP
 FORWARD=/var/lib/kervax/tsync-forward
 BOOT_ID=/proc/sys/kernel/random/boot_id
+UPTIME=/proc/uptime
 
 # _floor: the mark, or 0 when there is none (a symlink or anything but a number is ignored)
 _floor() {
@@ -110,6 +114,13 @@ _forward() {
   s=$(printf '%s' "${s:-}" | tr -cd '0-9' | head -c 12)
   if [ -n "${b:-}" ] && [ "$b" = "$(_boot)" ]; then echo "${s:-0}"; else echo 0; fi
 }
+# _budget: how far this boot's forward steps may go in all: MAX_STEP, and MAX_STEP more for every
+# 24 hours of uptime (seconds since the boot, which no step of the clock changes)
+_budget() {
+  local up
+  up=$(cut -d. -f1 "$UPTIME" 2>/dev/null | tr -cd '0-9' | head -c 12)
+  echo $((MAX_STEP + ${up:-0} * MAX_STEP / 86400))
+}
 _set_forward() {
   local t
   t=$(mktemp "$FORWARD.XXXXXX") || return 0
@@ -125,7 +136,7 @@ _active_timed() {
 }
 
 cmd_sync() {
-  local panel="$1" svc method note synced=no i httpdate now when proxy="" c floor ahead spent
+  local panel="$1" svc method note synced=no i httpdate now when proxy="" c floor ahead spent budget
   # the fallback panel URL: only https:// and only the url of an agent config of this node (the
   # request comes from the agent, the configs are written by the install), with its proxy
   case "$panel" in https://*) ;; *) panel="" ;; esac
@@ -184,8 +195,9 @@ cmd_sync() {
     # forward: all steps of this boot together within MAX_STEP, so requests one after another
     # cannot walk the clock ahead either
     ahead=$((${when:-0} - $(date +%s))); spent=$(_forward)
-    if [ -n "$when" ] && [ "$ahead" -gt 0 ] && [ $((spent + ahead)) -gt $MAX_STEP ]; then
-      echo "the panel's time ($httpdate) would step the clock ahead by ${ahead}s, and this helper has already stepped it ahead by ${spent}s since the boot: more than 6 hours in all - not stepped; set the time by hand (date -s) or open outbound UDP 123" >&2
+    budget=$(_budget)
+    if [ -n "$when" ] && [ "$ahead" -gt 0 ] && [ $((spent + ahead)) -gt "$budget" ]; then
+      echo "the panel's time ($httpdate) would step the clock ahead by ${ahead}s, and this helper has already stepped it ahead by ${spent}s since the boot: more than ${budget}s in all (6 hours, and 6 more for every day of uptime) - not stepped; set the time by hand (date -s) or open outbound UDP 123" >&2
       return 2
     fi
     if [ -n "$when" ] && date -s "@$when" >/dev/null 2>&1; then

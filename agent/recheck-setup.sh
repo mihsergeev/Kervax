@@ -5,8 +5,11 @@
 # and removing it with unlink raised IsADirectoryError out of the loop: every later request of
 # the pass went unanswered and the path unit kept restarting the service. A request that cannot
 # be removed is a directory: it is removed with rmdir when empty, else left, and the pass goes on.
+# 0.3: a directory with files under a request name was left, and the path unit (PathExistsGlob)
+# started the pass again and again up to its start limit: it is removed now by the fd-based
+# rmtree, which never follows a symlink, or moved aside under a name the glob does not match.
 set -euo pipefail
-KERVAX_SETUP_VERSION=0.2
+KERVAX_SETUP_VERSION=0.3
 KERVAX_SETUP_ALWAYS=1
 [ "$(id -u)" = 0 ] || { echo 'Root required.' >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo 'Install python3, then run recheck-setup again.' >&2; exit 1; }
@@ -35,6 +38,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -162,15 +166,24 @@ def receipt(request_id, ok, snapshot):
 
 
 def discard(path):
-    """A request is gone after its pass, whatever it is: a directory under a request name is removed
-    when empty and left otherwise, and never stops the requests after it."""
+    """A request is gone after its pass, whatever it is, and never stops the requests after it: a
+    directory under a request name is removed with what is in it (rmtree on descriptors, never
+    following a symlink), or else moved aside under a name the path unit's glob does not match."""
     try:
         path.unlink(missing_ok=True)
+        return
     except OSError:
-        try:
-            path.rmdir()
-        except OSError:
-            pass
+        pass
+    try:
+        if shutil.rmtree.avoids_symlink_attacks:
+            shutil.rmtree(str(path))
+            return
+    except OSError:
+        pass
+    try:
+        os.rename(str(path), str(path.with_name('.discarded-%d-%s' % (time.time(), path.stem))))
+    except OSError:
+        pass
 
 
 def main():
@@ -185,13 +198,7 @@ def main():
             match = NAME.fullmatch(path.name)
             if not match:
                 # Unknown names cannot trigger a path-unit loop indefinitely.
-                if not stat.S_ISDIR(path.lstat().st_mode):
-                    path.unlink(missing_ok=True)
-                else:
-                    try:
-                        path.rmdir()
-                    except OSError:
-                        pass
+                discard(path)
                 continue
             request_id = match[1]
             try:

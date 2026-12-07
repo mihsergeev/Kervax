@@ -31,8 +31,10 @@ def helper(tmp_path):
     (tmp_path / "etc/kervax-agent-2.conf").write_text("url=https://other.example\ntoken=synthetic\n")
     boot = tmp_path / "boot_id"
     boot.write_text("11111111-2222-3333-4444-555555555555\n")
+    uptime = tmp_path / "uptime"
+    uptime.write_text("600.00 1200.00\n")
     body = (body.replace("/var/lib/kervax", str(state)).replace("/etc/kervax-agent", str(tmp_path / "etc/kervax-agent"))
-            .replace("/proc/sys/kernel/random/boot_id", str(boot)))
+            .replace("/proc/sys/kernel/random/boot_id", str(boot)).replace("/proc/uptime", str(uptime)))
     script = tmp_path / "helper.sh"
     script.write_text(body, encoding="utf-8")
     stub = tmp_path / "stub"
@@ -59,11 +61,11 @@ def helper(tmp_path):
                            timeout=60, env={**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"})
         return r.returncode, int(clock.read_text().strip()), r.stdout + r.stderr
 
-    return sync, boot, tmp_path / "etc"
+    return sync, boot, tmp_path / "etc", uptime
 
 
 def test_forward_steps_of_one_boot_stay_within_six_hours(helper):
-    sync, _, _ = helper
+    sync, _, _, _ = helper
     rc, now, out = sync(T0 + 5 * H)
     assert rc == 0 and now == T0 + 5 * H, out
     # 0.4: еще 5 часов вперед - тоже меньше 6 за раз, и так сколько угодно раз подряд
@@ -81,7 +83,7 @@ def test_forward_steps_of_one_boot_stay_within_six_hours(helper):
 
 
 def test_a_new_boot_starts_the_count_over(helper):
-    sync, boot, _ = helper
+    sync, boot, _, _ = helper
     assert sync(T0 + 5 * H)[0] == 0
     assert sync(T0 + 8 * H)[0] != 0
     boot.write_text("99999999-2222-3333-4444-555555555555\n")
@@ -90,9 +92,21 @@ def test_a_new_boot_starts_the_count_over(helper):
 
 
 def test_a_node_with_one_agent_config_reaches_the_fallback(helper):
-    sync, _, etc = helper
+    sync, _, etc, _ = helper
     (etc / "kervax-agent-2.conf").unlink()
     # 0.4: grep выходил с кодом 2 на отсутствующем kervax-agent-*.conf, и с pipefail helper завершался молча
     rc, now, out = sync(T0 + H)
     assert rc == 0 and now == T0 + H, out
     assert "set from the panel" in out
+
+
+def test_the_forward_budget_grows_with_uptime(helper):
+    # 0.5: 6 часов на всю загрузку - узел, который работает неделями, панель уже не поправит
+    sync, _, _, uptime = helper
+    assert sync(T0 + 5 * H)[0] == 0
+    assert sync(T0 + 10 * H)[0] != 0
+    uptime.write_text("86400.00 1.00\n")   # сутки работы - еще 6 часов
+    rc, now, out = sync(T0 + 10 * H)
+    assert rc == 0 and now == T0 + 10 * H, out
+    rc, now, out = sync(T0 + 13 * H)        # всего 13 часов > 12
+    assert rc != 0 and now == T0 + 10 * H, out
