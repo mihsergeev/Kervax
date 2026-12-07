@@ -98,6 +98,16 @@ async def list_windows(user: CurrentUser, session: SessionDep) -> list[MaintOut]
     return out
 
 
+async def _foreign(session, w: MaintenanceWindow, vis) -> bool:
+    """Есть ли в окне серверы или мониторы, которых учетка не видит. Удаленные не в счет: их id
+    остаются в окне, и такое окно не мог поправить или удалить никто, даже админ."""
+    srv, chk = set(w.server_ids or []) - vis[0], set(w.check_ids or []) - vis[1]
+    return bool(
+        srv and await session.scalar(select(Server.id).where(Server.id.in_(srv)).limit(1)) is not None
+        or chk and await session.scalar(select(Check.id).where(Check.id.in_(chk)).limit(1)) is not None
+    )
+
+
 async def _get(session, wid: int) -> MaintenanceWindow:
     w = await session.get(MaintenanceWindow, wid)
     if w is None:
@@ -128,7 +138,7 @@ async def update_window(wid: int, body: MaintIn, user: CurrentUser, session: Ses
     srv, chk = set(w.server_ids or []), set(w.check_ids or [])
     if not (srv & vis[0]) and not (chk & vis[1]):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Окно не найдено")
-    if not srv <= vis[0] or not chk <= vis[1]:
+    if await _foreign(session, w, vis):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "В окне есть серверы или мониторы чужих групп")
     _validate(body, vis)
     _fill(w, body)
@@ -146,7 +156,7 @@ async def delete_window(wid: int, user: CurrentUser, session: SessionDep) -> Non
     w = await _get(session, wid)
     if not (set(w.server_ids or []) & vis[0]) and not (set(w.check_ids or []) & vis[1]):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Окно не найдено")
-    if not set(w.server_ids or []) <= vis[0] or not set(w.check_ids or []) <= vis[1]:
+    if await _foreign(session, w, vis):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "В окне есть серверы или мониторы чужих групп")
     title = w.title
     await session.delete(w)

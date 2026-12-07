@@ -163,6 +163,24 @@ async def test_api_groups(client, auth_headers):
     assert r.status_code == 200 and r.json()["title"] == "y"
 
 
+
+async def test_api_window_with_a_deleted_server_stays_editable(client, auth_headers):
+    """Удаленный сервер остается id в окне: раньше такое окно не правил и не удалял никто, даже
+    админ ("в окне есть чужие серверы"), а редактор своей группы - тоже."""
+    own = await _server(client, "web-a", "web")
+    gone = await _server(client, "web-b", "web")
+    r = await client.post("/api/users", headers=auth_headers, json={
+        "username": "webeditor", "password": "webeditor-pass-2026", "role": "editor", "server_groups": ["web"]})
+    assert r.status_code in (200, 201), r.text
+    login = await client.post("/api/auth/login", json={"username": "webeditor", "password": "webeditor-pass-2026"})
+    eh = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    j = (await client.post("/api/maintenance", json=_body(server_ids=[own, gone]), headers=eh)).json()
+    k = (await client.post("/api/maintenance", json=_body(server_ids=[own, gone]), headers=eh)).json()
+    assert (await client.delete(f"/api/servers/{gone}", headers=auth_headers)).status_code == 204
+    r = await client.put(f"/api/maintenance/{j['id']}", json=_body(server_ids=[own], title="x"), headers=eh)
+    assert r.status_code == 200 and r.json()["server_ids"] == [own], r.text
+    assert (await client.delete(f"/api/maintenance/{k['id']}", headers=auth_headers)).status_code == 204
+
 # ---------------------------------------------------------------- сборщик
 
 
