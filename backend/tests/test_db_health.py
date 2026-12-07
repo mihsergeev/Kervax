@@ -140,7 +140,7 @@ def test_alert_home_and_view():
 
 def test_helper_writes_health():
     src = (Path(__file__).resolve().parents[2] / "agent" / "dbstat-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.21  # " in src and "health_pg() {" in src and "health_mysql()" in src
+    assert "KERVAX_SETUP_VERSION=0.22  # " in src and "health_pg() {" in src and "health_mysql()" in src
     # 0.7: без роли postgres - под пользователем контейнера в явную базу, а не в базу с его именем
     assert 'psql -d "${d:-postgres}" -Atqc "$q" ${u:+-U "$u"}' in src
     assert "backend_xmin is not null" in src and "idle_xmin" in src
@@ -532,7 +532,7 @@ def test_helper_reaches_mysql_in_pods_and_behind_a_password():
     src = (Path(__file__).resolve().parents[2] / "agent" / "dbstat-setup.sh").read_text(encoding="utf-8")
     # под: клиент из образа внутри его пространств, от uid сервера, окружение контейнера из config.json среды
     # (с 0.17 общий вход pod_run для всех движков, *_FILE читается внутри контейнера)
-    assert 'nsenter -t "$p" -m -n -p -S "$u"' in src and "io.containerd.runtime.v2.task" in src
+    assert 'nsx "$p" "$TO" "-m -n -p -S $u -G ${g:-$u}"' in src and "io.containerd.runtime.v2.task" in src
     assert 'pod_run "${c#pid:}" "$MY_SH" $fl -e "$q"' in src and "MARIADB_ROOT_PASSWORD_FILE" in src
     # хост: файлы с учеткой раньше сокета - отказ root по сокету копит Aborted_connects
     assert 'for f in /etc/mysql/debian.cnf /root/.my.cnf ""; do' in src
@@ -699,10 +699,11 @@ def test_helper_enters_pods_of_every_engine():
     src = (Path(__file__).resolve().parents[2] / "agent" / "dbstat-setup.sh").read_text(encoding="utf-8")
     body = src.split("HELPER_EOF")[1]
     assert not re.search(r"^[^#\n]*\bkubectl\b", body, re.M) and "admin.conf" not in src
-    assert ("| timeout $TO nsenter -t \"$p\" -m -n -p -S \"$u\" -G \"${g:-$u}\" -- /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; "
+    # 0.22: через nsx - и в cgroup сервера (device cgroup и лимиты пода)
+    assert ("| nsx \"$p\" \"$TO\" \"-m -n -p -S $u -G ${g:-$u}\" /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; "
             "eval \"$(cat)\"; '\"$s\""
             in src)
-    assert src.count("timeout $TO nsenter") == 1  # один вход в контейнер для всех движков
+    assert src.count('| nsx "$p" "$TO"') == 1 and "timeout $TO nsenter" not in src  # один вход в контейнер для всех движков
     for eng in ("PG_POD", "CH_POD", "RD_POD", "MY_SH"):
         assert f'pod_run "${{c#pid:}}" "${eng}"' in src or f'pod_run "${{1#pid:}}" "${eng}"' in src, eng
     # uid сервера базы, не root: у клиента нет capabilities
@@ -726,11 +727,18 @@ def test_pod_shell_loads_env_without_bin_in_helper_path(tmp_path):
     спрашивали как postgres. Здесь "контейнер" - тот же хост, nsenter - заглушка, а PATH helper'а
     без cat: окружение должно дойти до скрипта."""
     src = (Path(__file__).resolve().parents[2] / "agent" / "dbstat-setup.sh").read_text(encoding="utf-8")
-    pod_run = re.search(r"^pod_run\(\) \{.*?^\}\n", src.split("HELPER_EOF")[1], re.M | re.S).group(0)
+    body = src.split("HELPER_EOF")[1]
+    pod_run = "".join(re.search(r"^%s\(\) \{.*?^\}\n" % f, body, re.M | re.S).group(0) for f in ("cg_of", "nsx", "pod_run"))
+    # cgroup "пода" - синтетический (0.22: клиент идет в cgroup сервера)
+    (tmp_path / "cg").write_text("0::/pod\n")
+    (tmp_path / "sys/fs/cgroup/pod").mkdir(parents=True)
+    (tmp_path / "sys/fs/cgroup/cgroup.controllers").write_text("pids\n")
+    (tmp_path / "sys/fs/cgroup/pod/cgroup.procs").write_text("")
+    pod_run = pod_run.replace('"/proc/$1/cgroup"', f'"{tmp_path}/cg"').replace("/sys/fs/cgroup", f"{tmp_path}/sys/fs/cgroup")
     dirs = [tmp_path / d for d in ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin")]
     for d in dirs:
         d.mkdir(parents=True)
-    for tool in ("timeout", "awk"):
+    for tool in ("timeout", "awk", "sed", "head"):
         (dirs[-1] / tool).symlink_to(shutil.which(tool))
     fake = dirs[-1] / "nsenter"
     fake.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')

@@ -45,6 +45,11 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
+# 0.34: without python3 the configs of a container were read by its own sh in its mount and PID
+# namespaces only, and that sh stayed in the helper's cgroup: outside the container's device cgroup (a node
+# its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
+# devices, pids and memory of v1), and nothing runs when that cannot be joined.
+# Its network namespace is entered too.
 # 0.33: without python3 on the host the nginx and traefik configs of a container or a pod were
 # not read at all (their domains, real IP settings and ingress hosts were lost): they are read
 # inside its own namespaces as its own user then (root of a container as nobody). rootio no longer
@@ -56,7 +61,7 @@ set -euo pipefail
 #       the process' own root now, by kervax-web-rootio.py: one component at a time with
 #       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
 #       the files of a server on the host itself are read
-KERVAX_SETUP_VERSION=0.33  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.34  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -257,6 +262,8 @@ cat > "$HELPER.new" <<'HELPER_EOF'
 #!/usr/bin/env bash
 # Collects server_name from host and container nginx plus apache namevhost -> web-sites.json.
 set -u
+# the journal, whatever a call redirects: why nothing ran in a container (nsx)
+exec {NSX_ERR}>&2
 OUT=/var/lib/kervax/web-sites.json
 TMP="$OUT.tmp.$$"
 
@@ -534,6 +541,47 @@ ROOTIO_PY=$(command -v python3 2>/dev/null || true)
 [ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
 [ -f "$ROOTIO" ] || ROOTIO_PY=""
 HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids and memory limits. nsx moves the child into the cgroup of the process first
+# (cgroup v2: its one cgroup; v1: devices, and pids and memory where they are mounted) and runs
+# nothing when it cannot: 125 and a line in the journal. timeout stays in the helper's own cgroup,
+# a frozen container cannot stop it.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
+  local c d
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null | head -1)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    [ -f "/sys/fs/cgroup${d%/}/cgroup.procs" ] || return 1
+    printf '%s\n' "/sys/fs/cgroup${d%/}/cgroup.procs"
+  else
+    for c in devices pids memory; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      if ! l=$(cg_of "$p") || [ -z "$l" ]; then
+        echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        return 125
+      fi
+      mapfile -t f <<< "$l" ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
 root_cat() { # pid path-or-pattern...
   local p=$1 g f u
   shift
@@ -550,7 +598,9 @@ root_cat() { # pid path-or-pattern...
   read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$p/status" 2>/dev/null) \
     && [ -n "$u" ] || return 1
   [ "$u" = 0 ] && { u=65534; g=65534; }
-  timeout -k 2 10 nsenter -t "$p" -m -p -S "$u" -G "$g" -- /bin/sh -c \
+  # its network namespace too, and its cgroup (nsx): the container's own sh runs there confined
+  # like the container itself
+  nsx "$p" 10 "-m -n -p -S $u -G $g" /bin/sh -c \
     'for g in "$@"; do for f in $g; do [ -f "$f" ] && cat -- "$f"; done; done; exit 0' sh "$@" 2>/dev/null
 }
 
@@ -1085,6 +1135,8 @@ cat > "$RATE.new" <<'RATE_EOF'
 # строк с 5xx (значения секретов в query замаскированы здесь же, на ноде). У Caddy логов
 # нет - там разница его собственных счетчиков запросов с прошлого запуска.
 set -u
+# the journal, whatever a call redirects: why nothing ran in a container (nsx)
+exec {NSX_ERR}>&2
 # Кладём в report.d: агент отдаёт этот каталог панели как есть, своей версии ему для
 # новых блоков не нужно.
 OUT=/var/lib/kervax/report.d/web-rate.json
@@ -1439,6 +1491,47 @@ ROOTIO_PY=$(command -v python3 2>/dev/null || true)
 [ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
 [ -f "$ROOTIO" ] || ROOTIO_PY=""
 HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids and memory limits. nsx moves the child into the cgroup of the process first
+# (cgroup v2: its one cgroup; v1: devices, and pids and memory where they are mounted) and runs
+# nothing when it cannot: 125 and a line in the journal. timeout stays in the helper's own cgroup,
+# a frozen container cannot stop it.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
+  local c d
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null | head -1)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    [ -f "/sys/fs/cgroup${d%/}/cgroup.procs" ] || return 1
+    printf '%s\n' "/sys/fs/cgroup${d%/}/cgroup.procs"
+  else
+    for c in devices pids memory; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      if ! l=$(cg_of "$p") || [ -z "$l" ]; then
+        echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        return 125
+      fi
+      mapfile -t f <<< "$l" ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
 root_cat() { # pid path-or-pattern...
   local p=$1 g f u
   shift
@@ -1455,7 +1548,9 @@ root_cat() { # pid path-or-pattern...
   read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$p/status" 2>/dev/null) \
     && [ -n "$u" ] || return 1
   [ "$u" = 0 ] && { u=65534; g=65534; }
-  timeout -k 2 10 nsenter -t "$p" -m -p -S "$u" -G "$g" -- /bin/sh -c \
+  # its network namespace too, and its cgroup (nsx): the container's own sh runs there confined
+  # like the container itself
+  nsx "$p" 10 "-m -n -p -S $u -G $g" /bin/sh -c \
     'for g in "$@"; do for f in $g; do [ -f "$f" ] && cat -- "$f"; done; done; exit 0' sh "$@" 2>/dev/null
 }
 # Upstream ingress-nginx -> namespace, сервис, Ingress и хосты (0.28): строка "имя TAB ns/сервис

@@ -81,9 +81,15 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.22: the client in a pod ran in the pod's namespaces but in the helper's cgroup, outside the
+# pod's device cgroup and limits: it runs in the cgroup of the server process now, or not at all.
+# A pod's config.json (its environment with the passwords) was taken by the container id in the
+# cgroup name, and a local user names his own cgroup (systemd-run --user --scope
+# --unit=docker-<id>): it is taken now only for a process in the mount namespace of that
+# container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.21  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.22  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -171,16 +177,25 @@ POD_ADD=""  # extra "export NAME='value'" lines after the container's environmen
 FAILS=""
 # a value in single quotes for sh
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
-# the container's settings kept by the runtime (config.json), by the container id in the cgroup
+# the container's settings kept by the runtime (config.json), by the container id in the cgroup.
+# Only for a process in the mount namespace of that container's init (init.pid of containerd,
+# pidfile of CRI-O and podman): a cgroup is named by whoever makes it (systemd-run --user --scope
+# --unit=docker-<id>), and the container's passwords would go to a local user's process
 pod_cfg() { # pid
-  local id f
+  local id f i m
   id=$(grep -o '[0-9a-f]\{64\}' "/proc/$1/cgroup" 2>/dev/null | tail -1)
   [ -n "$id" ] || return 0
   for f in /run/containerd/io.containerd.runtime.v2.task/*/"$id"/config.json \
            /run/*/containerd/io.containerd.runtime.v2.task/*/"$id"/config.json \
            /run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"$id"/config.json \
            /run/containers/storage/overlay-containers/"$id"/userdata/config.json; do
-    [ -r "$f" ] && { printf '%s' "$f"; return 0; }
+    [ -r "$f" ] || continue
+    i=$(cat "${f%/*}/init.pid" 2>/dev/null || cat "${f%/*}/pidfile" 2>/dev/null)
+    i=$(printf '%s' "$i" | head -c 16 | tr -cd '0-9')
+    m=$(readlink "/proc/${i:-0}/ns/mnt" 2>/dev/null) || return 0
+    [ -n "$i" ] && [ "$m" = "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" ] || return 0
+    printf '%s' "$f"
+    return 0
   done
 }
 # the container's environment as "export NAME='value'" lines: from config.json (the official images
@@ -212,15 +227,57 @@ for a in (json.load(open(sys.argv[1])).get("process") or {}).get("args") or []:
   fi
   tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null
 }
-# runs `sh -c script` inside the container; stderr of the last call stays in PERR and its exit in
-# PERR.rc (124 - no answer in time, 127 - no client in the image): the calls run in $(...) subshells
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids and memory limits. nsx moves the child into the cgroup of the process first
+# (cgroup v2: its one cgroup; v1: devices, and pids and memory where they are mounted) and runs
+# nothing when it cannot: 125 and a line in the journal. timeout stays in the helper's own cgroup,
+# a frozen container cannot stop it.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
+  local c d
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null | head -1)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    [ -f "/sys/fs/cgroup${d%/}/cgroup.procs" ] || return 1
+    printf '%s\n' "/sys/fs/cgroup${d%/}/cgroup.procs"
+  else
+    for c in devices pids memory; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      if ! l=$(cg_of "$p") || [ -z "$l" ]; then
+        echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        return 125
+      fi
+      mapfile -t f <<< "$l" ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
+# runs `sh -c script` inside the container, in its cgroup too (nsx); stderr of the last call stays in
+# PERR and its exit in PERR.rc (124 - no answer in time, 127 - no client in the image, 125 - its
+# cgroup could not be joined): the calls run in $(...) subshells
 pod_run() { # pid script args...
   local p="$1" s="$2" u g
   shift 2
   u=$(awk '/^Uid:/ {print $2}' "/proc/$p/status" 2>/dev/null); g=$(awk '/^Gid:/ {print $2}' "/proc/$p/status" 2>/dev/null)
   case "$u" in ''|0) u=65534; g=65534 ;; esac
   { pod_env "$p"; [ -z "$POD_ADD" ] || printf '%s\n' "$POD_ADD"; } \
-    | timeout $TO nsenter -t "$p" -m -n -p -S "$u" -G "${g:-$u}" -- /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; eval "$(cat)"; '"$s" sh "$@" 2>"$PERR"
+    | nsx "$p" "$TO" "-m -n -p -S $u -G ${g:-$u}" /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; eval "$(cat)"; '"$s" sh "$@" 2>"$PERR"
   set -- $?
   echo "$1" > "$PERR.rc"
   return "$1"

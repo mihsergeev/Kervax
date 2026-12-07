@@ -46,6 +46,13 @@
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
 #
+# 0.10: nsenter enters namespaces only, and what ran from a container's
+# mount namespace stayed in the helper's cgroup: outside the container's device cgroup (a device node
+# its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
+# devices, pids and memory of v1), and nothing runs when that cannot be joined.
+# Without python3 on the host a root's supervisord of a docker container is asked by its own
+# python through docker exec (0.9 asked it as nobody, and it came as "down"); one of a pod comes
+# as "nopython" then, and one whose cgroup could not be joined as "cgroup".
 # 0.9: without python3 on the host a supervisord in a container came as "noconf": its config and
 # socket are not read from the host then, its own python asks it inside the container as before.
 # rootio no longer opens a device node or a fifo under a config's name (it checks the type on an
@@ -61,7 +68,7 @@
 # namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -267,6 +274,8 @@ MAX_PROGS=200 # programs per daemon in the report
 
 exec 9>/run/kervax-workers.lock
 flock -n 9 || exit 0
+# the journal, whatever a call redirects: why nothing ran in a container (nsx)
+exec {NSX_ERR}>&2
 NOW=$(date +%s)
 
 # -- daemons: one ps; supervisord (also "python -m supervisor.supervisord"), the pm2 God daemon
@@ -355,6 +364,48 @@ ns_as() { # pid binary (as seen inside) -> nsenter options
     [ "$u" = 0 ] && { u=65534; g=65534; }
     printf -- '-m -n -p -S %s -G %s' "$u" "$g"
   fi
+}
+
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids and memory limits. nsx moves the child into the cgroup of the process first
+# (cgroup v2: its one cgroup; v1: devices, and pids and memory where they are mounted) and runs
+# nothing when it cannot: 125 and a line in the journal. timeout stays in the helper's own cgroup,
+# a frozen container cannot stop it.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
+  local c d
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null | head -1)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    [ -f "/sys/fs/cgroup${d%/}/cgroup.procs" ] || return 1
+    printf '%s\n' "/sys/fs/cgroup${d%/}/cgroup.procs"
+  else
+    for c in devices pids memory; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      if ! l=$(cg_of "$p") || [ -z "$l" ]; then
+        echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        return 125
+      fi
+      mapfile -t f <<< "$l" ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
 
 # supervisord is asked by the host's own curl over its XML-RPC socket: a unix socket opened inside
@@ -687,9 +738,26 @@ while IFS=$'\t' read -r P KIND; do
       # there, and /proc/PID/exe points past the venv to the system python
       py=$(tr '\0' '\n' < "/proc/$P/cmdline" 2>/dev/null | head -1)
       case "${py##*/}" in python*) ;; *) py=$exe ;; esac
-      # shellcheck disable=SC2086
-      o=$(ns_as "$P" "$py") && timeout -k 5 "$TO" nsenter -t "$P" $o -- "$py" -E -s -c "$SUP_PY" "$conf" \
-        < /dev/null > "$TMPD/out" 2>/dev/null
+      id=$(cid_of "$P")
+      # a docker container's own python by docker exec, confined like the container itself and as
+      # the daemon's user (its socket is often its root's only), as for pm2; elsewhere as ns_as
+      # says, and in its cgroup (nsx)
+      if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
+        timeout -k 5 "$TO" docker exec -u "$(ids_of "$P" | tr ' ' :)" "$id" "$py" -E -s -c "$SUP_PY" "$conf" \
+          < /dev/null > "$TMPD/out" 2>/dev/null
+      elif o=$(ns_as "$P" "$py"); then
+        rc=0
+        nsx "$P" "$TO" "$o" "$py" -E -s -c "$SUP_PY" "$conf" < /dev/null > "$TMPD/out" 2>/dev/null || rc=$?
+        if [ $rc = 125 ]; then
+          printf 'E\tcgroup\n' > "$TMPD/out"
+        elif [ -z "$ROOTIO_PY" ] && ! on_host "$P" && [ "$(ids_of "$P" | cut -d' ' -f1)" = 0 ] \
+             && ! grep -q -v -x -e '' -e "$(printf 'E\tdown')" "$TMPD/out"; then
+          # root's supervisord of a pod, asked as nobody and not let in (or no answer at all):
+          # without python3 on the host neither its files nor its socket are reached by root,
+          # it is not "down"
+          printf 'E\tnopython\n' > "$TMPD/out"
+        fi
+      fi
     fi
   else
     home=$(pm2_home "$P")
@@ -697,15 +765,16 @@ while IFS=$'\t' read -r P KIND; do
     id=$(cid_of "$P")
     : > "$TMPD/out"
     # a docker container's own node runs there by docker exec, confined like the container itself
-    # (as its root too: pm2 keeps rpc.sock to its own user); elsewhere as ns_as says
+    # (as its root too: pm2 keeps rpc.sock to its own user); elsewhere as ns_as says, in its cgroup
     if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
       # shellcheck disable=SC2046
       timeout -k 5 "$TO" docker exec -u "$(ids_of "$P" | tr ' ' :)" "$id" "$exe" -e "$PM2_JS" "$home" \
         $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null
     elif o=$(ns_as "$P" "$exe"); then
-      # shellcheck disable=SC2046,SC2086
-      timeout -k 5 "$TO" nsenter -t "$P" $o -- "$exe" -e "$PM2_JS" "$home" \
-        $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null
+      # shellcheck disable=SC2046
+      nsx "$P" "$TO" "$o" "$exe" -e "$PM2_JS" "$home" \
+        $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null \
+        || { [ $? = 125 ] && printf 'E\tcgroup\n' > "$TMPD/out"; }
     fi
   fi
   e=$(awk -F'\t' '$1 == "E" { print $2; exit }' "$TMPD/out")

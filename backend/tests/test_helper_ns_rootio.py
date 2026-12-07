@@ -24,6 +24,7 @@ pytestmark = pytest.mark.skipif(
 PID = "4242"
 HOST_NS = "mnt:[4026531840]"
 OWN_NS = "mnt:[4026532999]"
+CG = "/kvx.slice/docker-c.scope"
 
 
 def _src(name):
@@ -70,6 +71,12 @@ def _proc(tmp, uid=1000, host=False, root="/", exe=None, **files):
         (p / "exe").symlink_to(exe)
     (p / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
     (p / "environ").write_bytes(b"")
+    # cgroup v2: процесс в своем cgroup, nsx переводит туда дочерний процесс
+    (p / "cgroup").write_text(f"0::{CG}\n")
+    sysfs = tmp / "sys/fs/cgroup"
+    (sysfs / CG.lstrip("/")).mkdir(parents=True, exist_ok=True)
+    (sysfs / "cgroup.controllers").write_text("cpu memory pids\n")
+    (sysfs / CG.lstrip("/") / "cgroup.procs").write_text("")
     for name, value in files.items():
         (p / name).write_bytes(value if isinstance(value, bytes) else value.encode())
     return fake
@@ -103,14 +110,23 @@ def _opts(call):
     return call[:call.index("--")]
 
 
+def _sys(code, fake):
+    """/sys/fs/cgroup синтетического /proc (рядом с ним)."""
+    return code.replace("/sys/fs/cgroup", f"{fake.parent}/sys/fs/cgroup")
+
+
+def _joined(fake):
+    return (fake.parent / "sys/fs/cgroup" / CG.lstrip("/") / "cgroup.procs").read_text().split()
+
+
 # ---- queues-setup: клиент БД ----
 
 def _queues(fake):
     body = _heredoc(_src("queues-setup.sh"), "HELPER_EOF")
     code = _lines(body, "HOSTMNT=", "HOSTROOT=", "MYUIDS=") + "\n" + _defs(
-        body, "on_host", "mine_only", "trusted_db", "roots", "ns_as", "in_read", "spec_env", "spec_of", "secret_of",
-        "uid_of", "own_user", "pgrun", "myrun")
-    return "set -u\n" + code.replace("/proc/", f"{fake}/") + "\n"
+        body, "on_host", "mine_only", "trusted_db", "roots", "ns_as", "cg_of", "nsx", "in_read", "spec_env", "spec_of",
+        "secret_of", "uid_of", "own_user", "pgrun", "myrun")
+    return "set -u\n" + _sys(code.replace("/proc/", f"{fake}/"), fake) + "\n"
 
 
 MY = ('P=%s SPEC=%s M_PW="" M_DEF="" M_USER=root M_HOST=/run/mysqld/mysqld.sock M_PORT=3306 TMPD=%s DB_TO=10 '
@@ -183,23 +199,26 @@ def _unix_sock(path):
 
 # root-овые учетные данные (debian.cnf, /root/.my.cnf, root по сокету): только серверу хоста, которому
 # root может доверять; хостовая MariaDB под ProtectSystem (свой mount ns) - как раз такой
-@pytest.mark.parametrize("case", ["own-ns-mysql", "host-ns-user", "container-root", "exe-not-roots", "sock-in-tmp"])
+@pytest.mark.parametrize("case", ["own-ns-mysql", "own-ns-mysql-tcp", "host-ns-user", "container-root", "exe-not-roots",
+                                  "sock-in-tmp"])
 def test_queues_root_credentials_only_for_a_trusted_server(tmp_path, case):
     stray = tmp_path / "mysqld"
     stray.write_text("synthetic\n")
     croot = tmp_path / "croot"
     croot.mkdir()
-    kw = {"own-ns-mysql": dict(uid=999), "host-ns-user": dict(uid=1000, host=True),
+    kw = {"own-ns-mysql": dict(uid=999), "own-ns-mysql-tcp": dict(uid=999), "host-ns-user": dict(uid=1000, host=True),
           "container-root": dict(uid=0, root=str(croot)), "exe-not-roots": dict(uid=0, host=True),
           "sock-in-tmp": dict(uid=999)}[case]
     fake = _proc(tmp_path, exe=str(stray) if case == "exe-not-roots" else "/usr/bin/env", **kw)
     _stubs(tmp_path)
     host = "127.0.0.1"
     keep = None
-    if case == "sock-in-tmp":
+    if case in ("sock-in-tmp", "own-ns-mysql"):
         host = str(tmp_path / "mysqld.sock")   # в каталоге, куда пишут все (/tmp): сокет мог поставить любой
         keep = _unix_sock(host)
-    run = (MY % (PID, tmp_path / "none", tmp_path) + 'MYUIDS=" 0 999 "\n'
+    # сокет сервера хоста в каталоге только root-а и mysql: тот же путь, но каталоги "свои" (mine_only)
+    mine = "mine_only() { return 0; }\n" if case.startswith("own-ns-mysql") else ""
+    run = (MY % (PID, tmp_path / "none", tmp_path) + 'MYUIDS=" 0 999 "\n' + mine
            + f"M_HOST={host} M_DEF=/etc/mysql/debian.cnf M_USER='' M_CLI=/usr/bin/env\nmyrun 'select 1'\n")
     try:
         r, calls = _run(tmp_path, _queues(fake) + run)
@@ -213,7 +232,8 @@ def test_queues_root_credentials_only_for_a_trusted_server(tmp_path, case):
         assert "-m" not in o and o[o.index("-S") + 1] == "0", o
         assert "--defaults-file=/etc/mysql/debian.cnf" in calls[0]
     else:
-        # никакого запуска с файлом root-а: ни от root, ни от кого-либо еще
+        # 0.10 при сокете в чужом каталоге шел по TCP на 127.0.0.1 и порт сервера: там слушает кто угодно.
+        # Никакого запуска с файлом root-а: ни от root, ни от кого-либо еще
         assert not any("--defaults-file=/etc/mysql/debian.cnf" in c for c in calls), calls
 
 
@@ -226,6 +246,85 @@ def test_queues_root_login_to_an_untrusted_server_runs_as_that_server(tmp_path):
     assert calls, r.stderr
     o = _opts(calls[0])
     assert "-m" not in o and o[o.index("-S") + 1] == "1000" and o[o.index("-G") + 1] == "1000", o
+
+
+def test_queues_root_client_reads_no_option_files_for_an_untrusted_server(tmp_path):
+    # root без пароля по TCP: 0.10 считал TCP доверенным, клиент шел от root с HOME=/root и читал
+    # /root/.my.cnf - пароль root уходил тому, кто слушает порт
+    fake = _proc(tmp_path, uid=0, host=True, exe="/usr/bin/env")
+    _stubs(tmp_path)
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'MYUIDS=" 0 999 "\nM_CLI=/usr/bin/env M_HOST=127.0.0.1\nmyrun "select 1"\n')
+    assert calls, r.stderr
+    c = calls[0]
+    assert "HOME=/root" not in c and "HOME=/nonexistent" in c, c
+    assert "--no-defaults" in c and not any(a.startswith("--defaults-file") for a in c), c
+    # первым ключом mysql: иначе он игнорируется
+    assert c[c.index("/usr/bin/env", c.index("--") + 2):].index("--no-defaults") == 1, c
+
+
+def test_queues_client_runs_in_the_cgroup_of_the_server(tmp_path):
+    # nsenter не меняет cgroup: клиент из образа шел вне device cgroup контейнера (узел устройства,
+    # сделанный root-ом контейнера, открывался)
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"\n')
+    assert calls and "-m" in _opts(calls[0]), r.stderr
+    assert len(_joined(fake)) == 1, r.stderr
+
+
+@pytest.mark.parametrize("cgroup", ["gone", "v1-no-devices", "not-v2-path"])
+def test_queues_nothing_runs_when_the_cgroup_cannot_be_joined(tmp_path, cgroup):
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    sysfs = tmp_path / "sys/fs/cgroup"
+    if cgroup == "gone":
+        (fake / PID / "cgroup").write_text("0::/kvx.slice/deleted.scope\n")
+    elif cgroup == "not-v2-path":
+        (fake / PID / "cgroup").write_text("0::\n")
+    else:
+        (sysfs / "cgroup.controllers").unlink()
+        (sysfs / "pids/docker/x").mkdir(parents=True)
+        (sysfs / "pids/docker/x/cgroup.procs").write_text("")
+        (fake / PID / "cgroup").write_text("5:pids:/docker/x\n0::/\n")
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"; echo rc=$?\n')
+    assert calls == [], calls
+    # причина - в stderr вызова (у myrun это dberr; в helper-е - журнал через NSX_ERR)
+    assert "rc=125" in r.stdout and "cannot join its cgroup" in (tmp_path / "dberr").read_text(), r.stdout + r.stderr
+
+
+def test_queues_cgroup_v1_joins_devices_pids_and_memory(tmp_path):
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    sysfs = tmp_path / "sys/fs/cgroup"
+    (sysfs / "cgroup.controllers").unlink()
+    for c in ("devices", "pids", "memory"):
+        (sysfs / c / "docker/x").mkdir(parents=True)
+        (sysfs / c / "docker/x/cgroup.procs").write_text("")
+    (fake / PID / "cgroup").write_text("7:cpu,cpuacct:/docker/x\n5:devices:/docker/x\n4:pids:/docker/x\n"
+                                       "3:memory:/docker/x\n1:name=systemd:/docker/x\n0::/\n")
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"\n')
+    assert calls, r.stderr
+    got = {c: (sysfs / c / "docker/x/cgroup.procs").read_text().split() for c in ("devices", "pids", "memory")}
+    assert all(len(v) == 1 for v in got.values()) and len({v[0] for v in got.values()}) == 1, got
+
+
+def test_no_helper_enters_a_mount_namespace_but_through_nsx():
+    # все места, где запускается код из mount namespace контейнера (queues, workers, webserver, dbstat),
+    # идут через nsx; nsenter без него - только сетевой namespace с бинарником хоста
+    bad = []
+    for name in ("queues-setup.sh", "workers-setup.sh", "webserver-setup.sh", "dbstat-setup.sh"):
+        src = _src(name)
+        for m in re.finditer(r"^nsx\(\) \{.*?^\}$", src, re.S | re.M):
+            src = src.replace(m.group(0), "")
+        for line in src.split("\n"):
+            code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+            if re.search(r"\bnsenter\s+(-t|--target)\b", code) and not re.search(r"nsenter -t \S+ -n (--? )?\w", code):
+                bad.append((name, line.strip()))
+    assert not bad, bad
 
 
 def test_queues_container_spec_only_for_a_process_of_that_container(tmp_path):
@@ -255,9 +354,9 @@ def test_queues_container_spec_only_for_a_process_of_that_container(tmp_path):
 def _workers_code(fake, rootio=None):
     src = _src("workers-setup.sh")
     body = _heredoc(src, "HELPER_EOF")
-    code = _lines(body, "HOSTMNT=") + "\n" + _defs(body, "on_host", "roots", "ids_of", "ns_as", "root_cat", "sup_ini",
-                                                   "sup_call", "sup_here")
-    code = "set -u\nCURL_UNIX=1\n" + code.replace("/proc/", f"{fake}/")
+    code = _lines(body, "HOSTMNT=") + "\n" + _defs(body, "on_host", "roots", "ids_of", "ns_as", "cg_of", "nsx", "root_cat",
+                                                   "sup_ini", "sup_call", "sup_here")
+    code = "set -u\nCURL_UNIX=1\n" + _sys(code.replace("/proc/", f"{fake}/"), fake)
     if rootio:
         code = f"ROOTIO={rootio}\nROOTIO_PY={sys.executable}\n" + code
     return code + "\n"
@@ -392,8 +491,8 @@ def test_workers_socket_is_reached_inside_the_container_root(tmp_path):
 
 def _web_code(fake, rootio, *names):
     body = _heredoc(_src("webserver-setup.sh"), "HELPER_EOF")
-    code = _lines(body, "HOSTMNT=") + "\n" + _defs(body, "root_cat", *names)
-    code = "set -u\n" + code.replace("/proc/", f"{fake}/")
+    code = _lines(body, "HOSTMNT=") + "\n" + _defs(body, "cg_of", "nsx", "root_cat", *names)
+    code = "set -u\n" + _sys(code.replace("/proc/", f"{fake}/"), fake)
     if rootio:
         code = f"ROOTIO={rootio}\nROOTIO_PY={sys.executable}\n" + code
     return code + "\n"
@@ -509,6 +608,8 @@ def test_webserver_without_python_reads_a_container_config_inside_it(tmp_path):
     # внутри его namespace, root контейнера - как nobody
     assert "-m" in o and o[o.index("-S") + 1] == "65534" and o[o.index("-G") + 1] == "65534", o
     assert calls[0][-1] == "/etc/nginx/nginx.conf"
+    # 0.33: sh контейнера шел в его mount и PID namespace, но в cgroup helper-а и сети хоста
+    assert "-n" in o and len(_joined(fake)) == 1, (o, r.stderr)
 
 
 @pytest.mark.parametrize("host", [False, True])
@@ -518,3 +619,37 @@ def test_workers_without_python_asks_a_container_supervisord_inside_it(tmp_path,
     code = _workers_code(fake) + 'ROOTIO_PY=""\n' + f"sup_here {PID} /etc/supervisord.conf; echo rc=$?\n"
     r = subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=30)
     assert r.stdout.split() == (["rc=0"] if host else ["rc=1"]), r.stdout + r.stderr
+
+
+# ---- dbstat-setup: config.json пода ----
+
+@pytest.mark.parametrize("runtime", ["containerd", "crio"])
+def test_dbstat_pod_spec_only_for_a_process_of_that_container(tmp_path, runtime):
+    # 0.21 брал config.json по id из имени cgroup: процесс пользователя в cgroup docker-<id>.scope
+    # (systemd-run --user --scope) получал окружение пода с паролями
+    cid = "d" * 64
+    if runtime == "containerd":
+        bundle = tmp_path / "run/containerd/io.containerd.runtime.v2.task/k8s.io" / cid
+        pidf = "init.pid"
+    else:
+        bundle = tmp_path / "run/containers/storage/overlay-containers" / cid / "userdata"
+        pidf = "pidfile"
+    bundle.mkdir(parents=True)
+    (bundle / "config.json").write_text('{"process":{"env":["POSTGRES_PASSWORD=synthetic"]}}')
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    out = {}
+    for name, host, pid in (("same", False, True), ("spoof", True, True), ("nopid", False, False)):
+        d = tmp_path / name
+        d.mkdir()
+        fake = _proc(d, host=host, cgroup=f"0::/user.slice/docker-{cid}.scope\n")
+        (fake / "77/ns").mkdir(parents=True)
+        (fake / "77/ns/mnt").symlink_to(OWN_NS)
+        if pid:
+            (bundle / pidf).write_text("77\n")
+        elif (bundle / pidf).exists():
+            (bundle / pidf).unlink()
+        code = "set -u\n" + _defs(body, "pod_cfg").replace("/proc/", f"{fake}/").replace(" /run/", f" {tmp_path}/run/")
+        r = subprocess.run([BASH, "-c", code + f"\npod_cfg {PID}\n"], capture_output=True, text=True, timeout=30)
+        out[name] = r.stdout.strip()
+    assert out["same"] == str(bundle / "config.json"), out
+    assert out["spoof"] == "" and out["nopid"] == "", out
