@@ -6264,10 +6264,11 @@ export function InstallModal({
     if (connected) return
     let active = true
     // через общий таймер (poll.ts): медленный /api/servers не копит запросы раз в 4 с, зависший
-    // обрывается по сроку, в фоновой вкладке не опрашиваем, вернулись - сразу проверка
-    const poll = async (signal: AbortSignal) => {
+    // перестает держать опрос по сроку, в фоновой вкладке не опрашиваем, вернулись - сразу проверка.
+    // Сам запрос не обрываем: его ответ после смены платформы просто не применяется (active)
+    const poll = async () => {
       try {
-        const [list, now] = await Promise.all([listServers(signal), installStatus(enroll.server.id, signal)])
+        const [list, now] = await Promise.all([listServers(), installStatus(enroll.server.id)])
         if (!active) return
         setSt(now)
         const s = list.find((x) => x.id === enroll.server.id)

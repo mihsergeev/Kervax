@@ -4063,8 +4063,8 @@ export type InstallStatus = {
   agent_at: string | null
   connected: boolean
 }
-export function installStatus(id: number, signal?: AbortSignal): Promise<InstallStatus> {
-  return api<InstallStatus>(`/api/servers/${id}/install-status`, { signal })
+export function installStatus(id: number): Promise<InstallStatus> {
+  return api<InstallStatus>(`/api/servers/${id}/install-status`)
 }
 export function rotateServerToken(id: number): Promise<ServerEnroll> {
   return api<ServerEnroll>(`/api/servers/${id}/rotate`, { method: 'POST' })
