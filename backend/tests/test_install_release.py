@@ -373,12 +373,18 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  network) case "$*" in *EnableIPv6*) echo true ;; *Gateway*) echo "192.0.2.1 " ;; esac ;;\n'
                            # запущенный caddy и каталог compose, из которого он поднят ($CADDY_WD)
                            '  ps) [ -n "$NO_CADDY" ] || echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
-                           # контейнер базы ($DB_ID); up, который падает в каталоге $UP_FAIL
-                           '  compose) case "$*" in *" ps -q db"*) [ -z "$DB_ID" ] || echo "$DB_ID" ;;\n'
+                           # контейнер базы ($DB_ID, или поднятый отдельно при $DB_START); сбой ps
+                           # при $DB_PS_FAIL; up, который падает в каталоге $UP_FAIL
+                           '  compose) case "$*" in *" ps -q db"*) [ -z "$DB_PS_FAIL" ] || exit 1\n'
+                           '      if [ -n "$DB_ID" ]; then echo "$DB_ID"; elif [ -f "$LOG.dbup" ]; then echo db-started; fi ;;\n'
+                           '    *" up -d --no-deps db"*) [ -z "$DB_START" ] || : > "$LOG.dbup" ;;\n'
                            '    *" up -d"*) [ -n "$UP_FAIL" ] && [ "$PWD" = "$UP_FAIL" ] && exit 1 ;; esac ;;\n'
-                           # дамп выходит только с паролем в окружении; номер миграции базы - $DB_REV
+                           # дамп выходит только с паролем в окружении; номер миграции базы - $DB_REV,
+                           # размер базы - $DB_SIZE; база не отвечает при $PG_NOT_READY
                            '  exec) case "$*" in *pg_dump*) [ -z "$DUMP_FAIL" ] || exit 1\n'
                            '      [ -n "$PGPASSWORD" ] && printf "PGDMP synthetic dump" ;;\n'
+                           '    *pg_isready*) [ -z "$PG_NOT_READY" ] || exit 1 ;;\n'
+                           '    *pg_database_size*) echo "${DB_SIZE:-8192}" ;;\n'
                            '    *psql*) [ -z "$DB_REV" ] || echo "$DB_REV" ;; esac ;;\n'
                            # образ в реестре есть, если его нет в $MISSING (имя:версия через пробел)
                            '  manifest) case " $MISSING " in *" ${3##*/} "*) exit 1 ;; esac ;;\n'
@@ -393,8 +399,9 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                         '  "-C rev-parse") echo abc1234 ;;\n'
                         'esac\nexit 0\n')
     (tmp_path / "tags").write_text("".join(f"{i:040x}\trefs/tags/{t}\n" for i, t in enumerate(tags)))
-    if log.exists():
-        log.unlink()
+    for f in (log, tmp_path / "log.dbup"):
+        if f.exists():
+            f.unlink()
     d = tmp_path / "opt" / "kervax"
     env = dict(os.environ, PATH=f"{b.as_posix()}{os.pathsep}{os.environ['PATH']}", LOG=log.as_posix(),
                MODES=(tmp_path / "modes").as_posix(), TAGS=(tmp_path / "tags").as_posix(),
@@ -721,10 +728,10 @@ def test_quickstart_rerun_updates_its_own_caddy(name, tmp_path):
     assert 'ports: ["80:80", "443:443"]' in new and "__" not in new
     assert f"docker compose up -d --build @{c.as_posix()}" in log
     assert not (c / "compose.yml.prev").exists()
-    # свой файл узнается и в следующий раз
+    # свой файл узнается и в следующий раз, а без изменений caddy не пересобирается
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
-    assert r.returncode == 0 and f"up -d --build @{c.as_posix()}" in log, r.stdout + r.stderr
-    assert (c / "compose.yml").read_text() == new
+    assert r.returncode == 0 and f"@{c.as_posix()}" not in log, r.stdout + r.stderr
+    assert (c / "compose.yml").read_text() == new and not (c / "compose.yml.new").exists()
 
 
 @posix
@@ -761,9 +768,31 @@ def test_quickstart_first_caddy_is_recognized_later(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     first = (c / "compose.yml").read_text()
-    assert f"docker compose up -d @{c.as_posix()}" in log and "__PORTS__" not in first
+    assert f"docker compose up -d --build @{c.as_posix()}" in log and "__PORTS__" not in first
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()})
-    assert r.returncode == 0 and f"up -d --build @{c.as_posix()}" in log, r.stdout + r.stderr
+    assert r.returncode == 0 and f"@{c.as_posix()}" not in log, r.stdout + r.stderr
+    assert (c / "compose.yml").read_text() == first
+    # caddy остановлен: свой неизмененный файл поднимается без сборки
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
+    assert r.returncode == 0 and f"docker compose up -d @{c.as_posix()}" in log, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("own", [True, False])
+def test_quickstart_with_caddy_stopped_rewrites_only_its_own_file(name, own, tmp_path):
+    # Было: без запущенного caddy файл в $CADDY_DIR перезаписывался, даже чужой
+    text = OLD_CADDY + ("" if own else "  whoami:\n    image: traefik/whoami\n")
+    c = _caddy_dir(tmp_path, text)
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    if own:
+        assert "image: local/kervax-caddy-docker-proxy:" in (c / "compose.yml").read_text()
+        assert f"docker compose up -d --build @{c.as_posix()}" in log
+    else:
+        assert (c / "compose.yml").read_text() == text and f"@{c.as_posix()}" not in log
+        assert ("WARNING: caddy-docker-proxy" in r.stdout) or ("ВНИМАНИЕ: caddy-docker-proxy" in r.stdout)
+    assert not (c / "compose.yml.new").exists()
 
 
 def _migrations(d: Path, revs: list[str]) -> None:
@@ -776,7 +805,7 @@ def _migrations(d: Path, revs: list[str]) -> None:
 
 
 def _dumps(d: Path) -> list[str]:
-    return sorted(p.name for p in (d / "data").glob("pre-upgrade-*.dump"))
+    return sorted(p.name for p in (d / "pre-upgrade").glob("pre-upgrade-*.dump"))
 
 
 @posix
@@ -788,15 +817,18 @@ def test_quickstart_dumps_the_database_before_an_upgrade(name, tmp_path):
     assert "pg_dump" not in log  # первая установка: сохранять нечего
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0001"})
     assert r.returncode == 0, r.stdout + r.stderr
-    dump = d / "data" / "pre-upgrade-1.9.9.dump"
+    # не в data/, куда пишет контейнер панели: свой каталог 0700
+    dump = d / "pre-upgrade" / "pre-upgrade-1.9.9.dump"
     assert dump.read_bytes() == b"PGDMP synthetic dump"
     assert oct(dump.stat().st_mode & 0o777) == "0o600"
+    assert oct(dump.parent.stat().st_mode & 0o777) == "0o700" and not list((d / "data").glob("*pre-upgrade*"))
+    assert "< pre-upgrade/pre-upgrade-1.9.9.dump" in r.stdout
     # до старта новых образов, пароль только через окружение (заглушка без него дамп не отдает)
     assert "docker exec -e PGPASSWORD db-ct-fixture pg_dump -U kervax -d kervax -Fc" in log
     assert log.index("pg_dump") < log.index("up -d --pull always") and "synthetic00secret00" not in log
     # как вернуться: восстановление и тот же скрипт на прежний выпуск
     assert "pg_restore" in r.stdout and "dropdb" in r.stdout and "--version v1.9.9 --allow-downgrade" in r.stdout
-    assert not list((d / "data").glob(".pre-upgrade.*"))
+    assert not list((d / "pre-upgrade").glob(".pre-upgrade.*"))
     # тот же выпуск и база на последней миграции файлов - дамп не нужен
     _migrations(d, ["0001", "0002"])
     os.utime(dump, (1, 1))
@@ -806,11 +838,21 @@ def test_quickstart_dumps_the_database_before_an_upgrade(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0001"})
     assert r.returncode == 0 and "pg_dump" in log, r.stdout + r.stderr
     assert _dumps(d) == ["pre-upgrade-1.10.0-0001.dump", "pre-upgrade-1.9.9.dump"]
-    os.utime(d / "data" / "pre-upgrade-1.10.0-0001.dump", (2, 2))
+    os.utime(d / "pre-upgrade" / "pre-upgrade-1.10.0-0001.dump", (2, 2))
+    # чужое в каталоге не удаляется: ссылка (и то, куда она ведет) и имя с переводом строки
+    target = tmp_path / "elsewhere.dump"
+    target.write_text("keep")
+    (d / "pre-upgrade" / "pre-upgrade-link.dump").symlink_to(target)
+    odd = d / "pre-upgrade" / "pre-upgrade-x\npre-upgrade-1.10.0-0001.dump"
+    odd.write_text("keep")
+    for f in (odd, d / "pre-upgrade" / "pre-upgrade-link.dump"):
+        os.utime(f, (0, 0), follow_symlinks=False)
     # третий дамп вытесняет самый старый: хранятся два
     r, d, log = _quickstart(name, tmp_path, ["--version", "1.10.1"], env_extra={**db, "DB_REV": "0002"})
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _dumps(d) == ["pre-upgrade-1.10.0-0001.dump", "pre-upgrade-1.10.0.dump"]
+    assert _dumps(d) == sorted(["pre-upgrade-1.10.0-0001.dump", "pre-upgrade-1.10.0.dump",
+                                "pre-upgrade-link.dump", odd.name])
+    assert target.read_text() == "keep" and odd.read_text() == "keep"
 
 
 @posix
@@ -824,11 +866,81 @@ def test_quickstart_stops_when_the_dump_before_an_upgrade_fails(name, tmp_path):
     # ничего не запущено, .env не тронут: повтор снимет тот же дамп
     assert r.returncode == 1 and "--no-dump" in r.stderr
     assert " up -d" not in log and (d / ".env").read_bytes() == env
-    assert not list((d / "data").glob("pre-upgrade-*")) and not list((d / "data").glob(".pre-upgrade.*"))
+    assert not list((d / "pre-upgrade").glob("pre-upgrade-*")) and not list((d / "pre-upgrade").glob(".pre-upgrade.*"))
+    # файлы уже на новом теге, контейнеры прежние - так и сказано
+    assert "v1.10.0" in r.stderr
     r, d, log = _quickstart(name, tmp_path, [], env_extra=db)
     assert r.returncode == 0 and _dumps(d) == ["pre-upgrade-1.9.9.dump"], r.stdout + r.stderr
-    # --no-dump - без дампа; без запущенной базы дампа тоже нет
+    # --no-dump - без дампа
     r, d, log = _quickstart(name, tmp_path, ["--version", "1.10.1", "--no-dump"], env_extra=db)
     assert r.returncode == 0 and "pg_dump" not in log, r.stdout + r.stderr
-    r, d, log = _quickstart(name, tmp_path, ["--version", "1.10.2"])
-    assert r.returncode == 0 and "pg_dump" not in log, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_refuses_the_dump_without_room_for_it(name, tmp_path):
+    db = {"DB_ID": "db-ct-fixture", "DB_REV": "0001"}
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    env = (d / ".env").read_bytes()
+    # база больше, чем свободно на файловой системе каталога дампов (размер берется у postgres)
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_SIZE": str(2 ** 62)})
+    assert r.returncode == 1 and "--no-dump" in r.stderr and "v1.10.0" in r.stderr
+    assert "pg_database_size" in log and "pg_dump" not in log and " up -d" not in log
+    assert (d / ".env").read_bytes() == env and not _dumps(d)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_starts_a_stopped_database_for_the_dump(name, tmp_path):
+    # Было: остановленная база - и обновление шло без дампа молча
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"DB_START": "1", "DB_REV": "0001"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "up -d --no-deps db" in log and "docker exec db-started pg_isready" in log
+    assert log.index("pg_isready") < log.index("pg_dump") < log.index("up -d --pull always")
+    assert _dumps(d) == ["pre-upgrade-1.9.9.dump"]
+    assert "no dump before the upgrade" not in r.stdout and "дампа перед обновлением нет" not in r.stdout
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("case", ["no container", "not ready"])
+def test_quickstart_warns_loudly_when_the_database_does_not_start(name, case, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    extra = {"no container": {}, "not ready": {"DB_START": "1", "PG_NOT_READY": "1"}}[case]
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+    # обновление идет, но без дампа - и это видно и по ходу, и в итоге
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "up -d --no-deps db" in log and "pg_dump" not in log and "up -d --pull always" in log
+    said = "no dump before the upgrade" if name == "quickstart.sh" else "дампа перед обновлением нет"
+    assert r.stdout.count(said) >= 2 and said in r.stdout[r.stdout.rindex("admin"):]
+    if case == "not ready":
+        assert log.count("pg_isready") == 60
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_stops_when_compose_cannot_say_whether_the_database_runs(name, tmp_path):
+    # Было: ошибка docker compose ps уходила в /dev/null и выглядела как "база не запущена"
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"DB_PS_FAIL": "1", "DB_START": "1"})
+    assert r.returncode == 1 and "--no-dump" in r.stderr
+    assert " up -d" not in log and not _dumps(d)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_dump_through_a_link(name, tmp_path):
+    db = {"DB_ID": "db-ct-fixture", "DB_REV": "0001"}
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (d / "pre-upgrade").symlink_to(elsewhere)
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=db)
+    assert r.returncode == 1 and "pg_dump" not in log and " up -d" not in log
+    assert not list(elsewhere.iterdir())

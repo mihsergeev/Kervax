@@ -32,7 +32,8 @@
 #                        the LAN address instead of sslip.io (docs/install.md)
 #   --allow-ips "A B"    let only these addresses reach the panel (see below)
 #   --build              build images from source instead of pulling from GHCR
-#                        (a repeated run keeps building; --no-build goes to GHCR)
+#                        (a repeated run keeps building)
+#   --no-build           a repeated run after --build: the images from GHCR again
 #   --dir <path>         install directory (default /opt/kervax)
 #   --version <vX.Y.Z>   this release instead of the latest one
 #   --allow-downgrade    let a repeated run go to an older release (see step 5)
@@ -64,7 +65,7 @@ while [ $# -gt 0 ]; do
         --version) VERSION="$2"; shift 2 ;;
         --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
         --no-dump) NO_DUMP=1; shift ;;
-        -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -264,12 +265,37 @@ OLD
 # stayed as it was for good. Someone else's caddy is not touched, only named.
 caddy_line=$(docker ps --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.project.working_dir"}}' \
     | grep caddy-docker-proxy | head -n 1)
-if [ -n "$caddy_line" ]; then
-    caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
-    if [ "$caddy_wd" = "$CADDY_DIR" ] && caddy_ours; then
+caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
+if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
+    say "WARNING: caddy-docker-proxy is running, but not from this script's $CADDY_DIR/compose.yml"
+    echo "  (${caddy_wd:-started outside docker compose}). It is not updated here: keep it up to date"
+    echo "  yourself, the panel only needs its 'caddy' network."
+    if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+        say "NOTE: the caddy network has no IPv6 and this host has a public one"
+        echo "  An IPv6 client then reaches caddy from the bridge gateway, and the IP"
+        echo "  allow-list cannot stop it. Either publish caddy's ports on 0.0.0.0 only,"
+        echo "  or recreate the network with IPv6 (stop every stack in it, then"
+        echo "  docker network rm caddy && docker network create --ipv6 caddy)."
+    fi
+elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
+    say "WARNING: caddy-docker-proxy is not running, and $CADDY_DIR/compose.yml is not this script's"
+    echo "  The file is left as it is. Start your caddy-docker-proxy yourself: the panel needs one"
+    echo "  in the 'caddy' network to be reachable over https."
+else
+    mkdir -p "$CADDY_DIR"
+    caddy_write "$CADDY_DIR/compose.yml.new"
+    if [ -s "$CADDY_DIR/compose.yml" ] && cmp -s "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"; then
+        rm -f "$CADDY_DIR/compose.yml.new"
+        caddy_build=""
+    else
+        caddy_build="--build"
+    fi
+    if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
+        say "caddy-docker-proxy in $CADDY_DIR is up to date"
+    elif [ -n "$caddy_line" ]; then
         say "Updating caddy-docker-proxy in $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        caddy_write "$CADDY_DIR/compose.yml"
+        mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
         # the build goes before the containers are recreated: a failed one leaves caddy running
         if (cd "$CADDY_DIR" && docker compose up -d --build </dev/null >/dev/null); then
             rm -f "$CADDY_DIR/compose.yml.prev"
@@ -281,22 +307,11 @@ if [ -n "$caddy_line" ]; then
             echo "  run this script again later to update caddy."
         fi
     else
-        say "WARNING: caddy-docker-proxy is running, but not from this script's $CADDY_DIR/compose.yml"
-        echo "  (${caddy_wd:-started outside docker compose}). It is not updated here: keep it up to date"
-        echo "  yourself, the panel only needs its 'caddy' network."
-        if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-            say "NOTE: the caddy network has no IPv6 and this host has a public one"
-            echo "  An IPv6 client then reaches caddy from the bridge gateway, and the IP"
-            echo "  allow-list cannot stop it. Either publish caddy's ports on 0.0.0.0 only,"
-            echo "  or recreate the network with IPv6 (stop every stack in it, then"
-            echo "  docker network rm caddy && docker network create --ipv6 caddy)."
-        fi
+        say "Starting caddy-docker-proxy (TLS and certificates)"
+        [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
+        # a changed file is built anew: an image left from an older file would start otherwise
+        (cd "$CADDY_DIR" && docker compose up -d $caddy_build </dev/null >/dev/null) || die "caddy failed to start"
     fi
-else
-    say "Starting caddy-docker-proxy (TLS and certificates)"
-    mkdir -p "$CADDY_DIR"
-    caddy_write "$CADDY_DIR/compose.yml"
-    (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null) || die "caddy failed to start"
 fi
 
 # ── 5. Repository ────────────────────────────────────────────────────────────
@@ -437,9 +452,10 @@ fi
 # Before an upgrade the database is dumped: the backend migrates it at start (alembic upgrade
 # head), and an older release does not start on a newer schema. The dump is made when the
 # release changes or the database is not at the newest migration of the files checked out
-# above, into data/pre-upgrade-<release>.dump; the last two stay. A dump that fails stops the
-# run before .env is changed and anything is started: the running panel stays as it is, and a
-# repeated run makes the same dump again (--no-dump skips it).
+# above, into pre-upgrade/pre-upgrade-<release>.dump; the last two stay. A stopped database is
+# started alone for it. A dump that fails stops the run before .env is changed and anything is
+# restarted: the running panel stays as it is, and a repeated run makes the same dump again
+# (--no-dump skips it).
 # ops/deploy.sh does not come here: deployments with it keep their own backups.
 alembic_head() {    # the newest migration of the files checked out, if there is exactly one
     v="$DIR/backend/alembic/versions"
@@ -451,12 +467,43 @@ alembic_head() {    # the newest migration of the files checked out, if there is
     return 0
 }
 DUMP_FILE=""
+DUMP_WARN=""
+dump_warn() {       # the upgrade goes on without a dump: said loudly here and in the summary
+    DUMP_WARN="$1"
+    say "WARNING: $1"
+    echo "  The upgrade goes on without a dump: the new release migrates the database, and the"
+    echo "  previous one may not start on it again."
+}
+db_container() {    # the db container of the panel; a failing docker compose is an error, not "none"
+    out=$(docker compose $FILES ps -q db </dev/null) || return 1
+    printf '%s\n' "$out" | head -n 1
+}
 pre_upgrade_dump() {
-    db_ct=$(docker compose $FILES ps -q db </dev/null 2>/dev/null | head -n 1)
-    [ -n "$db_ct" ] || { echo "  the database is not running: no dump before the start"; return 0; }
     envv() { grep "^$1=" .env | tail -n 1 | cut -d= -f2-; }
     db_user=$(envv KERVAX_DB_USER); db_user=${db_user:-kervax}
     db_name=$(envv KERVAX_DB_NAME); db_name=${db_name:-kervax}
+    stay="The files in $DIR are already at $TAG, the running containers are still the previous
+  release: nothing was restarted."
+    db_ct=$(db_container) || die "docker compose ps failed in $DIR: is the database running? $stay
+  Fix docker compose and run this again, or upgrade without the dump: --no-dump"
+    if [ -z "$db_ct" ]; then
+        # a stopped panel is dumped too: its database alone is started for that
+        say "The database is not running: starting it alone for the dump"
+        if ! docker compose $FILES up -d --no-deps db </dev/null >/dev/null || ! db_ct=$(db_container) \
+                || [ -z "$db_ct" ]; then
+            dump_warn "the database did not start, no dump before the upgrade"
+            return 0
+        fi
+        n=0
+        until docker exec "$db_ct" pg_isready -q -U "$db_user" -d "$db_name" </dev/null >/dev/null 2>&1; do
+            n=$((n + 1))
+            if [ "$n" -ge 60 ]; then
+                dump_warn "the database did not get ready in 2 minutes, no dump before the upgrade"
+                return 0
+            fi
+            sleep 2
+        done
+    fi
     # the password through the environment, not argv: ps shows argv to every user of the host
     PGPASSWORD=$(envv KERVAX_DB_PASSWORD)
     export PGPASSWORD
@@ -474,28 +521,60 @@ pre_upgrade_dump() {
     else
         name="pre-upgrade-${OLD_VER:-unknown}.dump"
     fi
-    say "Dumping the database before the upgrade: $DIR/data/$name"
-    mkdir -p data
-    # data/ is writable by the panel's container: a random name created with O_EXCL (noclobber),
-    # 0600, no fixed temporary name a planted symlink could redirect
-    tmp=$(mktemp -u "data/.pre-upgrade.XXXXXXXXXX")
+    # the dumps are not in data/: the panel's container writes there. This one is root's alone
+    dd="$DIR/pre-upgrade"
+    if [ -L "$dd" ] || { [ -e "$dd" ] && [ ! -d "$dd" ]; }; then
+        die "$dd is not a directory (a link or a file): move it away and run this again. $stay"
+    fi
+    (umask 077 && mkdir -p "$dd")
+    [ -O "$dd" ] || die "$dd belongs to another user: give it to $(id -un) or move it away. $stay"
+    chmod 700 "$dd"
+    # the dump is about as big as the database (-Fc compresses, but indexes and bloat vary)
+    size=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
+        'select pg_database_size(current_database())' </dev/null 2>/dev/null || true)
+    free=$(df -Pk "$dd" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    case "$size" in ''|*[!0-9]*) size="" ;; esac
+    case "$free" in ''|*[!0-9]*) free="" ;; esac
+    if [ -n "$size" ] && [ -n "$free" ] && [ $((size / 1024 + 1)) -gt "$free" ]; then
+        unset PGPASSWORD
+        die "no room for the database dump in $dd: the database takes $((size / 1048576 + 1)) MB, $((free / 1024)) MB are free.
+  $stay
+  Free some space and run this again, or upgrade without the dump: --no-dump"
+    fi
+    say "Dumping the database before the upgrade: $dd/$name"
+    # a random name created with O_EXCL (noclobber), 0600
+    tmp=$(mktemp -u "$dd/.pre-upgrade.XXXXXXXXXX")
     if ! (umask 077 && set -C && docker exec -e PGPASSWORD "$db_ct" pg_dump -U "$db_user" -d "$db_name" -Fc \
             </dev/null > "$tmp") || [ ! -s "$tmp" ]; then
         rm -f "$tmp"
-        die "the database dump before the upgrade failed (is there room in $DIR/data?).
-  Nothing was started, the panel still runs the previous release. Free some space and run
-  this again, or upgrade without the dump: --no-dump"
+        unset PGPASSWORD
+        die "the database dump before the upgrade failed (is there room in $dd?).
+  $stay
+  Free some space and run this again, or upgrade without the dump: --no-dump"
     fi
     unset PGPASSWORD
-    mv -fT "$tmp" "data/$name"
-    DUMP_FILE="$DIR/data/$name"
-    # the newest two stay
-    ls -1t data/pre-upgrade-*.dump 2>/dev/null | tail -n +3 | while IFS= read -r old; do rm -f -- "$old"; done
+    mv -fT "$tmp" "$dd/$name"
+    DUMP_FILE="$dd/$name"
+    # the newest two stay. Only regular files with a name this script gives are removed:
+    # a link or a name with odd characters is left alone
+    keep1=""; keep2=""
+    for f in "$dd"/pre-upgrade-*.dump; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        case "${f##*/}" in *[!0-9A-Za-z._-]*) continue ;; esac
+        if [ -z "$keep1" ] || [ "$f" -nt "$keep1" ]; then keep2=$keep1; keep1=$f
+        elif [ -z "$keep2" ] || [ "$f" -nt "$keep2" ]; then keep2=$f
+        fi
+    done
+    for f in "$dd"/pre-upgrade-*.dump; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        case "${f##*/}" in *[!0-9A-Za-z._-]*) continue ;; esac
+        [ "$f" = "$keep1" ] || [ "$f" = "$keep2" ] || rm -f -- "$f"
+    done
     echo "  To go back to ${OLD_VER:-the previous release} with this data:"
     echo "    cd $DIR && docker compose stop backend"
     echo "    docker compose exec -T db dropdb -U $db_user --force $db_name"
     echo "    docker compose exec -T db createdb -U $db_user $db_name"
-    echo "    docker compose exec -T db pg_restore -U $db_user -d $db_name --no-owner < data/$name"
+    echo "    docker compose exec -T db pg_restore -U $db_user -d $db_name --no-owner < pre-upgrade/$name"
     echo "    then this script with --version v${OLD_VER:-X.Y.Z} --allow-downgrade"
 }
 if [ "$UPGRADE" = 1 ] && [ "$NO_DUMP" = 0 ]; then
@@ -666,6 +745,7 @@ printf '  Login:     \033[1madmin\033[0m\n'
 printf '  Password:  \033[1m%s\033[0m\n' "$ADMIN_PW"
 printf '  It is also stored in %s/.env\n' "$DIR"
 [ -z "$DUMP_FILE" ] || printf '  Database before the upgrade: %s (how to go back: above)\n' "$DUMP_FILE"
+[ -z "$DUMP_WARN" ] || printf '  \033[31mWARNING: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then
     printf '\n  The certificate is issued by caddy'"'"'s internal CA, which nobody trusts yet.\n'
     if [ -f "$CA_FILE" ]; then

@@ -31,7 +31,8 @@
 #                        адрес в локалке вместо sslip.io (docs/install.ru.md)
 #   --allow-ips "A B"    пускать к панели только с этих адресов (см. ниже)
 #   --build              собирать образы из исходников вместо готовых из GHCR
-#                        (повторный запуск собирает снова; --no-build - на GHCR)
+#                        (повторный запуск собирает снова)
+#   --no-build           повторный запуск после --build: снова образы из GHCR
 #   --dir <путь>         каталог установки (по умолчанию /opt/kervax)
 #   --version <vX.Y.Z>   этот выпуск вместо последнего
 #   --allow-downgrade    пустить повторный запуск на более старый выпуск (см. шаг 5)
@@ -64,7 +65,7 @@ while [ $# -gt 0 ]; do
         --version) VERSION="$2"; shift 2 ;;
         --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
         --no-dump) NO_DUMP=1; shift ;;
-        -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
         *) echo "неизвестный аргумент: $1" >&2; exit 2 ;;
     esac
 done
@@ -265,12 +266,37 @@ OLD
 # прежним. Чужой caddy не трогаем, только называем.
 caddy_line=$(docker ps --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.project.working_dir"}}' \
     | grep caddy-docker-proxy | head -n 1)
-if [ -n "$caddy_line" ]; then
-    caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
-    if [ "$caddy_wd" = "$CADDY_DIR" ] && caddy_ours; then
+caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
+if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
+    say "ВНИМАНИЕ: caddy-docker-proxy запущен, но не из $CADDY_DIR/compose.yml этого скрипта"
+    echo "  (${caddy_wd:-запущен не через docker compose}). Здесь он не обновляется: обновляйте"
+    echo "  его сами, панели от него нужна только сеть caddy."
+    if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+        say "ВНИМАНИЕ: сеть caddy без IPv6, а у хоста есть публичный IPv6"
+        echo "  Клиент по IPv6 приходит к caddy с адреса шлюза моста, и белый список"
+        echo "  по IP его не остановит. Либо публикуйте порты caddy только на 0.0.0.0,"
+        echo "  либо пересоздайте сеть с IPv6: остановить все стеки в ней, затем"
+        echo "  docker network rm caddy && docker network create --ipv6 caddy."
+    fi
+elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
+    say "ВНИМАНИЕ: caddy-docker-proxy не запущен, а $CADDY_DIR/compose.yml не от этого скрипта"
+    echo "  Файл оставлен как есть. Поднимите свой caddy-docker-proxy сами: без него в сети"
+    echo "  caddy панель не откроется по https."
+else
+    mkdir -p "$CADDY_DIR"
+    caddy_write "$CADDY_DIR/compose.yml.new"
+    if [ -s "$CADDY_DIR/compose.yml" ] && cmp -s "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"; then
+        rm -f "$CADDY_DIR/compose.yml.new"
+        caddy_build=""
+    else
+        caddy_build="--build"
+    fi
+    if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
+        say "caddy-docker-proxy в $CADDY_DIR уже свежий"
+    elif [ -n "$caddy_line" ]; then
         say "Обновляю caddy-docker-proxy в $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        caddy_write "$CADDY_DIR/compose.yml"
+        mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
         # сборка идет до пересоздания контейнеров: неудачная оставляет caddy работать
         if (cd "$CADDY_DIR" && docker compose up -d --build </dev/null >/dev/null); then
             rm -f "$CADDY_DIR/compose.yml.prev"
@@ -282,22 +308,11 @@ if [ -n "$caddy_line" ]; then
             echo "  чтобы обновить caddy, запустите этот скрипт еще раз позже."
         fi
     else
-        say "ВНИМАНИЕ: caddy-docker-proxy запущен, но не из $CADDY_DIR/compose.yml этого скрипта"
-        echo "  (${caddy_wd:-запущен не через docker compose}). Здесь он не обновляется: обновляйте"
-        echo "  его сами, панели от него нужна только сеть caddy."
-        if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-            say "ВНИМАНИЕ: сеть caddy без IPv6, а у хоста есть публичный IPv6"
-            echo "  Клиент по IPv6 приходит к caddy с адреса шлюза моста, и белый список"
-            echo "  по IP его не остановит. Либо публикуйте порты caddy только на 0.0.0.0,"
-            echo "  либо пересоздайте сеть с IPv6: остановить все стеки в ней, затем"
-            echo "  docker network rm caddy && docker network create --ipv6 caddy."
-        fi
+        say "Поднимаю caddy-docker-proxy (TLS и сертификаты)"
+        [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
+        # измененный файл собирается заново: иначе поднялся бы образ, оставшийся от прежнего
+        (cd "$CADDY_DIR" && docker compose up -d $caddy_build </dev/null >/dev/null) || die "caddy не поднялся"
     fi
-else
-    say "Поднимаю caddy-docker-proxy (TLS и сертификаты)"
-    mkdir -p "$CADDY_DIR"
-    caddy_write "$CADDY_DIR/compose.yml"
-    (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null) || die "caddy не поднялся"
 fi
 
 # ── 5. Репозиторий ───────────────────────────────────────────────────────────
@@ -436,9 +451,10 @@ fi
 
 # Перед обновлением снимаем дамп базы: backend мигрирует ее при старте (alembic upgrade head),
 # а более старый выпуск на новой схеме не стартует. Дамп делается, когда меняется выпуск или
-# база не на последней миграции файлов, взятых выше, в data/pre-upgrade-<выпуск>.dump; хранятся
-# два последних. Неудачный дамп останавливает запуск до правки .env и старта: работающая панель
-# остается как есть, а повторный запуск снимет тот же дамп снова (--no-dump пропускает дамп).
+# база не на последней миграции файлов, взятых выше, в pre-upgrade/pre-upgrade-<выпуск>.dump;
+# хранятся два последних. Остановленную базу для этого поднимаем одну. Неудачный дамп
+# останавливает запуск до правки .env и перезапуска: работающая панель остается как есть,
+# а повторный запуск снимет тот же дамп снова (--no-dump пропускает дамп).
 # ops/deploy.sh сюда не приходит: у выкладок им свои бэкапы.
 alembic_head() {    # последняя миграция взятых файлов, если она ровно одна
     v="$DIR/backend/alembic/versions"
@@ -450,12 +466,43 @@ alembic_head() {    # последняя миграция взятых файл�
     return 0
 }
 DUMP_FILE=""
+DUMP_WARN=""
+dump_warn() {       # обновление идет без дампа: громко здесь и в итоге
+    DUMP_WARN="$1"
+    say "ВНИМАНИЕ: $1"
+    echo "  Обновление идет без дампа: новый выпуск мигрирует базу, и прежний на ней может"
+    echo "  уже не подняться."
+}
+db_container() {    # контейнер db панели; сбой docker compose - ошибка, а не "базы нет"
+    out=$(docker compose $FILES ps -q db </dev/null) || return 1
+    printf '%s\n' "$out" | head -n 1
+}
 pre_upgrade_dump() {
-    db_ct=$(docker compose $FILES ps -q db </dev/null 2>/dev/null | head -n 1)
-    [ -n "$db_ct" ] || { echo "  база не запущена: дампа перед стартом нет"; return 0; }
     envv() { grep "^$1=" .env | tail -n 1 | cut -d= -f2-; }
     db_user=$(envv KERVAX_DB_USER); db_user=${db_user:-kervax}
     db_name=$(envv KERVAX_DB_NAME); db_name=${db_name:-kervax}
+    stay="Файлы в $DIR уже на $TAG, а работающие контейнеры - еще прежнего выпуска:
+  ничего не перезапущено."
+    db_ct=$(db_container) || die "docker compose ps в $DIR не отработал: запущена ли база? $stay
+  Почините docker compose и запустите скрипт еще раз или обновитесь без дампа: --no-dump"
+    if [ -z "$db_ct" ]; then
+        # остановленную панель тоже сохраняем: для дампа поднимаем одну ее базу
+        say "База не запущена: поднимаю ее одну для дампа"
+        if ! docker compose $FILES up -d --no-deps db </dev/null >/dev/null || ! db_ct=$(db_container) \
+                || [ -z "$db_ct" ]; then
+            dump_warn "база не поднялась, дампа перед обновлением нет"
+            return 0
+        fi
+        n=0
+        until docker exec "$db_ct" pg_isready -q -U "$db_user" -d "$db_name" </dev/null >/dev/null 2>&1; do
+            n=$((n + 1))
+            if [ "$n" -ge 60 ]; then
+                dump_warn "база не стала готова за 2 минуты, дампа перед обновлением нет"
+                return 0
+            fi
+            sleep 2
+        done
+    fi
     # пароль через окружение, а не argv: argv в ps видит любой пользователь хоста
     PGPASSWORD=$(envv KERVAX_DB_PASSWORD)
     export PGPASSWORD
@@ -473,28 +520,60 @@ pre_upgrade_dump() {
     else
         name="pre-upgrade-${OLD_VER:-unknown}.dump"
     fi
-    say "Снимаю дамп базы перед обновлением: $DIR/data/$name"
-    mkdir -p data
-    # data/ доступен на запись контейнеру панели: случайное имя, создание с O_EXCL (noclobber),
-    # 0600, никакого постоянного временного имени, которое подложенный симлинк мог бы увести
-    tmp=$(mktemp -u "data/.pre-upgrade.XXXXXXXXXX")
+    # дампы не в data/: туда пишет контейнер панели. Этот каталог только для root
+    dd="$DIR/pre-upgrade"
+    if [ -L "$dd" ] || { [ -e "$dd" ] && [ ! -d "$dd" ]; }; then
+        die "$dd - не каталог (ссылка или файл): уберите его и запустите скрипт еще раз. $stay"
+    fi
+    (umask 077 && mkdir -p "$dd")
+    [ -O "$dd" ] || die "$dd принадлежит другому пользователю: отдайте его $(id -un) или уберите. $stay"
+    chmod 700 "$dd"
+    # дамп примерно с базу (-Fc сжимает, но индексы и раздувание бывают разные)
+    size=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
+        'select pg_database_size(current_database())' </dev/null 2>/dev/null || true)
+    free=$(df -Pk "$dd" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    case "$size" in ''|*[!0-9]*) size="" ;; esac
+    case "$free" in ''|*[!0-9]*) free="" ;; esac
+    if [ -n "$size" ] && [ -n "$free" ] && [ $((size / 1024 + 1)) -gt "$free" ]; then
+        unset PGPASSWORD
+        die "нет места для дампа базы в $dd: база занимает $((size / 1048576 + 1)) МБ, свободно $((free / 1024)) МБ.
+  $stay
+  Освободите место и запустите скрипт еще раз или обновитесь без дампа: --no-dump"
+    fi
+    say "Снимаю дамп базы перед обновлением: $dd/$name"
+    # случайное имя, создание с O_EXCL (noclobber), 0600
+    tmp=$(mktemp -u "$dd/.pre-upgrade.XXXXXXXXXX")
     if ! (umask 077 && set -C && docker exec -e PGPASSWORD "$db_ct" pg_dump -U "$db_user" -d "$db_name" -Fc \
             </dev/null > "$tmp") || [ ! -s "$tmp" ]; then
         rm -f "$tmp"
-        die "не удалось снять дамп базы перед обновлением (хватает ли места в $DIR/data?).
-  Ничего не запущено, панель работает на прежнем выпуске. Освободите место и запустите
-  скрипт еще раз или обновитесь без дампа: --no-dump"
+        unset PGPASSWORD
+        die "не удалось снять дамп базы перед обновлением (хватает ли места в $dd?).
+  $stay
+  Освободите место и запустите скрипт еще раз или обновитесь без дампа: --no-dump"
     fi
     unset PGPASSWORD
-    mv -fT "$tmp" "data/$name"
-    DUMP_FILE="$DIR/data/$name"
-    # остаются два самых новых
-    ls -1t data/pre-upgrade-*.dump 2>/dev/null | tail -n +3 | while IFS= read -r old; do rm -f -- "$old"; done
+    mv -fT "$tmp" "$dd/$name"
+    DUMP_FILE="$dd/$name"
+    # остаются два самых новых. Удаляются только обычные файлы с именем, какое дает этот скрипт:
+    # ссылку или имя со странными символами не трогаем
+    keep1=""; keep2=""
+    for f in "$dd"/pre-upgrade-*.dump; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        case "${f##*/}" in *[!0-9A-Za-z._-]*) continue ;; esac
+        if [ -z "$keep1" ] || [ "$f" -nt "$keep1" ]; then keep2=$keep1; keep1=$f
+        elif [ -z "$keep2" ] || [ "$f" -nt "$keep2" ]; then keep2=$f
+        fi
+    done
+    for f in "$dd"/pre-upgrade-*.dump; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        case "${f##*/}" in *[!0-9A-Za-z._-]*) continue ;; esac
+        [ "$f" = "$keep1" ] || [ "$f" = "$keep2" ] || rm -f -- "$f"
+    done
     echo "  Вернуться на ${OLD_VER:-прежний выпуск} с этими данными:"
     echo "    cd $DIR && docker compose stop backend"
     echo "    docker compose exec -T db dropdb -U $db_user --force $db_name"
     echo "    docker compose exec -T db createdb -U $db_user $db_name"
-    echo "    docker compose exec -T db pg_restore -U $db_user -d $db_name --no-owner < data/$name"
+    echo "    docker compose exec -T db pg_restore -U $db_user -d $db_name --no-owner < pre-upgrade/$name"
     echo "    затем этот скрипт с --version v${OLD_VER:-X.Y.Z} --allow-downgrade"
 }
 if [ "$UPGRADE" = 1 ] && [ "$NO_DUMP" = 0 ]; then
@@ -662,6 +741,7 @@ printf '  Логин:   \033[1madmin\033[0m\n'
 printf '  Пароль:  \033[1m%s\033[0m\n' "$ADMIN_PW"
 printf '  Он же лежит в %s/.env\n' "$DIR"
 [ -z "$DUMP_FILE" ] || printf '  База до обновления: %s (как вернуться - выше)\n' "$DUMP_FILE"
+[ -z "$DUMP_WARN" ] || printf '  \033[31mВНИМАНИЕ: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then
     printf '\n  Сертификат выдал внутренний CA caddy, ему пока никто не доверяет.\n'
     if [ -f "$CA_FILE" ]; then
