@@ -36,7 +36,7 @@ hb_path() {
   d=$(timeout 10 docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
       "${KERVAX_DB_CONTAINER:-kervax-db-1}" 2>/dev/null) || d=""
   case "$d" in /*) [ -f "$d/data/heartbeat" ] && { echo "$d/data/heartbeat"; return; } ;; esac
-  for d in /root/kervax /opt/kervax /app/kervax; do
+  for d in /app/kervax /opt/kervax /root/kervax; do
     [ -f "$d/data/heartbeat" ] && { echo "$d/data/heartbeat"; return; }
   done
   echo /root/kervax/data/heartbeat

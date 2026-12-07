@@ -253,3 +253,13 @@ def test_watchdog_without_a_heartbeat_fails_loudly(tmp_path):
     assert calls == []
     assert 'no heartbeat' in syslog and 'kervax-watchdog' in syslog
     assert (tmp_path/'state').read_text(encoding='utf-8').splitlines() == ['problem', '1']
+
+
+def test_watchdog_looks_in_the_usual_places_in_the_order_of_the_backup_scripts():
+    """With no container label all three take the same panel: ops/deploy.sh's /app/kervax first."""
+    import re
+    ops = Path(__file__).parents[2]/'ops'
+    orders = {name: re.findall(r'^\s*for d in (/[^;]+); do$', (ops/name).read_text(encoding='utf-8'), re.M)
+              for name in ('panel-watchdog.sh', 'panel-pgdump.sh', 'panel-restore-test.sh')}
+    assert orders['panel-watchdog.sh'] == orders['panel-pgdump.sh'] == orders['panel-restore-test.sh']
+    assert orders['panel-watchdog.sh'] == ['/app/kervax /opt/kervax /root/kervax']
