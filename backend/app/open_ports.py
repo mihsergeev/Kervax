@@ -148,21 +148,37 @@ def _public(ip: str) -> bool:
     return not any(a.version == n.version and a in n for n in _NOT_PUBLIC)
 
 
+def _map(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def _seq(v) -> list:
+    return v if isinstance(v, list) else []
+
+
 def targets(srv: Server) -> tuple[list[str], dict[int, str]]:
     """Публичные адреса ноды и порты для проверки: {порт: что за ним}. TCP, что слушает на всех
     адресах или на публичном, плюс опубликованные порты контейнеров и NodePort. У облачной ВМ
     за NAT публичного адреса на интерфейсах нет, и снаружи виден её основной внутренний адрес
-    (local_ip): привязанное к нему тоже проверяем."""
+    (local_ip): привязанное к нему тоже проверяем.
+
+    Сканируем только адрес, подтвержденный панелью (external_ip_ok: агент пришел с него по
+    доверенному пути). Адреса из отчета (ips) и заданный руками IP сервера - нет: иначе нода с
+    украденным токеном или редактор группы направляли проверку портов панели на чужой адрес.
+    Второй адрес ноды (IPv4 и IPv6) - только если он подтвержден раньше и нода его еще называет."""
     rep = srv.last_report or {}
-    own = [ip for ip in rep.get("ips") or [] if isinstance(ip, str) and _public(ip)]
+    own = [ip for ip in _seq(rep.get("ips")) if isinstance(ip, str) and _public(ip)]
     ips: list[str] = []
-    for ip in [*own, getattr(srv, "external_ip", None) or ""]:
-        if isinstance(ip, str) and _public(ip) and ip not in ips:
-            ips.append(ip)
+    ext = getattr(srv, "external_ip", None) or ""
+    if getattr(srv, "external_ip_ok", False) and isinstance(ext, str) and _public(ext):
+        ips.append(ext)
+        for ip in (getattr(srv, "confirmed_ip4", "") or "", getattr(srv, "confirmed_ip6", "") or ""):
+            if ip and ip in own and ip not in ips:
+                ips.append(ip)
     behind_nat = str(getattr(srv, "local_ip", "") or "") if not own else ""
     ports: dict[int, str] = {}
     # кто слушает порт (helper changes-setup 0.2): {"2221": "sshd"}
-    procs = ((rep.get("extras") or {}).get("changes") or {}).get("listen")
+    procs = _map(_map(rep.get("extras")).get("changes")).get("listen")
     procs = procs if isinstance(procs, dict) else {}
 
     def put(port, what: str) -> None:
@@ -173,16 +189,16 @@ def targets(srv: Server) -> tuple[list[str], dict[int, str]]:
         if 0 < p < 65536 and (p not in ports or (what and not ports[p])):
             ports[p] = what
 
-    for c in ((rep.get("docker") or {}).get("containers") or []):
+    for c in _seq(_map(rep.get("docker")).get("containers")):
         if not isinstance(c, dict):
             continue
-        for p in c.get("ports") or []:
+        for p in _seq(c.get("ports")):
             if isinstance(p, dict) and (p.get("proto") or "tcp") == "tcp" and (p.get("ip") or "") in ("", "0.0.0.0", "::"):
                 put(p.get("pub"), f"контейнер {c.get('name') or '?'} ({c.get('image') or '?'})")
-    for n in ((rep.get("kube") or {}).get("nodeports") or []):
+    for n in _seq(_map(rep.get("kube")).get("nodeports")):
         if isinstance(n, dict) and (n.get("proto") or "TCP").upper() == "TCP":
             put(n.get("node_port"), f"сервис Kubernetes {n.get('ns', '?')}/{n.get('name', '?')} ({n.get('type') or 'NodePort'})")
-    for s in rep.get("listen") or []:
+    for s in _seq(rep.get("listen")):
         if not isinstance(s, dict) or not str(s.get("p") or "").startswith("tcp"):
             continue
         bind = str(s.get("ip") or "")
@@ -190,7 +206,7 @@ def targets(srv: Server) -> tuple[list[str], dict[int, str]]:
             put(s.get("port"), _proc_text(str(procs.get(str(s.get("port"))) or ""), str(s.get("u") or "")))
     # порт LoadBalancer на адресе ноды: сокета нет, kube-proxy заворачивает его в под (DNAT).
     # После listen: если порт все же слушает процесс (ingress-nginx в сети хоста), подпись - его
-    for n in ((rep.get("kube") or {}).get("nodeports") or []):
+    for n in _seq(_map(rep.get("kube")).get("nodeports")):
         if isinstance(n, dict) and n.get("type") == "LoadBalancer" and (n.get("proto") or "TCP").upper() == "TCP":
             put(n.get("port"), f"сервис Kubernetes {n.get('ns', '?')}/{n.get('name', '?')} (LoadBalancer)")
     keep = sorted(ports)[:_MAX_PORTS]
@@ -461,7 +477,10 @@ async def ssh_banner(ip: str, port: int, proxy: str | None) -> str:
 def _ssh_block(srv: Server) -> dict:
     ch = (((srv.last_report or {}).get("extras") or {}).get("changes") or {})
     ssh = ch.get("ssh") if isinstance(ch, dict) else None
-    return ssh if isinstance(ssh, dict) else {}
+    if not isinstance(ssh, dict):
+        return {}
+    # порты SSH читают проверка портов и эталон связи по всему парку: кривое - как не было
+    return ssh if isinstance(ssh.get("ports"), list) or "ports" not in ssh else {**ssh, "ports": []}
 
 
 def _ssh_ver(text: str) -> str:
@@ -505,7 +524,7 @@ def site_names(srv: Server) -> list[str]:
     """Домены сайтов ноды из веб-серверов, что прислал агент (nginx, Caddy, Envoy в кластере)."""
     out: set[str] = set()
     for w in (srv.last_report or {}).get("web_services") or []:
-        for d in (w.get("sites") or []) if isinstance(w, dict) else []:
+        for d in w.get("sites") if isinstance(w, dict) and isinstance(w.get("sites"), list) else []:
             d = str(d or "").strip().lower().rstrip(".")
             if "." in d and "*" not in d and " " not in d and not _is_ip(d):
                 out.add(d)
@@ -708,7 +727,7 @@ def _port_path(srv: Server, port: int) -> tuple[str, int] | None:
         for p in (c.get("ports") or []) if isinstance(c, dict) else []:
             if isinstance(p, dict) and p.get("pub") == port and (p.get("proto") or "tcp") == "tcp":
                 return ("fwd", int(p.get("priv") or 0)) if p.get("priv") else None
-    for n in ((rep.get("kube") or {}).get("nodeports") or []):
+    for n in _seq(_map(rep.get("kube")).get("nodeports")):
         if isinstance(n, dict) and port in (n.get("node_port"), n.get("port") if n.get("type") == "LoadBalancer" else None):
             return None
     listen = rep.get("listen")
