@@ -9,6 +9,15 @@ export function isProxyUrl(raw: string): boolean {
   return /^(https?|socks5):\/\/[^\s'@/]*@?[^\s'@/]+\/?$/.test(raw.trim())
 }
 
+// Локация, прокси которой не-админу не дадут (backend/app/api/relay.py install_via: 403, если адрес
+// не совпадает с mask_target). Не-админ получает адрес уже замаскированным (app/api/locations.py),
+// поэтому узнаем по следам маски из app/secret_masks.py: "***@" вместо логина и пароля,
+// "=***" вместо секретного параметра, "***" вместо неразбираемого адреса
+export function locationNeedsAdmin(maskedUrl: string): boolean {
+  const u = maskedUrl.trim()
+  return u === '***' || /^(?:[^:/?#]*:)?(?:\/\/)?\*\*\*@/.test(u) || /[?&][^=&#]*=\*\*\*(?:[&#]|$)/.test(u)
+}
+
 // Команда из панели имеет вид "[echo <корень> | base64 -d > X && ]sh -c '<повторы>' - [--ca-file X] URL TOKEN".
 // Прокси встает переменной KERVAX_PROXY перед sh -c: ее берут curl в повторах и install.sh. Так
 // пароль прокси не попадает в аргументы процессов (их видит ps любого пользователя ноды).

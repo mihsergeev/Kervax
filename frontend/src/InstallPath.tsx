@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { greInstall, installVia, listLocations, listServers, setGre as putGre, type GreInstall, type Location, type Server } from './api'
 import { useI18n } from './i18n'
-import { isProxyUrl } from './installProxy'
+import { isProxyUrl, locationNeedsAdmin } from './installProxy'
+import { useAuth } from './auth'
 
 // Как агент пойдет в панель: напрямую, через сервер-ретранслятор, через локацию, через свой
 // прокси или через GRE. Ретранслятор и локацию знает панель: адрес прокси с логином приходит от нее
@@ -126,9 +127,13 @@ export function InstallPath({
   useEffect(() => {
     if (relayId == null && relays.length === 1) setRelayId(relays[0].id)
   }, [relays, relayId])
+  // прокси локации с логином и паролем панель дает только админу (relay.py): остальным такая
+  // локация видна, но выбрать ее нельзя, иначе выбор кончался отказом 403
+  const { isAdmin } = useAuth()
+  const locDenied = (l: Location) => !isAdmin && locationNeedsAdmin(l.url)
   useEffect(() => {
-    if (locId == null && locs.length === 1) setLocId(locs[0].id)
-  }, [locs, locId])
+    if (locId == null && locs.length === 1 && (isAdmin || !locationNeedsAdmin(locs[0].url))) setLocId(locs[0].id)
+  }, [locs, locId, isAdmin])
 
   const ipBad = ipApplied.trim() !== '' && !/^[0-9a-fA-F.:]+$/.test(ipApplied.trim())
   const customBad = custom.trim() !== '' && !isProxyUrl(custom)
@@ -318,15 +323,21 @@ export function InstallPath({
                 <select value={locId ?? ''} onChange={(e) => setLocId(e.target.value ? Number(e.target.value) : null)}>
                   <option value="">{t('— выберите —')}</option>
                   {locs.map((l) => (
-                    <option key={l.id} value={l.id}>
+                    <option key={l.id} value={l.id} disabled={locDenied(l)}>
                       {l.name}
                       {l.exit_country ? ` · ${l.exit_country}` : ''}
+                      {locDenied(l) ? ` · ${t('только администратор')}` : ''}
                     </option>
                   ))}
                 </select>
                 <span className="field-hint muted small">
                   {t('Через прокси локации. IP сервера должен быть разрешен в самом прокси, если он пускает не всех.')}
                 </span>
+                {locs.some(locDenied) && (
+                  <span className="field-hint muted small">
+                    {t('Прокси локации с учетными данными может использовать только администратор')}
+                  </span>
+                )}
               </label>
             ) : (
               <p className="muted small install-alt-hint">{t('Локаций с адресом прокси нет: их заводят в окне Локации.')}</p>

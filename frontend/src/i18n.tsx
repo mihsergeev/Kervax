@@ -7947,6 +7947,8 @@ const EN: Record<string, string> = {
   'Панель не смогла отрисоваться': 'The panel failed to render',
   'Ошибка уже записана в журнал ошибок панели. Перезагрузите страницу. Если ошибка повторится, сообщите администратору панели.': 'The error has already been written to the panel error log. Reload the page. If the error happens again, tell the panel administrator.',
   'Введите целое число': 'Enter a whole number',
+  'только администратор': 'administrator only',
+  'Прокси локации с учетными данными может использовать только администратор': 'Only an administrator can use a location proxy with credentials',
   'Каталог дампов не в /backup задает только администратор': 'Only an administrator can set a dump directory outside /backup',
   'Не применено к {n} из {all}: такую проверку изнутри задает только администратор (порт не 80/443, ключевое слово) или метод не GET/HEAD': 'Not applied to {n} of {all}: only an administrator can set up such an inside check (port other than 80/443, keyword) or the method is not GET/HEAD',
   'Лимит - число, например 20 или 1,5': 'The limit is a number, for example 20 or 1.5',
