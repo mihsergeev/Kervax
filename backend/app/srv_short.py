@@ -612,7 +612,9 @@ def _short(key: str, ctx: dict, s, level: int):
             return "Дамп не снят, нет места", [f"{tg_fmt.names(names)}, свободно {ctx.get('free')}%"]
         return ("Не обновляется дамп базы" if len(names) == 1 else "Не обновляются дампы баз"), [tg_fmt.names(names)]
     if key == "backup_cron":
-        names = _split_names(ctx.get("jobs") or "")
+        # items: новое при открытом алерте - только оно; у контекста старого формата - имена из текста
+        names = ([str(x.get("name")) for x in items if isinstance(x, dict)] if items
+                 else _split_names(ctx.get("jobs") or ""))
         return ("Упал дамп-CronJob" if len(names) == 1 else "Упали дамп-CronJob"), [tg_fmt.names(names)]
     if key == "backup_mirror":
         names = [str(x) for x in ctx.get("names") or []]
