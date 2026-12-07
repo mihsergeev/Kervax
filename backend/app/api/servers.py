@@ -2415,6 +2415,113 @@ def _bin_metrics(rows: list[ServerMetric], hours: float) -> list[ServerMetricOut
     return out
 
 
+# Как график метрик сводит строки в точку (бакет) - для расчета в SQL (_metrics_pg). Эталон -
+# _bin_metrics: SQLite считает им, а тест сверяет с ним SQL. Поле ServerMetricOut, которого нет
+# ни в одном списке, ловит тест.
+_METRIC_AVG = (
+    "cpu_percent", "mem_percent", "disk_percent", "load1", "net_rx", "net_tx", "disk_read", "disk_write",
+    "disk_read_iops", "disk_write_iops", "cpu_user", "cpu_system", "cpu_iowait", "cpu_irq", "cpu_freq",
+    "cpu_temp", "cpu_throttle", "mem_cache", "mem_free", "swap_in", "swap_out", "mem_slab", "mem_dirty",
+    "mem_writeback", "conntrack_count", "conntrack_max", "sock_used", "sock_tcp", "sock_tcp_tw", "sock_udp",
+    "web_rpm", "web_5xx",
+)
+# списки [{имя, значения}]: среднее по имени - столбец, ключ имени, значения, знаков после запятой
+_METRIC_NAMED = (
+    ("net_ifaces", "if", ("rx", "tx", "errs", "drops"), 2),
+    ("disk_devs", "dev", ("util", "await", "temp"), 1),
+    ("gpu", "g", ("u", "m", "t", "p"), 1),
+    ("llm", "k", ("run", "wait", "kv", "gen", "req", "ttft", "tpot", "e2e"), 4),
+)
+# разбивка "пятерка за минуту": сумма по имени на все строки бакета с разбивкой (см. avg_parts)
+_METRIC_PARTS = (("web_top", "k", ("r", "e")), ("web_codes", "c", ("n",)))
+
+
+def _metric_step(hours: float) -> int:
+    return max(int(hours * 3600 // 300), 15)
+
+
+async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours: float) -> list[ServerMetricOut]:
+    """То же, что _bin_metrics, но бакеты считает PostgreSQL, и в Python приходят готовые точки
+    (до ~300), а не строки окна. За 30-90 дней это 43-130 тыс. строк с JSON-столбцами, их разбор
+    занимал секунды event loop, общего с приемом отчетов. SQL ниже собран только из констант."""
+    from sqlalchemy import JSON, BigInteger, text
+
+    step = _metric_step(hours)
+    b = f"floor(extract(epoch FROM ts) / {step})::bigint"
+    w = "server_id = :sid AND ts >= :lo AND ts <= :hi"
+    p = {"sid": server_id, "lo": lo, "hi": hi}
+
+    # Не массив (NULL, JSON null) - пустой массив, а не ошибка
+    def arr(col: str, t: str = "json") -> str:
+        return f"CASE WHEN json_typeof({col}) = 'array' THEN {col}::{t} ELSE '[]'::{t} END"
+
+    # Разбор списков PostgreSQL оценивает в 100 строк на вызов, считает запрос огромным и
+    # компилирует его JIT: это до секунды на запрос при реальных миллисекундах. Только в этой
+    # транзакции
+    await session.execute(text("SET LOCAL jit = off"))
+    # None у Python - и SQL NULL, и JSON null
+    have = [f"count(*) FILTER (WHERE json_typeof({c}) <> 'null')" for c, _k, _v in _METRIC_PARTS]
+    rows = (await session.execute(text(
+        f"SELECT {b} AS b, {', '.join(f'avg({c})' for c in _METRIC_AVG)}, sum(coalesce(oom_kill, 0)), "
+        f"{', '.join(have)} FROM server_metrics WHERE {w} GROUP BY 1 ORDER BY 1"), p)).all()
+    if not rows:
+        return []
+
+    # по ядрам: среднее i-го ядра по строкам с непустым списком, ядер - как в самом коротком
+    cores: dict[int, list] = {}
+    for bk, _i, v in (await session.execute(text(
+        f"WITH r AS MATERIALIZED (SELECT {b} AS b, {arr('cpu_cores_pct', 'jsonb')} AS a FROM server_metrics "
+        f"WHERE {w} AND json_typeof(cpu_cores_pct) = 'array'), "
+        "n AS (SELECT b, min(jsonb_array_length(a)) AS n FROM r WHERE jsonb_array_length(a) > 0 GROUP BY b) "
+        "SELECT r.b, e.i, avg(CASE WHEN jsonb_typeof(e.v) = 'number' THEN e.v::float8 END) "
+        "FROM r JOIN n ON n.b = r.b, jsonb_array_elements(r.a) WITH ORDINALITY AS e(v, i) "
+        "WHERE e.i <= n.n GROUP BY r.b, e.i ORDER BY r.b, e.i"), p)).all():
+        cores.setdefault(bk, []).append(None if v is None else round(v, 1))
+
+    # Списки по имени - одним запросом: столбец, бакет, имя и до 8 значений. json_to_recordset
+    # разбирает строку один раз сразу в столбцы: операторы -> по каждому полю каждого элемента
+    # разбирали текст заново и на месяце строк занимали секунды в PostgreSQL
+    width = max(len(v) for _c, _k, v, _n in _METRIC_NAMED)
+    parts = []
+    for col, key, vals, agg in ([(c, k, v, "avg({})") for c, k, v, _n in _METRIC_NAMED]
+                                + [(c, k, v, "sum(coalesce({}, 0))") for c, k, v in _METRIC_PARTS]):
+        aggs = [agg.format(f'x."{v}"') for v in vals] + ["NULL::float8"] * (width - len(vals))
+        cols = ", ".join([f'"{key}" text'] + [f'"{v}" float8' for v in vals])
+        # OFFSET 0: подзапрос не разворачивается, бакет считается на строку, а не на элемент
+        parts.append(
+            f"SELECT '{col}' AS src, m.b, x.\"{key}\" AS name, {', '.join(aggs)} "
+            f"FROM (SELECT {b} AS b, {col} AS c FROM server_metrics WHERE {w} OFFSET 0) m, "
+            f"json_to_recordset({arr('m.c')}) AS x({cols}) WHERE x.\"{key}\" <> '' GROUP BY 2, 3")
+    items: dict[tuple[str, int], list] = {}
+    for src, bk, name, *vals in (await session.execute(text(" UNION ALL ".join(parts)), p)).all():
+        items.setdefault((src, bk), []).append((name, vals))
+
+    # заполнение по разделам: последний непустой снимок бакета
+    disks = dict((await session.execute(text(
+        f"SELECT DISTINCT ON (1) {b} AS b, disks FROM server_metrics WHERE {w} "
+        "AND CASE WHEN json_typeof(disks) = 'array' THEN json_array_length(disks) ELSE 0 END > 0 "
+        "ORDER BY 1, ts DESC, id DESC"
+    ).columns(b=BigInteger, disks=JSON), p)).all())
+
+    out: list[ServerMetricOut] = []
+    n_avg = len(_METRIC_AVG)
+    for bk, *vals in rows:
+        rec: dict = {c: None if v is None else round(v, 1) for c, v in zip(_METRIC_AVG, vals)}
+        rec["oom_kill"] = vals[n_avg] or None
+        for col, key, names, nd in _METRIC_NAMED:
+            got = sorted(items.get((col, bk), []), key=lambda it: it[0])
+            rec[col] = [{key: name, **{v: None if x is None else round(x, nd) for v, x in zip(names, xs)}}
+                        for name, xs in got] or None
+        for (col, key, names), cnt in zip(_METRIC_PARTS, vals[n_avg + 1:]):
+            got = sorted(items.get((col, bk), []), key=lambda it: it[0])
+            rec[col] = [{key: name, **{v: round(x / cnt, 1) for v, x in zip(names, xs)}}
+                        for name, xs in got] if cnt else None
+        cc = cores.get(bk)
+        rec["cpu_cores_pct"] = cc if cc and None not in cc else None
+        out.append(ServerMetricOut(ts=datetime.fromtimestamp(bk * step, timezone.utc), disks=disks.get(bk), **rec))
+    return out
+
+
 @router.get("/{server_id}/metrics", response_model=list[ServerMetricOut])
 async def server_metrics(
     server_id: int,
@@ -2432,6 +2539,9 @@ async def server_metrics(
         span_hours = max((to_ts - from_ts) / 3600, 0.02)
     else:
         lo, hi, span_hours = now - timedelta(hours=hours), now, float(hours)
+    if session.bind.dialect.name == "postgresql":
+        return await _metrics_pg(session, server_id, lo, hi, span_hours)
+    # SQLite (разработка и тесты): строки окна целиком, бакеты в Python
     rows = list(
         await session.scalars(
             select(ServerMetric)

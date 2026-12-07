@@ -1,0 +1,150 @@
+"""Тяжелые пути, которые шли через event loop или одну транзакцию: график метрик бакетами в SQL,
+сводка 5xx с потолком строк, опрос команд агентом без полной строки сервера, чистка пачками,
+простои панели одним проходом. Данные синтетические. На SQLite и на PostgreSQL (pytest -m pg):
+SQL-путь графика есть только на PostgreSQL, его сверка с расчетом в Python - там же."""
+import os
+import random
+import re
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import event, func, null, select
+
+from app import collector, retention
+from app.api import servers
+from app.config import Settings
+from app.models import Server, ServerMetric, WebErrorSample
+from app.schemas import ServerMetricOut
+
+pytestmark = pytest.mark.pg
+PG = bool(os.environ.get("KERVAX_TEST_PG"))
+
+
+def _factory(client):
+    return client._transport.app.state.session_factory  # noqa: SLF001
+
+
+class _Sql:
+    """Тексты запросов к базе за время блока."""
+
+    def __init__(self, client):
+        self.engine = client._transport.app.state.engine.sync_engine  # noqa: SLF001
+        self.stmts: list[str] = []
+
+    def _on(self, conn, cursor, statement, params, context, executemany):
+        self.stmts.append(statement)
+
+    def __enter__(self):
+        event.listen(self.engine, "before_cursor_execute", self._on)
+        return self
+
+    def __exit__(self, *exc):
+        event.remove(self.engine, "before_cursor_execute", self._on)
+
+
+async def _server(client, auth_headers, name="heavy-node") -> tuple[int, str]:
+    r = await client.post("/api/servers", json={"name": name}, headers=auth_headers)
+    assert r.status_code == 201, r.text
+    return r.json()["server"]["id"], r.json()["token"]
+
+
+# --- график метрик ---------------------------------------------------------------------------
+
+def test_metric_lists_cover_every_output_field():
+    """Поле графика, забытое в списках SQL-пути, на PostgreSQL молча отдавалось бы пустым."""
+    listed = ([*servers._METRIC_AVG] + [c for c, *_ in servers._METRIC_NAMED]
+              + [c for c, *_ in servers._METRIC_PARTS])
+    assert len(listed) == len(set(listed))
+    assert set(listed) | {"ts", "cpu_cores_pct", "oom_kill", "disks"} == set(ServerMetricOut.model_fields)
+
+
+def _metric_rows(sid: int, now: datetime, n: int, seed: int = 7) -> list[ServerMetric]:
+    """Строка в минуту. Числа кратны 0.25: сумма точная в любом порядке, и среднее в SQL
+    побитово совпадает с Python. Пустое - то SQL NULL, то JSON null, как бывает в базе."""
+    rnd = random.Random(seed)
+
+    def q(hi: float = 100):
+        return rnd.randrange(0, int(hi * 4)) / 4
+
+    def nothing():
+        return rnd.choice([None, null()])
+
+    def some(items):
+        return [x for x in items if rnd.random() < 0.7]
+
+    rows = []
+    for i in range(n):
+        m = ServerMetric(server_id=sid, ts=(now - timedelta(minutes=i)).replace(microsecond=0))
+        for c in servers._METRIC_AVG:
+            setattr(m, c, None if rnd.random() < 0.1 else q())
+        m.oom_kill = rnd.choice([None, 0.0, 1.0, 3.0])
+        m.cpu_cores_pct = rnd.choice([nothing(), [], [q() for _ in range(rnd.choice([2, 4, 4, 4]))]])
+        m.net_ifaces = rnd.choice([nothing(), some([
+            {"if": "eth0", "rx": q(1e6), "tx": q(1e6), "errs": q(3), "drops": rnd.choice([None, q(2)])},
+            {"if": "eth1", "rx": q(1e3), "tx": q(1e3), "errs": 0, "drops": 0},
+            {"if": "", "rx": 5},  # без имени - мимо
+            {"if": "wg0", "rx": q(10)},  # без части значений
+        ])])
+        m.disk_devs = rnd.choice([nothing(), some([
+            {"dev": "sda", "util": q(), "await": q(50), "temp": rnd.choice([None, q(60)])},
+            {"dev": "nvme0n1", "util": q(), "await": q(5), "temp": q(70)},
+        ])])
+        m.gpu = rnd.choice([nothing(), some([{"g": "0", "u": q(), "m": q(), "t": q(90), "p": None},
+                                             {"g": "1", "u": q(), "m": q(), "t": q(90), "p": q()}])])
+        m.llm = rnd.choice([nothing(), some([{"k": "svc-a", "run": q(8), "wait": q(4), "kv": q(1), "gen": q(900),
+                                              "req": q(5), "ttft": q(2), "tpot": q(1), "e2e": q(9)}])])
+        m.web_top = rnd.choice([nothing(), [], some([{"k": "shop.example.com", "r": rnd.randint(0, 900), "e": rnd.randint(0, 9)},
+                                                     {"k": "api.example.com", "r": rnd.randint(0, 300), "e": 0}])])
+        m.web_codes = rnd.choice([nothing(), [], some([{"c": "502", "n": rnd.randint(0, 9)}, {"c": "504", "n": 1}])])
+        m.disks = rnd.choice([nothing(), [], [{"mount": "/", "pct": q()}, {"mount": "/data", "pct": q()}]])
+        rows.append(m)
+    return rows
+
+
+async def _store_metrics(client, auth_headers, n: int) -> tuple[int, datetime]:
+    sid, _token = await _server(client, auth_headers)
+    now = datetime.now(timezone.utc)
+    async with _factory(client)() as s:
+        s.add_all(_metric_rows(sid, now, n))
+        await s.commit()
+    return sid, now
+
+
+async def test_metric_buckets_in_sql_match_python(client, auth_headers):
+    """Бакеты в PostgreSQL дают то же, что прежний расчет в Python по тем же строкам: окна графика
+    (1 ч - точка на строку, 6 и 24 ч, неделя) и зум произвольного диапазона."""
+    if not PG:
+        pytest.skip("SQL-путь графика только на PostgreSQL")
+    sid, now = await _store_metrics(client, auth_headers, 1500)
+    windows = [(now - timedelta(hours=h), now, float(h)) for h in (1, 6, 24, 168)]
+    windows.append((now - timedelta(hours=20), now - timedelta(hours=17, minutes=30), 2.5))
+    async with _factory(client)() as s:
+        for lo, hi, hours in windows:
+            rows = list(await s.scalars(select(ServerMetric).where(
+                ServerMetric.server_id == sid, ServerMetric.ts >= lo, ServerMetric.ts <= hi).order_by(ServerMetric.ts)))
+            ref = [m.model_dump() for m in servers._bin_metrics(rows, hours)]
+            got = [m.model_dump() for m in await servers._metrics_pg(s, sid, lo, hi, hours)]
+            assert len(got) == len(ref) > 0
+            assert got == ref, hours
+            # в данных есть все виды значений, сверка не прошла по пустым
+            for f in ("cpu_cores_pct", "net_ifaces", "disk_devs", "gpu", "llm", "web_top", "web_codes", "disks"):
+                assert any(p[f] for p in ref), f
+
+
+async def test_metrics_endpoint_never_loads_rows_on_pg(client, auth_headers, monkeypatch):
+    """На PostgreSQL эндпоинт не читает строки окна: каждый запрос к server_metrics сводит их
+    в SQL, а Python-расчет не вызывается. На SQLite ответ - прежний расчет."""
+    sid, _now = await _store_metrics(client, auth_headers, 300)
+    if PG:
+        def boom(*_a, **_k):
+            raise AssertionError("строки окна в Python")
+        monkeypatch.setattr(servers, "_bin_metrics", boom)
+    with _Sql(client) as sql:
+        r = await client.get(f"/api/servers/{sid}/metrics?hours=24", headers=auth_headers)
+    assert r.status_code == 200, r.text
+    pts = r.json()
+    assert pts and set(pts[0]) == set(ServerMetricOut.model_fields)
+    touching = [s for s in sql.stmts if "server_metrics" in s]
+    assert touching
+    if PG:
+        assert all("GROUP BY" in s or "DISTINCT ON" in s for s in touching), touching
