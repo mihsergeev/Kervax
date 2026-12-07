@@ -7854,7 +7854,7 @@ func credVarLike(n string) bool {
 // secretVarLike — переменная СЕКРЕТНАЯ (пароль/токен)? plain-значение таких НЕ отдаём.
 func secretVarLike(n string) bool {
 	u := strings.ToUpper(n)
-	for _, k := range []string{"PASS", "SECRET", "TOKEN", "KEY"} {
+	for _, k := range []string{"PASS", "PWD", "SECRET", "TOKEN", "KEY"} {
 		if strings.Contains(u, k) {
 			return true
 		}
@@ -7991,8 +7991,10 @@ func kubePods(cl *http.Client, kc *kubeConf) ([]kubePod, bool) {
 					if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Name != "" {
 						ref.Secret = e.ValueFrom.SecretKeyRef.Name
 						ref.Key = e.ValueFrom.SecretKeyRef.Key
-					} else if e.Value != "" && !secretVarLike(e.Name) {
-						ref.Value = e.Value // plain — только НЕсекретные (user/database)
+					} else if e.Value != "" && !secretVarLike(e.Name) && scrubSecrets(e.Value) == e.Value {
+						// plain — только НЕсекретные (user/database); DATABASE_URL с паролем в
+						// адресе - тоже кред-переменная по имени, но ее значение не отдаем
+						ref.Value = e.Value
 					} else {
 						continue // пароль plain-значением не отдаём; без источника бесполезен
 					}

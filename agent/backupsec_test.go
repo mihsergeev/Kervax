@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -259,3 +260,27 @@ func TestScrubPasswordWithoutUserAndAttachedSshpass(t *testing.T) {
 	}
 }
 
+// Кред-переменная СУБД-пода с паролем в значении (DATABASE_URL, *_PWD) уходит без значения
+func TestKubeCredPlainValueWithoutSecrets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		env := []map[string]string{
+			{"name": "POSTGRES_USER", "value": "app"},
+			{"name": "DATABASE_URL", "value": "postgres://app:fakepass@127.0.0.1:5432/app"},
+			{"name": "MYSQL_ROOT_PWD", "value": "fakepass"},
+		}
+		json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
+			"metadata": map[string]any{"name": "db-0", "namespace": "sample"},
+			"spec":     map[string]any{"containers": []any{map[string]any{"name": "db", "image": "postgres:17", "env": env}}},
+			"status":   map[string]any{"phase": "Running"},
+		}}})
+	}))
+	defer srv.Close()
+	pods, _ := kubePods(srv.Client(), &kubeConf{Server: srv.URL})
+	if len(pods) != 1 || pods[0].Cred == nil {
+		t.Fatalf("pods %+v", pods)
+	}
+	b, _ := json.Marshal(pods[0].Cred)
+	if strings.Contains(string(b), "fakepass") || !strings.Contains(string(b), `"value":"app"`) {
+		t.Fatalf("cred %s", b)
+	}
+}
