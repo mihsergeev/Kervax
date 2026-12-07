@@ -10,6 +10,7 @@ dist/
 
 # Runtime data & secrets (DB, panel SSH key, backups) — MUST NOT be committed
 data/
+/pre-upgrade/
 # ...кроме таблицы IP→страна: это КОД-ресурс, а не рантайм. Каталог приходится
 # разигнорить целиком — git не возвращает файл, если исключён его каталог.
 !backend/app/data/
