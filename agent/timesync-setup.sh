@@ -33,6 +33,9 @@
 # (root's file, the boot id and the seconds): all its forward steps of one boot together stay
 # within 6 hours. A step back does not give any of it back. A sync confirmed by the time daemon
 # starts the count over; a reboot does too, and a reboot is not the panel's to make.
+# 0.7: 0.6 gave 6 hours more for every day of uptime, so a node up for a month could be walked
+# ahead by a week in a series of requests. The budget is 6 hours once, and 30 minutes more for
+# every 24 hours of uptime: enough for the drift of a clock without NTP, not for a jump.
 # 0.6: the 6 hours of one boot grow with its uptime, 6 hours more for every 24 hours the node has
 # run (the uptime, not the clock: a step does not change it), so a node up for weeks can still be
 # set right by its panel now and then, and a quick series of requests stays within 6 hours.
@@ -48,7 +51,7 @@ REQ_DIR="$STATE_DIR/tsync-req"
 RES_DIR="$STATE_DIR/tsync-res"
 AGENT_USER=kervax
 
-KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node, so it is installed on the first pass too
 if ! getent group "$AGENT_USER" >/dev/null 2>&1; then
   echo "No Kervax agent on this node (group '$AGENT_USER' is missing). Add the node in the panel first." >&2
@@ -114,12 +117,13 @@ _forward() {
   s=$(printf '%s' "${s:-}" | tr -cd '0-9' | head -c 12)
   if [ -n "${b:-}" ] && [ "$b" = "$(_boot)" ]; then echo "${s:-0}"; else echo 0; fi
 }
-# _budget: how far this boot's forward steps may go in all: MAX_STEP, and MAX_STEP more for every
-# 24 hours of uptime (seconds since the boot, which no step of the clock changes)
+# _budget: how far this boot's forward steps may go in all: MAX_STEP once, and DRIFT_STEP more for
+# every 24 hours of uptime (seconds since the boot, which no step of the clock changes)
+DRIFT_STEP=1800
 _budget() {
   local up
   up=$(cut -d. -f1 "$UPTIME" 2>/dev/null | tr -cd '0-9' | head -c 12)
-  echo $((MAX_STEP + ${up:-0} * MAX_STEP / 86400))
+  echo $((MAX_STEP + ${up:-0} * DRIFT_STEP / 86400))
 }
 _set_forward() {
   local t
@@ -197,7 +201,7 @@ cmd_sync() {
     ahead=$((${when:-0} - $(date +%s))); spent=$(_forward)
     budget=$(_budget)
     if [ -n "$when" ] && [ "$ahead" -gt 0 ] && [ $((spent + ahead)) -gt "$budget" ]; then
-      echo "the panel's time ($httpdate) would step the clock ahead by ${ahead}s, and this helper has already stepped it ahead by ${spent}s since the boot: more than ${budget}s in all (6 hours, and 6 more for every day of uptime) - not stepped; set the time by hand (date -s) or open outbound UDP 123" >&2
+      echo "the panel's time ($httpdate) would step the clock ahead by ${ahead}s, and this helper has already stepped it ahead by ${spent}s since the boot: more than ${budget}s in all (6 hours, and 30 minutes more for every day of uptime) - not stepped; set the time by hand (date -s) or open outbound UDP 123" >&2
       return 2
     fi
     if [ -n "$when" ] && date -s "@$when" >/dev/null 2>&1; then

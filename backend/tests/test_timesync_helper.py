@@ -105,8 +105,15 @@ def test_the_forward_budget_grows_with_uptime(helper):
     sync, _, _, uptime = helper
     assert sync(T0 + 5 * H)[0] == 0
     assert sync(T0 + 10 * H)[0] != 0
-    uptime.write_text("86400.00 1.00\n")   # сутки работы - еще 6 часов
-    rc, now, out = sync(T0 + 10 * H)
-    assert rc == 0 and now == T0 + 10 * H, out
-    rc, now, out = sync(T0 + 13 * H)        # всего 13 часов > 12
-    assert rc != 0 and now == T0 + 10 * H, out
+    # 0.7: сутки работы - еще 30 минут, а не 6 часов: за месяц аптайма серия запросов не уведет часы на неделю
+    uptime.write_text("86400.00 1.00\n")
+    rc, now, out = sync(T0 + 7 * H)         # всего 7 часов > 6.5
+    assert rc != 0 and now == T0 + 5 * H, out
+    rc, now, out = sync(T0 + 6 * H + 1800)
+    assert rc == 0 and now == T0 + 6 * H + 1800, out
+    uptime.write_text("2592000.00 1.00\n")  # 30 суток - 6 + 15 = 21 час, не 186
+    for t in (12, 18, 21):                   # один шаг - не больше 6 часов
+        rc, now, out = sync(T0 + t * H)
+        assert rc == 0 and now == T0 + t * H, out
+    rc, now, out = sync(T0 + 22 * H)
+    assert rc != 0 and now == T0 + 21 * H, out

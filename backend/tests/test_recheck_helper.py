@@ -147,3 +147,38 @@ def test_directory_under_a_request_name_does_not_stop_the_pass(helper, tmp_path,
     assert sorted(done) == [(ID, False), (second, True)]
     assert list(requests.glob('*.json')) == []
     assert (keep / 'file').read_text() == 'kept'   # rmtree не пошел по ссылке
+
+
+def test_any_error_of_rmtree_moves_the_request_aside_and_a_day_later_it_is_gone(helper, tmp_path, monkeypatch):
+    # 0.3 ловил только OSError: RecursionError rmtree на очень глубоком дереве (Python 3.8-3.11)
+    # выходил из цикла, и запросы после него оставались без ответа; отложенное копилось
+    import builtins
+    import time
+    requests = tmp_path / 'requests'
+    requests.mkdir()
+    helper['REQUESTS'] = requests
+    helper['open'] = lambda name, *a, **kw: builtins.open(tmp_path / 'lock' if name == '/run/kervax-recheck.lock' else name, *a, **kw)
+    helper['collect'] = lambda req: {}
+    done = []
+    helper['receipt'] = lambda request_id, ok, snapshot: done.append((request_id, ok))
+
+    def deep(path):
+        raise RecursionError('maximum recursion depth exceeded')
+    deep.avoids_symlink_attacks = True
+    monkeypatch.setattr(helper['shutil'], 'rmtree', deep)
+    planted = requests / (ID + '.json')
+    planted.mkdir()
+    (planted / 'inside').write_text('x')
+    second = '1' * 32
+    (requests / (second + '.json')).write_text(payload(id=second))
+    old = requests / ('.discarded-%d-old' % (time.time() - 2 * 86400))
+    old.mkdir()
+    (old / 'inside').write_text('x')
+    helper['main']()
+    assert sorted(done) == [(ID, False), (second, True)]
+    assert list(requests.glob('*.json')) == []
+    aside = sorted(p.name for p in requests.glob('.discarded-*'))
+    assert len(aside) == 2 and old.name in aside   # rmtree все еще падает: старое остается, нового не теряем
+    monkeypatch.undo()
+    helper['main']()
+    assert sorted(p.name for p in requests.glob('.discarded-*')) == [n for n in aside if n != old.name]
