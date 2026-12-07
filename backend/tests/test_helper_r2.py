@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -451,3 +452,59 @@ def test_diskusage_top_takes_only_a_number_as_the_size(tmp_path):
     for f in (tmp_path / "c").iterdir():
         f.write_text("ok\t1700000000\t10\n5\t/srv/b\n9,\"a\":1}\t/srv/y\n")
     assert [t["path"] for t in _du_run(tmp_path, True)] == ["/srv/b"]
+
+
+# ---- vpn: имена клиентов Xray и файлы контейнера за bind mount ----
+
+def _vpn_py():
+    src = _src("vpn-setup.sh")
+    body = src.split("<<'PY'\n", 1)[1].split("\nPY\nthen", 1)[0]
+    ns: dict = {}
+    exec(compile(body.rstrip()[: -len("main()")], "vpn-setup", "exec"), ns)
+    return ns
+
+
+def test_vpn_xray_user_without_a_name_is_not_named_by_its_credential():
+    # 0.1: имя "по умолчанию" - первые 8 символов id/пароля, а с email = UUID (Amnezia) весь UUID:
+    # это и есть ключ входа VLESS/VMess, пароль trojan/shadowsocks
+    h = _vpn_py()
+    uuid = "6f1c3a52-9d0e-4b7a-8c21-5e9f0a1b2c3d"
+    conf = {"inbounds": [
+        {"protocol": "vless", "port": 443, "settings": {"clients": [{"id": uuid, "email": uuid}, {"id": uuid[::-1]}]}},
+        {"protocol": "trojan", "port": 8443, "settings": {"clients": [{"password": "trojan-user-a"},
+                                                                       {"password": "x", "email": "alice"}]}}]}
+    h["cread"] = lambda ct, path, timeout=10: json.dumps(conf) if path == "/etc/xray/config.json" else None
+    sv = h["xray_ct"]({"name": "xray", "kind": "xray", "cmd": [], "mounts": [], "pid": 7})[0]
+    names = [c["name"] for c in sv["clients"]]
+    assert sorted(names) == ["alice", "user 1", "user 2", "user 3"], names
+    text = json.dumps(sv)
+    for secret in (uuid[:8], uuid[::-1][:8], "trojan-u"):
+        assert secret not in text, text
+
+
+def test_vpn_file_behind_a_bind_mount_is_read_only_inside_it_and_only_a_regular_file(tmp_path):
+    # 0.1: root шел по симлинку, который контейнер положил в свой каталог, к файлу узла, а на fifo висел
+    h = _vpn_py()
+    src = tmp_path / "mnt"
+    (src / "awg").mkdir(parents=True)
+    (src / "awg/ok").write_text("inside")
+    (tmp_path / "node-file").write_text("NODE-ONLY")
+    (src / "awg/clientsTable").symlink_to(tmp_path / "node-file")
+    (src / "awg/inner").symlink_to("ok")
+    os.mkfifo(src / "awg/fifo")
+    ct = {"name": "amnezia-awg", "mounts": [{"Destination": "/opt/amnezia", "Source": str(src)}]}
+    calls = []
+    h["dexec"] = lambda name, *a, timeout=15: calls.append(a) or "from-exec"
+    assert h["host_path"](ct, "/opt/amnezia/awg/clientsTable") is None
+    assert h["host_path"](ct, "/opt/amnezia/awg/fifo") is None
+    assert h["host_path"](ct, "/opt/amnezia/awg/inner") == str(src / "awg/ok")
+    assert h["cread"](ct, "/opt/amnezia/awg/ok") == "inside"
+    assert h["cread"](ct, "/opt/amnezia/awg/clientsTable") == "from-exec"
+    got = []
+    t = threading.Thread(target=lambda: got.append(h["cread"](ct, "/opt/amnezia/awg/fifo")), daemon=True)
+    t.start()
+    t.join(10)
+    if t.is_alive():                                    # разбудить зависший open, чтобы тест не висел
+        os.close(os.open(src / "awg/fifo", os.O_WRONLY | os.O_NONBLOCK))
+    assert got == ["from-exec"]                         # не висит на fifo
+    assert calls == [("cat", "/opt/amnezia/awg/clientsTable"), ("cat", "/opt/amnezia/awg/fifo")]
