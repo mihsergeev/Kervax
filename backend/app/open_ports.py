@@ -162,19 +162,22 @@ def targets(srv: Server) -> tuple[list[str], dict[int, str]]:
     за NAT публичного адреса на интерфейсах нет, и снаружи виден её основной внутренний адрес
     (local_ip): привязанное к нему тоже проверяем.
 
-    Сканируем только адрес, подтвержденный панелью (external_ip_ok: агент пришел с него по
-    доверенному пути). Адреса из отчета (ips) и заданный руками IP сервера - нет: иначе нода с
-    украденным токеном или редактор группы направляли проверку портов панели на чужой адрес.
-    Второй адрес ноды (IPv4 и IPv6) - только если он подтвержден раньше и нода его еще называет."""
+    Адреса: внешний адрес ноды и публичные адреса из отчета (ips), как и раньше, но только
+    публичные (не частные, loopback, link-local, мультикаст, служебные), без повторов и не больше
+    _MAX_IPS, первыми - подтвержденные панелью (external_ip_ok и подтвержденный адрес другого
+    семейства). Отчет ноды и IP сервера, заданный руками, так не направят проверку портов на
+    частную сеть или на сотню чужих адресов."""
     rep = srv.last_report or {}
     own = [ip for ip in _seq(rep.get("ips")) if isinstance(ip, str) and _public(ip)]
-    ips: list[str] = []
     ext = getattr(srv, "external_ip", None) or ""
-    if getattr(srv, "external_ip_ok", False) and isinstance(ext, str) and _public(ext):
-        ips.append(ext)
-        for ip in (getattr(srv, "confirmed_ip4", "") or "", getattr(srv, "confirmed_ip6", "") or ""):
-            if ip and ip in own and ip not in ips:
-                ips.append(ip)
+    ext = ext if isinstance(ext, str) else ""
+    sure = [ext] if getattr(srv, "external_ip_ok", False) else []
+    sure += [ip for ip in (getattr(srv, "confirmed_ip4", "") or "", getattr(srv, "confirmed_ip6", "") or "")
+             if ip and (ip == ext or ip in own)]
+    ips: list[str] = []
+    for ip in [*sure, *own, ext]:
+        if ip and _public(ip) and ip not in ips:
+            ips.append(ip)
     behind_nat = str(getattr(srv, "local_ip", "") or "") if not own else ""
     ports: dict[int, str] = {}
     # кто слушает порт (helper changes-setup 0.2): {"2221": "sshd"}

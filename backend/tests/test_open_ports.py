@@ -18,8 +18,8 @@ def _srv(rep=None, exposure=None, **kw):
                 alert_state={}, alert_mutes=[], cpu_alert_percent=0, mem_alert_percent=0,
                 disk_warn_percent=0, disk_alert_percent=0, disk_crit_percent=0, temp_alert_c=0,
                 conntrack_alert_percent=0, disk_temp_alert_c=0, db_conn_alert_percent=0,
-                web_5xx_alert_percent=0, kube_expiry_warn_days=[], external_ip="203.0.113.5",
-                external_ip_ok=True, local_ip="", exposure=exposure)
+                web_5xx_alert_percent=0, kube_expiry_warn_days=[], external_ip="", local_ip="",
+                exposure=exposure)
     base.update(kw)
     return Server(**base)
 
@@ -45,8 +45,8 @@ REP = {
 
 def test_targets_take_what_listens_outside():
     ips, ports = open_ports.targets(_srv(REP, external_ip="198.51.100.7"))
-    # проверяем адрес, с которого агент подтвержденно ходит в панель; адреса из отчета - нет
-    assert ips == ["198.51.100.7"]
+    # внутренние, CGNAT и меш не проверяем; адрес, с которого агент ходит в панель, - да
+    assert ips == ["203.0.113.5", "198.51.100.7"]
     assert sorted(ports) == [22, 5432, 6380, 8443, 9100, 30080]
     assert ports[6380] == "контейнер cache (redis:7)"
     assert ports[30080] == "сервис Kubernetes web/shop (NodePort)"
@@ -77,16 +77,24 @@ def test_targets_behind_nat_check_the_internal_address():
     assert ips == ["198.51.100.7"] and 6379 in ports
 
 
-def test_targets_scan_only_the_confirmed_address():
-    """Адреса из отчета (ips) пишет нода, IP сервера - редактор группы: по ним панель сканировала
-    порты чужих адресов. Только подтвержденный external_ip и второй подтвержденный адрес, если
-    нода его еще называет."""
-    rep = dict(REP, ips=["203.0.113.5", "192.0.2.1", "2001:db8::5"])
-    assert open_ports.targets(_srv(rep, external_ip="198.51.100.7", external_ip_ok=False))[0] == []
-    s = _srv(rep, external_ip="198.51.100.7", confirmed_ip4="198.51.100.7", confirmed_ip6="2001:db8::5")
-    assert open_ports.targets(s)[0] == ["198.51.100.7", "2001:db8::5"]
-    s.confirmed_ip6 = "2001:db8::9"  # прежний адрес, которого на ноде уже нет
-    assert open_ports.targets(s)[0] == ["198.51.100.7"]
+def test_targets_public_only_confirmed_first_and_capped():
+    """Установка по умолчанию (caddy, TRUSTED_PROXIES=private) не подтверждает адрес агента, и
+    проверка портов все равно идет по внешнему адресу и адресам из отчета. Отчет и IP сервера
+    не направят ее на частную сеть или на сотню чужих адресов: только публичные, без повторов,
+    не больше _MAX_IPS, подтвержденные первыми."""
+    # по умолчанию: адрес не подтвержден, а проверять есть что
+    assert open_ports.targets(_srv(REP, external_ip="198.51.100.7"))[0] == ["203.0.113.5", "198.51.100.7"]
+    # dual-stack: подтвержден IPv6, IPv4 из отчета тоже проверяется
+    rep = dict(REP, ips=["203.0.113.5", "2001:db8::5"])
+    s = _srv(rep, external_ip="2001:db8::5", external_ip_ok=True, confirmed_ip4="203.0.113.5")
+    assert open_ports.targets(s)[0] == ["2001:db8::5", "203.0.113.5"]
+    # частные, loopback, link-local, мультикаст и служебные - нет; лишние отбрасываются
+    junk = ["10.0.0.9", "127.0.0.1", "169.254.1.1", "224.0.0.1", "100.64.0.1", "0.0.0.0", "fe80::1", "::1", "fd00::1"]
+    many = [f"198.51.100.{i}" for i in range(10, 30)]
+    s = _srv(dict(REP, ips=[*junk, *many, "198.51.100.10"]), external_ip="203.0.113.77", external_ip_ok=True)
+    ips = open_ports.targets(s)[0]
+    assert ips[0] == "203.0.113.77" and len(ips) == open_ports._MAX_IPS <= 8 and len(set(ips)) == len(ips)
+    assert not set(ips) & set(junk)
 
 
 def test_classify_by_port_container_and_owner():
@@ -657,9 +665,9 @@ async def test_shared_nat_counts_other_servers_behind_the_gateway(tmp_path, monk
     async with factory() as s:
         for i, ip in enumerate(("10.20.0.10", "10.20.0.11", "10.20.0.12")):
             s.add(Server(name=f"gpu{i}", token_hash=f"t{i}", enabled=True, last_report=lan(ip),
-                         external_ip="198.51.100.7", external_ip_ok=True, local_ip=ip))
+                         external_ip="198.51.100.7", local_ip=ip))
         s.add(Server(name="cloud", token_hash="c", enabled=True, last_report=lan("10.0.0.5"),
-                     external_ip="203.0.113.9", external_ip_ok=True, local_ip="10.0.0.5"))
+                     external_ip="203.0.113.9", local_ip="10.0.0.5"))
         await s.commit()
         rows = {r.name: r for r in (await s.execute(select(Server))).scalars()}
         assert await open_ports.shared_nat(s, rows["gpu2"]) == {"gateway": "198.51.100.7", "n": 2}
