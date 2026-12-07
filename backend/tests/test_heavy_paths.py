@@ -173,3 +173,38 @@ async def test_web_errors_reads_only_newest_rows(client, auth_headers, monkeypat
     assert row["lines"][-1] == "GET /checkout 502 #7" and row["lines_n"] == 5
     [q] = [s for s in sql.stmts if "FROM web_error_samples" in s]
     assert "LIMIT" in q.upper() and "src_ts" not in q and "rpm" not in q
+
+
+# --- опрос команд агентом ----------------------------------------------------------------------
+
+async def test_agent_poll_locks_only_light_server_columns(client, auth_headers):
+    """Опрос раз в несколько секунд с каждой ноды: строка сервера под замком, но без last_report
+    и прочего JSON. Windows-нода по-прежнему получает пустую очередь."""
+    sid, token = await _server(client, auth_headers, "poll-node")
+    agent = {"Authorization": f"Bearer {token}"}
+    async with _factory(client)() as s:
+        srv = await s.get(Server, sid)
+        srv.last_report = {"platform": "linux", "pad": "x" * 200_000}
+        await s.commit()
+    cmd = await servers._bcmd_create(_factory(client), sid, "snapshots", {})
+    with _Sql(client) as sql:
+        r = await client.get("/api/agent/commands", headers=agent)
+    assert r.status_code == 200, r.text
+    assert [c["id"] for c in r.json()["backup_commands"]] == [cmd]
+    assert r.json()["site_probes"] == [] and r.json()["alert_rechecks"] == []
+    [q] = [s for s in sql.stmts if re.search(r"FROM servers\b", s) and "token_hash" in s]
+    for heavy in ("servers.alert_state", "servers.exposure", "servers.changes", "servers.disk_forecast", "servers.note"):
+        assert heavy not in q
+    # из last_report - только платформа и caps (JSON_EXTRACT на SQLite, ->> и #> на PostgreSQL)
+    assert not re.search(r"(?<!JSON_EXTRACT\()servers\.last_report\s*(,|\n|FROM)", q), q
+    if PG:
+        assert "FOR UPDATE" in q
+    # Windows: очередь пустая, даже если команда стоит
+    async with _factory(client)() as s:
+        srv = await s.get(Server, sid)
+        srv.last_report = {"platform": "windows"}
+        await s.commit()
+    await servers._bcmd_create(_factory(client), sid, "snapshots", {})
+    r = await client.get("/api/agent/commands", headers=agent)
+    assert r.json() == {"docker_commands": [], "kube_commands": [], "backup_commands": [],
+                        "site_probes": [], "alert_rechecks": []}

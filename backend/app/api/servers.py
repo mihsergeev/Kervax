@@ -4653,24 +4653,53 @@ async def agent_commands(
 ) -> dict:
     """Быстрый опрос очереди docker-команд (агент дёргает чаще, чем шлёт метрики) —
     чтобы restart/logs исполнялись за ~3с, а не за интервал отчёта. Тело крошечное."""
+    from sqlalchemy.orm import load_only
+
+    from app import alert_recheck
+    from app.models import AlertRecheck
+
     token = authorization.removeprefix("Bearer ").strip()
     # Keep the token and its scope stable until all tasks have been selected.
-    server = await session.scalar(
-        select(Server).where(Server.token_hash == hash_agent_token(token)).with_for_update()
-    )
+    # Опрос идет раз в несколько секунд с каждой ноды: строка под замком, но только столбцы
+    # проверки источника и очереди, без last_report и прочего JSON. Остальное - ниже, когда есть
+    # задания, которым нужен весь сервер (строка уже под замком этой транзакции).
+    row = (await session.execute(
+        select(Server, Server.last_report["platform"].as_string(),
+               Server.last_report[("caps", "alert_recheck")])
+        .options(load_only(Server.id, Server.enabled, Server.agent_ip, Server.agent_source_ips,
+                           Server.gre_enabled, Server.gre_net, Server.relay_via_id,
+                           Server.agent_version, Server.probe_pending_at))
+        .where(Server.token_hash == hash_agent_token(token)).with_for_update()
+    )).first()
+    server, platform, can_recheck = row if row is not None else (None, None, None)
     if server is None or not server.enabled:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный токен агента")
     await require_agent_source(server, request, session)
-    if (server.last_report or {}).get("platform") == "windows":
+    if platform == "windows":
         return {"docker_commands": [], "kube_commands": [], "backup_commands": [],
                 "site_probes": [], "alert_rechecks": []}
+    full = False
+
+    async def load_full() -> None:
+        nonlocal full
+        if not full:
+            await session.scalar(select(Server).where(Server.id == server.id)
+                                 .execution_options(populate_existing=True))
+            full = True
+
     cmds = await _take_docker_commands(session, server.id)
     kcmds = await _take_kube_commands(session, server.id)
     bcmds = await _take_backup_commands(session, server.id)
     # ручная проверка сайта — агенту 2.7+, он ответит через /agent/site-probe-result
+    if server.probe_pending_at is not None:
+        await load_full()
     sprobes = await manual_probe.take_fast_tasks(session, server, datetime.now(timezone.utc))
-    from app import alert_recheck
-    rechecks = await alert_recheck.take_tasks(session, server, datetime.now(timezone.utc))
+    rechecks = []
+    if can_recheck and await session.scalar(select(AlertRecheck.id).where(
+            AlertRecheck.object_type == "server", AlertRecheck.object_id == server.id,
+            AlertRecheck.status == "checking").limit(1)) is not None:
+        await load_full()
+        rechecks = await alert_recheck.take_tasks(session, server, datetime.now(timezone.utc))
     await session.commit()
     return {
         "docker_commands": cmds, "kube_commands": kcmds, "backup_commands": bcmds,
