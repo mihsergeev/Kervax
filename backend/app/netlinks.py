@@ -61,15 +61,24 @@ def host_forbidden(host: str) -> bool:
             or h in ("100.100.100.200", "fd00:ec2::254"))
 
 
+def _canon_ip(v) -> str:
+    try:
+        return str(ipaddress.ip_address(str(v or "").strip()))
+    except ValueError:
+        return ""
+
+
 def fleet_hosts(servers) -> set[str]:
-    """Адреса и имена серверов панели: связь проверяем между ними, а не с кем угодно."""
-    out: set[str] = set()
-    for s in servers:
-        for v in (s.external_ip, s.agent_ip, s.local_ip, s.hostname, s.name):
-            v = (v or "").strip().lower().rstrip(".")
-            if v:
-                out.add(v)
-    return out
+    """Адреса серверов панели, на которые связь может завести не админ: только внешний адрес,
+    подтвержденный панелью (агент пришел с него по доверенному пути, external_ip_ok). Имя
+    сервера, hostname и local_ip пишет отчет ноды, IP сервера и адрес подключения правит
+    редактор сам: через них связь уходила на любой адрес, в том числе внутренний (сканер сети
+    изнутри ноды)."""
+    return {ip for s in servers if getattr(s, "external_ip_ok", False) for ip in [_canon_ip(s.external_ip)] if ip}
+
+
+def fleet_host_ok(host: str, servers) -> bool:
+    return bool(_canon_ip(host)) and _canon_ip(host) in fleet_hosts(servers)
 
 
 def _aware(dt: datetime) -> datetime:

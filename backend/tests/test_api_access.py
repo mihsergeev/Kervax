@@ -590,16 +590,28 @@ async def test_password_and_2fa_guesses_are_limited(client, auth_headers):
 # ---------------------------------------------------------------- связь между серверами
 
 
-async def test_links_only_to_fleet(client, auth_headers):
+async def test_links_only_to_fleet(client, auth_headers, monkeypatch):
+    """Не админ заводит связь только на подтвержденный внешний адрес сервера парка: IP сервера
+    (agent_ip) он правит сам, а имя, hostname и local_ip пишет отчет ноды - через них связь
+    уходила на внутренний адрес (сканер сети изнутри ноды)."""
+    from app import config
+
+    monkeypatch.setenv("KERVAX_TRUSTED_PROXIES", "172.18.0.5")
+    config.get_settings.cache_clear()
     eh = await _user(client, auth_headers, "ed")
     sid, _ = await _server(client, auth_headers, "vpn-in")
     other, oh = await _server(client, auth_headers, "vpn-out")
-    await client.patch(f"/api/servers/{other}", json={"agent_ip": "203.0.113.9"}, headers=auth_headers)
+    rep = _report(hostname="db.internal", local_ip="10.0.0.6")
+    hdr = {**oh, "X-Forwarded-For": "203.0.113.9, 172.18.0.5"}
+    assert (await client.post("/api/agent/report", json=rep, headers=hdr)).status_code == 200
+    r = await client.patch(f"/api/servers/{other}", json={"agent_ip": "10.0.0.5"}, headers=auth_headers)
+    assert r.status_code == 200 and r.json()["external_ip"] == "203.0.113.9", r.text
     for host in ("127.0.0.1", "169.254.169.254", "localhost"):
         r = await client.post(f"/api/servers/{sid}/links", json={"host": host, "port": 22}, headers=auth_headers)
         assert r.status_code == 400, host
-    r = await client.post(f"/api/servers/{sid}/links", json={"host": "10.0.0.5", "port": 5432}, headers=eh)
-    assert r.status_code == 403
+    for host in ("10.0.0.5", "10.0.0.6", "db.internal", "vpn-out", "10.0.0.7"):
+        r = await client.post(f"/api/servers/{sid}/links", json={"host": host, "port": 5432}, headers=eh)
+        assert r.status_code == 403, host
     r = await client.post(f"/api/servers/{sid}/links", json={"host": "203.0.113.9", "port": 443}, headers=eh)
     assert r.status_code == 201, r.text
     r = await client.post(f"/api/servers/{sid}/links", json={"host": "10.0.0.5", "port": 5432}, headers=auth_headers)
