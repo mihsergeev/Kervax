@@ -18,13 +18,32 @@
 set -uo pipefail
 umask 077
 
-DIR="${KERVAX_DIR:-/app/kervax}"
-SRC="${1:-}"
 DB_CT="${KERVAX_DB_CONTAINER:-kervax-db-1}"
+# The panel's directory, when KERVAX_DIR is not given: the compose working directory of the
+# database container (quickstart installs into /opt/kervax, ops/deploy.sh into /app/kervax),
+# else the first of the usual places that has an .env, else /app/kervax as before.
+panel_dir() {
+    local d
+    d=$(timeout 10 docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+        "$DB_CT" 2>/dev/null) || d=""
+    case "$d" in /*) [ -f "$d/.env" ] && { echo "$d"; return; } ;; esac
+    for d in /app/kervax /opt/kervax /root/kervax; do
+        [ -f "$d/.env" ] && { echo "$d"; return; }
+    done
+    echo /app/kervax
+}
+DIR="${KERVAX_DIR:-$(panel_dir)}"
+SRC="${1:-}"
 T=kervax-restore-test
 [ -z "$SRC" ] && SRC=$(ls -1td /backup/pg/kervax-db-1/kervax-*.dump /backup/pg/kervax-db-1/*/ 2>/dev/null | head -1)
 [ -n "$SRC" ] && [ -e "$SRC" ] || { echo "no dump found (give one as an argument)"; exit 1; }
 
+if [ ! -f "$DIR/.env" ]; then
+    # without it the live base cannot be read, and a check that compares nothing is no check
+    echo "no $DIR/.env (the panel directory: KERVAX_DIR)"
+    logger -t kervax-panel-restore-test -p user.err "no $DIR/.env (the panel directory: KERVAX_DIR)" 2>/dev/null || true
+    exit 1
+fi
 envval() { sed -n "s/^$1=//p" "$DIR/.env" | tail -1; }
 PW=$(envval KERVAX_DB_PASSWORD)
 DBUSER=$(envval KERVAX_DB_USER); DBUSER=${DBUSER:-kervax}

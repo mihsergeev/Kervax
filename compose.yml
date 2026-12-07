@@ -11,6 +11,9 @@ services:
   db:
     image: postgres:18.7-alpine@sha256:ff64c9e3bdf8e2120107d3559de8db314e8305f7e38c5105903c6295876738ff
     restart: unless-stopped
+    # по сигналу остановки postgres делает чекпоинт и закрывает WAL; 10 с по умолчанию на большой
+    # базе не хватает, docker добивает его SIGKILL, и следующий старт идет через восстановление
+    stop_grace_period: 120s
     logging: *logging
     security_opt:
       - no-new-privileges:true
@@ -110,7 +113,11 @@ services:
 
   frontend:
     logging: *logging
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        # номер недели от ops/deploy.sh и quickstart --build: раз в неделю обновляются пакеты ОС (apk)
+        DEPS_EPOCH: ${KERVAX_DEPS_EPOCH:-}
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

@@ -18,11 +18,14 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Bash diag
 TABLES = ("alembic_version", "servers", "checks", "users", "app_settings")
 
 
-def _run(tmp_path, tables, filler_lines):
+def _run(tmp_path, tables, filler_lines, detect=False, env_file=True):
+    """detect: KERVAX_DIR is not given, the panel directory comes from the compose label of the
+    database container (the docker stub answers inspect with it)."""
     panel = tmp_path / "panel"
     panel.mkdir()
-    (panel / ".env").write_text("KERVAX_DB_USER=fixture_admin\nKERVAX_DB_NAME=fixture_database\n"
-                                "KERVAX_DB_PASSWORD=fixture-only-placeholder\n")
+    if env_file:
+        (panel / ".env").write_text("KERVAX_DB_USER=fixture_admin\nKERVAX_DB_NAME=fixture_database\n"
+                                    "KERVAX_DB_PASSWORD=fixture-only-placeholder\n")
     out = tmp_path / "dumps"
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -37,6 +40,7 @@ def _run(tmp_path, tables, filler_lines):
         "args = sys.argv[1:]\n"
         "with open(os.environ['FIXTURE_CALLS'], 'a') as f:\n"
         "    f.write(json.dumps([args, os.environ.get('PGPASSWORD')]) + '\\n')\n"
+        "if args[0] == 'inspect' and 'working_dir' in ' '.join(args): print(os.environ['FIXTURE_PANEL']); sys.exit(0)\n"
         "if 'pg_dump' in args: sys.stdout.write('fixture dump\\n'); sys.exit(0)\n"
         "if 'pg_restore' in args:\n"
         "    sys.stdin.read()\n"
@@ -53,7 +57,14 @@ def _run(tmp_path, tables, filler_lines):
         "KERVAX_DUMP_RESTIC_ENV": "",
         "FIXTURE_TOC": str(tmp_path / "toc.txt"),
         "FIXTURE_CALLS": str(tmp_path / "calls"),
+        "FIXTURE_PANEL": str(panel),
+        "SYSLOG": str(tmp_path / "syslog"),
     }
+    if detect:
+        del env["KERVAX_DIR"]
+    logger = bindir / "logger"
+    logger.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSLOG"\n')
+    logger.chmod(0o755)
     run = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
     return run, out
 
@@ -81,3 +92,19 @@ def test_missing_table_data_is_still_rejected(tmp_path):
     assert run.returncode == 1
     assert "no data of table users in the dump" in run.stderr
     assert not list(out.glob("kervax-*.dump*"))
+
+
+def test_panel_directory_comes_from_the_database_container(tmp_path):
+    """Was: /app/kervax unless KERVAX_DIR was set, while quickstart installs into /opt/kervax."""
+    run, out = _run(tmp_path, TABLES, filler_lines=10, detect=True)
+    assert run.returncode == 0, run.stderr
+    assert (out / "last.status").read_text().startswith("ok ")
+    assert (out / "dotenv").read_text().startswith("KERVAX_DB_USER=fixture_admin")
+
+
+def test_missing_env_without_a_push_monitor_reaches_syslog(tmp_path):
+    """No .env and no push monitor: the failure goes to syslog, not only to a cron log nobody reads."""
+    run, out = _run(tmp_path, TABLES, filler_lines=10, env_file=False)
+    assert run.returncode == 1
+    assert "kervax-panel-pgdump" in (tmp_path / "syslog").read_text() and ".env" in (tmp_path / "syslog").read_text()
+    assert (out / "last.status").read_text().startswith("fail ")

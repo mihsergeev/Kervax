@@ -1,0 +1,26 @@
+# Контекст образа бэкенда - корень репозитория: рядом с backend/ лежат исходники агента и
+# agent-dist/. BuildKit берет этот файл для backend/Dockerfile вместо .dockerignore корня.
+# Запрещено все, кроме того, что берут COPY в backend/Dockerfile: в контекст не уходят .git,
+# data/ установки (база и бэкапы), .env с секретами, node_modules и прочее рабочее дерево.
+# Новый COPY в Dockerfile - новая строка здесь, иначе сборка упадет на нем
+# (backend/tests/test_build_config.py сверяет их).
+*
+!agent/go.mod
+!agent/*.go
+!agent/*.sh
+# Сам каталог agent-dist/ нужен и пустым (COPY agent-dist/ падает без него), из содержимого -
+# только подписанный манифест после agent-signing/release.py, без бинарей прошлых выпусков
+!agent-dist
+agent-dist/*
+!agent-dist/manifest.json
+!agent-dist/manifest.sig
+!ops/windows-monitor.ps1
+!backend/requirements.txt
+!backend/pyproject.toml
+!backend/app
+!backend/alembic.ini
+!backend/alembic
+!backend/docker-entrypoint.sh
+# байткод и кэши рабочего дерева разработчика
+**/__pycache__
+**/*.pyc

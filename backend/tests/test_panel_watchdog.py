@@ -1,8 +1,10 @@
 """The independent host watchdog also stays concise and never dumps stage diagnostics."""
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 
 import pytest
@@ -53,7 +55,7 @@ def test_watchdog_short_alarm_persistent_debounce_and_recovery(tmp_path, problem
     assert 'back to normal' in capture.read_text(encoding='utf-8')
 
 
-def _watchdog_curl_calls(tmp_path, values, extra='', link=False):
+def _watchdog_curl_calls(tmp_path, values, extra='', link=False, rc=0):
     """Run the watchdog against a failing heartbeat; return the argv of every curl call.
     link: the heartbeat path is a symlink to the written file."""
     bash = shutil.which('bash')
@@ -76,7 +78,7 @@ def _watchdog_curl_calls(tmp_path, values, extra='', link=False):
         heartbeat.symlink_to(target)
     p = subprocess.run([bash, str(Path(__file__).parents[2]/'ops/panel-watchdog.sh')],
                        env=env, capture_output=True, timeout=20)
-    assert p.returncode == 0, p.stderr.decode(errors='replace')
+    assert p.returncode == rc, p.stderr.decode(errors='replace')
     text = args.read_text(encoding='utf-8') if args.exists() else ''
     return [call.splitlines() for call in text.split('==\n') if call]
 
@@ -136,7 +138,7 @@ def test_watchdog_symlinked_heartbeat_counts_as_missing(tmp_path):
     """A symlink is not read at all: the watchdog records the problem, and without credentials from
     the heartbeat it has nobody to send it to (as with a missing heartbeat)."""
     calls = _watchdog_curl_calls(tmp_path, {
-        'alerts_ok': 1, 'tg_token': '123456:TEST-token', 'tg_chat': '-1001234567890'}, link=True)
+        'alerts_ok': 1, 'tg_token': '123456:TEST-token', 'tg_chat': '-1001234567890'}, link=True, rc=1)
     assert calls == []
     assert (tmp_path/'state').read_text(encoding='utf-8').splitlines() == ['problem', '1']
 
@@ -164,3 +166,100 @@ def test_watchdog_drops_webhook_with_control_characters(tmp_path):
         'webhook': 'https://hook.example.test/kervax\r'})
     assert len(calls) == 1, calls
     assert calls[0][calls[0].index('--url')+1] == 'https://api.telegram.org/bot123456:TEST-token/sendMessage'
+
+
+# --- JSON вебхука, путь к пульсу, отсутствие пульса ---
+
+
+TOOLS = ('date', 'dd', 'tr', 'grep', 'cut', 'sed', 'timeout', 'cat', 'head', 'tail')
+
+
+def _isolated_run(tmp_path, values, python: bool, env_extra=None, heartbeat=True):
+    """Watchdog с PATH только из нужных утилит: python3 есть или нет - по выбору теста."""
+    bash = shutil.which('bash')
+    if not bash or any(shutil.which(t) is None for t in TOOLS):
+        pytest.skip('Bash and coreutils are required')
+    bindir = tmp_path/'bin'
+    bindir.mkdir()
+    for tool in TOOLS:
+        (bindir/tool).symlink_to(shutil.which(tool))
+    if python:
+        (bindir/'python3').symlink_to(sys.executable)
+    for name, body in {
+        'curl': '#!/bin/sh\nprintf "%s\\n" "$@" >> "$ARGS"\nprintf "==\\n" >> "$ARGS"\n',
+        'hostname': '#!/bin/sh\nprintf "panel-fixture\\n"\n',
+        'logger': '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSLOG"\n',
+        'docker': '#!/bin/sh\ncase "$*" in *working_dir*) printf "%s\\n" "$PANEL_WD" ;; *) exit 1 ;; esac\n',
+    }.items():
+        (bindir/name).write_text(body, encoding='utf-8', newline='\n')
+        (bindir/name).chmod(0o755)
+    args, state, syslog = tmp_path/'args.txt', tmp_path/'state', tmp_path/'syslog'
+    env = {'PATH': str(bindir), 'HOME': str(tmp_path), 'ARGS': args.as_posix(), 'SYSLOG': syslog.as_posix(),
+           'KERVAX_WD_STATE': state.as_posix(), 'KERVAX_WD_STRIKES': '1', 'LC_ALL': 'C', **(env_extra or {})}
+    hb = tmp_path/'heartbeat'
+    env.setdefault('KERVAX_HEARTBEAT', hb.as_posix())
+    if heartbeat:
+        target = Path(env['KERVAX_HEARTBEAT']) if env['KERVAX_HEARTBEAT'] else hb
+        target.parent.mkdir(parents=True, exist_ok=True)
+        values = {'ts': int(time.time()), 'alerts_ok': 0, **values}
+        target.write_text(''.join(f'{k}={v}\n' for k, v in values.items()), encoding='utf-8')
+    if not env['KERVAX_HEARTBEAT']:
+        del env['KERVAX_HEARTBEAT']
+    p = subprocess.run([bash, str(Path(__file__).parents[2]/'ops/panel-watchdog.sh')],
+                       env=env, capture_output=True, timeout=20)
+    text = args.read_text(encoding='utf-8') if args.exists() else ''
+    calls = [call.splitlines() for call in text.split('==\n') if call]
+    return p, calls, (syslog.read_text(encoding='utf-8') if syslog.exists() else '')
+
+
+@pytest.mark.parametrize('python', [True, False])
+def test_watchdog_webhook_body_is_valid_json_with_control_characters(tmp_path, python):
+    """The panel name comes from the heartbeat: escaping only \\ and " left \\r, \\t and ESC raw,
+    and the webhook got broken JSON. With python3 every character is escaped, without it control
+    characters are dropped."""
+    p, calls, _ = _isolated_run(tmp_path, {
+        'panel': 'pa"n\\el\t\x1b[31m\x01x\r', 'webhook': 'https://hook.example.test/kervax'}, python)
+    assert p.returncode == 0, p.stderr.decode(errors='replace')
+    assert len(calls) == 1, calls
+    body = json.loads(calls[0][calls[0].index('--data')+1])
+    assert list(body) == ['text'] and 'alert delivery failed' in body['text']
+    if python:
+        assert 'pa"n\\el\t\x1b[31m\x01x\r' in body['text']
+    else:
+        assert 'pa"n\\el[31mx' in body['text']
+
+
+def test_watchdog_finds_the_heartbeat_of_the_panel_from_its_database_container(tmp_path):
+    """Was: the default path /root/kervax/data/heartbeat, while quickstart installs into /opt/kervax
+    and ops/deploy.sh into /app/kervax - a watchdog installed as documented never saw a heartbeat."""
+    panel = tmp_path/'srv'/'panel'
+    (panel/'data').mkdir(parents=True)
+    (panel/'data'/'heartbeat').write_text(
+        ''.join(f'{line}\n' for line in (f'ts={int(time.time())}', 'alerts_ok=0',
+                                          'tg_token=123456:TEST-token', 'tg_chat=-1001234567890')),
+        encoding='utf-8')
+    p, calls, syslog = _isolated_run(tmp_path, {}, True, heartbeat=False,
+                                     env_extra={'KERVAX_HEARTBEAT': '', 'PANEL_WD': panel.as_posix()})
+    assert p.returncode == 0, p.stderr.decode(errors='replace')
+    assert len(calls) == 1 and any('alert delivery failed' in a for a in calls[0]), calls
+    assert syslog == ''
+
+
+def test_watchdog_without_a_heartbeat_fails_loudly(tmp_path):
+    """No heartbeat - no channel to alert through: the watchdog says so in syslog and exits non-zero
+    instead of staying silent for good."""
+    p, calls, syslog = _isolated_run(tmp_path, {}, True, heartbeat=False)
+    assert p.returncode == 1
+    assert calls == []
+    assert 'no heartbeat' in syslog and 'kervax-watchdog' in syslog
+    assert (tmp_path/'state').read_text(encoding='utf-8').splitlines() == ['problem', '1']
+
+
+def test_watchdog_looks_in_the_usual_places_in_the_order_of_the_backup_scripts():
+    """With no container label all three take the same panel: ops/deploy.sh's /app/kervax first."""
+    import re
+    ops = Path(__file__).parents[2]/'ops'
+    orders = {name: re.findall(r'^\s*for d in (/[^;]+); do$', (ops/name).read_text(encoding='utf-8'), re.M)
+              for name in ('panel-watchdog.sh', 'panel-pgdump.sh', 'panel-restore-test.sh')}
+    assert orders['panel-watchdog.sh'] == orders['panel-pgdump.sh'] == orders['panel-restore-test.sh']
+    assert orders['panel-watchdog.sh'] == ['/app/kervax /opt/kervax /root/kervax']

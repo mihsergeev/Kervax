@@ -24,10 +24,23 @@
 # (the script lives in /lib65 because /usr is excluded from backups; the cron config is in /etc.)
 set -euo pipefail
 
-DIR="${KERVAX_DIR:-/app/kervax}"
+DB_CT="${KERVAX_DB_CONTAINER:-kervax-db-1}"
+# The panel's directory, when KERVAX_DIR is not given: the compose working directory of the
+# database container (quickstart installs into /opt/kervax, ops/deploy.sh into /app/kervax),
+# else the first of the usual places that has an .env, else /app/kervax as before.
+panel_dir() {
+    local d
+    d=$(timeout 10 docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+        "$DB_CT" 2>/dev/null) || d=""
+    case "$d" in /*) [ -f "$d/.env" ] && { echo "$d"; return; } ;; esac
+    for d in /app/kervax /opt/kervax /root/kervax; do
+        [ -f "$d/.env" ] && { echo "$d"; return; }
+    done
+    echo /app/kervax
+}
+DIR="${KERVAX_DIR:-$(panel_dir)}"
 OUT="${KERVAX_DUMP_DIR:-/backup/pg/kervax-db-1}"
 KEEP="${KERVAX_DUMP_KEEP:-14}"
-DB_CT="${KERVAX_DB_CONTAINER:-kervax-db-1}"
 PUSH="${KERVAX_DUMP_PUSH_URL:-}"
 RESTIC_ENV="${KERVAX_DUMP_RESTIC_ENV:-}"
 NOW=$(date +%s)
@@ -42,13 +55,16 @@ push() {  # status, message
 
 fail() {
     echo "$(date '+%F %T') FAIL: $*" >&2
+    # and to syslog: the output of a cron line may go nowhere, and without a push monitor
+    # nothing else would tell that the dumps stopped
+    logger -t kervax-panel-pgdump -p user.err "FAIL: $*" 2>/dev/null || true
     printf 'fail %s %s\n' "$NOW" "$*" > "$OUT/last.status" 2>/dev/null || true
     push down "$*"
     exit 1
 }
 
 mkdir -p "$OUT" || fail "cannot create $OUT"
-[ -f "$DIR/.env" ] || fail "no $DIR/.env"
+[ -f "$DIR/.env" ] || fail "no $DIR/.env (the panel directory: KERVAX_DIR)"
 PW=$(envval KERVAX_DB_PASSWORD)
 DBUSER=$(envval KERVAX_DB_USER); DBUSER=${DBUSER:-kervax}
 DBNAME=$(envval KERVAX_DB_NAME); DBNAME=${DBNAME:-kervax}

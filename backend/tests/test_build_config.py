@@ -1,0 +1,130 @@
+"""Сборка и запуск: контекст образа бэкенда, остановка базы и health в compose, токен в checkout.
+
+Было: контекст образа бэкенда - весь корень репозитория без .dockerignore, и в сборку уходили .git,
+data/ установки (база, бэкапы) и .env с секретами. База останавливалась за 10 с по умолчанию
+и на большой базе добивалась SIGKILL, у backend в обычном режиме не было healthcheck, фронтенд не
+получал DEPS_EPOCH и слой apk не обновлялся. actions/checkout оставлял токен в .git/config на
+весь job.
+Стало: backend/Dockerfile.dockerignore пускает только то, что берут COPY, db получает 120 с, health
+backend как в compose.scale.yml, DEPS_EPOCH доходит до обоих образов, checkout без токена."""
+import fnmatch
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+# --- backend/Dockerfile.dockerignore ---
+
+
+def _ignore_rules() -> list[tuple[bool, str]]:
+    rules = []
+    for line in (ROOT / "backend/Dockerfile.dockerignore").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            rules.append((line.startswith("!"), line.lstrip("!")))
+    return rules
+
+
+def _included(path: str) -> bool:
+    """Правила .dockerignore по порядку, последнее совпавшее решает; правило каталога - на все внутри."""
+    keep = True
+    parts = path.split("/")
+    for negate, pattern in _ignore_rules():
+        pattern = pattern.rstrip("/")
+        prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+        if pattern.startswith("**/"):
+            hit = any(fnmatch.fnmatchcase(p, pattern[3:]) for p in parts)
+        else:
+            hit = any(fnmatch.fnmatchcase(p, pattern) and p.count("/") == pattern.count("/") for p in prefixes)
+        if hit:
+            keep = negate
+    return keep
+
+
+def _copy_sources() -> list[str]:
+    text = (ROOT / "backend/Dockerfile").read_text(encoding="utf-8")
+    text = re.sub(r"\\\n\s*", " ", text)
+    sources = []
+    for line in text.splitlines():
+        m = re.match(r"\s*COPY\s+(.*)$", line)
+        if not m or "--from=" in m.group(1):
+            continue
+        sources += m.group(1).split()[:-1]
+    return sources
+
+
+def test_every_copy_source_of_the_backend_image_is_in_the_context():
+    sources = _copy_sources()
+    assert "backend/app" in sources and "agent/*.go" in sources and "agent-dist/" in sources
+    for src in sources:
+        src = src.rstrip("/")
+        if src == "agent-dist":
+            # каталог нужен и пустым, из него - только подписанный манифест
+            assert all(_included(p) for p in ("agent-dist", "agent-dist/manifest.json", "agent-dist/manifest.sig"))
+            continue
+        files = sorted(p.relative_to(ROOT).as_posix() for p in ROOT.glob(src) if p.is_file()) \
+            or sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / src).rglob("*") if p.is_file())
+        assert files, src
+        assert all(_included(f) for f in files if "__pycache__" not in f), (src, [f for f in files if not _included(f)])
+
+
+@pytest.mark.parametrize("path", [
+    ".git/config", ".env", "data/postgres/PG_VERSION", "data/heartbeat", "frontend/package.json",
+    "backend/tests/conftest.py", "backend/.venv/bin/python", "backend/app/__pycache__/main.cpython-315.pyc",
+    "agent-dist/kervax-agent-amd64", "agent/testdata/x", "docs/install.md", "ops/quickstart.sh",
+])
+def test_the_rest_of_the_tree_stays_out_of_the_context(path):
+    assert not _included(path)
+
+
+# --- compose.yml ---
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """Оверлеи compose пишут !reset и !override: значение под тегом здесь не нужно, ключ остается."""
+
+
+_ComposeLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
+def _compose(name: str) -> dict:
+    return yaml.load((ROOT / name).read_text(encoding="utf-8"), Loader=_ComposeLoader)["services"]
+
+
+def test_database_gets_time_to_stop():
+    grace = _compose("compose.yml")["db"]["stop_grace_period"]
+    assert re.fullmatch(r"\d+s", grace) and int(grace[:-1]) >= 120
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in ROOT.glob("compose*.yml") if "scale" not in p.name))
+def test_backend_without_scale_has_no_health_check(name):
+    # ops/agent-proxy-peers-sync.py принимает только health None или healthy: сразу после up -d
+    # healthcheck дает starting, и обновление с KERVAX_AGENT_SOURCE_GUARD=1 уходит в откат
+    assert "healthcheck" not in (_compose(name).get("backend") or {})
+    assert "healthcheck" in _compose("compose.scale.yml")["backend"]
+
+
+def test_both_images_get_the_week_of_os_packages():
+    services = _compose("compose.yml")
+    for name in ("backend", "frontend"):
+        assert services[name]["build"]["args"]["DEPS_EPOCH"] == "${KERVAX_DEPS_EPOCH:-}", name
+    assert services["frontend"]["build"]["context"] == "./frontend"
+    for name in ("frontend/Dockerfile", "backend/Dockerfile"):
+        assert "ARG DEPS_EPOCH=" in (ROOT / name).read_text(encoding="utf-8")
+
+
+# --- GitHub Actions ---
+
+
+@pytest.mark.parametrize("workflow", sorted(p.name for p in (ROOT / ".github/workflows").glob("*.yml")))
+def test_checkout_does_not_keep_the_token(workflow):
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))["jobs"]
+    checkouts = [step for job in jobs.values() for step in job.get("steps", [])
+                 if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert checkouts, workflow
+    # ни один job не пушит через git: токен в .git/config не нужен никому после checkout
+    assert all(step.get("with", {}).get("persist-credentials") is False for step in checkouts), workflow
