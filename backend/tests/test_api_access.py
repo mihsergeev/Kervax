@@ -612,8 +612,19 @@ async def test_links_only_to_fleet(client, auth_headers, monkeypatch):
     for host in ("10.0.0.5", "10.0.0.6", "db.internal", "vpn-out", "10.0.0.7"):
         r = await client.post(f"/api/servers/{sid}/links", json={"host": host, "port": 5432}, headers=eh)
         assert r.status_code == 403, host
+    denied = r.json()["detail"]
     r = await client.post(f"/api/servers/{sid}/links", json={"host": "203.0.113.9", "port": 443}, headers=eh)
     assert r.status_code == 201, r.text
+    # подтвержденный адрес другого семейства (dual-stack) - тоже адрес парка
+    from app.models import Server
+
+    async with client._transport.app.state.session_factory() as s:
+        (await s.get(Server, other)).confirmed_ip6 = "2001:db8::9"
+        await s.commit()
+    r = await client.post(f"/api/servers/{sid}/links", json={"host": "2001:DB8:0::9", "port": 443}, headers=eh)
+    assert r.status_code == 201, r.text
+    # остальное - через администратора, и отказ об этом говорит
+    assert "может создать администратор" in denied
     r = await client.post(f"/api/servers/{sid}/links", json={"host": "10.0.0.5", "port": 5432}, headers=auth_headers)
     assert r.status_code == 201
 

@@ -69,12 +69,18 @@ def _canon_ip(v) -> str:
 
 
 def fleet_hosts(servers) -> set[str]:
-    """Адреса серверов панели, на которые связь может завести не админ: только внешний адрес,
-    подтвержденный панелью (агент пришел с него по доверенному пути, external_ip_ok). Имя
-    сервера, hostname и local_ip пишет отчет ноды, IP сервера и адрес подключения правит
-    редактор сам: через них связь уходила на любой адрес, в том числе внутренний (сканер сети
-    изнутри ноды)."""
-    return {ip for s in servers if getattr(s, "external_ip_ok", False) for ip in [_canon_ip(s.external_ip)] if ip}
+    """Адреса серверов панели, на которые связь может завести не админ: только подтвержденные
+    панелью - внешний адрес, с которого агент пришел по доверенному пути (external_ip_ok), и
+    последние подтвержденные адреса по семействам (confirmed_ip4/6). Имя сервера, hostname и
+    local_ip пишет отчет ноды, IP сервера и адрес подключения правит редактор сам: через них
+    связь уходила на любой адрес, в том числе внутренний (сканер сети изнутри ноды)."""
+    out: set[str] = set()
+    for s in servers:
+        vals = [getattr(s, "confirmed_ip4", ""), getattr(s, "confirmed_ip6", "")]
+        if getattr(s, "external_ip_ok", False):
+            vals.append(s.external_ip)
+        out |= {ip for ip in map(_canon_ip, vals) if ip}
+    return out
 
 
 def fleet_host_ok(host: str, servers) -> bool:

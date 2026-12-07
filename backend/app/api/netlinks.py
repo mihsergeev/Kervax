@@ -120,8 +120,8 @@ async def add_link(server_id: int, body: LinkIn, user: CurrentUser, session: Ses
         visible = [s for s in await session.scalars(select(Server)) if group_allowed(user, s.group_name)]
         if not netlinks.fleet_host_ok(host, visible):
             raise HTTPException(status.HTTP_403_FORBIDDEN,
-                                "Не администратор добавляет связь только на подтвержденный внешний адрес "
-                                "сервера панели из своих групп")
+                                "Связь можно завести только на подтвержденный адрес сервера панели из своих "
+                                "групп. Связь с другим адресом может создать администратор")
     target = None
     if body.target_server_id is not None:
         if body.target_server_id == server.id:
