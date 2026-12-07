@@ -3,11 +3,13 @@
 Функции берутся из самих скриптов и гоняются в bash по-настоящему: /proc подменен синтетическим
 деревом, nsenter - заглушкой, которая записывает свои аргументы. Ничего не входит в настоящие
 namespace и не запускается от root."""
+import ast
 import json
 import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -443,3 +445,76 @@ def test_webserver_traefik_static_config_is_read_inside_its_root(tmp_path):
 def test_rootio_is_the_same_in_both_helpers():
     a = _heredoc(_src("workers-setup.sh"), "ROOTIO_EOF")
     assert a and a == _heredoc(_src("webserver-setup.sh"), "ROOTIO_EOF")
+
+
+_OPENS = """
+import os, sys
+real, log = os.open, []
+def rec(path, flags, *a, **k):
+    log.append((str(path), flags))
+    return real(path, flags, *a, **k)
+os.open = rec
+sys.argv = %r
+try:
+    exec(compile(open(%r).read(), "rootio", "exec"), {"__name__": "__main__"})
+finally:
+    sys.stderr.write(repr(log))
+"""
+
+
+def test_rootio_does_not_open_a_device_or_a_fifo_under_a_config_name(tmp_path):
+    # 0.8/0.32 открывали файл на чтение до проверки типа: узел устройства или fifo в контейнере
+    # открывал root хоста
+    croot, _ = _container(tmp_path)
+    conf = croot / "etc/nginx/conf.d"
+    conf.mkdir(parents=True)
+    os.mkfifo(conf / "a.conf")
+    (conf / "b.conf").write_text("server_name ok.example;\n")
+    odd = {"a.conf"}
+    if os.geteuid() == 0:
+        os.mknod(conf / "c.conf", 0o600 | stat.S_IFCHR, os.makedev(1, 3))
+        odd.add("c.conf")
+    fake = _proc(tmp_path, root=str(croot))
+    rootio = _rootio(tmp_path, "webserver-setup.sh")
+    r = subprocess.run([sys.executable, "-I", "-c", _OPENS % (["rootio", "cat", PID, "1000", "/etc/nginx/conf.d/*.conf"],
+                                                              str(rootio))],
+                       capture_output=True, text=True, timeout=30, env={**os.environ, "KERVAX_ROOTIO_PROC": str(fake)})
+    assert r.stdout.strip() == "server_name ok.example;", r.stdout + r.stderr
+    log = ast.literal_eval(r.stderr[r.stderr.rindex("[("):])
+    seen = [(p, f) for p, f in log if p in odd]
+    assert seen and all(f & os.O_PATH for _, f in seen), seen
+
+
+def test_rootio_expands_a_pattern_in_any_component(tmp_path):
+    # [include] files = /etc/supervisor/*/x.conf раскрывался, пока файлы читались через /proc/PID/root
+    croot, _ = _container(tmp_path)
+    for d in ("one", "two"):
+        (croot / "etc/supervisor" / d).mkdir(parents=True)
+        (croot / "etc/supervisor" / d / "x.conf").write_text(f"[program:{d}]\n")
+    fake = _proc(tmp_path, root=str(croot))
+    rootio = _rootio(tmp_path, "workers-setup.sh")
+    r = subprocess.run([sys.executable, "-I", str(rootio), "cat", PID, "1000", "/etc/supervisor/*/x.conf"],
+                       capture_output=True, text=True, timeout=30, env={**os.environ, "KERVAX_ROOTIO_PROC": str(fake)})
+    assert r.stdout.split() == ["[program:one]", "[program:two]"], r.stdout + r.stderr
+
+
+def test_webserver_without_python_reads_a_container_config_inside_it(tmp_path):
+    # без python3 на хосте 0.32 не читал конфиги контейнеров и подов вовсе (домены, realip, ingress)
+    fake = _proc(tmp_path, uid=0)
+    _stubs(tmp_path)
+    code = _web_code(fake, None) + 'ROOTIO_PY=""\n' + f"root_cat {PID} /etc/nginx/nginx.conf; echo rc=$?\n"
+    r, calls = _run(tmp_path, code)
+    assert calls, r.stdout + r.stderr
+    o = _opts(calls[0])
+    # внутри его namespace, root контейнера - как nobody
+    assert "-m" in o and o[o.index("-S") + 1] == "65534" and o[o.index("-G") + 1] == "65534", o
+    assert calls[0][-1] == "/etc/nginx/nginx.conf"
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_workers_without_python_asks_a_container_supervisord_inside_it(tmp_path, host):
+    # без python3 на хосте 0.8 отдавал supervisord контейнера как noconf; теперь его спрашивает его же python
+    fake = _proc(tmp_path, uid=0, host=host)
+    code = _workers_code(fake) + 'ROOTIO_PY=""\n' + f"sup_here {PID} /etc/supervisord.conf; echo rc=$?\n"
+    r = subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=30)
+    assert r.stdout.split() == (["rc=0"] if host else ["rc=1"]), r.stdout + r.stderr

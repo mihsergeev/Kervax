@@ -45,6 +45,10 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
+# 0.33: without python3 on the host the nginx and traefik configs of a container or a pod were
+# not read at all (their domains, real IP settings and ingress hosts were lost): they are read
+# inside its own namespaces as its own user then (root of a container as nobody). rootio no longer
+# opens a device node or a fifo under a config's name, and expands a pattern in any component.
 # 0.32: the nginx configs of a pod (its domains, whom it believes about the client address, the
 #       upstream names of ingress-nginx) and the static config of Traefik were read through
 #       /proc/PID/root by the host's path walk: an absolute symlink or ".." in a container led
@@ -52,7 +56,7 @@ set -euo pipefail
 #       the process' own root now, by kervax-web-rootio.py: one component at a time with
 #       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
 #       the files of a server on the host itself are read
-KERVAX_SETUP_VERSION=0.32  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.33  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -77,7 +81,7 @@ the root of the host: a container's /etc/nginx/conf.d/x.conf -> /etc/shadow led 
 file. Here every component is opened relative to an already opened directory with O_NOFOLLOW, a
 symlink is read and resolved against the process' own root, and ".." never goes above it: what
 openat2(RESOLVE_IN_ROOT) does. Nothing of the process is run. Usage:
-  cat PID CAP PATH...       each regular file (the last component may be a pattern), CAP bytes of it
+  cat PID CAP PATH...       each regular file (any component may be a pattern), CAP bytes of it
   sock PID PATH CMD...      runs CMD with @SOCK@ replaced by /proc/self/fd/N of the socket
 """
 import fcntl
@@ -143,16 +147,21 @@ def resolve(root, path, kind):
             if todo or kind == "dir":
                 stack.append(os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=stack[-1]))
                 continue
-            if kind == "sock":
-                fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
-                ok = stat.S_ISSOCK(os.fstat(fd).st_mode)
-            else:
-                fd = os.open(name, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=stack[-1])
-                ok = stat.S_ISREG(os.fstat(fd).st_mode)
+            # O_PATH first: opening a device node or a fifo is an action of its own, done by
+            # root of the host; only a regular file is opened for reading, through its O_PATH fd
+            fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
+            fst = os.fstat(fd)
+            ok = (stat.S_ISSOCK(fst.st_mode) if kind == "sock" else stat.S_ISREG(fst.st_mode)) \
+                and (fst.st_dev, fst.st_ino) == (st.st_dev, st.st_ino)
             if not ok:
                 os.close(fd)
                 raise ValueError("not a " + kind)
-            return fd
+            if kind == "sock":
+                return fd
+            try:
+                return os.open("/proc/self/fd/%d" % fd, os.O_RDONLY | CLOEXEC)
+            finally:
+                os.close(fd)
         if kind != "dir":
             raise ValueError("not a " + kind)
         return os.dup(stack[-1])
@@ -162,22 +171,31 @@ def resolve(root, path, kind):
 
 
 def expand(root, path):
-    """A pattern in the last component, like the shell: no dot files unless asked for."""
+    """Patterns in any component, like the shell: no dot files unless asked for, 256 paths at most."""
     ps = parts(path)
-    if not ps or not WILD & set(ps[-1]):
+    if not any(WILD & set(x) for x in ps):
         return [path]
-    if any(WILD & set(x) for x in ps[:-1]):
-        return []
-    try:
-        dfd = resolve(root, "/" + "/".join(ps[:-1]), "dir")
-    except (OSError, ValueError):
-        return []
-    try:
-        names = sorted(n for n in os.listdir(dfd)
-                       if fnmatch.fnmatchcase(n, ps[-1]) and (ps[-1].startswith(".") or not n.startswith(".")))
-    finally:
-        os.close(dfd)
-    return ["/" + "/".join(ps[:-1] + [n]) for n in names[:256]]
+    found = [[]]
+    for comp in ps:
+        if not WILD & set(comp):
+            found = [f + [comp] for f in found]
+            continue
+        more = []
+        for f in found:
+            try:
+                dfd = resolve(root, "/" + "/".join(f), "dir")
+            except (OSError, ValueError):
+                continue
+            try:
+                names = sorted(n for n in os.listdir(dfd)
+                               if fnmatch.fnmatchcase(n, comp) and (comp.startswith(".") or not n.startswith(".")))
+            finally:
+                os.close(dfd)
+            more.extend(f + [n] for n in names)
+            if len(more) >= 256:
+                break
+        found = more[:256]
+    return ["/" + "/".join(f) for f in found]
 
 
 def cat(pid, cap, paths):
@@ -510,21 +528,30 @@ nginx_container_ids() {
 
 # Files of a server process as it sees them: inside its own root, never by the host's path walk
 # through /proc/PID/root (an absolute symlink or ".." in a container leads there to the host).
-# A pattern in the last component is expanded. Without python3 only a server of the host itself
+# Patterns are expanded. Without python3 a container's are read inside its namespaces as its user
 ROOTIO=/lib65/kervax/kervax-web-rootio.py
 ROOTIO_PY=$(command -v python3 2>/dev/null || true)
 [ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
 [ -f "$ROOTIO" ] || ROOTIO_PY=""
 HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
 root_cat() { # pid path-or-pattern...
-  local p=$1 g f
+  local p=$1 g f u
   shift
   if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 4194304 "$@" 2>/dev/null; return; fi
-  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
-    && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ] || return 1
-  for g in "$@"; do
-    for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
-  done
+  if [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+     && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; then
+    for g in "$@"; do
+      for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
+    done
+    return 0
+  fi
+  # without python3: inside the server's own namespaces, as its own user (root of a container as
+  # nobody), by its own sh and cat - nothing of the host is reached from there
+  read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$p/status" 2>/dev/null) \
+    && [ -n "$u" ] || return 1
+  [ "$u" = 0 ] && { u=65534; g=65534; }
+  timeout -k 2 10 nsenter -t "$p" -m -p -S "$u" -G "$g" -- /bin/sh -c \
+    'for g in "$@"; do for f in $g; do [ -f "$f" ] && cat -- "$f"; done; done; exit 0' sh "$@" 2>/dev/null
 }
 
 # Лог пода по id его контейнера: kubelet держит симлинк
@@ -1406,21 +1433,30 @@ ipmap_load() {
 }
 # Files of a server process as it sees them: inside its own root, never by the host's path walk
 # through /proc/PID/root (an absolute symlink or ".." in a container leads there to the host).
-# A pattern in the last component is expanded. Without python3 only a server of the host itself
+# Patterns are expanded. Without python3 a container's are read inside its namespaces as its user
 ROOTIO=/lib65/kervax/kervax-web-rootio.py
 ROOTIO_PY=$(command -v python3 2>/dev/null || true)
 [ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
 [ -f "$ROOTIO" ] || ROOTIO_PY=""
 HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
 root_cat() { # pid path-or-pattern...
-  local p=$1 g f
+  local p=$1 g f u
   shift
   if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 4194304 "$@" 2>/dev/null; return; fi
-  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
-    && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ] || return 1
-  for g in "$@"; do
-    for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
-  done
+  if [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+     && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; then
+    for g in "$@"; do
+      for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
+    done
+    return 0
+  fi
+  # without python3: inside the server's own namespaces, as its own user (root of a container as
+  # nobody), by its own sh and cat - nothing of the host is reached from there
+  read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$p/status" 2>/dev/null) \
+    && [ -n "$u" ] || return 1
+  [ "$u" = 0 ] && { u=65534; g=65534; }
+  timeout -k 2 10 nsenter -t "$p" -m -p -S "$u" -G "$g" -- /bin/sh -c \
+    'for g in "$@"; do for f in $g; do [ -f "$f" ] && cat -- "$f"; done; done; exit 0' sh "$@" 2>/dev/null
 }
 # Upstream ingress-nginx -> namespace, сервис, Ingress и хосты (0.28): строка "имя TAB ns/сервис
 # TAB ingress TAB хосты". Берем из nginx.conf контроллера внутри его корня (root_cat): у каждого

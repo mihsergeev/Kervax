@@ -46,6 +46,10 @@
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
 #
+# 0.9: without python3 on the host a supervisord in a container came as "noconf": its config and
+# socket are not read from the host then, its own python asks it inside the container as before.
+# rootio no longer opens a device node or a fifo under a config's name (it checks the type on an
+# O_PATH descriptor first), and expands a pattern in any component of an [include] path again.
 # 0.8: the config of a supervisord and the files it includes were read, and its control socket
 # reached, through /proc/PID/root by the host's path walk: an absolute symlink or ".." in a
 # container led root to a file or a socket of the host (another supervisord's, with the
@@ -57,7 +61,7 @@
 # namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -79,7 +83,7 @@ the root of the host: a container's /etc/nginx/conf.d/x.conf -> /etc/shadow led 
 file. Here every component is opened relative to an already opened directory with O_NOFOLLOW, a
 symlink is read and resolved against the process' own root, and ".." never goes above it: what
 openat2(RESOLVE_IN_ROOT) does. Nothing of the process is run. Usage:
-  cat PID CAP PATH...       each regular file (the last component may be a pattern), CAP bytes of it
+  cat PID CAP PATH...       each regular file (any component may be a pattern), CAP bytes of it
   sock PID PATH CMD...      runs CMD with @SOCK@ replaced by /proc/self/fd/N of the socket
 """
 import fcntl
@@ -145,16 +149,21 @@ def resolve(root, path, kind):
             if todo or kind == "dir":
                 stack.append(os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=stack[-1]))
                 continue
-            if kind == "sock":
-                fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
-                ok = stat.S_ISSOCK(os.fstat(fd).st_mode)
-            else:
-                fd = os.open(name, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=stack[-1])
-                ok = stat.S_ISREG(os.fstat(fd).st_mode)
+            # O_PATH first: opening a device node or a fifo is an action of its own, done by
+            # root of the host; only a regular file is opened for reading, through its O_PATH fd
+            fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
+            fst = os.fstat(fd)
+            ok = (stat.S_ISSOCK(fst.st_mode) if kind == "sock" else stat.S_ISREG(fst.st_mode)) \
+                and (fst.st_dev, fst.st_ino) == (st.st_dev, st.st_ino)
             if not ok:
                 os.close(fd)
                 raise ValueError("not a " + kind)
-            return fd
+            if kind == "sock":
+                return fd
+            try:
+                return os.open("/proc/self/fd/%d" % fd, os.O_RDONLY | CLOEXEC)
+            finally:
+                os.close(fd)
         if kind != "dir":
             raise ValueError("not a " + kind)
         return os.dup(stack[-1])
@@ -164,22 +173,31 @@ def resolve(root, path, kind):
 
 
 def expand(root, path):
-    """A pattern in the last component, like the shell: no dot files unless asked for."""
+    """Patterns in any component, like the shell: no dot files unless asked for, 256 paths at most."""
     ps = parts(path)
-    if not ps or not WILD & set(ps[-1]):
+    if not any(WILD & set(x) for x in ps):
         return [path]
-    if any(WILD & set(x) for x in ps[:-1]):
-        return []
-    try:
-        dfd = resolve(root, "/" + "/".join(ps[:-1]), "dir")
-    except (OSError, ValueError):
-        return []
-    try:
-        names = sorted(n for n in os.listdir(dfd)
-                       if fnmatch.fnmatchcase(n, ps[-1]) and (ps[-1].startswith(".") or not n.startswith(".")))
-    finally:
-        os.close(dfd)
-    return ["/" + "/".join(ps[:-1] + [n]) for n in names[:256]]
+    found = [[]]
+    for comp in ps:
+        if not WILD & set(comp):
+            found = [f + [comp] for f in found]
+            continue
+        more = []
+        for f in found:
+            try:
+                dfd = resolve(root, "/" + "/".join(f), "dir")
+            except (OSError, ValueError):
+                continue
+            try:
+                names = sorted(n for n in os.listdir(dfd)
+                               if fnmatch.fnmatchcase(n, comp) and (comp.startswith(".") or not n.startswith(".")))
+            finally:
+                os.close(dfd)
+            more.extend(f + [n] for n in names)
+            if len(more) >= 256:
+                break
+        found = more[:256]
+    return ["/" + "/".join(f) for f in found]
 
 
 def cat(pid, cap, paths):
@@ -415,6 +433,11 @@ sup_call() { # pid url user password body -> the reply in $TMPD/x; 0 - answered,
   [ "$code" = 401 ] && return 1
   [ "$code" = 200 ] || return 2
 }
+sup_here() { # pid conf -> 0 when the host itself asks this supervisord (sup_ask)
+  # without python3 on the host a container's files and socket are not reached from the host
+  # (root_cat, sup_call): its supervisord's own python asks it inside then (SUP_PY)
+  { [ -n "$ROOTIO_PY" ] || on_host "$1"; } && { [ "$CURL_UNIX" = 1 ] || sup_ini "$1" "$2" | grep -q '^http://'; }
+}
 xq() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 # XML-RPC replies, read tag by tag; values unescaped, a log line with secrets hidden
 SUP_AWK='
@@ -485,7 +508,8 @@ sup_ask() { # pid conf -> rows like SUP_PY prints, from the host
 }
 
 # supervisord: its python, its config; prints "P name state start now pid exit desc log" or "E why".
-# Only where the curl of the host cannot reach a unix socket (curl before 7.40), run as ns_as says
+# Only where the curl of the host cannot reach a unix socket (curl before 7.40), or a container's
+# where the host has no python3 for rootio; run as ns_as says
 SUP_PY='
 import sys, re, os
 try:
@@ -656,7 +680,7 @@ while IFS=$'\t' read -r P KIND; do
     [ -n "$conf" ] || { printf '%s\t%s\tnoconf\n' "$W" "$KIND" >> "$TMPD/skip"; continue; }
     ID="$W|supervisor|$conf"
     : > "$TMPD/out"
-    if [ "$CURL_UNIX" = 1 ] || sup_ini "$P" "$conf" | grep -q '^http://'; then
+    if sup_here "$P" "$conf"; then
       sup_ask "$P" "$conf" > "$TMPD/out" 2>/dev/null
     else
       # the interpreter from the command line: a supervisor installed in a virtualenv imports only
