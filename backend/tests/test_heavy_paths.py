@@ -280,3 +280,26 @@ async def test_prune_clears_web_lines_once(client, auth_headers):
     async with factory() as s:
         got = {r.src_ts: r.lines for r in await s.scalars(select(WebErrorSample).where(WebErrorSample.server_id == sid))}
     assert got == {1: None, 2: None, 3: None, 4: ["GET /b 502"]}
+
+
+# --- простои в отчете --------------------------------------------------------------------------
+
+def test_overlap_servers_matches_pairwise():
+    """Один проход по границам дает то же, что попарное сравнение: со смежными и вложенными
+    простоями, с пересечениями внутри одного сервера."""
+    from app.api.report import _overlap_servers
+
+    rnd = random.Random(3)
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for _ in range(300):
+        flat = []
+        for sid in range(rnd.randint(1, 8)):
+            t = rnd.randint(0, 20)
+            for _ in range(rnd.randint(0, 6)):
+                d = rnd.randint(1, 25)
+                flat.append((sid, base + timedelta(minutes=t), base + timedelta(minutes=t + d)))
+                t += rnd.choice([d, max(1, d - 5), d + rnd.randint(0, 15)])
+        rnd.shuffle(flat)
+        ref = [len({o for o, oa, ob in flat if oa < b and ob > a}) for _sid, a, b in flat]
+        assert _overlap_servers(flat) == ref
+    assert _overlap_servers([]) == []

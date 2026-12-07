@@ -14,6 +14,7 @@
 Права как в разделах: учетка видит только свои группы и разделы.
 """
 
+import bisect
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -151,6 +152,32 @@ def _gap_seconds(dialect: str, a, b):
     return (func.julianday(a) - func.julianday(b)) * 86400.0
 
 
+def _overlap_servers(flat: list[tuple]) -> list[int]:
+    """Для каждого простоя (сервер, начало, конец): у скольких серверов, включая его, есть простой,
+    пересекающийся с ним (oa < b и ob > a). Один проход по границам: простои по концу, начала
+    других - по мере того, как они левее конца текущего. Сервер пересекает текущий простой, если
+    самый поздний конец среди его уже начавшихся простоев правее начала текущего. Попарное
+    сравнение было квадратичным: за месяц у полусотни серверов это тысячи простоев."""
+    starts = sorted(range(len(flat)), key=lambda i: flat[i][1])
+    last_end: dict = {}  # сервер -> самый поздний конец среди начавшихся простоев
+    ends: list = []  # те же концы, по возрастанию
+    out = [0] * len(flat)
+    j = 0
+    for i in sorted(range(len(flat)), key=lambda i: flat[i][2]):
+        _sid, a, b = flat[i]
+        while j < len(starts) and flat[starts[j]][1] < b:
+            sid, _a, e = flat[starts[j]]
+            j += 1
+            old = last_end.get(sid)
+            if old is None or e > old:
+                if old is not None:
+                    del ends[bisect.bisect_left(ends, old)]
+                bisect.insort(ends, e)
+                last_end[sid] = e
+        out[i] = len(ends) - bisect.bisect_right(ends, a)
+    return out
+
+
 async def _offline_gaps(session, servers, since, until, now, tail: bool = True) -> tuple[dict[int, list], list]:
     """Простои серверов по пропускам в минутных метриках: {id: [(начало, конец)]} и общие
     простои панели. Порог - как у алерта "недоступен": offline_after плюс выдержка."""
@@ -184,8 +211,7 @@ async def _offline_gaps(session, servers, since, until, now, tail: bool = True) 
     need = max(3, int(len(reporting) * _PANEL_SHARE + 0.999))
     panel: list[tuple[datetime, datetime]] = []
     flat = [(sid, a, b) for sid, lst in gaps.items() for a, b in lst]
-    for sid, a, b in flat:
-        n = len({o for o, oa, ob in flat if oa < b and ob > a})
+    for (sid, a, b), n in zip(flat, _overlap_servers(flat)):
         if n >= need:
             panel.append((a, b))
     if panel:
