@@ -413,3 +413,41 @@ def test_webfiles_jlist_writes_only_numbers_as_numbers(tmp_path):
     r = _bash(f"MAXLIST=15\n{_defs(_webfiles(), 'jlist')}\njlist new {tmp_path / 'l'}\n")
     assert json.loads("[" + r.stdout + "]") == [["x.php", 0, 12], ["y.php", 1700000000, 7, 1700000001],
                                                 ['z"\\.php', 5, 0]], r.stdout + r.stderr
+
+
+# ---- diskusage: строки du с именем каталога, в котором перевод строки ----
+
+def _du_run(tmp, fresh):
+    body = _heredoc(_src("diskusage-setup.sh"), "HELPER_EOF")
+    a = body.index('FSJ=""')
+    b = body.index("\nEOF_HOT2\n") + len("\nEOF_HOT2\n")
+    esc = re.search(r"^esc\(\) .*$", body, re.M).group(0)
+    g = 1 << 30
+    pre = (f"TAB=$'\\t'; CACHE={tmp}/c; now=1700000000; MAX_INODES=3000000; DU_TIMEOUT=30; HOT_PCT=75\n"
+           f"{esc}\nis_hot() {{ :; }}\nfresh() {{ {'true' if fresh else 'false'}; }}\n"
+           f"ALL=\"/srv${{TAB}}{20 * g}${{TAB}}{16 * g}${{TAB}}{4 * g}${{TAB}}80${{TAB}}10${{TAB}}10${{TAB}}100\"\n")
+    r = _bash(pre + body[a:b] + 'echo "[$FSJ]"\n', {"PATH": f"{tmp}/bin:{os.environ['PATH']}"})
+    assert r.stdout.startswith("[{"), r.stdout + r.stderr
+    return json.loads(r.stdout)[0]["top"]
+
+
+def test_diskusage_top_takes_only_a_number_as_the_size(tmp_path):
+    # 0.7: каталог "x<перевод строки>9,"a":1}<TAB>/y" давал строку du без числа в начале, она уходила
+    # в JSON размером как есть, и отчет узла ломался у любого, кто может создать каталог на диске
+    g = 1 << 30
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "du").write_text("#!/bin/sh\n"
+                             f"printf '%s\\t/srv/a\\n' {3 * g}\n"
+                             f"printf '%s\\t/srv/x\\n9,\"a\":1}}\\t/srv/y\\n' {2 * g}\n"
+                             f"printf '%s\\t/srv\\n' {9 * g}\n")
+    (bin_ / "df").write_text("#!/bin/sh\necho 'Filesystem Inodes IUsed'\necho '/dev/x 100 10 90 10% /srv'\n")
+    for f in ("du", "df"):
+        (bin_ / f).chmod(0o755)
+    (tmp_path / "c").mkdir()
+    top = _du_run(tmp_path, False)
+    assert [(t["path"], t["bytes"]) for t in top] == [("/srv/a", 3 * g), ("/srv/x", 2 * g)], top
+    # кэш прошлого прогона со строкой без числа тоже не ломает JSON
+    for f in (tmp_path / "c").iterdir():
+        f.write_text("ok\t1700000000\t10\n5\t/srv/b\n9,\"a\":1}\t/srv/y\n")
+    assert [t["path"] for t in _du_run(tmp_path, True)] == ["/srv/b"]
