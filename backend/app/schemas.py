@@ -404,6 +404,20 @@ class CheckBulkUpdate(BaseModel):
 
     _clean = field_validator("ssl_warn_days", "domain_warn_days")(_clean_warn_days)
 
+    # None по умолчанию - "поле не трогать". Явный null для колонки NOT NULL раньше доходил до
+    # setattr и падал на commit с 500 (интерфейс слал так NaN из поля); ids и location_ids null
+    # допускают: "ко всем" и "из всех локаций"
+    @field_validator(
+        "interval_seconds", "timeout_ms", "degraded_ms", "retries", "alert_after_failures",
+        "degraded_after_failures", "method", "expected_status", "check_ssl", "check_domain",
+        "check_locations", "check_all_ips", "probe_local", "ssl_warn_days", "domain_warn_days",
+    )
+    @classmethod
+    def _not_null(cls, v):
+        if v is None:
+            raise ValueError("не может быть пустым")
+        return v
+
 
 class BulkResult(BaseModel):
     updated: int
