@@ -51,14 +51,19 @@ def _candidate(old, clock, uptime, now, max_gap):
     return {**old, "candidate": {**point, "n": count}}, False, False
 
 
-def step(previous, report: dict, now: datetime, *, max_gap: float | None = None) -> tuple[dict | None, bool, bool]:
+def step(previous, report: dict, now: datetime, *, max_gap: float | None = None,
+         same_gap: float | None = None) -> tuple[dict | None, bool, bool]:
     """(stored progress, usable observation, continuity break).
 
     A new report is usable after a scheduler gap, but the gap cannot satisfy a
     recovery hold. The first ordered observation also starts a new confirmation.
+    same_gap bounds how long one unchanged report stays usable (default max_gap):
+    slow scheduler ticks widen max_gap, not the life of a frozen report.
     """
     if max_gap is None:
         max_gap = MAX_SAME_SECONDS
+    if same_gap is None:
+        same_gap = max_gap
     old = previous if isinstance(previous, dict) else {}
     if not isinstance(report, dict):
         return old or None, False, False
@@ -91,5 +96,5 @@ def step(previous, report: dict, now: datetime, *, max_gap: float | None = None)
             if age is None:
                 # Missing/corrupt legacy progress cannot confirm an elapsed hold.
                 return {"clock": clock, "up": uptime, "at": now.isoformat()}, True, True
-            return {k: v for k, v in old.items() if k != "candidate"}, 0 <= age <= max_gap, False
+            return {k: v for k, v in old.items() if k != "candidate"}, 0 <= age <= same_gap, False
     return {"clock": clock, "up": uptime, "at": now.isoformat()}, True, epoch

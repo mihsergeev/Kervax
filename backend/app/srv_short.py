@@ -532,7 +532,7 @@ def _short(key: str, ctx: dict, s, level: int):
             return None
         g = items[0]
         n = int(g.get("spin") or 0)
-        owner = str(ctx.get("owner") or "")
+        owner = str(g.get("owner_text") if "owner_text" in g else ctx.get("owner") or "")  # чья эта группа
         if owner.startswith("под "):
             ns, _, pod = owner[4:].rpartition("/")
             owner = "под " + _pod_short(ns, pod)

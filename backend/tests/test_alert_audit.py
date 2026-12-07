@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import collector, disk_mute
+from app import collector, disk_mute, settings_store
 from app.alerts import full_text
 from app.config import Settings
 from app.db import Base, create_engine_and_factory
@@ -135,7 +135,29 @@ def test_report_gap_follows_the_usual_tick():
     assert collector._report_gap(key, T0 + timedelta(seconds=300)) == 210
     # планировщик встал на час: разрыв - не наблюдение
     assert collector._report_gap(key, T0 + timedelta(hours=1, seconds=300)) == 210
-    assert collector._report_gap(key, T0 + timedelta(hours=1, seconds=450)) == collector._TICK_GAP_CAP + 60
+    # час попал в последние разрывы: мерка не дальше потолка
+    t = T0 + timedelta(hours=1, seconds=450)
+    assert collector._report_gap(key, t) == collector._TICK_GAP_CAP
+    for _ in range(collector._TICK_GAP_N):  # час ушел из последних разрывов
+        t += timedelta(seconds=150)
+        collector._report_gap(key, t)
+    assert collector._report_gap(key, t + timedelta(seconds=150)) == 210
+
+
+async def test_cpu_recovers_on_uneven_ticks(tmp_path, monkeypatch):
+    """Тик то 150, то 270 с: мерка по прошлому разрыву делала каждый длинный тик разрывом, и
+    выдержка отбоя CPU начиналась заново"""
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch, cpu_alert_percent=80, alert_sustain_seconds=300)
+    t, up = T0, 100000
+    for i in range(40):
+        step = 150 if i % 2 else 270
+        t += timedelta(seconds=step)
+        up += step
+        cpu = 97 if i < 10 else 5
+        await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": up, "cpu_percent": cpu})
+    assert len(_of(sent, "cpu", False)) == 1
+    assert len(_of(sent, "cpu", True)) == 1, "нет отбоя CPU при неровном тике"
+    await engine.dispose()
 
 
 # 3. новая беда того же вида после отбоя
@@ -149,6 +171,9 @@ def test_unnamed_repeat_after_recovery_is_news():
         assert collector._again_of({f"{kind}_was": was}, kind, 1, [], later) is None, kind
     # CPU и память - об одном на сервер: повтор той же волны
     assert collector._again_of({"cpu_was": was}, "cpu", 1, [], later) == was
+    # коннекты СУБД, GRE до панели, место под дампы - тоже об одном на сервер
+    for kind in ("db_conn", "gre_down", "backup_dump_space"):
+        assert collector._again_of({f"{kind}_was": was}, kind, 1, [], later) == was, kind
 
 
 def _pods(*names):
@@ -183,19 +208,61 @@ async def test_second_pod_in_open_alert_is_news(tmp_path, monkeypatch):
     engine, factory, sent, cfg = await _env(tmp_path, monkeypatch)
     t, up = T0, 100000
     t, up = await _kube_ticks(factory, cfg, t, up, 3, pods=_pods("orders-api-5d9f7-x1"), pods_complete=True)
-    # через 10 минут после сообщения - та же история (общий сбой роняет поды по очереди): молча
+    # через 10 минут после сообщения - та же история (общий сбой роняет поды по очереди): пока молча
     t, up = await _kube_ticks(factory, cfg, t, up, 10, pods=_pods("orders-api-5d9f7-x1"), pods_complete=True)
     both = _pods("orders-api-5d9f7-x1", "payments-api-6c8d1-z3")
     t, up = await _kube_ticks(factory, cfg, t, up, 3, pods=both, pods_complete=True)
     assert len(_of(sent, "kube_pod", False)) == 1
-    # через 2 ч - новость
+    # окно истории прошло, а второй под так и лежит: о нем все-таки говорим
+    t, up = await _kube_ticks(factory, cfg, t, up, 60, step=10, pods=both, pods_complete=True)
+    fires = _of(sent, "kube_pod", False)
+    assert len(fires) == 2, [str(m) for m in fires]
+    assert "payments-api" in str(fires[1]) and "и еще 1, о них уже сообщали" in full_text(fires[1])
+    # через 2 ч - третий тоже новость
     t, up = await _kube_ticks(factory, cfg, t, up, 120, step=10, pods=both, pods_complete=True)
     t, up = await _kube_ticks(factory, cfg, t, up, 3,
                               pods=both + _pods("billing-worker-7c4b2-y2"), pods_complete=True)
     fires = _of(sent, "kube_pod", False)
-    assert len(fires) == 2, [str(m) for m in fires]
-    assert "billing-worker" in str(fires[1]) and "orders-api" not in str(fires[1])
-    assert "и еще 2, о них уже сообщали" in full_text(fires[1])
+    assert len(fires) == 3, [str(m) for m in fires]
+    assert "billing-worker" in str(fires[2]) and "orders-api" not in str(fires[2])
+    assert "и еще 2, о них уже сообщали" in full_text(fires[2])
+    await engine.dispose()
+
+
+async def test_new_pod_in_open_alert_waits_its_hold(tmp_path, monkeypatch):
+    """Новый под при открытом алерте - новость, только когда продержался выдержку вида"""
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch, alert_sustain_seconds=300)
+    t, up = T0, 100000
+    t, up = await _kube_ticks(factory, cfg, t, up, 8, pods=_pods("orders-api-5d9f7-x1"), pods_complete=True)
+    assert len(_of(sent, "kube_pod", False)) == 1
+    t, up = await _kube_ticks(factory, cfg, t, up, 70, step=10, pods=_pods("orders-api-5d9f7-x1"), pods_complete=True)
+    both = _pods("orders-api-5d9f7-x1", "payments-api-6c8d1-z3")
+    t, up = await _kube_ticks(factory, cfg, t, up, 3, pods=both, pods_complete=True)
+    assert len(_of(sent, "kube_pod", False)) == 1, "под в рестарте на пару минут - не новость"
+    # мигнул и встал: про него ничего
+    t, up = await _kube_ticks(factory, cfg, t, up, 10, pods=_pods("orders-api-5d9f7-x1"), pods_complete=True)
+    assert len(_of(sent, "kube_pod", False)) == 1
+    # лег снова и держится дольше выдержки
+    t, up = await _kube_ticks(factory, cfg, t, up, 7, pods=both, pods_complete=True)
+    fires = _of(sent, "kube_pod", False)
+    assert len(fires) == 2 and "payments-api" in str(fires[1])
+    await engine.dispose()
+
+
+async def test_muted_pod_closes_quietly_after_its_calm(tmp_path, monkeypatch):
+    """Под заглушили кнопкой: уровень держит выдержка отбоя, а sig - прежний, и закрытие тихое"""
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch)
+    t, up = T0, 100000
+    pods = _pods("orders-api-5d9f7-x1")
+    t, up = await _kube_ticks(factory, cfg, t, up, 3, pods=pods, pods_complete=True)
+    assert len(_of(sent, "kube_pod", False)) == 1
+    async with factory() as s:
+        srv = (await s.execute(select(Server))).scalars().one()
+        srv.alert_mutes = [f"kube_pod:{collector.pod_item(pods[0])}"]
+        await s.commit()
+    t, up = await _kube_ticks(factory, cfg, t, up, 30, pods=pods, pods_complete=True)
+    assert _of(sent, "kube_pod", True) == []
+    assert not (await _srv(factory)).alert_state.get("kube_pod")
     await engine.dispose()
 
 
@@ -242,6 +309,7 @@ async def test_new_spinning_group_in_open_alert_is_news(tmp_path, monkeypatch):
                                       "cpu_groups": groups})
     fires = _of(sent, "cpu_spin", False)
     assert len(fires) == 2 and "thumb-worker" in str(fires[1]) and "render-worker" not in str(fires[1])
+    assert "render.service" not in str(fires[1]), "владелец в новости - от новой группы"
     await engine.dispose()
 
 
@@ -274,18 +342,43 @@ async def test_second_docker_sock_proxy_is_news(tmp_path, monkeypatch):
 
 # 6. хранилище бэкап-сервера отмонтировано
 
-async def test_unmounted_backup_storage_is_not_a_recovery(tmp_path, monkeypatch):
+# блок backup_server так, как его шлет агент: без repos, когда их не видно (omitempty), и без
+# storage_unavailable (в структуре агента такого поля нет)
+_BSRV = {"present": True, "running": False, "helper_version": 41, "port": 64100, "data_dir": "/srv/restic"}
+
+
+@pytest.mark.parametrize("seen", [{}, {"bsrv_repos_n": 2}])
+async def test_unmounted_backup_storage_is_not_a_recovery(tmp_path, monkeypatch, seen):
     state = {"backup_checks": {"repos": ["web-a"], "ts": 1}, "backup_prunes": {"repos": ["web-a"], "ts": 1},
-             "prune_fail": {"web-b": 1.0}, "backup_repos": {"repos": ["web-a"], "ts": 1}, "rotation_stale": 1}
+             "prune_fail": {"web-b": 1.0}, "backup_repos": {"repos": ["web-a"], "ts": 1}, "rotation_stale": 1,
+             **seen}
     engine, factory, sent, cfg = await _env(tmp_path, monkeypatch, alert_state=state)
-    t = T0 + timedelta(minutes=1)
-    await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": 100000,
-                                  "backup_server": {"present": True, "running": False, "storage_unavailable": True,
-                                                    "repos": []}})
+    for minute in (1, 2, 3):
+        t = T0 + timedelta(minutes=minute)
+        await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": 100000 + minute * 60,
+                                      "backup_server": dict(_BSRV)})
     assert [m for m in sent if getattr(m, "recovery", False)] == []
     st = (await _srv(factory)).alert_state
     assert st["prune_fail"] == {"web-b": 1.0} and st["backup_checks"]["repos"] == ["web-a"]
     assert st["backup_repos"]["repos"] == ["web-a"] and st["rotation_stale"] == 1
+    await engine.dispose()
+
+
+async def test_backup_repo_goes_stale_when_the_helper_block_is_stale(tmp_path, monkeypatch):
+    """Helper бэкап-сервера умер (его блок extras устарел), а репозиторий давно без бэкапов: "устарел"
+    приходит, как и раньше"""
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch)
+    for minute in (1, 2):
+        t = T0 + timedelta(minutes=minute)
+        repo = {"name": "web-a", "valid": True, "size_bytes": 10 << 30, "snapshots": 40,
+                "last_activity": int((t - timedelta(days=5)).timestamp())}
+        await _tick(factory, cfg, t, {
+            "clock_unix": int(t.timestamp()), "uptime_seconds": 100000 + minute * 60,
+            "backup_server": {**_BSRV, "running": True, "repos": [repo]},
+            "extras": {"backup-server": {"v": 1, "ts": int((t - timedelta(days=2)).timestamp()), "repos": {}}}})
+    fires = _of(sent, "backup_repo", False)
+    assert len(fires) == 1 and "web-a" in str(fires[0])
+    assert (await _srv(factory)).alert_state.get("bsrv_repos_n") == 1
     await engine.dispose()
 
 
@@ -310,6 +403,47 @@ async def test_maintenance_verify_counts_problems_still_in_their_hold(tmp_path, 
     await engine.dispose()
 
 
+async def test_maintenance_verify_skips_muted_and_disabled_kinds(tmp_path, monkeypatch):
+    """Ждут выдержки заглушенный (мьют, снуз кнопкой), известная проблема и вид с выключенным
+    правилом: алерта по ним не будет, и в сверке их нет"""
+    since = (T0 - timedelta(minutes=4)).isoformat()
+    state = {f"{k}_since": since for k in ("cpu", "mem", "disk", "temp", "conntrack")}
+    engine, factory, sent, cfg = await _env(
+        tmp_path, monkeypatch, alert_state=state, alert_mutes=["cpu"],
+        alert_snoozes={"disk": (T0 + timedelta(hours=3)).isoformat()},
+        known_issues={"mem": {"at": (T0 - timedelta(days=1)).isoformat(), "level": 2}})
+    async with factory() as s:
+        rules = await settings_store.get_server_alert_rules(s)
+        rules["temp"] = {**rules["temp"], "enabled": False}
+        await settings_store.set_server_alert_rules(s, rules)
+        s.add(MaintenanceWindow(title="kernel update", server_ids=[1], starts_at=T0 - timedelta(hours=1),
+                                ends_at=T0 - timedelta(minutes=6), repeat=""))
+        await s.commit()
+    out = []
+
+    async def fake_dispatch(cfg, can_send, texts, threshold, **kw):
+        out.extend(texts)
+        return True
+
+    monkeypatch.setattr("app.alerts.dispatch", fake_dispatch)
+    await collector.maintenance_tick(factory, cfg, T0)
+    text = str(out[0])
+    assert len(out) == 1 and "Conntrack" in text
+    for kind in ("cpu", "mem", "disk", "temp"):
+        assert settings_store.SERVER_ALERT_KINDS[kind][0] not in text, kind
+    await engine.dispose()
+
+
+async def test_since_of_a_kind_gone_from_conditions_is_cleared(tmp_path, monkeypatch):
+    """GRE выключили, пока ждала выдержка gre_down: ее начало больше ничье"""
+    engine, factory, sent, cfg = await _env(
+        tmp_path, monkeypatch, alert_state={"gre_down_since": (T0 - timedelta(days=3)).isoformat()})
+    t = T0 + timedelta(minutes=1)
+    await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": 100000})
+    assert not ((await _srv(factory)).alert_state or {}).get("gre_down_since")
+    await engine.dispose()
+
+
 # 8. пропавшее поле cronjobs или nodes
 
 def _cron_cj(name, ts):
@@ -318,22 +452,36 @@ def _cron_cj(name, ts):
             "last_schedule": ts - 3600, "last_success": ts - 30 * 3600, "last": last}
 
 
-async def test_missing_cronjobs_or_nodes_field_is_not_a_recovery(tmp_path, monkeypatch):
+async def test_missing_nodes_field_is_not_a_recovery(tmp_path, monkeypatch):
     engine, factory, sent, cfg = await _env(tmp_path, monkeypatch)
     w1 = {"name": "worker-1", "ready": False}
     for minute in (1, 2):
         t = T0 + timedelta(minutes=minute)
-        await _tick(factory, cfg, t, _kube(t, 100000 + minute * 60, pods=[], nodes=[w1],
-                                           cronjobs=[_cron_cj("nightly-report", t.timestamp())]))
-    assert len(_of(sent, "kube_cron", False)) == 1 and len(_of(sent, "kube_node", False)) == 1
-    sched = (await _srv(factory)).alert_state.get("cron_sched")
-    assert sched
-    for minute in range(3, 10):  # 403 или таймаут: агент не прислал ни CronJob, ни ноды
+        await _tick(factory, cfg, t, _kube(t, 100000 + minute * 60, pods=[], nodes=[w1]))
+    assert len(_of(sent, "kube_node", False)) == 1
+    for minute in range(3, 10):  # 403 или таймаут: агент не прислал ноды (у кластера нода есть всегда)
         t = T0 + timedelta(minutes=minute)
         await _tick(factory, cfg, t, _kube(t, 100000 + minute * 60, pods=[]))
     assert [m for m in sent if getattr(m, "recovery", False)] == []
+    assert (await _srv(factory)).alert_state["kube_node"]
+    await engine.dispose()
+
+
+async def test_deleted_last_cronjob_closes_its_alerts(tmp_path, monkeypatch):
+    """Удалили последний CronJob: агент не шлет поле cronjobs (omitempty), и это - пусто, а не сбой.
+    Отличить его от 403 агент пока не дает: нужен признак полноты, как pods_complete"""
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch)
+    for minute in (1, 2):
+        t = T0 + timedelta(minutes=minute)
+        await _tick(factory, cfg, t, _kube(t, 100000 + minute * 60, pods=[], cronjobs=[
+            _cron_cj("nightly-report", t.timestamp()), _dump_cj("pg-dump-orders", t.timestamp())]))
+    assert len(_of(sent, "kube_cron", False)) == 1 and len(_of(sent, "backup_cron", False)) == 1
+    for minute in range(3, 8):
+        t = T0 + timedelta(minutes=minute)
+        await _tick(factory, cfg, t, _kube(t, 100000 + minute * 60, pods=[]))
+    assert len(_of(sent, "kube_cron", True)) == 1 and len(_of(sent, "backup_cron", True)) == 1
     st = (await _srv(factory)).alert_state
-    assert st["kube_cron"] and st["kube_node"] and st.get("cron_sched") == sched
+    assert not st.get("kube_cron") and not st.get("backup_cron")
     await engine.dispose()
 
 
@@ -379,6 +527,25 @@ async def test_metric_flap_series_that_got_stuck_high_alerts(tmp_path, monkeypat
                                       "cpu_percent": 97})
     fires = _of(sent, "cpu", False)
     assert len(fires) == n + 1 and "ходит вокруг порога" not in full_text(fires[-1])
+    await engine.dispose()
+
+
+async def test_stuck_flap_series_of_a_silent_node_is_not_a_recovery(tmp_path, monkeypatch):
+    """Серия мигания CPU застряла высокой, и нода замолчала: "CPU снова в норме" было бы неправдой"""
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch, cpu_alert_percent=80)
+    up = 100000
+    for minute, cpu in enumerate((97, 5, 97, 5, 97), start=1):
+        t = T0 + timedelta(minutes=minute)
+        await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": up + minute * 60,
+                                      "cpu_percent": cpu})
+    assert any("ходит вокруг порога" in full_text(m) for m in _of(sent, "cpu", False))
+    n = len(_of(sent, "cpu", True))  # отбои первых заходов, до серии
+    last_seen = T0 + timedelta(minutes=5)
+    for step in range(1, 45):  # нода молчит дольше окна серии (6 ч): отчет все тот же
+        t = last_seen + timedelta(minutes=10 * step)
+        await _tick(factory, cfg, t, seen=last_seen)
+    assert len(_of(sent, "cpu", True)) == n, [full_text(m) for m in _of(sent, "cpu", True)]
+    assert (await _srv(factory)).alert_state.get("cpu")
     await engine.dispose()
 
 
