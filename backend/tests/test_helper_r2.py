@@ -2,6 +2,7 @@
 
 Куски скриптов гоняются в bash по-настоящему, все пути подменены на каталог теста, данные
 синтетические. Ничего не запускается от root и не трогает систему."""
+import json
 import os
 import re
 import shutil
@@ -286,3 +287,129 @@ def test_gitlab_row_names_why_the_container_was_not_asked(tmp_path):
     r = _bash(code + '\ncid=c1; run=1; name=gl\n'
               'if [ $run = 1 ] && dx=$(dx_why "$cid"); then run=0; else dx=""; fi; echo "$run $dx"\n', env)
     assert r.stdout.strip() == "0 memory", r.stdout + r.stderr
+
+
+# ---- webfiles: git на чужом репозитории, имя контейнера, имена файлов ----
+
+GIT = shutil.which("git")
+
+
+def _webfiles():
+    return _heredoc(_src("webfiles-setup.sh"), "HELPER_EOF")
+
+
+def _git_env(tmp):
+    return {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid", "HOME": str(tmp), "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def _site_repo(tmp):
+    top = tmp / "site"
+    top.mkdir()
+    (top / "index.php").write_text("<?php\n")
+    for cmd in (["init", "-q"], ["add", "index.php"], ["commit", "-q", "-m", "init"]):
+        subprocess.run([GIT, *cmd], cwd=top, env={**os.environ, **_git_env(tmp)}, check=True, capture_output=True)
+    (tmp / "list").write_text("index.php\n")
+    return top
+
+
+def _git_check_run(tmp, top, ctr):
+    """git_check helper-а на репозитории в каталоге теста. setpriv и git - обертки, которые пишут в журнал,
+    с чем их позвали (от root тест не идет, сменить uid по-настоящему нельзя)."""
+    body = _webfiles()
+    gs = re.search(r"^GIT_SAFE=\(.*?\)$", body, re.S | re.M)
+    bin_ = tmp / "bin"
+    bin_.mkdir()
+    log = tmp / "log"
+    (bin_ / "setpriv").write_text(f'#!/bin/sh\necho "SETPRIV $*" >> {log}\n'
+                                  'while [ $# -gt 0 ]; do case "$1" in --*) shift ;; *) break ;; esac; done\nexec "$@"\n')
+    (bin_ / "git").write_text(f'#!/bin/sh\n{{ echo "ARGS $*"; echo "LAZY ${{GIT_NO_LAZY_FETCH:-}}"; }} >> {log}\n'
+                              f'exec {GIT} "$@"\n')
+    for f in ("setpriv", "git"):
+        (bin_ / f).chmod(0o755)
+    (tmp / "work").mkdir()
+    code = "\n".join([f"TAB=$'\\t'; work={tmp / 'work'}; declare -A GST=()",
+                      gs.group(0) if gs else "", _defs(body, "git_check"),
+                      f'git_check {top}/.git "" {top} {top} {tmp / "list"} {ctr}',
+                      'for k in "${!GST[@]}"; do echo "GST $k=${GST[$k]}"; done'])
+    r = _bash(code, {"PATH": f"{bin_}:{os.environ['PATH']}"})
+    return r, (log.read_text() if log.exists() else "")
+
+
+@pytest.mark.skipif(not GIT, reason="нужен git")
+def test_webfiles_git_on_a_checkout_of_a_container_runs_as_nobody(tmp_path):
+    # 0.10: репозиторий за bind mount контейнера пишет root контейнера, а git читал его config от root узла
+    top = _site_repo(tmp_path)
+    r, log = _git_check_run(tmp_path, top, "c")
+    assert "SETPRIV --reuid=65534 --regid=65534 --clear-groups" in log, log + r.stderr
+    assert f"--reuid={os.getuid()} " not in log, log
+    assert "GST index.php=same" in r.stdout, r.stdout + r.stderr + log
+    args = [x for x in log.splitlines() if x.startswith("ARGS ")]
+    assert args and all("protocol.ext.allow=never" in a and "protocol.file.allow=never" in a
+                        and "core.hooksPath=/dev/null" in a for a in args), log
+    assert all(x == "LAZY 1" for x in log.splitlines() if x.startswith("LAZY")), log
+
+
+@pytest.mark.skipif(not GIT, reason="нужен git")
+def test_webfiles_git_does_not_fetch_a_missing_object_by_a_transport_the_repository_turned_on(tmp_path):
+    # 0.10: protocol.allow=never в командной строке, а config репозитория включал protocol.ext.allow=always,
+    # и promisor-remote ext::<команда> на недостающем объекте запускал команду (на узле - от root)
+    top = _site_repo(tmp_path)
+    marker = tmp_path / "ran"
+    env = {**os.environ, **_git_env(tmp_path)}
+    for k, v in (("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"),
+                 ("remote.origin.promisor", "true"), ("remote.origin.url", f"ext::sh -c touch% {marker}"),
+                 ("protocol.ext.allow", "always")):
+        subprocess.run([GIT, "config", k, v], cwd=top, env=env, check=True)
+    tree = subprocess.run([GIT, "rev-parse", "HEAD^{tree}"], cwd=top, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    (top / ".git/objects" / tree[:2] / tree[2:]).unlink()
+    r, log = _git_check_run(tmp_path, top, "")
+    assert "ARGS" in log, log + r.stderr                       # git звали - проверка не пропущена целиком
+    assert not marker.exists(), log + r.stderr
+
+
+def test_webfiles_container_name_comes_from_its_uts_namespace_not_a_file_root_reads(tmp_path):
+    # 0.10: /etc/hostname контейнера - симлинк на файл узла, root шел по нему, 120 байт уходили в панель
+    proc = tmp_path / "proc" / PID
+    (proc / "ns").mkdir(parents=True)
+    (proc / "ns/mnt").symlink_to("mnt:[4026532000]")
+    pod = "1234abcd_1111_2222_3333_444455556666"
+    (proc / "cgroup").write_text(f"0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{pod}.slice/"
+                                 f"cri-containerd-{'a' * 64}.scope\n")
+    (proc / "root/etc").mkdir(parents=True)
+    (tmp_path / "host-file").write_text("NODE-ONLY-CONTENT\n")
+    (proc / "root/etc/hostname").symlink_to(tmp_path / "host-file")
+    (tmp_path / "pods" / f"tech1_backend-7fc48994cb-7kqmt_{pod.replace('_', '-')}").mkdir(parents=True)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "nsenter").write_text('#!/bin/sh\n[ "$1 $2 $3 $4 $5 $6" = "-t 4242 -u -- uname -n" ] && echo backend-7fc48994cb-7kqmt\n')
+    (bin_ / "nsenter").chmod(0o755)
+    body = _webfiles()
+    code = (_defs(body, "pod_ns", "where_of").replace("/proc/", f"{tmp_path}/proc/")
+            .replace("/var/log/pods", f"{tmp_path}/pods"))
+    r = _bash(f"host_ns='mnt:[4026531840]'; declare -A DNAME=()\n{code}\nwhere_of {PID}\n",
+              {"PATH": f"{bin_}:{os.environ['PATH']}"})
+    assert r.stdout.strip() == "tech1/backend-7fc48994cb-7kqmt", r.stdout + r.stderr
+    assert "NODE-ONLY" not in r.stdout
+
+
+def test_webfiles_names_with_a_tab_or_a_newline_are_not_listed(tmp_path):
+    root = tmp_path / "root"
+    (root / "x\ty").mkdir(parents=True)
+    for name in ("ok.php", "a\tb.php", "c\nd.php", "x\ty/in.php"):
+        (root / name).write_text("<?php\n")
+    body = _webfiles()
+    r = _bash(f"TAB=$'\\t'; MAXFILES=1000\n{_defs(body, 'listing')}\nlisting {root}\n")
+    assert [x.split("\t")[0] for x in r.stdout.splitlines()] == ["ok.php"], r.stdout
+    assert re.fullmatch(r"ok\.php\t\d+\t6", r.stdout.strip()), r.stdout
+    assert "not listed" in r.stderr, r.stderr
+
+
+def test_webfiles_jlist_writes_only_numbers_as_numbers(tmp_path):
+    # 0.10: "kind TAB path TAB mtime TAB size": имя с TAB сдвигало колонки, слово шло в JSON без кавычек,
+    # и агент отбрасывал весь блок
+    (tmp_path / "l").write_text("new\tx.php\tabc\t12\nnew\ty.php\t1700000000\t7\t1700000001\nnew\tz\"\\.php\t5\t\n")
+    r = _bash(f"MAXLIST=15\n{_defs(_webfiles(), 'jlist')}\njlist new {tmp_path / 'l'}\n")
+    assert json.loads("[" + r.stdout + "]") == [["x.php", 0, 12], ["y.php", 1700000000, 7, 1700000001],
+                                                ['z"\\.php', 5, 0]], r.stdout + r.stderr

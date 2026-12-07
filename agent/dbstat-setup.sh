@@ -304,7 +304,7 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
            # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
            # child: half of the limit, 16 MiB at least
            g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
-           n=$((m / 4 * g)); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           n=$((m / (4 / g))); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
            [ $((m - u + c)) -ge "$n" ] || return 2 ;;
       esac
       [ -n "$x" ] || break
@@ -423,7 +423,8 @@ pod_run() { # pid script args...
 # with no TCP port, and psql went to /tmp/.s.PGSQL.5432, redis-cli to 127.0.0.1:6379 (why=conn)
 unix_of() { # pid regexp
   local ino
-  ino=" $(ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | sort -u | tr '\n' ' ')"
+  ino=" $(find "/proc/$1/fd" -mindepth 1 -maxdepth 1 -lname 'socket:*' -printf '%l\n' 2>/dev/null |
+         sed -n 's/^socket:\[\([0-9]*\)\]$/\1/p' | sort -u | tr '\n' ' ')"
   [ "$ino" = " " ] && return 0
   awk -v ino="$ino" -v re="$2" '$6 == "01" && $8 ~ re && $8 !~ /[^A-Za-z0-9._\/@:+-]/ && index(ino, " " $7 " ") { print $8; exit }' \
     "/proc/$1/net/unix" 2>/dev/null

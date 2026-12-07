@@ -465,7 +465,7 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
            # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
            # child: half of the limit, 16 MiB at least
            g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
-           n=$((m / 4 * g)); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           n=$((m / (4 / g))); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
            [ $((m - u + c)) -ge "$n" ] || return 2 ;;
       esac
       [ -n "$x" ] || break
