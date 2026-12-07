@@ -84,8 +84,15 @@ def test_the_rest_of_the_tree_stays_out_of_the_context(path):
 # --- compose.yml ---
 
 
+class _ComposeLoader(yaml.SafeLoader):
+    """Оверлеи compose пишут !reset и !override: значение под тегом здесь не нужно, ключ остается."""
+
+
+_ComposeLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
 def _compose(name: str) -> dict:
-    return yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))["services"]
+    return yaml.load((ROOT / name).read_text(encoding="utf-8"), Loader=_ComposeLoader)["services"]
 
 
 def test_database_gets_time_to_stop():
