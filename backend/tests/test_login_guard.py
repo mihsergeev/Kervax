@@ -237,6 +237,7 @@ async def test_guessing_one_login_from_many_addresses_is_slowed_not_locked(clien
     этим логином ждет, но не дольше USER_DELAY_MAX, и с адреса из белого списка не ждет."""
     from app import config
 
+    client.cookies.clear()  # вход из auth_headers оставил cookie известного устройства
     assert ratelimit.user_delay(ratelimit.USER_FREE - 1) == 0
     assert ratelimit.user_delay(ratelimit.USER_FREE) == 1
     assert ratelimit.user_delay(10**6) == ratelimit.USER_DELAY_MAX
@@ -262,7 +263,8 @@ async def test_guessing_one_login_from_many_addresses_is_slowed_not_locked(clien
         assert await ratelimit.user_wait(s, "nobody", now=t0) == wait
     r = await client.post("/api/auth/login", json=GOOD, headers=_from("203.0.113.90"))
     assert r.status_code == 429 and "под этим логином" in r.json()["detail"]
-    assert 0 < int(r.headers["Retry-After"]) <= 32
+    # грубо, вверх до 30 с: точный момент проверки пароля не отдаем
+    assert int(r.headers["Retry-After"]) in (30, 60) and f"{r.headers['Retry-After']} сек" in r.json()["detail"]
     # другой логин не задет
     await client.post("/api/users", headers=auth_headers,
                       json={"username": "viewer2", "password": "viewer-pass-2026", "role": "viewer"})
@@ -276,6 +278,79 @@ async def test_guessing_one_login_from_many_addresses_is_slowed_not_locked(clien
         "max_failures": 5, "ban_minutes": 60, "allow": [{"net": "203.0.113.0/28", "note": "офис"}]})
     assert r.status_code == 200
     assert (await client.post("/api/auth/login", json=GOOD, headers=_from("203.0.113.9"))).status_code == 200
+
+
+async def _hold_delay(client: httpx.AsyncClient, extra: int = 6) -> None:
+    """Две сети атакующего (IPv4 и две /64 IPv6) набирают USER_FREE неудач под admin так, что ни
+    один адрес, кроме первого, не заблокирован, и еще extra неудач - задержка с минуту."""
+    tries = [("198.51.100.1", 5), ("198.51.100.2", 4), ("198.51.100.3", 4),
+             ("2001:db8:1:2::1", 4), ("2001:db8:1:3::1", 3)]
+    assert sum(n for _, n in tries) == ratelimit.USER_FREE
+    for ip, n in tries:
+        for _ in range(n):
+            assert (await client.post("/api/auth/login", json=BAD, headers=_from(ip))).status_code == 401
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        for _ in range(extra):
+            await ratelimit.record_user_failure(s, "admin")
+        await s.commit()
+
+
+async def test_known_device_logs_in_while_attackers_hold_the_delay(client: httpx.AsyncClient, monkeypatch):
+    """Задержку по логину атакующий держит бессрочно: каждые пару минут неудача с любого адреса.
+    Браузер, где уже входили под этим логином, проходит без задержки; блокировка адреса для него
+    остается. Алерт о замедлении - один раз."""
+    from sqlalchemy import func, select
+
+    from app.models import AuditLog
+
+    sent = await _alerts(monkeypatch)
+    r = await client.post("/api/auth/login", json=GOOD, headers=_from("192.0.2.10"))
+    assert r.status_code == 200
+    head = r.headers["set-cookie"]
+    name, value = head.split(";", 1)[0].split("=", 1)
+    assert name.startswith("kx_dev_") and "admin" not in name
+    low = head.lower()
+    assert "httponly" in low and "samesite=strict" in low and "path=/api/auth" in low and "max-age=7776000" in low
+    client.cookies.clear()
+    dev = {"Cookie": f"{name}={value}"}
+
+    await _hold_delay(client)
+    assert sum("Подбирают пароль к учетке admin" in t for t in sent) == 1
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        assert await s.scalar(select(func.count()).select_from(AuditLog)
+                              .where(AuditLog.action == "login_slowdown")) == 1
+    # без cookie, с поддельной и с чужой подписью - ждать
+    for extra in ({}, {"Cookie": f"{name}=9999999999.{'0' * 64}"}, {"Cookie": f"{name}={value}x"}):
+        r = await client.post("/api/auth/login", json=GOOD, headers={**_from("2001:db8:1:3::7"), **extra})
+        assert r.status_code == 429 and "под этим логином" in r.json()["detail"], extra
+    # с cookie устройства - сразу, но не с заблокированного адреса
+    r = await client.post("/api/auth/login", json=GOOD, headers={**_from("198.51.100.1"), **dev})
+    assert r.status_code == 429 and r.json()["detail"].startswith("locked:")
+    r = await client.post("/api/auth/login", json=GOOD, headers={**_from("203.0.113.50"), **dev})
+    assert r.status_code == 200
+    # неверный пароль с известного устройства считается как обычно
+    client.cookies.clear()
+    r = await client.post("/api/auth/login", json=BAD, headers={**_from("203.0.113.51"), **dev})
+    assert r.status_code == 401
+    # cookie устройства привязана к логину: другой учетке не помогает
+    other = {"username": "nobody", "password": "x"}
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        for _ in range(ratelimit.USER_FREE + 6):
+            await ratelimit.record_user_failure(s, "nobody")
+        await s.commit()
+    r = await client.post("/api/auth/login", json=other, headers={**_from("203.0.113.52"), **dev})
+    assert r.status_code == 429
+
+
+async def test_logged_in_user_is_not_slowed_by_login_delay(client: httpx.AsyncClient, auth_headers):
+    """Смена пароля уже вошедшим пользователем: задержка по логину его не касается."""
+    client.cookies.clear()
+    await _hold_delay(client)
+    r = await client.post("/api/auth/login", json=GOOD, headers=_from("203.0.113.60"))
+    assert r.status_code == 429
+    r = await client.post("/api/auth/password", headers={**auth_headers, **_from("203.0.113.60")},
+                          json={"current_password": "not-the-password", "new_password": "x" * 12})
+    assert r.status_code != 429 and "Неверный текущий пароль" in r.json()["detail"]
 
 
 async def test_lockout_alert_names_only_existing_logins(client: httpx.AsyncClient, monkeypatch):

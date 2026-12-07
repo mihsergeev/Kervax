@@ -242,6 +242,14 @@ async def record_user_failure(session: AsyncSession, username: str, *, now: floa
         LoginFailure.key.startswith(USER_PREFIX), LoginFailure.ts < moment - timedelta(seconds=USER_WINDOW)))
 
 
+async def user_failures(session: AsyncSession, username: str, *, now: float | None = None) -> int:
+    """Неудач под логином за USER_WINDOW со всех адресов."""
+    return int(await session.scalar(
+        select(func.count()).select_from(LoginFailure)
+        .where(LoginFailure.key == _user_key(username),
+               LoginFailure.ts >= _now(now) - timedelta(seconds=USER_WINDOW))) or 0)
+
+
 async def user_wait(session: AsyncSession, username: str, *, now: float | None = None) -> int:
     """Сколько секунд еще ждать попытке под этим логином (0 - можно проверять пароль)."""
     moment = _now(now)

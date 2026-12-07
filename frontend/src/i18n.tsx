@@ -6483,6 +6483,8 @@ const EN: Record<string, string> = {
     'login',
   'вход заблокирован':
     'login blocked',
+  'вход замедлен (подбор пароля)':
+    'sign-in slowed down (password guessing)',
   'вы: {u}':
     'you: {u}',
   'выключил 2FA':
