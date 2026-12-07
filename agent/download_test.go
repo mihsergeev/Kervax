@@ -6,7 +6,10 @@ package main
 // и том же месте.
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -296,5 +299,51 @@ func TestDownloadLeavesPartLockedByOtherInstance(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(pp); string(b) != string(foreign) {
 		t.Fatalf("чужой огрызок изменен: %d байт", len(b))
+	}
+}
+
+// Битый огрызок прошлой попытки (сбой питания, порча) не выдается за подмену: склейка с ним не
+// сошлась с подписанным sha256 - огрызок выбрасывается, бинарь качается с нуля. Не сходится и
+// скачанное с нуля - его и получает selfUpdate для вердикта, без бесконечных перекачек.
+func TestResumedMismatchRedownloadsFromScratch(t *testing.T) {
+	cleanupParts(t)
+	defer cleanupParts(t)
+	data := make([]byte, 64<<10)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	run := func(served []byte, art artifact) ([]byte, int, error) {
+		pp := partPath("9.6", len(data))
+		if err := os.WriteFile(pp, make([]byte, 4096), 0o600); err != nil { // нули вместо данных
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		full := 0
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/agent/download-gz/", http.NotFound)
+		mux.HandleFunc("/api/agent/download/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+				mu.Lock()
+				full++
+				mu.Unlock()
+			}
+			http.ServeContent(w, r, "a", time.Time{}, strings.NewReader(string(served)))
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+		bin, err := downloadBinary(srv.URL, "9.6", art)
+		return bin, full, err
+	}
+	sum := sha256.Sum256(data)
+	art := artifact{SHA256: hex.EncodeToString(sum[:]), Size: len(data)}
+	bin, full, err := run(data, art)
+	if err != nil || !bytes.Equal(bin, data) || full != 1 {
+		t.Fatalf("битый огрызок: err=%v совпало=%v скачиваний с нуля=%d", err, bytes.Equal(bin, data), full)
+	}
+	// панель отдает не тот бинарь: одна перекачка с нуля, и selfUpdate увидит несовпадение
+	other := append([]byte{data[0] ^ 1}, data[1:]...)
+	bin, full, err = run(other, art)
+	if err != nil || !bytes.Equal(bin, other) || full != 1 {
+		t.Fatalf("чужой бинарь: err=%v скачиваний с нуля=%d", err, full)
 	}
 }

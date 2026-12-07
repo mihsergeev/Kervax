@@ -1260,6 +1260,11 @@ func cleanStaleParts() {
 // 5.7, упирался в предел неудач, терял всё и на следующем цикле начинал с нуля — так
 // две ноды за DPI простояли на старой версии пять дней, повторяя одну и ту же ошибку.
 func httpGetChunked(u string, size int, ver string) ([]byte, error) {
+	return httpGetChunkedFrom(u, size, ver, nil)
+}
+
+// httpGetChunkedFrom - то же; *resumed = true, если скачанное начато с огрызка прошлой попытки
+func httpGetChunkedFrom(u string, size int, ver string, resumed *bool) ([]byte, error) {
 	if size <= 0 || size > 128<<20 {
 		return nil, fmt.Errorf("нереальный размер артефакта: %d", size)
 	}
@@ -1281,6 +1286,9 @@ func httpGetChunked(u string, size int, ver string) ([]byte, error) {
 				defer f.Close()
 				if old, err := io.ReadAll(io.LimitReader(fh, int64(size))); err == nil && len(old) > 0 && len(old) < size {
 					buf = append(buf, old...) // продолжаем прошлую попытку
+					if resumed != nil {
+						*resumed = true
+					}
 				} else if err == nil && len(old) >= size {
 					fh.Truncate(0) // мусор: столько байт не бывает, качаем заново
 				}
@@ -1407,11 +1415,29 @@ func downloadBinary(base, ver string, art artifact) ([]byte, error) {
 	if errors.Is(gzErr, errGzBroken) {
 		fmt.Printf("kervax-agent: %v, качаю несжатый\n", gzErr)
 	}
-	bin, err := httpGetChunked(base+"/api/agent/download/"+runtime.GOARCH, art.Size, ver)
+	u := base + "/api/agent/download/" + runtime.GOARCH
+	resumed := false
+	bin, err := httpGetChunkedFrom(u, art.Size, ver, &resumed)
+	if err == nil && resumed && !artifactMatches(bin, art) {
+		// Огрызок прошлой попытки мог испортиться (сбой питания до записи данных на диск, порча
+		// файла), и склейка с ним не сходится с подписанным sha256. Это еще не подмена: огрызок
+		// выбрасываем и качаем с нуля. Вердикт выносит selfUpdate - по скачанному целиком.
+		fmt.Printf("kervax-agent: докачанный бинарь %s не сошелся с подписанным, качаю заново с нуля\n", ver)
+		if pp := partPath(ver, art.Size); pp != "" {
+			os.Remove(pp)
+		}
+		bin, err = httpGetChunked(u, art.Size, ver)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("скачивание бинаря: %w", err)
 	}
 	return bin, nil
+}
+
+// artifactMatches - размер и sha256 совпали с подписанным манифестом
+func artifactMatches(bin []byte, art artifact) bool {
+	sum := sha256.Sum256(bin)
+	return len(bin) == art.Size && hex.EncodeToString(sum[:]) == art.SHA256
 }
 
 // headSize - размер файла по HEAD (Content-Length); не 200 - ошибка.
