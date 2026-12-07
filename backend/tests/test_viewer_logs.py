@@ -1,9 +1,15 @@
 """Галка "может читать логи" у учетки только для просмотра: открывает только чтение логов
 контейнеров, подов и журнала systemd. Рестарт и прочие изменения через те же эндпоинты - нет."""
 
-import httpx
+import os
+from datetime import datetime, timedelta, timezone
 
+import httpx
+from sqlalchemy import update as sa_update
+
+from app.db import create_engine_and_factory
 from app.deps import LOGS_CLOSED, VIEWER_READ_ONLY
+from app.models import DockerCommand
 
 PW = "viewerpass-001"
 
@@ -133,6 +139,26 @@ async def test_viewer_cannot_read_others_command_results(client, auth_headers):
     assert off and off[0]["username"] == "admin" and off[0]["target"] == "watcher"
     # админ свое и чужое видит, как раньше
     assert (await client.get(f"{base}/docker/command/{mine}", headers=auth_headers)).status_code == 200
+
+
+async def test_recreated_account_does_not_read_command_results_of_the_deleted_one(client, auth_headers):
+    """Учетку удалили и завели заново под тем же именем: логи, запрошенные прежней, ей чужие."""
+    sid = await _server(client, auth_headers)
+    base = f"/api/servers/{sid}"
+    uid, vh = await _viewer(client, auth_headers, name="twin")
+    await _set_logs(client, auth_headers, uid, True)
+    old = (await client.post(f"{base}/docker/command", json=_docker("logs"), headers=vh)).json()["id"]
+    assert (await client.delete(f"/api/users/{uid}", headers=auth_headers)).status_code == 204
+    _, factory = create_engine_and_factory(os.environ["KERVAX_DB_URL"])
+    async with factory() as s:  # прежняя учетка поставила команду раньше, чем завели новую
+        await s.execute(sa_update(DockerCommand).where(DockerCommand.id == old)
+                        .values(created_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+        await s.commit()
+    uid, vh = await _viewer(client, auth_headers, name="twin")
+    await _set_logs(client, auth_headers, uid, True)
+    assert (await client.get(f"{base}/docker/command/{old}", headers=vh)).status_code == 404
+    mine = (await client.post(f"{base}/docker/command", json=_docker("logs"), headers=vh)).json()["id"]
+    assert (await client.get(f"{base}/docker/command/{mine}", headers=vh)).status_code == 200
 
 
 async def test_admin_and_editor_as_before(client, auth_headers):

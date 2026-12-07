@@ -2852,8 +2852,11 @@ async def server_oom_events(
 def _cmd_visible(user, c) -> bool:
     """Результат команды (в нем бывает лог) учетке только для просмотра - только своей и только
     с галкой "может читать логи": иначе чужой лог, запрошенный админом, она прочитала бы по
-    номеру команды, а свой - уже после того, как галку сняли."""
-    return user.role in ("admin", "editor") or (user.can_read_logs and c.created_by == user.username)
+    номеру команды, а свой - уже после того, как галку сняли. Команды удаленной учетки с тем же
+    именем (до создания этой) - чужие."""
+    return user.role in ("admin", "editor") or (
+        user.can_read_logs and c.created_by == user.username
+        and _aware_dt(c.created_at) >= _aware_dt(user.created_at))
 
 
 async def _claim_commands(session, model, server_id: int) -> list:
