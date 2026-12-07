@@ -52,7 +52,7 @@ from urllib.parse import unquote, urlsplit
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import tg_fmt
+from app import net_guard, tg_fmt
 from app.models import Location, Server
 
 log = logging.getLogger("kervax.open_ports")
@@ -125,12 +125,13 @@ _DNS_TIMEOUT = 3.0
 
 
 # не публичные: частные сети, CGNAT и меш (100.64/10), loopback, link-local, мультикаст. Как у
-# агента (IsGlobalUnicast и не IsPrivate), а не is_global: тот считает частными и сети из
-# документации, которых на нодах не бывает
+# агента (IsGlobalUnicast и не IsPrivate); остальные служебные сети IANA отсекает is_global
 _NOT_PUBLIC = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
     "192.168.0.0/16", "224.0.0.0/3", "fc00::/7")]
 _V6_GLOBAL = ipaddress.ip_network("2000::/3")
+# сети документации (RFC 5737, 3849): is_global их не пускает, а на них написаны примеры и тесты
+_DOC = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
 
 
 def is_public(ip: str) -> bool:
@@ -143,9 +144,21 @@ def _public(ip: str) -> bool:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    if a.version == 6 and a not in _V6_GLOBAL:
+    # IPv6 с зоной (%eth0) - адрес канала конкретного интерфейса, не из интернета
+    if a.version == 6 and (a not in _V6_GLOBAL or a.scope_id):
         return False
-    return not any(a.version == n.version and a in n for n in _NOT_PUBLIC)
+    if any(a.version == n.version and a in n for n in _NOT_PUBLIC):
+        return False
+    # прочие служебные сети IANA (общий NAT, тестовые, протокольные), кроме сетей документации
+    if not a.is_global and not any(a.version == n.version and a in n for n in _DOC):
+        return False
+    # 6to4 и Teredo ведут на встроенный IPv4: он тоже должен быть публичным
+    if a.version == 6:
+        inner = [a.sixtofour, *(a.teredo or ())]
+        if not all(_public(str(v4)) for v4 in inner if v4 is not None):
+            return False
+    # метаданные облака на адресе, который сам по себе публичный (app/net_guard.py)
+    return a not in net_guard._METADATA
 
 
 def _map(v) -> dict:

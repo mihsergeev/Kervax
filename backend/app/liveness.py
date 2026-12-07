@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -39,6 +40,8 @@ from app.models import Server
 log = logging.getLogger("kervax.liveness")
 
 _MAX = 6
+# портов SSH из отчета ноды: sshd слушает один-два, остальное - кривой или подложный отчет
+_MAX_SSH_PORTS = 3
 BASE_EVERY = timedelta(hours=24)
 _LOOK_EVERY = timedelta(minutes=10)
 _BASE_BATCH = 12
@@ -68,12 +71,52 @@ def shared(servers) -> dict[int, frozenset[str]]:
     return {sid: frozenset(ip for ip in ips if len(by_ip[ip]) > 1) for sid, ips in addrs.items()}
 
 
+def _port(v) -> int | None:
+    """Номер TCP-порта из отчета или эталона: 1-65535, иначе None ("²".isdigit() - тоже цифра, а
+    int("²") падает, и одна нода роняла эталон связи всего парка)."""
+    if isinstance(v, str) and v.isascii() and v.isdigit() and len(v) <= 5:
+        v = int(v)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v if 0 < v < 65536 else None
+
+
+def _pub(v) -> str | None:
+    """Публичный адрес (open_ports.is_public) в каноническом виде; IPv6 с зоной (%eth0) - нет."""
+    if not isinstance(v, str) or "%" in v:
+        return None
+    try:
+        ip = str(ipaddress.ip_address(v.strip()))
+    except ValueError:
+        return None
+    return ip if open_ports.is_public(ip) else None
+
+
+def _own_ips(srv) -> list[str]:
+    """Адреса интерфейсов из отчета ноды, по которым стучаться в SSH: как у проверки портов
+    (open_ports.targets) - только публичные, без повторов, сначала подтвержденные панелью, не больше
+    open_ports._MAX_IPS. Список ips шлет сама нода: иначе кривой или подложный отчет направлял
+    панель на чужие адреса."""
+    rep = srv.last_report or {}
+    own: list[str] = []
+    for v in rep.get("ips") if isinstance(rep.get("ips"), list) else []:
+        ip = _pub(v)
+        if ip and ip not in own:
+            own.append(ip)
+    sure = {_pub(getattr(srv, a, "") or "") for a in ("confirmed_ip4", "confirmed_ip6")}
+    if getattr(srv, "external_ip_ok", False):
+        sure.add(_pub(getattr(srv, "external_ip", "") or ""))
+    own.sort(key=lambda ip: ip not in sure)
+    return own[:open_ports._MAX_IPS]
+
+
 def candidates(srv, common: frozenset[str] = frozenset()) -> list[tuple[str, int, bool]]:
     """(адрес, порт, сверять баннер SSH) - не больше _MAX, сначала проверенные снаружи. common -
-    адреса, общие с другими серверами (shared): на них только SSH."""
-    rep = srv.last_report or {}
+    адреса, общие с другими серверами (shared): на них только SSH. Из отчета ноды - только
+    публичные адреса (_own_ips) и не больше _MAX_SSH_PORTS портов SSH."""
     bad = set(open_ports.foreign(srv))
-    ssh = sorted({int(p) for p in open_ports._ssh_block(srv).get("ports") or [] if str(p).isdigit()} or {22})
+    ports = open_ports._ssh_block(srv).get("ports") or []
+    ssh = sorted({p for p in map(_port, ports) if p})[:_MAX_SSH_PORTS] or [22]
     out: list[tuple[str, int, bool]] = []
     seen: set[tuple[str, int]] = set()
 
@@ -85,19 +128,22 @@ def candidates(srv, common: frozenset[str] = frozenset()) -> list[tuple[str, int
             out.append((ip, port, check))
 
     # что отвечало, пока сервер был на связи, - первым
+    manual = str(getattr(srv, "agent_ip", "") or "")
     base = getattr(srv, "liveness_base", None)
     if isinstance(base, dict) and base.get("where") and ":" in str(base["where"]):
         ip, _, port = str(base["where"]).rpartition(":")
-        if port.isdigit() and ip not in bad:
-            add(ip, int(port), int(port) in ssh)
+        p = _port(port)
+        if p and ip not in bad and (ip == manual or _pub(ip)):
+            add(ip, p, p in ssh)
     for x in open_ports._ex(srv).get("ports") or []:
         if isinstance(x, dict) and x.get("state") == "open" and x.get("ip") not in bad:
-            add(str(x["ip"]), int(x["port"]), int(x["port"]) in ssh)
-    for ip in rep.get("ips") or []:
-        if isinstance(ip, str) and open_ports.is_public(ip) and ip not in bad:
+            p = _port(x.get("port"))
+            if p and _pub(x.get("ip")):
+                add(str(x["ip"]), p, p in ssh)
+    for ip in _own_ips(srv):
+        if ip not in bad:
             for p in ssh:
                 add(ip, p, True)
-    manual = str(getattr(srv, "agent_ip", "") or "")
     if manual and manual not in bad:
         for p in ssh:
             add(manual, p, True)

@@ -1,7 +1,8 @@
 """Недоступен: молчит агент или сам сервер (app/liveness.py) - панель стучится к серверу сама."""
+import ipaddress
 from datetime import datetime, timedelta, timezone
 
-from app import collector, liveness, open_ports
+from app import collector, liveness, net_guard, open_ports
 from app.alerts import full_text
 from app.config import Settings
 from app.db import Base, create_engine_and_factory
@@ -176,3 +177,62 @@ def test_shared_address_counts_only_ssh():
     # эталон 1.4.244 (без версии) мог судить по общему адресу - его как будто нет
     assert liveness.reachable({"state": "alive", "where": "203.0.113.50:443"}) is None
     assert liveness.reachable({"state": "silent", "where": "", "v": liveness.BASE_V}) is False
+
+
+
+# адреса, куда панель стучаться не должна: частный адрес с интерфейса (тот же, что в _report),
+# метаданные облаков (net_guard._METADATA), IPv6 с зоной и 6to4 с частным IPv4 внутри
+PRIVATE = "10.0.0.5"
+METADATA = sorted(str(a) for a in net_guard._METADATA)
+
+
+def _sixtofour(v4: str) -> str:
+    """Адрес 6to4 (2002::/16, RFC 3056) со встроенным IPv4."""
+    return str(ipaddress.IPv6Address((0x2002 << 112) | (int(ipaddress.IPv4Address(v4)) << 80) | 1))
+
+
+def _internal() -> list[str]:
+    return [PRIVATE, *METADATA, "2001:db8::5%eth0", _sixtofour(PRIVATE)]
+
+
+def test_candidates_report_cannot_aim_panel_at_internal_or_foreign_hosts():
+    """ips и порты SSH шлет сама нода: панель стучится только на публичные адреса, не больше
+    open_ports._MAX_IPS, сначала подтвержденные, и не больше трех портов SSH."""
+    public = [f"203.0.113.{i}" for i in range(21, 27)]
+    ports = ["²", "٣", 0, -1, 70000, True, "22x", 2221, "2222", 2223, 2224]
+    rep = {"ips": [*_internal(), *public], "extras": {"changes": {"ssh": {"ports": ports, "banner": SSH_NODE}}}}
+    s = Server(name="web-b", last_report=rep, external_ip="203.0.113.26", external_ip_ok=True)
+    got = liveness.candidates(s)
+    hosts = {ip for ip, _p, _c in got}
+    assert hosts <= {"203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.26"}
+    assert "203.0.113.26" in hosts  # подтвержденный панелью - первым
+    assert {p for _ip, p, _c in got} <= {2221, 2222, 2223}
+    assert len(got) <= liveness._MAX
+
+
+def test_candidates_skip_internal_addresses_from_stored_scan():
+    v4_meta = next(ip for ip in METADATA if ":" not in ip)
+    exp = {"ports": [{"ip": PRIVATE, "port": 22, "state": "open"},
+                     {"ip": v4_meta, "port": 80, "state": "open"},
+                     {"ip": "203.0.113.10", "port": "x", "state": "open"},
+                     {"ip": "203.0.113.10", "port": 443, "state": "open"}]}
+    s = Server(name="web-c", last_report={}, exposure=exp,
+               liveness_base={"where": f"{PRIVATE}:22", "state": "alive", "v": liveness.BASE_V})
+    assert liveness.candidates(s) == [("203.0.113.10", 443, False)]
+
+
+def test_is_public_excludes_metadata_scoped_and_embedded_private():
+    for ip in _internal():
+        assert not open_ports.is_public(ip), ip
+    # служебные сети IANA, которых нет в _NOT_PUBLIC (общий NAT, тестовые, протокольные): их не
+    # пускает is_global. Начало каждой /15 - так их видно, не выписывая адресов
+    extra = 0
+    for n in range(0, 2**32, 2**17):
+        a = ipaddress.IPv4Address(n + 1)
+        if a.is_global or any(a in net for net in (*open_ports._NOT_PUBLIC, *open_ports._DOC) if net.version == 4):
+            continue
+        extra += 1
+        assert not open_ports.is_public(str(a)), a
+    assert extra
+    for ip in ("203.0.113.10", "198.51.100.5", "2001:db8::1"):
+        assert open_ports.is_public(ip), ip
