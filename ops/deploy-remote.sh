@@ -113,11 +113,26 @@ db_changed() {
     [ -n "$want" ] && [ -n "$have" ] && [ "$want" != "$have" ]
 }
 
+# The services stop only once the db image is here: a pull that fails (a wrong digest, no
+# registry) must not leave the panel without backend and scheduler, and the download must not
+# add to the downtime. A deploy without registry access has the image locally already.
+# `image inspect` of a missing image exits 0 with empty output on some docker versions.
+db_image_ready() {
+    img=$(dc config --images db 2>/dev/null | head -n 1)
+    [ -n "$img" ] && [ -n "$(docker image inspect -f '{{.Id}}' "$img" 2>/dev/null)" ] && return 0
+    dc pull db > "$RD/$KIND-pull.log" 2>&1
+}
+
 # A pipe to tail hides compose's exit status on POSIX sh. Keep the useful last lines,
 # but an old healthy backend must not turn a failed frontend recreation into success.
 up() {
     refresh_proxy_peers || return 1
     if db_changed; then
+        if ! db_image_ready; then
+            tail -3 "$RD/$KIND-pull.log" 2>/dev/null
+            note "the db image is neither local nor pulled (see $KIND-pull.log) - the services were not stopped"
+            return 1
+        fi
         note "the db definition changed, compose recreates it: stopping $SERVICES first"
         dc stop $SERVICES > "$RD/$KIND-stop.log" 2>&1 || note "stop failed (see $KIND-stop.log), compose recreates them anyway"
     fi
