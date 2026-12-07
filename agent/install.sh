@@ -52,7 +52,7 @@ set -eu
 # --ca-file <path>: the root that signed the panel's certificate (see the trust step below)
 # --proxy <url>: proxy to the panel for this installer and the agent (see the header)
 # --insecure-http: allow a panel at http:// (see the header)
-URL=""; TOKEN=""; INSTANCE=""; WANT_DOCKER=0; NO_AUTO=0; UNINSTALL=0; CA_FILE=""; WANT_CA=0; INSECURE_HTTP=0
+URL=""; TOKEN=""; INSTANCE=""; EMPTY_ARG=0; WANT_DOCKER=0; NO_AUTO=0; UNINSTALL=0; CA_FILE=""; WANT_CA=0; INSECURE_HTTP=0
 # KERVAX_PROXY in the environment is the same as --proxy: the panel's install command passes it so
 PROXY="${KERVAX_PROXY:-}"; WANT_PROXY=0
 # KERVAX_CONNECT (or --connect): the panel's address inside the GRE tunnel, see the header
@@ -73,6 +73,7 @@ for a in "$@"; do
     --no-auto) NO_AUTO=1 ;;
     --uninstall) UNINSTALL=1 ;;
     *)
+      [ -n "$a" ] || EMPTY_ARG=1
       if [ -z "$URL" ]; then URL="$a"
       elif [ -z "$TOKEN" ]; then TOKEN="$a"
       elif [ -z "$INSTANCE" ]; then INSTANCE="$a"
@@ -92,6 +93,12 @@ unset KERVAX_TOKEN
 # checked before anything is done. With --uninstall the first positional argument is the instance,
 # not a url. A case pattern and not grep: grep checks line by line, and a name with a line break
 # passed it on its first line.
+# --uninstall '' (an empty name was passed, e.g. from an unset variable) is not --uninstall without
+# arguments: that one removes the whole agent, so an empty name is refused.
+if [ "$UNINSTALL" = 1 ] && [ "$EMPTY_ARG" = 1 ]; then
+  echo "Instance name is empty. To remove the whole agent run --uninstall without arguments." >&2
+  exit 1
+fi
 if [ "$UNINSTALL" = 1 ] && [ -z "$INSTANCE" ] && [ -n "$URL" ]; then INSTANCE="$URL"; fi
 case "$INSTANCE" in
   *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*)

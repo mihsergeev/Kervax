@@ -8,6 +8,7 @@
 """
 import os
 import re
+import shutil
 import subprocess
 from fnmatch import fnmatch
 from pathlib import Path
@@ -180,3 +181,34 @@ def test_valid_instance_name_reaches_the_root_check(tmp_path, name):
     for args in (["--uninstall", "panel_2-b"], ["--uninstall"], ["https://panel.example", "tok", "panel_2-b"]):
         r = subprocess.run(["sh", str(AGENT / name), *args], capture_output=True, text=True, timeout=30, env=env)
         assert r.returncode == 1 and ("Root required" in r.stderr or "Нужен root" in r.stderr), (args, r.stderr)
+
+
+SHELLS = (["dash"], ["bash", "--posix"], ["bash"], ["busybox", "sh"])
+
+
+def _run(tmp_path, shell, name, args):
+    if not shutil.which(shell[0]):
+        pytest.skip(f"{shell[0]} не установлен")
+    (tmp_path / "id").write_text("#!/bin/sh\necho 1000\n")
+    (tmp_path / "id").chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+    env.pop("KERVAX_TOKEN", None)
+    return subprocess.run([*shell, str(AGENT / name), *args], capture_output=True, text=True, timeout=30, env=env)
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: "-".join(s))
+@pytest.mark.parametrize("name", INSTALLERS)
+def test_empty_instance_name_is_not_a_full_uninstall(tmp_path, shell, name):
+    # --uninstall '' (пустая переменная в команде) снимал агента целиком, как --uninstall без
+    # аргументов. Пустое имя - отказ; без аргумента - по-прежнему полное снятие (до проверки root)
+    for args in (["--uninstall", ""], ["", "--uninstall"], ["--uninstall", "", "panel2"]):
+        r = _run(tmp_path, shell, name, args)
+        assert r.returncode == 1 and ("Instance name is empty" in r.stderr or "Имя инстанса пустое" in r.stderr), \
+            (args, r.stderr)
+    for args in (["--uninstall"], ["--uninstall", "panel2"]):
+        r = _run(tmp_path, shell, name, args)
+        assert r.returncode == 1 and ("Root required" in r.stderr or "Нужен root" in r.stderr), (args, r.stderr)
+    for args in (["--uninstall", "*"], ["--uninstall", "a\nb"]):
+        r = _run(tmp_path, shell, name, args)
+        assert r.returncode == 1 and ("Instance name may contain" in r.stderr or "Имя инстанса —" in r.stderr), \
+            (args, r.stderr)

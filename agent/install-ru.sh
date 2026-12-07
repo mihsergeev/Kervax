@@ -51,7 +51,7 @@ set -eu
 # --ca-file <путь>: корень, которым подписан сертификат панели (см. шаг доверия ниже)
 # --proxy <url>: прокси до панели для установщика и агента (см. шапку)
 # --insecure-http: разрешить панель по http:// (см. шапку)
-URL=""; TOKEN=""; INSTANCE=""; WANT_DOCKER=0; NO_AUTO=0; UNINSTALL=0; CA_FILE=""; WANT_CA=0; INSECURE_HTTP=0
+URL=""; TOKEN=""; INSTANCE=""; EMPTY_ARG=0; WANT_DOCKER=0; NO_AUTO=0; UNINSTALL=0; CA_FILE=""; WANT_CA=0; INSECURE_HTTP=0
 # KERVAX_PROXY в окружении - то же, что --proxy: так его передает команда установки из панели
 PROXY="${KERVAX_PROXY:-}"; WANT_PROXY=0
 # KERVAX_CONNECT (или --connect): адрес панели внутри GRE-туннеля, см. шапку
@@ -72,6 +72,7 @@ for a in "$@"; do
     --no-auto) NO_AUTO=1 ;;
     --uninstall) UNINSTALL=1 ;;
     *)
+      [ -n "$a" ] || EMPTY_ARG=1
       if [ -z "$URL" ]; then URL="$a"
       elif [ -z "$TOKEN" ]; then TOKEN="$a"
       elif [ -z "$INSTANCE" ]; then INSTANCE="$a"
@@ -90,6 +91,12 @@ unset KERVAX_TOKEN
 # Имя инстанса уходит в имена файлов, юнитов и шаблоны rm, в том числе при --uninstall: проверяем
 # его раньше всего. У --uninstall первый позиционный аргумент - это инстанс, а не url. Шаблон case,
 # а не grep: grep проверяет построчно, и имя с переводом строки проходило по первой строке.
+# --uninstall '' (имя передано пустым, например из незаданной переменной) - не --uninstall без
+# аргументов: тот снимает агента целиком, поэтому пустое имя - отказ.
+if [ "$UNINSTALL" = 1 ] && [ "$EMPTY_ARG" = 1 ]; then
+  echo "Имя инстанса пустое. Чтобы снять агента целиком, запустите --uninstall без аргументов." >&2
+  exit 1
+fi
 if [ "$UNINSTALL" = 1 ] && [ -z "$INSTANCE" ] && [ -n "$URL" ]; then INSTANCE="$URL"; fi
 case "$INSTANCE" in
   *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*)
