@@ -6758,8 +6758,8 @@ function ServerChartModal({
   useEffect(() => {
     setMetrics(null)
     let alive = true // ответ за прошлый период или зум не перетирает выбранный
-    const run = () =>
-      serverMetrics(server.id, hours, zoom ?? undefined).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+    const run = (signal: AbortSignal) =>
+      serverMetrics(server.id, hours, zoom ?? undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
     // на зуме не автообновляем — фиксированное окно; неделя и больше - раз в минуту (poll.ts)
     const stop = startTicker(run, zoom ? null : metricsEvery(hours, 15000), browserEnv())
     return () => {
@@ -6930,7 +6930,8 @@ function ServerDetail({
     setMetrics(null)
     // поздний ответ за прошлый период не должен лечь на выбранный ("90д", потом сразу "1ч")
     let alive = true
-    const run = () => serverMetrics(s.id, hours).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+    const run = (signal: AbortSignal) =>
+      serverMetrics(s.id, hours, undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
     // без наложения и паузой в фоне; неделя и больше - раз в минуту (poll.ts)
     const stop = startTicker(run, metricsEvery(hours, 12000), browserEnv())
     return () => {

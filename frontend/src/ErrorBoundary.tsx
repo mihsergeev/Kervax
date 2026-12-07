@@ -9,7 +9,8 @@ import { useEscape } from './useEscape'
 // Вкладку от прошлой версии панели (после выкладки) перезагружает сама, один раз на сборку.
 // onClose - граница вокруг окон: поломка показывается окном поверх страницы, его можно закрыть.
 // Без onReport (корневая граница в main.tsx, окна "Сообщить о проблеме" там нет) - только перезагрузка.
-type Props = { children: ReactNode; resetKey: string; onReport?: () => void; onClose?: () => void }
+// root - корневая граница: другого раздела, куда перейти, у нее нет, текст свой.
+type Props = { children: ReactNode; resetKey: string; onReport?: () => void; onClose?: () => void; root?: boolean }
 type State = { error: Error | null; key: string }
 
 export class ErrorBoundary extends Component<Props, State> {
@@ -38,8 +39,8 @@ export class ErrorBoundary extends Component<Props, State> {
   render(): ReactNode {
     const { error } = this.state
     if (!error) return this.props.children
-    const { onReport, onClose } = this.props
-    if (!onClose) return <Crashed error={error} onReport={onReport} />
+    const { onReport, onClose, root } = this.props
+    if (!onClose) return <Crashed error={error} onReport={onReport} root={root} />
     return (
       <div className="modal-backdrop">
         <Crashed error={error} onReport={onReport} onClose={onClose} />
@@ -48,14 +49,16 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 }
 
-function Crashed({ error, onReport, onClose }: { error: Error; onReport?: () => void; onClose?: () => void }) {
+function Crashed({ error, onReport, onClose, root }: { error: Error; onReport?: () => void; onClose?: () => void; root?: boolean }) {
   const { t } = useI18n()
   useEscape(() => onClose?.(), !!onClose)
   return (
     <div className="card pe-crash" role={onClose ? 'dialog' : undefined} aria-modal={onClose ? true : undefined}>
-      <h3>{t('Этот экран сломался')}</h3>
+      <h3>{root ? t('Панель не смогла отрисоваться') : t('Этот экран сломался')}</h3>
       <p className="muted small">
-        {t('Ошибка уже записана в журнал ошибок панели. Можно перейти в другой раздел, перезагрузить страницу или добавить пару слов о том, что делали.')}
+        {root
+          ? t('Ошибка уже записана в журнал ошибок панели. Перезагрузите страницу. Если ошибка повторится, сообщите администратору панели.')
+          : t('Ошибка уже записана в журнал ошибок панели. Можно перейти в другой раздел, перезагрузить страницу или добавить пару слов о том, что делали.')}
       </p>
       <pre className="pe-pre">{`${error.name}: ${error.message}`}</pre>
       <div className="pe-acts">

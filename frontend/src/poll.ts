@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef } from 'react'
 // - пока прошлый запрос в пути, следующий тик пропускается (медленный ответ не копит очередь);
 // - запросы нумеруются, ответ старше уже примененного отбрасывается (ручное обновление после
 //   действия и тик таймера разошлись по времени - на экране остается свежий);
-// - вкладка в фоне не опрашивает, вернулась - сразу обновляется.
+// - вкладка в фоне не опрашивает, вернулась - сразу обновляется;
+// - зависший запрос обрывается по сроку и опрос не останавливает.
 // Чистая логика без React и DOM: среду (таймер, видимость) подставляет вызывающий, тест - свою.
 
 export type PollEnv = {
@@ -30,14 +31,50 @@ export function browserEnv(): PollEnv {
   }
 }
 
+// Срок запроса опроса: 2.5 интервала, не меньше 30 с. Зависший запрос (уснул ноутбук, сменилась сеть,
+// мертвое соединение) обрывается и не держит опрос: следующий тик идет как обычно
+export const pollTimeout = (interval: number): number => Math.max(30_000, 2.5 * interval)
+
+type Attempt = { done: Promise<void>; abort: () => void }
+
+// Один запуск с отменой. done завершается, когда run ответил, вышел срок или запуск отменили, даже если
+// сам run так и не ответит. Срок обрывает запрос с TimeoutError (api.ts покажет "нет связи с панелью"),
+// отмена при уходе со страницы - с AbortError, молча. timeout null - без срока
+function attempt(run: (signal: AbortSignal) => Promise<unknown>, timeout: number | null): Attempt {
+  const ac = new AbortController()
+  const timer = timeout == null ? undefined : setTimeout(() => ac.abort(new DOMException('Request timed out', 'TimeoutError')), timeout)
+  const done = new Promise<void>((resolve) => {
+    const end = () => {
+      clearTimeout(timer)
+      ac.signal.removeEventListener('abort', end)
+      resolve()
+    }
+    ac.signal.addEventListener('abort', end)
+    let started: Promise<unknown>
+    try {
+      started = run(ac.signal)
+    } catch (e) {
+      started = Promise.reject(e)
+    }
+    started.then(end, end)
+  })
+  return { done, abort: () => ac.abort(new DOMException('Stopped', 'AbortError')) }
+}
+
 export type Latest = { run: () => Promise<void>; busy: () => boolean; stop: () => void }
 
-// Последний ответ: применяется только ответ запроса новее уже примененного, после stop - никакой
-export function latest<T>(read: () => Promise<T>, apply: (value: T) => void, fail: (error: unknown) => void): Latest {
+// Последний ответ: применяется только ответ запроса новее уже примененного, после stop - никакой.
+// Запрос старше timeout обрывается и больше не считается "в пути"
+export function latest<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  apply: (value: T) => void,
+  fail: (error: unknown) => void,
+  timeout: number | null = 30_000,
+): Latest {
   let seq = 0
   let applied = 0
-  let inflight = 0
   let stopped = false
+  const live = new Set<Attempt>()
   const fresh = (id: number) => {
     if (stopped || id <= applied) return false
     applied = id
@@ -47,58 +84,72 @@ export function latest<T>(read: () => Promise<T>, apply: (value: T) => void, fai
     run: () => {
       if (stopped) return Promise.resolve()
       const id = ++seq
-      inflight++
-      return read()
-        .then(
-          (value) => {
-            if (fresh(id)) apply(value)
-          },
-          (error: unknown) => {
-            if (fresh(id)) fail(error)
-          },
-        )
-        .finally(() => {
-          inflight--
-        })
+      const a = attempt(
+        (signal) =>
+          read(signal).then(
+            (value) => {
+              if (fresh(id)) apply(value)
+            },
+            (error: unknown) => {
+              if (fresh(id)) fail(error)
+            },
+          ),
+        timeout,
+      )
+      live.add(a)
+      return a.done.finally(() => {
+        live.delete(a)
+      })
     },
-    busy: () => inflight > 0,
+    busy: () => live.size > 0,
     stop: () => {
       stopped = true
+      for (const a of live) a.abort()
+      live.clear()
     },
   }
 }
 
 // Таймер: первый запуск сразу (данные нужны и в фоновой вкладке), дальше раз в interval.
-// interval null - только первый запуск. skip - внешняя пауза (тащат строку, идет сохранение),
-// busy - запрос в пути, запущенный не таймером (ручное обновление).
+// interval null - только первый запуск, без срока. skip - внешняя пауза (тащат строку, идет
+// сохранение), busy - запрос в пути, запущенный не таймером (ручное обновление). run получает
+// сигнал: срок (по умолчанию pollTimeout) или остановка обрывают запрос, и опрос идет дальше.
+// Вернулись во вкладку - запрос сразу, и интервал отсчитывается от него, без второго следом
 export function startTicker(
-  run: () => Promise<unknown>,
+  run: (signal: AbortSignal) => Promise<unknown>,
   interval: number | null,
   env: PollEnv,
-  opts: { skip?: () => boolean; busy?: () => boolean } = {},
+  opts: { skip?: () => boolean; busy?: () => boolean; timeout?: number | null } = {},
 ): () => void {
+  const timeout = opts.timeout !== undefined ? opts.timeout : interval == null ? null : pollTimeout(interval)
   let stopped = false
-  let pending = false
+  let current: Attempt | null = null
   const go = () => {
-    pending = true
-    run()
-      .catch(() => undefined)
-      .finally(() => {
-        pending = false
-      })
+    const a = attempt(run, timeout)
+    current = a
+    void a.done.then(() => {
+      if (current === a) current = null
+    })
   }
-  const tick = () => {
-    if (stopped || pending || env.hidden() || opts.skip?.() || opts.busy?.()) return
-    go()
-  }
+  const ready = () => !stopped && !current && !env.hidden() && !opts.skip?.() && !opts.busy?.()
   go()
   if (interval == null) return () => {
     stopped = true
+    current?.abort()
   }
-  const offTimer = env.every(tick, interval)
-  const offVisible = env.onVisible(tick)
+  const tick = () => {
+    if (ready()) go()
+  }
+  let offTimer = env.every(tick, interval)
+  const offVisible = env.onVisible(() => {
+    if (!ready()) return
+    go()
+    offTimer()
+    offTimer = env.every(tick, interval)
+  })
   return () => {
     stopped = true
+    current?.abort()
     offTimer()
     offVisible()
   }
@@ -111,7 +162,7 @@ export const metricsEvery = (hours: number, base: number): number => (hours >= 1
 // сразу, даже если запрос таймера в пути, а старый ответ потом не ляжет поверх нового.
 // read меняется - опрос начинается заново; apply, fail и skip берутся последние.
 export function usePoll<T>(
-  read: () => Promise<T>,
+  read: (signal: AbortSignal) => Promise<T>,
   apply: (value: T) => void,
   fail: (error: unknown) => void,
   interval: number | null,
@@ -123,9 +174,12 @@ export function usePoll<T>(
   })
   const current = useRef<Latest | null>(null)
   useEffect(() => {
-    const l = latest(read, (v) => cb.current.apply(v), (e) => cb.current.fail(e))
+    const l = latest(read, (v) => cb.current.apply(v), (e) => cb.current.fail(e), interval == null ? null : pollTimeout(interval))
     current.current = l
-    const stop = startTicker(l.run, interval, browserEnv(), { busy: l.busy, skip: () => !!cb.current.skip?.() })
+    // срок держит сам latest: и у запросов таймера, и у ручных
+    const stop = startTicker(() => l.run(), interval, browserEnv(), {
+      busy: l.busy, skip: () => !!cb.current.skip?.(), timeout: null,
+    })
     return () => {
       stop()
       l.stop()

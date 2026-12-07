@@ -22,7 +22,7 @@ import { useAuth } from './auth'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { useI18n } from './i18n'
 import { isAbort, usePoll, waitCommand } from './poll'
-import { useEscape } from './useEscape'
+import { useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
 import { DOCKRISK_MUTE, NOBOOT_MUTE, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
@@ -318,6 +318,7 @@ function upgradeText(st: UpStep, p: ProxyOld, codes: boolean, t: (k: string, p?:
 function ProxyOldWarning({ server: s, items, canAct, onChanged }: { server: Server; items: ProxyOld[]; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const live = items.filter((p) => !p.muted)
   const muted = items.filter((p) => p.muted)
   const toggle = (key: string, on: boolean) => {
@@ -457,6 +458,7 @@ function StartCapsNote({ items }: { items: DockerRiskStart[] }) {
 function DindNote({ server: s, canAct, onChanged }: { server: Server; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const items = (s.docker_risk ?? []).filter((x) => x.note && !x.muted)
   const facts = (d: DindInfo) => [
     d.run ? t('сейчас контейнеров внутри: {n}', { n: d.run }) : d.ran ? t('внутри запускались контейнеры') : '',
@@ -509,6 +511,7 @@ function DindNote({ server: s, canAct, onChanged }: { server: Server; canAct: bo
 function RiskWarning({ server: s, canAct, onChanged }: { server: Server; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const items = s.docker_risk ?? []
   const pending = s.docker_risk_pending ?? []
   const live = items.filter((x) => !x.muted && !x.note)
@@ -595,6 +598,7 @@ function RiskWarning({ server: s, canAct, onChanged }: { server: Server; canAct:
 function NoBootWarning({ server: s, canAct, onChanged }: { server: Server; canAct: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState('')
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const items = s.noboot?.docker ?? []
   const live = items.filter((x) => !x.muted)
   const muted = items.filter((x) => x.muted)
@@ -702,6 +706,7 @@ function ContainerRow({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState<string | null>(null)
+  useEscapeHold(!!busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const act = async (action: 'restart' | 'stop' | 'start') => {
     const label = { restart: t('перезапустить'), stop: t('остановить'), start: t('запустить') }[action]

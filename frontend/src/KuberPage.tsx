@@ -33,7 +33,7 @@ import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { KUBE_NAME_RE } from './shell'
 import { useI18n } from './i18n'
 import { isAbort, usePoll, waitCommand } from './poll'
-import { useEscape } from './useEscape'
+import { useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
 import { kindLabel, KUBE_WORK_KINDS, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
@@ -415,6 +415,7 @@ function KubeMuteBar({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
+  useEscapeHold(busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const now = Date.now()
   const perm = new Set(s.alert_mutes ?? [])
@@ -632,6 +633,7 @@ function WorkloadRow({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
+  useEscapeHold(busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const kind = w.kind.toLowerCase() as 'deployment' | 'statefulset' | 'daemonset'
   const restart = async () => {
@@ -694,6 +696,7 @@ function PodRow({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
+  useEscapeHold(busy) // действие в пути: Esc не закрывает карточку до итога
   const [err, setErr] = useState<string | null>(null)
   const done = podFinished(p)
   const act = async () => {
@@ -823,7 +826,6 @@ function KubeHostModal({
   onAddNode: (n: KubeNodeRef) => void // завести ноду кластера в панели (форма добавления сервера)
 }) {
   const { t } = useI18n()
-  useEscape(onClose)
   // логи - тоже команда агенту (POST): учетке только для просмотра - если админ разрешил галкой
   const { canLogs, isViewer } = useAuth()
   const [logsPod, setLogsPod] = useState<KubePod | null>(null)
@@ -927,6 +929,13 @@ function KubeHostModal({
   const [expBusy, setExpBusy] = useState<string | null>(null)
   const [expErr, setExpErr] = useState<{ key: string; msg: string } | null>(null)
   const [expCopied, setExpCopied] = useState('')
+  // Esc сперва закрывает открытый выбор заглушки, пока идет действие - молчит, потом закрывает карточку
+  useEscape(() => {
+    if (jobBusy || nodeBusy || expBusy) return
+    if (muteOpen) return setMuteOpen(false)
+    if (jobMuting) return setJobMuting(false)
+    onClose()
+  })
   // отметку ставит любой, кроме наблюдателя: доступ панели к kube-api для нее не нужен
   const canMark = !isViewer
   // лог упавшего Job - то же чтение логов пода: нужен доступ панели к kube-api

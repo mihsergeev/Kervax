@@ -65,6 +65,9 @@ def test_escape_closes_only_top_window(result):
     # одна отрисовка: эффект вложенного окна раньше родительского, а верхнее - все равно оно
     assert e["sameRender"] == ["kid"]
     assert e["empty"] == []
+    # часть карточки держит Esc (выбор заглушки, недописанный порог, действие в пути)
+    assert e["held"] == ["part"] and e["released"] == ["host"]
+    assert e["overHold"] == ["logs"]
 
 
 NESTED = [
@@ -119,12 +122,46 @@ def test_every_backdrop_window_listens_escape():
     ("BulkModal.tsx", "BulkModal"),
     ("ImportModal.tsx", "ImportModal"),
     ("AutobanSection.tsx", "AutobanSettingsModal"),
+    ("AdoptSitesModal.tsx", "AdoptSitesModal"),
 ])
 def test_dialog_with_input_asks_before_close(name, comp):
     body = components(name)[comp]
     assert "useEscape(close)" in body
     assert "window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))" in body
     assert "onClick={onClose}" not in body
+
+
+# Карточки не теряют ввод и итог действия: пока открыт выбор заглушки, недописан порог или идет
+# действие, Esc достается этой части карточки, а не самой карточке
+HOLDS = [
+    ("ServicesPage.tsx", "QueueList", "useEscapeHold(picking !== null || mBusy"),
+    ("ServicesPage.tsx", "QueueList", "useEscapeHold(Object.keys(drafts).length > 0, blurField)"),
+    ("ServicesPage.tsx", "WorkerList", "useEscapeHold(picking !== null || mBusy"),
+    ("ServicesPage.tsx", "CronList", "useEscapeHold(picking !== null || mBusy"),
+    ("ServicesPage.tsx", "LogErrList", "useEscapeHold(picking !== null || mBusy"),
+    ("ServicesPage.tsx", "FpmList", "useEscapeHold(picking !== null || mBusy"),
+    ("ServicesPage.tsx", "ServerServicesModal", "return blurField()"),
+    ("DockerPage.tsx", "ContainerRow", "useEscapeHold(!!busy)"),
+    ("DockerPage.tsx", "ProxyOldWarning", "useEscapeHold(!!busy)"),
+    ("DockerPage.tsx", "DindNote", "useEscapeHold(!!busy)"),
+    ("DockerPage.tsx", "RiskWarning", "useEscapeHold(!!busy)"),
+    ("DockerPage.tsx", "NoBootWarning", "useEscapeHold(!!busy)"),
+    ("KuberPage.tsx", "KubeMuteBar", "useEscapeHold(busy)"),
+    ("KuberPage.tsx", "WorkloadRow", "useEscapeHold(busy)"),
+    ("KuberPage.tsx", "PodRow", "useEscapeHold(busy)"),
+    ("KuberPage.tsx", "KubeHostModal", "if (muteOpen) return setMuteOpen(false)"),
+    ("KuberPage.tsx", "KubeHostModal", "if (jobBusy || nodeBusy || expBusy) return"),
+]
+
+
+@pytest.mark.parametrize(("name", "comp", "code"), HOLDS)
+def test_card_part_holds_escape(name, comp, code):
+    assert code in components(name)[comp]
+
+
+def test_adopt_sites_waits_for_result():
+    body = components("AdoptSitesModal.tsx")["AdoptSitesModal"]
+    assert "if (busy) return" in body
 
 
 # --- App: Ctrl+K и границы ошибок
@@ -147,7 +184,12 @@ def test_windows_and_page_are_inside_error_boundaries():
     inside = re.findall(r"\{modal === '(\w+)' &&", app[start:end])
     assert windows and inside == windows
     main = src("main.tsx")
-    assert re.search(r"<ErrorBoundary[^>]*>\s*<App />\s*</ErrorBoundary>", main)
+    assert re.search(r'<ErrorBoundary resetKey="" root>\s*<App />\s*</ErrorBoundary>', main)
+    # упало само окно "Сообщить о проблеме": кнопки, ведущей в него же, нет
+    assert "onReport={modal === 'problem' ? undefined : () => setModal('problem')}" in app
+    # у корневой границы свой текст: другого раздела, куда перейти, нет
+    boundary = src("ErrorBoundary.tsx")
+    assert "root ? t('Панель не смогла отрисоваться')" in boundary
 
 
 # --- опрос
@@ -160,6 +202,8 @@ def test_poll_does_not_overlap_and_sleeps_in_background(result):
     assert p["afterReply"] == 2
     assert p["hidden"] == 2  # вкладка в фоне
     assert p["shown"] == 3  # вернулась - сразу обновилась
+    assert p["armedShown"] == 2  # и интервал отсчитывается от этого запроса
+    assert p["armedBusy"] == 2 and p["readsBusy"] == 3  # запрос в пути: ни нового, ни перезапуска
     assert p["parallel"] == 4  # ручное обновление не ждет таймер
     assert p["order"] == ["a", "b", "new"]  # старый ответ таймера после ручного отброшен
     assert p["applied"] == ["a", "b", "new", "newer"]
@@ -168,6 +212,28 @@ def test_poll_does_not_overlap_and_sleeps_in_background(result):
     assert p["beforeStop"] == 7 and p["afterStop"] == 7
     assert p["subs"] == [0, 0]
     assert p["once"] == 1 and p["onceSubs"] == [0, 0]
+
+
+def test_hung_request_does_not_stop_polling(result):
+    h = result["hang"]
+    assert h["stuck"] == 1  # пока срок не вышел, тики и возврат во вкладку ждут
+    assert h["resumed"] == 2 and h["resumedVisible"] == 3
+    assert h["page"] == ["TimeoutError", "TimeoutError", "live"]
+    assert h["pageStopped"] == ["TimeoutError", "TimeoutError", "AbortError"]
+    assert h["failed"] == []
+    assert h["gStuck"] == 1 and h["gResumed"] == 2
+    assert h["home"] == ["TimeoutError", "AbortError"]
+
+
+def test_polled_requests_get_the_signal():
+    api = src("api.ts")
+    for call in ("'/api/servers', { signal }", "'/api/checks/overview', { signal }", "'/api/alerts/coverage', { signal }",
+                 "'/api/checks/local-probe-suggestions', { signal }", "metrics?${q}`, { signal }"):
+        assert call in api, call
+    home = src("HomePage.tsx")
+    assert "startTicker(fetchAll, 15000, browserEnv())" in home
+    assert "pollSites(signal)" in home and "pollServers(signal)" in home
+    assert src("ServersPage.tsx").count("signal).then((v) => { if (alive) setMetrics(v) })") == 2
 
 
 def test_metrics_week_windows_refresh_once_a_minute(result):
@@ -186,7 +252,6 @@ def test_server_list_polls_through_shared_hook(name):
 
 def test_home_and_metrics_poll_through_ticker():
     home = src("HomePage.tsx")
-    assert "startTicker(load, 15000, browserEnv())" in home
     assert "setInterval(load" not in home
     servers = src("ServersPage.tsx")
     assert servers.count("startTicker(run,") == 2

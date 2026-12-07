@@ -862,8 +862,9 @@ export default function App() {
         <LoginPage onLogin={loadMe} branding={branding} />
       )}
 
-      {/* окно, упавшее при отрисовке, не роняет всю страницу; другое окно снимает поломку */}
-      <ErrorBoundary resetKey={modal ?? ''} onReport={() => setModal('problem')} onClose={() => setModal(null)}>
+      {/* окно, упавшее при отрисовке, не роняет всю страницу; другое окно снимает поломку. Упало само
+          окно "Сообщить о проблеме" - кнопки, ведущей в него же, нет */}
+      <ErrorBoundary resetKey={modal ?? ''} onReport={modal === 'problem' ? undefined : () => setModal('problem')} onClose={() => setModal(null)}>
       {modal === 'ui' && (
         <UiSettingsModal
           onClose={() => {

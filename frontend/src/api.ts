@@ -1050,8 +1050,8 @@ export function checkToForm(c: Check): CheckForm {
   }
 }
 
-export function checksOverview(): Promise<ChecksOverview> {
-  return api<ChecksOverview>('/api/checks/overview')
+export function checksOverview(signal?: AbortSignal): Promise<ChecksOverview> {
+  return api<ChecksOverview>('/api/checks/overview', { signal })
 }
 
 export function createCheck(body: CheckForm): Promise<Check> {
@@ -3422,8 +3422,9 @@ export type ServerForm = {
   alert_sustain_seconds?: number
 }
 
-export function listServers(): Promise<Server[]> {
-  return api<Server[]>('/api/servers')
+// signal - опрос (poll.ts): зависший запрос обрывается по сроку
+export function listServers(signal?: AbortSignal): Promise<Server[]> {
+  return api<Server[]>('/api/servers', { signal })
 }
 export function createServer(body: ServerForm): Promise<ServerEnroll> {
   return api<ServerEnroll>('/api/servers', { method: 'POST', body: JSON.stringify(body) })
@@ -4227,11 +4228,12 @@ export function serverMetrics(
   id: number,
   hours = 6,
   range?: { from: number; to: number }, // unix-секунды — произвольный диапазон (зум)
+  signal?: AbortSignal,
 ): Promise<ServerMetric[]> {
   const q = range
     ? `from_ts=${range.from}&to_ts=${range.to}`
     : `hours=${hours}`
-  return api<ServerMetric[]>(`/api/servers/${id}/metrics?${q}`)
+  return api<ServerMetric[]>(`/api/servers/${id}/metrics?${q}`, { signal })
 }
 
 // --- локации (прокси) ---
@@ -4280,8 +4282,8 @@ export type MuteWarning = {
   fixable: boolean
 }
 
-export function alertCoverage(): Promise<{ items: MuteWarning[] }> {
-  return api('/api/alerts/coverage')
+export function alertCoverage(signal?: AbortSignal): Promise<{ items: MuteWarning[] }> {
+  return api('/api/alerts/coverage', { signal })
 }
 
 // Дописать немые объекты в область уже включённых правил алертов.
@@ -4294,8 +4296,8 @@ export function fixAlertCoverage(
   })
 }
 
-export function localProbeSuggestions(): Promise<{ items: LocalProbeSuggestion[] }> {
-  return api('/api/checks/local-probe-suggestions')
+export function localProbeSuggestions(signal?: AbortSignal): Promise<{ items: LocalProbeSuggestion[] }> {
+  return api('/api/checks/local-probe-suggestions', { signal })
 }
 
 export function applyLocalProbe(ids: number[]): Promise<{ updated: number }> {

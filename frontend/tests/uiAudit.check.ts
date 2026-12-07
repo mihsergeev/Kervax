@@ -48,7 +48,25 @@ function escape() {
   offKid()
   offParent()
   const empty = press([parent, kid])
-  return { nested, reenabled, afterClose, inactive, taken, other, sameRender, empty }
+
+  // часть карточки (выбор заглушки, недописанное поле, действие в пути) отрисована позже карточки:
+  // пока она держит Esc, карточка не закрывается
+  const host = win('host')
+  const part = win('part')
+  const offHost = escapeOn(host.id)
+  let offPart = escapeOn(part.id)
+  const held = press([host, part])
+  offPart()
+  const released = press([host, part])
+  // окно логов, открытое из карточки позже, - выше части карточки
+  offPart = escapeOn(part.id)
+  const logs = win('logs')
+  const offLogs = escapeOn(logs.id)
+  const overHold = press([host, part, logs])
+  offLogs()
+  offPart()
+  offHost()
+  return { nested, reenabled, afterClose, inactive, taken, other, sameRender, empty, held, released, overHold }
 }
 
 // --- опрос
@@ -63,9 +81,11 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject }
 }
 const flush = () => new Promise((r) => setTimeout(r, 0))
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 function fakeEnv() {
   let hidden = false
+  let armed = 0
   const timers: (() => void)[] = []
   const visible: (() => void)[] = []
   const env: PollEnv = {
@@ -75,6 +95,7 @@ function fakeEnv() {
       return () => { visible.splice(visible.indexOf(fn), 1) }
     },
     every: (fn) => {
+      armed++
       timers.push(fn)
       return () => { timers.splice(timers.indexOf(fn), 1) }
     },
@@ -87,6 +108,7 @@ function fakeEnv() {
       if (!h) [...visible].forEach((f) => f())
     },
     subs: () => [timers.length, visible.length],
+    armed: () => armed,
   }
 }
 
@@ -125,6 +147,13 @@ async function poll() {
   const hidden = reads.length
   f.hide(false)
   const shown = reads.length
+  // запрос по возвращению во вкладку перезапустил интервал: следующий тик через полный интервал
+  const armedShown = f.armed()
+  // вернулись, пока запрос в пути: ни запроса, ни перезапуска
+  f.hide(true)
+  f.hide(false)
+  const armedBusy = f.armed()
+  const readsBusy = reads.length
   // ручное обновление после действия, пока запрос таймера в пути: старый ответ не перетирает новый
   const manual = l.run()
   const parallel = reads.length
@@ -166,11 +195,62 @@ async function poll() {
   stopOnce()
 
   return {
-    initial, whileInFlight, afterReply, hidden, shown, parallel, order,
+    initial, whileInFlight, afterReply, hidden, shown, armedShown, armedBusy, readsBusy, parallel, order,
     applied, failed, skipped, beforeStop, afterStop: reads.length, subs: f.subs(),
     once, onceSubs: g.subs(),
     metrics: [1, 6, 24, 167, 168, 720, 2160].map((h) => metricsEvery(h, 12000)),
   }
+}
+
+// --- зависший запрос: промис, который не ответит никогда (уснул ноутбук, мертвое соединение)
+async function hang() {
+  const reasons = (s: AbortSignal[]) => s.map((x) => (x.aborted ? (x.reason as DOMException).name : 'live'))
+  // опрос страницы (usePoll): срок у latest
+  const f = fakeEnv()
+  const signals: AbortSignal[] = []
+  const failed: string[] = []
+  const l = latest(
+    (signal) => {
+      signals.push(signal)
+      return new Promise<string>(() => {})
+    },
+    () => {},
+    (e) => failed.push(String(e)),
+    30,
+  )
+  const stop = startTicker(() => l.run(), 12000, f.env, { busy: l.busy, timeout: null })
+  f.tick()
+  f.tick()
+  f.hide(true)
+  f.hide(false)
+  const stuck = signals.length
+  await sleep(60)
+  f.tick()
+  const resumed = signals.length
+  // вернулись во вкладку после зависания: тоже сразу запрос
+  await sleep(60)
+  f.hide(true)
+  f.hide(false)
+  const resumedVisible = signals.length
+  const page = reasons(signals)
+  stop()
+  l.stop()
+  const pageStopped = reasons(signals)
+
+  // таймер главной и графиков (startTicker): срок у самого круга
+  const g = fakeEnv()
+  const gs: AbortSignal[] = []
+  const stopG = startTicker((signal) => {
+    gs.push(signal)
+    return new Promise(() => {})
+  }, 15000, g.env, { timeout: 30 })
+  g.tick()
+  const gStuck = gs.length
+  await sleep(60)
+  g.tick()
+  const gResumed = gs.length
+  stopG()
+  return { stuck, resumed, resumedVisible, page, pageStopped, failed, gStuck, gResumed, home: reasons(gs) }
 }
 
 // --- ожидание команды агенту
@@ -230,4 +310,4 @@ function pause() {
   }
 }
 
-console.log(JSON.stringify({ escape: escape(), poll: await poll(), wait: await wait(), pause: pause() }))
+console.log(JSON.stringify({ escape: escape(), poll: await poll(), hang: await hang(), wait: await wait(), pause: pause() }))

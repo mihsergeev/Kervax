@@ -315,7 +315,6 @@ export function AdoptSitesModal({
   onOpenCheck?: (id: number) => void
 }) {
   const { t } = useI18n()
-  useEscape(onClose)
   const [q, setQ] = useState('')
   const [group, setGroup] = useState('')
   const [onlyNew, setOnlyNew] = useState(true)
@@ -324,6 +323,15 @@ export function AdoptSitesModal({
   const [err, setErr] = useState('')
   // итог последнего добавления: пока он есть, мастер показывает его вместо списка
   const [report, setReport] = useState<Report | null>(null)
+  // Esc и "Закрыть": пока домены добавляются - ждем итога; выбранные, но не добавленные домены не
+  // сбрасываются молча (одна предвыбранная строка - не выбор человека)
+  const close = () => {
+    if (busy) return
+    const picked = sel.size > (preselected && sel.has(preselected) ? 1 : 0)
+    if (!report && picked && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    onClose()
+  }
+  useEscape(close)
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   // локальная копия «ненужных»: правим её сразу, не дожидаясь перезагрузки списка
   const [skip, setSkip] = useState<Set<string>>(() => new Set(ignored || []))
@@ -570,7 +578,7 @@ export function AdoptSitesModal({
       <div className="card modal adopt-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3>{title}</h3>
-          <button className="ghost" onClick={onClose}>{t('Закрыть')}</button>
+          <button className="ghost" onClick={close}>{t('Закрыть')}</button>
         </div>
 
         {report ? (

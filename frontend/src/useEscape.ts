@@ -49,3 +49,16 @@ export function useEscape(close: () => void, on = true): void {
     }
   }, [id, on])
 }
+
+// Часть окна, которой Esc нужен раньше самого окна: открытый выбор заглушки, недописанное поле,
+// действие в пути. Она отрисована позже окна и в стеке выше его: пока on, клавиша достается ей
+// (по умолчанию просто глотается), и карточка под ней не закрывается
+export function useEscapeHold(on: boolean, onEsc: () => void = () => {}): void {
+  useEscape(onEsc, on)
+}
+
+// Esc в поле, которое сохраняется по уходу фокуса: завершить ввод, как Enter
+export function blurField(): void {
+  const el = document.activeElement
+  if (el instanceof HTMLElement) el.blur()
+}

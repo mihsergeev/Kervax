@@ -22,7 +22,7 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <I18nProvider>
       {/* последний рубеж: шапка и все, что вне границ App, без белой страницы */}
-      <ErrorBoundary resetKey="">
+      <ErrorBoundary resetKey="" root>
         <App />
       </ErrorBoundary>
     </I18nProvider>
