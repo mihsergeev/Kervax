@@ -696,11 +696,27 @@ async def _hosts_map(user, session) -> tuple[dict[str, int], list[str]]:
     return hosts, sorted(groups)
 
 
+async def _own_domains(user, session) -> set[str] | None:
+    """Домены учетки с группами: на ее серверах и в ее мониторах. None - учетка без групп, ей
+    видно все. Список "не мониторить" общий на панель: чужие домены из него учетке с группами
+    не называем, и править их она не может."""
+    if not (user.server_groups or user.site_groups):
+        return None
+    hosts, _ = await _hosts_map(user, session)
+    servers = list(await session.scalars(scope_query(user, select(Server), Server)))
+    return set(hosts) | set(_serving_servers(servers))
+
+
+async def _ignored(user, session) -> list[str]:
+    own = await _own_domains(user, session)
+    return [d for d in sorted(await session.scalars(select(IgnoredDomain.domain))) if own is None or d in own]
+
+
 @router.get("/known-hosts", response_model=KnownHostsOut)
 async def known_hosts(user: CurrentUser, session: SessionDep) -> KnownHostsOut:
     """Домены, уже стоящие на мониторинге — «Сервисы» рисуют по ним галочки."""
     hosts, groups = await _hosts_map(user, session)
-    ignored = sorted(await session.scalars(select(IgnoredDomain.domain)))
+    ignored = await _ignored(user, session)
     return KnownHostsOut(hosts=hosts, groups=groups, ignored=ignored)
 
 
@@ -712,7 +728,7 @@ async def discovered(user: CurrentUser, session: SessionDep) -> DiscoveredOut:
 
     Ноды фильтруются группами учётки — чужую инфраструктуру не показываем."""
     hosts, groups = await _hosts_map(user, session)
-    ignored = sorted(await session.scalars(select(IgnoredDomain.domain)))
+    ignored = await _ignored(user, session)
     found: dict[str, set[str]] = {}
     for srv in await session.scalars(scope_query(user, select(Server), Server)):
         for _web, raw in probe_scope.report_sites(srv.last_report):
@@ -1074,6 +1090,9 @@ async def ignore_domains(
     же было бы издевательством."""
     names = {_norm_domain(d) for d in body.domains}
     names.discard("")
+    own = await _own_domains(user, session)
+    if own is not None:
+        names &= own
     if not names:
         return BulkResult(updated=0)
     if body.ignore:

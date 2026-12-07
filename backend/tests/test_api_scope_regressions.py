@@ -309,3 +309,33 @@ async def test_import_checks_cannot_pin_a_parent_from_another_group(client, auth
     assert r.status_code == 201, r.text
     async with factory() as session:
         assert [(c.parent_mode, c.parent_server_id) for c in await session.scalars(select(Check))] == [("server", own_id)]
+
+
+async def test_ignored_domains_stay_within_account_groups(client, auth_headers):
+    """The shared "do not monitor" list neither names nor changes another group's domains for an
+    account limited to groups; an account without groups keeps the whole list."""
+    async with client._transport.app.state.session_factory() as s:
+        s.add_all([
+            Server(name="web-a", token_hash="fake-token-a", group_name="web",
+                   last_report={"web_services": [{"sites": ["own.example"]}]}),
+            Server(name="db-b", token_hash="fake-token-b", group_name="infra",
+                   last_report={"web_services": [{"sites": ["foreign.example"]}]}),
+        ])
+        await s.commit()
+    r = await client.post("/api/checks/discovered/ignore", headers=auth_headers,
+                          json={"domains": ["foreign.example"], "ignore": True})
+    assert r.json()["updated"] == 1
+    _, web = await _user(client, auth_headers, "web-editor", server_groups=["web"], site_groups=["web"])
+    for path in ("/api/checks/discovered", "/api/checks/known-hosts"):
+        r = await client.get(path, headers=web)
+        assert r.status_code == 200 and r.json()["ignored"] == [], r.text
+    r = await client.post("/api/checks/discovered/ignore", headers=web,
+                          json={"domains": ["foreign.example"], "ignore": False})
+    assert r.json()["updated"] == 0
+    r = await client.post("/api/checks/discovered/ignore", headers=web,
+                          json={"domains": ["own.example", "elsewhere.example"], "ignore": True})
+    assert r.json()["updated"] == 1
+    r = await client.get("/api/checks/discovered", headers=web)
+    assert r.json()["ignored"] == ["own.example"]
+    r = await client.get("/api/checks/known-hosts", headers=auth_headers)
+    assert r.json()["ignored"] == ["foreign.example", "own.example"]
