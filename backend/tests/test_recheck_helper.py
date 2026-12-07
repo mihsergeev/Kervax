@@ -115,3 +115,27 @@ def test_backup_inspect_updates_only_its_read_only_report_caches(helper, tmp_pat
     assert got['inspect'] == doc
     assert json.loads((tmp_path / 'backup-config.json').read_text()) == config
     assert json.loads((tmp_path / 'report.d/custom-backups.json').read_text()) == {'items': []}
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_directory_under_a_request_name_does_not_stop_the_pass(helper, tmp_path, empty):
+    # 0.1: unlink каталога <32hex>.json в except бросал IsADirectoryError из цикла, и запросы
+    # после него оставались без ответа
+    import builtins
+    requests = tmp_path / 'requests'
+    requests.mkdir()
+    helper['REQUESTS'] = requests
+    helper['open'] = lambda name, *a, **kw: builtins.open(tmp_path / 'lock' if name == '/run/kervax-recheck.lock' else name, *a, **kw)
+    helper['collect'] = lambda req: {}
+    done = []
+    helper['receipt'] = lambda request_id, ok, snapshot: done.append((request_id, ok))
+    planted = requests / (ID + '.json')
+    planted.mkdir()
+    if not empty:
+        (planted / 'inside').write_text('x')
+    second = '1' * 32
+    (requests / (second + '.json')).write_text(payload(id=second))
+    helper['main']()
+    assert sorted(done) == [(ID, False), (second, True)]
+    assert planted.exists() is not empty
+    assert not (requests / (second + '.json')).exists()

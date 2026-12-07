@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Fresh read-only collectors for the home page. No arbitrary command, URL or
 # path crosses the agent/root boundary; this dispatcher never runs backup refresh.
+# 0.2: a directory the agent made under a request name (<32 hex>.json) failed the request check,
+# and removing it with unlink raised IsADirectoryError out of the loop: every later request of
+# the pass went unanswered and the path unit kept restarting the service. A request that cannot
+# be removed is a directory: it is removed with rmdir when empty, else left, and the pass goes on.
 set -euo pipefail
-KERVAX_SETUP_VERSION=0.1
+KERVAX_SETUP_VERSION=0.2
 KERVAX_SETUP_ALWAYS=1
 [ "$(id -u)" = 0 ] || { echo 'Root required.' >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo 'Install python3, then run recheck-setup again.' >&2; exit 1; }
@@ -157,6 +161,18 @@ def receipt(request_id, ok, snapshot):
     os.replace(tmp, path)
 
 
+def discard(path):
+    """A request is gone after its pass, whatever it is: a directory under a request name is removed
+    when empty and left otherwise, and never stops the requests after it."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+
+
 def main():
     with open('/run/kervax-recheck.lock', 'w') as lock:
         try:
@@ -180,11 +196,11 @@ def main():
             request_id = match[1]
             try:
                 req = request(path, request_id)
-                path.unlink(missing_ok=True)
+                discard(path)
                 snapshot = collect(req)
                 receipt(request_id, True, snapshot)
             except Exception:
-                path.unlink(missing_ok=True)
+                discard(path)
                 receipt(request_id, False, {})
         for path in RESULTS.iterdir():
             if NAME.fullmatch(path.name) and time.time() - path.lstat().st_mtime > 3600:
