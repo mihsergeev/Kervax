@@ -115,3 +115,70 @@ def test_backup_inspect_updates_only_its_read_only_report_caches(helper, tmp_pat
     assert got['inspect'] == doc
     assert json.loads((tmp_path / 'backup-config.json').read_text()) == config
     assert json.loads((tmp_path / 'report.d/custom-backups.json').read_text()) == {'items': []}
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_directory_under_a_request_name_does_not_stop_the_pass(helper, tmp_path, empty):
+    # 0.1: unlink каталога <32hex>.json в except бросал IsADirectoryError из цикла, и запросы
+    # после него оставались без ответа
+    import builtins
+    requests = tmp_path / 'requests'
+    requests.mkdir()
+    helper['REQUESTS'] = requests
+    helper['open'] = lambda name, *a, **kw: builtins.open(tmp_path / 'lock' if name == '/run/kervax-recheck.lock' else name, *a, **kw)
+    helper['collect'] = lambda req: {}
+    done = []
+    helper['receipt'] = lambda request_id, ok, snapshot: done.append((request_id, ok))
+    planted = requests / (ID + '.json')
+    planted.mkdir()
+    other = requests / 'other.json'   # имя не запроса - тоже каталог
+    other.mkdir()
+    keep = tmp_path / 'keep'
+    keep.mkdir()
+    (keep / 'file').write_text('kept')
+    if not empty:
+        # 0.2 оставлял непустой каталог, и PathExistsGlob крутил сервис до лимита запусков
+        (planted / 'inside').write_text('x')
+        (planted / 'link').symlink_to(keep, target_is_directory=True)
+        (other / 'inside').write_text('x')
+    second = '1' * 32
+    (requests / (second + '.json')).write_text(payload(id=second))
+    helper['main']()
+    assert sorted(done) == [(ID, False), (second, True)]
+    assert list(requests.glob('*.json')) == []
+    assert (keep / 'file').read_text() == 'kept'   # rmtree не пошел по ссылке
+
+
+def test_any_error_of_rmtree_moves_the_request_aside_and_a_day_later_it_is_gone(helper, tmp_path, monkeypatch):
+    # 0.3 ловил только OSError: RecursionError rmtree на очень глубоком дереве (Python 3.8-3.11)
+    # выходил из цикла, и запросы после него оставались без ответа; отложенное копилось
+    import builtins
+    import time
+    requests = tmp_path / 'requests'
+    requests.mkdir()
+    helper['REQUESTS'] = requests
+    helper['open'] = lambda name, *a, **kw: builtins.open(tmp_path / 'lock' if name == '/run/kervax-recheck.lock' else name, *a, **kw)
+    helper['collect'] = lambda req: {}
+    done = []
+    helper['receipt'] = lambda request_id, ok, snapshot: done.append((request_id, ok))
+
+    def deep(path):
+        raise RecursionError('maximum recursion depth exceeded')
+    deep.avoids_symlink_attacks = True
+    monkeypatch.setattr(helper['shutil'], 'rmtree', deep)
+    planted = requests / (ID + '.json')
+    planted.mkdir()
+    (planted / 'inside').write_text('x')
+    second = '1' * 32
+    (requests / (second + '.json')).write_text(payload(id=second))
+    old = requests / ('.discarded-%d-old' % (time.time() - 2 * 86400))
+    old.mkdir()
+    (old / 'inside').write_text('x')
+    helper['main']()
+    assert sorted(done) == [(ID, False), (second, True)]
+    assert list(requests.glob('*.json')) == []
+    aside = sorted(p.name for p in requests.glob('.discarded-*'))
+    assert len(aside) == 2 and old.name in aside   # rmtree все еще падает: старое остается, нового не теряем
+    monkeypatch.undo()
+    helper['main']()
+    assert sorted(p.name for p in requests.glob('.discarded-*')) == [n for n in aside if n != old.name]

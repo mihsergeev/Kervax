@@ -262,6 +262,101 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     assert list(safe_out.glob("mysqldump-all-*.sql.gz"))
 
 
+REDIS_CONT = 'elif [ -n "$CONT" ]; then docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && '
+REDIS_CP = 'docker cp "$CONT":/tmp/kervax.rdb "$F" >/dev/null && docker exec "$CONT" rm -f /tmp/kervax.rdb'
+
+
+def _redis_form(script, form):
+    """Скрипт дампа redis в виде, который создавали прежние версии: "elif" - 1.4.37..0.56, "if" -
+    1.0.0..1.4.36 (без ветки пода); оба с docker cp и прежней строкой gzip."""
+    if form == "current":
+        return
+    out = []
+    for line in script.read_text().split("\n"):
+        if line.startswith(REDIS_CONT):
+            line = REDIS_CONT + REDIS_CP
+            if form == "if":
+                line = line[2:]
+        elif line.startswith(('$GZF "$F"', 'rc=$?; [ $rc = 0 ] && [ -s "$F" ] && $GZF')):
+            line = '$GZF "$F" 2>/dev/null; F="$F.gz"'
+        elif form == "if" and line.startswith('if [ -n "$KT" ]; then KEX sh -c'):
+            continue
+        out.append(line)
+    script.write_text("\n".join(out), encoding="utf-8")
+
+
+def _redis_dump(scratch, helper, form, cat):
+    """Скрипт дампа redis контейнера db-a в виде form после refresh, запущенный с заглушкой docker;
+    cat - что отвечает docker exec cat: (stdout, код)."""
+    base = scratch / "data"
+    base.mkdir(mode=0o751)
+    result = setup_dump(helper, base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    script = scratch / "lib65/dumps.d/redis@db-a.sh"
+    _redis_form(script, form)
+    refresh = subprocess.run(["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=60)
+    assert refresh.returncode == 0, refresh.stdout + refresh.stderr
+    victim = scratch / "host-secret"
+    victim.write_text("synthetic host secret\n", encoding="utf-8")
+    victim.chmod(0o600)
+    stub = scratch / "stub"
+    stub.mkdir()
+    docker = stub / "docker"
+    docker.write_text(
+        "#!/bin/bash\n"
+        'case "$1 ${3:-}" in\n'
+        "  'exec redis-cli'|'exec rm') exit 0 ;;\n"
+        f"  'exec cat') printf '%s' {cat[0]!r}; exit {cat[1]} ;;\n"
+        "esac\n"
+        f'[ "$1" = cp ] && {{ ln -s {victim} "$3"; exit 0; }}\n'
+        "exit 0\n", encoding="utf-8")
+    docker.chmod(0o755)
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60,
+                            env={**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"})
+    dumps = list((base / "kervax-dumps/redis/db-a").glob("redis-*.rdb.gz"))
+    return script, victim, result, dumps
+
+
+@pytest.mark.parametrize("form", ["current", "elif", "if"])
+def test_container_redis_dump_does_not_follow_a_symlink_it_planted(installed, form):
+    # docker cp копирует симлинк как симлинк: контейнер ставил /tmp/kervax.rdb -> файл хоста, и
+    # gzip -f от root шел по нему и клал файл хоста в каталог дампов. refresh чинит и скрипты
+    # 1.0.0..1.4.36, где строка начиналась с "if", а не с "elif"
+    scratch, helper = installed
+    script, victim, result, dumps = _redis_dump(scratch, helper, form, ("REDIS0011-synthetic-dump", 0))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(dumps) == 1
+    import gzip
+    assert gzip.decompress(dumps[0].read_bytes()) == b"REDIS0011-synthetic-dump"
+    assert victim.read_text() == "synthetic host secret\n"
+    assert "docker cp" not in script.read_text()
+
+
+@pytest.mark.parametrize("form", ["current", "elif", "if"])
+@pytest.mark.parametrize("cat", [("", 126), ("OCI runtime exec failed: exec: cat: not found", 0)])
+def test_container_redis_dump_without_cat_is_a_failed_dump(installed, form, cat):
+    # образ без cat (distroless): docker exec cat падает, пустой или чужой файл не публикуется как дамп
+    scratch, helper = installed
+    script, _, result, dumps = _redis_dump(scratch, helper, form, cat)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "redis dump failed" in result.stderr
+    assert dumps == []
+
+
+def test_refresh_names_a_dump_script_it_could_not_change(installed):
+    scratch, helper = installed
+    base = scratch / "data"
+    base.mkdir(mode=0o751)
+    assert setup_dump(helper, base).returncode == 0
+    script = scratch / "lib65/dumps.d/redis@db-a.sh"
+    _redis_form(script, "elif")
+    script.chmod(0o720)   # группа может писать: такой скрипт refresh не трогает
+    result = subprocess.run(["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "docker cp" in script.read_text()
+    assert "redis@db-a.sh" in result.stderr and "docker cp" in result.stderr
+
+
 def test_system_directory_validator_rejects_root_without_any_filesystem_writes():
     source = (ROOT / "agent/backup-setup.sh").read_text(encoding="utf-8")
     body = "dump_sys_dir() {" + source.split("dump_sys_dir() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"

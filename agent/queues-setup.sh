@@ -75,11 +75,47 @@
 # 0.7: psql runs with HOME=/nonexistent, not /tmp: libpq reads ~/.pgpass and ~/.postgresql/* (the
 # service file, client certificates), and any local user could put them in a shared /tmp.
 #
+# 0.9: a process counted as one of the host when its root was the host's; its mount namespace was
+# not compared. A local user's own namespace (unshare -Urm) with his file bind-mounted over
+# /usr/bin/env or the client, and a process named mysqld in it, got that file run by the helper as
+# root. A process is the host's now only in the mount namespace of PID 1; its client runs without
+# entering any mount namespace, and root never runs in a mount namespace of somebody else (a host
+# service with one of its own, MariaDB under ProtectSystem, is asked as its own user: its system
+# account over the socket). The database password went in the arguments of timeout, nsenter and
+# env, seen by anybody in ps; it goes on stdin now, like the Redis one. mysql runs with
+# --local-infile=0: a server cannot ask it for a local file. The server's system user is read from
+# its /etc/passwd inside, not through /proc/PID/root.
+# 0.10: a host MariaDB under ProtectSystem/ProtectHome/PrivateTmp has a mount namespace of its own,
+# and 0.9 asked it only as its system user: MariaDB before 10.4 and a node without mysql@localhost
+# came as "auth". Root's own credentials (debian.cnf, /root/.my.cnf, root over the socket) were
+# given to any process named mysqld of the host's mount namespace, a local user's one on a socket
+# of his own included, and a server asking for the clear password got debian.cnf's. They go now
+# only to a server root may trust: the host's root, run by root or by the host's mysql (mariadb)
+# user, a binary of root's, and a socket in a place only root or that user can write in (else
+# its port, from the client of the host entered into its network namespace only). Any other
+# server is asked as its own user without them. A container's passwords are taken from its
+# config.json only for a process in the mount namespace of that container's init: a cgroup named
+# like a container's (systemd-run --user --scope) is no container.
+# 0.11: root's credentials went over TCP to 127.0.0.1 and the server's port when its socket was in
+# a place others can write in, and whoever listened there (the server bound to another address, or
+# gone) got them; root's own client asking any other server read /root/.my.cnf as well. They go
+# now only over a socket trusted_db trusts, never over TCP, and root's client asks any other server
+# without option files. nsenter enters namespaces only, and what ran from a container's
+# mount namespace stayed in the helper's cgroup: outside the container's device cgroup (a device node
+# its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
+# devices, pids and memory of v1), and nothing runs when that cannot be joined.
+# 0.13: page cache counted as used: a container with a big cache but little else under its limit was
+# skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now.
+# 0.12: the client could go into the memory cgroup of a container at its limit and get the
+# container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
+# above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
+# enter a frozen (paused) cgroup or one /proc/PID/cgroup names twice or with a control character.
+#
 # Only queue names, numbers, job class names and the first line of the last error leave the node:
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.13  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -118,6 +154,8 @@ FCACHE=${KERVAX_QUEUES_FCACHE:-/var/lib/kervax/queues-fail.cache}  # failed jobs
 
 exec 9>/run/kervax-queues.lock
 flock -n 9 || exit 0
+# the journal, whatever a call redirects: why nothing ran in a container (nsx)
+exec {NSX_ERR}>&2
 TMPD=$(mktemp -d /tmp/kervax-queues.XXXXXX) || exit 0
 trap 'rm -rf "$TMPD"' EXIT
 NOW=$(date +%s)
@@ -180,12 +218,21 @@ cid_of() { # pid -> container id from its cgroup
   sed 's#.*/##' "/proc/$1/cgroup" 2>/dev/null | sed 's/^docker-//; s/^cri-containerd-//; s/^crio-//; s/\.scope$//' \
     | grep -m1 -E '^[0-9a-f]{64}$'
 }
-spec_of() { # container id -> its OCI config.json
-  ls -d /run/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
+spec_of() { # container id, pid -> its OCI config.json
+  local f i m
+  f=$(ls -d /run/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
         /run/k0s/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
         /run/k3s/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
         /var/snap/microk8s/common/run/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
-        /run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"$1"/config.json 2>/dev/null | head -1
+        /run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"$1"/config.json 2>/dev/null | head -1)
+  [ -n "$f" ] || return 0
+  # only for a process in the mount namespace of the container's init: a cgroup is named by whoever
+  # makes it (systemd-run --user --scope --unit=docker-<id>), and the container's passwords would
+  # go to a local user's process
+  i=$(head -c 16 "${f%/*}/init.pid" 2>/dev/null | tr -cd '0-9')
+  m=$(readlink "/proc/${i:-0}/ns/mnt" 2>/dev/null) || return 0
+  [ -n "$i" ] && [ "$m" = "$(readlink "/proc/$2/ns/mnt" 2>/dev/null)" ] || return 0
+  printf '%s\n' "$f"
 }
 where_of() { # pid id spec -> "container X" | "pod ns/name" | "host"
   local p=$1 id=$2 spec=$3 ns name
@@ -204,7 +251,47 @@ where_of() { # pid id spec -> "container X" | "pod ns/name" | "host"
 # root's (it and every directory above it, none writable by anybody else). Anything else runs as
 # the process' own user, root of a container as nobody, and a container is entered with its PID
 # namespace as well.
-on_host() { [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; }
+# On the host means in the mount namespace of PID 1 with its root: the same root alone is what a
+# user's own namespace (unshare -Urm) has too, with his files mounted over the host's. A process
+# of the host is entered without -m (its files are the helper's own), and root never runs in a
+# mount namespace that is not the host's.
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+on_host() {
+  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+    && [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]
+}
+# Root's own credentials for MySQL/MariaDB (debian.cnf, /root/.my.cnf, root over the socket) go
+# only to a server root may trust: the root of the host (its mount namespace may be its own, as
+# under ProtectSystem), run by root or by the host's mysql/mariadb user, from a binary of root's,
+# and over a socket in a place nobody but root or that user can write in. Any other server is
+# asked as its own user and gets none of them: a local user's process named mysqld on a socket of
+# his own asked for the clear password and got debian.cnf's.
+HOSTROOT=$(stat -L -c %d:%i / 2>/dev/null) || HOSTROOT=""
+MYUIDS=" 0$(awk -F: '$1 == "mysql" || $1 == "mariadb" { printf " %s", $3 }' /etc/passwd 2>/dev/null) "
+mine_only() { # path uid -> 0 when it and every directory above it are root's or uid's and nobody else
+  local f=$1 m              # may write in those directories (the socket itself is anybody's to write)
+  while :; do
+    m=$(stat -c '%u %a' "$f" 2>/dev/null) || return 1
+    case "${m%% *}" in 0|"$2") ;; *) return 1 ;; esac
+    [ "$f" = "$1" ] || [ -L "$f" ] || [ $((0${m#* } & 022)) = 0 ] || return 1
+    [ "$f" = / ] && return 0
+    f=${f%/*}; f=${f:-/}
+  done
+}
+trusted_db() { # pid socket -> 0 when root's credentials may go to this server over this socket
+  local u
+  [ -n "$HOSTROOT" ] && [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$HOSTROOT" ] || return 1
+  u=$(awk '$1 == "Uid:" && $2 == $3 && $3 == $4 && $4 == $5 { print $2 }' "/proc/$1/status" 2>/dev/null)
+  [ -n "$u" ] || return 1
+  case "$MYUIDS" in *" $u "*) ;; *) return 1 ;; esac
+  roots "$(readlink "/proc/$1/exe" 2>/dev/null)" || return 1
+  # never over TCP: anybody may listen on a port of the host (the server bound to another address
+  # only, or not there at all), and the client does not know who answers
+  case "$2" in
+    /*) [ -S "$2" ] && [ ! -L "$2" ] && mine_only "$2" "$u" && mine_only "$(readlink -f "$2")" "$u" ;;
+    *) return 1 ;;
+  esac
+}
 roots() { # path -> 0 if root's and nobody else can change it
   local f m
   f=$(readlink -f "$1" 2>/dev/null) && [ -e "$f" ] || return 1
@@ -215,25 +302,109 @@ roots() { # path -> 0 if root's and nobody else can change it
     f=${f%/*}; f=${f:-/}
   done
 }
-ns_as() { # pid binary [root] -> nsenter options; with "root" a binary of the host that is root's runs as root
+ns_as() { # pid binary -> nsenter options: the process' own user (root's binary of the host for a root's process)
   local u g
   read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$1/status" 2>/dev/null) \
     && [ -n "$u" ] || return 1
   if on_host "$1"; then
-    if roots "$2"; then [ "${3:-}" = root ] && { u=0; g=0; }
-    elif [ "$u" = 0 ]; then u=65534; g=65534; fi
-    printf -- '-m -n -S %s -G %s' "$u" "$g"
+    if [ "$u" = 0 ] && ! roots "$2"; then u=65534; g=65534; fi
+    printf -- '-n -S %s -G %s' "$u" "$g"
   else
     [ "$u" = 0 ] && { u=65534; g=65534; }
     printf -- '-m -n -p -S %s -G %s' "$u" "$g"
   fi
+}
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
+# one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
+# cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
+# against that limit, and with memory.oom.group the whole container would be killed for it), and the
+# child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
+# 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
+  else
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l r=0 f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      l=$(cg_of "$p") || r=$?
+      [ "$r" != 0 ] || [ -n "$l" ] || r=1
+      case "$r" in
+        0) mapfile -t f <<< "$l" ;;
+        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 122 ;;
+        3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 123 ;;
+        *) echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 125 ;;
+      esac ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
+while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
 # A file a container names, read inside it as its user: through /proc/PID/root an absolute symlink
 # would lead root to a file of the host. The first 64 KB
 in_read() { # pid path
   local o
   # shellcheck disable=SC2086
-  o=$(ns_as "$1" /bin/cat) && timeout -k 2 5 nsenter -t "$1" $o -- cat -- "$2" 2>/dev/null | head -c 65536
+  o=$(ns_as "$1" /bin/cat) && nsx "$1" 5 "$o" cat -- "$2" 2>/dev/null | head -c 65536
 }
 spec_env() { # spec var -> value
   grep -o "\"$2=[^\"]*\"" "$1" 2>/dev/null | head -1 | sed "s/^\"$2=//; s/\"\$//"
@@ -290,7 +461,7 @@ listen_of() { # pid
 # shellcheck disable=SC2086
 rcli() {
   [ -n "$NSO" ] || return 1
-  printf '%s\n' "$PW" | timeout -k 2 "${T:-$TO}" nsenter -t "$P" $NSO -- /bin/sh -c \
+  printf '%s\n' "$PW" | nsx "$P" "${T:-$TO}" "$NSO" /bin/sh -c \
     'read -r REDISCLI_AUTH; [ -n "$REDISCLI_AUTH" ] && export REDISCLI_AUTH; c=$1; shift; exec "$c" "$@"' \
     sh "$CLI" $TGT "$@" 2>/dev/null
 }
@@ -298,7 +469,7 @@ rcli() {
 # shellcheck disable=SC2086
 rbatch() {
   [ -n "$NSO" ] || return 1
-  { printf '%s\n' "$PW"; cat; } | timeout -k 2 "$TO" nsenter -t "$P" $NSO -- /bin/sh -c \
+  { printf '%s\n' "$PW"; cat; } | nsx "$P" "$TO" "$NSO" /bin/sh -c \
     'read -r REDISCLI_AUTH; [ -n "$REDISCLI_AUTH" ] && export REDISCLI_AUTH; c=$1; shift; exec "$c" "$@"' \
     sh "$CLI" $TGT -n "$1" 2>/dev/null
 }
@@ -318,7 +489,7 @@ for P in $(pgrep -x redis-server; pgrep -x valkey-server); do
   [ -n "${SEEN[$key]:-}" ] && continue
   SEEN[$key]=1
   id=$(cid_of "$P"); spec=""
-  [ -n "$id" ] && spec=$(spec_of "$id")
+  [ -n "$id" ] && spec=$(spec_of "$id" "$P")
   w=$(where_of "$P" "$id" "$spec")
   # pid, where, target, cli, spec; the instance is "where|target"
   printf '%s\t%s\t%s\t%s\t%s\n' "$P" "$w" "$TGT" "$CLI" "$spec" >> "$TMPD/inst"
@@ -583,34 +754,60 @@ socks_of() { # pid -> "T <port>" and "U <path>" of its listening sockets
       print "T " port }' "/proc/$p/net/tcp" "/proc/$p/net/tcp6" "/proc/$p/net/unix" 2>/dev/null | sort -u
 }
 uid_of() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$1/status" 2>/dev/null; }
+own_user() { # pid -> the name of the server's system user (not root), from its own /etc/passwd read inside
+  local u
+  u=$(uid_of "$1" Uid)
+  [ -n "$u" ] && [ "$u" != 0 ] || return 0
+  in_read "$1" /etc/passwd | awk -F: -v u="$u" '$3 == u { print $1; exit }'
+}
 
 # The instance's own client inside its mount and network namespaces; M_* is the way in: client,
 # host (a socket directory or path, or an address), port, user, the container variable with the
 # password, MySQL's defaults file. psql runs as the server's own user: peer authentication on the
-# socket lets exactly that user in. The password goes in the environment, never on a command line.
+# socket lets exactly that user in. The password is never on a command line: the arguments of
+# timeout, nsenter and env are seen in ps by anybody. It goes on stdin, the first line, to a shell
+# inside that puts it in the client's environment (as REDISCLI_AUTH goes to redis-cli); mysql reads
+# its statements from the rest of stdin.
 pgrun() { # db sql
   local pw="" o
   [ -n "$M_PW" ] && pw=$(secret_of "$P" "$SPEC" "$M_PW")
   o=$(ns_as "$P" "$M_CLI") || return 1
   # shellcheck disable=SC2086
-  timeout -k 2 "$DB_TO" nsenter -t "$P" $o -- /usr/bin/env -i \
-    PATH="$IPATH" HOME=/nonexistent PGPASSWORD="$pw" PGCONNECT_TIMEOUT=5 PGAPPNAME=kervax-queues \
+  printf '%s\n' "$pw" | nsx "$P" "$DB_TO" "$o" /usr/bin/env -i \
+    PATH="$IPATH" HOME=/nonexistent PGCONNECT_TIMEOUT=5 PGAPPNAME=kervax-queues \
     PGOPTIONS="-c statement_timeout=5000 -c lock_timeout=2000 -c default_transaction_read_only=on" \
+    /bin/sh -c 'IFS= read -r PGPASSWORD; [ -n "$PGPASSWORD" ] && export PGPASSWORD; exec "$@"' sh \
     "$M_CLI" -X -A -t -q -F "$TAB" -v ON_ERROR_STOP=1 -h "$M_HOST" -p "$M_PORT" -U "$M_USER" -d "$1" -c "$2" 2>"$TMPD/dberr"
 }
 myrun() { # sql
-  local pw="" o envs=(PATH="$IPATH" HOME=/root) args=()
+  local pw="" o args=() home=/nonexistent
+  : > "$TMPD/dberr"
   [ -n "$M_PW" ] && pw=$(secret_of "$P" "$SPEC" "$M_PW")
-  [ -n "$pw" ] && envs+=(MYSQL_PWD="$pw")
+  # root's own credentials (a defaults file of root's, root over the socket): a client of root's,
+  # as root in the mount namespace of the host, and only for a server trusted_db lets have them; a
+  # defaults file goes to no other. Anything else runs as ns_as says
+  if { [ -n "$M_DEF" ] || { [ "$M_USER" = root ] && [ -z "$M_PW" ]; }; } && trusted_db "$P" "$M_HOST" \
+     && roots "$M_CLI"; then
+    o="-n -S 0 -G 0" home=/root
+  elif [ -n "$M_DEF" ]; then
+    return 1
+  else
+    o=$(ns_as "$P" "$M_CLI") || return 1
+    # root of the host for any other server (over TCP, a socket others can write in): no option
+    # files at all, root's ~/.my.cnf would give it root's password
+    case " $o " in *" -S 0 "*) args+=(--no-defaults) ;; esac
+  fi
   [ -n "$M_DEF" ] && args+=(--defaults-file="$M_DEF")  # has to be the first option
-  args+=(-N -B -r --force --connect-timeout=5)
+  # --local-infile=0: the server (or whatever listens on its socket) cannot ask the client for a file
+  args+=(-N -B -r --force --connect-timeout=5 --local-infile=0)
   [ -n "$M_USER" ] && args+=(-u "$M_USER")
   case "$M_HOST" in /*) args+=(-S "$M_HOST") ;; ?*) args+=(-h "$M_HOST" -P "$M_PORT") ;; esac
   # on stdin: with -e the client stops at the first error even with --force
-  # a client of the host that is root's runs as root (debian.cnf is root's), the rest as ns_as says
-  o=$(ns_as "$P" "$M_CLI" root) || return 1
   # shellcheck disable=SC2086
-  printf '%s %s;\n' "$MY_PRE" "$1" | timeout -k 2 "$DB_TO" nsenter -t "$P" $o -- /usr/bin/env -i "${envs[@]}" "$M_CLI" "${args[@]}" 2>"$TMPD/dberr"
+  { printf '%s\n' "$pw"; printf '%s %s;\n' "$MY_PRE" "$1"; } | nsx "$P" "$DB_TO" "$o" \
+    /usr/bin/env -i PATH="$IPATH" HOME="$home" \
+    /bin/sh -c 'IFS= read -r MYSQL_PWD; [ -n "$MYSQL_PWD" ] && export MYSQL_PWD; exec "$@"' sh \
+    "$M_CLI" "${args[@]}" 2>"$TMPD/dberr"
 }
 dbrun() { if [ "$ENG" = pg ]; then pgrun "$@"; else shift; myrun "$@"; fi; }  # db sql
 login_err() { grep -qiE 'authentication|password|access denied|pg_hba|role .* does not exist|not permitted' "$TMPD/dberr" 2>/dev/null; }
@@ -625,8 +822,7 @@ pg_login() {
     M_HOST=$HOST M_PORT=$PORT
     # the image's superuser, postgres, and the server's own system user: peer authentication maps
     # it to the role of the same name (GitLab: gitlab-psql)
-    for u in $(spec_env "$SPEC" POSTGRES_USER) postgres \
-             $(awk -F: -v u="$(uid_of "$P" Uid)" '$3 == u && $1 != "postgres" { print $1; exit }' "/proc/$P/root/etc/passwd" 2>/dev/null); do
+    for u in $(spec_env "$SPEC" POSTGRES_USER) postgres $(own_user "$P" | grep -vx postgres); do
       for d in postgres template1 $(spec_env "$SPEC" POSTGRES_DB); do
         M_USER=$u M_DB=$d
         [ "$(pgrun "$d" "select 1" | head -1)" = 1 ] && return 0
@@ -656,17 +852,23 @@ my_login() {
   M_CLI=$(cli_in "$P" /usr/bin/mysql /usr/bin/mariadb /usr/local/bin/mysql /usr/local/mysql/bin/mysql \
           /opt/bitnami/mysql/bin/mysql /opt/bitnami/mariadb/bin/mariadb /opt/bitnami/mariadb/bin/mysql) || return 1
   M_HOST=${HOST:-127.0.0.1} M_PORT=${TPORT:-3306} M_DB=-
-  for f in /etc/mysql/debian.cnf /root/.my.cnf; do
-    [ -r "/proc/$P/root$f" ] || continue
-    M_DEF=$f M_USER="" M_PW=""
-    [ "$(myrun "select 1" | tail -1)" = 1 ] && return 0
-    login_err && refused=1
-  done
-  M_DEF=""
+  # root's files of the host, read by the client of the host (ProtectHome hides /root from the
+  # server itself), only for a server root may trust and only over its socket: never over TCP
+  if [ -n "$HOST" ] && trusted_db "$P" "$HOST"; then
+    for f in /etc/mysql/debian.cnf /root/.my.cnf; do
+      [ -r "$f" ] || continue
+      M_DEF=$f M_USER="" M_PW=""
+      [ "$(myrun "select 1" | tail -1)" = 1 ] && return 0
+      login_err && refused=1
+    done
+  fi
+  M_DEF="" M_HOST=${HOST:-127.0.0.1}
+  # last the server's own system user on the socket: MariaDB 10.4+ lets mysql@localhost in by
+  # unix_socket
   for pair in root:MYSQL_ROOT_PASSWORD root:MARIADB_ROOT_PASSWORD MYSQL_USER:MYSQL_PASSWORD MARIADB_USER:MARIADB_PASSWORD \
-              MARIADB_USER:MYSQL_PASSWORD root:; do
+              MARIADB_USER:MYSQL_PASSWORD root: own:; do
     u=${pair%%:*} pv=${pair#*:}
-    case "$u" in [A-Z]*) u=$(spec_env "$SPEC" "$u") ;; esac
+    case "$u" in [A-Z]*) u=$(spec_env "$SPEC" "$u") ;; own) u=$(own_user "$P") ;; esac
     [ -n "$u" ] || continue
     [ -z "$pv" ] || [ -n "$(secret_of "$P" "$SPEC" "$pv")" ] || continue
     M_USER=$u M_PW=$pv
@@ -859,7 +1061,7 @@ for P in $(ps -e -o pid= -o ppid= -o comm= 2>/dev/null | awk '{ c[$1] = $3; pp[$
   if [ -z "$PORT" ] || [ -n "${DBSEEN[$key]:-}" ]; then printf 'P\t%s\t-\n' "$k" >> "$TMPD/dbpid"; continue; fi
   DBSEEN[$key]=1
   id=$(cid_of "$P"); spec=""
-  [ -n "$id" ] && spec=$(spec_of "$id")
+  [ -n "$id" ] && spec=$(spec_of "$id" "$P")
   # empty fields as "-": read with a tab IFS would merge two tabs into one
   line=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$P" "$(where_of "$P" "$id" "$spec")" "$ENG" "${HOST:--}" "$PORT" "${TPORT:--}" \
     "${spec:--}" "$(readlink "/proc/$P/exe" 2>/dev/null || echo -)")

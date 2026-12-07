@@ -155,6 +155,11 @@ def sync(tmp_path, monkeypatch):
     mod.shutil.chown = lambda *a, **k: None
     mod.firewall = lambda: "ufw"
     mod.active = lambda unit: True
+    # порт слушает сам ретранслятор (uid его пользователя); тесты 0.3 подменяют, кто слушает
+    mod._listeners_real = mod.listeners if hasattr(mod, "listeners") else None
+    mod.relay_uid = lambda: 4242
+    mod.listeners = lambda port, *a: {4242}
+    mod.LISTEN_WAIT = 0
     answer = {}
 
     class Opener:
@@ -191,6 +196,80 @@ def test_sync_holds_what_the_panel_says_but_only_to_its_own_panel(sync):
     # конфиг, который helper не принимает
     answer["reply"] = {"enabled": True, "port": 80, "user": "kervax", "password": "pw-1", "clients": []}
     assert mod.main() == 1
+
+
+def test_sync_opens_the_firewall_only_to_the_relay_listening_itself(sync):
+    # 0.2 открывал порт клиентам, как только панель его назвала: и порт, который слушает другой
+    # сервис ноды (база на 0.0.0.0 за фаерволом), и порт, на котором ретранслятор не поднялся
+    mod, calls, answer, tmp = sync
+    owners = {8790: {0}}
+    mod.listeners = lambda port, *a: owners.get(port, set())
+    answer["reply"] = {"enabled": True, "port": 8790, "user": "kervax", "password": "pw-1", "clients": ["203.0.113.40"]}
+    assert mod.main() == 0
+    assert not any(c.startswith("ufw allow") for c in calls), calls
+    assert "systemctl restart kervax-relay.service" not in calls and not (tmp / "relay.json").exists()
+    state = json.loads((tmp / "state.json").read_text())
+    assert state["rules"] == [] and "taken by another process" in state["error"]
+
+    # порт свободен, но ретранслятор его так и не занял
+    owners.clear()
+    calls.clear()
+    assert mod.main() == 0
+    assert "systemctl restart kervax-relay.service" in calls
+    assert not any(c.startswith("ufw allow") for c in calls), calls
+    assert "not listening" in json.loads((tmp / "state.json").read_text())["error"]
+
+    # слушает он сам - открыто
+    owners[8790] = {4242}
+    calls.clear()
+    assert mod.main() == 0
+    assert "ufw allow proto tcp from 203.0.113.40 to any port 8790 comment kervax-relay" in calls
+    assert json.loads((tmp / "state.json").read_text()) == {
+        "firewall": "ufw", "rules": [["203.0.113.40", 8790]], "error": ""}
+
+    # порт заняли рядом с ним - правило снимается
+    owners[8790] = {4242, 1000}
+    calls.clear()
+    assert mod.main() == 0
+    assert "ufw delete allow proto tcp from 203.0.113.40 to any port 8790" in calls
+
+
+def test_sync_keeps_the_old_port_when_the_new_one_is_taken(sync):
+    # 0.3 на занятом новом порту снимал правила старого: ретранслятор оставался на старом порту, а
+    # клиенты теряли доступ к нему
+    mod, calls, answer, tmp = sync
+    owners = {8790: {4242}, 8791: {1000}}
+    mod.listeners = lambda port, *a: owners.get(port, set())
+    answer["reply"] = {"enabled": True, "port": 8790, "user": "kervax", "password": "pw-1", "clients": ["203.0.113.40"]}
+    assert mod.main() == 0
+    conf = (tmp / "relay.json").read_text()
+    answer["reply"] = dict(answer["reply"], port=8791)
+    calls.clear()
+    assert mod.main() == 0
+    assert not any(c.startswith(("ufw delete", "ufw allow", "systemctl restart")) for c in calls), calls
+    assert (tmp / "relay.json").read_text() == conf
+    state = json.loads((tmp / "state.json").read_text())
+    assert state["rules"] == [["203.0.113.40", 8790]] and "taken by another process" in state["error"]
+
+
+def test_sync_reads_the_listening_sockets_of_the_node(sync, tmp_path):
+    mod = sync[0]
+    tcp = tmp_path / "tcp"
+    tcp.write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000:2256 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 1 1\n"
+        "   1: 0100007F:2256 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n"
+        "   2: 0100007F:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000   112        0 3 1\n")
+    tcp6 = tmp_path / "tcp6"
+    tcp6.write_text(
+        "  sl  local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000000000000000000000000000:2256 00000000000000000000000000000000:0000 0A "
+        "00000000:00000000 00:00000000 00000000     0        0 4 1\n")
+    listeners = mod.__dict__["_listeners_real"]
+    # 0x2256 = 8790: слушают 998 (v4) и 0 (v6); соединение uid 1000 не в счет
+    assert listeners(8790, (str(tcp), str(tcp6), str(tmp_path / "missing"))) == {998, 0}
+    assert listeners(3306, (str(tcp),)) == {112}
+    assert listeners(8791, (str(tcp),)) == set()
 
 
 def test_sync_removes_the_relay_when_switched_off(sync):

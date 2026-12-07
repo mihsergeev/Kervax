@@ -872,6 +872,12 @@ function dbFailText(f: DbFail, t: (s: string, v?: Record<string, string | number
     case 'timeout':
       s = t('{pod}: база не ответила за 10 с', { pod })
       break
+    case 'memory':
+      s = t('{pod}: до лимита памяти контейнера меньше 64 МиБ - опрос не запускался, чтобы его не убил OOM', { pod })
+      break
+    case 'frozen':
+      s = t('{pod}: контейнер приостановлен (freeze) - опрос не запускался', { pod })
+      break
     default:
       s = t('{pod}: не удалось опросить базу', { pod })
   }
@@ -2347,7 +2353,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                 </div>
                 {(s.workers_skipped ?? []).length > 0 && (
                   <div className="muted small">
-                    {t('Не видны программы этих демонов: {list}.', { list: (s.workers_skipped ?? []).map((x) => `${x.where} - ${x.why}`).join('; ') })}
+                    {t('Не видны программы этих демонов: {list}.', { list: (s.workers_skipped ?? []).map((x) => `${x.where} - ${t(x.why)}`).join('; ') })}
                   </div>
                 )}
                 {wProbN > 0 && wDaemons.length > 1 && (

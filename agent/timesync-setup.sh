@@ -25,6 +25,24 @@
 # helper keeps the latest time it has seen in $FLOOR (root's file) and the HTTP fallback does
 # not move the clock more than 6 hours behind it. A sync confirmed by the time daemon resets the
 # mark to its time.
+#
+# 0.5: forward it was the same: each request could step the clock up to 6 hours ahead, and the
+# mark went ahead with it, so requests one after another moved it into the future as far as the
+# panel liked (certificates and signed releases not valid yet, expired tokens and leases). The
+# HTTP fallback now keeps how far it has stepped the clock forward during this boot in $FORWARD
+# (root's file, the boot id and the seconds): all its forward steps of one boot together stay
+# within 6 hours. A step back does not give any of it back. A sync confirmed by the time daemon
+# starts the count over; a reboot does too, and a reboot is not the panel's to make.
+# 0.8: no change in behaviour, one check written as if-then (shellcheck SC2015).
+# 0.7: 0.6 gave 6 hours more for every day of uptime, so a node up for a month could be walked
+# ahead by a week in a series of requests. The budget is 6 hours once, and 30 minutes more for
+# every 24 hours of uptime: enough for the drift of a clock without NTP, not for a jump.
+# 0.6: the 6 hours of one boot grow with its uptime, 6 hours more for every 24 hours the node has
+# run (the uptime, not the clock: a step does not change it), so a node up for weeks can still be
+# set right by its panel now and then, and a quick series of requests stays within 6 hours.
+# The lookup of the panel URL in the agent configs no longer ends the helper silently: grep
+# exits 2 on the missing /etc/kervax-agent-*.conf of a node with one agent, and with pipefail the
+# fallback was never reached there.
 set -euo pipefail
 
 HELPER_DIR=/lib65/kervax
@@ -34,7 +52,7 @@ REQ_DIR="$STATE_DIR/tsync-req"
 RES_DIR="$STATE_DIR/tsync-res"
 AGENT_USER=kervax
 
-KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node, so it is installed on the first pass too
 if ! getent group "$AGENT_USER" >/dev/null 2>&1; then
   echo "No Kervax agent on this node (group '$AGENT_USER' is missing). Add the node in the panel first." >&2
@@ -73,6 +91,11 @@ MAX_STEP=21600  # the HTTP fallback does not move the clock further than 6 hours
 # the latest time this helper has seen (epoch seconds): the HTTP fallback does not step the clock
 # more than MAX_STEP behind it, so repeated requests cannot walk it back step by step
 FLOOR=/var/lib/kervax/tsync-floor
+# how far the HTTP fallback has stepped the clock forward during this boot: "<boot id> <seconds>".
+# All its forward steps of one boot together stay within MAX_STEP
+FORWARD=/var/lib/kervax/tsync-forward
+BOOT_ID=/proc/sys/kernel/random/boot_id
+UPTIME=/proc/uptime
 
 # _floor: the mark, or 0 when there is none (a symlink or anything but a number is ignored)
 _floor() {
@@ -86,6 +109,29 @@ _set_floor() {
   echo "$1" > "$t" && chmod 0644 "$t" && mv -fT "$t" "$FLOOR" || rm -f "$t"
 }
 
+# _forward: seconds stepped forward during this boot (0 for a mark of another boot or none)
+_boot() { tr -cd '0-9a-f-' < "$BOOT_ID" 2>/dev/null | head -c 64; }
+_forward() {
+  local b s
+  if [ ! -f "$FORWARD" ] || [ -L "$FORWARD" ]; then echo 0; return; fi
+  read -r b s < <(head -c 128 "$FORWARD" 2>/dev/null) || true
+  s=$(printf '%s' "${s:-}" | tr -cd '0-9' | head -c 12)
+  if [ -n "${b:-}" ] && [ "$b" = "$(_boot)" ]; then echo "${s:-0}"; else echo 0; fi
+}
+# _budget: how far this boot's forward steps may go in all: MAX_STEP once, and DRIFT_STEP more for
+# every 24 hours of uptime (seconds since the boot, which no step of the clock changes)
+DRIFT_STEP=1800
+_budget() {
+  local up
+  up=$(cut -d. -f1 "$UPTIME" 2>/dev/null | tr -cd '0-9' | head -c 12)
+  echo $((MAX_STEP + ${up:-0} * DRIFT_STEP / 86400))
+}
+_set_forward() {
+  local t
+  t=$(mktemp "$FORWARD.XXXXXX") || return 0
+  { echo "$(_boot) $1" > "$t" && chmod 0644 "$t" && mv -fT "$t" "$FORWARD"; } || rm -f "$t"
+}
+
 # the active time daemon ('' = none is running)
 _active_timed() {
   local s
@@ -95,12 +141,12 @@ _active_timed() {
 }
 
 cmd_sync() {
-  local panel="$1" svc method note synced=no i httpdate now when proxy="" c floor
+  local panel="$1" svc method note synced=no i httpdate now when proxy="" c floor ahead spent budget
   # the fallback panel URL: only https:// and only the url of an agent config of this node (the
   # request comes from the agent, the configs are written by the install), with its proxy
   case "$panel" in https://*) ;; *) panel="" ;; esac
   if [ -n "$panel" ]; then
-    c=$(grep -lxF "url=$panel" /etc/kervax-agent.conf /etc/kervax-agent-*.conf 2>/dev/null | head -1)
+    c=$(grep -lxF "url=$panel" /etc/kervax-agent.conf /etc/kervax-agent-*.conf 2>/dev/null | head -1 || true)
     if [ -n "$c" ]; then proxy=$(sed -n 's/^proxy=//p' "$c" | head -1); else panel=""; fi
   fi
   # 1) is a daemon present? if not, start systemd-timesyncd (usually preinstalled)
@@ -133,6 +179,7 @@ cmd_sync() {
   now="$(date '+%F %T %Z' 2>/dev/null || date)"
   if [ "$synced" = yes ]; then
     _set_floor "$(date +%s)"
+    rm -f "$FORWARD"
     echo "OK clock synchronised (${method:-ntp}) - NTPSynchronized=yes, now $now"
     return 0
   fi
@@ -150,8 +197,17 @@ cmd_sync() {
       echo "the panel's time ($httpdate) is more than 6 hours behind the latest time this helper has seen ($(date -d "@$floor" '+%F %T %Z' 2>/dev/null), kept in $FLOOR) - not stepped; set the time by hand (date -s, then remove $FLOOR if it is wrong) or open outbound UDP 123" >&2
       return 2
     fi
+    # forward: all steps of this boot together within MAX_STEP, so requests one after another
+    # cannot walk the clock ahead either
+    ahead=$((${when:-0} - $(date +%s))); spent=$(_forward)
+    budget=$(_budget)
+    if [ -n "$when" ] && [ "$ahead" -gt 0 ] && [ $((spent + ahead)) -gt "$budget" ]; then
+      echo "the panel's time ($httpdate) would step the clock ahead by ${ahead}s, and this helper has already stepped it ahead by ${spent}s since the boot: more than ${budget}s in all (6 hours, and 30 minutes more for every day of uptime) - not stepped; set the time by hand (date -s) or open outbound UDP 123" >&2
+      return 2
+    fi
     if [ -n "$when" ] && date -s "@$when" >/dev/null 2>&1; then
       _set_floor "$floor"
+      [ "$ahead" -gt 0 ] && _set_forward $((spent + ahead))
       echo "OK NTP unreachable - the clock was set from the panel (coarse, to the second): $(date '+%F %T %Z'). For accurate sync open outbound UDP 123 (e.g. ufw allow out 123/udp)"
       return 0
     fi

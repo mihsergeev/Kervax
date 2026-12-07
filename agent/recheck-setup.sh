@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 # Fresh read-only collectors for the home page. No arbitrary command, URL or
 # path crosses the agent/root boundary; this dispatcher never runs backup refresh.
+# 0.2: a directory the agent made under a request name (<32 hex>.json) failed the request check,
+# and removing it with unlink raised IsADirectoryError out of the loop: every later request of
+# the pass went unanswered and the path unit kept restarting the service. A request that cannot
+# be removed is a directory: it is removed with rmdir when empty, else left, and the pass goes on.
+# 0.3: a directory with files under a request name was left, and the path unit (PathExistsGlob)
+# started the pass again and again up to its start limit: it is removed now by the fd-based
+# rmtree, which never follows a symlink, or moved aside under a name the glob does not match.
+# 0.4: rmtree of a very deep directory raises RecursionError on Python 3.8-3.11, not OSError, and
+# it went out of the loop as in 0.2: any error now only moves the request aside. What was moved
+# aside is removed after a day, it does not pile up.
 set -euo pipefail
-KERVAX_SETUP_VERSION=0.1
+KERVAX_SETUP_VERSION=0.4
 KERVAX_SETUP_ALWAYS=1
 [ "$(id -u)" = 0 ] || { echo 'Root required.' >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo 'Install python3, then run recheck-setup again.' >&2; exit 1; }
@@ -31,6 +41,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -157,6 +168,47 @@ def receipt(request_id, ok, snapshot):
     os.replace(tmp, path)
 
 
+def remove(path):
+    """True when path is gone: a file or a symlink is unlinked, a directory removed with what is in
+    it by rmtree on descriptors, which never follows a symlink. Any error (RecursionError of a deep
+    tree on Python 3.8-3.11 too) is False, never raised."""
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except Exception:
+        pass
+    try:
+        if shutil.rmtree.avoids_symlink_attacks:
+            shutil.rmtree(str(path))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def discard(path):
+    """A request is gone after its pass, whatever it is, and never stops the requests after it:
+    removed, or else moved aside under a name the path unit's glob does not match."""
+    if remove(path):
+        return
+    try:
+        os.rename(str(path), str(path.with_name('.discarded-%d-%s' % (time.time(), path.stem))))
+    except Exception:
+        pass
+
+
+def sweep():
+    """What discard moved aside is removed a day later (its time is in its name), and tried again
+    every pass after that if it still cannot be."""
+    try:
+        for path in list(REQUESTS.glob('.discarded-*'))[:32]:
+            when = path.name.split('-')[1]
+            if not when.isdigit() or time.time() - int(when) > 86400:
+                remove(path)
+    except Exception:
+        pass
+
+
 def main():
     with open('/run/kervax-recheck.lock', 'w') as lock:
         try:
@@ -169,26 +221,21 @@ def main():
             match = NAME.fullmatch(path.name)
             if not match:
                 # Unknown names cannot trigger a path-unit loop indefinitely.
-                if not stat.S_ISDIR(path.lstat().st_mode):
-                    path.unlink(missing_ok=True)
-                else:
-                    try:
-                        path.rmdir()
-                    except OSError:
-                        pass
+                discard(path)
                 continue
             request_id = match[1]
             try:
                 req = request(path, request_id)
-                path.unlink(missing_ok=True)
+                discard(path)
                 snapshot = collect(req)
                 receipt(request_id, True, snapshot)
             except Exception:
-                path.unlink(missing_ok=True)
+                discard(path)
                 receipt(request_id, False, {})
         for path in RESULTS.iterdir():
             if NAME.fullmatch(path.name) and time.time() - path.lstat().st_mtime > 3600:
                 path.unlink(missing_ok=True)
+        sweep()
 
 
 if __name__ == '__main__':

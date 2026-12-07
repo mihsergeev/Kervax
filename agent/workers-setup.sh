@@ -45,9 +45,39 @@
 #
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
+#
+# 0.12: page cache counted as used: a container with a big cache but little else under its limit was
+# skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
+# a container at its memory limit or a frozen one is skipped the same way ("memory", "frozen"), and
+# the python or node it runs asks the OOM killer to take it first.
+# 0.11: the client could go into the memory cgroup of a container at its limit and get the
+# container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
+# above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
+# enter a frozen (paused) cgroup or one /proc/PID/cgroup names twice or with a control character. Such a daemon comes as
+# "memory" or "frozen".
+# 0.10: nsenter enters namespaces only, and what ran from a container's
+# mount namespace stayed in the helper's cgroup: outside the container's device cgroup (a device node
+# its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
+# devices, pids and memory of v1), and nothing runs when that cannot be joined.
+# Without python3 on the host a root's supervisord of a docker container is asked by its own
+# python through docker exec (0.9 asked it as nobody, and it came as "down"); one of a pod comes
+# as "nopython" then, and one whose cgroup could not be joined as "cgroup".
+# 0.9: without python3 on the host a supervisord in a container came as "noconf": its config and
+# socket are not read from the host then, its own python asks it inside the container as before.
+# rootio no longer opens a device node or a fifo under a config's name (it checks the type on an
+# O_PATH descriptor first), and expands a pattern in any component of an [include] path again.
+# 0.8: the config of a supervisord and the files it includes were read, and its control socket
+# reached, through /proc/PID/root by the host's path walk: an absolute symlink or ".." in a
+# container led root to a file or a socket of the host (another supervisord's, with the
+# container's credentials sent to it). They are opened inside the process' own root now, by
+# kervax-workers-rootio.py: one component at a time with O_NOFOLLOW, a symlink resolved against
+# that root (RESOLVE_IN_ROOT). Without python3 only daemons of the host are read. A daemon counts
+# as one of the host only in the mount namespace of PID 1 (a user's own namespace has the host's
+# root too, with his files mounted over it), is entered without -m, and root never runs in a mount
+# namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.12  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -59,6 +89,183 @@ if [ "$(id -u)" != 0 ]; then echo "Root required." >&2; exit 1; fi
 
 # The parent /var/lib/kervax is set to 0755 EXPLICITLY (under umask 077 the unprivileged agent could not enter).
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" "$STATE_DIR/versions" "$STATE_DIR/report.d"
+
+# Files and sockets of a process as the process itself sees them (0.8), for the helper below
+cat > "$HELPER_DIR/kervax-workers-rootio.py.new" <<'ROOTIO_EOF'
+"""Files and sockets of a process as the process itself sees them, read by root of the host.
+
+Through /proc/PID/root an absolute symlink and ".." in a container are resolved by the kernel from
+the root of the host: a container's /etc/nginx/conf.d/x.conf -> /etc/shadow led root to the host's
+file. Here every component is opened relative to an already opened directory with O_NOFOLLOW, a
+symlink is read and resolved against the process' own root, and ".." never goes above it: what
+openat2(RESOLVE_IN_ROOT) does. Nothing of the process is run. Usage:
+  cat PID CAP PATH...       each regular file (any component may be a pattern), CAP bytes of it
+  sock PID PATH CMD...      runs CMD with @SOCK@ replaced by /proc/self/fd/N of the socket
+"""
+import fcntl
+import fnmatch
+import os
+import stat
+import sys
+
+PROC = os.environ.get("KERVAX_ROOTIO_PROC", "/proc")
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+OPATH = getattr(os, "O_PATH", 0)
+WILD = set("*?[")
+if not NOFOLLOW or not DIRECTORY or not OPATH:
+    raise SystemExit(1)
+
+
+def root_fd(pid):
+    if not pid.isdigit():
+        raise ValueError("bad pid")
+    procfd = os.open(PROC, os.O_RDONLY | DIRECTORY | CLOEXEC)
+    try:
+        pidfd = os.open(pid, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=procfd)
+    finally:
+        os.close(procfd)
+    try:
+        # the magic link of the pinned PID directory: a process that is gone makes this fail
+        return os.open("root", os.O_RDONLY | DIRECTORY | CLOEXEC, dir_fd=pidfd)
+    finally:
+        os.close(pidfd)
+
+
+def parts(path):
+    return [x for x in path.split("/") if x]
+
+
+def resolve(root, path, kind):
+    """An fd of path inside root: kind "dir", "file" (a regular one) or "sock" (O_PATH)."""
+    stack = [os.dup(root)]
+    todo = parts(path)[::-1]
+    links = 0
+    try:
+        while todo:
+            name = todo.pop()
+            if name == ".":
+                continue
+            if name == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                continue
+            st = os.stat(name, dir_fd=stack[-1], follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                links += 1
+                if links > 40:
+                    raise ValueError("too many symlinks")
+                target = os.readlink(name, dir_fd=stack[-1])
+                if target.startswith("/"):
+                    while len(stack) > 1:
+                        os.close(stack.pop())
+                todo.extend(parts(target)[::-1])
+                continue
+            if todo or kind == "dir":
+                stack.append(os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=stack[-1]))
+                continue
+            # O_PATH first: opening a device node or a fifo is an action of its own, done by
+            # root of the host; only a regular file is opened for reading, through its O_PATH fd
+            fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
+            fst = os.fstat(fd)
+            ok = (stat.S_ISSOCK(fst.st_mode) if kind == "sock" else stat.S_ISREG(fst.st_mode)) \
+                and (fst.st_dev, fst.st_ino) == (st.st_dev, st.st_ino)
+            if not ok:
+                os.close(fd)
+                raise ValueError("not a " + kind)
+            if kind == "sock":
+                return fd
+            try:
+                return os.open("/proc/self/fd/%d" % fd, os.O_RDONLY | CLOEXEC)
+            finally:
+                os.close(fd)
+        if kind != "dir":
+            raise ValueError("not a " + kind)
+        return os.dup(stack[-1])
+    finally:
+        for fd in stack:
+            os.close(fd)
+
+
+def expand(root, path):
+    """Patterns in any component, like the shell: no dot files unless asked for, 256 paths at most."""
+    ps = parts(path)
+    if not any(WILD & set(x) for x in ps):
+        return [path]
+    found = [[]]
+    for comp in ps:
+        if not WILD & set(comp):
+            found = [f + [comp] for f in found]
+            continue
+        more = []
+        for f in found:
+            try:
+                dfd = resolve(root, "/" + "/".join(f), "dir")
+            except (OSError, ValueError):
+                continue
+            try:
+                names = sorted(n for n in os.listdir(dfd)
+                               if fnmatch.fnmatchcase(n, comp) and (comp.startswith(".") or not n.startswith(".")))
+            finally:
+                os.close(dfd)
+            more.extend(f + [n] for n in names)
+            if len(more) >= 256:
+                break
+        found = more[:256]
+    return ["/" + "/".join(f) for f in found]
+
+
+def cat(pid, cap, paths):
+    root = root_fd(pid)
+    done = 0
+    try:
+        for path in paths:
+            for one in expand(root, path):
+                try:
+                    fd = resolve(root, one, "file")
+                except (OSError, ValueError):
+                    continue
+                try:
+                    left = cap
+                    while left > 0:
+                        chunk = os.read(fd, min(65536, left))
+                        if not chunk:
+                            break
+                        os.write(1, chunk)
+                        left -= len(chunk)
+                    os.write(1, b"\n")
+                    done += 1
+                finally:
+                    os.close(fd)
+    finally:
+        os.close(root)
+    return 0 if done else 1
+
+
+def sock(pid, path, argv):
+    root = root_fd(pid)
+    try:
+        fd = resolve(root, path, "sock")
+    finally:
+        os.close(root)
+    # inherited by the command; fcntl, not os.set_inheritable: older Pythons fail it on O_PATH
+    fcntl.fcntl(fd, fcntl.F_SETFD, 0)
+    argv = ["/proc/self/fd/%d" % fd if a == "@SOCK@" else a for a in argv]
+    os.execvp(argv[0], argv)
+
+
+try:
+    if sys.argv[1] == "cat":
+        sys.exit(cat(sys.argv[2], int(sys.argv[3]), sys.argv[4:]))
+    elif sys.argv[1] == "sock" and len(sys.argv) > 4:
+        sock(sys.argv[2], sys.argv[3], sys.argv[4:])
+    raise ValueError("usage")
+except (OSError, ValueError, IndexError):
+    sys.exit(1)
+ROOTIO_EOF
+chmod 0644 "$HELPER_DIR/kervax-workers-rootio.py.new" && mv -f "$HELPER_DIR/kervax-workers-rootio.py.new" "$HELPER_DIR/kervax-workers-rootio.py"
+chown root:root "$HELPER_DIR/kervax-workers-rootio.py"
 
 # Written next to the old one and swapped in with mv: bash reads a running script as it goes,
 # and rewriting it in place would make a run in progress continue from the same byte offset.
@@ -76,6 +283,8 @@ MAX_PROGS=200 # programs per daemon in the report
 
 exec 9>/run/kervax-workers.lock
 flock -n 9 || exit 0
+# the journal, whatever a call redirects: why nothing ran in a container (nsx)
+exec {NSX_ERR}>&2
 NOW=$(date +%s)
 
 # -- daemons: one ps; supervisord (also "python -m supervisor.supervisord"), the pm2 God daemon
@@ -93,6 +302,10 @@ if [ -z "$DAEMONS" ]; then
 fi
 TMPD=$(mktemp -d /tmp/kervax-workers.XXXXXX) || exit 0
 trap 'rm -rf "$TMPD"' EXIT
+ROOTIO=/lib65/kervax/kervax-workers-rootio.py
+ROOTIO_PY=$(command -v python3 2>/dev/null || true)
+[ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
+[ -f "$ROOTIO" ] || ROOTIO_PY=""
 
 declare -A DNAME
 if command -v docker >/dev/null 2>&1; then
@@ -131,7 +344,14 @@ in_root() { [ -e "/proc/$1/root$2" ]; }  # pid path
 # the file is root's too (it and every directory above it, none writable by anybody else). Anything
 # else runs as the process' own user, root of a container as nobody, and a container is entered
 # with its PID namespace as well.
-on_host() { [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; }
+# On the host means in the mount namespace of PID 1 with its root: the same root alone is what a
+# user's own namespace (unshare -Urm) has too, with his files mounted over the host's. A daemon of
+# the host is entered without -m, and root never runs in a mount namespace that is not the host's.
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+on_host() {
+  [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+    && [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]
+}
 roots() { # path -> 0 if root's and nobody else can change it
   local f m
   f=$(readlink -f "$1" 2>/dev/null) && [ -e "$f" ] || return 1
@@ -148,28 +368,144 @@ ns_as() { # pid binary (as seen inside) -> nsenter options
   read -r u g < <(ids_of "$1") && [ -n "$u" ] || return 1
   if on_host "$1"; then
     [ "$u" = 0 ] && ! roots "$2" && { u=65534; g=65534; }
-    printf -- '-m -n -S %s -G %s' "$u" "$g"
+    printf -- '-n -S %s -G %s' "$u" "$g"
   else
     [ "$u" = 0 ] && { u=65534; g=65534; }
     printf -- '-m -n -p -S %s -G %s' "$u" "$g"
   fi
 }
 
-# supervisord is asked by the host's own curl over its XML-RPC socket: a unix socket through
-# /proc/PID/root, an inet one inside its network namespace only. Nothing of the daemon's runs.
-# The credentials go to curl on stdin, not on its command line.
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
+# one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
+# cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
+# against that limit, and with memory.oom.group the whole container would be killed for it), and the
+# child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
+# 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
+  else
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l r=0 f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      l=$(cg_of "$p") || r=$?
+      [ "$r" != 0 ] || [ -n "$l" ] || r=1
+      case "$r" in
+        0) mapfile -t f <<< "$l" ;;
+        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 122 ;;
+        3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 123 ;;
+        *) echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 125 ;;
+      esac ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
+while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
+# docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
+# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# cg_of cannot join is no reason here: docker exec confines the command itself
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
+}
+
+nsx_why() { case "$1" in 122) echo memory ;; 123) echo frozen ;; 125) echo cgroup ;; *) return 1 ;; esac; }
+
+# supervisord is asked by the host's own curl over its XML-RPC socket: a unix socket opened inside
+# the daemon's root (by the rootio sock), an inet one inside its network namespace only. Nothing of the
+# daemon's runs. The credentials go to curl on stdin, not on its command line.
 curl -q --help all 2>/dev/null | grep -q -- --unix-socket && CURL_UNIX=1 || CURL_UNIX=0
+# Files of a daemon as it sees them: inside its own root, never by the host's path walk through
+# /proc/PID/root (an absolute symlink or ".." there leads to the host). The first 256 KB of each
+# regular file, a pattern in the last component expanded. Without python3 only a daemon of the host
+root_cat() { # pid path-or-pattern...
+  local p=$1 g f
+  shift
+  if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 262144 "$@" 2>/dev/null; return; fi
+  on_host "$p" || return 1
+  for g in "$@"; do
+    for f in $g; do [ -f "$f" ] && { head -c 262144 "$f" 2>/dev/null; echo; }; done
+  done
+}
 sup_ini() { # pid conf -> "url user password" (tab separated) to try, and "norpc" if it has no socket at all
-  local p=$1 conf=$2 here f pat pats=()
+  local p=$1 conf=$2 here pat pats=()
   here=${conf%/*}; here=${here:-/}
+  # not read (not there, not a regular file, or a container's without python3): said so
+  root_cat "$p" "$conf" > "$TMPD/main" || { echo noconf; return 0; }
   # [include] files: a socket may be set in an included file
   read -r -a pats < <(awk '/^[ \t]*\[/ { s = $0; next } s ~ /^[ \t]*\[include\]/ && /^[ \t]*files[ \t]*[=:]/ { sub(/^[^=:]*[=:]/, ""); sub(/[ \t]+;.*$/, ""); print; exit }' \
-                      "/proc/$p/root$conf" 2>/dev/null)
+                      "$TMPD/main" 2>/dev/null)
   {
-    head -c 262144 "/proc/$p/root$conf" 2>/dev/null; echo
+    cat "$TMPD/main"
     for pat in ${pats[@]+"${pats[@]:0:5}"}; do
       case "$pat" in /*) ;; *) pat="$here/$pat" ;; esac
-      for f in "/proc/$p/root"$pat; do [ -f "$f" ] && { head -c 262144 "$f" 2>/dev/null; echo; }; done
+      root_cat "$p" "$pat"
     done
   } > "$TMPD/conf"
   tr '\0' '\n' < "/proc/$p/environ" > "$TMPD/env" 2>/dev/null
@@ -192,15 +528,22 @@ sup_ini() { # pid conf -> "url user password" (tab separated) to try, and "norpc
       if (!has["unix_http_server"] && !has["inet_http_server"] && !has["include"]) print "norpc" }' "$TMPD/conf"
 }
 sup_call() { # pid url user password body -> the reply in $TMPD/x; 0 - answered, 1 - refused (auth), 2 - no answer
-  local p=$1 url=$2 user=$3 pw=$4 body=$5 auth="" code sock
+  local p=$1 url=$2 user=$3 pw=$4 body=$5 auth="" code
   cq() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
   [ -n "$user" ] && auth="user = \"$(cq "$user"):$(cq "$pw")\""
   : > "$TMPD/x"
   case "$url" in
     unix://*)
-      sock="/proc/$p/root${url#unix://}"
-      [ "$CURL_UNIX" = 1 ] && [ -S "$sock" ] || return 2
-      code=$(printf '%s\n' "$auth" | curl -q -s -m 5 -K - --noproxy '*' -o "$TMPD/x" -w '%{http_code}' --unix-socket "$sock" \
+      # the socket opened inside the daemon's root: through /proc/PID/root a symlink to an absolute
+      # path reached a socket of the host, and the container's credentials went there
+      [ "$CURL_UNIX" = 1 ] || return 2
+      if [ -n "$ROOTIO_PY" ]; then
+        set -- "$ROOTIO_PY" -I "$ROOTIO" sock "$p" "${url#unix://}" curl -q --unix-socket @SOCK@
+      else
+        on_host "$p" && [ -S "${url#unix://}" ] || return 2
+        set -- curl -q --unix-socket "${url#unix://}"
+      fi
+      code=$(printf '%s\n' "$auth" | "$@" -s -m 5 -K - --noproxy '*' -o "$TMPD/x" -w '%{http_code}' \
              -H 'Content-Type: text/xml' --data-binary "$body" http://localhost/RPC2 2>/dev/null) ;;
     http://*)
       code=$(printf '%s\n' "$auth" | nsenter -t "$p" -n -- curl -q -s -m 5 -K - --noproxy '*' -o "$TMPD/x" -w '%{http_code}' \
@@ -209,6 +552,11 @@ sup_call() { # pid url user password body -> the reply in $TMPD/x; 0 - answered,
   esac
   [ "$code" = 401 ] && return 1
   [ "$code" = 200 ] || return 2
+}
+sup_here() { # pid conf -> 0 when the host itself asks this supervisord (sup_ask)
+  # without python3 on the host a container's files and socket are not reached from the host
+  # (root_cat, sup_call): its supervisord's own python asks it inside then (SUP_PY)
+  { [ -n "$ROOTIO_PY" ] || on_host "$1"; } && { [ "$CURL_UNIX" = 1 ] || sup_ini "$1" "$2" | grep -q '^http://'; }
 }
 xq() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 # XML-RPC replies, read tag by tag; values unescaped, a log line with secrets hidden
@@ -250,6 +598,7 @@ uint_or_empty() { [ -n "${1:-}" ] && uint "$1"; }
 sup_ask() { # pid conf -> rows like SUP_PY prints, from the host
   local p=$1 conf=$2 url user pw r why=down norpc="" ok="" tag full st start now pid ex desc line m t0=$SECONDS nlog=0
   while IFS=$'\t' read -r url user pw; do
+    [ "$url" = noconf ] && { why=noconf; continue; }
     [ "$url" = norpc ] && { norpc=1; continue; }
     sup_call "$p" "$url" "$user" "$pw" "$SUP_ALL"; r=$?
     [ $r = 1 ] && why=auth
@@ -279,9 +628,15 @@ sup_ask() { # pid conf -> rows like SUP_PY prints, from the host
 }
 
 # supervisord: its python, its config; prints "P name state start now pid exit desc log" or "E why".
-# Only where the curl of the host cannot reach a unix socket (curl before 7.40), run as ns_as says
+# Only where the curl of the host cannot reach a unix socket (curl before 7.40), or a container's
+# where the host has no python3 for rootio; run as ns_as says
 SUP_PY='
 import sys, re, os
+try:
+    with open("/proc/self/oom_score_adj", "w") as f:
+        f.write("1000")
+except Exception:
+    pass
 try:
     import xmlrpc.client as xc
 except ImportError:
@@ -369,6 +724,7 @@ sup_conf() { # pid -> its config file as seen inside its root
 # pm2: the axon client inside pm2 itself, by the daemon's node; prints the same rows or "E why"
 PM2_JS='
 const fs = require("fs"), path = require("path");
+try { fs.writeFileSync("/proc/self/oom_score_adj", "1000") } catch (e) {}
 const home = process.argv[1], dirs = process.argv.slice(2);
 let axon, rpc;
 // pm2 7 keeps its axon client inside the package (modules/), pm2 5 among its dependencies
@@ -450,16 +806,35 @@ while IFS=$'\t' read -r P KIND; do
     [ -n "$conf" ] || { printf '%s\t%s\tnoconf\n' "$W" "$KIND" >> "$TMPD/skip"; continue; }
     ID="$W|supervisor|$conf"
     : > "$TMPD/out"
-    if [ "$CURL_UNIX" = 1 ] || sup_ini "$P" "$conf" | grep -q '^http://'; then
+    if sup_here "$P" "$conf"; then
       sup_ask "$P" "$conf" > "$TMPD/out" 2>/dev/null
     else
       # the interpreter from the command line: a supervisor installed in a virtualenv imports only
       # there, and /proc/PID/exe points past the venv to the system python
       py=$(tr '\0' '\n' < "/proc/$P/cmdline" 2>/dev/null | head -1)
       case "${py##*/}" in python*) ;; *) py=$exe ;; esac
-      # shellcheck disable=SC2086
-      o=$(ns_as "$P" "$py") && timeout -k 5 "$TO" nsenter -t "$P" $o -- "$py" -E -s -c "$SUP_PY" "$conf" \
-        < /dev/null > "$TMPD/out" 2>/dev/null
+      id=$(cid_of "$P")
+      # a docker container's own python by docker exec, confined like the container itself and as
+      # the daemon's user (its socket is often its root's only), as for pm2; elsewhere as ns_as
+      # says, and in its cgroup (nsx)
+      if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P" && r=$(dx_why "$id" "$P"); then
+        printf 'E\t%s\n' "$r" > "$TMPD/out"
+      elif [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
+        timeout -k 5 "$TO" docker exec -u "$(ids_of "$P" | tr ' ' :)" "$id" "$py" -E -s -c "$SUP_PY" "$conf" \
+          < /dev/null > "$TMPD/out" 2>/dev/null
+      elif o=$(ns_as "$P" "$py"); then
+        rc=0
+        nsx "$P" "$TO" "$o" "$py" -E -s -c "$SUP_PY" "$conf" < /dev/null > "$TMPD/out" 2>/dev/null || rc=$?
+        if [ -n "$(nsx_why $rc)" ]; then
+          printf 'E\t%s\n' "$(nsx_why $rc)" > "$TMPD/out"
+        elif [ -z "$ROOTIO_PY" ] && ! on_host "$P" && [ "$(ids_of "$P" | cut -d' ' -f1)" = 0 ] \
+             && ! grep -q -v -x -e '' -e "$(printf 'E\tdown')" "$TMPD/out"; then
+          # root's supervisord of a pod, asked as nobody and not let in (or no answer at all):
+          # without python3 on the host neither its files nor its socket are reached by root,
+          # it is not "down"
+          printf 'E\tnopython\n' > "$TMPD/out"
+        fi
+      fi
     fi
   else
     home=$(pm2_home "$P")
@@ -467,15 +842,18 @@ while IFS=$'\t' read -r P KIND; do
     id=$(cid_of "$P")
     : > "$TMPD/out"
     # a docker container's own node runs there by docker exec, confined like the container itself
-    # (as its root too: pm2 keeps rpc.sock to its own user); elsewhere as ns_as says
-    if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
+    # (as its root too: pm2 keeps rpc.sock to its own user); elsewhere as ns_as says, in its cgroup
+    if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P" && r=$(dx_why "$id" "$P"); then
+      printf 'E\t%s\n' "$r" > "$TMPD/out"
+    elif [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
       # shellcheck disable=SC2046
       timeout -k 5 "$TO" docker exec -u "$(ids_of "$P" | tr ' ' :)" "$id" "$exe" -e "$PM2_JS" "$home" \
         $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null
     elif o=$(ns_as "$P" "$exe"); then
-      # shellcheck disable=SC2046,SC2086
-      timeout -k 5 "$TO" nsenter -t "$P" $o -- "$exe" -e "$PM2_JS" "$home" \
-        $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null
+      # shellcheck disable=SC2046
+      nsx "$P" "$TO" "$o" "$exe" -e "$PM2_JS" "$home" \
+        $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null \
+        || { r=$(nsx_why $?) && printf 'E\t%s\n' "$r" > "$TMPD/out"; }
     fi
   fi
   e=$(awk -F'\t' '$1 == "E" { print $2; exit }' "$TMPD/out")

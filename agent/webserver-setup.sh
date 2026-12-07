@@ -45,7 +45,33 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
-KERVAX_SETUP_VERSION=0.31  # MAJOR.MINOR; compared component-wise
+# 0.37: a container skipped for its memory or freeze (0.36) left the log map, and the counter of
+# its nginx fell silent; its rows of the last map stay now.
+# 0.36: page cache counted as used: a container with a big cache but little else under its limit was
+# skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
+# a container at its memory limit or a frozen one (nginx -T, cat of a certificate, a config test) is
+# skipped the same way, with a line in the journal.
+# 0.35: the client could go into the memory cgroup of a container at its limit and get the
+# container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
+# above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
+# enter a frozen (paused) cgroup or one /proc/PID/cgroup names twice or with a control character.
+# 0.34: without python3 the configs of a container were read by its own sh in its mount and PID
+# namespaces only, and that sh stayed in the helper's cgroup: outside the container's device cgroup (a node
+# its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
+# devices, pids and memory of v1), and nothing runs when that cannot be joined.
+# Its network namespace is entered too.
+# 0.33: without python3 on the host the nginx and traefik configs of a container or a pod were
+# not read at all (their domains, real IP settings and ingress hosts were lost): they are read
+# inside its own namespaces as its own user then (root of a container as nobody). rootio no longer
+# opens a device node or a fifo under a config's name, and expands a pattern in any component.
+# 0.32: the nginx configs of a pod (its domains, whom it believes about the client address, the
+#       upstream names of ingress-nginx) and the static config of Traefik were read through
+#       /proc/PID/root by the host's path walk: an absolute symlink or ".." in a container led
+#       root to a file of the host, and what matched went to the report. They are opened inside
+#       the process' own root now, by kervax-web-rootio.py: one component at a time with
+#       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
+#       the files of a server on the host itself are read
+KERVAX_SETUP_VERSION=0.37  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -61,6 +87,183 @@ if [ "$(id -u)" != 0 ]; then echo "Root required." >&2; exit 1; fi
 # kube-setup).
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" "$STATE_DIR/versions" "$STATE_DIR/report.d"
 
+# Files of a server process as the process itself sees them (0.32), for both scripts below
+cat > "$HELPER_DIR/kervax-web-rootio.py.new" <<'ROOTIO_EOF'
+"""Files and sockets of a process as the process itself sees them, read by root of the host.
+
+Through /proc/PID/root an absolute symlink and ".." in a container are resolved by the kernel from
+the root of the host: a container's /etc/nginx/conf.d/x.conf -> /etc/shadow led root to the host's
+file. Here every component is opened relative to an already opened directory with O_NOFOLLOW, a
+symlink is read and resolved against the process' own root, and ".." never goes above it: what
+openat2(RESOLVE_IN_ROOT) does. Nothing of the process is run. Usage:
+  cat PID CAP PATH...       each regular file (any component may be a pattern), CAP bytes of it
+  sock PID PATH CMD...      runs CMD with @SOCK@ replaced by /proc/self/fd/N of the socket
+"""
+import fcntl
+import fnmatch
+import os
+import stat
+import sys
+
+PROC = os.environ.get("KERVAX_ROOTIO_PROC", "/proc")
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+OPATH = getattr(os, "O_PATH", 0)
+WILD = set("*?[")
+if not NOFOLLOW or not DIRECTORY or not OPATH:
+    raise SystemExit(1)
+
+
+def root_fd(pid):
+    if not pid.isdigit():
+        raise ValueError("bad pid")
+    procfd = os.open(PROC, os.O_RDONLY | DIRECTORY | CLOEXEC)
+    try:
+        pidfd = os.open(pid, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=procfd)
+    finally:
+        os.close(procfd)
+    try:
+        # the magic link of the pinned PID directory: a process that is gone makes this fail
+        return os.open("root", os.O_RDONLY | DIRECTORY | CLOEXEC, dir_fd=pidfd)
+    finally:
+        os.close(pidfd)
+
+
+def parts(path):
+    return [x for x in path.split("/") if x]
+
+
+def resolve(root, path, kind):
+    """An fd of path inside root: kind "dir", "file" (a regular one) or "sock" (O_PATH)."""
+    stack = [os.dup(root)]
+    todo = parts(path)[::-1]
+    links = 0
+    try:
+        while todo:
+            name = todo.pop()
+            if name == ".":
+                continue
+            if name == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                continue
+            st = os.stat(name, dir_fd=stack[-1], follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                links += 1
+                if links > 40:
+                    raise ValueError("too many symlinks")
+                target = os.readlink(name, dir_fd=stack[-1])
+                if target.startswith("/"):
+                    while len(stack) > 1:
+                        os.close(stack.pop())
+                todo.extend(parts(target)[::-1])
+                continue
+            if todo or kind == "dir":
+                stack.append(os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC, dir_fd=stack[-1]))
+                continue
+            # O_PATH first: opening a device node or a fifo is an action of its own, done by
+            # root of the host; only a regular file is opened for reading, through its O_PATH fd
+            fd = os.open(name, OPATH | NOFOLLOW | CLOEXEC, dir_fd=stack[-1])
+            fst = os.fstat(fd)
+            ok = (stat.S_ISSOCK(fst.st_mode) if kind == "sock" else stat.S_ISREG(fst.st_mode)) \
+                and (fst.st_dev, fst.st_ino) == (st.st_dev, st.st_ino)
+            if not ok:
+                os.close(fd)
+                raise ValueError("not a " + kind)
+            if kind == "sock":
+                return fd
+            try:
+                return os.open("/proc/self/fd/%d" % fd, os.O_RDONLY | CLOEXEC)
+            finally:
+                os.close(fd)
+        if kind != "dir":
+            raise ValueError("not a " + kind)
+        return os.dup(stack[-1])
+    finally:
+        for fd in stack:
+            os.close(fd)
+
+
+def expand(root, path):
+    """Patterns in any component, like the shell: no dot files unless asked for, 256 paths at most."""
+    ps = parts(path)
+    if not any(WILD & set(x) for x in ps):
+        return [path]
+    found = [[]]
+    for comp in ps:
+        if not WILD & set(comp):
+            found = [f + [comp] for f in found]
+            continue
+        more = []
+        for f in found:
+            try:
+                dfd = resolve(root, "/" + "/".join(f), "dir")
+            except (OSError, ValueError):
+                continue
+            try:
+                names = sorted(n for n in os.listdir(dfd)
+                               if fnmatch.fnmatchcase(n, comp) and (comp.startswith(".") or not n.startswith(".")))
+            finally:
+                os.close(dfd)
+            more.extend(f + [n] for n in names)
+            if len(more) >= 256:
+                break
+        found = more[:256]
+    return ["/" + "/".join(f) for f in found]
+
+
+def cat(pid, cap, paths):
+    root = root_fd(pid)
+    done = 0
+    try:
+        for path in paths:
+            for one in expand(root, path):
+                try:
+                    fd = resolve(root, one, "file")
+                except (OSError, ValueError):
+                    continue
+                try:
+                    left = cap
+                    while left > 0:
+                        chunk = os.read(fd, min(65536, left))
+                        if not chunk:
+                            break
+                        os.write(1, chunk)
+                        left -= len(chunk)
+                    os.write(1, b"\n")
+                    done += 1
+                finally:
+                    os.close(fd)
+    finally:
+        os.close(root)
+    return 0 if done else 1
+
+
+def sock(pid, path, argv):
+    root = root_fd(pid)
+    try:
+        fd = resolve(root, path, "sock")
+    finally:
+        os.close(root)
+    # inherited by the command; fcntl, not os.set_inheritable: older Pythons fail it on O_PATH
+    fcntl.fcntl(fd, fcntl.F_SETFD, 0)
+    argv = ["/proc/self/fd/%d" % fd if a == "@SOCK@" else a for a in argv]
+    os.execvp(argv[0], argv)
+
+
+try:
+    if sys.argv[1] == "cat":
+        sys.exit(cat(sys.argv[2], int(sys.argv[3]), sys.argv[4:]))
+    elif sys.argv[1] == "sock" and len(sys.argv) > 4:
+        sock(sys.argv[2], sys.argv[3], sys.argv[4:])
+    raise ValueError("usage")
+except (OSError, ValueError, IndexError):
+    sys.exit(1)
+ROOTIO_EOF
+chmod 0644 "$HELPER_DIR/kervax-web-rootio.py.new" && mv -f "$HELPER_DIR/kervax-web-rootio.py.new" "$HELPER_DIR/kervax-web-rootio.py"
+chown root:root "$HELPER_DIR/kervax-web-rootio.py"
+
 # -- refresh script (root, on a timer). Single quotes keep the body literal, no expansion. --
 # Written next to the old one and swapped in with mv: bash reads a running script as it goes,
 # and rewriting it in place (cat >) made a run that was in progress continue from the same
@@ -69,6 +272,8 @@ cat > "$HELPER.new" <<'HELPER_EOF'
 #!/usr/bin/env bash
 # Collects server_name from host and container nginx plus apache namevhost -> web-sites.json.
 set -u
+# the journal, whatever a call redirects: why nothing ran in a container (nsx)
+exec {NSX_ERR}>&2
 OUT=/var/lib/kervax/web-sites.json
 TMP="$OUT.tmp.$$"
 
@@ -106,7 +311,7 @@ collect_nginx() {
     # nginx containers (root dumps them via docker exec directly, bypassing the agent proxy)
     docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null \
       | awk '/nginx/{print $1}' | sort -u | while read -r c; do
-        [ -n "$c" ] && docker exec "$c" nginx -T 2>/dev/null | extract_nginx
+        [ -n "$c" ] && dx_ok "$c" && docker exec "$c" nginx -T 2>/dev/null | extract_nginx
       done
   fi
 }
@@ -282,6 +487,17 @@ container_logs() {
   # имя контейнера - для показа: в пути json-лога только хеш, и без доменов лог в панели
   # был бы безымянным
   cname=$(docker inspect --format '{{.Name}}' "$c" 2>/dev/null); cname=${cname#/}
+  if ! dx_ok "$c"; then
+    # nginx -T is not run there (memory, frozen): its rows of the last map stay - by its name, its
+    # json log or a file under one of its bind mounts - or the counter of its nginx falls silent
+    KVX_KEY=${cname:+docker:$cname} KVX_LP=$logpath KVX_MOUNTS=$mounts awk -F'\t' '
+      BEGIN { n = split(ENVIRON["KVX_MOUNTS"], ms, "\n")
+              for (i = 1; i <= n; i++) { s = ms[i]; sub(/^[^|]*\|/, "", s); sub(/\/+$/, "", s); if (s != "") src[s] = 1 } }
+      $1 == "" { next }
+      $1 == ENVIRON["KVX_KEY"] || $1 == ENVIRON["KVX_LP"] { print; next }
+      { for (s in src) if (substr($1, 1, length(s) + 1) == s "/") { print; next } }' /var/lib/kervax/web-logs.tsv 2>/dev/null
+    return 0
+  fi
   # Coolify называет контейнеры <id приложения>-<время деплоя>
   # (x47reo0hm6t0s5gwq1fziepm-082822316403): в панели такое ни о чем не говорит и меняется
   # с каждым деплоем, а с ним строка графика и заглушенный лог. Имя приложения Coolify
@@ -338,16 +554,151 @@ nginx_container_ids() {
   done | sort -u -k1,1
 }
 
+# Files of a server process as it sees them: inside its own root, never by the host's path walk
+# through /proc/PID/root (an absolute symlink or ".." in a container leads there to the host).
+# Patterns are expanded. Without python3 a container's are read inside its namespaces as its user
+ROOTIO=/lib65/kervax/kervax-web-rootio.py
+ROOTIO_PY=$(command -v python3 2>/dev/null || true)
+[ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
+[ -f "$ROOTIO" ] || ROOTIO_PY=""
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
+# one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
+# cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
+# against that limit, and with memory.oom.group the whole container would be killed for it), and the
+# child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
+# 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
+  else
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l r=0 f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      l=$(cg_of "$p") || r=$?
+      [ "$r" != 0 ] || [ -n "$l" ] || r=1
+      case "$r" in
+        0) mapfile -t f <<< "$l" ;;
+        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 122 ;;
+        3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 123 ;;
+        *) echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 125 ;;
+      esac ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
+while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
+# docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
+# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# cg_of cannot join is no reason here: docker exec confines the command itself
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
+}
+dx_ok() { # container [its pid] -> status 1 and a line in the journal when docker exec is skipped
+  local w
+  w=$(dx_why "$@") || return 0
+  echo "container $1: ${w/memory/less than 64 MiB left under its memory limit}, docker exec skipped" >&"${NSX_ERR:-2}"
+  return 1
+}
+root_cat() { # pid path-or-pattern...
+  local p=$1 g f u
+  shift
+  if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 4194304 "$@" 2>/dev/null; return; fi
+  if [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+     && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; then
+    for g in "$@"; do
+      for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
+    done
+    return 0
+  fi
+  # without python3: inside the server's own namespaces, as its own user (root of a container as
+  # nobody), by its own sh and cat - nothing of the host is reached from there
+  read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$p/status" 2>/dev/null) \
+    && [ -n "$u" ] || return 1
+  [ "$u" = 0 ] && { u=65534; g=65534; }
+  # its network namespace too, and its cgroup (nsx): the container's own sh runs there confined
+  # like the container itself
+  nsx "$p" 10 "-m -n -p -S $u -G $g" /bin/sh -c \
+    'for g in "$@"; do for f in $g; do [ -f "$f" ] && cat -- "$f"; done; done; exit 0' sh "$@" 2>/dev/null
+}
+
 # Лог пода по id его контейнера: kubelet держит симлинк
 # /var/log/containers/<под>_<ns>_<контейнер>-<id>.log -> /var/log/pods/.../0.log
-# Домены - из конфига nginx внутри контейнера: читаем его через /proc/<pid>/root, в
+# Домены - из конфига nginx внутри контейнера: читаем его внутри его корня (root_cat), в
 # контейнер ничего не запускаем. У ingress-nginx там все хосты его Ingress, и без них
 # строка в панели называлась только именем пода.
 pod_log_by_id() {
   names=""
   if [ -n "${2:-}" ] && [ -d "/proc/$2/root/etc/nginx" ]; then
-    names=$(cat "/proc/$2/root/etc/nginx/nginx.conf" "/proc/$2/root/etc/nginx/conf.d/"*.conf \
-              "/proc/$2/root/etc/nginx/sites-enabled/"* 2>/dev/null | extract_nginx | sort -u | tr '\n' ' ')
+    names=$(root_cat "$2" /etc/nginx/nginx.conf '/etc/nginx/conf.d/*.conf' '/etc/nginx/sites-enabled/*' \
+              | extract_nginx | sort -u | tr '\n' ' ')
     names=${names% }
   fi
   for l in /var/log/containers/*-"$1".log; do
@@ -558,6 +909,7 @@ cfg_test() {
   if [ -n "$c" ]; then
     pid1=$(docker inspect -f '{{.State.Pid}}' "$c" 2>/dev/null) || return 0
     case "$pid1" in ''|0|*[!0-9]*) return 0 ;; esac
+    dx_ok "$c" "$pid1" || return 0
   fi
   cfg_find "$srv" "$pid1" || return 0
   "cfg_$srv" || return 0
@@ -624,6 +976,7 @@ collect_certs() {
   command -v docker >/dev/null 2>&1 || return 0
   while read -r c; do
     [ -n "$c" ] || continue
+    dx_ok "$c" || continue
     while IFS= read -r f; do
       docker exec "$c" cat "$f" 2>/dev/null | cert_add "$c" "$f"
     done < <(docker exec "$c" nginx -T 2>/dev/null | cert_paths)
@@ -743,10 +1096,11 @@ collect_realip_nginx() {
   fi
   nginx_container_ids | while read -r id pid; do
     if command -v docker >/dev/null 2>&1 && name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null); then
+      dx_ok "$id" "$pid" || continue
       docker exec "$id" nginx -T 2>/dev/null | extract_realip | realip_item nginx "${name#/}"
     elif [ -d "/proc/$pid/root/etc/nginx" ]; then
-      cat "/proc/$pid/root/etc/nginx/nginx.conf" "/proc/$pid/root/etc/nginx/conf.d/"*.conf \
-        "/proc/$pid/root/etc/nginx/sites-enabled/"* 2>/dev/null | extract_realip | realip_item nginx "pod $(pod_of "$id")"
+      root_cat "$pid" /etc/nginx/nginx.conf '/etc/nginx/conf.d/*.conf' '/etc/nginx/sites-enabled/*' \
+        | extract_realip | realip_item nginx "pod $(pod_of "$id")"
     fi
     echo
   done
@@ -793,7 +1147,7 @@ collect_realip_caddy() {
 # ipStrategy (depth, excludedIPs) is set: only those count as allow/deny that believe the header
 # (docker labels, arguments, the static file).
 collect_realip_traefik() {
-  local p pid cid where args files from acl ports f
+  local p pid cid where args files from acl ports f conf
   for p in /proc/[0-9]*; do
     [ "$(cat "$p/comm" 2>/dev/null)" = traefik ] || continue
     pid=${p#/proc/}
@@ -806,14 +1160,14 @@ collect_realip_traefik() {
       where="pod $(pod_of "$cid")"
     fi
     args=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null)
-    files=""
-    for f in $(printf '%s\n' "$args" | sed -n 's/^--configfile=//Ip') /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml; do
-      [ -f "/proc/$pid/root$f" ] && files="$files /proc/$pid/root$f"
-    done
+    # the static config as Traefik sees it, inside its root
+    files=$(printf '%s\n' "$args" | sed -n 's/^--configfile=//Ip')
+    # shellcheck disable=SC2086
+    conf=$(root_cat "$pid" $files /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml)
     from=$(printf '%s\n' "$args" | grep -iE '^--entrypoints\.[^.]+\.forwardedheaders\.trustedips=' | sed 's/^[^=]*=//' | tr ',' ' ')
     printf '%s\n' "$args" | grep -qiE '^--entrypoints\.[^.]+\.forwardedheaders\.insecure(=true)?$' && from="$from *"
-    if [ -n "$files" ]; then
-      from="$from $(cat $files 2>/dev/null | awk '
+    if [ -n "$conf" ]; then
+      from="$from $(printf '%s\n' "$conf" | awk '
         tolower($0) ~ /forwardedheaders/ { left = 8; next }
         left > 0 { left--
           if (tolower($0) ~ /insecure[[:space:]]*[:=][[:space:]]*true/) print "*"
@@ -821,7 +1175,7 @@ collect_realip_traefik() {
     fi
     [ -n "$(printf '%s' "$from" | tr -d ' \n')" ] || continue
     acl=0
-    { printf '%s\n' "$args"; cat $files 2>/dev/null
+    { printf '%s\n' "$args"; printf '%s\n' "$conf"
       command -v docker >/dev/null 2>&1 && for c in $(label_containers); do docker inspect --format '{{json .Config.Labels}}' "$c" 2>/dev/null; done
     } | grep -qi 'ipstrategy' && acl=1
     ports=$(printf '%s\n' "$args" | sed -n 's/^--entrypoints\.[^.]*\.address=.*:\([0-9][0-9]*\).*$/\1/Ip' | sort -u)
@@ -869,6 +1223,8 @@ cat > "$RATE.new" <<'RATE_EOF'
 # строк с 5xx (значения секретов в query замаскированы здесь же, на ноде). У Caddy логов
 # нет - там разница его собственных счетчиков запросов с прошлого запуска.
 set -u
+# the journal, whatever a call redirects: why nothing ran in a container (nsx)
+exec {NSX_ERR}>&2
 # Кладём в report.d: агент отдаёт этот каталог панели как есть, своей версии ему для
 # новых блоков не нужно.
 OUT=/var/lib/kervax/report.d/web-rate.json
@@ -1215,8 +1571,122 @@ ipmap_load() {
   IPMAP=$(docker ps -q 2>/dev/null | xargs -r docker inspect \
           -f '{{.Name}}{{range .NetworkSettings.Networks}} {{.IPAddress}}{{end}}' 2>/dev/null | sed 's#^/##')
 }
+# Files of a server process as it sees them: inside its own root, never by the host's path walk
+# through /proc/PID/root (an absolute symlink or ".." in a container leads there to the host).
+# Patterns are expanded. Without python3 a container's are read inside its namespaces as its user
+ROOTIO=/lib65/kervax/kervax-web-rootio.py
+ROOTIO_PY=$(command -v python3 2>/dev/null || true)
+[ -n "$ROOTIO_PY" ] || [ ! -x /usr/libexec/platform-python ] || ROOTIO_PY=/usr/libexec/platform-python
+[ -f "$ROOTIO" ] || ROOTIO_PY=""
+HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
+# nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
+# cgroup, outside the container's device cgroup (a device node made by the container's root opens
+# there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
+# one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
+# cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
+# against that limit, and with memory.oom.group the whole container would be killed for it), and the
+# child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
+# 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
+  else
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
+  local p=$1 t=$2 o=$3 l r=0 f=()
+  shift 3
+  case " $o " in
+    *" -m "*)
+      l=$(cg_of "$p") || r=$?
+      [ "$r" != 0 ] || [ -n "$l" ] || r=1
+      case "$r" in
+        0) mapfile -t f <<< "$l" ;;
+        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 122 ;;
+        3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 123 ;;
+        *) echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 125 ;;
+      esac ;;
+  esac
+  # shellcheck disable=SC2016,SC2086
+  timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
+while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+    sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
+root_cat() { # pid path-or-pattern...
+  local p=$1 g f u
+  shift
+  if [ -n "$ROOTIO_PY" ]; then "$ROOTIO_PY" -I "$ROOTIO" cat "$p" 4194304 "$@" 2>/dev/null; return; fi
+  if [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
+     && [ "$(stat -L -c %d:%i "/proc/$p/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]; then
+    for g in "$@"; do
+      for f in $g; do [ -f "$f" ] && cat -- "$f" 2>/dev/null; done
+    done
+    return 0
+  fi
+  # without python3: inside the server's own namespaces, as its own user (root of a container as
+  # nobody), by its own sh and cat - nothing of the host is reached from there
+  read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$p/status" 2>/dev/null) \
+    && [ -n "$u" ] || return 1
+  [ "$u" = 0 ] && { u=65534; g=65534; }
+  # its network namespace too, and its cgroup (nsx): the container's own sh runs there confined
+  # like the container itself
+  nsx "$p" 10 "-m -n -p -S $u -G $g" /bin/sh -c \
+    'for g in "$@"; do for f in $g; do [ -f "$f" ] && cat -- "$f"; done; done; exit 0' sh "$@" 2>/dev/null
+}
 # Upstream ingress-nginx -> namespace, сервис, Ingress и хосты (0.28): строка "имя TAB ns/сервис
-# TAB ingress TAB хосты". Берем из nginx.conf контроллера через /proc/<pid>/root: у каждого
+# TAB ingress TAB хосты". Берем из nginx.conf контроллера внутри его корня (root_cat): у каждого
 # location там set $namespace, $ingress_name, $service_name и $proxy_upstream_name, а выше -
 # server_name. Только когда есть 503 без upstream, один раз за запуск.
 INGMAP=""
@@ -1226,7 +1696,7 @@ ingmap_load() {
   INGMAP=$(for p in /proc/[0-9]*; do
       [ "$(cat "$p/comm" 2>/dev/null)" = nginx ] || continue
       tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'master process' || continue
-      cat "$p/root/etc/nginx/nginx.conf" 2>/dev/null
+      root_cat "${p#/proc/}" /etc/nginx/nginx.conf
     done | ing_conf)
 }
 # до трех хостов на upstream; только имена из [A-Za-z0-9_.-], иначе JSON отчета сломается
