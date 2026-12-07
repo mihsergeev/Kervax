@@ -541,3 +541,63 @@ def test_cron_file_of_a_container_does_not_follow_a_symlink(tmp_path):
     # симлинк самого узла - его файл, читается как раньше
     r = _cron_file(tmp_path, f"1 /etc/cron.d/x 1 '' {link}", "host")
     assert "/node/only/secret-job" in r.stdout, r.stdout + r.stderr
+
+
+# ---- lock-файлы, kubeexpiry, sockfix, logerr ----
+
+@pytest.mark.parametrize("name,lock", [("cron-setup.sh", "/run/kervax-cron.lock"),
+                                       ("gitlab-setup.sh", "/run/kervax-gitlab.lock"),
+                                       ("logerr-setup.sh", "/run/kervax-logerr.lock"),
+                                       ("sockfix-setup.sh", "/run/kervax-sockfix.lock"),
+                                       ("kubeexpiry-setup.sh", "/run/kervax-kube-expiry.lock")])
+def test_lock_file_is_root_only(tmp_path, name, lock):
+    # lock 0644: любой пользователь узла открывал его на чтение, держал flock, и прогоны вставали
+    body = _heredoc(_src(name), "HELPER_EOF")
+    assert "/var/lock/" not in body
+    i = body.index(f"exec 9>{lock}")
+    head = body[:i]
+    assert head.rstrip().endswith("umask 077;") or head.rstrip().endswith("umask 077"), body[i - 120:i + 80]
+    rest = body[i:i + 200]
+    assert f"chmod 0600 {lock}" in rest and rest.index(f"chmod 0600 {lock}") < rest.index("flock")
+    # и по-настоящему: файл после этих строк 0600, даже если был 0644
+    line = [x for x in body[body.rindex("\n", 0, i) + 1:].splitlines()[:4] if "flock" not in x and "if " not in x]
+    lf = tmp_path / "x.lock"
+    lf.write_text("")
+    lf.chmod(0o644)
+    code = "\n".join(line).replace(lock, str(lf))
+    r = _bash("umask 022\n" + code + "\nstat -c %a " + str(lf) + "; umask\n")
+    assert r.stdout.split() == ["600", "0022"], r.stdout + r.stderr
+
+
+def test_kubeexpiry_temp_files_in_a_dir_of_their_own_and_python_36():
+    body = _heredoc(_src("kubeexpiry-setup.sh"), "HELPER_EOF")
+    # "$ROWS.err" рядом с файлом mktemp в /tmp: имя угадывается, симлинк туда успевали положить
+    assert "ROWS=$(mktemp)" not in body and "RDIR=$(mktemp -d)" in body and "ROWS=$RDIR/rows" in body
+    assert "trap 'rm -rf \"$RDIR\"' EXIT" in body
+    # subprocess.run(capture_output=) - Python 3.7+, в CentOS 7 python3 - 3.6
+    assert "capture_output" not in body
+
+
+def test_sockfix_diff_masks_a_url_password_and_a_password_flag():
+    src = _src("sockfix-setup.sh")
+    m = re.search(r"^SECRET = .*?(?=^def run\()", src, re.S | re.M).group(0)
+    ns: dict = {"re": re}
+    exec(m, ns)
+    mask = ns["mask"]
+    assert mask("+      - DATABASE_URL=postgres://app:fakepass@db:5432/app") == \
+        "+      - DATABASE_URL=postgres://app:***@db:5432/app"
+    assert mask("+    command: redis-server --requirepass fakepass --port 6379") == \
+        "+    command: redis-server --requirepass *** --port 6379"
+    assert mask('+    command: ["app", "--db-password=fakepass"]') == '+    command: ["app", "--db-password=***"]'
+    assert mask("     image: caddy:2") == "     image: caddy:2"
+    assert mask("+      - ACME_TOKEN=abc") == "+      - ACME_TOKEN=***"
+
+
+def test_logerr_does_not_read_a_log_path_with_an_apostrophe(tmp_path):
+    body = _heredoc(_src("logerr-setup.sh"), "HELPER_EOF")
+    line = re.search(r"^awk -F'\\t' '\$1 !~ .*$", body, re.M)
+    assert line, "the filter of log paths"
+    (tmp_path / "src").write_text("/var/log/pods/a_b_c/web/0.log\tpod a/b\tweb\n"
+                                  "/var/log/pods/x'$(id)'_b_c/web/0.log\tpod x/b\tweb\n")
+    r = _bash(f"TMPD={tmp_path}\n{line.group(0)}\ncat $TMPD/src\n")
+    assert r.stdout == "/var/log/pods/a_b_c/web/0.log\tpod a/b\tweb\n", r.stdout + r.stderr

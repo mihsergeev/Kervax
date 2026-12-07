@@ -41,7 +41,9 @@
 # container's root to a file of the node, a symlink to /proc/kcore or a fifo kept the run busy
 # until the unit's timeout, and a backslash sequence in a crontab file name (awk -v) made a row of
 # its own in the report. A symlink of a container is skipped, a read is cut at 256 KB and 10 s, a
-# name with a control character is not read, and names reach awk through its environment.
+# name with a control character is not read, and names reach awk through its environment. And:
+# the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+# every run stopped at flock. It is root's own now, 0600.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
@@ -72,7 +74,8 @@ MAX_JOBS=300   # jobs in the report
 MAX_RUN=5      # running copies of one job listed; all of them are counted
 FIRST_S=86400  # the first journal read looks a day back
 
-exec 9>/run/kervax-cron.lock
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>/run/kervax-cron.lock; umask 022; chmod 0600 /run/kervax-cron.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
 # A run killed by SIGKILL leaves its staging directory behind: the EXIT trap never ran.

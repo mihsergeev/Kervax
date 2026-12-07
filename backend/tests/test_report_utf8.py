@@ -30,6 +30,6 @@ def test_logerr_helper_hands_over_valid_utf8():
     """logerr-setup 0.4: перед выдачей отчет проходит iconv -c, обрезанная буква не уходит в панель."""
     from pathlib import Path
     src = (Path(__file__).resolve().parents[2] / "agent" / "logerr-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.4" in src and b"\r" not in src.encode()
+    assert "KERVAX_SETUP_VERSION=0.5" in src and b"\r" not in src.encode()
     conv, move = src.index('iconv -f UTF-8 -t UTF-8 -c "$OUT.tmp.$$"'), src.index('mv -f "$OUT.tmp.$$" "$OUT"')
     assert conv < move

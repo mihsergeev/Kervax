@@ -29,6 +29,8 @@
 # 0.3: the cat of VERSION and gitlab-psql went into the container by docker exec whatever was left
 # under its memory limit: a container at its limit or paused is not asked now (cg_of/dx_why, as the
 # collector helpers), its row says why ("dx"), and what runs there asks the OOM killer to take it first.
+# And: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+# every run stopped at flock. It is root's own now, 0600.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
@@ -61,7 +63,8 @@ AU_SCRIPT=${KERVAX_GITLAB_AU:-/lib65/scripts/gitlab-autoupgrade.sh}
 AU_DIR=${KERVAX_GITLAB_AU_DIR:-/lib65/gitlab-autoupgrade}
 CRON_FILES=${KERVAX_GITLAB_CRON:-"/etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /var/spool/cron/*"}
 
-exec 9>/run/kervax-gitlab.lock
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>/run/kervax-gitlab.lock; umask 022; chmod 0600 /run/kervax-gitlab.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
 

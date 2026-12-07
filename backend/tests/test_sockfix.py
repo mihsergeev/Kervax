@@ -353,7 +353,7 @@ def test_edge_item_and_override_file(tmp_path):
 
 
 def test_helper_script():
-    assert "KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR" in SRC and "KERVAX_SETUP_WHEN=" in SRC and "\r" not in SRC
+    assert "KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR" in SRC and "KERVAX_SETUP_WHEN=" in SRC and "\r" not in SRC
     # 0.2 ставится и туда, где обычный caddy без меток docker: его образ тоже смотрит в интернет
     assert "grep -q -e caddy -e traefik" in SRC
     # ничего не применяет: только копия файла 0600 в своем каталоге и отчет
