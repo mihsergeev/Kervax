@@ -7677,7 +7677,7 @@ func kubeCronEvents(cl *http.Client, kc *kubeConf, now time.Time) (map[string]ku
 var (
 	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;&]+`)
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretURL   = regexp.MustCompile(`(://[^/\s:@]*):[^@/\s]+@`) // и без логина: redis://:пароль@
+	secretURL   = regexp.MustCompile(`(://[^/\s:@]*):[^/\s]+@`) // и без логина, и с @ в пароле: до последнего @ перед путем
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
 )
 
@@ -7711,11 +7711,14 @@ var (
 	}
 )
 
-// Пароли в аргументах внутри строки журнала (sudo пишет COMMAND=... целиком)
+// Пароли в аргументах внутри строки журнала (sudo пишет COMMAND=... целиком). У sshpass -p ПАРОЛЬ
+// и -pПАРОЛЬ - только среди опций самого sshpass (getopt "+f:d:p:P:heVv"), до команды, которую он
+// запускает: у ssh -p2221 - это порт
 var (
 	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--(?:password|passwd|pass|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)[^\s"']+`)
-	logSecretShort = regexp.MustCompile(`(\b(?:sshpass\s+-p|redis-cli\b[^\n]*?\s-a)\s+)[^\s"']+`)
-	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader|sshpass)\b[^\n]*?\s-p)[^\s"']+`)
+	logSecretShort = regexp.MustCompile(`(\bredis-cli\b[^\n]*?\s-a\s+)[^\s"']+`)
+	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader)\b[^\n]*?\s-p)[^\s"']+`)
+	logSshpass     = regexp.MustCompile(`(\bsshpass(?:\s+-[hVve]*[fdP]\s*[^\s"']+|\s+-[hVve]+)*\s+-[hVve]*p\s*)[^\s"']+`)
 )
 
 // scrubLog - журнал системы без секретов. Тот же scrubSecrets, кроме правила длинных токенов:
@@ -7726,6 +7729,7 @@ func scrubLog(s string) string {
 	s = secretKV.ReplaceAllString(s, "${1}***")
 	s = logSecretFlag.ReplaceAllString(s, "${1}***")
 	s = logSecretShort.ReplaceAllString(s, "${1}***")
+	s = logSshpass.ReplaceAllString(s, "${1}***")
 	return logMysqlP.ReplaceAllString(s, "${1}***")
 }
 
@@ -7737,24 +7741,60 @@ func scrubCmdline(cl string) string {
 		prog = filepath.Base(words[0])
 	}
 	maskNext := false
+	// опции sshpass - до первого слова без '-': дальше идет его команда (ssh -p2221 - это порт)
+	sshOpts, sshArg := prog == "sshpass", false
 	for i, w := range words {
 		if maskNext && w != "" {
 			words[i] = "***"
 			maskNext = false
 			continue
 		}
+		if sshOpts && i > 0 && w != "" {
+			if sshArg { // аргумент -f/-d/-P
+				sshArg = false
+				continue
+			}
+			if w == "--" {
+				sshOpts = false
+				continue
+			}
+			if len(w) > 1 && w[0] == '-' {
+				var next, pass bool
+				words[i], next, pass = sshpassOpt(w)
+				maskNext, sshArg = next && pass, next && !pass
+				continue
+			}
+			sshOpts = false
+		}
 		lw := strings.ToLower(w)
 		switch {
 		case cmdSecretFlags[lw]:
 			maskNext = true
-		case (prog == "sshpass" && w == "-p") || (prog == "redis-cli" && w == "-a"):
+		case prog == "redis-cli" && w == "-a":
 			maskNext = true
-		// sshpass, как и mysql, берет пароль и слитно: sshpass -pПАРОЛЬ
-		case (cmdMysqlLike[prog] || prog == "sshpass") && strings.HasPrefix(w, "-p") && len(w) > 2 && !strings.HasPrefix(w, "-port"):
+		case cmdMysqlLike[prog] && strings.HasPrefix(w, "-p") && len(w) > 2 && !strings.HasPrefix(w, "-port"):
 			words[i] = "-p***"
 		}
 	}
 	return scrubSecrets(strings.Join(words, " "))
+}
+
+// sshpassOpt - слово опций sshpass как его разбирает getopt "+f:d:p:P:heVv": флаги можно
+// склеить (-vpПАРОЛЬ), у f, d, P и p аргумент слитно или следующим словом. Пароль слитно
+// маскируется здесь; next - следующее слово аргумент опции, pass - этот аргумент пароль.
+func sshpassOpt(w string) (out string, next, pass bool) {
+	for j := 1; j < len(w); j++ {
+		switch w[j] {
+		case 'p':
+			if j+1 < len(w) {
+				return w[:j+1] + "***", false, false
+			}
+			return w, true, true
+		case 'f', 'd', 'P':
+			return w, j+1 == len(w), false
+		}
+	}
+	return w, false, false
 }
 
 // kubeVolumes — постоянные тома (PV). Нужны аудиту бэкапа: том на hostPath/local — это
@@ -8026,7 +8066,8 @@ func kubePods(cl *http.Client, kc *kubeConf) ([]kubePod, bool) {
 					if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Name != "" {
 						ref.Secret = e.ValueFrom.SecretKeyRef.Name
 						ref.Key = e.ValueFrom.SecretKeyRef.Key
-					} else if e.Value != "" && !secretVarLike(e.Name) && scrubSecrets(e.Value) == e.Value {
+					} else if e.Value != "" && !secretVarLike(e.Name) &&
+						!secretURL.MatchString(e.Value) && !secretKV.MatchString(e.Value) {
 						// plain — только НЕсекретные (user/database); DATABASE_URL с паролем в
 						// адресе - тоже кред-переменная по имени, но ее значение не отдаем
 						ref.Value = e.Value

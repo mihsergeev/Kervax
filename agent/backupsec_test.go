@@ -241,7 +241,7 @@ func TestSpoolRejectsNewlines(t *testing.T) {
 // Пароль без логина в адресе (redis://:пароль@) и слитный пароль sshpass -pПАРОЛЬ
 func TestScrubPasswordWithoutUserAndAttachedSshpass(t *testing.T) {
 	for in, scrub := range map[string]func(string) string{
-		"celery worker -b redis://:fakepass@redis:6379/0": scrubCmdline,
+		"celery worker -b redis://:fakepass@redis:6379/0":  scrubCmdline,
 		"sshpass -pfakepass ssh -p 2221 host":              scrubCmdline,
 		"/usr/bin/sshpass -pfakepass rsync -a x host:/y":   scrubCmdline,
 		"app: connect redis://:fakepass@cache:6379 failed": scrubSecrets,
@@ -281,6 +281,67 @@ func TestKubeCredPlainValueWithoutSecrets(t *testing.T) {
 	}
 	b, _ := json.Marshal(pods[0].Cred)
 	if strings.Contains(string(b), "fakepass") || !strings.Contains(string(b), `"value":"app"`) {
+		t.Fatalf("cred %s", b)
+	}
+}
+
+// Опции sshpass - только до его команды: -p2221 у ssh и -pav у rsync - не пароль
+func TestScrubSshpassOptionsOnly(t *testing.T) {
+	for in, want := range map[string]string{
+		"sshpass -f /etc/pw ssh -p2221 host":       "sshpass -f /etc/pw ssh -p2221 host",
+		"sshpass -f /etc/pw ssh -p 2221 host":      "sshpass -f /etc/pw ssh -p 2221 host",
+		"sshpass -e rsync -pav src host:/dst":      "sshpass -e rsync -pav src host:/dst",
+		"sshpass -pfakepass scp -P 2221 a host:b":  "sshpass -p*** scp -P 2221 a host:b",
+		"sshpass -v -p fakepass ssh -p2221 host":   "sshpass -v -p *** ssh -p2221 host",
+		"sshpass -vpfakepass ssh host":             "sshpass -vp*** ssh host",
+		"sshpass -P assword: -p fakepass ssh host": "sshpass -P assword: -p *** ssh host",
+	} {
+		if got := scrubCmdline(in); got != want {
+			t.Errorf("cmdline %q -> %q, want %q", in, got, want)
+		}
+		log := "sudo: u : COMMAND=/usr/bin/" + in
+		if got, want := scrubLog(log), "sudo: u : COMMAND=/usr/bin/"+want; got != want {
+			t.Errorf("log %q -> %q, want %q", log, got, want)
+		}
+	}
+}
+
+// Пароль с @ маскируется целиком; адреса без пароля не трогаются
+func TestScrubURLPasswordWithAt(t *testing.T) {
+	for in, want := range map[string]string{
+		"redis://:p@ss@cache:6379":        "redis://:***@cache:6379",
+		"amqp://guest:fake@pw@mq:5672/vh": "amqp://guest:***@mq:5672/vh",
+		"redis://cache:6379/0":            "redis://cache:6379/0",
+		"ssh://git@host:22/repo":          "ssh://git@host:22/repo",
+		"http://host:8080/a@b":            "http://host:8080/a@b",
+		"http://[::1]:8080/x":             "http://[::1]:8080/x",
+	} {
+		if got := scrubLog(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Безобидное длинное значение кред-переменной (имя пользователя) отдается как есть
+func TestKubeCredLongPlainValueKept(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		env := []map[string]string{
+			{"name": "POSTGRES_USER", "value": "svc_reporting_readonly_user_2024a"},
+			{"name": "DATABASE_URL", "value": "postgres://app@db:5432/app"},
+		}
+		json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
+			"metadata": map[string]any{"name": "db-0", "namespace": "sample"},
+			"spec":     map[string]any{"containers": []any{map[string]any{"name": "db", "image": "postgres:17", "env": env}}},
+			"status":   map[string]any{"phase": "Running"},
+		}}})
+	}))
+	defer srv.Close()
+	pods, _ := kubePods(srv.Client(), &kubeConf{Server: srv.URL})
+	if len(pods) != 1 || pods[0].Cred == nil {
+		t.Fatalf("pods %+v", pods)
+	}
+	b, _ := json.Marshal(pods[0].Cred)
+	if !strings.Contains(string(b), "svc_reporting_readonly_user_2024a") || !strings.Contains(string(b), "postgres://app@db:5432/app") {
 		t.Fatalf("cred %s", b)
 	}
 }
