@@ -413,3 +413,13 @@ def test_overlap_servers_matches_pairwise():
         ref = [len({o for o, oa, ob in flat if oa < b and ob > a}) for _sid, a, b in flat]
         assert _overlap_servers(flat) == ref
     assert _overlap_servers([]) == []
+    # пустые интервалы и полностью совпадающие простои разных серверов
+    t0 = base + timedelta(hours=1)
+    t1 = t0 + timedelta(minutes=10)
+    flat = [(1, t0, t1), (2, t0, t1), (3, t0, t1), (4, t0, t0), (5, t1, t1), (1, t1, t1 + timedelta(minutes=1)),
+            (6, t0 - timedelta(minutes=5), t0), (7, t1, t1 + timedelta(minutes=5))]
+    for _ in range(20):
+        rnd.shuffle(flat)
+        ref = [len({o for o, oa, ob in flat if oa < b and ob > a}) for _sid, a, b in flat]
+        assert _overlap_servers(flat) == ref
+    assert _overlap_servers([(1, t0, t0)]) == [0]
