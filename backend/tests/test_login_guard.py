@@ -215,3 +215,65 @@ async def test_forged_forwarded_address_is_not_allowlisted(client, auth_headers,
     async with factory() as s:
         bans = [b.key for b in await s.scalars(select(LoginBan))]
     assert bans == [key]
+
+
+async def test_ipv6_neighbours_share_one_counter(client: httpx.AsyncClient):
+    """С IPv6 /64 атакующий менял адрес каждые max_failures попыток: ключ счетчика - сеть /64."""
+    assert ratelimit.source_key("2001:db8:5:6::1") == "2001:db8:5:6::/64"
+    assert ratelimit.source_key("::ffff:203.0.113.5") == "203.0.113.5"
+    assert ratelimit.source_key("203.0.113.5") == "203.0.113.5"
+    for i in range(1, ratelimit.MAX_FAILURES + 1):
+        r = await client.post("/api/auth/login", json=BAD, headers=_from(f"2001:db8:5:6::{i:x}"))
+        assert r.status_code == 401
+    r = await client.post("/api/auth/login", json=GOOD, headers=_from("2001:db8:5:6:ffff::1"))
+    assert r.status_code == 429 and r.json()["detail"].startswith("locked:")
+    # соседняя /64 - другой клиент
+    assert (await client.post("/api/auth/login", json=GOOD, headers=_from("2001:db8:5:7::1"))).status_code == 200
+
+
+async def test_guessing_one_login_from_many_addresses_is_slowed_not_locked(client: httpx.AsyncClient, auth_headers,
+                                                                          monkeypatch):
+    """Подбор пароля к одной учетке со многих адресов: после USER_FREE неудач за час попытка под
+    этим логином ждет, но не дольше USER_DELAY_MAX, и с адреса из белого списка не ждет."""
+    from app import config
+
+    assert ratelimit.user_delay(ratelimit.USER_FREE - 1) == 0
+    assert ratelimit.user_delay(ratelimit.USER_FREE) == 1
+    assert ratelimit.user_delay(10**6) == ratelimit.USER_DELAY_MAX
+    # с пяти адресов по 4 неудачи: ни один адрес не заблокирован, а логин уже на пороге
+    for n in range(ratelimit.USER_FREE // 4):
+        for _ in range(4):
+            r = await client.post("/api/auth/login", json=BAD, headers=_from(f"198.51.100.{10 + n}"))
+            assert r.status_code == 401
+    app = client._transport.app  # type: ignore[attr-defined]
+    t0 = time.time()
+    async with app.state.session_factory() as s:
+        for _ in range(5):
+            await ratelimit.record_user_failure(s, "admin", now=t0)
+        await s.commit()
+        wait = await ratelimit.user_wait(s, "admin", now=t0)
+        assert 0 < wait <= 32
+        # задержка ограничена: после нее пароль снова проверяется
+        assert await ratelimit.user_wait(s, "admin", now=t0 + ratelimit.USER_DELAY_MAX + 1) == 0
+        # несуществующий логин - так же (иначе задержка выдавала бы, есть ли учетка)
+        for _ in range(ratelimit.USER_FREE + 5):
+            await ratelimit.record_user_failure(s, "nobody", now=t0)
+        await s.commit()
+        assert await ratelimit.user_wait(s, "nobody", now=t0) == wait
+    r = await client.post("/api/auth/login", json=GOOD, headers=_from("203.0.113.90"))
+    assert r.status_code == 429 and "под этим логином" in r.json()["detail"]
+    assert 0 < int(r.headers["Retry-After"]) <= 32
+    # другой логин не задет
+    await client.post("/api/users", headers=auth_headers,
+                      json={"username": "viewer2", "password": "viewer-pass-2026", "role": "viewer"})
+    r = await client.post("/api/auth/login", json={"username": "viewer2", "password": "viewer-pass-2026"},
+                          headers=_from("203.0.113.90"))
+    assert r.status_code == 200
+    # свой офис из белого списка входит сразу
+    monkeypatch.setenv("KERVAX_TRUSTED_PROXIES", "172.18.0.5")
+    config.get_settings.cache_clear()
+    r = await client.put("/api/login-guard", headers=auth_headers, json={
+        "max_failures": 5, "ban_minutes": 60, "allow": [{"net": "203.0.113.0/28", "note": "офис"}]})
+    assert r.status_code == 200
+    assert (await client.post("/api/auth/login", json=GOOD, headers=_from("203.0.113.9"))).status_code == 200
+

@@ -155,7 +155,8 @@ async def record_failure(
     moment = _now(now)
     session.add(LoginFailure(key=key, ts=moment, username=username[:64]))
     # чистим то, что уже никогда не попадёт в окно, — таблицы не растут
-    await session.execute(delete(LoginFailure).where(LoginFailure.ts < moment - timedelta(seconds=WINDOW)))
+    await session.execute(delete(LoginFailure).where(
+        LoginFailure.ts < moment - timedelta(seconds=WINDOW), ~LoginFailure.key.startswith(USER_PREFIX)))
     await session.execute(delete(LoginBan).where(LoginBan.until < moment - timedelta(days=2)))
     await session.flush()
     n = await _recent(session, key, moment)
@@ -176,6 +177,75 @@ async def record_failure(
         await session.execute(delete(LoginFailure).where(LoginFailure.key == key))
     await session.commit()
     return ban
+
+
+def source_key(ip: str) -> str:
+    """Ключ счетчика неудач для адреса клиента: IPv4 - адрес как есть, IPv6 - его сеть /64. У
+    одного клиента IPv6 обычно целая /64, и с точным адресом в ключе подбор шел дальше со
+    следующего адреса после каждых max_failures попыток. IPv4 внутри IPv6 (::ffff:a.b.c.d) - как
+    IPv4. Не адрес (прокси не определил клиента) - как есть."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if a.version == 6:
+        if a.ipv4_mapped:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+    return str(a)
+
+
+# Счетчик неудач по логину, со всех адресов вместе: подбор пароля к одной учетке с сотни адресов
+# (у каждого свой счет и свой max_failures) идет не быстрее одной попытки в USER_DELAY_MAX.
+# Учетку это не запирает: после USER_FREE неудач за USER_WINDOW следующая попытка под этим
+# логином ждет 1, 2, 4... секунд после прошлой неудачи, но не дольше USER_DELAY_MAX, и с адреса
+# из белого списка входа не ждет совсем. Пароль во время ожидания не проверяется, иначе ответ
+# выдавал бы верный. Строки - в login_failures с ключом "user:<логин>".
+USER_PREFIX = "user:"
+USER_WINDOW = 3600
+USER_FREE = 20
+USER_DELAY_MAX = 300
+
+
+def _user_key(username: str) -> str:
+    return (USER_PREFIX + (username or ""))[:64]
+
+
+def user_claim(username: str) -> str:
+    """Ключ захвата попытки (claim_attempt) для логина: с адресами не пересекается."""
+    return _user_key(username)
+
+
+def user_delay(failures: int) -> int:
+    """Сколько секунд ждать после прошлой неудачи, если за окно их было failures."""
+    if failures < USER_FREE:
+        return 0
+    return min(2 ** min(failures - USER_FREE, 16), USER_DELAY_MAX)
+
+
+async def record_user_failure(session: AsyncSession, username: str, *, now: float | None = None) -> None:
+    """Неудача под логином (существующим или нет - одинаково, иначе задержка выдавала бы, есть
+    ли такая учетка). Коммит - за record_failure или вызывающим."""
+    moment = _now(now)
+    session.add(LoginFailure(key=_user_key(username), ts=moment, username=(username or "")[:64]))
+    await session.execute(delete(LoginFailure).where(
+        LoginFailure.key.startswith(USER_PREFIX), LoginFailure.ts < moment - timedelta(seconds=USER_WINDOW)))
+
+
+async def user_wait(session: AsyncSession, username: str, *, now: float | None = None) -> int:
+    """Сколько секунд еще ждать попытке под этим логином (0 - можно проверять пароль)."""
+    moment = _now(now)
+    key = _user_key(username)
+    n, last = (await session.execute(
+        select(func.count(), func.max(LoginFailure.ts))
+        .where(LoginFailure.key == key, LoginFailure.ts >= moment - timedelta(seconds=USER_WINDOW))
+    )).one()
+    delay = user_delay(int(n or 0))
+    if not delay or last is None:
+        return 0
+    last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+    left = (last + timedelta(seconds=delay) - moment).total_seconds()
+    return max(0, int(left + 0.999))
 
 
 async def clear(session: AsyncSession, key: str) -> None:

@@ -46,11 +46,13 @@ class _Source:
     """Кто входит, для счетчика неудач: адрес за своими прокси (app/client_ip.py), обычный захват
     попытки и блокировка после неудач. Если адрес не определен (чужой прокси или шлюз docker),
     ключ - адрес этого прокси: все клиенты за ним делят счет и блокировку, админ видит подсказку
-    задать KERVAX_TRUSTED_PROXIES. Белый список - только для адреса за точно известными прокси."""
+    задать KERVAX_TRUSTED_PROXIES. Белый список - только для адреса за точно известными прокси.
+    key - ключ счетчика (IPv6 - сеть /64, ratelimit.source_key), ip - сам адрес для журнала."""
 
     def __init__(self, request: Request, guard: ratelimit.Guard) -> None:
         who = client_ip.request_client(request)
-        self.key, self.known = who.ip, who.known
+        self.ip, self.known = who.ip, who.known
+        self.key = ratelimit.source_key(who.ip)
         exact = who.known and who.exact
         self.trusted = exact and guard.allowed(who.ip) is not None
         if guard.allow and not exact and not who.quiet:
@@ -100,9 +102,12 @@ async def _record_failure(
     if src.trusted:
         await audit.record(session, username, action, key, "адрес в белом списке")
         return
+    await ratelimit.record_user_failure(session, username)
     ban = await ratelimit.record_failure(session, key, guard, username)
-    await audit.record(session, username, action, key,
-                       "" if src.known else "адрес клиента не определен, это адрес прокси (KERVAX_TRUSTED_PROXIES)")
+    note = "" if src.known else "адрес клиента не определен, это адрес прокси (KERVAX_TRUSTED_PROXIES)"
+    if key != src.ip:
+        note = f"адрес {src.ip}" + (f"; {note}" if note else "")
+    await audit.record(session, username, action, key, note)
     if ban is None:
         return
     minutes = round((ban.until - ban.created_at).total_seconds() / 60)
@@ -115,20 +120,36 @@ async def _record_failure(
         await _lockout_alert(session, settings, ban)
 
 
+def _busy() -> HTTPException:
+    return HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Подождите секунду и попробуйте снова",
+                         headers={"Retry-After": "1"})
+
+
 @asynccontextmanager
-async def _verify_attempt(session, src: _Source):
+async def _verify_attempt(session, src: _Source, username: str):
     async with ratelimit.claim_attempt(session, src.key, src.trusted) as claimed:
         if not claimed:
-            raise HTTPException(
-                status.HTTP_429_TOO_MANY_REQUESTS, "Подождите секунду и попробуйте снова",
-                headers={"Retry-After": "1"},
-            )
+            raise _busy()
         ban = None if src.trusted else await ratelimit.active_ban(session, src.key)
         if ban is not None:
             await ratelimit.note_blocked(session, ban)
             left = (_aware(ban.until) - datetime.now(timezone.utc)).total_seconds()
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, f"locked:{max(1, math.ceil(left / 60))}")
-        yield
+        # подбор одной учетки со многих адресов: задержка по логину (ratelimit.user_wait), пароль
+        # в это время не проверяется; адрес из белого списка не ждет
+        wait = 0 if src.trusted else await ratelimit.user_wait(session, username)
+        if wait:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"Слишком много неудачных входов под этим логином, попробуйте через {wait} сек.",
+                headers={"Retry-After": str(wait)},
+            )
+        # и одна проверка пароля на логин за раз: параллельные попытки с разных адресов иначе
+        # проходили бы задержку все вместе
+        async with ratelimit.claim_attempt(session, ratelimit.user_claim(username), src.trusted) as mine:
+            if not mine:
+                raise _busy()
+            yield
 
 
 async def _guarded(
@@ -138,7 +159,7 @@ async def _guarded(
     settings = get_settings()
     guard = await ratelimit.load(session)
     src = _Source(request, guard)
-    async with _verify_attempt(session, src):
+    async with _verify_attempt(session, src, username):
         passed = ok()
         if inspect.isawaitable(passed):
             passed = await passed
@@ -171,7 +192,7 @@ async def login(
     guard = await ratelimit.load(session)
     src = _Source(request, guard)
     key = src.key
-    async with _verify_attempt(session, src):
+    async with _verify_attempt(session, src, body.username):
         user = await session.scalar(select(User).where(User.username == body.username))
         # Проверяем и фиктивный хэш, чтобы время ответа не выдавало существование логина.
         password_ok = verify_password(body.password, user.password_hash if user else _DUMMY_HASH)
@@ -189,7 +210,7 @@ async def login(
         user.username, settings.jwt_secret, settings.jwt_ttl_minutes,
         user.token_version, user.id,
     )
-    await audit.record(session, user.username, "login_ok", key)
+    await audit.record(session, user.username, "login_ok", src.ip)
     return TokenResponse(access_token=token)
 
 

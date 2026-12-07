@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import totp
+from app import ratelimit, totp
 from app.models import User
 
 
@@ -124,6 +124,10 @@ async def test_2fa_code_cannot_be_replayed_by_parallel_logins(client, auth_heade
         return value
 
     monkeypatch.setattr(AsyncSession, "scalar", concurrent_read)
+    # одна проверка пароля на логин за раз (ratelimit.user_claim) отсекла бы вторую попытку еще до
+    # кода; здесь проверяем сам атомарный прием кода, поэтому у попыток разные ключи захвата
+    keys = iter(range(100))
+    monkeypatch.setattr(ratelimit, "user_claim", lambda name: f"user:{name}:{next(keys)}")
     body = {"username": "admin", "password": "testpass-2026", "otp": otp}
     replies = await asyncio.gather(*(
         client.post("/api/auth/login", json=body, headers={"X-Forwarded-For": ip})
