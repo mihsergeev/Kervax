@@ -83,7 +83,7 @@ async def prune_batches(factory, jobs, *, batch: int | None = None,
             if _clock() >= deadline:
                 return done, [name for name, *_rest in todo]
             name, model, cond, values = job
-            ids = select(model.id).where(cond).limit(batch)
+            ids = select(model.id).where(cond).order_by(model.id).limit(batch)
             stmt = delete(model) if values is None else update(model).values(**values)
             async with factory() as session:
                 res = await session.execute(stmt.where(model.id.in_(ids))
