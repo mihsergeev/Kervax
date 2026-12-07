@@ -262,6 +262,49 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     assert list(safe_out.glob("mysqldump-all-*.sql.gz"))
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_container_redis_dump_does_not_follow_a_symlink_it_planted(installed, legacy):
+    # docker cp копирует симлинк как симлинк: контейнер ставил /tmp/kervax.rdb -> файл хоста, и
+    # gzip -f от root шел по нему и клал файл хоста в каталог дампов
+    scratch, helper = installed
+    base = scratch / "data"
+    base.mkdir(mode=0o751)
+    result = setup_dump(helper, base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    script = scratch / "lib65/dumps.d/redis@db-a.sh"
+    new = 'docker exec "$CONT" cat /tmp/kervax.rdb > "$F"'
+    old = 'docker cp "$CONT":/tmp/kervax.rdb "$F" >/dev/null'
+    if legacy:
+        # скрипт, созданный до 0.57: refresh меняет ровно эту строку
+        script.write_text(script.read_text().replace(new, old), encoding="utf-8")
+        result = subprocess.run(["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+    victim = scratch / "host-secret"
+    victim.write_text("synthetic host secret\n", encoding="utf-8")
+    victim.chmod(0o600)
+    stub = scratch / "stub"
+    stub.mkdir()
+    docker = stub / "docker"
+    docker.write_text(
+        "#!/bin/bash\n"
+        'case "$1 ${3:-}" in\n'
+        "  'exec redis-cli'|'exec rm') exit 0 ;;\n"
+        "  'exec cat') printf 'REDIS0011-synthetic-dump'; exit 0 ;;\n"
+        "esac\n"
+        f'[ "$1" = cp ] && {{ ln -s {victim} "$3"; exit 0; }}\n'
+        "exit 0\n", encoding="utf-8")
+    docker.chmod(0o755)
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60,
+                            env={**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    dumps = list((base / "kervax-dumps/redis/db-a").glob("redis-*.rdb.gz"))
+    assert len(dumps) == 1
+    import gzip
+    assert gzip.decompress(dumps[0].read_bytes()) == b"REDIS0011-synthetic-dump"
+    assert victim.read_text() == "synthetic host secret\n"
+    assert old not in script.read_text()
+
+
 def test_system_directory_validator_rejects_root_without_any_filesystem_writes():
     source = (ROOT / "agent/backup-setup.sh").read_text(encoding="utf-8")
     body = "dump_sys_dir() {" + source.split("dump_sys_dir() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
