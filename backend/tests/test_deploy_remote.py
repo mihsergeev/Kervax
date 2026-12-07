@@ -26,6 +26,9 @@ s = pathlib.Path(os.environ['DEPLOY_FIXTURE_STATE'])
 with (s/'calls').open('a') as f: f.write(json.dumps(a)+'\n')
 mode = os.environ.get('DEPLOY_FIXTURE_MODE', '')
 if a[0] == 'inspect':
+    if 'config-hash' in a[2]:
+        print('db-hash')
+        sys.exit(0)
     if a[2] == '{{.State.StartedAt}}':
         from datetime import datetime, timezone
         print(datetime.fromtimestamp(time.time()-1, timezone.utc).isoformat())
@@ -38,7 +41,9 @@ elif a[:2] == ['image', 'inspect']:
 elif a[0] == 'tag':
     if mode == 'tag-fail' and a[-1].endswith(':prev'): sys.exit(23)
 elif a[0] == 'compose':
-    if 'config' in a:
+    if 'config' in a and '--hash' in a:
+        print('db ' + ('new-db-hash' if mode == 'db-changed' else 'db-hash'))
+    elif 'config' in a:
         print(json.dumps({'services':{'backend':{'environment':{'KERVAX_AGENT_SOURCE_GUARD':'1'}}}}))
     elif 'build' in a:
         (s/'built').touch()
@@ -282,6 +287,22 @@ def test_success_and_repeat_keep_private_settings_and_report_stderr_progress(dep
     assert repeat.returncode == 0, repeat.stdout+repeat.stderr
     assert (second / 'run.status').read_text().strip() == 'ok'
     assert_protected(deployment)
+
+
+@pytest.mark.parametrize('mode', ['', 'db-changed'])
+def test_changed_db_definition_stops_services_before_db_is_recreated(deployment, mode):
+    """compose recreates db whose definition changed together with the release: the old backend
+    and scheduler stop first, so Postgres does not restart under an alert being sent."""
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode == 0 and status == 'ok', result.stdout+result.stderr
+    stops = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'stop' in a]
+    ups = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'up' in a]
+    if mode:
+        assert len(stops) == 1 and stops[0] < ups[0]
+        assert calls[stops[0]][-2:] == ['backend', 'frontend']
+        assert 'the db definition changed' in result.stdout
+    else:
+        assert not stops
 
 
 def test_database_password_is_not_in_docker_arguments(deployment):

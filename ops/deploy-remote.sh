@@ -100,10 +100,27 @@ migration() {
     printf '%s\n' "$result"
 }
 
+# `up` of the services also recreates db when its definition changed (stop_grace_period,
+# command, image): compose recreates diverged dependencies. Postgres then restarted under the
+# old backend and scheduler still running: an alert POSTed just before the restart could not
+# record its outcome, became uncertain and was sent again 15 minutes later, ingest and stages
+# failed for the restart. So with a changed db the services stop first (each within its own
+# stop_grace_period, the scheduler finishes its stage), then db and the release start.
+# Without `config --hash` (old compose) nothing changes.
+db_changed() {
+    want=$(dc config --hash db 2>/dev/null | awk '$1 == "db" { print $2 }')
+    have=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' kervax-db-1 2>/dev/null)
+    [ -n "$want" ] && [ -n "$have" ] && [ "$want" != "$have" ]
+}
+
 # A pipe to tail hides compose's exit status on POSIX sh. Keep the useful last lines,
 # but an old healthy backend must not turn a failed frontend recreation into success.
 up() {
     refresh_proxy_peers || return 1
+    if db_changed; then
+        note "the db definition changed, compose recreates it: stopping $SERVICES first"
+        dc stop $SERVICES > "$RD/$KIND-stop.log" 2>&1 || note "stop failed (see $KIND-stop.log), compose recreates them anyway"
+    fi
     dc up -d --no-build $SERVICES > "$RD/$KIND-up.log" 2>&1
     rc=$?
     tail -6 "$RD/$KIND-up.log"
