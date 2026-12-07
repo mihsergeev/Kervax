@@ -6489,6 +6489,10 @@ const EN: Record<string, string> = {
     'turned on 2FA',
   'восстановил панель из бэкапа':
     'restored the panel from a backup',
+  'выгрузил конфигурацию панели':
+    'exported the panel configuration',
+  'скачал бэкап панели':
+    'downloaded a panel backup',
   'все разделы и группы':
     'all sections and groups',
   'вход':

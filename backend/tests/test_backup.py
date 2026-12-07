@@ -1083,3 +1083,13 @@ def test_new_client_user_reaches_every_rest_server():
     fn = src[src.index("rest_reload_htpasswd() {"):]
     fn = fn[:fn.index("\n}\n")]
     assert "docker kill -s HUP" in fn and "*rest-server*)" in fn and "$TLS_PORT" in fn
+
+
+async def test_backup_export_and_download_are_audited(client: httpx.AsyncClient, auth_headers):
+    """Выгрузка конфигурации и скачивание файла автобэкапа - в журнале действий, как создание и
+    восстановление: раньше их не было видно."""
+    assert (await client.get("/api/backup/export", headers=auth_headers)).status_code == 200
+    name = (await client.post("/api/backup/run", headers=auth_headers)).json()["name"]
+    assert (await client.get(f"/api/backup/file/{name}", headers=auth_headers)).status_code == 200
+    acts = [(e["action"], e["target"]) for e in (await client.get("/api/audit", headers=auth_headers)).json()]
+    assert ("backup_export", "") in acts and ("backup_download", name) in acts

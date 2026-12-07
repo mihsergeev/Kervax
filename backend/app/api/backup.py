@@ -49,9 +49,12 @@ async def overview(_: AdminUser, session: SessionDep) -> BackupOverview:
 
 
 @router.get("/export")
-async def export_now(_: AdminUser, session: SessionDep) -> dict:
-    """Свежий бэкап конфигурации (без метрик), зашифрованный, — фронт сохранит как файл."""
-    return await backup.export_sealed(session, get_settings())
+async def export_now(user: AdminUser, session: SessionDep) -> dict:
+    """Свежий бэкап конфигурации (без метрик), зашифрованный, — фронт сохранит как файл.
+    Выгрузка всей конфигурации с учетками и доступами - в журнал действий, как и восстановление."""
+    data = await backup.export_sealed(session, get_settings())
+    await audit.record(session, user.username, "backup_export", "")
+    return data
 
 
 @router.get("/list", response_model=list[BackupFileInfo])
@@ -60,13 +63,15 @@ async def list_backups(_: AdminUser) -> list[BackupFileInfo]:
 
 
 @router.get("/file/{name}")
-async def get_file(name: str, _: AdminUser) -> dict:
+async def get_file(name: str, user: AdminUser, session: SessionDep) -> dict:
     try:
-        return backup.read_file(get_settings(), name)
+        data = backup.read_file(get_settings(), name)
     except FileNotFoundError:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Файл не найден")
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    await audit.record(session, user.username, "backup_download", name)
+    return data
 
 
 @router.post("/run", response_model=BackupFileInfo)
