@@ -16,6 +16,7 @@ ban_minutes (LoginBan), повторно в течение суток - на с�
 чужой подбор с соседнего адреса. Пароль и код с них все равно спрашиваются.
 """
 
+import hashlib
 import ipaddress
 import json
 import time
@@ -23,7 +24,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import settings_store
@@ -156,7 +157,8 @@ async def record_failure(
     session.add(LoginFailure(key=key, ts=moment, username=stored_login(username)))
     # чистим то, что уже никогда не попадёт в окно, — таблицы не растут
     await session.execute(delete(LoginFailure).where(
-        LoginFailure.ts < moment - timedelta(seconds=WINDOW), ~LoginFailure.key.startswith(USER_PREFIX)))
+        LoginFailure.ts < moment - timedelta(seconds=WINDOW), ~LoginFailure.key.startswith(USER_PREFIX),
+        ~LoginFailure.key.startswith(DEV_PREFIX)))
     await session.execute(delete(LoginBan).where(LoginBan.until < moment - timedelta(days=2)))
     await session.flush()
     n = await _recent(session, key, moment)
@@ -212,6 +214,10 @@ def source_key(ip: str) -> str:
 # из белого списка входа не ждет совсем. Пароль во время ожидания не проверяется, иначе ответ
 # выдавал бы верный. Строки - в login_failures с ключом "user:<логин>".
 USER_PREFIX = "user:"
+# неудачи входа с cookie известного устройства (api/auth.py): после DEVICE_FAILS за USER_WINDOW
+# cookie больше не снимает задержку по логину. Ключ - хэш cookie, не сама cookie
+DEV_PREFIX = "dev:"
+DEVICE_FAILS = 5
 USER_WINDOW = 3600
 USER_FREE = 20
 USER_DELAY_MAX = 300
@@ -239,7 +245,23 @@ async def record_user_failure(session: AsyncSession, username: str, *, now: floa
     moment = _now(now)
     session.add(LoginFailure(key=_user_key(username), ts=moment, username=stored_login(username)))
     await session.execute(delete(LoginFailure).where(
-        LoginFailure.key.startswith(USER_PREFIX), LoginFailure.ts < moment - timedelta(seconds=USER_WINDOW)))
+        or_(LoginFailure.key.startswith(USER_PREFIX), LoginFailure.key.startswith(DEV_PREFIX)),
+        LoginFailure.ts < moment - timedelta(seconds=USER_WINDOW)))
+
+
+def device_key(cookie: str) -> str:
+    return DEV_PREFIX + hashlib.sha256(cookie.encode()).hexdigest()[:40]
+
+
+async def record_device_failure(session: AsyncSession, key: str, *, now: float | None = None) -> None:
+    """Неудача входа с cookie известного устройства. Коммит - за record_failure."""
+    session.add(LoginFailure(key=key, ts=_now(now), username=""))
+
+
+async def device_failures(session: AsyncSession, key: str, *, now: float | None = None) -> int:
+    return int(await session.scalar(
+        select(func.count()).select_from(LoginFailure)
+        .where(LoginFailure.key == key, LoginFailure.ts >= _now(now) - timedelta(seconds=USER_WINDOW))) or 0)
 
 
 async def user_failures(session: AsyncSession, username: str, *, now: float | None = None) -> int:

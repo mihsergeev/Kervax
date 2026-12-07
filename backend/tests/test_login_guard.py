@@ -315,10 +315,6 @@ async def test_known_device_logs_in_while_attackers_hold_the_delay(client: httpx
     dev = {"Cookie": f"{name}={value}"}
 
     await _hold_delay(client)
-    assert sum("Подбирают пароль к учетке admin" in t for t in sent) == 1
-    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
-        assert await s.scalar(select(func.count()).select_from(AuditLog)
-                              .where(AuditLog.action == "login_slowdown")) == 1
     # без cookie, с поддельной и с чужой подписью - ждать
     for extra in ({}, {"Cookie": f"{name}=9999999999.{'0' * 64}"}, {"Cookie": f"{name}={value}x"}):
         r = await client.post("/api/auth/login", json=GOOD, headers={**_from("2001:db8:1:3::7"), **extra})
@@ -340,6 +336,109 @@ async def test_known_device_logs_in_while_attackers_hold_the_delay(client: httpx
         await s.commit()
     r = await client.post("/api/auth/login", json=other, headers={**_from("203.0.113.52"), **dev})
     assert r.status_code == 429
+    # алерт о замедлении - один раз за окно, хотя неудач уже больше USER_FREE, с подсказкой
+    await _settle(lambda: any("к учетке admin" in t for t in sent))
+    slow = [t for t in sent if "Подбирают пароль к учетке admin" in t]
+    assert len(slow) == 1 and "с адреса из белого списка входа" in slow[0]
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        assert await s.scalar(select(func.count()).select_from(AuditLog)
+                              .where(AuditLog.action == "login_slowdown")) == 1
+
+
+async def _delay(client: httpx.AsyncClient, name: str, *, at: float | None = None, n: int = 0) -> None:
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        for _ in range(n or ratelimit.USER_FREE + 6):
+            await ratelimit.record_user_failure(s, name, now=at)
+        await s.commit()
+
+
+async def _device(client: httpx.AsyncClient, body: dict, ip: str) -> tuple[dict, str]:
+    """Вход: cookie известного устройства (заголовком) и токен."""
+    client.cookies.clear()
+    r = await client.post("/api/auth/login", json=body, headers=_from(ip))
+    assert r.status_code == 200, r.text
+    client.cookies.clear()
+    return {"Cookie": r.headers["set-cookie"].split(";", 1)[0]}, r.json()["access_token"]
+
+
+async def test_device_cookie_is_revoked_by_password_change_logout_and_failures(client: httpx.AsyncClient,
+                                                                              auth_headers):
+    """Cookie устройства подписана вместе с token_version: смена пароля и выход (он отзывает все
+    токены учетки) ее отзывают. И после DEVICE_FAILS неудач с ней за час обхода задержки нет."""
+    pw1, pw2 = "ops-" + "a" * 12, "ops-" + "b" * 12
+    r = await client.post("/api/users", headers=auth_headers, json={"username": "ops", "password": pw1, "role": "viewer"})
+    assert r.status_code == 201, r.text
+    login1, login2 = {"username": "ops", "password": pw1}, {"username": "ops", "password": pw2}
+
+    async def code(body: dict, dev: dict, ip: str) -> int:
+        return (await client.post("/api/auth/login", json=body, headers={**_from(ip), **dev})).status_code
+
+    dev, token = await _device(client, login1, "192.0.2.10")
+    await _delay(client, "ops")
+    assert await code(login1, {}, "203.0.113.20") == 429
+    assert await code(login1, dev, "203.0.113.21") == 200
+    # смена пароля
+    r = await client.post("/api/auth/password", headers={"Authorization": f"Bearer {token}"},
+                          json={"current_password": pw1, "new_password": pw2})
+    assert r.status_code == 200, r.text
+    assert await code(login2, dev, "203.0.113.22") == 429
+    # выход
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        await ratelimit.clear(s, ratelimit.user_claim("ops"))
+    dev, token = await _device(client, login2, "192.0.2.11")
+    await _delay(client, "ops")
+    assert await code(login2, dev, "203.0.113.23") == 200
+    assert (await client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})).status_code == 204
+    assert await code(login2, dev, "203.0.113.24") == 429
+    # неудачи с cookie: каждая с нового адреса, адрес не блокируется, а cookie перестает помогать
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        await ratelimit.clear(s, ratelimit.user_claim("ops"))
+    dev, _ = await _device(client, login2, "192.0.2.12")
+    await _delay(client, "ops")
+    for i in range(ratelimit.DEVICE_FAILS):
+        assert await code({"username": "ops", "password": "bad"}, dev, f"203.0.113.{30 + i}") == 401
+    assert await code(login2, dev, "203.0.113.40") == 429
+
+
+async def _settle(done) -> None:
+    """Дождаться фоновых алертов: drain, а без него (старый код) - условия, но не дольше 2 с."""
+    from app.api import auth as auth_api
+
+    if hasattr(auth_api, "drain"):
+        await auth_api.drain()
+    for _ in range(100):
+        if done():
+            return
+        await asyncio.sleep(0.02)
+
+
+async def test_slowdown_alert_does_not_hold_the_response(client: httpx.AsyncClient, monkeypatch):
+    """Алерт о замедлении уходит фоном: ответ на неудачный вход не ждет Telegram и вебхуков,
+    поэтому время ответа не выдает, существует ли учетка."""
+    gate, sent = asyncio.Event(), []
+
+    async def slow(session, settings, text):
+        await gate.wait()
+        sent.append(text)
+
+    monkeypatch.setattr("app.alerts.security_alert", slow)
+    # неудачи 10 минут назад: задержка уже прошла, эта неудача - USER_FREE-я
+    await _delay(client, "admin", at=time.time() - 600, n=ratelimit.USER_FREE - 1)
+    r = await asyncio.wait_for(client.post("/api/auth/login", json=BAD, headers=_from("203.0.113.70")), 10)
+    assert r.status_code == 401 and sent == []
+    gate.set()
+    await _settle(lambda: bool(sent))
+    assert len(sent) == 1 and "Подбирают пароль к учетке admin" in sent[0]
+
+
+async def test_slowdown_alert_when_failures_skip_the_threshold(client: httpx.AsyncClient, monkeypatch):
+    """Порог - "USER_FREE и больше": неудачи могли перескочить ровно USER_FREE (параллельные
+    попытки, неудачи под тем же логином со смены пароля); повтор отсекает журнал."""
+    sent = await _alerts(monkeypatch)
+    await _delay(client, "admin", at=time.time() - 600, n=ratelimit.USER_FREE + 4)
+    assert (await client.post("/api/auth/login", json=BAD, headers=_from("203.0.113.71"))).status_code == 401
+    await _settle(lambda: bool(sent))
+    assert len(sent) == 1 and "Подбирают пароль к учетке admin" in sent[0]
 
 
 async def test_logged_in_user_is_not_slowed_by_login_delay(client: httpx.AsyncClient, auth_headers):

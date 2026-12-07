@@ -1,6 +1,8 @@
+import asyncio
 import hashlib
 import hmac
 import inspect
+import logging
 import math
 import re
 import secrets
@@ -33,6 +35,7 @@ from app.schemas import (
 from app.security import create_access_token, hash_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+log = logging.getLogger(__name__)
 
 # фиктивный хэш для сравнения при несуществующем юзере — выравнивает время
 # ответа, чтобы по задержке нельзя было перечислять логины
@@ -54,6 +57,7 @@ class _Source:
     def __init__(self, request: Request, guard: ratelimit.Guard) -> None:
         who = client_ip.request_client(request)
         self.ip, self.known = who.ip, who.known
+        self.factory = getattr(getattr(request.app, "state", None), "session_factory", None)
         self.key = ratelimit.source_key(who.ip)
         exact = who.known and who.exact
         self.trusted = exact and guard.allowed(who.ip) is not None
@@ -106,7 +110,7 @@ async def _known_logins(session, names: list[str]) -> str:
 
 
 async def _record_failure(
-    session, settings, src: _Source, username: str, action: str, guard: ratelimit.Guard,
+    session, settings, src: _Source, username: str, action: str, guard: ratelimit.Guard, device: str = "",
 ) -> None:
     """Пишет неудачный вход в журнал и считает его; на переходе в блокировку - запись о ней и
     алерт (подбор пароля). Адрес из белого списка не считается: только запись в журнале."""
@@ -115,8 +119,10 @@ async def _record_failure(
         await audit.record(session, username, action, key, "адрес в белом списке")
         return
     await ratelimit.record_user_failure(session, username)
+    if device:
+        await ratelimit.record_device_failure(session, device)
     ban = await ratelimit.record_failure(session, key, guard, username)
-    await _slowdown_alert(session, settings, username)
+    await _slowdown_alert(session, settings, src, username)
     note = "" if src.known else "адрес клиента не определен, это адрес прокси (KERVAX_TRUSTED_PROXIES)"
     if key != src.ip:
         note = f"адрес {src.ip}" + (f"; {note}" if note else "")
@@ -133,11 +139,12 @@ async def _record_failure(
         await _lockout_alert(session, settings, ban)
 
 
-async def _slowdown_alert(session, settings, username: str) -> None:
-    """Задержка по логину только что включилась (USER_FREE неудач за час со всех адресов): запись в
-    журнал и алерт, один раз на логин за окно. Алерт - только про существующую учетку: имя
-    несуществующего логина пишет атакующий, а перебор логинов дал бы шквал сообщений."""
-    if await ratelimit.user_failures(session, username) != ratelimit.USER_FREE:
+async def _slowdown_alert(session, settings, src: _Source, username: str) -> None:
+    """Задержка по логину включена (USER_FREE и больше неудач за час со всех адресов): запись в
+    журнал и алерт, один раз на логин за окно (по журналу). Алерт - только про существующую
+    учетку: имя несуществующего логина пишет атакующий, а перебор логинов дал бы шквал сообщений.
+    Отправка - фоном: время ответа не выдает, есть ли такая учетка."""
+    if await ratelimit.user_failures(session, username) < ratelimit.USER_FREE:
         return
     since = datetime.now(timezone.utc) - timedelta(seconds=ratelimit.USER_WINDOW)
     target = ratelimit.stored_login(username)
@@ -146,17 +153,43 @@ async def _slowdown_alert(session, settings, username: str) -> None:
         return
     await audit.record(session, "", "login_slowdown", target,
                        f"{ratelimit.USER_FREE} неудачных входов за час с разных адресов, вход замедлен")
-    if await session.scalar(select(User.id).where(User.username == username)) is None:
-        return
-    await alerts.security_alert(session, settings, "\n".join([
-        f"🚨🔐 {tg_fmt.panel_name()}", f"Подбирают пароль к учетке {username}",
-        f"Вход под ней замедлен, до {ratelimit.USER_DELAY_MAX // 60} мин между попытками; "
-        "с устройств, где уже входили, - без задержки"]))
+    if src.factory is not None:
+        _soon(_slowdown_send(src.factory, settings, username))
+
+
+_background: set[asyncio.Task] = set()
+
+
+def _soon(coro) -> None:
+    t = asyncio.get_running_loop().create_task(coro)
+    _background.add(t)
+    t.add_done_callback(_background.discard)
+
+
+async def drain() -> None:
+    """Дождаться фоновых алертов (тесты)."""
+    while _background:
+        await asyncio.gather(*list(_background), return_exceptions=True)
+
+
+async def _slowdown_send(factory, settings, username: str) -> None:
+    try:
+        async with factory() as session:
+            if await session.scalar(select(User.id).where(User.username == username)) is None:
+                return
+            await alerts.security_alert(session, settings, "\n".join([
+                f"🚨🔐 {tg_fmt.panel_name()}", f"Подбирают пароль к учетке {username}",
+                f"Вход под ней замедлен, до {ratelimit.USER_DELAY_MAX // 60} мин между попытками",
+                "Войдите с устройства, где уже входили, или с адреса из белого списка входа"]))
+    except Exception:  # noqa: BLE001
+        log.warning("алерт о замедлении входа не отправлен", exc_info=True)
 
 
 # Известное устройство: после входа браузер получает подписанную httpOnly cookie на этот логин
 # (DEVICE_DAYS). С ней задержка по логину не действует: атакующий, который со многих адресов держит
-# ее включенной, не запирает владельца учетки. Блокировка адреса действует как раньше.
+# ее включенной, не запирает владельца учетки. Блокировка адреса действует как раньше. Подпись
+# включает token_version: смена пароля, сброс админом и выход (он отзывает все токены учетки)
+# отзывают и cookie. После ratelimit.DEVICE_FAILS неудач с одной cookie за час обхода нет.
 DEVICE_DAYS = 90
 _DEVICE_PATH = "/api/auth"
 
@@ -172,16 +205,20 @@ def _device_name(username: str) -> str:
 
 
 def _device_value(user: User, exp: int) -> str:
-    return f"{exp}.{_device_mac(f'dev|{user.id}|{user.username}|{exp}')}"
+    return f"{exp}.{_device_mac(f'dev|{user.id}|{user.username}|{user.token_version}|{exp}')}"
 
 
-async def _known_device(session, request: Request, username: str) -> bool:
+async def _known_device(session, request: Request, username: str) -> str:
+    """Ключ счетчика неудач этой cookie, если она действует для логина; иначе ""."""
     raw = request.cookies.get(_device_name(username)) or ""
     exp, _, mac = raw.partition(".")
     if not exp.isdigit() or int(exp) < datetime.now(timezone.utc).timestamp() or not mac:
-        return False
+        return ""
     user = await session.scalar(select(User).where(User.username == username))
-    return user is not None and hmac.compare_digest(mac, _device_value(user, int(exp)).partition(".")[2])
+    if user is None or not hmac.compare_digest(mac, _device_value(user, int(exp)).partition(".")[2]):
+        return ""
+    key = ratelimit.device_key(raw)
+    return key if await ratelimit.device_failures(session, key) < ratelimit.DEVICE_FAILS else ""
 
 
 def _remember_device(request: Request, response: Response, user: User) -> None:
@@ -267,19 +304,19 @@ async def login(
     guard = await ratelimit.load(session)
     src = _Source(request, guard)
     key = src.key
-    known = await _known_device(session, request, body.username)
-    async with _verify_attempt(session, src, body.username, by_login=not known):
+    device = await _known_device(session, request, body.username)
+    async with _verify_attempt(session, src, body.username, by_login=not device):
         user = await session.scalar(select(User).where(User.username == body.username))
         # Проверяем и фиктивный хэш, чтобы время ответа не выдавало существование логина.
         password_ok = verify_password(body.password, user.password_hash if user else _DUMMY_HASH)
         if user is None or not password_ok:
-            await _record_failure(session, settings, src, body.username, "login_fail", guard)
+            await _record_failure(session, settings, src, body.username, "login_fail", guard, device)
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный логин или пароль")
         if user.totp_enabled:
             if not body.otp:
                 raise HTTPException(status.HTTP_401_UNAUTHORIZED, "2fa_required")
             if await _take_totp(session, user, body.otp) is None:
-                await _record_failure(session, settings, src, body.username, "login_2fa_fail", guard)
+                await _record_failure(session, settings, src, body.username, "login_2fa_fail", guard, device)
                 raise HTTPException(status.HTTP_401_UNAUTHORIZED, "2fa_invalid")
         await ratelimit.clear(session, key)
     token = create_access_token(
