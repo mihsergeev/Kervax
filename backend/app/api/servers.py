@@ -4697,30 +4697,34 @@ async def _site_probe_tasks(session, server: Server) -> list[dict]:
     return [task for c in rows if probe_scope.server_allowed(c, server) for task in manual_probe.planned_tasks(c)]
 
 
+def _poll_server(token_hash: str):
+    """Строка сервера для опроса команд: раз в несколько секунд с каждой ноды, под замком, но только
+    столбцы проверки источника и очереди, без last_report и прочего JSON; из last_report -
+    платформа и умеет ли агент перепроверку. Остальное agent_commands дочитывает, когда есть
+    задания, которым нужен весь сервер. Обращение к незагруженному столбцу падает сразу
+    (raiseload), а не ленивой загрузкой в async, - тест прогоняет по ним проверку источника."""
+    from sqlalchemy.orm import load_only
+
+    return (select(Server, Server.last_report["platform"].as_string(),
+                   Server.last_report[("caps", "alert_recheck")])
+            .options(load_only(Server.id, Server.enabled, Server.agent_ip, Server.agent_source_ips,
+                               Server.gre_enabled, Server.gre_net, Server.relay_via_id,
+                               Server.agent_version, Server.probe_pending_at, raiseload=True))
+            .where(Server.token_hash == token_hash).with_for_update())
+
+
 @agent_router.get("/commands")
 async def agent_commands(
     session: SessionDep, request: Request, authorization: str = Header(default="")
 ) -> dict:
     """Быстрый опрос очереди docker-команд (агент дёргает чаще, чем шлёт метрики) —
     чтобы restart/logs исполнялись за ~3с, а не за интервал отчёта. Тело крошечное."""
-    from sqlalchemy.orm import load_only
-
     from app import alert_recheck
     from app.models import AlertRecheck
 
     token = authorization.removeprefix("Bearer ").strip()
     # Keep the token and its scope stable until all tasks have been selected.
-    # Опрос идет раз в несколько секунд с каждой ноды: строка под замком, но только столбцы
-    # проверки источника и очереди, без last_report и прочего JSON. Остальное - ниже, когда есть
-    # задания, которым нужен весь сервер (строка уже под замком этой транзакции).
-    row = (await session.execute(
-        select(Server, Server.last_report["platform"].as_string(),
-               Server.last_report[("caps", "alert_recheck")])
-        .options(load_only(Server.id, Server.enabled, Server.agent_ip, Server.agent_source_ips,
-                           Server.gre_enabled, Server.gre_net, Server.relay_via_id,
-                           Server.agent_version, Server.probe_pending_at))
-        .where(Server.token_hash == hash_agent_token(token)).with_for_update()
-    )).first()
+    row = (await session.execute(_poll_server(hash_agent_token(token)))).first()
     server, platform, can_recheck = row if row is not None else (None, None, None)
     if server is None or not server.enabled:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный токен агента")

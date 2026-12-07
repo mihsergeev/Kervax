@@ -279,6 +279,47 @@ async def test_agent_poll_locks_only_light_server_columns(client, auth_headers):
                         "site_probes": [], "alert_rechecks": []}
 
 
+async def test_agent_poll_light_row_covers_source_check(client, auth_headers, tmp_path, monkeypatch):
+    """Легкая строка опроса (_poll_server) проходит все ветки проверки источника и выдачи заданий
+    без полной строки. Обращение к незагруженному столбцу падает сразу (raiseload): новый столбец
+    в require_agent_source, fast_agent или _open без правки _poll_server ловит этот тест, а не
+    MissingGreenlet на проде."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.exc import InvalidRequestError
+
+    from app import agent_auth, gre, manual_probe
+    from tests.test_agent_source_acl import OTHER, PRIMARY, _request, _snapshot
+
+    monkeypatch.setattr(agent_auth, "get_settings", lambda: SimpleNamespace(
+        agent_source_guard=True, data_dir=str(tmp_path)))
+    _snapshot(tmp_path, frontend_peer_ips=[], forwarded_proxy_ips=[])
+    factory = _factory(client)
+    async with factory() as s:
+        relay = Server(name="relay-node", token_hash="fixture-relay", enabled=True, relay_enabled=True, agent_ip=OTHER)
+        s.add(relay)
+        await s.flush()
+        s.add(Server(name="light-node", token_hash="fixture-light", enabled=True, agent_ip=PRIMARY,
+                     agent_source_ips=["198.51.100.30"], gre_enabled=True, gre_net="10.254.0.0/30",
+                     relay_via_id=relay.id, agent_version="2.60", last_report={"platform": "linux"}))
+        await s.commit()
+    node = gre.addrs("10.254.0.0/30")[1]
+    async with factory() as s:
+        server, platform, caps = (await s.execute(servers._poll_server("fixture-light"))).first()
+        assert (platform, caps) == ("linux", None)
+        assert {"last_report", "alert_state", "token_hash"} <= sa_inspect(server).unloaded
+        with pytest.raises(InvalidRequestError):
+            _ = server.last_report  # без raiseload здесь была бы ленивая загрузка
+        for ip in (PRIMARY, "198.51.100.30", node, OTHER):  # свой, доп., через GRE, через relay
+            assert await agent_auth.require_agent_source(server, _request(ip), s) == ip
+        assert manual_probe.fast_agent(server)
+        assert await manual_probe.take_fast_tasks(s, server, datetime.now(timezone.utc)) == []
+        with pytest.raises(Exception) as denied:  # чужой адрес: отказ и запись подсказки
+            await agent_auth.require_agent_source(server, _request("192.0.2.77"), s)
+        assert getattr(denied.value, "status_code", None) == 403
+
+
 # --- чистка ------------------------------------------------------------------------------------
 
 async def _count(factory, model, *cond) -> int:
