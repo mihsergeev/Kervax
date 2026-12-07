@@ -45,6 +45,8 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
+# 0.37: a container skipped for its memory or freeze (0.36) left the log map, and the counter of
+# its nginx fell silent; its rows of the last map stay now.
 # 0.36: page cache counted as used: a container with a big cache but little else under its limit was
 # skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
 # a container at its memory limit or a frozen one (nginx -T, cat of a certificate, a config test) is
@@ -69,7 +71,7 @@ set -euo pipefail
 #       the process' own root now, by kervax-web-rootio.py: one component at a time with
 #       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
 #       the files of a server on the host itself are read
-KERVAX_SETUP_VERSION=0.36  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.37  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -478,7 +480,6 @@ host_path() {
 # В json-файл попадает и stderr, то есть редкие строки ошибок nginx тоже считаются.
 container_logs() {
   c="$1"
-  dx_ok "$c" || return 0
   mounts=$(docker inspect --format '{{range .Mounts}}{{.Destination}}|{{.Source}}
 {{end}}' "$c" 2>/dev/null)
   logpath=$(docker inspect --format '{{.LogPath}}' "$c" 2>/dev/null)
@@ -486,6 +487,17 @@ container_logs() {
   # имя контейнера - для показа: в пути json-лога только хеш, и без доменов лог в панели
   # был бы безымянным
   cname=$(docker inspect --format '{{.Name}}' "$c" 2>/dev/null); cname=${cname#/}
+  if ! dx_ok "$c"; then
+    # nginx -T is not run there (memory, frozen): its rows of the last map stay - by its name, its
+    # json log or a file under one of its bind mounts - or the counter of its nginx falls silent
+    KVX_KEY=${cname:+docker:$cname} KVX_LP=$logpath KVX_MOUNTS=$mounts awk -F'\t' '
+      BEGIN { n = split(ENVIRON["KVX_MOUNTS"], ms, "\n")
+              for (i = 1; i <= n; i++) { s = ms[i]; sub(/^[^|]*\|/, "", s); sub(/\/+$/, "", s); if (s != "") src[s] = 1 } }
+      $1 == "" { next }
+      $1 == ENVIRON["KVX_KEY"] || $1 == ENVIRON["KVX_LP"] { print; next }
+      { for (s in src) if (substr($1, 1, length(s) + 1) == s "/") { print; next } }' /var/lib/kervax/web-logs.tsv 2>/dev/null
+    return 0
+  fi
   # Coolify называет контейнеры <id приложения>-<время деплоя>
   # (x47reo0hm6t0s5gwq1fziepm-082822316403): в панели такое ни о чем не говорит и меняется
   # с каждым деплоем, а с ним строка графика и заглушенный лог. Имя приложения Coolify

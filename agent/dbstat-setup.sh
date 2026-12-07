@@ -81,6 +81,9 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.25: the client error file and its .rc and .dx (0.24) were named after a mktemp file in /tmp, and
+# a local user could make the .dx one first and keep a container from being asked; they are in
+# a mktemp -d directory of root now.
 # 0.24: page cache counted as used: a container with a big cache but little else under its limit was
 # skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
 # a container at its memory limit or a frozen one is skipped the same way, the database comes as
@@ -99,7 +102,7 @@
 # container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.24  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.25  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -181,8 +184,12 @@ add_entry() { # engine container version dbs_json users_json conn_used conn_max
 # CLICKHOUSE_PASSWORD and the like work the same. The environment goes in through a pipe, not as
 # arguments (`ps` would show them), and only into the container: the host's timeout and nsenter run with
 # the helper's own environment, a container's LD_PRELOAD never reaches a root process.
-PERR=$(mktemp)
-trap 'rm -f "$PERR" "$PERR.rc" "$PERR.dx"' EXIT
+# the client's error and its exit (PERR, PERR.rc) and the docker exec answers (PERR.dx): in a directory of
+# root's own, a name next to a mktemp file in /tmp is anybody's to make first
+PDIR=$(mktemp -d /tmp/kervax-dbstat.XXXXXX) || exit 0
+PERR="$PDIR/err"
+: > "$PERR"
+trap 'rm -rf "$PDIR"' EXIT
 POD_ADD=""  # extra "export NAME='value'" lines after the container's environment (a Redis password)
 FAILS=""
 # a value in single quotes for sh

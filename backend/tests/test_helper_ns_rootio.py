@@ -477,6 +477,45 @@ def test_scripts_run_by_docker_exec_ask_the_oom_killer_to_take_them_first():
     assert d.count("{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null") == 3
 
 
+def test_webserver_keeps_the_log_map_rows_of_a_container_it_skipped(tmp_path):
+    # 0.36 пропускал контейнер у лимита памяти целиком, и при перезаписи карты счетчик его nginx замолкал
+    fake, code = _dx(tmp_path, "webserver-setup.sh", "HELPER_EOF", "dx_ok", "container_logs")
+    (tmp_path / "sys/fs/cgroup" / CG.lstrip("/") / "memory.current").write_text(str(256 * M - 10 * M))
+    (tmp_path / "stub/docker").write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  *State.Pid*) echo ' + PID + ' ;;\n'
+        '  *Mounts*) printf "/var/log/nginx|/srv/app/logs/\\n/etc/nginx|/srv/app/conf\\n" ;;\n'
+        '  *LogPath*) echo /var/lib/docker/containers/c1/c1-json.log ;;\n'
+        '  *LogConfig*) echo json-file ;;\n  *.Name*) echo /web1 ;;\n  *) echo "<no value>" ;;\nesac\n'
+        '[ "$1" = exec ] && echo EXEC >> "$DOCKLOG"\nexit 0\n')
+    old = ["docker:web1\ta.example\tweb1\tmain\t\t1", "/srv/app/logs/access.log\tb.example\tweb1\t\t\t1",
+           "/var/lib/docker/containers/c1/c1-json.log\tc.example\tweb1\t\t\t1"]
+    other = ["docker:other\td.example\tother\t\t\t1", "/srv/app/logsx/access.log\te.example\tx\t\t\t1",
+             "/var/log/nginx/access.log\tf.example\thost\t\t\t1", "caddy:host\tg.example\tcaddy"]
+    m = tmp_path / "web-logs.tsv"
+    m.write_text("\n".join(old[:1] + other[:2] + old[1:] + other[2:]) + "\n")
+    code = code.replace("/var/lib/kervax/web-logs.tsv", str(m)) + "NSX_ERR=2\ncontainer_logs c1\n"
+    r, _ = _run(tmp_path, code, {"DOCKLOG": str(tmp_path / "dk")})
+    assert r.stdout.splitlines() == old, r.stdout + r.stderr
+    assert not (tmp_path / "dk").exists() and "docker exec skipped" in r.stderr
+
+
+def test_dbstat_keeps_its_scratch_files_in_a_directory_of_its_own(tmp_path):
+    # 0.24: "$PERR.dx" рядом с mktemp-файлом в /tmp - локальный пользователь создавал его заранее
+    # ("<контейнер>\tmemory") и опрос контейнера не шел
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    head = body[body.index("\nPERR=") - 400:body.index("\nPOD_ADD=")]
+    head = "\n".join(x for x in head.split("\n") if x.startswith(("PDIR=", "PERR=", ": >", "trap ")))
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    code = head.replace("/tmp/", f"{tmp}/").replace("$(mktemp)", f"$(mktemp -p {tmp})") + (
+        '\nprintf "%s %s\\n" "$PERR" "$(stat -c %a "$(dirname "$PERR")")"\n')
+    r = subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=30)
+    perr, mode = r.stdout.split()
+    assert os.path.dirname(perr) != str(tmp) and mode == "700", r.stdout + r.stderr
+    assert list(tmp.iterdir()) == [], list(tmp.iterdir())       # trap убрал каталог целиком
+
+
 def test_no_helper_enters_a_mount_namespace_but_through_nsx():
     # все места, где запускается код из mount namespace контейнера (queues, workers, webserver, dbstat),
     # идут через nsx; nsenter без него - только сетевой namespace с бинарником хоста
