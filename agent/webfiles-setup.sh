@@ -436,7 +436,7 @@ git_check() { # git dir, path prefix, root, checkout top, file with paths, "c" f
   # a user who cannot read the repository would see every file untracked: no verdicts then
   if [ "${#run[@]}" -gt 0 ]; then
     (cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" \
-       GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 "${run[@]}" git "${GIT_SAFE[@]}" --git-dir="$gd" \
+       GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --git-dir="$gd" \
        rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1) || return 0
   fi
   # "mode type blob TAB path", NUL-terminated: paths come as they are
