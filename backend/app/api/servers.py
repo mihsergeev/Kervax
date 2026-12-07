@@ -2607,6 +2607,9 @@ def _web_ups(x: dict, codes, lines, namespaces: set[str]) -> list[dict] | None:
     return ups[:web_upstream.UP_MAX] or None
 
 
+_WEB_ERR_ROWS = 30_000
+
+
 @router.get("/{server_id}/web-errors", response_model=list[WebErrorOut])
 async def server_web_errors(
     server_id: int,
@@ -2625,11 +2628,18 @@ async def server_web_errors(
     # ключ как у сохраненных строк: подпись обрезана до 255, без подписи - путь лога (до 512)
     live = ({web_label_key(web_log_label(x)[:255] or str(x.get("log") or "")[:512])
              for x in (web.get("logs") or []) if isinstance(x, dict)} if isinstance(web, dict) else None)
-    rows = list(await session.scalars(
-        select(WebErrorSample)
-        .where(WebErrorSample.server_id == server_id, WebErrorSample.ts >= since)
-        .order_by(WebErrorSample.ts)
-    ))
+    # Окно до 720 ч, а у сломанного сайта строка на каждую минуту каждого лога (до 20): строки
+    # целиком с JSON за месяц - сотни тысяч объектов на event loop. Берем только нужные столбцы
+    # (строки лога - только тем, кому их покажем) и не больше _WEB_ERR_ROWS последних строк:
+    # за сутки, которые смотрит карточка, их не бывает больше 1440 * 20, сводка за сутки точная
+    S = WebErrorSample
+    cols = [S.ts, S.log, S.label, S.e5, S.codes, S.paths, S.hosts, S.ups] + ([S.lines] if logs_ok else [])
+    rows = list(reversed((await session.execute(
+        select(*cols)
+        .where(S.server_id == server_id, S.ts >= since)
+        .order_by(S.ts.desc(), S.id.desc())
+        .limit(_WEB_ERR_ROWS)
+    )).all()))
     acc: dict[str, dict] = {}
     seen: dict[str, set] = {}
     lines: dict[str, list[str]] = {}
@@ -2649,7 +2659,7 @@ async def server_web_errors(
         a["log"] = r.log
         a["last_ts"] = r.ts
         a["label"] = r.label or a["label"]
-        lines.setdefault(k, []).extend(x for x in (r.lines or []) if isinstance(x, str))
+        lines.setdefault(k, []).extend(x for x in (getattr(r, "lines", None) or []) if isinstance(x, str))
         for c, n in (r.codes or {}).items():
             a["codes"][str(c)] = a["codes"].get(str(c), 0) + int(n or 0)
         for it in (r.paths or []):

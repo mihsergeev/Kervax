@@ -148,3 +148,28 @@ async def test_metrics_endpoint_never_loads_rows_on_pg(client, auth_headers, mon
     assert touching
     if PG:
         assert all("GROUP BY" in s or "DISTINCT ON" in s for s in touching), touching
+
+
+# --- сводка 5xx --------------------------------------------------------------------------------
+
+async def test_web_errors_reads_only_newest_rows(client, auth_headers, monkeypatch):
+    """Выборка ограничена последними строками окна и только нужными столбцами."""
+    sid, _token = await _server(client, auth_headers, "web-heavy")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    async with _factory(client)() as s:
+        for i in range(8):  # e5 = 1..8, свежая - последняя
+            s.add(WebErrorSample(server_id=sid, ts=now - timedelta(minutes=8 - i), src_ts=i + 1,
+                                 log="/var/log/nginx/shop.log", label="shop.example.com", e5=i + 1, rpm=50,
+                                 codes={"502": i + 1}, lines=[f"GET /checkout 502 #{i}"]))
+        await s.commit()
+    full = (await client.get(f"/api/servers/{sid}/web-errors?hours=24", headers=auth_headers)).json()
+    assert (full[0]["errors"], full[0]["minutes"], full[0]["lines_n"]) == (36, 8, 8)
+    monkeypatch.setattr(servers, "_WEB_ERR_ROWS", 5)
+    with _Sql(client) as sql:
+        r = await client.get(f"/api/servers/{sid}/web-errors?hours=720", headers=auth_headers)
+    assert r.status_code == 200, r.text
+    [row] = r.json()
+    assert (row["errors"], row["minutes"], row["peak"], row["codes"]) == (4 + 5 + 6 + 7 + 8, 5, 8, {"502": 30})
+    assert row["lines"][-1] == "GET /checkout 502 #7" and row["lines_n"] == 5
+    [q] = [s for s in sql.stmts if "FROM web_error_samples" in s]
+    assert "LIMIT" in q.upper() and "src_ts" not in q and "rpm" not in q
