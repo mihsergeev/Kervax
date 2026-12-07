@@ -108,12 +108,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # как в compose.scale.yml: health отвечает, когда приложение поднялось и база доступна
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')\""]
-      interval: 10s
-      timeout: 5s
-      retries: 12
     networks:
       - internal
 

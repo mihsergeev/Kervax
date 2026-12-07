@@ -93,10 +93,12 @@ def test_database_gets_time_to_stop():
     assert re.fullmatch(r"\d+s", grace) and int(grace[:-1]) >= 120
 
 
-def test_backend_has_the_health_check_of_the_scale_mode():
-    base, scale = _compose("compose.yml"), _compose("compose.scale.yml")
-    assert base["backend"]["healthcheck"] == scale["backend"]["healthcheck"]
-    assert "/api/health" in " ".join(base["backend"]["healthcheck"]["test"])
+@pytest.mark.parametrize("name", sorted(p.name for p in ROOT.glob("compose*.yml") if "scale" not in p.name))
+def test_backend_without_scale_has_no_health_check(name):
+    # ops/agent-proxy-peers-sync.py принимает только health None или healthy: сразу после up -d
+    # healthcheck дает starting, и обновление с KERVAX_AGENT_SOURCE_GUARD=1 уходит в откат
+    assert "healthcheck" not in (_compose(name).get("backend") or {})
+    assert "healthcheck" in _compose("compose.scale.yml")["backend"]
 
 
 def test_both_images_get_the_week_of_os_packages():
