@@ -532,7 +532,7 @@ def _short(key: str, ctx: dict, s, level: int):
             return None
         g = items[0]
         n = int(g.get("spin") or 0)
-        owner = str(ctx.get("owner") or "")
+        owner = str(g.get("owner_text") if "owner_text" in g else ctx.get("owner") or "")  # чья эта группа
         if owner.startswith("под "):
             ns, _, pod = owner[4:].rpartition("/")
             owner = "под " + _pod_short(ns, pod)
@@ -612,7 +612,9 @@ def _short(key: str, ctx: dict, s, level: int):
             return "Дамп не снят, нет места", [f"{tg_fmt.names(names)}, свободно {ctx.get('free')}%"]
         return ("Не обновляется дамп базы" if len(names) == 1 else "Не обновляются дампы баз"), [tg_fmt.names(names)]
     if key == "backup_cron":
-        names = _split_names(ctx.get("jobs") or "")
+        # items: новое при открытом алерте - только оно; у контекста старого формата - имена из текста
+        names = ([str(x.get("name")) for x in items if isinstance(x, dict)] if items
+                 else _split_names(ctx.get("jobs") or ""))
         return ("Упал дамп-CronJob" if len(names) == 1 else "Упали дамп-CronJob"), [tg_fmt.names(names)]
     if key == "backup_mirror":
         names = [str(x) for x in ctx.get("names") or []]
