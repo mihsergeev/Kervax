@@ -4263,6 +4263,8 @@ async def agent_report(
     await _store_web_errors(session, server, body, now)
     await autoban_mod.store(session, server, body.extras, now)
     report_dict = body.model_dump()
+    # кривые web_services (sites не список строк) читают все стадии и эндпоинты мониторов парка
+    report_dict["web_services"] = probe_scope.web_services(report_dict.get("web_services"))
     report_dict["disks"] = disks
     # An omitted or malformed socket inventory cannot confirm that a listener disappeared.
     if "listen" not in body.model_fields_set or listen_watch.inventory(report_dict, explicit=True) is None:

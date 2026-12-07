@@ -128,12 +128,11 @@ def serving_web(servers: list[Server], host: str) -> tuple[Server, str] | None:
     """Сервер, чей веб-сервер держит домен, и что это за веб-сервер (для подписи "домен
     есть в nginx"). Несколько нод - первая по имени, как у привязки локального монитора."""
     for srv in sorted(servers, key=lambda x: x.name):
-        for web in (srv.last_report or {}).get("web_services") or []:
-            for raw in web.get("sites") or []:
-                d = (raw or "").strip().lower().rstrip(".")
-                d = d.split("://", 1)[-1].split("/")[0].split(":", 1)[0]
-                if d and d == host:
-                    return srv, str(web.get("kind") or "")
+        for web, raw in probe_scope.report_sites(srv.last_report):
+            d = raw.strip().lower().rstrip(".")
+            d = d.split("://", 1)[-1].split("/")[0].split(":", 1)[0]
+            if d and d == host:
+                return srv, str(web.get("kind") or "")
     return None
 
 

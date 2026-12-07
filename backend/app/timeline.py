@@ -129,7 +129,7 @@ def snapshot(row, rep: dict) -> dict:
         "ag": str(row.agent_version or ""),
         "upd": _i(upd.get("updates")) if upd else None, "upd_ts": _i(upd.get("upd_ts")) or 0,
         "rb_ts": (_i(upd.get("reboot_ts")) or 0) if upd.get("reboot") else 0,
-        "rb_pkgs": [str(x) for x in (upd.get("reboot_pkgs") or [])][:6], "ua": _i(upd.get("unatt_ts")) or 0,
+        "rb_pkgs": [str(x) for x in (upd.get("reboot_pkgs") if isinstance(upd.get("reboot_pkgs"), list) else [])][:6], "ua": _i(upd.get("unatt_ts")) or 0,
         # агент присылает журнал установок: обновления видны по пакетам, счетчик не нужен
         "pkh": bool((rep.get("pkgs") or {}).get("log")) if isinstance(rep.get("pkgs"), dict) else False,
     }

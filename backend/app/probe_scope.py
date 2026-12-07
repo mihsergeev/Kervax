@@ -28,8 +28,35 @@ def requires_trusted_server(check) -> bool:
     return bool("@" in url.netloc or url.query or any(isinstance(p, str) and "?" in p for p in paths))
 
 
+def web_services(raw) -> list[dict]:
+    """web_services из отчета агента в том виде, в каком их читают все: элементы - словари, kind и
+    source - строки, sites - список строк. Отчет одной ноды с {"sites": 5} или {"sites": [1]}
+    иначе ронял привязку локальных проверок на каждом тике и отвечал 500 в мастере мониторов для
+    всего парка. Нормализуется при приеме отчета; читатели все равно идут через report_sites."""
+    out = []
+    for w in raw if isinstance(raw, list) else []:
+        if not isinstance(w, dict):
+            continue
+        x = dict(w)
+        for k in ("kind", "source"):
+            if k in x and not isinstance(x[k], str):
+                x[k] = ""
+        if "sites" in x:
+            x["sites"] = [s for s in x["sites"] if isinstance(s, str)] if isinstance(x["sites"], list) else []
+        out.append(x)
+    return out
+
+
+def report_sites(rep) -> list[tuple[dict, str]]:
+    """Пары (веб-сервер, домен как прислал агент) из отчета; кривое пропускается."""
+    raw = rep.get("web_services") if isinstance(rep, dict) else None
+    return [(w, s) for w in web_services(raw) for s in w.get("sites") or []]
+
+
 def target_host(target: str) -> str:
-    target = (target or "").strip()
+    if not isinstance(target, str):
+        return ""
+    target = target.strip()
     try:
         return (urlsplit(target if "://" in target else "//" + target).hostname or "").rstrip(".")
     except ValueError:

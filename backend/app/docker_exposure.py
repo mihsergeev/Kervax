@@ -286,7 +286,8 @@ def _codes(p: dict, rep: dict) -> str:
     web = _WEB_KIND.get(p["kind"])
     sites = sorted({str(s).lower() for w in rep.get("web_services") or []
                     if isinstance(w, dict) and w.get("kind") == web
-                    for s in w.get("sites") or [] if _HOST.match(str(s).lower())})
+                    for s in (w.get("sites") if isinstance(w.get("sites"), list) else [])
+                    if _HOST.match(str(s).lower())})
     if not sites:
         return ""
     c = next((c for c in (rep.get("docker") or {}).get("containers") or []
