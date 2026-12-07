@@ -388,9 +388,9 @@ async def test_api_view_unban_and_settings(client, auth_headers):
     assert r.status_code == 400
 
 
-async def test_api_on_when_node_already_on_enrolls_without_mode_command(client, auth_headers):
+async def test_api_on_when_node_already_on_enrolls_it(client, auth_headers):
     """Автобан включили на ноде не из панели: карточка говорит, что список панели не идет, а
-    кнопка "on" добавляет ноду в рассылку и шлет список, режим не трогает."""
+    кнопка "on" добавляет ноду в рассылку и шлет список, затем (идемпотентную) команду режима."""
     import json
 
     from app import settings_store
@@ -409,7 +409,7 @@ async def test_api_on_when_node_already_on_enrolls_without_mode_command(client, 
     assert r.status_code == 200
     assert (await client.get(f"/api/servers/{sid}/autoban", headers=auth_headers)).json()["enrolled"] is True
     cmds = (await client.get("/api/agent/commands", headers=hdr)).json()
-    assert [c["mode"] for c in cmds.get("backup_commands") or [] if c["action"] == "autoban"] == ["allow"]
+    assert [c["mode"] for c in cmds.get("backup_commands") or [] if c["action"] == "autoban"] == ["allow", "on"]
 
 
 def test_panel_allow_takes_only_verified_server_addresses():

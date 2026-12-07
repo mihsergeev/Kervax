@@ -2597,17 +2597,13 @@ async def server_autoban_cmd(server_id: int, body: AutobanCmdIn, user: AdminUser
     else:
         # белый список панели получают только ноды, где автобан включил админ; при включении
         # список уходит раньше режима, чтобы первый же бан не задел свои адреса
+        # и на ноде, где helper уже в режиме on (включили на ноде или до этой версии): команда
+        # режима идемпотентна, а нода начинает получать белый список панели
         await autoban_mod.set_enrolled(session, server.id, body.op == "on")
         if body.op == "on":
-            allow = await autoban_mod.allow_command(session, server, datetime.now(timezone.utc), user.username)
-    # helper уже в режиме on (включили на ноде или до этой версии): "on" только подключает ноду к
-    # белому списку панели, режим не трогаем
-    if body.op == "on" and autoban_mod.reported_mode(server) == "on":
-        c = allow
-    else:
-        c = BackupCommand(server_id=server_id, action="autoban", mode=body.op, payload=payload,
-                          created_by=user.username)
-        session.add(c)
+            await autoban_mod.allow_command(session, server, datetime.now(timezone.utc), user.username)
+    c = BackupCommand(server_id=server_id, action="autoban", mode=body.op, payload=payload, created_by=user.username)
+    session.add(c)
     await session.commit()
     await session.refresh(c)
     await audit.record(session, user.username, "autoban_unban" if body.op == "unban" else "autoban_mode",
