@@ -1265,20 +1265,26 @@ func httpGetChunked(u string, size int, ver string) ([]byte, error) {
 	}
 	part := partPath(ver, size)
 	buf := make([]byte, 0, size)
-	if part != "" {
-		if old, err := os.ReadFile(part); err == nil && len(old) > 0 && len(old) < size {
-			buf = append(buf, old...) // продолжаем прошлую попытку
-		} else if err == nil && len(old) >= size {
-			os.Remove(part) // мусор: столько байт не бывает, качаем заново
-		}
-	}
 	// Дописываем по мере скачивания. Если файл открыть не вышло (нет прав, нет места) —
 	// работаем как раньше, в памяти: обновление важнее, чем возможность его возобновить.
+	// Огрызок общий у экземпляров агента с общим бинарем (kervax-agent и kervax-agent@<имя>):
+	// два скачивания одной версии сразу дописывали в него вперемешку, докачка собирала из
+	// этого бинарь, и sha256 отвергал версию навсегда. Файл держим под flock; занят другим
+	// экземпляром - качаем только в памяти, его огрызок не трогаем.
 	var f *os.File
 	if part != "" {
-		if fh, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			f = fh
-			defer f.Close()
+		if fh, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600); err == nil {
+			if lerr := flockFn(int(fh.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); errors.Is(lerr, syscall.EWOULDBLOCK) {
+				fh.Close()
+			} else {
+				f = fh
+				defer f.Close()
+				if old, err := io.ReadAll(io.LimitReader(fh, int64(size))); err == nil && len(old) > 0 && len(old) < size {
+					buf = append(buf, old...) // продолжаем прошлую попытку
+				} else if err == nil && len(old) >= size {
+					fh.Truncate(0) // мусор: столько байт не бывает, качаем заново
+				}
+			}
 		}
 	}
 	client := panelClient(60 * time.Second)

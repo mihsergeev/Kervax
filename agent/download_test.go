@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -259,5 +260,41 @@ func TestFetchRangeChecksContentRange(t *testing.T) {
 	b, _, err := fetchRange(&http.Client{Timeout: 5 * time.Second}, srv.URL, 500, 599)
 	if err == nil || len(b) != 0 {
 		t.Fatalf("кусок не с того байта принят: err=%v len=%d", err, len(b))
+	}
+}
+
+// Огрызок общий у экземпляров агента с общим бинарем. Пока его держит один экземпляр, второй
+// качает в памяти: не продолжает чужую недокачку и не дописывает в нее свои куски.
+func TestDownloadLeavesPartLockedByOtherInstance(t *testing.T) {
+	cleanupParts(t)
+	defer cleanupParts(t)
+	data := make([]byte, 64<<10)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	pp := partPath("9.7", len(data))
+	foreign := []byte("bytes of another instance")
+	if err := os.WriteFile(pp, foreign, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(pp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX); err != nil {
+		t.Skipf("flock: %v", err)
+	}
+	srv := flakyServer(t, data, len(data))
+	defer srv.Close()
+	bin, err := httpGetChunked(srv.URL, len(data), "9.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bin) != string(data) {
+		t.Fatal("скачанное собрано с чужим огрызком")
+	}
+	if b, _ := os.ReadFile(pp); string(b) != string(foreign) {
+		t.Fatalf("чужой огрызок изменен: %d байт", len(b))
 	}
 }
