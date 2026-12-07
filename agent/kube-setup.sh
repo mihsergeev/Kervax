@@ -26,7 +26,9 @@ set -euo pipefail
 # a rollout restart from the panel answers 403 there (deleting a pod still works). Patch on
 # replicasets is gone (never used). The token goes to curl in its config on stdin, not in its
 # arguments.
-KERVAX_SETUP_VERSION=0.15  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.16: with nothing listening on *6443 the empty grep of the API port stopped the setup under
+# set -e and pipefail before kube.json was written (6443 is the default, it stays the default).
+KERVAX_SETUP_VERSION=0.16  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all - read by the installer and by the ansible
 # playbook, and evaluated as a shell condition ON THE NODE.
 KERVAX_SETUP_WHEN="command -v k0s >/dev/null 2>&1 || command -v k3s >/dev/null 2>&1 || command -v microk8s >/dev/null 2>&1 || command -v kubelet >/dev/null 2>&1 || [ -e /etc/kubernetes/admin.conf ] || [ -d /var/lib/k0s ]"
@@ -205,7 +207,7 @@ echo
 CA=$($KC get secret ${SA}-token -n ${NS} -o jsonpath='{.data.ca\.crt}')  # already base64
 
 # server: the kube-api on this node listens locally, so we use 127.0.0.1 and expose nothing
-PORT=$(ss -ltn 2>/dev/null | grep -oE ':6443' | head -1 | tr -d ':'); PORT=${PORT:-6443}
+PORT=$(ss -ltn 2>/dev/null | grep -oE ':6443' | head -1 | tr -d ':' || true); PORT=${PORT:-6443}
 SERVER="https://127.0.0.1:${PORT}"
 
 # --- write kube.json (root:kervax, 0640) ---

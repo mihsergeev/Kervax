@@ -179,6 +179,8 @@ AGENT_USER=kervax
 #       and in <slot>.error ("<ts>\t<memory|frozen>"); get-config hands it to the panel as error_why,
 #       the next run with room clears it. The probe on enabling says the same. Older generated
 #       scripts get the check on the refresh.
+#       The port-forward to a Qdrant pod used := (Python 3.8): Python 3.6 (CentOS 7) refused the
+#       whole snapshot script with a SyntaxError.
 KERVAX_SETUP_VERSION=0.59  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
@@ -1317,8 +1319,8 @@ def kube_forward(pod, remote_port):
     ) as process:
         try:
             end = time.monotonic() + 8
-            while (remaining := end - time.monotonic()) > 0:
-                if not select.select([process.stdout], [], [], remaining)[0]:
+            while end > time.monotonic():
+                if not select.select([process.stdout], [], [], max(end - time.monotonic(), 0))[0]:
                     break
                 line = process.stdout.readline()
                 if not line:

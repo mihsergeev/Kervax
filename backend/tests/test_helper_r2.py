@@ -601,3 +601,39 @@ def test_logerr_does_not_read_a_log_path_with_an_apostrophe(tmp_path):
                                   "/var/log/pods/x'$(id)'_b_c/web/0.log\tpod x/b\tweb\n")
     r = _bash(f"TMPD={tmp_path}\n{line.group(0)}\ncat $TMPD/src\n")
     assert r.stdout == "/var/log/pods/a_b_c/web/0.log\tpod a/b\tweb\n", r.stdout + r.stderr
+
+
+# ---- Python 3.6 (CentOS 7), changes, kube ----
+
+PY37 = [(r"capture_output\s*=", "subprocess.run(capture_output=) - 3.7"), (r"\.isascii\(\)", "str.isascii() - 3.7"),
+        (r"\(\s*\w+\s*:=\s", "walrus := - 3.8"), (r"\basyncio\.run\(", "asyncio.run() - 3.7")]
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in AGENT.glob("*-setup.sh")
+                                        if p.name not in ("backupserver-setup.sh", "relay-setup.sh")))
+def test_python_of_node_helpers_runs_on_python_36(name):
+    # helper'ы узлов идут и на CentOS 7 (python3 = 3.6): kubeexpiry не читал сертификаты Flux,
+    # docker-origin падал на прокси с таймаутом, снапшот Qdrant не компилировался. backupserver и relay
+    # ставятся на свои серверы, не на узлы
+    src = _src(name)
+    bad = [why for rx, why in PY37 if re.search(rx, src)]
+    assert not bad, (name, bad)
+
+
+def test_changes_reads_a_bounded_authorized_keys_with_a_timeout():
+    src = _src("changes-setup.sh")
+    assert 'done < <(timeout 10 ssh-keygen -lf "$f" 2>/dev/null)' in src
+    i = src.index('done < <(timeout 10 ssh-keygen -lf "$f"')
+    loop = src[src.rindex('[ -f "$f" ] || continue', 0, i):i]
+    assert '-le 1048576 ] || continue' in loop
+
+
+def test_kube_setup_goes_on_when_nothing_listens_on_6443(tmp_path):
+    src = _src("kube-setup.sh")
+    line = re.search(r"^PORT=\$\(ss .*$", src, re.M).group(0)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "ss").write_text("#!/bin/sh\necho 'State Recv-Q Send-Q Local Address:Port'\necho 'LISTEN 0 128 0.0.0.0:22'\n")
+    (bin_ / "ss").chmod(0o755)
+    r = _bash(f"set -euo pipefail\n{line}\necho \"port=$PORT\"\n", {"PATH": f"{bin_}:{os.environ['PATH']}"})
+    assert r.stdout.strip() == "port=6443" and r.returncode == 0, r.stdout + r.stderr

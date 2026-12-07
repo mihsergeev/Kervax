@@ -76,7 +76,7 @@ def test_agent_private_tmp_and_child_home():
 
 def test_kube_patch_only_under_admission_policy():
     s = _src("kube-setup.sh")
-    assert "KERVAX_SETUP_VERSION=0.15  # " in s and "kind: ValidatingAdmissionPolicy" in s
+    assert "KERVAX_SETUP_VERSION=0.16  # " in s and "kind: ValidatingAdmissionPolicy" in s
     assert 'WORKLOAD_VERBS="get, list, watch"' in s and 'WORKLOAD_VERBS="get, list, watch, patch"' in s
     assert "object.spec.template.spec == oldObject.spec.template.spec" in s
     assert re.search(r"resources: \[replicasets\]\n\s+verbs: \[get, list, watch\]", s)

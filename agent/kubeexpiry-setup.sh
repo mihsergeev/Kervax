@@ -38,9 +38,9 @@
 # A forge that really moved: remove that file. The temporary list of rows is made by mktemp.
 # 0.6: the stderr of kubectl went to "<mktemp name>.err" in /tmp, a name anyone could plant a
 # symlink at once the list was made: both live in a directory of their own now. The lock moved
-# from /var/lock, open to every user, to root's /run, 0600. subprocess.run(capture_output=) does
-# not exist in Python 3.6 (CentOS 7): the certificates of Flux sources and the forge were never read
-# there.
+# from /var/lock, open to every user, to root's /run, 0600. The capture_output argument of
+# subprocess.run does not exist in Python 3.6 (CentOS 7): the certificates of Flux sources and
+# the forge were never read there.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
