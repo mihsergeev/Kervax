@@ -6483,6 +6483,8 @@ const EN: Record<string, string> = {
     'login',
   'вход заблокирован':
     'login blocked',
+  'вход замедлен (подбор пароля)':
+    'sign-in slowed down (password guessing)',
   'вы: {u}':
     'you: {u}',
   'выключил 2FA':
@@ -7802,6 +7804,7 @@ const EN: Record<string, string> = {
   'Эти адреса автобан не банит ни на одном сервере панели: ваши VPN, дом, офис, другие панели Kervax. Строка - адрес или сеть, через пробел подпись. Свои сети ноды, сети подов и Docker, меш 100.64.0.0/10 и Cloudflare не банятся и так.': 'Autoban never bans these addresses on any server of the panel: your VPN, home, office, other Kervax panels. A line is an address or a network, a label after a space. The node\'s own networks, pod and Docker networks, the mesh 100.64.0.0/10 and Cloudflare are never banned anyway.',
   'банит на 80 и 443: сейчас {n}, за сутки {d}, за час {h}': 'bans on 80 and 443: now {n}, in a day {d}, in an hour {h}',
   'белый список и сводка': 'allow list and digest',
+  'Нода не получает белый список панели: автобан на ней включили не из панели. Нажмите "банит", чтобы свои серверы не попадали в бан': 'The node does not get the panel allow list: autoban was switched on outside the panel. Press "bans" so your own servers are not banned',
   'белый список: {l}': 'allow list: {l}',
   'включен, но не банит: {e}': 'on, but does not ban: {e}',
   'выключен: логи не читает': 'off: does not read the logs',

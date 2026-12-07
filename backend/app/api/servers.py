@@ -2738,9 +2738,13 @@ async def server_autoban(server_id: int, user: CurrentUser, session: SessionDep,
     где бан не работает, и история банов за days дней."""
     server = await _get_or_404(server_id, session, user)
     now = datetime.now(timezone.utc)
+    ids = await autoban_mod.enrolled_ids(session)
     return {"view": autoban_mod.view(server, now),
             "history": await autoban_mod.history(session, server.id, days=days),
-            "helper": str(((server.last_report or {}).get("setup_versions") or {}).get("autoban-setup") or "")}
+            "helper": str(((server.last_report or {}).get("setup_versions") or {}).get("autoban-setup") or ""),
+            # получает ли нода белый список панели (включал ли автобан админ); список еще не
+            # заводили - первый тик планировщика засеет его по режиму в отчетах
+            "enrolled": ids is None or server.id in ids}
 
 
 @router.post("/{server_id}/autoban", response_model=BackupCommandOut)
@@ -2760,6 +2764,14 @@ async def server_autoban_cmd(server_id: int, body: AutobanCmdIn, user: AdminUser
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "не адрес") from None
         payload = {"name": ip}
         await autoban_mod.mark_unban(session, server.id, ip)
+    else:
+        # белый список панели получают только ноды, где автобан включил админ; при включении
+        # список уходит раньше режима, чтобы первый же бан не задел свои адреса
+        # и на ноде, где helper уже в режиме on (включили на ноде или до этой версии): команда
+        # режима идемпотентна, а нода начинает получать белый список панели
+        await autoban_mod.set_enrolled(session, server.id, body.op == "on")
+        if body.op == "on":
+            await autoban_mod.allow_command(session, server, datetime.now(timezone.utc), user.username)
     c = BackupCommand(server_id=server_id, action="autoban", mode=body.op, payload=payload, created_by=user.username)
     session.add(c)
     await session.commit()
@@ -4426,6 +4438,8 @@ async def agent_report(
     await _store_web_errors(session, server, body, now)
     await autoban_mod.store(session, server, body.extras, now)
     report_dict = body.model_dump()
+    # кривые web_services (sites не список строк) читают все стадии и эндпоинты мониторов парка
+    report_dict["web_services"] = probe_scope.web_services(report_dict.get("web_services"))
     report_dict["disks"] = disks
     # An omitted or malformed socket inventory cannot confirm that a listener disappeared.
     if "listen" not in body.model_fields_set or listen_watch.inventory(report_dict, explicit=True) is None:

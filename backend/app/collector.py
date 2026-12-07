@@ -695,11 +695,10 @@ async def rebind_local_probes(session_factory) -> int:
         group_of = {srv.id: srv.group_name or "" for srv in servers}
         claims: dict[str, list[int]] = {}
         for srv in servers:
-            for web in (srv.last_report or {}).get("web_services") or []:
-                for raw in web.get("sites") or []:
-                    host = probe_scope.target_host(raw)
-                    if host and srv.id not in claims.setdefault(host, []):
-                        claims[host].append(srv.id)
+            for _web, raw in probe_scope.report_sites(srv.last_report):
+                host = probe_scope.target_host(raw)
+                if host and srv.id not in claims.setdefault(host, []):
+                    claims[host].append(srv.id)
         changed = 0
         now = datetime.now(timezone.utc)
         for c in checks:

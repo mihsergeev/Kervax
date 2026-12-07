@@ -1,4 +1,8 @@
+import asyncio
+import hashlib
+import hmac
 import inspect
+import logging
 import math
 import re
 import secrets
@@ -8,7 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from sqlalchemy import and_, func, or_, select, update
 
 from app import alerts, audit, client_ip, impersonate, ratelimit, settings_store, tg_bot, tg_fmt, totp
@@ -31,6 +35,7 @@ from app.schemas import (
 from app.security import create_access_token, hash_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+log = logging.getLogger(__name__)
 
 # фиктивный хэш для сравнения при несуществующем юзере — выравнивает время
 # ответа, чтобы по задержке нельзя было перечислять логины
@@ -46,11 +51,14 @@ class _Source:
     """Кто входит, для счетчика неудач: адрес за своими прокси (app/client_ip.py), обычный захват
     попытки и блокировка после неудач. Если адрес не определен (чужой прокси или шлюз docker),
     ключ - адрес этого прокси: все клиенты за ним делят счет и блокировку, админ видит подсказку
-    задать KERVAX_TRUSTED_PROXIES. Белый список - только для адреса за точно известными прокси."""
+    задать KERVAX_TRUSTED_PROXIES. Белый список - только для адреса за точно известными прокси.
+    key - ключ счетчика (IPv6 - сеть /64, ratelimit.source_key), ip - сам адрес для журнала."""
 
     def __init__(self, request: Request, guard: ratelimit.Guard) -> None:
         who = client_ip.request_client(request)
-        self.key, self.known = who.ip, who.known
+        self.ip, self.known = who.ip, who.known
+        self.factory = getattr(getattr(request.app, "state", None), "session_factory", None)
+        self.key = ratelimit.source_key(who.ip)
         exact = who.known and who.exact
         self.trusted = exact and guard.allowed(who.ip) is not None
         if guard.allow and not exact and not who.quiet:
@@ -86,13 +94,23 @@ async def _lockout_alert(session, settings, ban: LoginBan) -> None:
     keys = list(dict.fromkeys(b.key for b in quiet if b.key != ban.key))
     if keys:
         lines.append(f"За сутки еще: {tg_fmt.names(keys)}")
-    elif ban.logins:
-        lines.append(f"Логины: {ban.logins}")
+    elif getattr(ban, "tried", None):
+        lines.append(f"Логины: {await _known_logins(session, ban.tried)}")
     await alerts.security_alert(session, settings, "\n".join(lines))
 
 
+async def _known_logins(session, names: list[str]) -> str:
+    """Логины для алерта: только те, что есть в панели, сравнение строк как есть. Остальные пишет
+    атакующий (текст в чат алертов), вместо них "?" и сколько их: "admin, ? x3"."""
+    names = list(dict.fromkeys(n for n in names if n))
+    have = set(await session.scalars(select(User.username).where(User.username.in_(names)))) if names else set()
+    known = [x for x in names if x in have]
+    other = len(names) - len(known)
+    return ", ".join([*known, *([f"? x{other}"] if other else [])])
+
+
 async def _record_failure(
-    session, settings, src: _Source, username: str, action: str, guard: ratelimit.Guard,
+    session, settings, src: _Source, username: str, action: str, guard: ratelimit.Guard, device: str = "",
 ) -> None:
     """Пишет неудачный вход в журнал и считает его; на переходе в блокировку - запись о ней и
     алерт (подбор пароля). Адрес из белого списка не считается: только запись в журнале."""
@@ -100,9 +118,15 @@ async def _record_failure(
     if src.trusted:
         await audit.record(session, username, action, key, "адрес в белом списке")
         return
+    await ratelimit.record_user_failure(session, username)
+    if device:
+        await ratelimit.record_device_failure(session, device)
     ban = await ratelimit.record_failure(session, key, guard, username)
-    await audit.record(session, username, action, key,
-                       "" if src.known else "адрес клиента не определен, это адрес прокси (KERVAX_TRUSTED_PROXIES)")
+    await _slowdown_alert(session, settings, src, username)
+    note = "" if src.known else "адрес клиента не определен, это адрес прокси (KERVAX_TRUSTED_PROXIES)"
+    if key != src.ip:
+        note = f"адрес {src.ip}" + (f"; {note}" if note else "")
+    await audit.record(session, username, action, key, note)
     if ban is None:
         return
     minutes = round((ban.until - ban.created_at).total_seconds() / 60)
@@ -115,20 +139,128 @@ async def _record_failure(
         await _lockout_alert(session, settings, ban)
 
 
+async def _slowdown_alert(session, settings, src: _Source, username: str) -> None:
+    """Задержка по логину включена (USER_FREE и больше неудач за час со всех адресов): запись в
+    журнал и алерт, один раз на логин за окно (по журналу). Алерт - только про существующую
+    учетку: имя несуществующего логина пишет атакующий, а перебор логинов дал бы шквал сообщений.
+    Отправка - фоном: время ответа не выдает, есть ли такая учетка."""
+    if await ratelimit.user_failures(session, username) < ratelimit.USER_FREE:
+        return
+    since = datetime.now(timezone.utc) - timedelta(seconds=ratelimit.USER_WINDOW)
+    target = ratelimit.stored_login(username)
+    if await session.scalar(select(AuditLog.id).where(
+            AuditLog.action == "login_slowdown", AuditLog.target == target, AuditLog.ts >= since).limit(1)):
+        return
+    await audit.record(session, "", "login_slowdown", target,
+                       f"{ratelimit.USER_FREE} неудачных входов за час с разных адресов, вход замедлен")
+    if src.factory is not None:
+        _soon(_slowdown_send(src.factory, settings, username))
+
+
+_background: set[asyncio.Task] = set()
+
+
+def _soon(coro) -> None:
+    t = asyncio.get_running_loop().create_task(coro)
+    _background.add(t)
+    t.add_done_callback(_background.discard)
+
+
+async def drain() -> None:
+    """Дождаться фоновых алертов (тесты)."""
+    while _background:
+        await asyncio.gather(*list(_background), return_exceptions=True)
+
+
+async def _slowdown_send(factory, settings, username: str) -> None:
+    try:
+        async with factory() as session:
+            if await session.scalar(select(User.id).where(User.username == username)) is None:
+                return
+            await alerts.security_alert(session, settings, "\n".join([
+                f"🚨🔐 {tg_fmt.panel_name()}", f"Подбирают пароль к учетке {username}",
+                f"Вход под ней замедлен, до {ratelimit.USER_DELAY_MAX // 60} мин между попытками",
+                "Войдите с устройства, где уже входили, или с адреса из белого списка входа"]))
+    except Exception:  # noqa: BLE001
+        log.warning("алерт о замедлении входа не отправлен", exc_info=True)
+
+
+# Известное устройство: после входа браузер получает подписанную httpOnly cookie на этот логин
+# (DEVICE_DAYS). С ней задержка по логину не действует: атакующий, который со многих адресов держит
+# ее включенной, не запирает владельца учетки. Блокировка адреса действует как раньше. Подпись
+# включает token_version: смена пароля, сброс админом и выход (он отзывает все токены учетки)
+# отзывают и cookie. После ratelimit.DEVICE_FAILS неудач с одной cookie за час обхода нет.
+DEVICE_DAYS = 90
+_DEVICE_PATH = "/api/auth"
+
+
+def _device_mac(msg: str) -> str:
+    key = hmac.new(get_settings().jwt_secret.encode(), b"kervax/known-device/v1", hashlib.sha256).digest()
+    return hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
+
+
+def _device_name(username: str) -> str:
+    # имя cookie - от логина, но не сам логин: в браузере не видно, под кем тут входили
+    return "kx_dev_" + _device_mac(f"name|{username}")[:16]
+
+
+def _device_value(user: User, exp: int) -> str:
+    return f"{exp}.{_device_mac(f'dev|{user.id}|{user.username}|{user.token_version}|{exp}')}"
+
+
+async def _known_device(session, request: Request, username: str) -> str:
+    """Ключ счетчика неудач этой cookie, если она действует для логина; иначе ""."""
+    raw = request.cookies.get(_device_name(username)) or ""
+    exp, _, mac = raw.partition(".")
+    if not exp.isdigit() or int(exp) < datetime.now(timezone.utc).timestamp() or not mac:
+        return ""
+    user = await session.scalar(select(User).where(User.username == username))
+    if user is None or not hmac.compare_digest(mac, _device_value(user, int(exp)).partition(".")[2]):
+        return ""
+    key = ratelimit.device_key(raw)
+    return key if await ratelimit.device_failures(session, key) < ratelimit.DEVICE_FAILS else ""
+
+
+def _remember_device(request: Request, response: Response, user: User) -> None:
+    exp = int(datetime.now(timezone.utc).timestamp()) + DEVICE_DAYS * 86400
+    https = request.url.scheme == "https" or (get_settings().panel_url or "").startswith("https://")
+    response.set_cookie(_device_name(user.username), _device_value(user, exp), max_age=DEVICE_DAYS * 86400,
+                        path=_DEVICE_PATH, httponly=True, secure=https, samesite="strict")
+
+
+def _busy() -> HTTPException:
+    return HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Подождите секунду и попробуйте снова",
+                         headers={"Retry-After": "1"})
+
+
 @asynccontextmanager
-async def _verify_attempt(session, src: _Source):
+async def _verify_attempt(session, src: _Source, username: str, by_login: bool = True):
+    """Захват попытки и блокировка адреса; by_login - еще и задержка по логину (вход с чужого
+    устройства). Без нее: адрес из белого списка, известное устройство, уже вошедший пользователь."""
     async with ratelimit.claim_attempt(session, src.key, src.trusted) as claimed:
         if not claimed:
-            raise HTTPException(
-                status.HTTP_429_TOO_MANY_REQUESTS, "Подождите секунду и попробуйте снова",
-                headers={"Retry-After": "1"},
-            )
+            raise _busy()
         ban = None if src.trusted else await ratelimit.active_ban(session, src.key)
         if ban is not None:
             await ratelimit.note_blocked(session, ban)
             left = (_aware(ban.until) - datetime.now(timezone.utc)).total_seconds()
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, f"locked:{max(1, math.ceil(left / 60))}")
-        yield
+        # одна проверка пароля на логин за раз, и ожидание смотрим уже под этим захватом: иначе
+        # параллельные попытки с разных адресов проходили бы задержку все вместе
+        limited = by_login and not src.trusted
+        async with ratelimit.claim_attempt(session, ratelimit.user_claim(username), not limited) as mine:
+            if not mine:
+                raise _busy()
+            wait = await ratelimit.user_wait(session, username) if limited else 0
+            if wait:
+                # грубо, с запасом вверх: точный момент, когда пароль снова проверяется, не отдаем
+                wait = math.ceil(wait / 30) * 30
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    f"Слишком много неудачных входов под этим логином, попробуйте через {wait} сек.",
+                    headers={"Retry-After": str(wait)},
+                )
+            yield
 
 
 async def _guarded(
@@ -138,7 +270,8 @@ async def _guarded(
     settings = get_settings()
     guard = await ratelimit.load(session)
     src = _Source(request, guard)
-    async with _verify_attempt(session, src):
+    # пользователь уже вошел: задержка по логину его не касается, адрес и неудачи считаются
+    async with _verify_attempt(session, src, username, by_login=False):
         passed = ok()
         if inspect.isawaitable(passed):
             passed = await passed
@@ -165,31 +298,33 @@ async def _take_totp(session, user: User, otp: str | None, **values) -> int | No
 
 @router.post("/login", response_model=TokenResponse)
 async def login(
-    body: LoginRequest, request: Request, session: SessionDep
+    body: LoginRequest, request: Request, response: Response, session: SessionDep
 ) -> TokenResponse:
     settings = get_settings()
     guard = await ratelimit.load(session)
     src = _Source(request, guard)
     key = src.key
-    async with _verify_attempt(session, src):
+    device = await _known_device(session, request, body.username)
+    async with _verify_attempt(session, src, body.username, by_login=not device):
         user = await session.scalar(select(User).where(User.username == body.username))
         # Проверяем и фиктивный хэш, чтобы время ответа не выдавало существование логина.
         password_ok = verify_password(body.password, user.password_hash if user else _DUMMY_HASH)
         if user is None or not password_ok:
-            await _record_failure(session, settings, src, body.username, "login_fail", guard)
+            await _record_failure(session, settings, src, body.username, "login_fail", guard, device)
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный логин или пароль")
         if user.totp_enabled:
             if not body.otp:
                 raise HTTPException(status.HTTP_401_UNAUTHORIZED, "2fa_required")
             if await _take_totp(session, user, body.otp) is None:
-                await _record_failure(session, settings, src, body.username, "login_2fa_fail", guard)
+                await _record_failure(session, settings, src, body.username, "login_2fa_fail", guard, device)
                 raise HTTPException(status.HTTP_401_UNAUTHORIZED, "2fa_invalid")
         await ratelimit.clear(session, key)
     token = create_access_token(
         user.username, settings.jwt_secret, settings.jwt_ttl_minutes,
         user.token_version, user.id,
     )
-    await audit.record(session, user.username, "login_ok", key)
+    await audit.record(session, user.username, "login_ok", src.ip)
+    _remember_device(request, response, user)
     return TokenResponse(access_token=token)
 
 

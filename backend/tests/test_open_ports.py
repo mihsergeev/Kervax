@@ -77,6 +77,26 @@ def test_targets_behind_nat_check_the_internal_address():
     assert ips == ["198.51.100.7"] and 6379 in ports
 
 
+def test_targets_public_only_confirmed_first_and_capped():
+    """Установка по умолчанию (caddy, TRUSTED_PROXIES=private) не подтверждает адрес агента, и
+    проверка портов все равно идет по внешнему адресу и адресам из отчета. Отчет и IP сервера
+    не направят ее на частную сеть или на сотню чужих адресов: только публичные, без повторов,
+    не больше _MAX_IPS, подтвержденные первыми."""
+    # по умолчанию: адрес не подтвержден, а проверять есть что
+    assert open_ports.targets(_srv(REP, external_ip="198.51.100.7"))[0] == ["203.0.113.5", "198.51.100.7"]
+    # dual-stack: подтвержден IPv6, IPv4 из отчета тоже проверяется
+    rep = dict(REP, ips=["203.0.113.5", "2001:db8::5"])
+    s = _srv(rep, external_ip="2001:db8::5", external_ip_ok=True, confirmed_ip4="203.0.113.5")
+    assert open_ports.targets(s)[0] == ["2001:db8::5", "203.0.113.5"]
+    # частные, loopback, link-local, мультикаст и служебные - нет; лишние отбрасываются
+    junk = ["10.0.0.9", "127.0.0.1", "169.254.1.1", "224.0.0.1", "100.64.0.1", "0.0.0.0", "fe80::1", "::1", "fd00::1"]
+    many = [f"198.51.100.{i}" for i in range(10, 30)]
+    s = _srv(dict(REP, ips=[*junk, *many, "198.51.100.10"]), external_ip="203.0.113.77", external_ip_ok=True)
+    ips = open_ports.targets(s)[0]
+    assert ips[0] == "203.0.113.77" and len(ips) == open_ports._MAX_IPS <= 8 and len(set(ips)) == len(ips)
+    assert not set(ips) & set(junk)
+
+
 def test_classify_by_port_container_and_owner():
     assert open_ports.classify(5432, "процесс пользователя postgres") == ("PostgreSQL", True)
     assert open_ports.classify(15432, "контейнер db (bitnami/postgresql:16)") == ("PostgreSQL", True)

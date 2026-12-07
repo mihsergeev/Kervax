@@ -159,7 +159,8 @@ def setup_needed(name: str, rep: dict, mutes: list[str] | None = None, relay: bo
     # укрепляет. Включать доступ там, где его не давали, - решение человека, не helper'а
     if name == "dockerproxy-setup":
         cs = (rep.get("docker") or {}).get("containers") or []
-        return any(str(c.get("name") or "").startswith("kervax-docker-proxy") for c in cs)
+        return any(isinstance(c, dict) and str(c.get("name") or "").startswith("kervax-docker-proxy")
+                   for c in (cs if isinstance(cs, list) else []))
     # sockfix-setup - где внешний прокси держит docker-сокет (helper готовит compose без него), где
     # его образ старше года (helper говорит, где в compose образ, панель пишет команды обновления;
     # решение "оставить как есть" не в счет) или helper уже присылает отчет: после исправления он
@@ -173,8 +174,10 @@ def setup_needed(name: str, rep: dict, mutes: list[str] | None = None, relay: bo
     # поверх него, или сервис compose с таким именем) или helper уже присылает инстансы. Пустой
     # блок не повод: helper ставится по условию, но мог остаться на ноде, где GitLab убрали
     if name == "gitlab-setup":
-        return (any(_gitlab_ct(c) for c in (rep.get("docker") or {}).get("containers") or [] if isinstance(c, dict))
-                or bool(((rep.get("extras") or {}).get("gitlab") or {}).get("instances")))
+        cs = (rep.get("docker") or {}).get("containers") or []
+        gl = (rep.get("extras") or {}).get("gitlab")
+        return (any(_gitlab_ct(c) for c in (cs if isinstance(cs, list) else []) if isinstance(c, dict))
+                or bool(isinstance(gl, dict) and gl.get("instances")))
     # vpn-setup - где по отчету что-то раздает VPN или прокси, есть туннель wg с неизвестной ролью или
     # helper уже присылает клиентов. Один Tailscale на обычной ноде - клиент меша, не повод
     if name == "vpn-setup":
@@ -193,7 +196,8 @@ def setup_needed(name: str, rep: dict, mutes: list[str] | None = None, relay: bo
 
 def _gitlab_ct(c: dict) -> bool:
     img = str(c.get("image") or "").lower()
-    svc = str((c.get("compose") or {}).get("service") or "").lower()
+    comp = c.get("compose")
+    svc = str((comp if isinstance(comp, dict) else {}).get("service") or "").lower()
     return "runner" not in img and ("gitlab-ce" in img or "gitlab-ee" in img or svc in ("gitlab", "gitlab-ce", "gitlab-ee"))
 
 

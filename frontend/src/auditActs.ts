@@ -15,6 +15,7 @@ export const ACT: Record<string, string> = {
   '2fa_enable_fail': 'неверный пароль при включении 2FA',
   login_blocked: 'вход заблокирован',
   login_lockout: 'блокировка входа',
+  login_slowdown: 'вход замедлен (подбор пароля)',
   login_guard: 'изменил защиту входа',
   login_unban: 'разблокировал адрес',
   user_create: 'создал учетку',

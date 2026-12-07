@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import delete, select, update
 
-from app import tg_fmt
+from app import open_ports, tg_fmt
 from app.models import Server, ServerLink, LinkSample
 
 MAX_PER_SERVER = 16  # как linkMax в агенте: больше он и не проверит
@@ -61,15 +61,43 @@ def host_forbidden(host: str) -> bool:
             or h in ("100.100.100.200", "fd00:ec2::254"))
 
 
+def _canon_ip(v) -> str:
+    try:
+        return str(ipaddress.ip_address(str(v or "").strip()))
+    except ValueError:
+        return ""
+
+
+def _observed(s) -> str:
+    """Внешний адрес, который панель сама видела источником отчетов, хоть и без подтверждения
+    (установка по умолчанию: TRUSTED_PROXIES=private), если он публичный. Не берем, когда агент
+    ходит через прокси или туннелем GRE: тогда в external_ip записан IP сервера или адрес пира,
+    а их правит редактор."""
+    rep = s.last_report if isinstance(getattr(s, "last_report", None), dict) else {}
+    path = rep.get("gre_path")
+    if rep.get("proxy") or (isinstance(path, dict) and path.get("via") == "gre"):
+        return ""
+    ip = _canon_ip(getattr(s, "external_ip", ""))
+    return ip if ip and open_ports.is_public(ip) else ""
+
+
 def fleet_hosts(servers) -> set[str]:
-    """Адреса и имена серверов панели: связь проверяем между ними, а не с кем угодно."""
+    """Адреса серверов панели, на которые связь может завести не админ: подтвержденные панелью -
+    внешний адрес, с которого агент пришел по доверенному пути (external_ip_ok), последние
+    подтвержденные адреса по семействам (confirmed_ip4/6) - и публичный адрес, с которого панель
+    сама получала отчеты (_observed). Имя сервера, hostname и local_ip пишет отчет ноды, IP
+    сервера и адрес подключения правит редактор сам: через них связь уходила на любой адрес, в
+    том числе внутренний (сканер сети изнутри ноды)."""
     out: set[str] = set()
     for s in servers:
-        for v in (s.external_ip, s.agent_ip, s.local_ip, s.hostname, s.name):
-            v = (v or "").strip().lower().rstrip(".")
-            if v:
-                out.add(v)
+        vals = [getattr(s, "confirmed_ip4", ""), getattr(s, "confirmed_ip6", "")]
+        vals.append(s.external_ip if getattr(s, "external_ip_ok", False) else _observed(s))
+        out |= {ip for ip in map(_canon_ip, vals) if ip}
     return out
+
+
+def fleet_host_ok(host: str, servers) -> bool:
+    return bool(_canon_ip(host)) and _canon_ip(host) in fleet_hosts(servers)
 
 
 def _aware(dt: datetime) -> datetime:

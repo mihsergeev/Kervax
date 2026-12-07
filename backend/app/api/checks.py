@@ -649,7 +649,9 @@ def _host_of_raw(target: str) -> str:
 
 def _norm_domain(raw: str) -> str:
     """Домен из отчёта агента → канонический хост (без схемы, пути, порта и точки)."""
-    d = (raw or "").strip().lower()
+    if not isinstance(raw, str):
+        return ""
+    d = raw.strip().lower()
     if "://" in d:
         d = d.split("://", 1)[1]
     d = d.split("/")[0]
@@ -713,11 +715,10 @@ async def discovered(user: CurrentUser, session: SessionDep) -> DiscoveredOut:
     ignored = sorted(await session.scalars(select(IgnoredDomain.domain)))
     found: dict[str, set[str]] = {}
     for srv in await session.scalars(scope_query(user, select(Server), Server)):
-        for web in (srv.last_report or {}).get("web_services") or []:
-            for raw in web.get("sites") or []:
-                domain = _norm_domain(raw)
-                if domain:
-                    found.setdefault(domain, set()).add(srv.name)
+        for _web, raw in probe_scope.report_sites(srv.last_report):
+            domain = _norm_domain(raw)
+            if domain:
+                found.setdefault(domain, set()).add(srv.name)
     return DiscoveredOut(
         domains=[
             DiscoveredDomain(domain=d, servers=sorted(names))
@@ -911,11 +912,10 @@ def _serving_servers(servers) -> dict[str, tuple[int, str]]:
     всё равно подтверждает человек, а гадать за него незачем."""
     found: dict[str, tuple[int, str]] = {}
     for srv in sorted(servers, key=lambda x: x.name):
-        for web in (srv.last_report or {}).get("web_services") or []:
-            for raw in web.get("sites") or []:
-                domain = _norm_domain(raw)
-                if domain and domain not in found:
-                    found[domain] = (srv.id, srv.name)
+        for _web, raw in probe_scope.report_sites(srv.last_report):
+            domain = _norm_domain(raw)
+            if domain and domain not in found:
+                found[domain] = (srv.id, srv.name)
     return found
 
 

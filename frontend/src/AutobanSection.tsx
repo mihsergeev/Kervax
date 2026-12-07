@@ -99,7 +99,7 @@ export function AutobanSection({ server: s, onUnauthorized }: { server: Server; 
       {v && (
         <div className="ab-modes">
           {MODES.map(({ m, l }) => (
-            <button key={m} className={`ghost small${v.mode === m ? ' ab-mode-on' : ''}`} disabled={!can || !!busy || v.mode === m}
+            <button key={m} className={`ghost small${v.mode === m ? ' ab-mode-on' : ''}`} disabled={!can || !!busy || (v.mode === m && !(m === 'on' && d?.enrolled === false))}
               onClick={() => act(m)}>{t(l)}</button>
           ))}
           {isAdmin && <button className="ghost small" onClick={() => setCfgOpen(true)}>{t('белый список и сводка')}</button>}
@@ -112,6 +112,7 @@ export function AutobanSection({ server: s, onUnauthorized }: { server: Server; 
           <code className="mono">echo mode=on | sudo tee /etc/kervax/autoban.conf</code>
         </div>
       )}
+      {v?.mode === 'on' && d?.enrolled === false && <div className="small ab-warn">{t('Нода не получает белый список панели: автобан на ней включили не из панели. Нажмите "банит", чтобы свои серверы не попадали в бан')}</div>}
       {v?.problems.map((p) => <div key={p.key} className="small ab-bad">{p.text}</div>)}
       {v?.notes.map((n) => <div key={n.k} className={`small ${n.level >= 2 ? 'ab-bad' : 'ab-warn'}`}>{n.text}</div>)}
       {v && v.bans.length > 0 && (

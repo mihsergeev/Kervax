@@ -590,20 +590,87 @@ async def test_password_and_2fa_guesses_are_limited(client, auth_headers):
 # ---------------------------------------------------------------- связь между серверами
 
 
-async def test_links_only_to_fleet(client, auth_headers):
+async def test_links_only_to_fleet(client, auth_headers, monkeypatch):
+    """Не админ заводит связь только на подтвержденный внешний адрес сервера парка: IP сервера
+    (agent_ip) он правит сам, а имя, hostname и local_ip пишет отчет ноды - через них связь
+    уходила на внутренний адрес (сканер сети изнутри ноды)."""
+    from app import config
+
+    monkeypatch.setenv("KERVAX_TRUSTED_PROXIES", "172.18.0.5")
+    config.get_settings.cache_clear()
     eh = await _user(client, auth_headers, "ed")
     sid, _ = await _server(client, auth_headers, "vpn-in")
     other, oh = await _server(client, auth_headers, "vpn-out")
-    await client.patch(f"/api/servers/{other}", json={"agent_ip": "203.0.113.9"}, headers=auth_headers)
+    rep = _report(hostname="db.internal", local_ip="10.0.0.6")
+    hdr = {**oh, "X-Forwarded-For": "203.0.113.9, 172.18.0.5"}
+    assert (await client.post("/api/agent/report", json=rep, headers=hdr)).status_code == 200
+    r = await client.patch(f"/api/servers/{other}", json={"agent_ip": "10.0.0.5"}, headers=auth_headers)
+    assert r.status_code == 200 and r.json()["external_ip"] == "203.0.113.9", r.text
     for host in ("127.0.0.1", "169.254.169.254", "localhost"):
         r = await client.post(f"/api/servers/{sid}/links", json={"host": host, "port": 22}, headers=auth_headers)
         assert r.status_code == 400, host
-    r = await client.post(f"/api/servers/{sid}/links", json={"host": "10.0.0.5", "port": 5432}, headers=eh)
-    assert r.status_code == 403
+    for host in ("10.0.0.5", "10.0.0.6", "db.internal", "vpn-out", "10.0.0.7"):
+        r = await client.post(f"/api/servers/{sid}/links", json={"host": host, "port": 5432}, headers=eh)
+        assert r.status_code == 403, host
+    denied = r.json()["detail"]
     r = await client.post(f"/api/servers/{sid}/links", json={"host": "203.0.113.9", "port": 443}, headers=eh)
     assert r.status_code == 201, r.text
+    # подтвержденный адрес другого семейства (dual-stack) - тоже адрес парка
+    from app.models import Server
+
+    async with client._transport.app.state.session_factory() as s:
+        (await s.get(Server, other)).confirmed_ip6 = "2001:db8::9"
+        await s.commit()
+    r = await client.post(f"/api/servers/{sid}/links", json={"host": "2001:DB8:0::9", "port": 443}, headers=eh)
+    assert r.status_code == 201, r.text
+    # остальное - через администратора, и отказ об этом говорит
+    assert "может создать администратор" in denied
     r = await client.post(f"/api/servers/{sid}/links", json={"host": "10.0.0.5", "port": 5432}, headers=auth_headers)
     assert r.status_code == 201
+
+
+async def test_links_to_the_address_the_panel_saw_on_default_install(client, auth_headers):
+    """Установка по умолчанию (TRUSTED_PROXIES=private): адрес агента не подтвержден, но панель сама
+    видела, откуда шли отчеты, - на этот публичный адрес редактор связь заводит. На частный - нет, и
+    на адрес, который пришел из IP сервера (агент ходит через прокси) или от пира GRE, - тоже нет:
+    их правит сам редактор."""
+    from app.models import Server
+
+    eh = await _user(client, auth_headers, "ed")
+    sid, _ = await _server(client, auth_headers, "vpn-in")
+    other, oh = await _server(client, auth_headers, "vpn-out")
+    hdr = {**oh, "X-Forwarded-For": "203.0.113.9, 172.18.0.5"}
+    assert (await client.post("/api/agent/report", json=_report(), headers=hdr)).status_code == 200
+    factory = client._transport.app.state.session_factory
+    async with factory() as s:
+        srv = await s.get(Server, other)
+        assert (srv.external_ip, srv.external_ip_ok, srv.confirmed_ip4) == ("203.0.113.9", False, "")
+    r = await client.post(f"/api/servers/{sid}/links", json={"host": "203.0.113.9", "port": 443}, headers=eh)
+    assert r.status_code == 201, r.text
+
+    async def denied(host: str) -> bool:
+        r = await client.post(f"/api/servers/{sid}/links", json={"host": host, "port": 8443}, headers=eh)
+        return r.status_code == 403
+    # агент через прокси: внешний адрес - IP сервера, который задал редактор
+    r = await client.patch(f"/api/servers/{other}", json={"agent_ip": "198.51.100.66"}, headers=eh)
+    assert r.status_code == 200, r.text
+    rep = _report(proxy="socks5://198.51.100.1:1080")
+    assert (await client.post("/api/agent/report", json=rep, headers=hdr)).status_code == 200
+    async with factory() as s:
+        assert (await s.get(Server, other)).external_ip == "198.51.100.66"
+    assert await denied("198.51.100.66")
+    # туннель GRE: адрес пира
+    async with factory() as s:
+        srv = await s.get(Server, other)
+        srv.last_report = {**srv.last_report, "proxy": "", "gre_path": {"via": "gre", "since": 1}}
+        await s.commit()
+    assert await denied("198.51.100.66")
+    # частный адрес
+    async with factory() as s:
+        srv = await s.get(Server, other)
+        srv.external_ip, srv.last_report = "10.0.0.8", {**srv.last_report, "gre_path": {"via": "direct", "since": 1}}
+        await s.commit()
+    assert await denied("10.0.0.8")
 
 
 def test_backup_audit_gb_binary():

@@ -4842,7 +4842,7 @@ export type AutobanView = {
   agent_ok: boolean
 }
 export type AutobanHist = AutobanBan & { ended: number | null; end: string }
-export type AutobanData = { view: AutobanView | null; history: AutobanHist[]; helper: string }
+export type AutobanData = { view: AutobanView | null; history: AutobanHist[]; helper: string; enrolled?: boolean }
 export type AutobanSettings = {
   allow: { net: string; label: string }[]; digest: 'day' | 'hour' | 'off'; auto: { net: string; label: string }[]
   // серверы, чей адрес в список не попал: proxy/relay - панель видит не ноду, unverified - адрес не подтвержден
