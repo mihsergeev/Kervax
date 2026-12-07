@@ -508,3 +508,36 @@ def test_vpn_file_behind_a_bind_mount_is_read_only_inside_it_and_only_a_regular_
         os.close(os.open(src / "awg/fifo", os.O_WRONLY | os.O_NONBLOCK))
     assert got == ["from-exec"]                         # не висит на fifo
     assert calls == [("cat", "/opt/amnezia/awg/clientsTable"), ("cat", "/opt/amnezia/awg/fifo")]
+
+
+# ---- cron: crontab контейнера ----
+
+def _cron_file(tmp, args, where):
+    body = _heredoc(_src("cron-setup.sh"), "HELPER_EOF")
+    (tmp / "t").mkdir(exist_ok=True)
+    code = f"set -euo pipefail\nTMPD={tmp}/t; : > $TMPD/rows; W='{where}'\n{_defs(body, 'cron_file')}\ncron_file {args}\ncat $TMPD/rows\n"
+    return _bash(code)
+
+
+def test_cron_file_name_with_a_backslash_sequence_stays_one_field(tmp_path):
+    # 0.7: awk -v превращал "\n" в имени файла crontab (имя пользователя) в перевод строки - своя строка
+    # отчета, которую подделывает контейнер
+    tab = tmp_path / "crontab"
+    tab.write_text("*/5 * * * * /usr/local/bin/job\n")
+    user = "a\\nM\\t1\\tcron\\thost"
+    r = _cron_file(tmp_path, f"4242 '/var/spool/cron/crontabs/{user}' 0 '{user}' {tab}", "container web")
+    rows = r.stdout.splitlines()
+    assert len(rows) == 1 and rows[0].split("\t") == ["T", "4242", f"/var/spool/cron/crontabs/{user}", user,
+                                                      "*/5 * * * *", "", "/usr/local/bin/job"], r.stdout + r.stderr
+
+
+def test_cron_file_of_a_container_does_not_follow_a_symlink(tmp_path):
+    # 0.7: root шел по симлинку из crontab контейнера к файлу узла (абсолютный - от корня узла)
+    (tmp_path / "node-crontab").write_text("0 3 * * * root /node/only/secret-job\n")
+    link = tmp_path / "root"
+    link.symlink_to(tmp_path / "node-crontab")
+    r = _cron_file(tmp_path, f"4242 /etc/cron.d/x 1 '' {link}", "container web")
+    assert r.stdout == "" and r.returncode == 0, r.stdout + r.stderr
+    # симлинк самого узла - его файл, читается как раньше
+    r = _cron_file(tmp_path, f"1 /etc/cron.d/x 1 '' {link}", "host")
+    assert "/node/only/secret-job" in r.stdout, r.stdout + r.stderr

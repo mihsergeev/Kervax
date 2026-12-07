@@ -36,9 +36,15 @@
 # and an 8 MB disk read-ahead one call read 0.5 GB from disk and a run took 40 s and 0.6 GB of page
 # cache. The read by cursor now opens only the files written since the last read (jfiles), and
 # the service runs at the lowest best-effort I/O priority with a soft memory limit.
+#
+# 0.8: a crontab of a container was read by root as it was: a symlink there led out of the
+# container's root to a file of the node, a symlink to /proc/kcore or a fifo kept the run busy
+# until the unit's timeout, and a backslash sequence in a crontab file name (awk -v) made a row of
+# its own in the report. A symlink of a container is skipped, a read is cut at 256 KB and 10 s, a
+# name with a control character is not read, and names reach awk through its environment.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a cron daemon it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -160,9 +166,18 @@ in_root() {
 }
 
 # one crontab file -> "T master file user schedule mailto command" rows; $4 = 1 for a system
-# crontab (a user field before the command); mailto: "none" after MAILTO="", "set", or empty
+# crontab (a user field before the command); mailto: "none" after MAILTO="", "set", or empty.
+# A crontab of a container is a file of the container: a symlink there may lead out of its root
+# (the kernel follows an absolute one from ours), a fifo hangs the read, /proc/kcore never ends -
+# a symlink of a container is skipped, a read stops at 256 KB and 10 s. The name and the user go
+# to awk through the environment: -v turned "\n" in a file name into a row of its own
 cron_file() {
-  awk -v OFS='\t' -v mp="$1" -v src="$2" -v sys="$3" -v user="$4" '
+  case "$2$4" in *[[:cntrl:]]*) return 0 ;; esac
+  [ -L "$5" ] && [ "${W:-}" != host ] && return 0
+  [ -f "$5" ] || return 0
+  timeout 10 head -c 262144 -- "$5" 2>/dev/null |
+  KV_MP="$1" KV_SRC="$2" KV_USER="$4" awk -v OFS='\t' -v sys="$3" '
+    BEGIN { mp = ENVIRON["KV_MP"]; src = ENVIRON["KV_SRC"]; user = ENVIRON["KV_USER"] }
     { l = $0; gsub(/\t/, " ", l); sub(/\r$/, "", l); sub(/^ +/, "", l)
       if (l == "" || l ~ /^#/) next
       if (l ~ /^[A-Za-z_][A-Za-z0-9_]*[ ]*=/) {
@@ -177,7 +192,7 @@ cron_file() {
       } else next
       u = user
       if (sys) { u = c; sub(/ .*/, "", u); sub(/^[^ ]+ */, "", c) }
-      if (c != "") print "T", mp, src, u, sched, mt, c }' "$5" 2>/dev/null | head -200 >> "$TMPD/rows"
+      if (c != "") print "T", mp, src, u, sched, mt, c }' 2>/dev/null | head -200 >> "$TMPD/rows" || true
 }
 
 : > "$TMPD/rows"
