@@ -27,6 +27,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Verify successful main CI for this exact commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -39,7 +41,11 @@ jobs:
       contents: read
       packages: write
     steps:
+      # Токен не остается в .git/config на время сборки и сканирования: git ниже только читает
+      # публичные теги (ls-remote), а образы публикует docker login, не git.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Compute owner (lowercase), version and latest
         id: meta
