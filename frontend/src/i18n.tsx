@@ -1715,8 +1715,8 @@ const EN: Record<string, string> = {
   '{pod}: в образе нет {cli}, опросить базу нечем': '{pod}: the image has no {cli}, nothing to query the database with',
   '{pod}: база не пустила helper, нужен пароль, а в окружении пода его нет': '{pod}: the database refused the helper, it needs a password and the pod environment has none',
   '{pod}: база не ответила за 10 с': '{pod}: the database did not answer within 10 s',
-  '{pod}: до лимита памяти контейнера меньше 64 МиБ - опрос не запускался, чтобы его не убил OOM':
-    '{pod}: less than 64 MiB left under the container memory limit - not queried, so that the OOM killer does not take it',
+  '{pod}: у контейнера слишком мало памяти до лимита - опрос не запускался, чтобы его не убил OOM':
+    '{pod}: too little memory left under the container memory limit - not queried, so that the OOM killer does not take it',
   '{pod}: контейнер приостановлен (freeze) - опрос не запускался': '{pod}: the container is paused (frozen) - not queried',
   '{pod}: не удалось опросить базу': '{pod}: could not query the database',
   'база не ответила на опрос инвентаря': 'the database did not answer the inventory query',
@@ -2322,7 +2322,7 @@ const EN: Record<string, string> = {
   'не ответил': 'did not answer',
   'supervisord пода работает от root, а на хосте нет python3 - его сокет недоступен': 'supervisord of the pod runs as root and the host has no python3: its socket is out of reach',
   'не удалось войти в cgroup контейнера - опрос не запускался': 'could not join the cgroup of the container, it was not asked',
-  'у контейнера меньше 64 МиБ до лимита памяти - опрос не запускался, чтобы его не убил OOM': 'less than 64 MiB left under the memory limit of the container, it was not asked so that OOM would not kill it',
+  'у контейнера слишком мало памяти до лимита - опрос не запускался, чтобы его не убил OOM': 'too little memory left under the memory limit of the container, it was not asked so that OOM would not kill it',
   'контейнер приостановлен (freeze) - опрос не запускался': 'the container is paused (frozen), it was not asked',
   'Воркер упал или падает и поднимается': 'A worker is down or keeps crashing',
   'Крон наслаивается или висит': 'A cron job piles up or hangs',

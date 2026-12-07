@@ -171,7 +171,15 @@ AGENT_USER=kervax
 #       the dump (an RDB file, a JSON document), and the gzip step runs only when the dump command
 #       itself succeeded. The refresh also rewrites the docker cp of scripts made by 1.0.0-1.4.36
 #       (an "if" line, not "elif"), and names a script it could not change.
-KERVAX_SETUP_VERSION=0.58  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.59: the dump of a docker container (pg_dumpall, mysqldump, redis-cli --rdb, rabbitmqctl,
+#       mongodump) ran inside it by docker exec whatever was left under its memory limit, and the
+#       OOM killer could take the database itself. The generated script checks the container first
+#       (cg_of/dx_why, as the collector helpers): with too little memory left (a quarter of the limit,
+#       8 to 64 MiB) or paused, the dump is not taken and the run fails with the reason in the journal
+#       and in <slot>.error ("<ts>\t<memory|frozen>"); get-config hands it to the panel as error_why,
+#       the next run with room clears it. The probe on enabling says the same. Older generated
+#       scripts get the check on the refresh.
+KERVAX_SETUP_VERSION=0.59  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -386,6 +394,132 @@ dump_path_safe() {
     [ "$p" = / ] && return 0
     p="$(dirname "$p")"
   done
+}
+
+# The memory cgroup of a container, as the four collector helpers (queues, workers, webserver, dbstat)
+# check it before a docker exec there: the command counts against the memory limit of the container,
+# and with too little left under it (a quarter of the limit, 8 to 64 MiB; under memory.oom.group half
+# of it, 16 to 64 MiB) the OOM killer could take the database itself; a frozen (paused) container
+# would only hang it. cg_of and dx_why are the same in all those helpers.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u n g
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           # the room left must be a quarter of the limit, 8 MiB at least and 64 MiB at most: a flat
+           # 64 MiB never let anything into a container limited to 64-128 MiB. Where the OOM killer
+           # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
+           # child: half of the limit, 16 MiB at least
+           g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
+           n=$((m / 4 * g)); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           [ $((m - u + c)) -ge "$n" ] || return 2 ;;
+      esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
+  else
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+# docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
+# into a container with too little memory left under its limit (cg_of) or a frozen one. A cgroup
+# cg_of cannot join is no reason here: docker exec confines the command itself
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
+}
+# The dump of a docker container runs inside it (docker exec pg_dumpall, mysqldump, redis-cli --rdb,
+# rabbitmqctl, mongodump): nothing is started there while dx_why says no. That is a failed dump, not
+# a quiet success: the reason goes to the journal and into <slot>.error ("<ts>\t<memory|frozen>"),
+# which get-config hands to the panel; the next run that finds room clears it.
+DUMP_MEM_MARK='# kervax-dump-mem-guard: 1'
+dump_mem_guard() { # slot
+  printf '%s\n' "$DUMP_MEM_MARK"
+  declare -f cg_of dx_why
+  printf 'MEMERR=%q\n' "$DUMPS_D/$1.error"
+  printf '%s\n' 'if [ -n "${CONT:-}" ] && KV_WHY=$(dx_why "$CONT"); then' \
+    '  printf "%s\t%s\n" "$(date +%s)" "$KV_WHY" > "$MEMERR"' \
+    '  case "$KV_WHY" in' \
+    "    memory) echo \"kervax-dump: $1 NOT taken - container \$CONT has too little memory left under its limit, a dump inside it could get the database OOM-killed\" >&2 ;;" \
+    "    *) echo \"kervax-dump: $1 NOT taken - container \$CONT is paused (frozen)\" >&2 ;;" \
+    '  esac' \
+    '  trap - EXIT; exit 1' \
+    'fi' \
+    'case "$(cut -f2 "$MEMERR" 2>/dev/null)" in memory|frozen) rm -f "$MEMERR" ;; esac'
+}
+# engines whose dump of a container runs inside it (neo4j is dumped by a container of its own while
+# the database is stopped, qdrant through its API from the host)
+DUMP_MEM_ENGINES=" pg mysql ch redis rabbitmq mongo "
+# A dump script of an older helper gets the guard on the refresh: before its first TS= line, only in
+# a generated script of an engine above root owns and nobody else can change, only when it parses
+dumps_mem_maybe() {
+  local f st m tmp guard slot e
+  [ -d "$DUMPS_D" ] || return 0
+  for f in "$DUMPS_D"/*@*.sh; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    slot=${f##*/}; slot=${slot%.sh}; e=${slot%%@*}
+    case "$DUMP_MEM_ENGINES" in *" $e "*) ;; *) continue ;; esac
+    case "$slot" in *[!A-Za-z0-9@._-]*) continue ;; esac
+    grep -qF "$DUMP_MEM_MARK" "$f" && continue
+    grep -q '^# generated by kervax - dump of ' "$f" && grep -q '^TS=' "$f" || continue
+    st="$(stat -c '%u %a' "$f")" || continue; m="${st##* }"
+    [ "${st%% *}" = 0 ] && (( (8#$m & 8#022) == 0 )) || continue
+    guard="$(mktemp "$DUMPS_D/.mem-guard.XXXXXX")" || continue
+    tmp="$(mktemp "$DUMPS_D/.dump-new.XXXXXX")" || { rm -f "$guard"; continue; }
+    dump_mem_guard "$slot" > "$guard"
+    awk -v g="$guard" '/^TS=/ && !done { while ((getline l < g) > 0) print l; close(g); done=1 } { print }' "$f" > "$tmp"
+    if bash -n "$tmp" 2>/dev/null && grep -qF "$DUMP_MEM_MARK" "$tmp"; then
+      chmod --reference="$f" "$tmp"; chown root:root "$tmp"; mv -fT "$tmp" "$f"
+    else rm -f "$tmp"; fi
+    rm -f "$guard"
+  done
+  return 0
 }
 
 # The storage permissions may change after setup. The generated root runner checks them again
@@ -1357,6 +1491,18 @@ dump_probe() {
     esac
     return
   fi
+  # a dump of a container runs inside it: with no room under its memory limit or paused, nothing is run
+  local why
+  case "$DUMP_MEM_ENGINES" in
+    *" $engine "*)
+      if [ -n "$container" ] && why=$(dx_why "$container"); then
+        case "$why" in
+          memory) echo "container $container has too little memory left under its limit: a dump inside it could get the database OOM-killed" >&2 ;;
+          *) echo "container $container is paused (frozen)" >&2 ;;
+        esac
+        return 1
+      fi ;;
+  esac
   case "$engine" in
     pg)
       if [ -n "$container" ]; then
@@ -1688,6 +1834,7 @@ trap 'rc=$?; if [ "$rc" -ne 0 ]; then date +%s > "$ERRF"; fi' EXIT
 DUMP_ERROR_TRAP
     fi
     dump_path_guard
+    case "$DUMP_MEM_ENGINES" in *" $engine "*) [ -z "$dcont" ] || dump_mem_guard "$slot" ;; esac
     printf 'TS=$(date +%%Y%%m%%d-%%H%%M%%S)\n'
     printf 'FINAL="$OUT"\nMULTI=""\n'
     # OVERFLOW PROTECTION: the dump does not start if less than MINFREE% would be left on the
@@ -1996,7 +2143,7 @@ cmd_get_config() {
   # looks exactly the same after enabling as before it.
   # A slot is either "engine" or "engine@container": the panel shows the state of EACH database
   # separately, otherwise a second postgres would look covered by the first one's dump
-  local dumps_json="" slot de dcont ddir dn dsz dts dkeep dminfree skipped skip_ts skip_free enabled_ts error_ts
+  local dumps_json="" slot de dcont ddir dn dsz dts dkeep dminfree skipped skip_ts skip_free enabled_ts error_ts error_why
   for slot in "$DUMPS_D"/*.sh; do
     [ -f "$slot" ] || continue
     slot="$(basename "$slot" .sh)"
@@ -2024,9 +2171,12 @@ cmd_get_config() {
       skip_ts="$(cut -d'|' -f1 "$DUMPS_D/$slot.skip")"; [ -z "$skip_ts" ] && skip_ts=0
       skip_free="$(cut -d'|' -f2 "$DUMPS_D/$slot.skip")"; [ -z "$skip_free" ] && skip_free=0
     fi
-    error_ts="$(head -c 20 "$DUMPS_D/$slot.error" 2>/dev/null || true)"
+    # "<ts>", or "<ts>\t<why>" from the memory guard of the dump script
+    error_ts="$(head -c 64 "$DUMPS_D/$slot.error" 2>/dev/null | head -1 || true)"
+    error_why="${error_ts#*$'\t'}"; error_ts="${error_ts%%$'\t'*}"
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
-    dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$dn,\"size_bytes\":$dsz,\"last_ts\":$dts,\"keep\":${dkeep:-2},\"min_free_pct\":${dminfree:-10},\"dir\":\"$(json_escape "$ddir")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts}"
+    case "$error_why" in memory|frozen) ;; *) error_why="" ;; esac
+    dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$dn,\"size_bytes\":$dsz,\"last_ts\":$dts,\"keep\":${dkeep:-2},\"min_free_pct\":${dminfree:-10},\"dir\":\"$(json_escape "$ddir")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts,\"error_why\":\"$error_why\"}"
   done
   # helper_version tells the panel that the helper on the node is outdated (it needs reinstalling)
   printf '{"manageable":true,"helper_version":%s,"mode":"%s","schedule":"%s","includes":[%s],"excludes":[%s],"repo_dest":"%s","dumps":[%s]}\n' \
@@ -3952,7 +4102,7 @@ case "${1:-}" in
   inspect)       cmd_inspect ;;
   get-config)    cmd_get_config ;;
   # the scan is throttled inside (every CUSTOM_EVERY seconds): the config refresh stays per-minute
-  refresh)       dumps_paths_maybe || true; dumps_pg_maybe || true; dumps_cp_maybe || true; refresh_config || true; unit_report_maybe || true; custom_scan_maybe; kube_access_maybe || true; dumps_trigger_maybe || true
+  refresh)       dumps_paths_maybe || true; dumps_mem_maybe || true; dumps_pg_maybe || true; dumps_cp_maybe || true; refresh_config || true; unit_report_maybe || true; custom_scan_maybe; kube_access_maybe || true; dumps_trigger_maybe || true
                  dumps_rsyncable_maybe || true; vanished_ok_maybe || true; retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
                  backup_runs_maybe || true; backup_perms_maybe || true; allow_seed_maybe || true; res_cleanup
                  verify_maybe || true ;;

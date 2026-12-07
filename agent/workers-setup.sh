@@ -46,6 +46,10 @@
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
 #
+# 0.13: the room a container must have left under its memory limit before anything runs in it was a flat
+# 64 MiB: a container limited to 64-128 MiB (a socket proxy, nginx, redis) was never asked. It is a
+# quarter of the limit now, 8 MiB at least and 64 MiB at most, on every level; where the OOM killer takes
+# the whole cgroup (memory.oom.group, pods) half of it, 16 MiB at least.
 # 0.12: page cache counted as used: a container with a big cache but little else under its limit was
 # skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
 # a container at its memory limit or a frozen one is skipped the same way ("memory", "frozen"), and
@@ -77,7 +81,7 @@
 # namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.12  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.13  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -380,13 +384,14 @@ ns_as() { # pid binary (as seen inside) -> nsenter options
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# too little left under a memory.max of its cgroup or any above it (cg_of: a quarter of that limit,
+# 8 to 64 MiB; half of it, 16 to 64 MiB, under memory.oom.group), page cache the kernel
 # can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
 cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
-  local c d x m u
+  local c d x m u n g
   # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
   # would add a line of its own
   LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
@@ -411,7 +416,13 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
         *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
              END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
            case "$c" in ''|*[!0-9]*) c=0 ;; esac
-           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+           # the room left must be a quarter of the limit, 8 MiB at least and 64 MiB at most: a flat
+           # 64 MiB never let anything into a container limited to 64-128 MiB. Where the OOM killer
+           # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
+           # child: half of the limit, 16 MiB at least
+           g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
+           n=$((m / 4 * g)); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           [ $((m - u + c)) -ge "$n" ] || return 2 ;;
       esac
       [ -n "$x" ] || break
       x=${x%/*}
@@ -447,7 +458,7 @@ nsx() { # pid seconds "nsenter options" command... -> the command in those names
       [ "$r" != 0 ] || [ -n "$l" ] || r=1
       case "$r" in
         0) mapfile -t f <<< "$l" ;;
-        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        2) echo "pid $p: too little memory left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 122 ;;
         3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 123 ;;
@@ -461,7 +472,7 @@ while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
 # docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
-# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# into a container with too little memory left under its limit (cg_of) or a frozen one. A cgroup
 # cg_of cannot join is no reason here: docker exec confines the command itself
 dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
   local p=${2:-} r=0

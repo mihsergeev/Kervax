@@ -1,0 +1,288 @@
+"""Root-helper'ы, второй круг аудита (12.2026): утечки, ошибки разбора и границы доверия.
+
+Куски скриптов гоняются в bash по-настоящему, все пути подменены на каталог теста, данные
+синтетические. Ничего не запускается от root и не трогает систему."""
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+AGENT = Path(__file__).resolve().parents[2] / "agent"
+BASH = shutil.which("bash")
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux" or not BASH or "system32" in BASH.lower(), reason="нужны Linux, bash и GNU coreutils")
+
+
+def _src(name):
+    return (AGENT / name).read_text(encoding="utf-8")
+
+
+def _heredoc(src, tag):
+    m = re.search(r"<<'%s'\n(.*?)\n%s\n" % (tag, tag), src, re.S)
+    return m.group(1) if m else ""
+
+
+def _bash(code, env=None, timeout=60, **kw):
+    return subprocess.run([BASH, "-c", code], capture_output=True, text=True, timeout=timeout,
+                          env={**os.environ, **(env or {})}, stdin=subprocess.DEVNULL, **kw)
+
+
+# ---- webserver: web-sites и web-rate ----
+
+@pytest.mark.skipif(not shutil.which("gawk"), reason="нужен gawk")
+def test_webserver_log_map_awk_has_no_unknown_regexp_escape(tmp_path):
+    # 0.37: /\$http_x_forwarded_for\"?$/ - gawk на каждом прогоне web-sites писал в журнал
+    # "regexp escape sequence `\"' is not a known regexp operator"
+    helper = _heredoc(_src("webserver-setup.sh"), "HELPER_EOF")
+    a, b = helper.index("extract_logs() {"), helper.index("# Один лог - одна строка")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "awk").symlink_to(shutil.which("gawk"))
+    conf = ("http {\n  log_format prox '$remote_addr [$time_local] \"$request\" $status \"$http_x_forwarded_for\"';\n"
+            "  server {\n    server_name c.example;\n    access_log /var/log/nginx/c.log prox;\n  }\n}\n")
+    r = _bash(helper[a:b] + f"\ncat <<'C_EOF' | extract_logs /e.log\n{conf}C_EOF\n",
+              {"PATH": f"{shim}:{os.environ['PATH']}"})
+    assert "escape sequence" not in r.stderr and r.stderr == "", r.stderr
+    assert r.stdout.split("\n")[0].split("\t")[-1] == "1", r.stdout       # XFF последним полем узнан
+
+
+def _sites_head(tmp):
+    """Начало helper-а web-sites до первой функции, пути - в каталог теста."""
+    helper = _heredoc(_src("webserver-setup.sh"), "HELPER_EOF")
+    head = helper[:helper.index("# server_name from nginx -T")]
+    return head.replace("/var/lib/kervax", str(tmp))
+
+
+def test_webserver_sites_leaves_no_tmp_files_when_stopped(tmp_path):
+    # 0.37 копил пустые web-logs.tsv.tmp.PID: web-rate запускал пересборку карты фоновым потомком
+    # своего oneshot-юнита, systemd по завершении юнита гасил его на полпути, и tmp оставались
+    (tmp_path / "report.d").mkdir()
+    old = [tmp_path / "web-logs.tsv.tmp.111", tmp_path / "web-sites.json.tmp.222",
+           tmp_path / "report.d" / "web-certs.json.tmp.333"]
+    keep = [tmp_path / "web-logs.tsv.tmp.444", tmp_path / "web-logs.tsv", tmp_path / "other.tmp.555"]
+    for f in old + keep:
+        f.write_text("")
+    hour_ago = time.time() - 7200
+    for f in old + [tmp_path / "other.tmp.555"]:
+        os.utime(f, (hour_ago, hour_ago))
+    code = _sites_head(tmp_path) + ': > "$LOGTMP"; : > "$TMP"; echo ready; sleep 30 & wait\n'
+    p = subprocess.Popen([BASH, "-c", code], stdout=subprocess.PIPE, text=True)
+    assert p.stdout.readline().strip() == "ready"
+    mine = sorted(x.name for x in tmp_path.glob("*.tmp.*") if x.name.endswith(f".{p.pid}"))
+    assert len(mine) == 2, mine
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(timeout=20) == 143
+    left = sorted(str(x.relative_to(tmp_path)) for x in tmp_path.rglob("*") if x.is_file())
+    assert left == ["other.tmp.555", "web-logs.tsv", "web-logs.tsv.tmp.444"], left
+
+
+def test_webserver_rate_rebuilds_the_map_in_a_unit_of_its_own():
+    rate = _heredoc(_src("webserver-setup.sh"), "RATE_EOF")
+    assert "kervax-web-sites >/dev/null 2>&1 &" not in rate
+    assert "systemctl start --no-block kervax-web-sites.service" in rate
+    assert re.search(r"^trap 'rm -f \"\$TMP\" \"\$NEW\".*' EXIT$", rate, re.M), "у web-rate нет уборки tmp"
+
+
+# ---- dbstat: omnibus GitLab в контейнере ----
+
+def _defs(text, *names):
+    out = []
+    for name in names:
+        m = re.search(r"^%s\(\) \{.*?^\}$" % re.escape(name), text, re.S | re.M)
+        if m:
+            out.append(m.group(0))
+    return "\n".join(out)
+
+
+def _var(text, name):
+    """NAME='...' многострочной переменной helper-а (до первой строки, которая кончается кавычкой)."""
+    return re.search(r"^%s='.*?'$" % name, text, re.S | re.M).group(0)
+
+
+PID = "4242"
+UNIX = ("Num       RefCount Protocol Flags    Type St Inode Path\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 5551 /var/opt/gitlab/postgresql/.s.PGSQL.5432\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 5552 /var/opt/gitlab/redis/redis.socket\n"
+        "0000000000000000: 00000003 00000000 00000000 0001 03 5553 /var/opt/gitlab/postgresql/.s.PGSQL.5432\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 5554 /run/other/.s.PGSQL.5433\n"
+        "0000000000000000: 00000002 00000000 00010000 0001 01 5555 /tmp/x'y/.s.PGSQL.5432\n")
+
+
+def _dbstat_target(tmp, inodes):
+    fake = tmp / "proc"
+    (fake / PID / "fd").mkdir(parents=True)
+    (fake / PID / "net").mkdir()
+    (fake / PID / "net/unix").write_text(UNIX)
+    for i, ino in enumerate(inodes):
+        (fake / PID / "fd" / str(i + 3)).symlink_to(f"socket:[{ino}]")
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    code = "\n".join([_defs(body, "sq", "unix_of", "pod_target"), _var(body, "PG_POD"), _var(body, "RD_POD")])
+    return code.replace("/proc/", f"{fake}/") + "\n"
+
+
+@pytest.mark.parametrize("inodes,pg,rd", [
+    ([5552], "", "export KERVAX_RDSOCK='/var/opt/gitlab/redis/redis.socket'"),
+    ([5551, 5553], "export PGHOST='/var/opt/gitlab/postgresql' PGPORT=5432", "export KERVAX_RDSOCK='/var/opt/gitlab/postgresql/.s.PGSQL.5432'"),
+    ([5553], "", ""),                 # подключенный сокет клиента, не слушающий
+    ([5555], "", ""),                 # путь с кавычкой - не берем
+    ([], "", "")])
+def test_dbstat_finds_the_socket_the_server_in_a_pod_listens_on(tmp_path, inodes, pg, rd):
+    # 0.25: psql шел в /tmp/.s.PGSQL.5432, redis-cli в 127.0.0.1:6379, а omnibus GitLab держит сокеты в
+    # /var/opt/gitlab - why=conn на каждом прогоне
+    code = _dbstat_target(tmp_path, inodes)
+    r = _bash(code + f'pod_target {PID} "$PG_POD"; echo "|"; pod_target {PID} "$RD_POD"\n')
+    got = [x.strip() for x in r.stdout.split("|")]
+    assert got == [pg, rd], r.stdout + r.stderr
+
+
+def test_dbstat_pod_clients_use_the_socket_and_the_omnibus_role(tmp_path):
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    for name, text in {"psql": 'echo "psql $* host=$PGHOST:$PGPORT"\n', "redis-cli": 'echo "redis-cli $*"\n',
+                       "id": 'echo gitlab-psql\n'}.items():
+        (stub / name).write_text("#!/bin/sh\n" + text)
+        (stub / name).chmod(0o755)
+    omni = tmp_path / "opt-gitlab-embedded"
+    omni.mkdir()
+    pg = re.search(r"^PG_POD='(.*?)'$", body, re.S | re.M).group(1).replace("/opt/gitlab/embedded", str(omni))
+    rd = re.search(r"^RD_POD='(.*?)'$", body, re.S | re.M).group(1)
+    env = {"PATH": f"{stub}:/usr/bin:/bin", "PGHOST": "/var/opt/gitlab/postgresql", "PGPORT": "5432",
+           "KERVAX_RDSOCK": "/var/opt/gitlab/redis/redis.socket"}
+    r = subprocess.run(["sh", "-c", pg, "sh", "select 1", ""], env=env, capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == "psql -X -d postgres -U gitlab-psql -Atqc select 1 host=/var/opt/gitlab/postgresql:5432", r
+    r = subprocess.run(["sh", "-c", rd, "sh", "info", "server"], env=env, capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == "redis-cli -s /var/opt/gitlab/redis/redis.socket info server", r
+    # не omnibus: роль по имени пользователя ОС не пробуем (лишний FATAL в журнале базы)
+    omni.rmdir()
+    r = subprocess.run(["sh", "-c", pg, "sh", "select 1", ""], env=env, capture_output=True, text=True, timeout=30)
+    assert "-U postgres" in r.stdout and "gitlab-psql" not in r.stdout, r
+    del env["KERVAX_RDSOCK"]
+    r = subprocess.run(["sh", "-c", rd, "sh", "info", "server"], env=env, capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == "redis-cli info server", r
+
+
+# ---- backup: дамп контейнера у лимита памяти ----
+
+M = 1 << 20
+CG = "kvx.slice/docker-c.scope"
+
+
+def _cgroup(tmp, used, limit=256, frozen="0"):
+    """Синтетические /proc/PID/cgroup и /sys/fs/cgroup контейнера (v2), docker inspect -> PID."""
+    fake = tmp / "proc"
+    (fake / PID).mkdir(parents=True, exist_ok=True)
+    (fake / PID / "cgroup").write_text(f"0::/{CG}\n")
+    sysfs = tmp / "sys/fs/cgroup"
+    (sysfs / CG).mkdir(parents=True, exist_ok=True)
+    (sysfs / "cgroup.controllers").write_text("cpu memory pids\n")
+    for name, v in {"cgroup.procs": "", "memory.max": str(limit * M), "memory.current": str(used * M),
+                    "cgroup.freeze": frozen}.items():
+        (sysfs / CG / name).write_text(v)
+    stub = tmp / "stub"
+    stub.mkdir(exist_ok=True)
+    (stub / "docker").write_text('#!/bin/sh\ncase "$*" in inspect*) echo ' + PID + ' ;; esac\n')
+    (stub / "docker").chmod(0o755)
+    return {"PATH": f"{stub}:{os.environ['PATH']}"}
+
+
+def _fake_paths(code, tmp):
+    return code.replace("/proc/", f"{tmp / 'proc'}/").replace("/sys/fs/cgroup", f"{tmp}/sys/fs/cgroup")
+
+
+def _backup_fns(tmp):
+    src = _src("backup-setup.sh")
+    mark = re.search(r"^DUMP_MEM_MARK=.*$", src, re.M).group(0)
+    eng = re.search(r"^DUMP_MEM_ENGINES=.*$", src, re.M).group(0)
+    return (f"DUMPS_D={tmp / 'dumps.d'}\n{mark}\n{eng}\n"
+            + _defs(src, "cg_of", "dx_why", "dump_mem_guard", "dumps_mem_maybe") + "\n")
+
+
+@pytest.mark.parametrize("case", ["plenty", "tight", "frozen"])
+def test_backup_dump_of_a_container_at_its_memory_limit_fails_with_the_reason(tmp_path, case):
+    # 0.58: pg_dumpall/mysqldump/redis-cli --rdb шли docker exec в контейнер у самого лимита памяти,
+    # и OOM мог убить базу; теперь дамп не запускается, и это ошибка с причиной, а не тихий успех
+    env = _cgroup(tmp_path, used={"tight": 250}.get(case, 100), frozen="1" if case == "frozen" else "0")
+    (tmp_path / "dumps.d").mkdir()
+    err = tmp_path / "dumps.d" / "pg@db1.error"
+    err.write_text("1700000000\tmemory\n")          # прошлый пропуск: снимается, когда место есть
+    r = _bash(_backup_fns(tmp_path) + "dump_mem_guard pg@db1\n")
+    assert r.returncode == 0 and r.stdout.startswith("# kervax-dump-mem-guard: 1\n"), r.stderr
+    script = "set -uo pipefail\nCONT=db1\ntrap 'echo TRAP' EXIT\n" + _fake_paths(r.stdout, tmp_path) + "echo DUMPED\n"
+    r = _bash(script, env)
+    if case == "plenty":
+        assert r.returncode == 0 and "DUMPED" in r.stdout and not err.exists(), (r.stdout, r.stderr)
+    else:
+        assert r.returncode == 1 and "DUMPED" not in r.stdout and "TRAP" not in r.stdout, (r.stdout, r.stderr)
+        ts, why = err.read_text().strip().split("\t")
+        assert ts.isdigit() and why == {"tight": "memory", "frozen": "frozen"}[case]
+        assert "pg@db1 NOT taken" in r.stderr, r.stderr
+
+
+def test_backup_dump_error_of_another_kind_is_not_cleared_by_the_guard(tmp_path):
+    env = _cgroup(tmp_path, used=100)
+    (tmp_path / "dumps.d").mkdir()
+    err = tmp_path / "dumps.d" / "mongo@db1.error"
+    err.write_text("1700000000\n")                   # mongo/qdrant: дамп упал сам
+    r = _bash(_backup_fns(tmp_path) + "dump_mem_guard mongo@db1\n")
+    r = _bash("CONT=db1\n" + _fake_paths(r.stdout, tmp_path) + "echo DUMPED\n", env)
+    assert "DUMPED" in r.stdout and err.read_text() == "1700000000\n", r.stderr
+
+
+def test_backup_refresh_adds_the_guard_to_an_older_container_dump_script(tmp_path):
+    d = tmp_path / "dumps.d"
+    d.mkdir()
+    old = ("#!/usr/bin/env bash\n# generated by kervax - dump of redis before the file backup\nset -uo pipefail\n"
+           "OUT=/backup/redis/db1\nCONT=db1\nKT=''\nTS=$(date +%Y%m%d-%H%M%S)\necho dump\n")
+    for name in ("redis@db1.sh", "neo4j@g1.sh", "pg.sh"):
+        (d / name).write_text(old)
+        (d / name).chmod(0o700)
+    me = str(os.getuid())
+    code = _backup_fns(tmp_path).replace('[ "${st%% *}" = 0 ]', f'[ "${{st%% *}}" = {me} ]')
+    code = code.replace("chown root:root", "true")
+    r = _bash(code + "dumps_mem_maybe; dumps_mem_maybe\n")
+    assert r.returncode == 0, r.stderr
+    new = (d / "redis@db1.sh").read_text()
+    assert new.count("# kervax-dump-mem-guard: 1") == 1, new          # второй refresh не добавляет еще раз
+    assert new.index("kervax-dump-mem-guard") < new.index("\nTS=") and "MEMERR=" in new
+    assert (d / "neo4j@g1.sh").read_text() == old and (d / "pg.sh").read_text() == old
+    assert oct((d / "redis@db1.sh").stat().st_mode & 0o777) == "0o700"
+    assert not list(d.glob(".*")), list(d.glob(".*"))
+
+
+@pytest.mark.parametrize("text,ts,why", [("1700000000\tmemory\n", "1700000000", "memory"),
+                                         ("1700000000\n", "1700000000", ""), ("x\tfrozen", "0", "frozen"),
+                                         ("1700000000\tother", "1700000000", ""), ("", "0", "")])
+def test_backup_get_config_reads_the_reason_of_a_dump_error(tmp_path, text, ts, why):
+    src = _src("backup-setup.sh")
+    m = re.search(r'^    error_ts="\$\(head -c 64 .*?\n(?:    .*\n){3}', src, re.M)
+    (tmp_path / "s.error").write_text(text)
+    r = _bash(f"DUMPS_D={tmp_path}; slot=s\n" + m.group(0) + 'echo "$error_ts|$error_why"\n')
+    assert r.stdout.strip() == f"{ts}|{why}", r.stdout + r.stderr
+
+
+def test_gitlab_and_rest_server_skip_docker_exec_into_a_container_at_its_limit():
+    gl = _src("gitlab-setup.sh")
+    body = gl[gl.index("HELPER_EOF"):]
+    first = body.index('docker exec "$cid"')
+    assert body.index('dx=$(dx_why "$cid")') < first and "run=0" in body[body.index('dx=$(dx_why "$cid")'):first]
+    assert '"${dx:+,\\"dx\\":\\"$dx\\"}"' in body
+    bs = _src("backupserver-setup.sh")
+    assert len(re.findall(r"docker exec .*rest-server --version", bs)) == 1, "rest-server --version only through rest_ver"
+    rv = _defs(bs, "rest_ver")
+    assert rv.index('dx_why "$1"') < rv.index("docker exec")
+
+
+def test_gitlab_row_names_why_the_container_was_not_asked(tmp_path):
+    env = _cgroup(tmp_path, used=250)
+    gl = _heredoc(_src("gitlab-setup.sh"), "HELPER_EOF")
+    code = _fake_paths(_defs(gl, "cg_of", "dx_why"), tmp_path)
+    r = _bash(code + '\ncid=c1; run=1; name=gl\n'
+              'if [ $run = 1 ] && dx=$(dx_why "$cid"); then run=0; else dx=""; fi; echo "$run $dx"\n', env)
+    assert r.stdout.strip() == "0 memory", r.stdout + r.stderr

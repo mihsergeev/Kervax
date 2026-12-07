@@ -374,6 +374,45 @@ def test_queues_memory_headroom_and_freeze_along_the_chain(tmp_path, case, rc):
         assert f"rc={rc}" in r.stdout and why in (tmp_path / "dberr").read_text(), r.stdout + r.stderr
 
 
+
+@pytest.mark.parametrize("limit,used,group,rc", [
+    (64, 30, "0", 0), (64, 52, "0", 122), (32, 22, "0", 0), (128, 90, "0", 0), (128, 90, "1", 122),
+    (64, 30, "1", 0), (64, 40, "1", 122), (1024, 1024 - 63, "0", 122), (1024, 1024 - 65, "0", 0)])
+def test_queues_memory_headroom_is_relative_to_the_limit(tmp_path, limit, used, group, rc):
+    # 0.13 требовал 64 МиБ запаса на любом лимите: socket-proxy (mem=64m), nginx и redis с лимитом
+    # 64-128 МиБ не опрашивались никогда. Запас - четверть лимита (8..64 МиБ), с memory.oom.group
+    # (OOM убьет весь контейнер) - половина (16..64 МиБ)
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    own, parent = CG.lstrip("/"), CG.lstrip("/").rsplit("/", 1)[0]
+    _levels(tmp_path, **{own: {"memory.max": str(limit * M), "memory.current": str(used * M), "cgroup.freeze": "0",
+                               "memory.oom.group": group},
+                         parent: {"memory.max": "max", "memory.current": str(900 * M), "cgroup.freeze": "0"}})
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"; echo rc=$?\n')
+    if rc == 0:
+        assert calls and len(_joined(fake)) == 1, r.stdout + r.stderr
+    else:
+        assert calls == [] and f"rc={rc}" in r.stdout, (calls, r.stdout)
+        assert "too little memory" in (tmp_path / "dberr").read_text()
+
+
+def _fn_copies(name, fn):
+    return re.findall(r"^%s\(\) \{.*?^\}$" % fn, _src(name), re.S | re.M)
+
+
+@pytest.mark.parametrize("fn", ["cg_of", "nsx", "dx_why", "dxe"])
+def test_cgroup_guards_are_the_same_in_every_helper(fn):
+    # одна и та же проверка в семи helper-ах (в webserver - дважды): правка одной копии без
+    # остальных оставляла бы разные пороги
+    names = ("queues-setup.sh", "workers-setup.sh", "dbstat-setup.sh", "webserver-setup.sh", "backup-setup.sh",
+             "gitlab-setup.sh", "backupserver-setup.sh")
+    copies = [(n, c) for n in names for c in _fn_copies(n, fn)]
+    assert copies and len({c for _, c in copies}) == 1, [n for n, _ in copies]
+    if fn == "cg_of":
+        assert len(copies) == 8, [n for n, _ in copies]
+
+
 @pytest.mark.parametrize("cgroup", ["two-v2", "v2-and-newline", "tab", "v1-devices-twice", "same-hierarchy-twice"])
 def test_queues_cgroup_file_named_twice_or_with_control_characters_is_refused(tmp_path, cgroup):
     # имя cgroup с переводом строки (его создает тот, кому cgroup делегирован) добавляет строку
@@ -458,7 +497,8 @@ def test_every_docker_exec_into_a_container_checks_its_memory_and_freeze_first(n
             fn, start = m.group(1), i
         elif line == "}":
             fn = None
-        if line.lstrip().startswith("#") or not re.search(r"\bdocker exec\b", line):
+        # dxe - сама обертка docker exec, проверяют места ее вызова
+        if line.lstrip().startswith("#") or fn == "dxe" or not re.search(r"\bdocker exec\b|\bdxe [0-9\"]", line):
             continue
         scope = lines[start:i] if fn else lines[max(0, i - 4):i]
         if not any(re.search(r"\bdx_(ok|why)\b", x) for x in scope + [line]):
@@ -474,7 +514,66 @@ def test_scripts_run_by_docker_exec_ask_the_oom_killer_to_take_them_first():
     assert '"/proc/self/oom_score_adj", "w"' in sup.split("import xmlrpc", 1)[0]
     assert 'writeFileSync("/proc/self/oom_score_adj", "1000")' in pm2.split("let axon", 1)[0]
     assert my.startswith("{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null\n")
-    assert d.count("{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null") == 3
+
+
+@pytest.mark.parametrize("name", ["dbstat-setup.sh", "webserver-setup.sh", "gitlab-setup.sh", "backupserver-setup.sh"])
+def test_every_docker_exec_runs_under_a_shell_that_asks_the_oom_killer_first(name):
+    # 0.25/0.37: psql, printenv, clickhouse-client, redis-cli без пароля, cat конфига и nginx -T шли
+    # docker exec как есть - с oom_score_adj контейнера, и OOM у лимита мог взять базу или nginx
+    lines, bad, fn = _src(name).split("\n"), [], None
+    for i, line in enumerate(lines):
+        m = re.match(r"^([a-z_0-9]+)\(\) \{", line)
+        if m:
+            fn = m.group(1)
+        elif line == "}":
+            fn = None
+        if fn == "dxe" or line.lstrip().startswith("#") or not re.search(r"\bdocker exec [-\"$]", line):
+            continue
+        if not any("echo 1000 > /proc/self/oom_score_adj" in x or '"$MY_SH"' in x or '"$DX_SH"' in x
+                   for x in lines[i:i + 3]):
+            bad.append(line.strip())
+    assert not bad, bad
+
+
+def _dxe(tmp, docker):
+    stub = tmp / "stub"
+    stub.mkdir(exist_ok=True)
+    (stub / "docker").write_text("#!/bin/bash\n" + docker)
+    (stub / "docker").chmod(0o755)
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    return "set -u\n" + _defs(body, "dxe") + "\n"
+
+
+def test_dxe_runs_the_command_under_sh_with_oom_score_adj_1000(tmp_path):
+    # docker exec C sh -c ... sh CMD: заглушка выполняет команду после имени контейнера здесь же,
+    # под /bin/sh узла теста (dash или busybox) - он и должен поднять oom_score_adj
+    code = _dxe(tmp_path, 'while [ "${1#-}" != "$1" ] || [ "$1" = exec ]; do shift; done; shift; exec "$@"\n')
+    r = subprocess.run([BASH, "-c", code + "dxe 5 c1 cat /proc/self/oom_score_adj; echo rc=$?"],
+                       env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}"},
+                       capture_output=True, text=True, timeout=30)
+    assert r.stdout.split() == ["1000", "rc=0"], r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("case", ["ok", "no-sh", "no-sh-stdin", "fails"])
+def test_dxe_falls_back_to_the_bare_command_only_without_sh(tmp_path, case):
+    # образ без sh (distroless nginx): docker exec отвечает 126/127, и команда идет как раньше;
+    # с -i (пароль в stdin) повтора нет - stdin уже прочитан
+    rc = {"ok": 0, "no-sh": 127, "no-sh-stdin": 127, "fails": 1}[case]
+    code = _dxe(tmp_path, 'printf "%s|" "$@" >> "$DOCKLOG"; echo >> "$DOCKLOG"\n'
+                          'case "$*" in *" sh -c "*) exit ' + str(rc) + ' ;; esac\nexit 0\n')
+    opts = "-i -u postgres" if case == "no-sh-stdin" else "-u postgres -w /x"
+    log = tmp_path / "dk"
+    r = subprocess.run([BASH, "-c", code + f"dxe 5 {opts} c1 psql -c 'select 1'; echo rc=$?"],
+                       env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}", "DOCKLOG": str(log)},
+                       capture_output=True, text=True, timeout=30)
+    calls = log.read_text().splitlines()
+    first = calls[0].split("|")
+    assert first[:first.index("c1") + 3] == ["exec", *opts.split(), "c1", "sh", "-c"], calls
+    assert first[-5:] == ["sh", "psql", "-c", "select 1", ""], calls
+    if case == "no-sh":
+        assert calls[1] == "exec|-u|postgres|-w|/x|c1|psql|-c|select 1|" and "rc=0" in r.stdout, calls
+    else:
+        assert len(calls) == 1 and f"rc={0 if case == 'ok' else rc}" in r.stdout, (calls, r.stdout)
 
 
 def test_webserver_keeps_the_log_map_rows_of_a_container_it_skipped(tmp_path):

@@ -81,6 +81,18 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.26: the room a container must have left under its memory limit before anything runs in it was a flat
+# 64 MiB: a container limited to 64-128 MiB (a socket proxy, nginx, redis) was never asked. It is a
+# quarter of the limit now, 8 MiB at least and 64 MiB at most, on every level; where the OOM killer takes
+# the whole cgroup (memory.oom.group, pods) half of it, 16 MiB at least.
+# psql, printenv, clickhouse-client, redis-cli without a password and the cat of a Redis config went
+# in by docker exec as they were, with the oom_score_adj of the container (cgroup v1 and v2 alike):
+# they run under the container's sh now, which asks the OOM killer to take them first (dxe; an image
+# without sh gets the command as is). In a pod the client connects to the unix socket the server
+# listens on, read from its own descriptors: omnibus GitLab keeps PostgreSQL in /var/opt/gitlab/postgresql
+# and Redis on /var/opt/gitlab/redis/redis.socket, and psql tried /tmp/.s.PGSQL.5432, redis-cli
+# 127.0.0.1:6379 (why=conn every run). There psql logs in as the OS user of the server (gitlab-psql):
+# omnibus has no postgres role.
 # 0.25: the client error file and its .rc and .dx (0.24) were named after a mktemp file in /tmp, and
 # a local user could make the .dx one first and keep a container from being asked; they are in
 # a mktemp -d directory of root now.
@@ -102,7 +114,7 @@
 # container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.25  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.26  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -255,13 +267,14 @@ for a in (json.load(open(sys.argv[1])).get("process") or {}).get("args") or []:
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# too little left under a memory.max of its cgroup or any above it (cg_of: a quarter of that limit,
+# 8 to 64 MiB; half of it, 16 to 64 MiB, under memory.oom.group), page cache the kernel
 # can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
 cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
-  local c d x m u
+  local c d x m u n g
   # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
   # would add a line of its own
   LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
@@ -286,7 +299,13 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
         *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
              END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
            case "$c" in ''|*[!0-9]*) c=0 ;; esac
-           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+           # the room left must be a quarter of the limit, 8 MiB at least and 64 MiB at most: a flat
+           # 64 MiB never let anything into a container limited to 64-128 MiB. Where the OOM killer
+           # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
+           # child: half of the limit, 16 MiB at least
+           g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
+           n=$((m / 4 * g)); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           [ $((m - u + c)) -ge "$n" ] || return 2 ;;
       esac
       [ -n "$x" ] || break
       x=${x%/*}
@@ -322,7 +341,7 @@ nsx() { # pid seconds "nsenter options" command... -> the command in those names
       [ "$r" != 0 ] || [ -n "$l" ] || r=1
       case "$r" in
         0) mapfile -t f <<< "$l" ;;
-        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        2) echo "pid $p: too little memory left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 122 ;;
         3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 123 ;;
@@ -336,7 +355,7 @@ while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
 # docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
-# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# into a container with too little memory left under its limit (cg_of) or a frozen one. A cgroup
 # cg_of cannot join is no reason here: docker exec confines the command itself
 dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
   local p=${2:-} r=0
@@ -347,6 +366,28 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
     2) echo memory ;;
     3) echo frozen ;;
     *) return 1 ;;
+  esac
+}
+# docker exec keeps the container's own oom_score_adj, and the command counts against the memory
+# limit of the container (cgroup v1 and v2 alike): with nothing to spare it, the OOM killer could
+# take the database or nginx instead of it. The command runs under the container's sh, which asks
+# to be taken first; a read-only /proc only loses that. A container without sh (126/127: docker
+# could not start it) gets the command as is, unless it reads stdin (-i), which is gone by then.
+# seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
+dxe() { # seconds [options] container command...
+  local t=$1 o=() i="" r=0
+  shift
+  while :; do
+    case "$1" in
+      -u|-w|-e) o+=("$1" "$2"); shift 2 ;;
+      -i) o+=("$1"); i=1; shift ;;
+      *) break ;;
+    esac
+  done
+  timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}" || r=$?
+  case "$r:$i" in
+    126:|127:) timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@" ;;
+    *) return "$r" ;;
   esac
 }
 # docker exec into a container only when dx_why lets it; once per container and run, the answer
@@ -364,15 +405,38 @@ dx_ok() { # container
 # PERR and its exit in PERR.rc (124 - no answer in time, 127 - no client in the image, 125 - its
 # cgroup could not be joined): the calls run in $(...) subshells
 pod_run() { # pid script args...
-  local p="$1" s="$2" u g
+  local p="$1" s="$2" u g t
   shift 2
   u=$(awk '/^Uid:/ {print $2}' "/proc/$p/status" 2>/dev/null); g=$(awk '/^Gid:/ {print $2}' "/proc/$p/status" 2>/dev/null)
   case "$u" in ''|0) u=65534; g=65534 ;; esac
-  { pod_env "$p"; [ -z "$POD_ADD" ] || printf '%s\n' "$POD_ADD"; } \
+  t=$(pod_target "$p" "$s")
+  { pod_env "$p"; [ -z "$POD_ADD" ] || printf '%s\n' "$POD_ADD"; [ -z "$t" ] || printf '%s\n' "$t"; } \
     | nsx "$p" "$TO" "-m -n -p -S $u -G ${g:-$u}" /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; eval "$(cat)"; '"$s" sh "$@" 2>"$PERR"
   set -- $?
   echo "$1" > "$PERR.rc"
   return "$1"
+}
+# The unix socket the server listens on, from its own descriptors and /proc/PID/net/unix: a path
+# inside its mount namespace whose name matches (an awk regexp), never one with a character sh or
+# the JSON would have to escape. Not the client's compiled-in default: omnibus GitLab keeps the
+# PostgreSQL socket in /var/opt/gitlab/postgresql and Redis on /var/opt/gitlab/redis/redis.socket
+# with no TCP port, and psql went to /tmp/.s.PGSQL.5432, redis-cli to 127.0.0.1:6379 (why=conn)
+unix_of() { # pid regexp
+  local ino
+  ino=" $(ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | sort -u | tr '\n' ' ')"
+  [ "$ino" = " " ] && return 0
+  awk -v ino="$ino" -v re="$2" '$6 == "01" && $8 ~ re && $8 !~ /[^A-Za-z0-9._\/@:+-]/ && index(ino, " " $7 " ") { print $8; exit }' \
+    "/proc/$1/net/unix" 2>/dev/null
+}
+# where the client in a pod is to connect: "export" lines for its script (PG_POD, RD_POD)
+pod_target() { # pid script
+  local s
+  case "$2" in
+    "$PG_POD") s=$(unix_of "$1" '^/.*/[.]s[.]PGSQL[.][0-9]+$')
+               [ -z "$s" ] || printf 'export PGHOST=%s PGPORT=%s\n' "$(sq "${s%/*}")" "${s##*.}" ;;
+    "$RD_POD") s=$(unix_of "$1" '^/')
+               [ -z "$s" ] || printf 'export KERVAX_RDSOCK=%s\n' "$(sq "$s")" ;;
+  esac
 }
 # a readable name: namespace/pod from the runtime's annotations, a docker container by its name, else
 # the HOSTNAME of the container
@@ -434,6 +498,10 @@ pod_fail() { # engine instance [client output]
 PG_POD='command -v psql >/dev/null 2>&1 || exit 127
 pw() { [ -n "$1" ] && { printf "%s" "$1"; return; }; [ -n "$2" ] && cat "$2" 2>/dev/null; }
 U=${POSTGRES_USER:-${POSTGRESQL_USERNAME:-}}
+# omnibus GitLab has no postgres role: its superuser is the OS user of the server (gitlab-psql), the
+# one peer authentication sees. Only there: elsewhere a role named after the OS user may not exist,
+# and each try would add a FATAL line to the database log
+[ -n "$U" ] || [ ! -d /opt/gitlab/embedded ] || U=$(id -un 2>/dev/null) || U=""
 if [ -n "$U" ] && [ "$U" != postgres ]; then
   P=$(pw "${POSTGRES_PASSWORD:-${POSTGRESQL_PASSWORD:-}}" "${POSTGRES_PASSWORD_FILE:-${POSTGRESQL_PASSWORD_FILE:-}}")
   if [ -n "$P" ]; then PGPASSWORD=$P; export PGPASSWORD; fi
@@ -451,18 +519,18 @@ pg_q() { # container query
     pod_run "${c#pid:}" "$PG_POD" "$q" ""
   elif [ -n "$c" ]; then
     dx_ok "$c" || return 0
-    u=$(docker exec "$c" printenv POSTGRES_USER 2>/dev/null || true)
-    d=$(docker exec "$c" printenv POSTGRES_DB 2>/dev/null || true)
+    u=$(dxe "$TO" "$c" printenv POSTGRES_USER 2>/dev/null || true)
+    d=$(dxe "$TO" "$c" printenv POSTGRES_DB 2>/dev/null || true)
     # the superuser named by POSTGRES_USER first: such an image has no role "postgres", and asking
     # as it left "FATAL: role "postgres" does not exist" in the database log, a score of lines
     # every 15 minutes (0.13). The other way only when the first could not connect (psql exits 2,
     # docker exec 125-127): a query that failed, asked again as another role, adds that line too
     if [ -n "$u" ] && [ "$u" != postgres ]; then
-      timeout $TO docker exec "$c" psql -d "${d:-postgres}" -U "$u" -Atqc "$q" 2>/dev/null
-      case $? in 2|12[5-7]) timeout $TO docker exec -u postgres "$c" psql -Atqc "$q" 2>/dev/null ;; esac
+      dxe "$TO" "$c" psql -d "${d:-postgres}" -U "$u" -Atqc "$q" 2>/dev/null
+      case $? in 2|12[5-7]) dxe "$TO" -u postgres "$c" psql -Atqc "$q" 2>/dev/null ;; esac
     else
-      timeout $TO docker exec -u postgres "$c" psql -Atqc "$q" 2>/dev/null
-      case $? in 2|12[5-7]) timeout $TO docker exec "$c" psql -d "${d:-postgres}" -Atqc "$q" ${u:+-U "$u"} 2>/dev/null ;; esac
+      dxe "$TO" -u postgres "$c" psql -Atqc "$q" 2>/dev/null
+      case $? in 2|12[5-7]) dxe "$TO" "$c" psql -d "${d:-postgres}" -Atqc "$q" ${u:+-U "$u"} 2>/dev/null ;; esac
     fi
   else
     timeout $TO su -s /bin/sh postgres -c "psql -Atqc \"$q\"" 2>/dev/null
@@ -499,13 +567,13 @@ pg_q_db() { # container db query
     pod_run "${c#pid:}" "$PG_POD" "$q" "$db"
   elif [ -n "$c" ]; then
     dx_ok "$c" || return 0
-    u=$(docker exec "$c" printenv POSTGRES_USER 2>/dev/null || true)
+    u=$(dxe "$TO" "$c" printenv POSTGRES_USER 2>/dev/null || true)
     if [ -n "$u" ] && [ "$u" != postgres ]; then
-      timeout $TO docker exec "$c" psql -d "$db" -U "$u" -Atqc "$q" 2>/dev/null
-      case $? in 2|12[5-7]) timeout $TO docker exec -u postgres "$c" psql -d "$db" -Atqc "$q" 2>/dev/null ;; esac
+      dxe "$TO" "$c" psql -d "$db" -U "$u" -Atqc "$q" 2>/dev/null
+      case $? in 2|12[5-7]) dxe "$TO" -u postgres "$c" psql -d "$db" -Atqc "$q" 2>/dev/null ;; esac
     else
-      timeout $TO docker exec -u postgres "$c" psql -d "$db" -Atqc "$q" 2>/dev/null
-      case $? in 2|12[5-7]) timeout $TO docker exec "$c" psql -d "$db" -Atqc "$q" ${u:+-U "$u"} 2>/dev/null ;; esac
+      dxe "$TO" -u postgres "$c" psql -d "$db" -Atqc "$q" 2>/dev/null
+      case $? in 2|12[5-7]) dxe "$TO" "$c" psql -d "$db" -Atqc "$q" ${u:+-U "$u"} 2>/dev/null ;; esac
     fi
   elif have runuser; then
     timeout $TO runuser -u postgres -- psql -d "$db" -Atqc "$q" 2>/dev/null
@@ -1032,7 +1100,7 @@ ch_q() { local c="$1" q="$2"
   case "$c" in pid:*) pod_run "${c#pid:}" "$CH_POD" --query "$q"; return ;; esac
   [ -z "$c" ] || dx_ok "$c" || return 0
   [ -n "$c" ] \
-  && timeout $TO docker exec "$c" clickhouse-client --query "$q" 2>/dev/null \
+  && dxe "$TO" "$c" clickhouse-client --query "$q" 2>/dev/null \
   || timeout $TO clickhouse-client --query "$q" 2>/dev/null; }
 collect_ch() {
   local c="$1" n v d u
@@ -1064,7 +1132,7 @@ TOP_CH=5
 ch_mq() { # container queries
   case "$1" in pid:*) pod_run "${1#pid:}" "$CH_POD" -n --format TSV --query "$2"; return ;; esac
   [ -z "$1" ] || dx_ok "$1" || return 0
-  if [ -n "$1" ]; then timeout $TO docker exec "$1" clickhouse-client -n --format TSV --query "$2" 2>/dev/null
+  if [ -n "$1" ]; then dxe "$TO" "$1" clickhouse-client -n --format TSV --query "$2" 2>/dev/null
   else timeout $TO clickhouse-client -n --format TSV --query "$2" 2>/dev/null; fi
 }
 ch_f() { printf '%s' "$1" | cut -f"$2"; }
@@ -1146,7 +1214,7 @@ rd_pw() { # container -> the password or nothing
   [ -z "$pw" ] && pw=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" 2>/dev/null | sed -n 's/^REDIS_PASSWORD=//p' | head -1)
   if [ -z "$pw" ]; then
     conf=$(printf '%s\n' "$cmd" | grep -m1 '\.conf$')
-    [ -n "$conf" ] && dx_ok "$c" && pw=$(timeout $TO docker exec "$c" cat "$conf" 2>/dev/null | awk '$1 == "requirepass" {print $2; exit}' | tr -d "\"'")
+    [ -n "$conf" ] && dx_ok "$c" && pw=$(dxe "$TO" "$c" cat "$conf" 2>/dev/null | awk '$1 == "requirepass" {print $2; exit}' | tr -d "\"'")
   fi
   printf '%s' "$pw"
 }
@@ -1166,7 +1234,7 @@ esac
 [ -n "$P" ] || [ -z "${KERVAX_RDCONF:-}" ] || P=$(awk "\$1 == \"requirepass\" {print \$2; exit}" "$KERVAX_RDCONF" 2>/dev/null | tr -d "\042\047")
 unset KERVAX_RDPW
 if [ -n "$P" ]; then REDISCLI_AUTH=$P; export REDISCLI_AUTH; fi
-exec "$CLI" "$@"'
+exec "$CLI" ${KERVAX_RDSOCK:+-s "$KERVAX_RDSOCK"} "$@"'
 rd_pod_add() { # pid -> POD_ADD with what the container was started with
   local a pw conf
   a=$(pod_args "$1")
@@ -1180,7 +1248,7 @@ rd_cli() { # container args... -> redis-cli output; the password (RDPW) goes on 
   case "$c" in pid:*) pod_run "${c#pid:}" "$RD_POD" "$@"; return ;; esac
   [ -z "$c" ] || dx_ok "$c" || return 0
   if [ -z "$RDPW" ]; then
-    if [ -n "$c" ]; then timeout $TO docker exec "$c" redis-cli "$@" 2>/dev/null
+    if [ -n "$c" ]; then dxe "$TO" "$c" redis-cli "$@" 2>/dev/null
     else timeout $TO redis-cli "$@" 2>/dev/null; fi
   elif [ -n "$c" ]; then
     printf '%s\n' "$RDPW" | timeout $TO docker exec -i "$c" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; read -r REDISCLI_AUTH; export REDISCLI_AUTH; exec redis-cli "$@"' sh "$@" 2>/dev/null
