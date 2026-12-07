@@ -8504,9 +8504,9 @@ async def _evaluate_servers_serial(
             apply(s.id, f"flap_{fk}_muted", 0)
             apply(s.id, f"flap_{fk}_count", 0)
             apply(s.id, f"flap_{fk}_last", None)
-            apply(s.id, fk, 0)
-            if not conds[fk][0]:
-                flap_back.append(fk)
+            if conds[fk][0]:
+                apply(s.id, fk, 0)
+            # ушло - отбой дает основной цикл со своей выдержкой (_SETTLE_S), а не серия
         for fk in flap_back:
             # тот же текст, что у обычного отбоя: "CPU снова в норме, 79%", а не без цифры
             recoveries.append(_server_alert_text(
@@ -8622,11 +8622,24 @@ async def _evaluate_servers_serial(
                 apply(s.id, f"{k}_from", None)
         # Вид выпал из условий (источник выключен, правило вида больше не считается): его выдержка
         # срабатывания ничья. Иначе сверка после обслуживания называла бы его сломанным вечно, а
-        # вернувшийся вид сработал бы сразу по давнему началу
+        # вернувшийся вид сработал бы сразу по давнему началу. Короткий сбой источника (kube API
+        # ответил 403 на один отчет из десяти) выдержку не сбрасывает: стираем, только когда вида
+        # нет дольше _since_gone_hold (с какого момента нет - since_gone)
         if talking and report_fresh:
+            gone_old = st.get(_SINCE_GONE) or {}
+            gone = {}
             for k in settings_store.SERVER_ALERT_KINDS:
-                if k not in conds and st.get(f"{k}_since"):
+                if k in conds or not st.get(f"{k}_since"):
+                    continue
+                at = _parse_iso(str(gone_old.get(k) or ""))
+                if at is None:
+                    gone[k] = now.isoformat()
+                elif (now - at).total_seconds() > _since_gone_hold(s):
                     apply(s.id, f"{k}_since", None)
+                else:
+                    gone[k] = gone_old[k]
+            if gone != gone_old:
+                apply(s.id, _SINCE_GONE, gone or None)
         # These kinds own their per-object recovery hold and bypass _SETTLE_S.
         # A missing source must invalidate that hold as well as the common calm.
         for key in _OWN_SETTLE:
@@ -8993,8 +9006,10 @@ async def _evaluate_servers_serial(
                     seen_old = st.get(f"{key}_seen") or {}
                     seen = {k: v for k, v in seen_old.items() if k in fresh} if prev and level else {}
                     for m in sorted(fresh):
-                        if prev and level and m not in seen and len(seen) < _MEMBER_SEEN_MAX:
+                        if prev and level and m not in seen:
                             seen[m] = now.isoformat()
+                    if len(seen) > _MEMBER_SEEN_MAX:  # сверх предела вытесняем самых старых
+                        seen = dict(sorted(seen.items(), key=lambda kv: kv[1])[-_MEMBER_SEEN_MAX:])
                     if seen != seen_old:
                         apply(s.id, f"{key}_seen", seen or None)
                     if prev and level:
@@ -9048,9 +9063,10 @@ async def _evaluate_servers_serial(
                             fire_apply.append((s.id, tk, sorted(told | new_sig)))
                             fire_apply.append((s.id, f"{key}_said", now.isoformat()))
                             fire_apply.append((s.id, lvk, max(told_lvl, level)))
-                    elif new_sig != old_sig and not (key == "kube_pod" and not new_sig and _held_only(ctx)):
-                        # kube_pod в выдержке отбоя (_POD_CALM_S) держит прежний sig: по нему при
-                        # закрытии решается, все ли объявленное заглушено (тихое закрытие)
+                    elif new_sig != old_sig and not (key in _MEMBER_HOLD and not new_sig):
+                        # Под и нода при открытом алерте с пустым sig (kube_pod в выдержке отбоя
+                        # _POD_CALM_S, плохие - только молодые) держат прежний: по нему при закрытии
+                        # решается, все ли объявленное заглушено (тихое закрытие)
                         apply(s.id, sk, sorted(new_sig))
                         if level and not st.get(tk):
                             apply(s.id, tk, sorted(told))
@@ -9736,13 +9752,32 @@ async def _evaluate_servers_serial(
             (v.get("repos") if isinstance(v, dict) and k != "prune_fail" else v)
             for k in ("backup_repos", "backup_checks", "backup_prunes", "prune_fail", "rotation_stale")
             for v in (st.get(k),))
-        if (online_now and report_fresh and bsrv_rot.get("present") and bsrv_repos
-                and len(bsrv_repos) != st.get("bsrv_repos_n")):
-            apply(s.id, "bsrv_repos_n", len(bsrv_repos))
-        elif online_now and report_fresh and not bsrv_rot.get("present") and st.get("bsrv_repos_n"):
+        # Удалили все репозитории: блок extras helper пишет только после того, как прочел хранилище
+        # (при отмонтированном выходит раньше). Пришел блок новее первого пустого отчета
+        # (bsrv_empty_at, часы ноды) - хранилище на месте, и репозиториев правда нет
+        bsrv_ext_ts = ((s.last_report or {}).get("extras") or {}).get(BSRV_EXTRA_KEY) or {}
+        bsrv_ext_ts = bsrv_ext_ts.get("ts") if isinstance(bsrv_ext_ts, dict) else None
+        bsrv_clock = (s.last_report or {}).get("clock_unix")
+        bsrv_obs = online_now and report_fresh and bool(bsrv_rot.get("present"))
+        if bsrv_obs and bsrv_repos:
+            if len(bsrv_repos) != st.get("bsrv_repos_n"):
+                apply(s.id, "bsrv_repos_n", len(bsrv_repos))
+            if st.get("bsrv_empty_at") is not None:
+                apply(s.id, "bsrv_empty_at", None)
+        elif bsrv_obs and bsrv_seen and st.get("bsrv_empty_at") is None \
+                and isinstance(bsrv_clock, (int, float)) and bsrv_clock:
+            apply(s.id, "bsrv_empty_at", bsrv_clock)
+        elif online_now and report_fresh and not bsrv_rot.get("present") and (
+                st.get("bsrv_repos_n") or st.get("bsrv_empty_at") is not None):
             apply(s.id, "bsrv_repos_n", None)  # бэкап-сервер сняли: с нового начнем с нуля
-        bsrv_known = (online_now and report_fresh and bool(bsrv_rot.get("present"))
-                      and not bsrv_rot.get("storage_unavailable") and (bool(bsrv_repos) or not bsrv_seen))
+            apply(s.id, "bsrv_empty_at", None)
+        empty_at = st.get("bsrv_empty_at")
+        bsrv_none = (not bsrv_repos and isinstance(empty_at, (int, float))
+                     and isinstance(bsrv_ext_ts, (int, float)) and bsrv_ext_ts > empty_at)
+        if bsrv_obs and bsrv_none and st.get("bsrv_repos_n"):
+            apply(s.id, "bsrv_repos_n", None)
+        bsrv_known = (bsrv_obs and not bsrv_rot.get("storage_unavailable")
+                      and (bool(bsrv_repos) or not bsrv_seen or bsrv_none))
         if (bsrv_known and rot_r and rot_r["enabled"]
                 and "backup_rotation" not in mutes and _rule_scope_ok(rot_r, s)):
             rot_ext = bsrv_extra(s.last_report or {})
@@ -9880,7 +9915,7 @@ async def _evaluate_servers_serial(
         # уже писал сюда, когда проверка появилась, запоминаем молча (их видно в окне
         # бэкап-сервера пометкой "нет в панели"), иначе первое сообщение было бы на 60 строк.
         ur = rules.get("backup_unmonitored")
-        if online_now and bsrv.get("present") and "backup_unmonitored" not in mutes:
+        if bsrv_known and "backup_unmonitored" not in mutes:
             cur_un = backup_unmonitored(bsrv, set(s.backup_repo_mutes or []), panel_names, now,
                                         s.backup_repo_archive or {})
             known = st.get("bsrv_clients")
@@ -10191,10 +10226,27 @@ async def _evaluate_servers_serial(
             await session.commit()
 
 
+# с какого момента вида с начатой выдержкой (<вид>_since) нет в условиях: {вид: iso}
+_SINCE_GONE = "since_gone"
+
+
+def _since_gone_hold(s: Server) -> float:
+    """Сколько вид может отсутствовать в условиях, не теряя начатую выдержку: выдержка сервера, но не
+    меньше часа (своя выдержка у видов бывает длиннее общей и нигде не хранится)"""
+    ss = s.alert_sustain_seconds
+    return max(float(_SUSTAIN_DEFAULT if ss is None else max(int(ss), 0)), 3600.0)
+
+
 def _would_alert(s: Server, key: str, rules: dict, now: datetime) -> bool:
-    """Дойдет ли до алерта вид, который еще ждет выдержки: правило включено и про этот сервер, вид не
-    заглушен (мьют, снуз кнопкой) и не отмечен известной проблемой - как решает основной цикл. Уровень
-    будущего алерта неизвестен: заглушенным считаем вид, у которого заглушена и критика"""
+    """Дойдет ли до алерта вид, который еще ждет выдержки: давно не виден в условиях (источник
+    выключен), правило включено и про этот сервер, вид не заглушен (мьют, снуз кнопкой), не отмечен
+    известной проблемой, не придержан подключением и не вид приложения у сервера разработки - как
+    решает основной цикл. Уровень будущего алерта неизвестен: берем 2"""
+    st = s.alert_state or {}
+    since = _parse_iso(str(st.get(f"{key}_since") or ""))
+    if key in (st.get(_SINCE_GONE) or {}) and since is not None \
+            and (now - since).total_seconds() > _since_gone_hold(s):
+        return False
     rule = rules.get(key)
     if rule is not None and (not rule.get("enabled", True) or not _rule_scope_ok(rule, s)):
         return False
@@ -10203,9 +10255,14 @@ def _would_alert(s: Server, key: str, rules: dict, now: datetime) -> bool:
         u = _parse_iso(until)
         if u is not None and u > now:
             mutes.add(k)
-    if _muted(key, 2, mutes):
+    level = int(st.get(key) or 0) or 2
+    if _muted(key, level, mutes):
         return False
-    return not known_mod.covers((s.known_issues or {}).get(key), 1)
+    if onboard_mod.active(s, now) and not onboard_mod.cond_ok(key, level):
+        return False
+    if dev_mode.active(s) and dev_mode.quiet(key):
+        return False
+    return not known_mod.covers((s.known_issues or {}).get(key), level, st.get(f"{key}_sig"))
 
 
 async def maintenance_tick(

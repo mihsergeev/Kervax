@@ -364,6 +364,26 @@ async def test_unmounted_backup_storage_is_not_a_recovery(tmp_path, monkeypatch,
     await engine.dispose()
 
 
+async def test_all_repositories_deleted_closes_the_repo_alerts(tmp_path, monkeypatch):
+    """Репозитории удалили все: helper после пустого отчета снова пишет свой блок (хранилище он
+    прочел) - это не отмонтированное хранилище, алерты по репозиториям закрываются"""
+    state = {"backup_checks": {"repos": ["web-a"], "ts": 1}, "backup_repos": {"repos": ["web-a"], "ts": 1},
+             "bsrv_repos_n": 2}
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch, alert_state=state)
+    old_block = int((T0 - timedelta(days=2)).timestamp())
+    for minute, ts in ((1, old_block), (2, old_block), (3, None), (4, None)):
+        t = T0 + timedelta(minutes=minute)
+        block = {"v": 1, "ts": ts or int(t.timestamp()), "repos": {}}
+        await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": 100000 + minute * 60,
+                                      "backup_server": dict(_BSRV), "extras": {"backup-server": block}})
+        if minute == 2:
+            assert [m for m in sent if getattr(m, "recovery", False)] == [], "блок старый: хранилище не прочитано"
+    assert len(_of(sent, "backup_repo", True)) == 1 and len(_of(sent, "backup_check", True)) == 1
+    st = (await _srv(factory)).alert_state
+    assert not (st.get("backup_repos") or {}).get("repos") and not st.get("bsrv_repos_n")
+    await engine.dispose()
+
+
 async def test_backup_repo_goes_stale_when_the_helper_block_is_stale(tmp_path, monkeypatch):
     """Helper бэкап-сервера умер (его блок extras устарел), а репозиторий давно без бэкапов: "устарел"
     приходит, как и раньше"""
@@ -435,12 +455,35 @@ async def test_maintenance_verify_skips_muted_and_disabled_kinds(tmp_path, monke
 
 
 async def test_since_of_a_kind_gone_from_conditions_is_cleared(tmp_path, monkeypatch):
-    """GRE выключили, пока ждала выдержка gre_down: ее начало больше ничье"""
+    """GRE выключили, пока ждала выдержка gre_down: ее начало больше ничье, когда вида нет дольше
+    часа. Сверка после окна такое начало уже не считает"""
     engine, factory, sent, cfg = await _env(
         tmp_path, monkeypatch, alert_state={"gre_down_since": (T0 - timedelta(days=3)).isoformat()})
     t = T0 + timedelta(minutes=1)
     await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": 100000})
-    assert not ((await _srv(factory)).alert_state or {}).get("gre_down_since")
+    srv = await _srv(factory)
+    assert srv.alert_state.get("gre_down_since"), "один тик без вида - еще не повод"
+    assert not collector._would_alert(srv, "gre_down", {}, T0 + timedelta(hours=2))
+    t = T0 + timedelta(minutes=70)
+    await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": 104140})
+    st = (await _srv(factory)).alert_state
+    assert not st.get("gre_down_since") and not st.get("since_gone")
+    await engine.dispose()
+
+
+async def test_short_source_outage_keeps_the_hold(tmp_path, monkeypatch):
+    """kube API ответил 403 на один отчет из десяти: выдержка kube_pod (900 с) не начинается заново"""
+    engine, factory, sent, cfg = await _env(tmp_path, monkeypatch, alert_sustain_seconds=900)
+    t, up = T0, 100000
+    for i in range(60):
+        t += timedelta(minutes=1)
+        up += 60
+        if i % 10 == 9:
+            rep = {"clock_unix": int(t.timestamp()), "uptime_seconds": up, "kube": {"present": True, "access": False}}
+        else:
+            rep = _kube(t, up, pods=_pods("orders-api-5d9f7-x1"), pods_complete=True)
+        await _tick(factory, cfg, t, rep)
+    assert len(_of(sent, "kube_pod", False)) == 1
     await engine.dispose()
 
 
