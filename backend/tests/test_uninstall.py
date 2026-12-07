@@ -6,9 +6,13 @@
 Теперь юниты снимаются по маске kervax-*, а тест сверяет каждый юнит, cron и каталог, которые
 пишут *-setup.sh, с тем, что uninstall умеет снять: новый helper с юнитом вне маски не пройдет.
 """
+import os
 import re
+import subprocess
 from fnmatch import fnmatch
 from pathlib import Path
+
+import pytest
 
 AGENT = Path(__file__).resolve().parents[2] / "agent"
 INSTALLERS = ("install.sh", "install-ru.sh")
@@ -144,3 +148,35 @@ def test_installers_have_the_same_uninstall_code():
     assert strip(en) == strip(ru)
     for n in INSTALLERS:
         assert "\r" not in (AGENT / n).read_text(encoding="utf-8"), n
+
+
+@pytest.mark.parametrize("args", [
+    ["--uninstall", "*"],
+    ["--uninstall", "../x"],
+    ["--uninstall", "a b"],
+    ["--uninstall", "a\nb"],
+    ["--uninstall", "https://panel.example", "tok"],
+    ["https://panel.example", "tok", "a\nb"],
+])
+@pytest.mark.parametrize("name", INSTALLERS)
+def test_instance_name_is_checked_before_uninstall(tmp_path, name, args):
+    # Имя инстанса уходит в rm -f /etc/kervax-agent-<имя>.conf и в шаблон CA: при --uninstall
+    # его раньше не проверяли вовсе, а "*" снимал конфиги и CA всех инстансов. Поддельный id
+    # отвечает "не root": даже на старом коде под root тест ничего не удалит.
+    (tmp_path / "id").write_text("#!/bin/sh\necho 1000\n")
+    (tmp_path / "id").chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+    env.pop("KERVAX_TOKEN", None)
+    r = subprocess.run(["sh", str(AGENT / name), *args], capture_output=True, text=True, timeout=30, env=env)
+    assert r.returncode == 1
+    assert ("Instance name may contain" in r.stderr or "Имя инстанса" in r.stderr), r.stderr
+
+
+@pytest.mark.parametrize("name", INSTALLERS)
+def test_valid_instance_name_reaches_the_root_check(tmp_path, name):
+    (tmp_path / "id").write_text("#!/bin/sh\necho 1000\n")
+    (tmp_path / "id").chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+    for args in (["--uninstall", "panel_2-b"], ["--uninstall"], ["https://panel.example", "tok", "panel_2-b"]):
+        r = subprocess.run(["sh", str(AGENT / name), *args], capture_output=True, text=True, timeout=30, env=env)
+        assert r.returncode == 1 and ("Root required" in r.stderr or "Нужен root" in r.stderr), (args, r.stderr)
