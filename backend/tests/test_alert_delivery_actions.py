@@ -191,3 +191,30 @@ async def test_escalation_preserves_common_bot_only_personal_recipient_rule(data
         await session.commit()
     assert await tg_bot.escalate(factory, SETTINGS, NOW) == 1
     assert [job.target["chat"] for job in await values(factory, NotificationDelivery)] == ["775"]
+
+
+async def test_escalation_reaches_a_user_only_within_their_groups_and_sections(database, paused_worker):
+    """A personal escalation copy follows the same scope as personal alerts: an account limited to
+    other server groups or to sites does not receive a repeat about a server it cannot see."""
+    factory, _url = database
+    await setup(factory, users=["fixture-group", "other-group", "sites-only", "everything"])
+    async with factory() as session:
+        session.add_all([
+            User(username="fixture-group", password_hash="fixture", tg_chat_id="701", server_groups=["fixture"]),
+            User(username="other-group", password_hash="fixture", tg_chat_id="702", server_groups=["other"]),
+            User(username="sites-only", password_hash="fixture", tg_chat_id="703", sections=["sites"]),
+            User(username="everything", password_hash="fixture", tg_chat_id="704"),
+        ])
+        await session.commit()
+    assert await tg_bot.escalate(factory, SETTINGS, NOW) == 1
+    assert sorted(job.target["chat"] for job in await values(factory, NotificationDelivery)) == ["701", "704"]
+
+
+async def test_escalation_waits_when_no_chosen_user_may_see_the_alert(database, paused_worker):
+    factory, _url = database
+    await setup(factory, users=["other-group"])
+    async with factory() as session:
+        session.add(User(username="other-group", password_hash="fixture", tg_chat_id="702", server_groups=["other"]))
+        await session.commit()
+    assert await tg_bot.escalate(factory, SETTINGS, NOW) == 0
+    assert await values(factory, NotificationDelivery) == []
