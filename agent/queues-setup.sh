@@ -85,12 +85,23 @@
 # env, seen by anybody in ps; it goes on stdin now, like the Redis one. mysql runs with
 # --local-infile=0: a server cannot ask it for a local file. The server's system user is read from
 # its /etc/passwd inside, not through /proc/PID/root.
+# 0.10: a host MariaDB under ProtectSystem/ProtectHome/PrivateTmp has a mount namespace of its own,
+# and 0.9 asked it only as its system user: MariaDB before 10.4 and a node without mysql@localhost
+# came as "auth". Root's own credentials (debian.cnf, /root/.my.cnf, root over the socket) were
+# given to any process named mysqld of the host's mount namespace, a local user's one on a socket
+# of his own included, and a server asking for the clear password got debian.cnf's. They go now
+# only to a server root may trust: the host's root, run by root or by the host's mysql (mariadb)
+# user, a binary of root's, and a socket in a place only root or that user can write in (else
+# its port, from the client of the host entered into its network namespace only). Any other
+# server is asked as its own user without them. A container's passwords are taken from its
+# config.json only for a process in the mount namespace of that container's init: a cgroup named
+# like a container's (systemd-run --user --scope) is no container.
 #
 # Only queue names, numbers, job class names and the first line of the last error leave the node:
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -191,12 +202,21 @@ cid_of() { # pid -> container id from its cgroup
   sed 's#.*/##' "/proc/$1/cgroup" 2>/dev/null | sed 's/^docker-//; s/^cri-containerd-//; s/^crio-//; s/\.scope$//' \
     | grep -m1 -E '^[0-9a-f]{64}$'
 }
-spec_of() { # container id -> its OCI config.json
-  ls -d /run/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
+spec_of() { # container id, pid -> its OCI config.json
+  local f i m
+  f=$(ls -d /run/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
         /run/k0s/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
         /run/k3s/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
         /var/snap/microk8s/common/run/containerd/io.containerd.runtime.v2.task/*/"$1"/config.json \
-        /run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"$1"/config.json 2>/dev/null | head -1
+        /run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/"$1"/config.json 2>/dev/null | head -1)
+  [ -n "$f" ] || return 0
+  # only for a process in the mount namespace of the container's init: a cgroup is named by whoever
+  # makes it (systemd-run --user --scope --unit=docker-<id>), and the container's passwords would
+  # go to a local user's process
+  i=$(head -c 16 "${f%/*}/init.pid" 2>/dev/null | tr -cd '0-9')
+  m=$(readlink "/proc/${i:-0}/ns/mnt" 2>/dev/null) || return 0
+  [ -n "$i" ] && [ "$m" = "$(readlink "/proc/$2/ns/mnt" 2>/dev/null)" ] || return 0
+  printf '%s\n' "$f"
 }
 where_of() { # pid id spec -> "container X" | "pod ns/name" | "host"
   local p=$1 id=$2 spec=$3 ns name
@@ -224,6 +244,36 @@ on_host() {
   [ -n "$HOSTMNT" ] && [ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$HOSTMNT" ] \
     && [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$(stat -L -c %d:%i /)" ]
 }
+# Root's own credentials for MySQL/MariaDB (debian.cnf, /root/.my.cnf, root over the socket) go
+# only to a server root may trust: the root of the host (its mount namespace may be its own, as
+# under ProtectSystem), run by root or by the host's mysql/mariadb user, from a binary of root's,
+# and over a socket in a place nobody but root or that user can write in. Any other server is
+# asked as its own user and gets none of them: a local user's process named mysqld on a socket of
+# his own asked for the clear password and got debian.cnf's.
+HOSTROOT=$(stat -L -c %d:%i / 2>/dev/null) || HOSTROOT=""
+MYUIDS=" 0$(awk -F: '$1 == "mysql" || $1 == "mariadb" { printf " %s", $3 }' /etc/passwd 2>/dev/null) "
+mine_only() { # path uid -> 0 when it and every directory above it are root's or uid's and nobody else
+  local f=$1 m              # may write in those directories (the socket itself is anybody's to write)
+  while :; do
+    m=$(stat -c '%u %a' "$f" 2>/dev/null) || return 1
+    case "${m%% *}" in 0|"$2") ;; *) return 1 ;; esac
+    [ "$f" = "$1" ] || [ -L "$f" ] || [ $((0${m#* } & 022)) = 0 ] || return 1
+    [ "$f" = / ] && return 0
+    f=${f%/*}; f=${f:-/}
+  done
+}
+trusted_db() { # pid socket-or-empty -> 0 when root's credentials may go to this server
+  local u
+  [ -n "$HOSTROOT" ] && [ "$(stat -L -c %d:%i "/proc/$1/root" 2>/dev/null)" = "$HOSTROOT" ] || return 1
+  u=$(awk '$1 == "Uid:" && $2 == $3 && $3 == $4 && $4 == $5 { print $2 }' "/proc/$1/status" 2>/dev/null)
+  [ -n "$u" ] || return 1
+  case "$MYUIDS" in *" $u "*) ;; *) return 1 ;; esac
+  roots "$(readlink "/proc/$1/exe" 2>/dev/null)" || return 1
+  case "$2" in
+    /*) [ -S "$2" ] && [ ! -L "$2" ] && mine_only "$2" "$u" && mine_only "$(readlink -f "$2")" "$u" ;;
+    *) return 0 ;;
+  esac
+}
 roots() { # path -> 0 if root's and nobody else can change it
   local f m
   f=$(readlink -f "$1" 2>/dev/null) && [ -e "$f" ] || return 1
@@ -234,13 +284,12 @@ roots() { # path -> 0 if root's and nobody else can change it
     f=${f%/*}; f=${f:-/}
   done
 }
-ns_as() { # pid binary [root] -> nsenter options; with "root" a binary of the host that is root's runs as root
+ns_as() { # pid binary -> nsenter options: the process' own user (root's binary of the host for a root's process)
   local u g
   read -r u g < <(awk '/^Uid:/ { u = $2 } /^Gid:/ { g = $2 } END { if (u != "") print u, g }' "/proc/$1/status" 2>/dev/null) \
     && [ -n "$u" ] || return 1
   if on_host "$1"; then
-    if roots "$2"; then [ "${3:-}" = root ] && { u=0; g=0; }
-    elif [ "$u" = 0 ]; then u=65534; g=65534; fi
+    if [ "$u" = 0 ] && ! roots "$2"; then u=65534; g=65534; fi
     printf -- '-n -S %s -G %s' "$u" "$g"
   else
     [ "$u" = 0 ] && { u=65534; g=65534; }
@@ -337,7 +386,7 @@ for P in $(pgrep -x redis-server; pgrep -x valkey-server); do
   [ -n "${SEEN[$key]:-}" ] && continue
   SEEN[$key]=1
   id=$(cid_of "$P"); spec=""
-  [ -n "$id" ] && spec=$(spec_of "$id")
+  [ -n "$id" ] && spec=$(spec_of "$id" "$P")
   w=$(where_of "$P" "$id" "$spec")
   # pid, where, target, cli, spec; the instance is "where|target"
   printf '%s\t%s\t%s\t%s\t%s\n' "$P" "$w" "$TGT" "$CLI" "$spec" >> "$TMPD/inst"
@@ -629,15 +678,25 @@ pgrun() { # db sql
 }
 myrun() { # sql
   local pw="" o args=()
+  : > "$TMPD/dberr"
   [ -n "$M_PW" ] && pw=$(secret_of "$P" "$SPEC" "$M_PW")
+  # root's own credentials (a defaults file of root's, root over the socket): a client of root's,
+  # as root in the mount namespace of the host, and only for a server trusted_db lets have them; a
+  # defaults file goes to no other. Anything else runs as ns_as says
+  if { [ -n "$M_DEF" ] || { [ "$M_USER" = root ] && [ -z "$M_PW" ]; }; } && trusted_db "$P" "$M_HOST" \
+     && roots "$M_CLI"; then
+    o="-n -S 0 -G 0"
+  elif [ -n "$M_DEF" ]; then
+    return 1
+  else
+    o=$(ns_as "$P" "$M_CLI") || return 1
+  fi
   [ -n "$M_DEF" ] && args+=(--defaults-file="$M_DEF")  # has to be the first option
   # --local-infile=0: the server (or whatever listens on its socket) cannot ask the client for a file
   args+=(-N -B -r --force --connect-timeout=5 --local-infile=0)
   [ -n "$M_USER" ] && args+=(-u "$M_USER")
   case "$M_HOST" in /*) args+=(-S "$M_HOST") ;; ?*) args+=(-h "$M_HOST" -P "$M_PORT") ;; esac
   # on stdin: with -e the client stops at the first error even with --force
-  # a client of the host that is root's runs as root (debian.cnf is root's), the rest as ns_as says
-  o=$(ns_as "$P" "$M_CLI" root) || return 1
   # shellcheck disable=SC2086
   { printf '%s\n' "$pw"; printf '%s %s;\n' "$MY_PRE" "$1"; } | timeout -k 2 "$DB_TO" nsenter -t "$P" $o -- \
     /usr/bin/env -i PATH="$IPATH" HOME=/root \
@@ -687,15 +746,21 @@ my_login() {
   M_CLI=$(cli_in "$P" /usr/bin/mysql /usr/bin/mariadb /usr/local/bin/mysql /usr/local/mysql/bin/mysql \
           /opt/bitnami/mysql/bin/mysql /opt/bitnami/mariadb/bin/mariadb /opt/bitnami/mariadb/bin/mysql) || return 1
   M_HOST=${HOST:-127.0.0.1} M_PORT=${TPORT:-3306} M_DB=-
-  for f in /etc/mysql/debian.cnf /root/.my.cnf; do
-    [ -r "/proc/$P/root$f" ] || continue
-    M_DEF=$f M_USER="" M_PW=""
-    [ "$(myrun "select 1" | tail -1)" = 1 ] && return 0
-    login_err && refused=1
-  done
-  M_DEF=""
+  # root's files of the host, read by the client of the host (ProtectHome hides /root from the
+  # server itself), only for a server root may trust; over its port when its socket is in a place
+  # others can write in (PrivateTmp, /tmp)
+  if trusted_db "$P" ""; then
+    if [ -n "$HOST" ] && [ -n "$TPORT" ] && ! trusted_db "$P" "$HOST"; then M_HOST=127.0.0.1; fi
+    for f in /etc/mysql/debian.cnf /root/.my.cnf; do
+      [ -r "$f" ] || continue
+      M_DEF=$f M_USER="" M_PW=""
+      [ "$(myrun "select 1" | tail -1)" = 1 ] && return 0
+      login_err && refused=1
+    done
+  fi
+  M_DEF="" M_HOST=${HOST:-127.0.0.1}
   # last the server's own system user on the socket: MariaDB 10.4+ lets mysql@localhost in by
-  # unix_socket, and a host MariaDB under ProtectSystem (a mount namespace of its own) is asked so
+  # unix_socket
   for pair in root:MYSQL_ROOT_PASSWORD root:MARIADB_ROOT_PASSWORD MYSQL_USER:MYSQL_PASSWORD MARIADB_USER:MARIADB_PASSWORD \
               MARIADB_USER:MYSQL_PASSWORD root: own:; do
     u=${pair%%:*} pv=${pair#*:}
@@ -892,7 +957,7 @@ for P in $(ps -e -o pid= -o ppid= -o comm= 2>/dev/null | awk '{ c[$1] = $3; pp[$
   if [ -z "$PORT" ] || [ -n "${DBSEEN[$key]:-}" ]; then printf 'P\t%s\t-\n' "$k" >> "$TMPD/dbpid"; continue; fi
   DBSEEN[$key]=1
   id=$(cid_of "$P"); spec=""
-  [ -n "$id" ] && spec=$(spec_of "$id")
+  [ -n "$id" ] && spec=$(spec_of "$id" "$P")
   # empty fields as "-": read with a tab IFS would merge two tabs into one
   line=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$P" "$(where_of "$P" "$id" "$spec")" "$ENG" "${HOST:--}" "$PORT" "${TPORT:--}" \
     "${spec:--}" "$(readlink "/proc/$P/exe" 2>/dev/null || echo -)")

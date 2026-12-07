@@ -55,7 +55,7 @@ def _lines(text, *prefixes):
     return "\n".join(x for x in text.split("\n") if x.startswith(prefixes))
 
 
-def _proc(tmp, uid=1000, host=False, root="/", **files):
+def _proc(tmp, uid=1000, host=False, root="/", exe=None, **files):
     """Синтетический /proc: PID 1 и процесс PID со своим (или хостовым) mount namespace."""
     fake = tmp / "proc"
     (fake / "1/ns").mkdir(parents=True)
@@ -64,6 +64,8 @@ def _proc(tmp, uid=1000, host=False, root="/", **files):
     (p / "ns").mkdir(parents=True)
     (p / "ns/mnt").symlink_to(HOST_NS if host else OWN_NS)
     (p / "root").symlink_to(root)
+    if exe:
+        (p / "exe").symlink_to(exe)
     (p / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
     (p / "environ").write_bytes(b"")
     for name, value in files.items():
@@ -103,8 +105,9 @@ def _opts(call):
 
 def _queues(fake):
     body = _heredoc(_src("queues-setup.sh"), "HELPER_EOF")
-    code = _lines(body, "HOSTMNT=") + "\n" + _defs(
-        body, "on_host", "roots", "ns_as", "in_read", "spec_env", "secret_of", "uid_of", "own_user", "pgrun", "myrun")
+    code = _lines(body, "HOSTMNT=", "HOSTROOT=", "MYUIDS=") + "\n" + _defs(
+        body, "on_host", "mine_only", "trusted_db", "roots", "ns_as", "in_read", "spec_env", "spec_of", "secret_of",
+        "uid_of", "own_user", "pgrun", "myrun")
     return "set -u\n" + code.replace("/proc/", f"{fake}/") + "\n"
 
 
@@ -170,13 +173,88 @@ def test_queues_database_password_is_not_in_any_command_line(tmp_path, engine):
         assert len(sql) == 1 and "select 1;" in sql[0] and pw not in sql[0], r.stdout
 
 
+def _unix_sock(path):
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(str(path))
+    return s
+
+
+# root-овые учетные данные (debian.cnf, /root/.my.cnf, root по сокету): только серверу хоста, которому
+# root может доверять; хостовая MariaDB под ProtectSystem (свой mount ns) - как раз такой
+@pytest.mark.parametrize("case", ["own-ns-mysql", "host-ns-user", "container-root", "exe-not-roots", "sock-in-tmp"])
+def test_queues_root_credentials_only_for_a_trusted_server(tmp_path, case):
+    stray = tmp_path / "mysqld"
+    stray.write_text("synthetic\n")
+    croot = tmp_path / "croot"
+    croot.mkdir()
+    kw = {"own-ns-mysql": dict(uid=999), "host-ns-user": dict(uid=1000, host=True),
+          "container-root": dict(uid=0, root=str(croot)), "exe-not-roots": dict(uid=0, host=True),
+          "sock-in-tmp": dict(uid=999)}[case]
+    fake = _proc(tmp_path, exe=str(stray) if case == "exe-not-roots" else "/usr/bin/env", **kw)
+    _stubs(tmp_path)
+    host = "127.0.0.1"
+    keep = None
+    if case == "sock-in-tmp":
+        host = str(tmp_path / "mysqld.sock")   # в каталоге, куда пишут все (/tmp): сокет мог поставить любой
+        keep = _unix_sock(host)
+    run = (MY % (PID, tmp_path / "none", tmp_path) + 'MYUIDS=" 0 999 "\n'
+           + f"M_HOST={host} M_DEF=/etc/mysql/debian.cnf M_USER='' M_CLI=/usr/bin/env\nmyrun 'select 1'\n")
+    try:
+        r, calls = _run(tmp_path, _queues(fake) + run)
+    finally:
+        if keep:
+            keep.close()
+    if case == "own-ns-mysql":
+        # сервер хоста в своем mount ns: root-овый клиент хоста, в namespace хоста (без -m), с debian.cnf
+        assert calls, r.stderr
+        o = _opts(calls[0])
+        assert "-m" not in o and o[o.index("-S") + 1] == "0", o
+        assert "--defaults-file=/etc/mysql/debian.cnf" in calls[0]
+    else:
+        # никакого запуска с файлом root-а: ни от root, ни от кого-либо еще
+        assert not any("--defaults-file=/etc/mysql/debian.cnf" in c for c in calls), calls
+
+
+def test_queues_root_login_to_an_untrusted_server_runs_as_that_server(tmp_path):
+    # процесс mysqld локального пользователя в namespace хоста: root без пароля (unix_socket) - не от root
+    fake = _proc(tmp_path, uid=1000, host=True, exe="/usr/bin/env")
+    _stubs(tmp_path)
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'MYUIDS=" 0 999 "\nM_CLI=/usr/bin/env\nmyrun "select 1"\n')
+    assert calls, r.stderr
+    o = _opts(calls[0])
+    assert "-m" not in o and o[o.index("-S") + 1] == "1000" and o[o.index("-G") + 1] == "1000", o
+
+
+def test_queues_container_spec_only_for_a_process_of_that_container(tmp_path):
+    # cgroup называет тот, кто его создает (systemd-run --user --scope --unit=docker-<id>): процесс
+    # пользователя с именем cgroup контейнера не получает пароли из его config.json
+    cid = "c" * 64
+    bundle = tmp_path / "run/containerd/io.containerd.runtime.v2.task/moby" / cid
+    bundle.mkdir(parents=True)
+    (bundle / "config.json").write_text('{"process":{"env":["POSTGRES_USER=app"]}}')
+    (bundle / "init.pid").write_text("77")
+    out = {}
+    for name, host in (("same", False), ("spoof", True)):
+        d = tmp_path / name
+        d.mkdir()
+        fake = _proc(d, host=host)
+        (fake / "77/ns").mkdir(parents=True)
+        (fake / "77/ns/mnt").symlink_to(OWN_NS)
+        code = _queues(fake).replace("/run/containerd/io.containerd", f"{tmp_path}/run/containerd/io.containerd")
+        r = subprocess.run([BASH, "-c", code + f"spec_of {cid} {PID}\n"], capture_output=True, text=True, timeout=30)
+        out[name] = r.stdout.strip()
+    assert out["same"] == str(bundle / "config.json"), out
+    assert out["spoof"] == "", out
+
+
 # ---- workers-setup: тот же шаблон ns_as ----
 
 def _workers_code(fake, rootio=None):
     src = _src("workers-setup.sh")
     body = _heredoc(src, "HELPER_EOF")
     code = _lines(body, "HOSTMNT=") + "\n" + _defs(body, "on_host", "roots", "ids_of", "ns_as", "root_cat", "sup_ini",
-                                                   "sup_call")
+                                                   "sup_call", "sup_here")
     code = "set -u\nCURL_UNIX=1\n" + code.replace("/proc/", f"{fake}/")
     if rootio:
         code = f"ROOTIO={rootio}\nROOTIO_PY={sys.executable}\n" + code
