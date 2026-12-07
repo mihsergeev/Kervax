@@ -29,6 +29,8 @@ def restore_check(tmp_path):
         "import os, pathlib, sys\n"
         "args = sys.argv[1:]\n"
         "with open(os.environ['DOCKER_FIXTURE_CALLS'], 'a') as stream: stream.write(repr(args)+'\\n')\n"
+        # the compose working directory of the database container, or its image
+        "if args[0] == 'inspect' and 'working_dir' in ' '.join(args): print(os.environ['FIXTURE_PANEL']); sys.exit(0)\n"
         "if args[0] == 'inspect': print('fixture/postgres'); sys.exit(0)\n"
         "if args[0] in ('run','rm'): sys.exit(0)\n"
         "assert args.pop(0) == 'exec'\n"
@@ -47,7 +49,11 @@ def restore_check(tmp_path):
     sleep.write_text("#!/bin/sh\nexit 0\n")
     sleep.chmod(0o755)
     calls = tmp_path / "docker-calls"
+    logger = bindir / "logger"
+    logger.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSLOG"\n')
+    logger.chmod(0o755)
     env = {**os.environ, "KERVAX_DIR": str(panel), "DOCKER_FIXTURE_CALLS": str(calls),
+           "FIXTURE_PANEL": str(panel), "SYSLOG": str(tmp_path / "syslog"),
            "PATH": str(bindir) + os.pathsep + os.environ["PATH"]}
     return dump, env, calls
 
@@ -77,3 +83,26 @@ def test_global_sql_error_is_fatal_and_role_diagnostics_are_not_printed(restore_
     recorded = calls.read_text()
     assert "POSTGRES_USER=kv_restore_" in recorded
     assert "createdb" not in recorded
+
+
+def test_panel_directory_comes_from_the_database_container(restore_check, tmp_path):
+    """Was: /app/kervax unless KERVAX_DIR was set: on a quickstart panel (/opt/kervax) the check took
+    the default database name and looked for the wrong archive."""
+    dump, env, calls = restore_check
+    del env["KERVAX_DIR"]
+    (dump / "globals.sql.gz").write_bytes(b"not gzip data")
+    result = subprocess.run(["bash", str(SCRIPT), str(dump)], env=env,
+                            capture_output=True, text=True, timeout=15)
+    # fixture_database.sql.gz from the panel's .env was found, the check went on to the archives
+    assert result.returncode != 0
+    assert "corrupt gzip archive" in result.stdout and "no kervax.sql.gz" not in result.stdout
+
+
+def test_missing_env_stops_the_check_and_reaches_syslog(restore_check, tmp_path):
+    dump, env, calls = restore_check
+    (Path(env["KERVAX_DIR"]) / ".env").unlink()
+    result = subprocess.run(["bash", str(SCRIPT), str(dump)], env=env,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert ".env" in result.stdout and "kervax-panel-restore-test" in (tmp_path / "syslog").read_text()
+    assert "'run'" not in (calls.read_text() if calls.exists() else "")

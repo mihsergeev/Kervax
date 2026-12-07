@@ -19,7 +19,7 @@
 # INSTALLATION (on the panel host, as root):
 #   install -D -m755 ops/panel-watchdog.sh /lib65/scripts/kervax-panel-watchdog.sh
 #   mkdir -p /lib65/kervax   # not install -d -m...: the directory may be shared with agent helpers
-#   # adjust HB below to your data path (default /root/kervax/data/heartbeat)
+#   # the heartbeat is found by itself (see HB below); KERVAX_HEARTBEAT=<path> sets it outright
 # The state directory (STATE below) must exist: without it the state is never saved, every run
 # starts from zero strikes, so with STRIKES=2 an alarm (and the recovery) is never sent.
 #   echo '*/5 * * * * root /lib65/scripts/kervax-panel-watchdog.sh' > /etc/cron.d/kervax-watchdog
@@ -27,7 +27,21 @@
 # (the script lives in /lib65 because /usr is excluded from backups; the cron config is in /etc.)
 
 set -u
-HB="${KERVAX_HEARTBEAT:-/root/kervax/data/heartbeat}"   # path to the heartbeat file on the host
+# The heartbeat file on the host, when KERVAX_HEARTBEAT is not given: data/heartbeat in the compose
+# working directory of the database container (quickstart installs into /opt/kervax, ops/deploy.sh
+# into /app/kervax), else in the first of the usual places that has one - also when docker itself
+# does not answer, which is exactly when the alarm is needed.
+hb_path() {
+  local d
+  d=$(timeout 10 docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+      "${KERVAX_DB_CONTAINER:-kervax-db-1}" 2>/dev/null) || d=""
+  case "$d" in /*) [ -f "$d/data/heartbeat" ] && { echo "$d/data/heartbeat"; return; } ;; esac
+  for d in /root/kervax /opt/kervax /app/kervax; do
+    [ -f "$d/data/heartbeat" ] && { echo "$d/data/heartbeat"; return; }
+  done
+  echo /root/kervax/data/heartbeat
+}
+HB="${KERVAX_HEARTBEAT:-$(hb_path)}"
 STATE="${KERVAX_WD_STATE:-/lib65/kervax/watchdog.state}"
 MAX_AGE="${KERVAX_HB_MAX_AGE:-600}"                       # seconds: an older heartbeat raises an alarm
 STRIKES="${KERVAX_WD_STRIKES:-2}"                        # consecutive failing checks before alarming
@@ -65,7 +79,20 @@ send() {
       --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
   fi
   [ -n "$hook" ] && curl -q -g -s --max-time 15 --proto =http,https -H 'Content-Type: application/json' \
-    --data "{\"text\": \"$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g')\"}" --url "$hook" >/dev/null 2>&1
+    --data "$(json_text "$msg")" --url "$hook" >/dev/null 2>&1
+}
+
+# {"text": <msg>} for the webhook. The panel name comes from the heartbeat and may carry control
+# characters: escaping only \ and " left them raw and broke the JSON. python3 escapes everything,
+# without it control characters are dropped.
+json_text() {
+  local body=""
+  if command -v python3 >/dev/null 2>&1; then
+    body=$(printf '%s' "$1" | python3 -I -c 'import json, sys
+sys.stdout.write(json.dumps({"text": sys.stdin.buffer.read().decode("utf-8", "replace")}))' 2>/dev/null)
+  fi
+  [ -n "$body" ] || body="{\"text\": \"$(printf '%s' "$1" | tr -d '[:cntrl:]' | sed 's/\\/\\\\/g; s/"/\\"/g')\"}"
+  printf '%s' "$body"
 }
 
 problem=""
@@ -119,3 +146,11 @@ else
   fi
 fi
 printf '%s\n%s\n' "$alerted" "$strikes" > "$STATE"
+
+# No heartbeat - no channel either (token, chat and webhook come from it): such a watchdog alarms
+# nobody, and a wrong path kept it silent for good. Say it where root will see it.
+if [ "$hb_ok" -eq 0 ]; then
+  echo "no heartbeat at $HB: nothing to watch and no channel to alert (KERVAX_HEARTBEAT=<path>)" >&2
+  logger -t kervax-watchdog -p daemon.err "no heartbeat at $HB: nothing to watch and no channel to alert" 2>/dev/null || true
+  exit 1
+fi
