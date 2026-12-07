@@ -233,7 +233,7 @@ export function LocationsModal({ onClose, onUnauthorized, onOpenCheck }: Props) 
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Локации')}</h3>
           <span className="muted small lc-sub">{t('Откуда панель проверяет сайты и порты нод')}</span>

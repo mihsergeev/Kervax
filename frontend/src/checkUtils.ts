@@ -59,3 +59,7 @@ export const MON_ALERT_KINDS: { k: string; label: string }[] = [
   { k: 'locpart', label: 'Частичная доступность (локации)' },
   { k: 'tamper', label: 'Признаки взлома' },
 ]
+
+// Число полем массовой правки: только цифры. Иначе Number('60s') = NaN уходил в JSON как null, и
+// панель пыталась записать пустое значение во все мониторы (500 вместо понятного отказа)
+export const badNum = (s: string): boolean => !/^\d+$/.test(s.trim())

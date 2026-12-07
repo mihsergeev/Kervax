@@ -441,7 +441,7 @@ export function VulnsModal({ onClose, onUnauthorized, onOpen }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Уязвимости')}</h3>
           <button className="ghost" onClick={onClose}>

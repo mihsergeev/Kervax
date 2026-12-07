@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, getInventory, type InvServer } from './api'
 import { useI18n } from './i18n'
+import { activateHomeRow } from './homeKeyboard'
 import {
   byGroup,
   countBy,
@@ -434,7 +435,8 @@ export function Inventory({ brand, onOpen, onUnauthorized }: Props) {
                 const shut = closed.has(g)
                 return (
                   <Fragment key={g}>
-                    <tr className="inv-gh" onClick={() => toggleClosed(g)}>
+                    <tr className="inv-gh" onClick={() => toggleClosed(g)} tabIndex={0} aria-expanded={!shut}
+                      onKeyDown={(e) => activateHomeRow(e, () => toggleClosed(g))}>
                       <td className="inv-cb">
                         <GroupBox on={on.length} n={items.length} onChange={() => toggleOff(items.map((s) => s.id))} />
                       </td>

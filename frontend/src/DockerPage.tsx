@@ -798,7 +798,7 @@ function ContainerRow({
       </div>
       <div className="docker-actions">
         {onLogs ? (
-          <button className="ghost icon-btn" onClick={onLogs} title={t('Логи')}>
+          <button className="ghost icon-btn" onClick={onLogs} title={t('Логи')} aria-label={t('Логи')}>
             📄
           </button>
         ) : (
@@ -807,15 +807,15 @@ function ContainerRow({
         {canAct &&
           (running ? (
             <>
-              <button className="ghost icon-btn" disabled={!!busy} onClick={() => act('restart')} title={t('Перезапустить')}>
+              <button className="ghost icon-btn" disabled={!!busy} onClick={() => act('restart')} title={t('Перезапустить')} aria-label={t('Перезапустить')}>
                 {busy === 'restart' ? '…' : '⟳'}
               </button>
-              <button className="ghost icon-btn" disabled={!!busy} onClick={() => act('stop')} title={t('Остановить')}>
+              <button className="ghost icon-btn" disabled={!!busy} onClick={() => act('stop')} title={t('Остановить')} aria-label={t('Остановить')}>
                 {busy === 'stop' ? '…' : '⏹'}
               </button>
             </>
           ) : (
-            <button className="ghost icon-btn" disabled={!!busy} onClick={() => act('start')} title={t('Запустить')}>
+            <button className="ghost icon-btn" disabled={!!busy} onClick={() => act('start')} title={t('Запустить')} aria-label={t('Запустить')}>
               {busy === 'start' ? '…' : '▶'}
             </button>
           ))}
@@ -1196,7 +1196,7 @@ function DockerHostModal({
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>

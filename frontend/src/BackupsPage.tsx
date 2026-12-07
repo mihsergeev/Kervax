@@ -464,10 +464,10 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
           <div className="backup-manage-row">
             <label className="backup-manage-label">{t('Что бэкапить')}</label>
             <div className="win-switch">
-              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { setMode('exclude'); setPaths((b.excludes || []).join('\n')) }}>
+              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'exclude') { setMode('exclude'); setPaths((b.excludes || []).join('\n')) } }}>
                 {t('Всё, кроме (exclude)')}
               </button>
-              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { setMode('include'); setPaths((b.includes || []).join('\n')) }}>
+              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'include') { setMode('include'); setPaths((b.includes || []).join('\n')) } }}>
                 {t('Только (include)')}
               </button>
             </div>
@@ -772,7 +772,10 @@ function BackupHttp({ server: s, canManage, onChanged }: {
   const [job, setJob] = useState<BackupSetupJob | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const alive = useRef(true)
-  useEffect(() => () => { alive.current = false }, [])
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
   const tg = s.backup_target
   if (!tg) return null
   // перешел на https: панель ставит новый адрес сразу по ответу helper'а, плашка уходит вместе с
@@ -846,7 +849,10 @@ function BsrvHttps({ server: bs, clients, canAct, onChanged }: {
   const rows = [...clients, ...sent.filter((x) => !clients.some((c) => c.id === x.id))]
   const [err, setErr] = useState<string | null>(null)
   const alive = useRef(true)
-  useEffect(() => () => { alive.current = false }, [])
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
   const running = Object.values(jobs).some((j) => j.status === 'running')
   const ready = clients.filter((c) => !(c.backup_https?.blockers ?? []).length)
   const flip = (id: number) => setSel((prev) => {
@@ -1154,7 +1160,7 @@ function BackupModal({
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -1164,7 +1170,7 @@ function BackupModal({
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>
@@ -2422,7 +2428,10 @@ function EnableTls({ server: s, onChanged }: { server: Server; onChanged: () => 
   const [msg, setMsg] = useState<string | null>(null)
   const [done, setDone] = useState(false)
   const alive = useRef(true)
-  useEffect(() => () => { alive.current = false }, [])
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
   if (done) {
     return <span className="t-up small">✓ {t('HTTPS включён — бейдж обновится через минуту')}</span>
   }
@@ -2705,7 +2714,7 @@ function BackupServerModal({ server: s, info, servers, canAct, initialSec, onCha
 
   return createPortal(
     <div className="modal-backdrop" inert={underlay}>
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -2715,7 +2724,7 @@ function BackupServerModal({ server: s, info, servers, canAct, initialSec, onCha
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>
@@ -3205,7 +3214,7 @@ function NodeCoverageModal({ server: s, canManage, initialSec, onChanged, onClos
   )
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -3216,7 +3225,7 @@ function NodeCoverageModal({ server: s, canManage, initialSec, onChanged, onClos
             {s.backup_not_required && <span className="type-chip">{t('бэкап не требуется')}</span>}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>
@@ -3665,11 +3674,18 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const alive = useRef(true)
-  useEffect(() => () => { alive.current = false }, [])
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
 
+  // повторное нажатие на выбранный режим ничего не трогает, смена режима берет пути ноды для него
+  // (если они есть): раньше любое нажатие молча заменяло свои пути стандартными
   const switchMode = (m: 'exclude' | 'include') => {
+    if (m === mode) return
     setMode(m)
-    setPaths(m === 'exclude' ? DEFAULT_EXCLUDES.join('\n') : '')
+    const own = curPaths ? (m === 'include' ? curPaths.includes : curPaths.excludes) ?? [] : null
+    setPaths((own ?? (m === 'exclude' ? DEFAULT_EXCLUDES : [])).join('\n'))
   }
 
   const run = async () => {
@@ -3719,7 +3735,7 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3>{t('Настроить бэкап')}: {s.name}</h3>
           <button className="ghost" onClick={onClose}>{t('Закрыть')}</button>

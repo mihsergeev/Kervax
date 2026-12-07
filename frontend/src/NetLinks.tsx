@@ -16,7 +16,8 @@ import {
 import { useAuth } from './auth'
 import { MultiLineChart } from './charts/MultiLineChart'
 import { useI18n } from './i18n'
-import { byteUnits } from './units'
+import { toastError } from './toast'
+import { byteUnits, trafficLimitOk } from './units'
 
 // Связь с другими серверами (агент 2.31, app/netlinks.py): раз в 30 секунд агент трижды
 // пробует открыть TCP-соединение с адресом и меряет время рукопожатия. И трафик за месяц по
@@ -302,8 +303,9 @@ export function LinksCard({ server: s }: { server: Server }) {
       await deleteLink(s.id, id)
       if (open === id) setOpen(null)
       load()
-    } catch {
-      /* кнопка остается, можно повторить */
+    } catch (e) {
+      // кнопка остается, можно повторить; причина отказа - всплывающей ошибкой
+      toastError(e)
     }
   }
   return (
@@ -354,7 +356,7 @@ export function LinksCard({ server: s }: { server: Server }) {
                   {!isViewer && (
                     <button
                       className="lk-del"
-                      title={t('Убрать')}
+                      title={t('Убрать')} aria-label={t('Убрать')}
                       onClick={(e) => {
                         e.stopPropagation()
                         remove(l.id, l.name)
@@ -483,6 +485,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
   const [count, setCount] = useState<'out' | 'both'>('out')
   const [cycle, setCycle] = useState('1')
   const [err, setErr] = useState('')
+  const [saving, setSaving] = useState(false)
   const load = useCallback(() => {
     getTraffic(s.id).then(setData).catch(() => {})
   }, [s.id])
@@ -505,9 +508,18 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
     setEdit(true)
   }
   const save = async () => {
-    const v = parseFloat(limit.replace(',', '.')) || 0
+    if (saving) return
+    // пусто - без лимита; иначе только число: "abc" молча снимал лимит, "1 000" давал 1
+    const raw = limit.trim()
+    if (!trafficLimitOk(raw)) {
+      setErr(t('Лимит - число, например 20 или 1,5'))
+      return
+    }
+    const v = raw ? parseFloat(raw.replace(',', '.')) : 0
     const gb = Math.round(unit === 'tb' ? v * 1000 : v)
     const cd = Math.min(Math.max(parseInt(cycle, 10) || 1, 1), 28)
+    setSaving(true)
+    setErr('')
     try {
       await updateServer(s.id, { traffic_limit_gb: gb, traffic_count: count, traffic_cycle_day: cd })
       setEdit(false)
@@ -515,6 +527,8 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
       onChanged()
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : t('не вышло'))
+    } finally {
+      setSaving(false)
     }
   }
   const pct = sum && sum.limit ? (sum.used / sum.limit) * 100 : 0
@@ -566,10 +580,10 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
             />{' '}
             {t('числа')}
           </label>
-          <button className="small" onClick={save}>
+          <button className="small" disabled={saving} onClick={save}>
             {t('Сохранить')}
           </button>
-          <button className="ghost small" onClick={() => setEdit(false)}>
+          <button className="ghost small" disabled={saving} onClick={() => setEdit(false)}>
             {t('Отмена')}
           </button>
           <div className="muted">{t('Пустой или 0 - без лимита: только данные, без алертов.')}</div>

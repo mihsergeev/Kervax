@@ -309,7 +309,7 @@ export function MirrorModal({ server: s, servers, canAct, onChanged, onClose }: 
             <span className="type-chip">{t('резервный')}</span>
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>✕</button>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>✕</button>
           </div>
         </div>
         <div className="srv-main mirror-main">

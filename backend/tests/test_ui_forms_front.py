@@ -1,0 +1,234 @@
+"""Аудит интерфейса: формы, опрос и доступность.
+
+- массовая правка мониторов не шлет нечисловое значение (NaN уходил в JSON как null, и панель
+  пыталась записать пустое значение во все мониторы), лимит трафика не снимается мусором в поле;
+- поля и окна не теряют ввод молча: описание проблемы, недописанная заметка, свои пути бэкапа,
+  уменьшение срока хранения спрашивают;
+- не админ не получает 403 за свой каталог дампов после нажатия, "проверять изнутри" не молчит,
+  когда панель пропустила мониторы;
+- опрос списка мониторов, карточки монитора, окна установки агента, проб доменов и окон
+  обслуживания идет через poll.ts: без наложения, со сроком, старый ответ не ложится поверх нового;
+- кнопки-символы подписаны для скринридера, окна размечены как диалоги, раскрывашки и чипы
+  доступны с клавиатуры.
+
+Логику полей проверяет frontend/tests/formGuards.check.ts (rolldown из node_modules фронта),
+разводку по окнам - чтение исходников."""
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+FRONT = Path(__file__).resolve().parents[2] / "frontend"
+SRC = FRONT / "src"
+CLI = FRONT / "node_modules" / "rolldown" / "bin" / "cli.mjs"
+
+
+@pytest.fixture(scope="module")
+def result(tmp_path_factory):
+    node = shutil.which("node")
+    if not node or not CLI.exists():
+        pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
+    out = tmp_path_factory.mktemp("ui-forms") / "check.mjs"
+    subprocess.run(
+        [node, str(CLI), "tests/formGuards.check.ts", "--format", "esm", "--platform", "node",
+         "--banner", "globalThis.localStorage={getItem(){return null},setItem(){},removeItem(){}};",
+         "-o", str(out)],
+        cwd=FRONT, check=True, capture_output=True,
+    )
+    run = subprocess.run([node, str(out)], cwd=FRONT, check=True, capture_output=True, text=True)
+    return json.loads(run.stdout)
+
+
+def src(name: str) -> str:
+    return (SRC / name).read_text(encoding="utf-8")
+
+
+def components(name: str) -> dict[str, str]:
+    """Тела функций и классов верхнего уровня файла по именам."""
+    text = src(name)
+    heads = list(re.finditer(r"^(?:export )?(?:async )?(?:function|class) (\w+)", text, re.M))
+    return {m.group(1): text[m.start(): heads[i + 1].start() if i + 1 < len(heads) else len(text)] for i, m in enumerate(heads)}
+
+
+# --- поля
+
+
+def test_bulk_edit_sends_only_whole_numbers(result):
+    bad = result["bulk"]
+    # объект JS: ключи-числа идут первыми, порядок не важен
+    assert sorted(v for v, b in bad.items() if not b) == sorted(["60", " 120 ", "0"])
+    body = components("BulkModal.tsx")["BulkModal"]
+    assert "disabled={!anyOn || busy || bad.length > 0}" in body
+    assert "Number(val[f.key].trim())" in body
+
+
+def test_traffic_limit_rejects_garbage(result):
+    ok = result["traffic"]
+    assert sorted(v for v, b in ok.items() if b) == sorted(["", "  ", "20", "1,5", "1.5", " 7 "])
+    body = components("NetLinks.tsx")["TrafficCard"]
+    assert "if (!trafficLimitOk(raw))" in body
+    assert "parseFloat(limit.replace(',', '.')) || 0" not in body
+    # двойной клик не шлет два запроса
+    assert "if (saving) return" in body and 'disabled={saving} onClick={save}' in body
+
+
+# --- ввод не пропадает молча
+
+
+def test_problem_report_asks_before_close():
+    body = components("ProblemModal.tsx")["ProblemModal"]
+    assert "useEscape(close)" in body
+    assert "window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))" in body
+    assert "onClick={onClose}" not in body
+
+
+def test_note_draft_holds_escape():
+    body = components("NoteBar.tsx")["NoteBar"]
+    assert "useEscapeHold(editing && draft.trim() !== text" in body
+
+
+def test_backup_mode_switch_keeps_own_paths():
+    setup = components("BackupsPage.tsx")["BackupSetupModal"]
+    assert "if (m === mode) return" in setup
+    assert "curPaths.includes : curPaths.excludes" in setup
+    # карточка: нажатие на уже выбранный режим не перезаписывает правку
+    assert "if (mode !== 'exclude') { setMode('exclude')" in src("BackupsPage.tsx")
+    assert "if (mode !== 'include') { setMode('include')" in src("BackupsPage.tsx")
+
+
+def test_alive_ref_survives_strict_mode():
+    text = src("BackupsPage.tsx")
+    assert "useEffect(() => () => { alive.current = false }, [])" not in text
+    assert text.count("alive.current = true\n    return () => { alive.current = false }") == 4
+
+
+def test_retention_shrink_asks():
+    text = src("RetentionModal.tsx")
+    assert "want[id] < (group(id)?.days ?? 0)" in text
+    assert "Срок хранения уменьшается" in text
+
+
+# --- права
+
+
+def test_dump_dir_outside_backup_only_for_admin():
+    text = src("CoverageAudit.tsx")
+    assert text.count("admin={isAdmin}") == 2
+    body = components("CoverageAudit.tsx")["DumpConfig"]
+    assert "!admin && !dumpDirDefault(" in body
+    assert "disabled={busy || !dirOk || dirDenied}" in body
+    # то же правило, что dump_dir_default в backend/app/schemas.py
+    assert "p === '/backup' || p.startsWith('/backup/')" in components("CoverageAudit.tsx")["dumpDirDefault"]
+
+
+def test_local_probe_apply_reports_skipped():
+    body = components("HomePage.tsx")["LocalProbeHint"]
+    assert "if (r.updated < ids.length)" in body
+    assert "} catch (e) {" in body
+
+
+def test_action_errors_are_shown():
+    assert "liftMute(s, i).then(load).catch(toastError)" in src("HomePage.tsx")
+    assert "await liftMute(s, i).catch(toastError)" in src("HomePage.tsx")
+    assert "toastError(e)" in components("NetLinks.tsx")["LinksCard"]
+    assert re.search(r"rotatePushToken\(check\.id\)[\s\S]{0,200}catch \(e\) \{[\s\S]{0,120}toastError\(e\)", src("CheckDetail.tsx"))
+
+
+# --- опрос
+
+
+def test_checks_list_polls_through_shared_hook():
+    text = src("ChecksPage.tsx")
+    assert re.search(r"usePoll\(\s*checksOverview,", text)
+    assert "loadingRef" not in text and "setInterval" not in text
+
+
+def test_check_card_polls_one_request_at_a_time():
+    body = components("CheckDetail.tsx")["CheckDetail"]
+    assert "window.setInterval(run, 12000)" not in body
+    for call in ("checkUptime(check.id, signal)", "listIncidents(50, check.id, signal)", "checkLocations(check.id, signal)"):
+        assert f"pollCurrent((signal) => {call}" in body or f"(signal) => {call}" in body, call
+
+
+def test_install_and_probe_waits_use_ticker():
+    assert "startTicker(poll, 4000, browserEnv())" in components("ServersPage.tsx")["InstallModal"]
+    assert "window.setInterval(poll, 4000)" not in src("ServersPage.tsx")
+    adopt = components("AdoptSitesModal.tsx")["AdoptSitesModal"]
+    assert ".catch(() => {}), 2000, browserEnv())" in adopt
+    assert "window.setInterval(() => {\n      domainProbes()" not in adopt
+
+
+def test_maint_store_reload_is_not_dropped():
+    text = src("maintStore.ts")
+    assert "inflight" not in text
+    assert "latest(\n  listMaint," in text
+    assert "if (!force && (reader.busy() ||" in text
+
+
+def test_relay_address_is_tracked_before_reply():
+    text = src("InstallPath.tsx")
+    sent = text.index("if (body.mode === 'relay') viaRelay.current = true")
+    assert sent < text.index("const res = await installVia(server.id, body)")
+
+
+# --- доступность
+
+SYM = re.compile(r"^[^\w\s<>{}()]{1,3}$")
+
+
+def _buttons(text: str):
+    for m in re.finditer(r"<button\b", text):
+        depth, i = 0, m.end()
+        while i < len(text):
+            c = text[i]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            elif c == ">" and depth == 0:
+                break
+            i += 1
+        tag = text[m.start(): i + 1]
+        if tag.endswith("/>"):
+            continue
+        body = text[i + 1: text.find("</button>", i)].strip()
+        yield text.count("\n", 0, m.start()) + 1, tag, body
+
+
+def test_symbol_buttons_have_accessible_name():
+    missing = []
+    for path in sorted(SRC.glob("*.tsx")):
+        for line, tag, body in _buttons(path.read_text(encoding="utf-8")):
+            alt = re.fullmatch(r"\{[^{}]*\?\s*'([^']*)'\s*:\s*'([^']*)'\s*\}", body)
+            syms = [alt.group(1), alt.group(2)] if alt else [body]
+            if all(SYM.match(x) for x in syms) and "aria-label" not in tag:
+                missing.append(f"{path.name}:{line} {body}")
+    assert missing == []
+
+
+def test_backdrop_windows_are_dialogs():
+    missing = []
+    for path in sorted(SRC.glob("*.tsx")):
+        text = path.read_text(encoding="utf-8")
+        for m in re.finditer(r'<div className=(?:"modal-backdrop[^"]*"|\{`modal-backdrop[^`]*`\})[^>]*>\s*\n\s*(<div\b[^>]*?)/?>', text):
+            if "className=" in m.group(1) and 'role="dialog"' not in m.group(1):
+                missing.append(f"{path.name}:{text.count(chr(10), 0, m.start()) + 1}")
+    assert missing == []
+
+
+@pytest.mark.parametrize(("name", "code"), [
+    ("RoleChips.tsx", "activateHomeRow(e, onClick)"),
+    ("Gre.tsx", "activateHomeRow(e, onClick)"),
+    ("Inventory.tsx", "activateHomeRow(e, () => toggleClosed(g))"),
+    ("ChecksPage.tsx", "activateHomeRow(ev, () => setPick(true))"),
+])
+def test_clickable_chips_work_from_keyboard(name, code):
+    assert code in src(name)
+
+
+def test_query_text_toggles_from_keyboard():
+    assert src("ServicesPage.tsx").count("'aria-expanded': open === i, onKeyDown") == 3

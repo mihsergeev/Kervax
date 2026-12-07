@@ -2,6 +2,8 @@ import type { GreView, Server } from './api'
 import { NetTile, type Tone } from './NetLinks'
 import { useI18n } from './i18n'
 import { sinceShort } from './serverUtils'
+import type { KeyboardEvent } from 'react'
+import { activateHomeRow } from './homeKeyboard'
 
 // GRE до панели (backend app/gre.py) в карточке сервера: пометка у адреса в шапке и в списке и
 // карточка в разделе "Сеть". Пометка не алерт: только видно, ходит ли агент туннелем сейчас, а если
@@ -118,6 +120,7 @@ export function GreChip({ s, compact, onClick }: { s: Server; compact?: boolean;
       className={`role-chip gre-chip gre-${m.tone}${onClick ? ' clickable' : ''}`}
       title={tip}
       onClick={onClick && ((e) => { e.stopPropagation(); onClick() })}
+      {...(onClick && { role: 'button', tabIndex: 0, onKeyDown: (e: KeyboardEvent<HTMLElement>) => activateHomeRow(e, onClick) })}
     >
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
         {/* вход в туннель */}

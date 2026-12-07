@@ -125,6 +125,10 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
     setWant((w) => ({ ...w, [id]: Math.max(1, Math.min(3650, Math.round(d) || 1)) }))
   }
   async function save() {
+    // меньший срок необратимо удаляет историю: случайно стертое поле превращалось в "1 день"
+    const cut = (['srv', 'chk'] as Gid[]).filter((id) => want[id] < (group(id)?.days ?? 0)).map((id) => want[id])
+    if (cut.length && !window.confirm(t('Срок хранения уменьшается: записи старше {d} дн. удалятся при ближайшей чистке и не вернутся. Сохранить?', { d: Math.min(...cut) })))
+      return
     setBusy(true)
     setErr(null)
     setMsg(null)
@@ -242,7 +246,7 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
   const g = sec === 'srv' || sec === 'chk' ? group(sec) : undefined
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Хранение данных')}</h3>
           {ov && (

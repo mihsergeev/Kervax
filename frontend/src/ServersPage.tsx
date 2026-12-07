@@ -1300,7 +1300,7 @@ function OomMute({ server: s, culprit, onChanged }: { server: Server; culprit: s
         <span key={a.key} className="snooze-active-chip snooze-perm">
           🔇 {label(a.key)}: {a.until ? t('не алертит {t}', { t: t('до {t}', { t: fmt(a.until) }) }) : t('не алертит, постоянно')}
           {!isViewer && (
-            <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(a.key, 0)}>
+            <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(a.key, 0)}>
               ✕
             </button>
           )}
@@ -1661,7 +1661,7 @@ function WebErrorList({
                 <span className="snooze-active-chip snooze-perm">
                   🔇 {perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(until!) }) })}
                   {!isViewer && (
-                    <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(kind, 0)}>
+                    <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(kind, 0)}>
                       ✕
                     </button>
                   )}
@@ -5092,7 +5092,7 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
                   <span className="snooze-active-chip snooze-perm">
                     🔇 {perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(until!) }) })}
                     {!isViewer && (
-                      <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(kinds, 0)}>
+                      <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(kinds, 0)}>
                         ✕
                       </button>
                     )}
@@ -6080,7 +6080,7 @@ export function EnrollModal({
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3>{t('Добавить сервер')}</h3>
           <button className="ghost" onClick={onClose}>
@@ -6263,9 +6263,11 @@ export function InstallModal({
   useEffect(() => {
     if (connected) return
     let active = true
-    const poll = async () => {
+    // через общий таймер (poll.ts): медленный /api/servers не копит запросы раз в 4 с, зависший
+    // обрывается по сроку, в фоновой вкладке не опрашиваем, вернулись - сразу проверка
+    const poll = async (signal: AbortSignal) => {
       try {
-        const [list, now] = await Promise.all([listServers(), installStatus(enroll.server.id)])
+        const [list, now] = await Promise.all([listServers(signal), installStatus(enroll.server.id, signal)])
         if (!active) return
         setSt(now)
         const s = list.find((x) => x.id === enroll.server.id)
@@ -6276,11 +6278,10 @@ export function InstallModal({
         /* транзиентные сбои поллинга не мешают ожиданию */
       }
     }
-    void poll()
-    const id = window.setInterval(poll, 4000)
+    const stop = startTicker(poll, 4000, browserEnv())
     return () => {
       active = false
-      window.clearInterval(id)
+      stop()
     }
   }, [enroll.server.id, enroll.server.last_seen, connected, windows])
   // GRE, включенный кнопкой в этом окне, не остается включенным молча: закрыли окно, а агент так и
@@ -6320,7 +6321,7 @@ export function InstallModal({
   }
   return (
     <div className="modal-backdrop">
-      <div className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{title ?? t('Сервер создан')}</h3>
           <span className="ic-name mono">{enroll.server.name}</span>
@@ -6626,7 +6627,7 @@ function SnoozeBar({
           {mutes.map((k) => (
             <span key={'m' + k} className="snooze-active-chip snooze-perm">
               🔇 {t(labelOf(k))} · {muteAutoNote(k, t) ?? t('постоянно')}{liveOf(k, null)}
-              <button className="chip-x" disabled={busy} title={t('Снять')}
+              <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')}
                 onClick={() => onUnmute(k)}>
                 ✕
               </button>
@@ -6638,7 +6639,7 @@ function SnoozeBar({
               <button
                 className="chip-x"
                 disabled={busy}
-                title={t('Снять')}
+                title={t('Снять')} aria-label={t('Снять')}
                 onClick={() => onSnooze(null, 0)}
               >
                 ✕
@@ -6651,7 +6652,7 @@ function SnoozeBar({
               <button
                 className="chip-x"
                 disabled={busy}
-                title={t('Снять')}
+                title={t('Снять')} aria-label={t('Снять')}
                 onClick={() => onSnooze(k, 0)}
               >
                 ✕
@@ -6784,14 +6785,14 @@ function ServerChartModal({
 
   return (
     <div className="modal-backdrop chart-full-backdrop">
-      <div className="card chart-full">
+      <div role="dialog" aria-modal="true" className="card chart-full">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${server.online ? 'sdot-up' : 'sdot-down'}`} />
             <h3>{server.name}</h3>
             <span className="chart-full-metric">{mc.title}</span>
           </div>
-          <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+          <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
             ✕
           </button>
         </div>
@@ -7356,7 +7357,7 @@ function ServerDetail({
   return (
     <>
     <div className="modal-backdrop">
-      <div className="card detail detail-server">
+      <div role="dialog" aria-modal="true" className="card detail detail-server">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -7385,7 +7386,7 @@ function ServerDetail({
             {s.note && (
               <button
                 className="srv-head-chip srv-head-note"
-                title={s.note}
+                title={s.note} aria-label={s.note}
                 onClick={isViewer ? undefined : () => startEdit()}
               >
                 📝
@@ -7393,15 +7394,15 @@ function ServerDetail({
             )}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={() => setHistOpen(true)} title={t('История алертов')}>
+            <button className="ghost icon-btn" onClick={() => setHistOpen(true)} title={t('История алертов')} aria-label={t('История алертов')}>
               🔔
             </button>
             {!isViewer && (
-              <button className="ghost icon-btn" onClick={() => startEdit()} title={t('Изменить')}>
+              <button className="ghost icon-btn" onClick={() => startEdit()} title={t('Изменить')} aria-label={t('Изменить')}>
                 ✎
               </button>
             )}
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>

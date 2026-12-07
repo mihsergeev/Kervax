@@ -177,7 +177,7 @@ export function AccountModal({ onClose, onUnauthorized }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Моя учетка')}</h3>
           {user && <span className="muted small">{user.username}</span>}

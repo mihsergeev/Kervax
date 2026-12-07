@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useI18n } from './i18n'
+import { useEscapeHold } from './useEscape'
 
 // Заметка в карточке сервера или монитора: что известно и кто в курсе ("диск под замену,
 // тикет у хостера"). Ее же видно в списке, в "Что сломано" и строкой в алертах.
@@ -22,6 +23,11 @@ export function NoteBar({
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const text = (note || '').trim()
+  // недописанная заметка (до 2000 символов) не пропадает по Esc вместе с окном: Esc сначала
+  // спрашивает про нее, окно закрывает следующий
+  useEscapeHold(editing && draft.trim() !== text, () => {
+    if (!busy && window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) setEditing(false)
+  })
 
   const save = async (value: string) => {
     setBusy(true)
@@ -94,7 +100,7 @@ export function NoteBar({
       {canEdit && (
         <button
           className="ghost icon-btn"
-          title={t('Изменить заметку')}
+          title={t('Изменить заметку')} aria-label={t('Изменить заметку')}
           onClick={() => {
             setDraft(text)
             setEditing(true)

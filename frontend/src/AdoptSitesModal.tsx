@@ -12,6 +12,7 @@ import {
   type ProbeStatus,
 } from './api'
 import { useI18n } from './i18n'
+import { browserEnv, startTicker } from './poll'
 import { useEscape } from './useEscape'
 import { adoptable } from './domainDiscovery'
 
@@ -449,12 +450,15 @@ export function AdoptSitesModal({
   const pendingAny = newDomains.some((d) => probes[d] && waiting(probes[d]))
   useEffect(() => {
     if (!pendingAny) return
-    const id = window.setInterval(() => {
-      domainProbes()
-        .then((r) => merge(r.items))
-        .catch(() => {})
-    }, 2000)
-    return () => window.clearInterval(id)
+    // один запрос за раз и со сроком (poll.ts): лежащая панель или зависшая проба не копят запросы
+    let alive = true
+    const stop = startTicker((signal) => domainProbes(signal)
+      .then((r) => { if (alive) merge(r.items) })
+      .catch(() => {}), 2000, browserEnv())
+    return () => {
+      alive = false
+      stop()
+    }
   }, [pendingAny])
 
   const modeOf = (domain: string): Mode => {
@@ -742,7 +746,7 @@ export function AdoptSitesModal({
                                   r.checkId > 0 && onOpenCheck ? (
                                     <button
                                       className="adopt-mark up"
-                                      title={t('Уже в мониторинге — открыть монитор')}
+                                      title={t('Уже в мониторинге — открыть монитор')} aria-label={t('Уже в мониторинге — открыть монитор')}
                                       onClick={() => onOpenCheck(r.checkId)}
                                     >
                                       ✓
@@ -776,7 +780,7 @@ export function AdoptSitesModal({
                                 {r.status === 'new' && (
                                   <button
                                     className="adopt-skip"
-                                    title={t('Мониторить не нужно — убрать из предложений')}
+                                    title={t('Мониторить не нужно — убрать из предложений')} aria-label={t('Мониторить не нужно — убрать из предложений')}
                                     onClick={() => mark([r.domain], true)}
                                   >
                                     ✕
@@ -785,7 +789,7 @@ export function AdoptSitesModal({
                                 {r.status === 'skipped' && (
                                   <button
                                     className="adopt-skip back"
-                                    title={t('Вернуть в предложения')}
+                                    title={t('Вернуть в предложения')} aria-label={t('Вернуть в предложения')}
                                     onClick={() => mark([r.domain], false)}
                                   >
                                     ↺

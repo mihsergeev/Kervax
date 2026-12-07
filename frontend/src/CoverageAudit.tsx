@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { backupCommand, backupCommandStatus, updateServer, type BackupAudit, type BackupCommand, type DumpStat, type Server, backupAuditMute } from './api'
 import { CommandProgress, nextPhase, type CmdProgressState } from './CommandProgress'
 import { dumpFailText, helperText } from './helperText'
+import { useAuth } from './auth'
 import { useI18n } from './i18n'
 import { EngineIcon } from './engineIcon'
 import { NetTile } from './NetLinks'
@@ -90,6 +91,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
   bare?: boolean // без своего заголовка: он уже в шапке раздела окна
 }) {
   const { t } = useI18n()
+  const { isAdmin } = useAuth()
   const [busy, setBusy] = useState(false)
   const [dumpBusy, setDumpBusy] = useState<string | null>(null)
   // Ход команды дампа — в карточке той базы, которую включают или выключают. Ключ
@@ -150,7 +152,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
   // кнопка «не нужно» на карточке: точечная замена общей галочке — глушит ОДНУ находку
   const muteBtn = (x: { key?: string }) => (canManage && x.key ? (
     <button className="ghost icon-btn coverage-mute" disabled={muteBusy !== null}
-      title={t('Не бэкапить это — убрать из проблем')}
+      title={t('Не бэкапить это — убрать из проблем')} aria-label={t('Не бэкапить это — убрать из проблем')}
       onClick={() => muteFinding(x.key!, true)}>
       {muteBusy === x.key ? '…' : '🔕'}
     </button>
@@ -271,7 +273,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
         {o.msg && (o.progress.phase === 'done' || o.progress.phase === 'error') && (
           <div className={`small coverage-op-msg ${o.msg.ok ? 't-up' : 'form-error'}`}>
             {o.msg.ok ? '✓ ' : '✗ '}{o.msg.text}
-            <button className="ghost icon-btn coverage-op-x" title={t('Закрыть')} onClick={() => setOp(null)}>✕</button>
+            <button className="ghost icon-btn coverage-op-x" title={t('Закрыть')} aria-label={t('Закрыть')} onClick={() => setOp(null)}>✕</button>
           </div>
         )}
       </div>
@@ -347,11 +349,11 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
           {side !== 'paused' && d && canManage && (
             <>
               <button className="ghost icon-btn cov-ib" disabled={busyAny}
-                title={t('Настройки дампа: каталог, сколько хранить, порог свободного места')}
+                title={t('Настройки дампа: каталог, сколько хранить, порог свободного места')} aria-label={t('Настройки дампа: каталог, сколько хранить, порог свободного места')}
                 onClick={() => setCfgFor(cfgFor === cfgKey ? null : cfgKey)}>
                 ⚙
               </button>
-              <button className="ghost icon-btn cov-ib" disabled={busyAny} title={t('Выключить дамп')}
+              <button className="ghost icon-btn cov-ib" disabled={busyAny} title={t('Выключить дамп')} aria-label={t('Выключить дамп')}
                 onClick={() => dumpAction('dump_remove', d.engine, d.container || '')}>
                 ✕
               </button>
@@ -380,6 +382,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
               init={{ dir: '/backup', keep: 2, minfree: 10 }}
               suffix={`/${x.dump_engine}${x.container ? '/' + x.container : ''}`}
               busy={busyAny}
+              admin={isAdmin}
               onApply={(o) => dumpAction('dump_setup', x.dump_engine!, x.container || '', o)}
             />
           </div>
@@ -390,6 +393,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
               init={{ dir: d.dir || '/backup', keep: d.keep, minfree: d.min_free_pct ?? 10 }}
               suffix={`/${d.engine}${d.container ? '/' + d.container : ''}`}
               busy={busyAny}
+              admin={isAdmin}
               onApply={(o) => dumpAction('dump_setup', d.engine, d.container || '', o)}
             />
           </div>
@@ -625,13 +629,21 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
 
 // Форма настроек дампа: каталог, сколько хранить, порог свободного места. Значения те же,
 // что валидирует helper (keep 1..30, minfree 0..50) — но окончательная проверка на ноде.
-function DumpConfig({ init, suffix, busy, onApply }: {
+// Каталог дампов в /backup (или пусто): его задает любой, кто управляет бэкапом. Свой каталог -
+// root-действие на ноде, панель примет его только от админа (dump_dir_default в backend/app/schemas.py)
+function dumpDirDefault(v: string): boolean {
+  const p = '/' + v.split('/').filter((x) => x && x !== '.').join('/')
+  return !v || p === '/backup' || p.startsWith('/backup/')
+}
+
+function DumpConfig({ init, suffix, busy, admin, onApply }: {
   init: { dir: string; keep: number; minfree: number }
   // «/<движок>[/<контейнер>]» — хвост, который helper добавляет к присланной базе.
   // В поле показываем ПОЛНЫЙ путь (его и правят), а перед отправкой хвост срезаем:
   // пришли мы полный — helper приписал бы движок ещё раз (/backup/k8s → /backup/k8s/k8s)
   suffix: string
   busy: boolean
+  admin: boolean
   onApply: (o: { dump_dir: string; dump_keep: number; dump_minfree: number }) => void
 }) {
   const { t } = useI18n()
@@ -642,6 +654,9 @@ function DumpConfig({ init, suffix, busy, onApply }: {
   const [keep, setKeep] = useState(init.keep)
   const [minfree, setMinfree] = useState(init.minfree)
   const dirOk = /^\/[A-Za-z0-9._/-]*$/.test(dir) && !dir.includes('..') && dir !== '/'
+  const full = dir.endsWith(suffix) ? dir : dir.replace(/\/+$/, '') + suffix
+  // не админ со своим каталогом получил бы 403 после нажатия, а форма уже закрылась бы
+  const dirDenied = dirOk && !admin && !dumpDirDefault(full.slice(0, -suffix.length))
   return (
     <div className="dump-config">
       <div className="dump-cfg-title">{t('Настройки дампа')}</div>
@@ -652,6 +667,7 @@ function DumpConfig({ init, suffix, busy, onApply }: {
       </label>
       {!dirOk
         ? <div className="dump-cfg-hint warn">{t('Абсолютный путь, без «..» и не корень.')}</div>
+        : dirDenied ? <div className="dump-cfg-hint warn">{t('Каталог дампов не в /backup задает только администратор')}</div>
         : !dir.startsWith('/backup') && (
           <div className="dump-cfg-hint">
             {t('Не /backup? Панель добавит этот путь в список файлового бэкапа, иначе restic дампы не заберёт.')}
@@ -672,10 +688,9 @@ function DumpConfig({ init, suffix, busy, onApply }: {
           ? t('Дамп не запустится, если после него на разделе останется меньше {p}%. Вместо этого — алерт.', { p: minfree })
           : t('Защита от переполнения выключена: дамп снимается всегда.')}
       </div>
-      <button className="svc-act dump-cfg-apply" disabled={busy || !dirOk}
+      <button className="svc-act dump-cfg-apply" disabled={busy || !dirOk || dirDenied}
         onClick={() => {
           // хвост движка дописываем, если его стёрли: путь в поле = то, что реально будет
-          const full = dir.endsWith(suffix) ? dir : dir.replace(/\/+$/, '') + suffix
           setDir(full)
           onApply({ dump_dir: full.slice(0, -suffix.length) || '/', dump_keep: keep, dump_minfree: minfree })
         }}>

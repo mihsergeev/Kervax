@@ -468,7 +468,7 @@ function KubeMuteBar({
             <span key={c.ks.join()} className="snooze-active-chip">
               🔕 {t('не алертят: {what}', { what: c.label })} · {when(c.until)}
               {canAct && (
-                <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => run(c.ks, 0)}>
+                <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => run(c.ks, 0)}>
                   ✕
                 </button>
               )}
@@ -663,7 +663,7 @@ function WorkloadRow({
       <div className={`docker-c-status mono small ${workloadTone(w)}`}>{w.ready}/{w.desired}</div>
       <div className="docker-actions">
         {canAct && (
-          <button className="ghost icon-btn" disabled={busy} onClick={restart} title={t('Rollout restart')}>
+          <button className="ghost icon-btn" disabled={busy} onClick={restart} title={t('Rollout restart')} aria-label={t('Rollout restart')}>
             {busy ? '…' : '⟳'}
           </button>
         )}
@@ -771,14 +771,14 @@ function PodRow({
       <div className={`docker-c-status mono small ${podTone(p)}`}>{p.phase}</div>
       <div className="docker-actions">
         {onLogs ? (
-          <button className="ghost icon-btn" onClick={onLogs} title={t('Логи')}>
+          <button className="ghost icon-btn" onClick={onLogs} title={t('Логи')} aria-label={t('Логи')}>
             📄
           </button>
         ) : (
           <LockedLogs className="ghost icon-btn">📄</LockedLogs>
         )}
         {canAct && (
-          <button className="ghost icon-btn" disabled={busy} onClick={act} title={done ? t('Удалить под (очистить)') : t('Перезапустить под')}>
+          <button className="ghost icon-btn" disabled={busy} onClick={act} title={done ? t('Удалить под (очистить)') : t('Перезапустить под')} aria-label={done ? t('Удалить под (очистить)') : t('Перезапустить под')}>
             {busy ? '…' : done ? '🗑' : '⟳'}
           </button>
         )}
@@ -1174,11 +1174,11 @@ function KubeHostModal({
           </div>
           <div className="detail-head-actions">
             {canAct && (
-              <button className="ghost icon-btn" onClick={() => setMuteOpen((v) => !v)} title={t('Заглушить алерты подов и Job')}>
+              <button className="ghost icon-btn" onClick={() => setMuteOpen((v) => !v)} title={t('Заглушить алерты подов и Job')} aria-label={t('Заглушить алерты подов и Job')}>
                 🔕
               </button>
             )}
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>
@@ -1386,7 +1386,7 @@ function KubeHostModal({
                           {t('Лог последнего запуска')}
                         </button>
                       ) : (
-                        <button className="ghost icon-btn" onClick={open} title={t('Лог последнего запуска')}>
+                        <button className="ghost icon-btn" onClick={open} title={t('Лог последнего запуска')} aria-label={t('Лог последнего запуска')}>
                           📄
                         </button>
                       )

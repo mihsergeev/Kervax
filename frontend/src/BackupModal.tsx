@@ -261,7 +261,7 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
   const cur = SECS.find((s) => s.id === sec) ?? SECS[0]
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Бэкап')}</h3>
           {ov && (

@@ -575,7 +575,7 @@ export function ServerEditModal({
   const cur = SECS.find((x) => x.id === sec)!
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{form.name.trim() || t('Сервер')}</h3>
           <span className="muted small">{t('настройки')}</span>

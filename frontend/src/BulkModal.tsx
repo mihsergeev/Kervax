@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ApiError, bulkUpdateChecks, type CheckBulk } from './api'
+import { badNum } from './checkUtils'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
 
@@ -41,6 +42,7 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
   const [err, setErr] = useState<string | null>(null)
 
   const anyOn = FIELDS.some((f) => on[f.key])
+  const bad = FIELDS.filter((f) => on[f.key] && f.kind === 'num' && badNum(val[f.key])).map((f) => f.key)
   // отмеченные и еще не примененные поля не пропадают молча
   const close = () => {
     if (busy) return
@@ -60,7 +62,7 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
         if (f.kind === 'days') (fields[f.key] as number[]) = parseDays(val[f.key])
         else if (f.kind === 'bool') (fields[f.key] as boolean) = val[f.key] === 'on'
         else if (f.kind === 'text') (fields[f.key] as string) = val[f.key]
-        else (fields[f.key] as number) = Number(val[f.key])
+        else (fields[f.key] as number) = Number(val[f.key].trim())
       }
       const r = await bulkUpdateChecks(fields, ids)
       setMsg(t('Применено к {n} мониторам.', { n: r.updated }))
@@ -115,6 +117,9 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
               ) : (
                 <input
                   value={val[f.key]}
+                  inputMode={f.kind === 'num' ? 'numeric' : undefined}
+                  aria-invalid={bad.includes(f.key) || undefined}
+                  className={bad.includes(f.key) ? 'field-bad' : undefined}
                   disabled={!on[f.key]}
                   onChange={(e) => setVal((s) => ({ ...s, [f.key]: e.target.value }))}
                   placeholder={f.def}
@@ -124,13 +129,14 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
           ))}
         </div>
 
+        {bad.length > 0 && <p className="form-error">{t('Введите целое число')}</p>}
         {err && <p className="form-error">{err}</p>}
         {msg && <p className="form-ok">{msg}</p>}
         <div className="modal-actions">
           <button className="ghost" onClick={close}>
             {t('Отмена')}
           </button>
-          <button onClick={apply} disabled={!anyOn || busy}>
+          <button onClick={apply} disabled={!anyOn || busy || bad.length > 0}>
             {busy ? t('…') : t('Применить')}
           </button>
         </div>

@@ -143,6 +143,9 @@ export function InstallPath({
     // "напрямую" и своего прокси - свое (панель отвечает пустым адресом)
     const ask = async (body: Parameters<typeof installVia>[1], selectProxy: (p: string) => string) => {
       setBusy(true)
+      // адрес попадет в список ретранслятора, как только панель примет запрос: ушли с ретранслятора,
+      // пока ответ в пути, - следующий выбор все равно снимет адрес
+      if (body.mode === 'relay') viaRelay.current = true
       try {
         const res = await installVia(server.id, body)
         if (!gone) {
