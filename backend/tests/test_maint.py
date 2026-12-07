@@ -60,6 +60,44 @@ def test_weekly_days():
     assert maint.next_start(w, u(2026, 10, 13, 12), TZ) == u(2026, 10, 15, 0)
 
 
+def test_daily_keeps_local_time_across_dst():
+    """America/New_York: 02:00 и 01:30 местного повторяются в то же местное время до и после
+    перехода; 02:00 в день перевода вперед (его нет) - в 03:00 летнего, как zoneinfo с fold=0.
+    Europe/Moscow без перехода: ровно в 03:00 каждый день."""
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+
+    def local(w, around, tz):
+        z = ZoneInfo(tz)
+        return {s.astimezone(z).strftime("%m-%d %H:%M"): e - s for s, e in maint.occurrences(w, around, tz)}
+
+    w = _w(u(2026, 3, 1, 7), u(2026, 3, 1, 8), repeat="daily")  # 02:00 EST
+    got = local(w, u(2026, 3, 8, 12), "America/New_York")
+    assert got["03-07 02:00"] == got["03-09 02:00"] == timedelta(hours=1)
+    assert got["03-08 03:00"] == timedelta(hours=1)
+    assert maint.current(w, u(2026, 3, 9, 6, 30), "America/New_York") == (u(2026, 3, 9, 6), u(2026, 3, 9, 7))
+    w = _w(u(2026, 10, 25, 5, 30), u(2026, 10, 25, 6, 30), repeat="daily")  # 01:30 EDT
+    occ = {s.astimezone(ny).strftime("%m-%d %H:%M%z") for s, _e in maint.occurrences(w, u(2026, 11, 1, 12), "America/New_York")}
+    assert {"10-31 01:30-0400", "11-01 01:30-0400", "11-02 01:30-0500"} <= occ
+    w = _w(u(2026, 3, 1, 0), u(2026, 3, 1, 1), repeat="daily")
+    assert set(local(w, u(2026, 10, 25, 12), TZ)) >= {"10-24 03:00", "10-25 03:00", "10-26 03:00"}
+
+
+async def test_api_window_tz_is_the_alert_tz(client, auth_headers):
+    """Форма окна задает время в поясе алертов (в нем считаются повтор и дни недели), а не в часах
+    браузера: GET /api/maintenance/tz отдает этот пояс."""
+    from app import settings_store
+
+    r = await client.get("/api/maintenance/tz", headers=auth_headers)
+    assert r.status_code == 200 and r.json() == {"tz": "Europe/Moscow"}
+    f = client._transport.app.state.session_factory  # noqa: SLF001
+    async with f() as s:
+        await settings_store.set_alert_config(s, "", "", "", tz="America/New_York")
+    assert (await client.get("/api/maintenance/tz", headers=auth_headers)).json() == {"tz": "America/New_York"}
+    assert (await client.get("/api/maintenance/tz")).status_code == 401
+
+
 def test_active_sets():
     a = _w(u(2026, 10, 14, 10), u(2026, 10, 14, 12), server_ids=[1, 2], check_ids=[7])
     b = _w(u(2026, 10, 15, 10), u(2026, 10, 15, 12), server_ids=[3])

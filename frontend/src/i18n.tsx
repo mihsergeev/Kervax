@@ -5105,6 +5105,7 @@ const EN: Record<string, string> = {
   'Повтор': 'Repeat',
   'разово': 'once',
   'по дням недели': 'on weekdays',
+  'Время - по часовому поясу алертов: {tz}': 'Times are in the alert time zone: {tz}',
   'Повторы - в то же время и той же длины, что и первое окно, по часовому поясу алертов.':
     'Repeats happen at the same time and with the same length as the first window, in the alert time zone.',
   'Сверка после окна: прислать, все ли вернулось в норму': 'Check after the window: report whether everything is back to normal',

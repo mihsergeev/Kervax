@@ -2631,6 +2631,10 @@ class MaintIn(BaseModel):
     note: str = Field(default="", max_length=1000)
 
 
+class MaintTzOut(BaseModel):
+    tz: str  # пояс алертов: в нем окно повторяется и считаются дни недели (app/maint.py)
+
+
 class MaintOut(BaseModel):
     id: int
     title: str

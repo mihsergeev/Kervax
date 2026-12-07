@@ -4478,6 +4478,8 @@ export type MaintWindow = MaintIn & {
 }
 
 export const listMaint = () => api<MaintWindow[]>('/api/maintenance')
+// пояс алертов: в нем окно повторяется и считаются дни недели, в нем же форма показывает время
+export const maintTz = () => api<{ tz: string }>('/api/maintenance/tz')
 
 export function createMaint(body: MaintIn): Promise<MaintWindow> {
   return api<MaintWindow>('/api/maintenance', { method: 'POST', body: JSON.stringify(body) })

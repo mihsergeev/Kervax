@@ -9,7 +9,7 @@ from app import audit, maint, settings_store
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep, group_allowed, section_allowed
 from app.models import Check, MaintenanceWindow, Server
-from app.schemas import MaintIn, MaintOut
+from app.schemas import MaintIn, MaintOut, MaintTzOut
 
 router = APIRouter(prefix="/maintenance", tags=["maintenance"])
 
@@ -96,6 +96,15 @@ async def list_windows(user: CurrentUser, session: SessionDep) -> list[MaintOut]
         if o.server_ids or o.check_ids:
             out.append(o)
     return out
+
+
+@router.get("/tz", response_model=MaintTzOut)
+async def window_tz(_: CurrentUser, session: SessionDep) -> MaintTzOut:
+    """Пояс, в котором окно задается: повтор "в то же время" и дни недели считаются в поясе
+    алертов, и форма показывает время в нем же, а не в часах браузера. Иначе "пн 01:00",
+    выбранное в Алматы при алертах по Москве, повторялось в пн 23:00 по Москве - во вторник по
+    Алматы."""
+    return MaintTzOut(tz=await _tz(session))
 
 
 async def _get(session, wid: int) -> MaintenanceWindow:
