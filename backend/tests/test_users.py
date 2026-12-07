@@ -277,3 +277,21 @@ async def test_users_window_sees_logins_failures_and_the_action_log(client, auth
     assert acts[0] == "login_fail" and "user_create" in acts
     # время с поясом: на SQLite без него окно сдвигало вход на разницу с UTC
     assert w["last_login"].endswith(("Z", "+00:00")) and ov["audit"][0]["ts"].endswith(("Z", "+00:00"))
+
+
+async def test_unknown_section_names_are_rejected(client: httpx.AsyncClient, auth_headers):
+    """Неизвестный раздел у учетки открыл бы ей все разделы, а оповещения по разделам закрыл бы."""
+    from app.security import MIN_PASSWORD_LEN
+
+    body = {"username": "scoped", "password": "c" * MIN_PASSWORD_LEN, "role": "viewer"}
+    r = await client.post("/api/users", json={**body, "sections": ["site"]}, headers=auth_headers)
+    assert r.status_code == 422, r.text
+    r = await client.post("/api/users", json={**body, "sections": ["sites"]}, headers=auth_headers)
+    assert r.status_code == 201, r.text
+    uid = r.json()["id"]
+    r = await client.patch(f"/api/users/{uid}", json={"sections": ["sites", "logs"]}, headers=auth_headers)
+    assert r.status_code == 422, r.text
+    r = await client.patch(f"/api/users/{uid}", json={"sections": ["servers", "kuber"]}, headers=auth_headers)
+    assert r.status_code == 200 and r.json()["sections"] == ["servers", "kuber"], r.text
+    r = await client.patch(f"/api/users/{uid}", json={"sections": []}, headers=auth_headers)
+    assert r.status_code == 200, r.text

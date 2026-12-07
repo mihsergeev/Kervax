@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator
 
+from app.deps import ALL_SECTIONS
 from app.secret_masks import mask_probe_urls
 from app.security import MIN_PASSWORD_LEN
 
@@ -92,6 +93,15 @@ class ImpersonateAliveOut(BaseModel):
     alive: bool
 
 
+def _known_sections(v: list[str] | None) -> list[str] | None:
+    """Только разделы из ALL_SECTIONS: с неизвестным именем учетке открылись бы все разделы
+    (section_allowed), а оповещения по разделам не пришли бы ни одного (alerts.wants)."""
+    bad = sorted(set(v or ()) - set(ALL_SECTIONS))
+    if bad:
+        raise ValueError(f"неизвестные разделы: {', '.join(bad)}")
+    return v
+
+
 class UserCreate(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=MIN_PASSWORD_LEN, max_length=128)
@@ -104,6 +114,8 @@ class UserCreate(BaseModel):
     # чтение логов учеткой только для просмотра; у других ролей не хранится
     can_read_logs: bool = False
 
+    _sections = field_validator("sections")(_known_sections)
+
 
 class UserUpdate(BaseModel):
     """Правка учётки админом: роль и границы доступа. Пароль — отдельным маршрутом."""
@@ -113,6 +125,8 @@ class UserUpdate(BaseModel):
     server_groups: list[str] | None = Field(default=None, max_length=100)
     site_groups: list[str] | None = Field(default=None, max_length=100)
     can_read_logs: bool | None = None
+
+    _sections = field_validator("sections")(_known_sections)
 
 
 class UserResetPassword(BaseModel):
