@@ -46,6 +46,11 @@
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
 #
+# 0.11: the client could go into the memory cgroup of a container at its limit and get the
+# container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
+# above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
+# enter a frozen (paused) cgroup or one /proc/PID/cgroup names twice or with a control character. Such a daemon comes as
+# "memory" or "frozen".
 # 0.10: nsenter enters namespaces only, and what ran from a container's
 # mount namespace stayed in the helper's cgroup: outside the container's device cgroup (a device node
 # its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
@@ -68,7 +73,7 @@
 # namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.11  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -368,19 +373,47 @@ ns_as() { # pid binary (as seen inside) -> nsenter options
 
 # nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
 # cgroup, outside the container's device cgroup (a device node made by the container's root opens
-# there) and its pids and memory limits. nsx moves the child into the cgroup of the process first
-# (cgroup v2: its one cgroup; v1: devices, and pids and memory where they are mounted) and runs
-# nothing when it cannot: 125 and a line in the journal. timeout stays in the helper's own cgroup,
-# a frozen container cannot stop it.
-cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
-  local c d
+# there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
+# one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
+# cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
+# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# against that limit, and with memory.oom.group the whole container would be killed for it), and the
+# child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
+# 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
   if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null | head -1)
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
     case "$d" in /*) ;; *) return 1 ;; esac
-    [ -f "/sys/fs/cgroup${d%/}/cgroup.procs" ] || return 1
-    printf '%s\n' "/sys/fs/cgroup${d%/}/cgroup.procs"
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
   else
-    for c in devices pids memory; do
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
       d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
           "/proc/$1/cgroup" 2>/dev/null)
       case "$d" in /*) ;; *) d="" ;; esac
@@ -393,20 +426,29 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
   fi
 }
 nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
-  local p=$1 t=$2 o=$3 l f=()
+  local p=$1 t=$2 o=$3 l r=0 f=()
   shift 3
   case " $o " in
     *" -m "*)
-      if ! l=$(cg_of "$p") || [ -z "$l" ]; then
-        echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
-        return 125
-      fi
-      mapfile -t f <<< "$l" ;;
+      l=$(cg_of "$p") || r=$?
+      [ "$r" != 0 ] || [ -n "$l" ] || r=1
+      case "$r" in
+        0) mapfile -t f <<< "$l" ;;
+        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 122 ;;
+        3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 123 ;;
+        *) echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 125 ;;
+      esac ;;
   esac
   # shellcheck disable=SC2016,SC2086
-  timeout -k 2 "$t" /bin/sh -c 'while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+  timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
+while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
+
+nsx_why() { case "$1" in 122) echo memory ;; 123) echo frozen ;; 125) echo cgroup ;; *) return 1 ;; esac; }
 
 # supervisord is asked by the host's own curl over its XML-RPC socket: a unix socket opened inside
 # the daemon's root (by the rootio sock), an inet one inside its network namespace only. Nothing of the
@@ -748,8 +790,8 @@ while IFS=$'\t' read -r P KIND; do
       elif o=$(ns_as "$P" "$py"); then
         rc=0
         nsx "$P" "$TO" "$o" "$py" -E -s -c "$SUP_PY" "$conf" < /dev/null > "$TMPD/out" 2>/dev/null || rc=$?
-        if [ $rc = 125 ]; then
-          printf 'E\tcgroup\n' > "$TMPD/out"
+        if [ -n "$(nsx_why $rc)" ]; then
+          printf 'E\t%s\n' "$(nsx_why $rc)" > "$TMPD/out"
         elif [ -z "$ROOTIO_PY" ] && ! on_host "$P" && [ "$(ids_of "$P" | cut -d' ' -f1)" = 0 ] \
              && ! grep -q -v -x -e '' -e "$(printf 'E\tdown')" "$TMPD/out"; then
           # root's supervisord of a pod, asked as nobody and not let in (or no answer at all):
@@ -774,7 +816,7 @@ while IFS=$'\t' read -r P KIND; do
       # shellcheck disable=SC2046
       nsx "$P" "$TO" "$o" "$exe" -e "$PM2_JS" "$home" \
         $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null \
-        || { [ $? = 125 ] && printf 'E\tcgroup\n' > "$TMPD/out"; }
+        || { r=$(nsx_why $?) && printf 'E\t%s\n' "$r" > "$TMPD/out"; }
     fi
   fi
   e=$(awk -F'\t' '$1 == "E" { print $2; exit }' "$TMPD/out")

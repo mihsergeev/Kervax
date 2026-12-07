@@ -104,12 +104,16 @@
 # mount namespace stayed in the helper's cgroup: outside the container's device cgroup (a device node
 # its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
 # devices, pids and memory of v1), and nothing runs when that cannot be joined.
+# 0.12: the client could go into the memory cgroup of a container at its limit and get the
+# container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
+# above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
+# enter a frozen (paused) cgroup or one /proc/PID/cgroup names twice or with a control character.
 #
 # Only queue names, numbers, job class names and the first line of the last error leave the node:
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.11  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.12  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -310,19 +314,47 @@ ns_as() { # pid binary -> nsenter options: the process' own user (root's binary 
 }
 # nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
 # cgroup, outside the container's device cgroup (a device node made by the container's root opens
-# there) and its pids and memory limits. nsx moves the child into the cgroup of the process first
-# (cgroup v2: its one cgroup; v1: devices, and pids and memory where they are mounted) and runs
-# nothing when it cannot: 125 and a line in the journal. timeout stays in the helper's own cgroup,
-# a frozen container cannot stop it.
-cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
-  local c d
+# there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
+# one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
+# cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
+# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# against that limit, and with memory.oom.group the whole container would be killed for it), and the
+# child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
+# 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
   if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null | head -1)
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
     case "$d" in /*) ;; *) return 1 ;; esac
-    [ -f "/sys/fs/cgroup${d%/}/cgroup.procs" ] || return 1
-    printf '%s\n' "/sys/fs/cgroup${d%/}/cgroup.procs"
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
   else
-    for c in devices pids memory; do
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
       d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
           "/proc/$1/cgroup" 2>/dev/null)
       case "$d" in /*) ;; *) d="" ;; esac
@@ -335,18 +367,25 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
   fi
 }
 nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
-  local p=$1 t=$2 o=$3 l f=()
+  local p=$1 t=$2 o=$3 l r=0 f=()
   shift 3
   case " $o " in
     *" -m "*)
-      if ! l=$(cg_of "$p") || [ -z "$l" ]; then
-        echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
-        return 125
-      fi
-      mapfile -t f <<< "$l" ;;
+      l=$(cg_of "$p") || r=$?
+      [ "$r" != 0 ] || [ -n "$l" ] || r=1
+      case "$r" in
+        0) mapfile -t f <<< "$l" ;;
+        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 122 ;;
+        3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 123 ;;
+        *) echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 125 ;;
+      esac ;;
   esac
   # shellcheck disable=SC2016,SC2086
-  timeout -k 2 "$t" /bin/sh -c 'while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+  timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
+while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
 # A file a container names, read inside it as its user: through /proc/PID/root an absolute symlink

@@ -63,6 +63,7 @@ def _proc(tmp, uid=1000, host=False, root="/", exe=None, **files):
     fake = tmp / "proc"
     (fake / "1/ns").mkdir(parents=True)
     (fake / "1/ns/mnt").symlink_to(HOST_NS)
+    (fake / "self").symlink_to("/proc/self")   # nsx пишет oom_score_adj своего процесса
     p = fake / PID
     (p / "ns").mkdir(parents=True)
     (p / "ns/mnt").symlink_to(HOST_NS if host else OWN_NS)
@@ -295,7 +296,8 @@ def test_queues_nothing_runs_when_the_cgroup_cannot_be_joined(tmp_path, cgroup):
     assert "rc=125" in r.stdout and "cannot join its cgroup" in (tmp_path / "dberr").read_text(), r.stdout + r.stderr
 
 
-def test_queues_cgroup_v1_joins_devices_pids_and_memory(tmp_path):
+def test_queues_cgroup_v1_joins_devices_and_pids_not_memory(tmp_path):
+    # 0.11 переводил клиента и в memory cgroup: у контейнера на лимите OOM убивал его же процесс
     fake = _proc(tmp_path, uid=1000)
     _stubs(tmp_path)
     sysfs = tmp_path / "sys/fs/cgroup"
@@ -309,7 +311,79 @@ def test_queues_cgroup_v1_joins_devices_pids_and_memory(tmp_path):
                     + 'M_CLI=/usr/bin/env\nmyrun "select 1"\n')
     assert calls, r.stderr
     got = {c: (sysfs / c / "docker/x/cgroup.procs").read_text().split() for c in ("devices", "pids", "memory")}
-    assert all(len(v) == 1 for v in got.values()) and len({v[0] for v in got.values()}) == 1, got
+    assert len(got["devices"]) == 1 and got["pids"] == got["devices"] and got["memory"] == [], got
+
+
+def _levels(tmp, **files):
+    """Файлы cgroup v2 по уровням: {"kvx.slice": {"memory.max": "..."}, ...}"""
+    for rel, kv in files.items():
+        for name, value in kv.items():
+            (tmp / "sys/fs/cgroup" / rel / name).write_text(value)
+
+
+M = 1 << 20
+
+
+@pytest.mark.parametrize("case,rc", [
+    ("plenty", 0), ("no-limit", 0), ("own-tight", 122), ("parent-tight", 122), ("own-frozen", 123),
+    ("parent-frozen", 123)])
+def test_queues_memory_headroom_and_freeze_along_the_chain(tmp_path, case, rc):
+    # 0.11 входил в memcg контейнера на его лимите: клиент на 20 МБ - и OOM убивал приложение (с
+    # memory.oom.group - весь контейнер); в приостановленный контейнер - ждал таймаут
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    own, parent = CG.lstrip("/"), CG.lstrip("/").rsplit("/", 1)[0]
+    lv = {own: {"memory.max": str(256 * M), "memory.current": str(100 * M), "cgroup.freeze": "0"},
+          parent: {"memory.max": "max", "memory.current": str(900 * M), "cgroup.freeze": "0"}}
+    if case == "no-limit":
+        lv[own]["memory.max"] = "max"
+    elif case == "own-tight":
+        lv[own]["memory.current"] = str(256 * M - 63 * M)
+    elif case == "parent-tight":
+        lv[parent]["memory.max"] = str(1000 * M)       # у самого cgroup запас есть, у slice выше - 36 МиБ
+        lv[parent]["memory.current"] = str(964 * M)
+    elif case == "own-frozen":
+        lv[own]["cgroup.freeze"] = "1"
+    elif case == "parent-frozen":
+        lv[parent]["cgroup.freeze"] = "1"
+    _levels(tmp_path, **lv)
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"; echo rc=$?\n')
+    if rc == 0:
+        assert calls and len(_joined(fake)) == 1, r.stdout + r.stderr
+    else:
+        assert calls == [] and _joined(fake) == [], calls
+        why = {122: "memory limit", 123: "frozen"}[rc]
+        assert f"rc={rc}" in r.stdout and why in (tmp_path / "dberr").read_text(), r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("cgroup", ["two-v2", "v2-and-newline", "tab", "v1-devices-twice", "same-hierarchy-twice"])
+def test_queues_cgroup_file_named_twice_or_with_control_characters_is_refused(tmp_path, cgroup):
+    # имя cgroup с переводом строки (его создает тот, кому cgroup делегирован) добавляет строку
+    # "0::/..." или "N:devices:/..." - и nsx переводил бы клиента туда, куда укажет хозяин контейнера
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    text = {"two-v2": f"0::{CG}\n0::/\n", "v2-and-newline": f"0::{CG}/x\n0::/\n",
+            "tab": f"0::{CG}\tx\n", "v1-devices-twice": "5:devices:/docker/x\n9:devices:/\n0::/\n",
+            "same-hierarchy-twice": "5:devices:/docker/x\n5:pids:/\n0::/\n"}[cgroup]
+    (fake / PID / "cgroup").write_text(text)
+    if cgroup.startswith(("v1", "same")):
+        sysfs = tmp_path / "sys/fs/cgroup"
+        (sysfs / "cgroup.controllers").unlink()
+        for d in ("devices/docker/x", "devices", "pids"):
+            (sysfs / d).mkdir(parents=True, exist_ok=True)
+            (sysfs / d / "cgroup.procs").write_text("")
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"; echo rc=$?\n')
+    assert calls == [] and "rc=125" in r.stdout, (calls, r.stdout)
+
+
+def test_queues_client_asks_the_oom_killer_to_take_it_first(tmp_path):
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    r, _ = _run(tmp_path, _queues(fake) + "nsx " + PID + " 5 '-m -p' /bin/cat /proc/self/oom_score_adj\n",
+                {"NS_EXEC": "1"})
+    assert r.stdout.split() == ["1000"], r.stdout + r.stderr
 
 
 def test_no_helper_enters_a_mount_namespace_but_through_nsx():
@@ -622,6 +696,28 @@ def test_workers_without_python_asks_a_container_supervisord_inside_it(tmp_path,
 
 
 # ---- dbstat-setup: config.json пода ----
+
+def test_dbstat_pod_spec_lookup_goes_on_past_a_config_without_a_valid_init(tmp_path):
+    # 0.22 выходил на первом config.json без init.pid и до podman в /var/lib не доходил
+    cid = "e" * 64
+    stale = tmp_path / "run/containerd/io.containerd.runtime.v2.task/moby" / cid
+    stale.mkdir(parents=True)
+    (stale / "config.json").write_text("{}")
+    good = tmp_path / "var/lib/containers/storage/overlay-containers" / cid / "userdata"
+    good.mkdir(parents=True)
+    (good / "config.json").write_text("{}")
+    run = tmp_path / "run/containers/storage/overlay-containers" / cid / "userdata"
+    run.mkdir(parents=True)
+    (run / "pidfile").write_text("77\n")
+    fake = _proc(tmp_path, cgroup=f"0::/machine.slice/libpod-{cid}.scope/container\n")
+    (fake / "77/ns").mkdir(parents=True)
+    (fake / "77/ns/mnt").symlink_to(OWN_NS)
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    code = "set -u\n" + (_defs(body, "pod_cfg").replace("/proc/", f"{fake}/").replace(" /run/", f" {tmp_path}/run/")
+                         .replace(" /var/lib/", f" {tmp_path}/var/lib/"))
+    r = subprocess.run([BASH, "-c", code + f"\npod_cfg {PID}\n"], capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == str(good / "config.json"), r.stdout + r.stderr
+
 
 @pytest.mark.parametrize("runtime", ["containerd", "crio", "podman"])
 def test_dbstat_pod_spec_only_for_a_process_of_that_container(tmp_path, runtime):

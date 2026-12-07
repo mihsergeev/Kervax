@@ -81,6 +81,12 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.23: the client could go into the memory cgroup of a container at its limit and get the
+# container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
+# above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
+# enter a frozen (paused) cgroup or one /proc/PID/cgroup names twice or with a control character. A config.json
+# without a valid init no longer ends the lookup: the next runtime path is tried. podman's pidfile
+# under /run counts only for podman's config.json under /var/lib.
 # 0.22: the client in a pod ran in the pod's namespaces but in the helper's cgroup, outside the
 # pod's device cgroup and limits: it runs in the cgroup of the server process now, or not at all.
 # A pod's config.json (its environment with the passwords) was taken by the container id in the
@@ -89,7 +95,7 @@
 # container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.22  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.23  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -191,12 +197,15 @@ pod_cfg() { # pid
            /run/containers/storage/overlay-containers/"$id"/userdata/config.json \
            /var/lib/containers/storage/overlay-containers/"$id"/userdata/config.json; do
     [ -r "$f" ] || continue
-    # podman keeps config.json under /var/lib and its pidfile under /run
-    i=$(cat "${f%/*}/init.pid" 2>/dev/null || cat "${f%/*}/pidfile" 2>/dev/null \
-        || cat /run/containers/storage/overlay-containers/"$id"/userdata/pidfile 2>/dev/null)
+    # podman keeps config.json under /var/lib and its pidfile under /run; any other config.json
+    # counts only with the init pid kept next to it
+    case "$f" in
+      /var/lib/*) i=$(cat /run/containers/storage/overlay-containers/"$id"/userdata/pidfile 2>/dev/null) ;;
+      *) i=$(cat "${f%/*}/init.pid" 2>/dev/null || cat "${f%/*}/pidfile" 2>/dev/null) ;;
+    esac
     i=$(printf '%s' "$i" | head -c 16 | tr -cd '0-9')
-    m=$(readlink "/proc/${i:-0}/ns/mnt" 2>/dev/null) || return 0
-    [ -n "$i" ] && [ "$m" = "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" ] || return 0
+    m=$(readlink "/proc/${i:-0}/ns/mnt" 2>/dev/null) || continue
+    [ -n "$i" ] && [ "$m" = "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" ] || continue
     printf '%s' "$f"
     return 0
   done
@@ -232,19 +241,47 @@ for a in (json.load(open(sys.argv[1])).get("process") or {}).get("args") or []:
 }
 # nsenter enters namespaces only: what runs from a container's mount namespace stays in the helper's
 # cgroup, outside the container's device cgroup (a device node made by the container's root opens
-# there) and its pids and memory limits. nsx moves the child into the cgroup of the process first
-# (cgroup v2: its one cgroup; v1: devices, and pids and memory where they are mounted) and runs
-# nothing when it cannot: 125 and a line in the journal. timeout stays in the helper's own cgroup,
-# a frozen container cannot stop it.
-cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
-  local c d
+# there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
+# one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
+# cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
+# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# against that limit, and with memory.oom.group the whole container would be killed for it), and the
+# child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
+# 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
   if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null | head -1)
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
     case "$d" in /*) ;; *) return 1 ;; esac
-    [ -f "/sys/fs/cgroup${d%/}/cgroup.procs" ] || return 1
-    printf '%s\n' "/sys/fs/cgroup${d%/}/cgroup.procs"
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
   else
-    for c in devices pids memory; do
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
       d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
           "/proc/$1/cgroup" 2>/dev/null)
       case "$d" in /*) ;; *) d="" ;; esac
@@ -257,18 +294,25 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line
   fi
 }
 nsx() { # pid seconds "nsenter options" command... -> the command in those namespaces of pid, with -m in its cgroup too
-  local p=$1 t=$2 o=$3 l f=()
+  local p=$1 t=$2 o=$3 l r=0 f=()
   shift 3
   case " $o " in
     *" -m "*)
-      if ! l=$(cg_of "$p") || [ -z "$l" ]; then
-        echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
-        return 125
-      fi
-      mapfile -t f <<< "$l" ;;
+      l=$(cg_of "$p") || r=$?
+      [ "$r" != 0 ] || [ -n "$l" ] || r=1
+      case "$r" in
+        0) mapfile -t f <<< "$l" ;;
+        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 122 ;;
+        3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 123 ;;
+        *) echo "pid $p: cannot join its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+           return 125 ;;
+      esac ;;
   esac
   # shellcheck disable=SC2016,SC2086
-  timeout -k 2 "$t" /bin/sh -c 'while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
+  timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
+while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
 # runs `sh -c script` inside the container, in its cgroup too (nsx); stderr of the last call stays in

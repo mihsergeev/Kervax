@@ -2319,6 +2319,8 @@ const EN: Record<string, string> = {
   'не ответил': 'did not answer',
   'supervisord пода работает от root, а на хосте нет python3 - его сокет недоступен': 'supervisord of the pod runs as root and the host has no python3: its socket is out of reach',
   'не удалось войти в cgroup контейнера - опрос не запускался': 'could not join the cgroup of the container, it was not asked',
+  'у контейнера меньше 64 МиБ до лимита памяти - опрос не запускался, чтобы его не убил OOM': 'less than 64 MiB left under the memory limit of the container, it was not asked so that OOM would not kill it',
+  'контейнер приостановлен (freeze) - опрос не запускался': 'the container is paused (frozen), it was not asked',
   'Воркер упал или падает и поднимается': 'A worker is down or keeps crashing',
   'Крон наслаивается или висит': 'A cron job piles up or hangs',
   'Всплеск ошибок в логах': 'A spike of errors in logs',
