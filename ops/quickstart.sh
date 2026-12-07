@@ -527,7 +527,10 @@ pre_upgrade_dump() {
         die "$dd is not a directory (a link or a file): move it away and run this again. $stay"
     fi
     (umask 077 && mkdir -p "$dd")
-    [ -O "$dd" ] || die "$dd belongs to another user: give it to $(id -un) or move it away. $stay"
+    # test -O is not POSIX: the owner of the directory against the owner of this shell process
+    if [ "$(stat -c %u -- "$dd")" != "$(stat -c %u /proc/$$)" ]; then
+        die "$dd belongs to another user: give it to $(id -un) or move it away. $stay"
+    fi
     chmod 700 "$dd"
     # the dump is about as big as the database (-Fc compresses, but indexes and bloat vary)
     size=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
