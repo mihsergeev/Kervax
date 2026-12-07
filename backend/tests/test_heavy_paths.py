@@ -150,6 +150,73 @@ async def test_metrics_endpoint_never_loads_rows_on_pg(client, auth_headers, mon
         assert all("GROUP BY" in s or "DISTINCT ON" in s for s in touching), touching
 
 
+# Что прежний расчет в Python переваривал: \u0000 в имени, true/false в числе, имя-число, пустая
+# строка вместо числа в разбивке, пропущенное имя
+EDGE_OK = [
+    dict(net_ifaces=[{"if": "a\x00b", "rx": 1, "tx": 2}, {"if": "eth0", "rx": True, "tx": False}]),
+    dict(net_ifaces=[{"if": "a\x00b", "rx": 3}, {"rx": 9}, {"if": "", "rx": 9}]),
+    dict(web_top=[{"k": "h\x00", "r": 1, "e": 0}, {"k": "shop", "r": "", "e": True}]),
+    dict(web_top=[{"k": "h\x00", "r": 1, "e": 0}]),  # тот же объект: в одной точке он дважды
+    dict(gpu=[{"g": 0, "u": 5}, {"g": "1", "u": 7}]),
+    dict(disk_devs=[{"dev": "sda", "util": 1.5, "temp": None}], cpu_cores_pct=[1, True]),
+    dict(llm=[{"k": 2, "run": 1}]),  # имя-число (вперемешку со строками прежний расчет падал)
+]
+# А на этом он падал (не объект в списке, имя-список, строка в числе): теперь график отвечает
+EDGE_BROKEN = [
+    dict(net_ifaces=[None, {"if": "eth0", "rx": 4}, {"if": ["x\x00"], "rx": 1}]),
+    dict(disk_devs=["sda"], web_codes=[{"c": ["x"], "n": 1}]),
+    dict(disk_devs=[{"dev": "sda", "util": "5"}], cpu_cores_pct=[1, None], disks={"/": 1}),
+]
+
+
+async def _edge_rows(client, auth_headers, name, specs):
+    sid, _token = await _server(client, auth_headers, name)
+    base = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    async with _factory(client)() as s:
+        for j, kw in enumerate(specs):
+            m = ServerMetric(server_id=sid, ts=base + timedelta(seconds=40 * j), cpu_percent=10.0)
+            for k, v in kw.items():
+                setattr(m, k, v)
+            s.add(m)
+        await s.commit()
+    return sid, base - timedelta(minutes=30), base + timedelta(minutes=30)
+
+
+async def test_metric_sql_survives_odd_json(client, auth_headers):
+    """Одна странная строка не роняет график: где прежний расчет работал, результат тот же,
+    где падал - ответ есть."""
+    if not PG:
+        pytest.skip("SQL-путь графика только на PostgreSQL")
+    sid, lo, hi = await _edge_rows(client, auth_headers, "edge-ok", EDGE_OK)
+    async with _factory(client)() as s:
+        rows = list(await s.scalars(select(ServerMetric).where(ServerMetric.server_id == sid).order_by(ServerMetric.ts)))
+        for hours in (1.0, 24.0):  # точка на строку и все строки в одной точке
+            ref = [m.model_dump() for m in servers._bin_metrics(rows, hours)]
+            got = [m.model_dump() for m in await servers._metrics_pg(s, sid, lo, hi, hours)]
+            assert got == ref, hours
+    pts = [m.model_dump() for m in servers._bin_metrics(rows, 1.0)]
+    assert pts[0]["net_ifaces"] == [{"if": "a\x00b", "rx": 1.0, "tx": 2.0, "errs": None, "drops": None},
+                                    {"if": "eth0", "rx": 1.0, "tx": 0.0, "errs": None, "drops": None}]
+    assert pts[1]["net_ifaces"] == [{"if": "a\x00b", "rx": 3.0, "tx": None, "errs": None, "drops": None}]
+    assert pts[2]["web_top"] == [{"k": "h\x00", "r": 1.0, "e": 0.0}, {"k": "shop", "r": 0.0, "e": 1.0}]
+    assert [x["g"] for x in pts[4]["gpu"]] == ["1"]  # имя 0 пустое и раньше
+    assert pts[5]["cpu_cores_pct"] == [1.0, 1.0] and pts[6]["llm"][0]["k"] == 2
+    sid, lo, hi = await _edge_rows(client, auth_headers, "edge-broken", EDGE_BROKEN)
+    async with _factory(client)() as s:
+        rows = list(await s.scalars(select(ServerMetric).where(ServerMetric.server_id == sid)))
+        with pytest.raises(Exception):
+            servers._bin_metrics(rows, 1.0)
+    r = await client.get(f"/api/servers/{sid}/metrics?from_ts={lo.timestamp()}&to_ts={hi.timestamp()}",
+                         headers=auth_headers)
+    assert r.status_code == 200, r.text
+    pts = r.json()
+    assert len(pts) == 3
+    assert pts[0]["net_ifaces"] == [{"if": "eth0", "rx": 4.0, "tx": None, "errs": None, "drops": None}]
+    assert pts[1]["disk_devs"] is None and pts[1]["web_codes"] == []
+    assert pts[2]["disk_devs"] == [{"dev": "sda", "util": None, "await": None, "temp": None}]
+    assert pts[2]["cpu_cores_pct"] is None and pts[2]["disks"] is None
+
+
 # --- сводка 5xx --------------------------------------------------------------------------------
 
 async def test_web_errors_reads_only_newest_rows(client, auth_headers, monkeypatch):

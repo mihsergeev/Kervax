@@ -2440,6 +2440,15 @@ def _metric_step(hours: float) -> int:
     return max(int(hours * 3600 // 300), 15)
 
 
+def _by_name(acc: dict | None) -> list:
+    """Имена по порядку, как sorted() у _bin_metrics. Имена разных типов он сравнить не мог и
+    падал; здесь они идут по типу."""
+    try:
+        return sorted((acc or {}).items(), key=lambda kv: kv[0])
+    except TypeError:
+        return sorted((acc or {}).items(), key=lambda kv: (type(kv[0]).__name__, str(kv[0])))
+
+
 async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours: float) -> list[ServerMetricOut]:
     """То же, что _bin_metrics, но бакеты считает PostgreSQL, и в Python приходят готовые точки
     (до ~300), а не строки окна. За 30-90 дней это 43-130 тыс. строк с JSON-столбцами, их разбор
@@ -2451,9 +2460,15 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     w = "server_id = :sid AND ts >= :lo AND ts <= :hi"
     p = {"sid": server_id, "lo": lo, "hi": hi}
 
-    # Не массив (NULL, JSON null) - пустой массив, а не ошибка
-    def arr(col: str, t: str = "json") -> str:
-        return f"CASE WHEN json_typeof({col}) = 'array' THEN {col}::{t} ELSE '[]'::{t} END"
+    # Не массив (NULL, JSON null, объект) - пустой массив, а не ошибка
+    def arr(col: str) -> str:
+        return f"CASE WHEN json_typeof({col}) = 'array' THEN {col} ELSE '[]'::json END"
+
+    # Значение - как его складывал Python: число, true/false - 1/0, прочее мимо. Только через
+    # json: text и float8 падали бы на \u0000 и на true, и одна такая строка роняла весь график
+    def val(x: str) -> str:
+        return (f"CASE json_typeof({x}) WHEN 'number' THEN ({x})::text::float8 "
+                f"WHEN 'boolean' THEN CASE WHEN ({x})::text = 'true' THEN 1::float8 ELSE 0::float8 END END")
 
     # Разбор списков PostgreSQL оценивает в 100 строк на вызов, считает запрос огромным и
     # компилирует его JIT: это до секунды на запрос при реальных миллисекундах. Только в этой
@@ -2467,34 +2482,69 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     if not rows:
         return []
 
-    # по ядрам: среднее i-го ядра по строкам с непустым списком, ядер - как в самом коротком
+    # по ядрам: среднее i-го ядра по строкам с непустым списком, ядер - как в самом коротком;
+    # не число среди них (Python на нем падал) - ядер у точки нет
     cores: dict[int, list] = {}
-    for bk, _i, v in (await session.execute(text(
-        f"WITH r AS MATERIALIZED (SELECT {b} AS b, {arr('cpu_cores_pct', 'jsonb')} AS a FROM server_metrics "
+    for bk, _i, v, n_all, n_num in (await session.execute(text(
+        f"WITH r AS MATERIALIZED (SELECT {b} AS b, cpu_cores_pct AS a FROM server_metrics "
         f"WHERE {w} AND json_typeof(cpu_cores_pct) = 'array'), "
-        "n AS (SELECT b, min(jsonb_array_length(a)) AS n FROM r WHERE jsonb_array_length(a) > 0 GROUP BY b) "
-        "SELECT r.b, e.i, avg(CASE WHEN jsonb_typeof(e.v) = 'number' THEN e.v::float8 END) "
-        "FROM r JOIN n ON n.b = r.b, jsonb_array_elements(r.a) WITH ORDINALITY AS e(v, i) "
+        "n AS (SELECT b, min(json_array_length(a)) AS n FROM r WHERE json_array_length(a) > 0 GROUP BY b) "
+        f"SELECT r.b, e.i, avg({val('e.v')}), count(*), count({val('e.v')}) "
+        "FROM r JOIN n ON n.b = r.b, json_array_elements(r.a) WITH ORDINALITY AS e(v, i) "
         "WHERE e.i <= n.n GROUP BY r.b, e.i ORDER BY r.b, e.i"), p)).all():
-        cores.setdefault(bk, []).append(None if v is None else round(v, 1))
+        cores.setdefault(bk, []).append(round(v, 1) if n_num == n_all and v is not None else None)
 
-    # Списки по имени - одним запросом: столбец, бакет, имя и до 8 значений. json_to_recordset
-    # разбирает строку один раз сразу в столбцы: операторы -> по каждому полю каждого элемента
-    # разбирали текст заново и на месяце строк занимали секунды в PostgreSQL
+    # Списки по имени - одним запросом: столбец, бакет, имя сырым JSON и по каждому значению сумма
+    # и число. Не объект в списке дает пустую строку и пропускается. Имя раскодирует Python
+    # (json.loads), он же сводит имена и отбрасывает пустые, как прежний расчет.
+    # \u0000 PostgreSQL не переводит в text и падает на любом разборе полей объекта (json_to_record,
+    # ->, json_each), даже если поле с ним не нужно. Такой объект SQL не разбирает, а отдает текстом
+    # (raw, вместе с числом одинаковых): его считает Python по тем же правилам
     width = max(len(v) for _c, _k, v, _n in _METRIC_NAMED)
+    lists = [(c, k, v) for c, k, v, _n in _METRIC_NAMED] + list(_METRIC_PARTS)
+    nul = "strpos(j.e::text, '\\u0000') > 0"
     parts = []
-    for col, key, vals, agg in ([(c, k, v, "avg({})") for c, k, v, _n in _METRIC_NAMED]
-                                + [(c, k, v, "sum(coalesce({}, 0))") for c, k, v in _METRIC_PARTS]):
-        aggs = [agg.format(f'x."{v}"') for v in vals] + ["NULL::float8"] * (width - len(vals))
-        cols = ", ".join([f'"{key}" text'] + [f'"{v}" float8' for v in vals])
+    for col, key, vals in lists:
+        aggs = []
+        for v in vals:
+            x = f'x."{v}"'
+            aggs.append(f"sum({val(x)}), count({val(x)})")
+        aggs += ["NULL::float8, NULL::bigint"] * (width - len(vals))
+        cols = ", ".join(f'"{f}" json' for f in (key, *vals))
         # OFFSET 0: подзапрос не разворачивается, бакет считается на строку, а не на элемент
         parts.append(
-            f"SELECT '{col}' AS src, m.b, x.\"{key}\" AS name, {', '.join(aggs)} "
+            f"SELECT '{col}' AS src, m.b, x.\"{key}\"::text AS name, CASE WHEN {nul} THEN j.e::text END AS raw, "
+            f"count(*), {', '.join(aggs)} "
             f"FROM (SELECT {b} AS b, {col} AS c FROM server_metrics WHERE {w} OFFSET 0) m, "
-            f"json_to_recordset({arr('m.c')}) AS x({cols}) WHERE x.\"{key}\" <> '' GROUP BY 2, 3")
-    items: dict[tuple[str, int], list] = {}
-    for src, bk, name, *vals in (await session.execute(text(" UNION ALL ".join(parts)), p)).all():
-        items.setdefault((src, bk), []).append((name, vals))
+            f"json_array_elements({arr('m.c')}) AS j(e), "
+            f"json_to_record(CASE WHEN json_typeof(j.e) = 'object' AND NOT {nul} THEN j.e ELSE '{{}}'::json END) "
+            f"AS x({cols}) "
+            f"WHERE x.\"{key}\" IS NOT NULL OR (json_typeof(j.e) = 'object' AND {nul}) GROUP BY 2, 3, 4")
+    spec = {col: (key, vals) for col, key, vals in lists}
+
+    def num(x) -> float | None:  # как val(): число, true/false - 1/0, прочее мимо
+        return float(x) if isinstance(x, (int, float)) else None
+
+    items: dict[tuple[str, int], dict] = {}
+    for src, bk, name_js, raw, dup, *agg in (await session.execute(text(" UNION ALL ".join(parts)), p)).all():
+        try:
+            if raw is None:
+                name = json.loads(name_js)
+            else:
+                key, vals = spec[src]
+                obj = json.loads(raw)
+                name = obj.get(key)
+                agg = [None] * (2 * width)
+                for i, v in enumerate(vals):
+                    x = num(obj.get(v))
+                    if x is not None:
+                        agg[2 * i], agg[2 * i + 1] = x * dup, dup
+            slot = items.setdefault((src, bk), {}).setdefault(name, [0.0, 0] * width) if name else None
+        except (TypeError, ValueError, AttributeError):  # имя-список/объект: прежний расчет на нем падал
+            continue
+        for i, x in enumerate(agg):
+            if slot is not None and x is not None:
+                slot[i] += x
 
     # заполнение по разделам: последний непустой снимок бакета
     disks = dict((await session.execute(text(
@@ -2509,13 +2559,12 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
         rec: dict = {c: None if v is None else round(v, 1) for c, v in zip(_METRIC_AVG, vals)}
         rec["oom_kill"] = vals[n_avg] or None
         for col, key, names, nd in _METRIC_NAMED:
-            got = sorted(items.get((col, bk), []), key=lambda it: it[0])
-            rec[col] = [{key: name, **{v: None if x is None else round(x, nd) for v, x in zip(names, xs)}}
-                        for name, xs in got] or None
+            rec[col] = [{key: name, **{v: round(s[2 * i] / s[2 * i + 1], nd) if s[2 * i + 1] else None
+                                       for i, v in enumerate(names)}}
+                        for name, s in _by_name(items.get((col, bk)))] or None
         for (col, key, names), cnt in zip(_METRIC_PARTS, vals[n_avg + 1:]):
-            got = sorted(items.get((col, bk), []), key=lambda it: it[0])
-            rec[col] = [{key: name, **{v: round(x / cnt, 1) for v, x in zip(names, xs)}}
-                        for name, xs in got] if cnt else None
+            rec[col] = [{key: name, **{v: round(s[2 * i] / cnt, 1) for i, v in enumerate(names)}}
+                        for name, s in _by_name(items.get((col, bk)))] if cnt else None
         cc = cores.get(bk)
         rec["cpu_cores_pct"] = cc if cc and None not in cc else None
         out.append(ServerMetricOut(ts=datetime.fromtimestamp(bk * step, timezone.utc), disks=disks.get(bk), **rec))
