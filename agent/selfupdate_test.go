@@ -611,10 +611,17 @@ func TestClockHelperNoCore(t *testing.T) {
 	}
 	old := clockHelperCmd
 	defer func() { clockHelperCmd = old; clockHelperDeaths.Store(0) }()
+	// убитый сигналом помощник - без дампа памяти: иначе в каталоге пакета копились core-файлы
+	cores, _ := filepath.Glob("core*")
+	defer func() {
+		if now, _ := filepath.Glob("core*"); len(now) > len(cores) {
+			t.Errorf("остались дампы памяти: %v", now)
+		}
+	}()
 	runs := 0
 	clockHelperCmd = func(ctx context.Context) *exec.Cmd {
 		runs++
-		return exec.CommandContext(ctx, "sh", "-c", "kill -SYS $$")
+		return exec.CommandContext(ctx, "sh", "-c", "ulimit -c 0; kill -SYS $$")
 	}
 	for i := 0; i < 5; i++ {
 		if clockSynced() {
@@ -631,7 +638,7 @@ func TestClockHelperNoCore(t *testing.T) {
 		if runs%2 == 0 {
 			return exec.CommandContext(ctx, "sh", "-c", "printf 1")
 		}
-		return exec.CommandContext(ctx, "sh", "-c", "kill -SYS $$")
+		return exec.CommandContext(ctx, "sh", "-c", "ulimit -c 0; kill -SYS $$")
 	}
 	runs = 0
 	for i := 0; i < 6; i++ {
