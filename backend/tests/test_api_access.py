@@ -629,6 +629,50 @@ async def test_links_only_to_fleet(client, auth_headers, monkeypatch):
     assert r.status_code == 201
 
 
+async def test_links_to_the_address_the_panel_saw_on_default_install(client, auth_headers):
+    """Установка по умолчанию (TRUSTED_PROXIES=private): адрес агента не подтвержден, но панель сама
+    видела, откуда шли отчеты, - на этот публичный адрес редактор связь заводит. На частный - нет, и
+    на адрес, который пришел из IP сервера (агент ходит через прокси) или от пира GRE, - тоже нет:
+    их правит сам редактор."""
+    from app.models import Server
+
+    eh = await _user(client, auth_headers, "ed")
+    sid, _ = await _server(client, auth_headers, "vpn-in")
+    other, oh = await _server(client, auth_headers, "vpn-out")
+    hdr = {**oh, "X-Forwarded-For": "203.0.113.9, 172.18.0.5"}
+    assert (await client.post("/api/agent/report", json=_report(), headers=hdr)).status_code == 200
+    factory = client._transport.app.state.session_factory
+    async with factory() as s:
+        srv = await s.get(Server, other)
+        assert (srv.external_ip, srv.external_ip_ok, srv.confirmed_ip4) == ("203.0.113.9", False, "")
+    r = await client.post(f"/api/servers/{sid}/links", json={"host": "203.0.113.9", "port": 443}, headers=eh)
+    assert r.status_code == 201, r.text
+
+    async def denied(host: str) -> bool:
+        r = await client.post(f"/api/servers/{sid}/links", json={"host": host, "port": 8443}, headers=eh)
+        return r.status_code == 403
+    # агент через прокси: внешний адрес - IP сервера, который задал редактор
+    r = await client.patch(f"/api/servers/{other}", json={"agent_ip": "198.51.100.66"}, headers=eh)
+    assert r.status_code == 200, r.text
+    rep = _report(proxy="socks5://198.51.100.1:1080")
+    assert (await client.post("/api/agent/report", json=rep, headers=hdr)).status_code == 200
+    async with factory() as s:
+        assert (await s.get(Server, other)).external_ip == "198.51.100.66"
+    assert await denied("198.51.100.66")
+    # туннель GRE: адрес пира
+    async with factory() as s:
+        srv = await s.get(Server, other)
+        srv.last_report = {**srv.last_report, "proxy": "", "gre_path": {"via": "gre", "since": 1}}
+        await s.commit()
+    assert await denied("198.51.100.66")
+    # частный адрес
+    async with factory() as s:
+        srv = await s.get(Server, other)
+        srv.external_ip, srv.last_report = "10.0.0.8", {**srv.last_report, "gre_path": {"via": "direct", "since": 1}}
+        await s.commit()
+    assert await denied("10.0.0.8")
+
+
 def test_backup_audit_gb_binary():
     from app import backup_growth
     assert backup_growth.fmt_size(200 * 2**30) == "200 ГБ"

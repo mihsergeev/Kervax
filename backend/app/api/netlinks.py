@@ -115,13 +115,13 @@ async def add_link(server_id: int, body: LinkIn, user: CurrentUser, session: Ses
     if netlinks.host_forbidden(host):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "localhost и адреса метаданных облака проверять нельзя")
     # Связь - TCP с ноды на этот адрес: с любым адресом это сканер сети изнутри ноды. Не админу -
-    # только подтвержденный внешний адрес сервера парка из своих групп (netlinks.fleet_hosts)
+    # только внешний адрес сервера парка из своих групп, который видела панель (netlinks.fleet_hosts)
     if user.role != "admin":
         visible = [s for s in await session.scalars(select(Server)) if group_allowed(user, s.group_name)]
         if not netlinks.fleet_host_ok(host, visible):
             raise HTTPException(status.HTTP_403_FORBIDDEN,
-                                "Связь можно завести только на подтвержденный адрес сервера панели из своих "
-                                "групп. Связь с другим адресом может создать администратор")
+                                "Связь можно завести только на внешний адрес сервера панели из своих групп, "
+                                "который видела панель. Связь с другим адресом может создать администратор")
     target = None
     if body.target_server_id is not None:
         if body.target_server_id == server.id:

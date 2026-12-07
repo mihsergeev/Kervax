@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import delete, select, update
 
-from app import tg_fmt
+from app import open_ports, tg_fmt
 from app.models import Server, ServerLink, LinkSample
 
 MAX_PER_SERVER = 16  # как linkMax в агенте: больше он и не проверит
@@ -68,17 +68,30 @@ def _canon_ip(v) -> str:
         return ""
 
 
+def _observed(s) -> str:
+    """Внешний адрес, который панель сама видела источником отчетов, хоть и без подтверждения
+    (установка по умолчанию: TRUSTED_PROXIES=private), если он публичный. Не берем, когда агент
+    ходит через прокси или туннелем GRE: тогда в external_ip записан IP сервера или адрес пира,
+    а их правит редактор."""
+    rep = s.last_report if isinstance(getattr(s, "last_report", None), dict) else {}
+    path = rep.get("gre_path")
+    if rep.get("proxy") or (isinstance(path, dict) and path.get("via") == "gre"):
+        return ""
+    ip = _canon_ip(getattr(s, "external_ip", ""))
+    return ip if ip and open_ports.is_public(ip) else ""
+
+
 def fleet_hosts(servers) -> set[str]:
-    """Адреса серверов панели, на которые связь может завести не админ: только подтвержденные
-    панелью - внешний адрес, с которого агент пришел по доверенному пути (external_ip_ok), и
-    последние подтвержденные адреса по семействам (confirmed_ip4/6). Имя сервера, hostname и
-    local_ip пишет отчет ноды, IP сервера и адрес подключения правит редактор сам: через них
-    связь уходила на любой адрес, в том числе внутренний (сканер сети изнутри ноды)."""
+    """Адреса серверов панели, на которые связь может завести не админ: подтвержденные панелью -
+    внешний адрес, с которого агент пришел по доверенному пути (external_ip_ok), последние
+    подтвержденные адреса по семействам (confirmed_ip4/6) - и публичный адрес, с которого панель
+    сама получала отчеты (_observed). Имя сервера, hostname и local_ip пишет отчет ноды, IP
+    сервера и адрес подключения правит редактор сам: через них связь уходила на любой адрес, в
+    том числе внутренний (сканер сети изнутри ноды)."""
     out: set[str] = set()
     for s in servers:
         vals = [getattr(s, "confirmed_ip4", ""), getattr(s, "confirmed_ip6", "")]
-        if getattr(s, "external_ip_ok", False):
-            vals.append(s.external_ip)
+        vals.append(s.external_ip if getattr(s, "external_ip_ok", False) else _observed(s))
         out |= {ip for ip in map(_canon_ip, vals) if ip}
     return out
 
