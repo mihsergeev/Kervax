@@ -2568,9 +2568,13 @@ async def server_autoban(server_id: int, user: CurrentUser, session: SessionDep,
     где бан не работает, и история банов за days дней."""
     server = await _get_or_404(server_id, session, user)
     now = datetime.now(timezone.utc)
+    ids = await autoban_mod.enrolled_ids(session)
     return {"view": autoban_mod.view(server, now),
             "history": await autoban_mod.history(session, server.id, days=days),
-            "helper": str(((server.last_report or {}).get("setup_versions") or {}).get("autoban-setup") or "")}
+            "helper": str(((server.last_report or {}).get("setup_versions") or {}).get("autoban-setup") or ""),
+            # получает ли нода белый список панели (включал ли автобан админ); список еще не
+            # заводили - первый тик планировщика засеет его по режиму в отчетах
+            "enrolled": ids is None or server.id in ids}
 
 
 @router.post("/{server_id}/autoban", response_model=BackupCommandOut)
@@ -2593,12 +2597,17 @@ async def server_autoban_cmd(server_id: int, body: AutobanCmdIn, user: AdminUser
     else:
         # белый список панели получают только ноды, где автобан включил админ; при включении
         # список уходит раньше режима, чтобы первый же бан не задел свои адреса
-        now = datetime.now(timezone.utc)
-        await autoban_mod.set_enrolled(session, server.id, body.op == "on", now)
+        await autoban_mod.set_enrolled(session, server.id, body.op == "on")
         if body.op == "on":
-            await autoban_mod.allow_command(session, server, now)
-    c = BackupCommand(server_id=server_id, action="autoban", mode=body.op, payload=payload, created_by=user.username)
-    session.add(c)
+            allow = await autoban_mod.allow_command(session, server, datetime.now(timezone.utc), user.username)
+    # helper уже в режиме on (включили на ноде или до этой версии): "on" только подключает ноду к
+    # белому списку панели, режим не трогаем
+    if body.op == "on" and autoban_mod.reported_mode(server) == "on":
+        c = allow
+    else:
+        c = BackupCommand(server_id=server_id, action="autoban", mode=body.op, payload=payload,
+                          created_by=user.username)
+        session.add(c)
     await session.commit()
     await session.refresh(c)
     await audit.record(session, user.username, "autoban_unban" if body.op == "unban" else "autoban_mode",

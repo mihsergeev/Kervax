@@ -311,7 +311,7 @@ async def test_allow_list_only_to_nodes_where_admin_enabled_it_and_only_their_gr
     assert c.paths == ["192.0.2.50/32", "192.0.2.77/32", "198.51.100.20/32", "198.51.100.21/32"]
     # админ выключил автобан на ноде: больше не шлем, даже если нода пишет mode=on
     async with factory() as s:
-        await autoban.set_enrolled(s, 1, False, NOW)
+        await autoban.set_enrolled(s, 1, False)
         await s.commit()
     assert await autoban.sync_allow(factory, NOW + timedelta(hours=1)) == 0
     await engine.dispose()
@@ -319,21 +319,29 @@ async def test_allow_list_only_to_nodes_where_admin_enabled_it_and_only_their_gr
 
 async def test_first_run_keeps_nodes_where_autoban_already_works(tmp_path):
     """Первый тик после обновления: нода, где helper уже в режиме on, остается в рассылке, нода,
-    где админ последним нажал watch, - нет. Дальше включает только админ."""
+    где админ последним нажал watch, - нет. Несвежий отчет (панель обновлялась, нода молчала) тоже
+    засевает: иначе нода, вернувшись, осталась бы без списка. Дальше включает только админ."""
+    import json
+
+    from app import settings_store
+
     engine, factory = await _factory(tmp_path)
     async with factory() as s:
         on = _srv(_block())
         on.external_ip, on.external_ip_ok = "198.51.100.20", True
         off = _srv(_block())
         off.id, off.name, off.token_hash = 2, "web-b", "y"
-        s.add_all([on, off, BackupCommand(server_id=2, action="autoban", mode="on"),
+        stale = _srv(_block(ts=T - 7 * 86400))
+        stale.id, stale.name, stale.token_hash = 3, "web-s", "w"
+        s.add_all([on, off, stale, BackupCommand(server_id=2, action="autoban", mode="on"),
                    BackupCommand(server_id=2, action="autoban", mode="watch")])
         await s.commit()
     assert await autoban.sync_allow(factory, NOW) == 1
     async with factory() as s:
+        assert json.loads(await settings_store.get_raw(s, autoban.ON_KEY))["ids"] == [1, 3]
         assert [c.server_id for c in await s.scalars(select(BackupCommand).where(BackupCommand.mode == "allow"))] == [1]
         late = _srv(_block())
-        late.id, late.name, late.token_hash = 3, "web-c", "z"
+        late.id, late.name, late.token_hash = 4, "web-c", "z"
         s.add(late)
         await s.commit()
     assert await autoban.sync_allow(factory, NOW + timedelta(minutes=1)) == 0
@@ -346,7 +354,7 @@ async def test_api_view_unban_and_settings(client, auth_headers):
     r = await client.post("/api/servers", json={"name": "k8s-a"}, headers=auth_headers)
     token, sid = r.json()["token"], r.json()["server"]["id"]
     now = int(datetime.now(timezone.utc).timestamp())
-    blk = _block(ts=now, bans=[{**BAN, "since": now - 60, "until": now + 86000}])
+    blk = _block(ts=now, mode="watch", bans=[{**BAN, "since": now - 60, "until": now + 86000}])
     rep = {"hostname": "k8s-a", "os": "U", "agent_version": "2.54", "cpu_percent": 5, "mem_used": 1, "mem_total": 2,
            "extras": {"autoban": blk}}
     hdr = {"Authorization": f"Bearer {token}"}
@@ -378,6 +386,30 @@ async def test_api_view_unban_and_settings(client, auth_headers):
     assert r.json()["digest"] == "hour"
     r = await client.put("/api/autoban/settings", json={"allow": [{"net": "example.com"}]}, headers=auth_headers)
     assert r.status_code == 400
+
+
+async def test_api_on_when_node_already_on_enrolls_without_mode_command(client, auth_headers):
+    """Автобан включили на ноде не из панели: карточка говорит, что список панели не идет, а
+    кнопка "on" добавляет ноду в рассылку и шлет список, режим не трогает."""
+    import json
+
+    from app import settings_store
+
+    r = await client.post("/api/servers", json={"name": "k8s-a"}, headers=auth_headers)
+    token, sid = r.json()["token"], r.json()["server"]["id"]
+    async with client._transport.app.state.session_factory() as s:
+        await settings_store.set_raw(s, autoban.ON_KEY, json.dumps({"ids": []}))
+    now = int(datetime.now(timezone.utc).timestamp())
+    rep = {"hostname": "k8s-a", "os": "U", "agent_version": "2.55", "cpu_percent": 5, "mem_used": 1, "mem_total": 2,
+           "extras": {"autoban": _block(ts=now)}}
+    hdr = {"Authorization": f"Bearer {token}"}
+    assert (await client.post("/api/agent/report", json=rep, headers=hdr)).status_code == 200
+    assert (await client.get(f"/api/servers/{sid}/autoban", headers=auth_headers)).json()["enrolled"] is False
+    r = await client.post(f"/api/servers/{sid}/autoban", json={"op": "on"}, headers=auth_headers)
+    assert r.status_code == 200
+    assert (await client.get(f"/api/servers/{sid}/autoban", headers=auth_headers)).json()["enrolled"] is True
+    cmds = (await client.get("/api/agent/commands", headers=hdr)).json()
+    assert [c["mode"] for c in cmds.get("backup_commands") or [] if c["action"] == "autoban"] == ["allow"]
 
 
 def test_panel_allow_takes_only_verified_server_addresses():

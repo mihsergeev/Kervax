@@ -29,6 +29,8 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from zoneinfo import ZoneInfo
 
@@ -489,10 +491,9 @@ def allow_sha(items: list[tuple[str, str]]) -> str:
 ON_KEY = "autoban_on"
 
 
-async def _enrolled(session) -> set[int] | None:
-    """Серверы, где админ включил автобан; None - список еще не заводили (первый старт версии)."""
-    raw = await settings_store.get_raw(session, ON_KEY)
-    if raw is None:
+def _parse_enrolled(raw: str | None) -> set[int] | None:
+    """None - список еще не заводили (нет строки или пустое значение: первый запуск версии)."""
+    if not raw:
         return None
     try:
         d = json.loads(raw)
@@ -502,12 +503,24 @@ async def _enrolled(session) -> set[int] | None:
     return {int(x) for x in ids or [] if isinstance(x, int) and not isinstance(x, bool)}
 
 
-async def _seed_enrolled(session, now: datetime) -> set[int]:
-    """Первый запуск версии: автобан уже включен там, где админ нажимал "on" (команды за
-    неделю) или где helper сейчас в режиме on. Иначе на работающих нодах список перестал бы
-    обновляться. Один раз: дальше включает только админ."""
-    servers = list(await session.scalars(select(Server)))
-    on = {s.id for s in servers if str((block(s.last_report, now) or {}).get("mode") or "") == "on"}
+async def enrolled_ids(session) -> set[int] | None:
+    """Серверы, где админ включил автобан, без блокировки (для карточки)."""
+    return _parse_enrolled(await settings_store.get_raw(session, ON_KEY))
+
+
+def reported_mode(srv: Server) -> str:
+    """Режим, который helper последним прислал в отчете, без оглядки на свежесть."""
+    ex = (srv.last_report or {}).get("extras")
+    b = ex.get("autoban") if isinstance(ex, dict) else None
+    return str(b.get("mode") or "") if isinstance(b, dict) else ""
+
+
+async def _seed_enrolled(session) -> set[int]:
+    """Первый запуск версии: автобан уже включен там, где helper в последнем отчете в режиме on
+    (отчет может быть и несвежим: панель обновлялась) или где админ последней командой режима
+    нажал "on". Иначе на работающих нодах список перестал бы обновляться. Один раз: дальше
+    включает только админ."""
+    on = {s.id for s in await session.scalars(select(Server)) if reported_mode(s) == "on"}
     rows = (await session.execute(
         select(BackupCommand.server_id, BackupCommand.mode).where(
             BackupCommand.action == "autoban", BackupCommand.mode.in_(("on", "watch", "off")))
@@ -518,28 +531,27 @@ async def _seed_enrolled(session, now: datetime) -> set[int]:
     return on
 
 
-async def _load_enrolled(session, now: datetime) -> set[int]:
-    cur = await _enrolled(session)
-    if cur is None:
-        cur = await _seed_enrolled(session, now)
-        await _save_enrolled(session, cur)
-    return cur
+async def _locked_enrolled(session) -> tuple[AppSetting, set[int]]:
+    """Строка списка под FOR UPDATE (до коммита вызывающего) и ее значение; при первом запуске -
+    засев. Строки еще нет - вставка on_conflict: второй ждет первого на ней, а не падает на
+    ключе и не засевает второй раз. На SQLite вставка - уже блокировка записи базы."""
+    insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+    await session.execute(insert(AppSetting).values(key=ON_KEY, value="")
+                          .on_conflict_do_nothing(index_elements=["key"]))
+    row = await session.scalar(select(AppSetting).where(AppSetting.key == ON_KEY)
+                               .with_for_update().execution_options(populate_existing=True))
+    ids = _parse_enrolled(row.value)
+    if ids is None:
+        ids = await _seed_enrolled(session)
+        row.value = json.dumps({"ids": sorted(ids)})
+    return row, ids
 
 
-async def _save_enrolled(session, ids: set[int]) -> None:
-    value = json.dumps({"ids": sorted(ids)})
-    row = await session.get(AppSetting, ON_KEY)
-    if row is None:
-        session.add(AppSetting(key=ON_KEY, value=value))
-    else:
-        row.value = value
-
-
-async def set_enrolled(session, server_id: int, on: bool, now: datetime) -> None:
+async def set_enrolled(session, server_id: int, on: bool) -> None:
     """Админ переключил режим автобана на ноде: "on" - нода получает белый список панели,
     watch и off - больше нет. Коммит - за вызывающим."""
-    cur = await _load_enrolled(session, now)
-    await _save_enrolled(session, cur | {server_id} if on else cur - {server_id})
+    row, cur = await _locked_enrolled(session)
+    row.value = json.dumps({"ids": sorted(cur | {server_id} if on else cur - {server_id})})
 
 
 def node_allow(cfg: dict, node: Server, servers: list[Server], locations: list[Location],
@@ -550,14 +562,16 @@ def node_allow(cfg: dict, node: Server, servers: list[Server], locations: list[L
     return [n for n, _lab in panel_allow(cfg, servers, locations, keep, group=node.group_name or "")]
 
 
-async def allow_command(session, node: Server, now: datetime) -> BackupCommand:
-    """Команда autoban mode=allow со списком для этой ноды (в сессию, без коммита)."""
+async def allow_command(session, node: Server, now: datetime, by: str = "") -> BackupCommand:
+    """Команда autoban mode=allow со списком для этой ноды (в сессию, без коммита); by - админ,
+    нажавший "on" (без него - планировщик)."""
     servers = list(await session.scalars(select(Server)))
     locations = list(await session.scalars(select(Location)))
     cfg = await load_settings(session)
     keep = frozenset(s.id for s in servers if _pending(s, now))
     c = BackupCommand(server_id=node.id, action="autoban", mode="allow",
-                      paths=node_allow(cfg, node, servers, locations, keep), origin="auto")
+                      paths=node_allow(cfg, node, servers, locations, keep),
+                      origin="" if by else "auto", created_by=by)
     session.add(c)
     return c
 
@@ -571,7 +585,7 @@ async def sync_allow(session_factory, now: datetime) -> int:
         servers = list(await session.scalars(select(Server)))
         locations = list(await session.scalars(select(Location)))
         cfg = await load_settings(session)
-        enrolled = await _load_enrolled(session, now)
+        _row, enrolled = await _locked_enrolled(session)
         # правки админа уходят сразу, а сокращение списка из-за неподтвержденных адресов - нет,
         # пока сервер не отчитался после старта (SETTLE)
         keep = frozenset(s.id for s in servers if _pending(s, now))
