@@ -88,15 +88,15 @@ async def _lockout_alert(session, settings, ban: LoginBan) -> None:
     keys = list(dict.fromkeys(b.key for b in quiet if b.key != ban.key))
     if keys:
         lines.append(f"За сутки еще: {tg_fmt.names(keys)}")
-    elif ban.logins:
-        lines.append(f"Логины: {await _known_logins(session, ban.logins)}")
+    elif getattr(ban, "tried", None):
+        lines.append(f"Логины: {await _known_logins(session, ban.tried)}")
     await alerts.security_alert(session, settings, "\n".join(lines))
 
 
-async def _known_logins(session, logins: str) -> str:
-    """Логины для алерта: только те, что есть в панели. Остальные пишет атакующий (текст в чат
-    алертов), вместо них "?" и сколько их: "admin, ? x3"."""
-    names = [x.strip() for x in logins.split(",") if x.strip()]
+async def _known_logins(session, names: list[str]) -> str:
+    """Логины для алерта: только те, что есть в панели, сравнение строк как есть. Остальные пишет
+    атакующий (текст в чат алертов), вместо них "?" и сколько их: "admin, ? x3"."""
+    names = list(dict.fromkeys(n for n in names if n))
     have = set(await session.scalars(select(User.username).where(User.username.in_(names)))) if names else set()
     known = [x for x in names if x in have]
     other = len(names) - len(known)

@@ -153,7 +153,7 @@ async def record_failure(
     ее включила (для записи в журнал и алерта), иначе None."""
     g = guard or Guard()
     moment = _now(now)
-    session.add(LoginFailure(key=key, ts=moment, username=username[:64]))
+    session.add(LoginFailure(key=key, ts=moment, username=stored_login(username)))
     # чистим то, что уже никогда не попадёт в окно, — таблицы не растут
     await session.execute(delete(LoginFailure).where(
         LoginFailure.ts < moment - timedelta(seconds=WINDOW), ~LoginFailure.key.startswith(USER_PREFIX)))
@@ -172,11 +172,21 @@ async def record_failure(
             key=key, created_at=moment, until=moment + timedelta(minutes=minutes), failures=n,
             logins=", ".join(names)[:255], repeat=prev is not None,
         )
+        # какие логины пробовали, списком как есть (без склейки и обрезки): алерт берет из него только
+        # существующие учетки (api/auth.py)
+        ban.tried = names
         session.add(ban)
         # после блокировки счет с нуля: когда она кончится, у адреса снова max_failures попыток
         await session.execute(delete(LoginFailure).where(LoginFailure.key == key))
     await session.commit()
     return ban
+
+
+def stored_login(username: str) -> str:
+    """Логин для login_failures (до 64 знаков, как у учеток). Длиннее - с меткой "~" вместо
+    последнего знака: обрезанный чужой текст не совпадет с именем учетки и не попадет в алерт."""
+    username = username or ""
+    return username if len(username) <= 64 else username[:63] + "~"
 
 
 def source_key(ip: str) -> str:
@@ -227,7 +237,7 @@ async def record_user_failure(session: AsyncSession, username: str, *, now: floa
     """Неудача под логином (существующим или нет - одинаково, иначе задержка выдавала бы, есть
     ли такая учетка). Коммит - за record_failure или вызывающим."""
     moment = _now(now)
-    session.add(LoginFailure(key=_user_key(username), ts=moment, username=(username or "")[:64]))
+    session.add(LoginFailure(key=_user_key(username), ts=moment, username=stored_login(username)))
     await session.execute(delete(LoginFailure).where(
         LoginFailure.key.startswith(USER_PREFIX), LoginFailure.ts < moment - timedelta(seconds=USER_WINDOW)))
 

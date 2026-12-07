@@ -287,3 +287,22 @@ async def test_lockout_alert_names_only_existing_logins(client: httpx.AsyncClien
     assert len(sent) == 1
     assert "Логины: admin, ? x2" in sent[0]
     assert "boss" not in sent[0] and "root" not in sent[0]
+
+
+async def test_alert_does_not_build_existing_logins_from_attacker_input(client: httpx.AsyncClient, monkeypatch):
+    """Логин с запятой не дает имени из своих частей, а обрезанный длинный - имени существующей
+    учетки: в алерт попадают только точные совпадения."""
+    from app.security import hash_password
+    from app.models import User
+
+    sent = await _alerts(monkeypatch)
+    long_user = "u" * 64
+    async with client._transport.app.state.session_factory() as s:  # type: ignore[attr-defined]
+        s.add(User(username=long_user, password_hash=hash_password("long-pass-2026"), role="viewer"))
+        await s.commit()
+    ip = _from("203.0.113.81")
+    for name in ("x,admin", "x,admin", long_user + "zz", long_user + "zz", "admin,x"):
+        await client.post("/api/auth/login", json={"username": name, "password": "bad"}, headers=ip)
+    assert len(sent) == 1
+    assert "Логины: ? x3" in sent[0]
+    assert "admin" not in sent[0].split("Логины:")[1] and long_user not in sent[0]
