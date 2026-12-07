@@ -1715,6 +1715,9 @@ const EN: Record<string, string> = {
   '{pod}: в образе нет {cli}, опросить базу нечем': '{pod}: the image has no {cli}, nothing to query the database with',
   '{pod}: база не пустила helper, нужен пароль, а в окружении пода его нет': '{pod}: the database refused the helper, it needs a password and the pod environment has none',
   '{pod}: база не ответила за 10 с': '{pod}: the database did not answer within 10 s',
+  '{pod}: до лимита памяти контейнера меньше 64 МиБ - опрос не запускался, чтобы его не убил OOM':
+    '{pod}: less than 64 MiB left under the container memory limit - not queried, so that the OOM killer does not take it',
+  '{pod}: контейнер приостановлен (freeze) - опрос не запускался': '{pod}: the container is paused (frozen) - not queried',
   '{pod}: не удалось опросить базу': '{pod}: could not query the database',
   'база не ответила на опрос инвентаря': 'the database did not answer the inventory query',
   'маршруты приходят по xDS — панель их не читает': 'routes come via xDS — the panel does not read them',

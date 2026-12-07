@@ -46,6 +46,10 @@
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
 #
+# 0.12: page cache counted as used: a container with a big cache but little else under its limit was
+# skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
+# a container at its memory limit or a frozen one is skipped the same way ("memory", "frozen"), and
+# the python or node it runs asks the OOM killer to take it first.
 # 0.11: the client could go into the memory cgroup of a container at its limit and get the
 # container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
 # above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
@@ -73,7 +77,7 @@
 # namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.11  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.12  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -376,7 +380,8 @@ ns_as() { # pid binary (as seen inside) -> nsenter options
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
@@ -399,7 +404,15 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
     while :; do
       [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
       m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
-      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
       [ -n "$x" ] || break
       x=${x%/*}
     done
@@ -446,6 +459,20 @@ nsx() { # pid seconds "nsenter options" command... -> the command in those names
   timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
 while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
+# docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
+# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# cg_of cannot join is no reason here: docker exec confines the command itself
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
 }
 
 nsx_why() { case "$1" in 122) echo memory ;; 123) echo frozen ;; 125) echo cgroup ;; *) return 1 ;; esac; }
@@ -606,6 +633,11 @@ sup_ask() { # pid conf -> rows like SUP_PY prints, from the host
 SUP_PY='
 import sys, re, os
 try:
+    with open("/proc/self/oom_score_adj", "w") as f:
+        f.write("1000")
+except Exception:
+    pass
+try:
     import xmlrpc.client as xc
 except ImportError:
     import xmlrpclib as xc
@@ -692,6 +724,7 @@ sup_conf() { # pid -> its config file as seen inside its root
 # pm2: the axon client inside pm2 itself, by the daemon's node; prints the same rows or "E why"
 PM2_JS='
 const fs = require("fs"), path = require("path");
+try { fs.writeFileSync("/proc/self/oom_score_adj", "1000") } catch (e) {}
 const home = process.argv[1], dirs = process.argv.slice(2);
 let axon, rpc;
 // pm2 7 keeps its axon client inside the package (modules/), pm2 5 among its dependencies
@@ -784,7 +817,9 @@ while IFS=$'\t' read -r P KIND; do
       # a docker container's own python by docker exec, confined like the container itself and as
       # the daemon's user (its socket is often its root's only), as for pm2; elsewhere as ns_as
       # says, and in its cgroup (nsx)
-      if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
+      if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P" && r=$(dx_why "$id" "$P"); then
+        printf 'E\t%s\n' "$r" > "$TMPD/out"
+      elif [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
         timeout -k 5 "$TO" docker exec -u "$(ids_of "$P" | tr ' ' :)" "$id" "$py" -E -s -c "$SUP_PY" "$conf" \
           < /dev/null > "$TMPD/out" 2>/dev/null
       elif o=$(ns_as "$P" "$py"); then
@@ -808,7 +843,9 @@ while IFS=$'\t' read -r P KIND; do
     : > "$TMPD/out"
     # a docker container's own node runs there by docker exec, confined like the container itself
     # (as its root too: pm2 keeps rpc.sock to its own user); elsewhere as ns_as says, in its cgroup
-    if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
+    if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P" && r=$(dx_why "$id" "$P"); then
+      printf 'E\t%s\n' "$r" > "$TMPD/out"
+    elif [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ] && ! on_host "$P"; then
       # shellcheck disable=SC2046
       timeout -k 5 "$TO" docker exec -u "$(ids_of "$P" | tr ' ' :)" "$id" "$exe" -e "$PM2_JS" "$home" \
         $(pm2_dirs "$P" "$home" | sort -u) < /dev/null > "$TMPD/out" 2>/dev/null

@@ -33,6 +33,7 @@
 # (root's file, the boot id and the seconds): all its forward steps of one boot together stay
 # within 6 hours. A step back does not give any of it back. A sync confirmed by the time daemon
 # starts the count over; a reboot does too, and a reboot is not the panel's to make.
+# 0.8: no change in behaviour, one check written as if-then (shellcheck SC2015).
 # 0.7: 0.6 gave 6 hours more for every day of uptime, so a node up for a month could be walked
 # ahead by a week in a series of requests. The budget is 6 hours once, and 30 minutes more for
 # every 24 hours of uptime: enough for the drift of a clock without NTP, not for a jump.
@@ -51,7 +52,7 @@ REQ_DIR="$STATE_DIR/tsync-req"
 RES_DIR="$STATE_DIR/tsync-res"
 AGENT_USER=kervax
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node, so it is installed on the first pass too
 if ! getent group "$AGENT_USER" >/dev/null 2>&1; then
   echo "No Kervax agent on this node (group '$AGENT_USER' is missing). Add the node in the panel first." >&2
@@ -112,7 +113,7 @@ _set_floor() {
 _boot() { tr -cd '0-9a-f-' < "$BOOT_ID" 2>/dev/null | head -c 64; }
 _forward() {
   local b s
-  [ -f "$FORWARD" ] && [ ! -L "$FORWARD" ] || { echo 0; return; }
+  if [ ! -f "$FORWARD" ] || [ -L "$FORWARD" ]; then echo 0; return; fi
   read -r b s < <(head -c 128 "$FORWARD" 2>/dev/null) || true
   s=$(printf '%s' "${s:-}" | tr -cd '0-9' | head -c 12)
   if [ -n "${b:-}" ] && [ "$b" = "$(_boot)" ]; then echo "${s:-0}"; else echo 0; fi
@@ -128,7 +129,7 @@ _budget() {
 _set_forward() {
   local t
   t=$(mktemp "$FORWARD.XXXXXX") || return 0
-  echo "$(_boot) $1" > "$t" && chmod 0644 "$t" && mv -fT "$t" "$FORWARD" || rm -f "$t"
+  { echo "$(_boot) $1" > "$t" && chmod 0644 "$t" && mv -fT "$t" "$FORWARD"; } || rm -f "$t"
 }
 
 # the active time daemon ('' = none is running)

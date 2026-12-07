@@ -104,6 +104,8 @@
 # mount namespace stayed in the helper's cgroup: outside the container's device cgroup (a device node
 # its root made opened there) and its limits. It runs in the cgroup of the process now (cgroup v2, or
 # devices, pids and memory of v1), and nothing runs when that cannot be joined.
+# 0.13: page cache counted as used: a container with a big cache but little else under its limit was
+# skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now.
 # 0.12: the client could go into the memory cgroup of a container at its limit and get the
 # container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
 # above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
@@ -113,7 +115,7 @@
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.12  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.13  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -317,7 +319,8 @@ ns_as() { # pid binary -> nsenter options: the process' own user (root's binary 
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
@@ -340,7 +343,15 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
     while :; do
       [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
       m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
-      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
       [ -n "$x" ] || break
       x=${x%/*}
     done

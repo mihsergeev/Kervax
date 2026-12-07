@@ -326,7 +326,8 @@ M = 1 << 20
 
 @pytest.mark.parametrize("case,rc", [
     ("plenty", 0), ("no-limit", 0), ("own-tight", 122), ("parent-tight", 122), ("own-frozen", 123),
-    ("parent-frozen", 123)])
+    ("parent-frozen", 123), ("cache-at-limit", 0), ("anon-at-limit", 122), ("shmem-at-limit", 122),
+    ("old-kernel-cache", 0), ("old-kernel-active-cache", 122), ("parent-cache-at-limit", 0)])
 def test_queues_memory_headroom_and_freeze_along_the_chain(tmp_path, case, rc):
     # 0.11 входил в memcg контейнера на его лимите: клиент на 20 МБ - и OOM убивал приложение (с
     # memory.oom.group - весь контейнер); в приостановленный контейнер - ждал таймаут
@@ -346,6 +347,22 @@ def test_queues_memory_headroom_and_freeze_along_the_chain(tmp_path, case, rc):
         lv[own]["cgroup.freeze"] = "1"
     elif case == "parent-frozen":
         lv[parent]["cgroup.freeze"] = "1"
+    # 5267105 считал page cache занятым: лимит 256m, anon ~50 KB, file 250 MB - и опрос не шел (122).
+    # Свободно то, что ядро может выбросить: file без shmem (tmpfs остается), без shmem в memory.stat -
+    # inactive_file; нет memory.stat - весь current занят (own-tight выше)
+    elif case.endswith("at-limit") or case.startswith("old-kernel"):
+        lvl = parent if case.startswith("parent") else own
+        if lvl == parent:
+            lv[parent]["memory.max"] = str(1000 * M)
+        lv[lvl]["memory.current"] = str(int(lv[lvl]["memory.max"]) - 1 * M)
+        file = 250 * M if case != "anon-at-limit" else 1 * M
+        stat = {"cache-at-limit": f"anon 49152\nfile {file}\nshmem 0\ninactive_file {file - 10 * M}\n",
+                "parent-cache-at-limit": f"anon 49152\nfile {file}\nshmem 0\ninactive_file {file}\n",
+                "anon-at-limit": f"anon {200 * M}\nfile {file}\nshmem 0\ninactive_file {file}\n",
+                "shmem-at-limit": f"anon 49152\nfile {file}\nshmem {file - 20 * M}\ninactive_file {file}\n",
+                "old-kernel-cache": f"anon 49152\nfile {file}\ninactive_file {file - 10 * M}\n",
+                "old-kernel-active-cache": f"anon 49152\nfile {file}\ninactive_file {10 * M}\n"}[case]
+        lv[lvl]["memory.stat"] = stat
     _levels(tmp_path, **lv)
     r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
                     + 'M_CLI=/usr/bin/env\nmyrun "select 1"; echo rc=$?\n')
@@ -384,6 +401,80 @@ def test_queues_client_asks_the_oom_killer_to_take_it_first(tmp_path):
     r, _ = _run(tmp_path, _queues(fake) + "nsx " + PID + " 5 '-m -p' /bin/cat /proc/self/oom_score_adj\n",
                 {"NS_EXEC": "1"})
     assert r.stdout.split() == ["1000"], r.stdout + r.stderr
+
+
+def _dx(tmp, name, body_tag="HELPER_EOF", *extra):
+    fake = _proc(tmp, uid=1000)
+    own = CG.lstrip("/")
+    _levels(tmp, **{own: {"memory.max": str(256 * M), "memory.current": str(100 * M), "cgroup.freeze": "0"}})
+    stub = tmp / "stub"
+    stub.mkdir(exist_ok=True)
+    (stub / "docker").write_text('#!/bin/sh\necho "$*" >> "$DOCKLOG"\n'
+                                 'case "$*" in "inspect -f {{.State.Pid}} gone") echo 0 ;; inspect*) echo ' + PID + ' ;; esac\n')
+    (stub / "docker").chmod(0o755)
+    body = _heredoc(_src(name), body_tag)
+    return fake, "set -u\n" + _sys(_defs(body, "cg_of", "dx_why", *extra).replace("/proc/", f"{fake}/"), fake) + "\n"
+
+
+@pytest.mark.parametrize("case,out", [("plenty", "rc=1"), ("tight", "memory rc=0"), ("frozen", "frozen rc=0"),
+                                      ("gone", "rc=1"), ("no-cgroup", "rc=1")])
+def test_docker_exec_is_skipped_for_a_container_at_its_memory_limit_or_frozen(tmp_path, case, out):
+    # docker exec клиента на 20 МБ в контейнер 64m с приложением на 52 МБ - и OOM убивал приложение;
+    # 125 (cgroup не присоединить) здесь не причина: docker exec изолирует сам
+    fake, code = _dx(tmp_path, "workers-setup.sh")
+    own = tmp_path / "sys/fs/cgroup" / CG.lstrip("/")
+    if case == "tight":
+        (own / "memory.current").write_text(str(256 * M - 10 * M))
+    elif case == "frozen":
+        (own / "cgroup.freeze").write_text("1")
+    elif case == "no-cgroup":
+        (fake / PID / "cgroup").write_text("0::/nowhere\n")
+    c = "gone" if case == "gone" else "c1"
+    r, _ = _run(tmp_path, code + f"w=$(dx_why {c}) && echo $w rc=0 || echo rc=$?\n", {"DOCKLOG": str(tmp_path / "dk")})
+    assert r.stdout.strip() == out, r.stdout + r.stderr
+
+
+def test_dbstat_names_a_container_docker_exec_was_not_run_in(tmp_path):
+    fake, code = _dx(tmp_path, "dbstat-setup.sh", "HELPER_EOF", "dx_ok", "pod_fail", "esc", "inst_name")
+    (tmp_path / "sys/fs/cgroup" / CG.lstrip("/") / "memory.current").write_text(str(256 * M - 10 * M))
+    code += (f'PERR={tmp_path}/perr; : > "$PERR"; FAILS=""\nhave() {{ command -v "$1" >/dev/null; }}\n'
+             'dx_ok db1 && echo ran1; dx_ok db1 && echo ran2; pod_fail pg db1\n'
+             'printf "%s\\n" "$FAILS"; grep -c "inspect" "$DOCKLOG"\n')
+    r, _ = _run(tmp_path, code, {"DOCKLOG": str(tmp_path / "dk")})
+    lines = r.stdout.split("\n")
+    assert "ran" not in r.stdout, r.stdout + r.stderr
+    assert lines[0] == '{"engine":"pg","container":"db1","why":"memory","err":""}', r.stdout + r.stderr
+    assert lines[1] == "1", r.stdout       # один docker inspect на контейнер за прогон
+
+
+@pytest.mark.parametrize("name", ["workers-setup.sh", "dbstat-setup.sh", "webserver-setup.sh"])
+def test_every_docker_exec_into_a_container_checks_its_memory_and_freeze_first(name):
+    src = _src(name)
+    lines = src.split("\n")
+    bad, fn, start = [], None, 0
+    for i, line in enumerate(lines):
+        m = re.match(r"^([a-z_0-9]+)\(\) \{", line)
+        if m:
+            fn, start = m.group(1), i
+        elif line == "}":
+            fn = None
+        if line.lstrip().startswith("#") or not re.search(r"\bdocker exec\b", line):
+            continue
+        scope = lines[start:i] if fn else lines[max(0, i - 4):i]
+        if not any(re.search(r"\bdx_(ok|why)\b", x) for x in scope + [line]):
+            bad.append((fn, line.strip()))
+    assert not bad, bad
+
+
+def test_scripts_run_by_docker_exec_ask_the_oom_killer_to_take_them_first():
+    w, d = _src("workers-setup.sh"), _src("dbstat-setup.sh")
+    sup = w.split("\nSUP_PY='", 1)[1].split("\n'", 1)[0]
+    pm2 = w.split("\nPM2_JS='", 1)[1].split("\n'", 1)[0]
+    my = d.split("\nMY_SH='", 1)[1].split("'", 1)[0]
+    assert '"/proc/self/oom_score_adj", "w"' in sup.split("import xmlrpc", 1)[0]
+    assert 'writeFileSync("/proc/self/oom_score_adj", "1000")' in pm2.split("let axon", 1)[0]
+    assert my.startswith("{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null\n")
+    assert d.count("{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null") == 3
 
 
 def test_no_helper_enters_a_mount_namespace_but_through_nsx():

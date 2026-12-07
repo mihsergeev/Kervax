@@ -45,6 +45,10 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
+# 0.36: page cache counted as used: a container with a big cache but little else under its limit was
+# skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
+# a container at its memory limit or a frozen one (nginx -T, cat of a certificate, a config test) is
+# skipped the same way, with a line in the journal.
 # 0.35: the client could go into the memory cgroup of a container at its limit and get the
 # container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
 # above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
@@ -65,7 +69,7 @@ set -euo pipefail
 #       the process' own root now, by kervax-web-rootio.py: one component at a time with
 #       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
 #       the files of a server on the host itself are read
-KERVAX_SETUP_VERSION=0.35  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.36  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -305,7 +309,7 @@ collect_nginx() {
     # nginx containers (root dumps them via docker exec directly, bypassing the agent proxy)
     docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null \
       | awk '/nginx/{print $1}' | sort -u | while read -r c; do
-        [ -n "$c" ] && docker exec "$c" nginx -T 2>/dev/null | extract_nginx
+        [ -n "$c" ] && dx_ok "$c" && docker exec "$c" nginx -T 2>/dev/null | extract_nginx
       done
   fi
 }
@@ -474,6 +478,7 @@ host_path() {
 # В json-файл попадает и stderr, то есть редкие строки ошибок nginx тоже считаются.
 container_logs() {
   c="$1"
+  dx_ok "$c" || return 0
   mounts=$(docker inspect --format '{{range .Mounts}}{{.Destination}}|{{.Source}}
 {{end}}' "$c" 2>/dev/null)
   logpath=$(docker inspect --format '{{.LogPath}}' "$c" 2>/dev/null)
@@ -550,7 +555,8 @@ HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
@@ -573,7 +579,15 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
     while :; do
       [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
       m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
-      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
       [ -n "$x" ] || break
       x=${x%/*}
     done
@@ -620,6 +634,26 @@ nsx() { # pid seconds "nsenter options" command... -> the command in those names
   timeout -k 2 "$t" /bin/sh -c 'echo 1000 > /proc/self/oom_score_adj || exit 125
 while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
+}
+# docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
+# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# cg_of cannot join is no reason here: docker exec confines the command itself
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
+}
+dx_ok() { # container [its pid] -> status 1 and a line in the journal when docker exec is skipped
+  local w
+  w=$(dx_why "$@") || return 0
+  echo "container $1: ${w/memory/less than 64 MiB left under its memory limit}, docker exec skipped" >&"${NSX_ERR:-2}"
+  return 1
 }
 root_cat() { # pid path-or-pattern...
   local p=$1 g f u
@@ -863,6 +897,7 @@ cfg_test() {
   if [ -n "$c" ]; then
     pid1=$(docker inspect -f '{{.State.Pid}}' "$c" 2>/dev/null) || return 0
     case "$pid1" in ''|0|*[!0-9]*) return 0 ;; esac
+    dx_ok "$c" "$pid1" || return 0
   fi
   cfg_find "$srv" "$pid1" || return 0
   "cfg_$srv" || return 0
@@ -929,6 +964,7 @@ collect_certs() {
   command -v docker >/dev/null 2>&1 || return 0
   while read -r c; do
     [ -n "$c" ] || continue
+    dx_ok "$c" || continue
     while IFS= read -r f; do
       docker exec "$c" cat "$f" 2>/dev/null | cert_add "$c" "$f"
     done < <(docker exec "$c" nginx -T 2>/dev/null | cert_paths)
@@ -1048,6 +1084,7 @@ collect_realip_nginx() {
   fi
   nginx_container_ids | while read -r id pid; do
     if command -v docker >/dev/null 2>&1 && name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null); then
+      dx_ok "$id" "$pid" || continue
       docker exec "$id" nginx -T 2>/dev/null | extract_realip | realip_item nginx "${name#/}"
     elif [ -d "/proc/$pid/root/etc/nginx" ]; then
       root_cat "$pid" /etc/nginx/nginx.conf '/etc/nginx/conf.d/*.conf' '/etc/nginx/sites-enabled/*' \
@@ -1535,7 +1572,8 @@ HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
@@ -1558,7 +1596,15 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
     while :; do
       [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
       m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
-      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
       [ -n "$x" ] || break
       x=${x%/*}
     done

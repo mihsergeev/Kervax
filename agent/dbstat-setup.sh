@@ -81,6 +81,10 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.24: page cache counted as used: a container with a big cache but little else under its limit was
+# skipped (122). What the kernel can drop - file pages but shmem/tmpfs - counts as free now. docker exec into
+# a container at its memory limit or a frozen one is skipped the same way, the database comes as
+# not asked with that reason (a pod too); the scripts it runs ask the OOM killer to take them first.
 # 0.23: the client could go into the memory cgroup of a container at its limit and get the
 # container's own process OOM-killed. It goes in only with 64 MiB left under every memory.max
 # above it (cgroup v2; v1: never into memory), asks the OOM killer to take it first, and does not
@@ -95,7 +99,7 @@
 # container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.23  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.24  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -178,7 +182,7 @@ add_entry() { # engine container version dbs_json users_json conn_used conn_max
 # arguments (`ps` would show them), and only into the container: the host's timeout and nsenter run with
 # the helper's own environment, a container's LD_PRELOAD never reaches a root process.
 PERR=$(mktemp)
-trap 'rm -f "$PERR" "$PERR.rc"' EXIT
+trap 'rm -f "$PERR" "$PERR.rc" "$PERR.dx"' EXIT
 POD_ADD=""  # extra "export NAME='value'" lines after the container's environment (a Redis password)
 FAILS=""
 # a value in single quotes for sh
@@ -244,7 +248,8 @@ for a in (json.load(open(sys.argv[1])).get("process") or {}).get("args") or []:
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it (122; the child counts
+# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
@@ -267,7 +272,15 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
     while :; do
       [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
       m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
-      case "$m:$u" in *[!0-9:]*|:*|*:) ;; *) [ $((m - u)) -ge 67108864 ] || return 2 ;; esac
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+      esac
       [ -n "$x" ] || break
       x=${x%/*}
     done
@@ -315,6 +328,31 @@ nsx() { # pid seconds "nsenter options" command... -> the command in those names
 while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$@"' \
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
+# docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
+# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# cg_of cannot join is no reason here: docker exec confines the command itself
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
+}
+# docker exec into a container only when dx_why lets it; once per container and run, the answer
+# stays in PERR.dx (pod_fail tells why such a database was not asked)
+dx_ok() { # container
+  local w
+  w=$(awk -F'\t' -v c="$1" '$1 == c { print $2; exit }' "$PERR.dx" 2>/dev/null)
+  if [ -z "$w" ]; then
+    w=$(dx_why "$1") || w=ok
+    printf '%s\t%s\n' "$1" "$w" >> "$PERR.dx"
+  fi
+  [ "$w" = ok ]
+}
 # runs `sh -c script` inside the container, in its cgroup too (nsx); stderr of the last call stays in
 # PERR and its exit in PERR.rc (124 - no answer in time, 127 - no client in the image, 125 - its
 # cgroup could not be joined): the calls run in $(...) subshells
@@ -351,12 +389,21 @@ inst_name() { case "$1" in pid:*) pod_name "${1#pid:}" ;; *) printf '%s' "$1" ;;
 # why a database in a pod did not answer: the panel says it instead of "the helper cannot reach it".
 # The first lines of the client's error go along (no password is ever in them)
 pod_fail() { # engine instance [client output]
-  case "$2" in pid:*) ;; *) return 0 ;; esac
-  local e why
+  local e="" why
+  case "$2" in
+    pid:*) ;;
+    *) # a docker container: only when docker exec was not run there (dx_ok)
+       why=$(awk -F'\t' -v c="$2" '$1 == c { print $2; exit }' "$PERR.dx" 2>/dev/null)
+       case "$why" in memory|frozen) ;; *) return 0 ;; esac
+       FAILS="$FAILS${FAILS:+,}{\"engine\":\"$1\",\"container\":\"$(esc "$2")\",\"why\":\"$why\",\"err\":\"\"}"
+       return 0 ;;
+  esac
   e=$({ cat "$PERR"; printf '%s\n' "${3:-}"; } 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | head -3 | tr '\n' ' ' | cut -c1-200)
   if ! have nsenter; then why=nsenter
   else
     case "$(cat "$PERR.rc" 2>/dev/null)" in
+      122) why=memory ;;
+      123) why=frozen ;;
       124) why=timeout ;;
       127) why=client ;;
       *) case "$(printf '%s' "$e" | tr 'A-Z' 'a-z')" in
@@ -396,6 +443,7 @@ pg_q() { # container query
   if [ "${c#pid:}" != "$c" ]; then
     pod_run "${c#pid:}" "$PG_POD" "$q" ""
   elif [ -n "$c" ]; then
+    dx_ok "$c" || return 0
     u=$(docker exec "$c" printenv POSTGRES_USER 2>/dev/null || true)
     d=$(docker exec "$c" printenv POSTGRES_DB 2>/dev/null || true)
     # the superuser named by POSTGRES_USER first: such an image has no role "postgres", and asking
@@ -443,6 +491,7 @@ pg_q_db() { # container db query
   if [ "${c#pid:}" != "$c" ]; then
     pod_run "${c#pid:}" "$PG_POD" "$q" "$db"
   elif [ -n "$c" ]; then
+    dx_ok "$c" || return 0
     u=$(docker exec "$c" printenv POSTGRES_USER 2>/dev/null || true)
     if [ -n "$u" ] && [ "$u" != postgres ]; then
       timeout $TO docker exec "$c" psql -d "$db" -U "$u" -Atqc "$q" 2>/dev/null
@@ -751,7 +800,8 @@ my_host_auth() {
 # mariadb:11 no longer ships a `mysql` command, only `mariadb`, and the query failed silently into
 # /dev/null: the engine appeared in the report while not a single database, size or login did. MYSQL_PWD
 # is a command PREFIX: a separate assignment without export would never reach the client
-MY_SH='if command -v mysql >/dev/null 2>&1; then CLI=mysql; else CLI=mariadb; fi
+MY_SH='{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null
+  if command -v mysql >/dev/null 2>&1; then CLI=mysql; else CLI=mariadb; fi
   PW="${MYSQL_ROOT_PASSWORD:-${MARIADB_ROOT_PASSWORD:-}}"
   F="${MARIADB_ROOT_PASSWORD_FILE:-${MYSQL_ROOT_PASSWORD_FILE:-}}"
   [ -z "$PW" ] && [ -n "$F" ] && PW=$(cat "$F" 2>/dev/null)
@@ -769,6 +819,7 @@ my_run() { # container flags query; flags "-N -B" (values only) or "-B" (with th
       my_host "$fl" "$q"
       ;;
     *)
+      dx_ok "$c" || return 0
       timeout $TO docker exec "$c" sh -c "$MY_SH" sh $fl -e "$q" 2>/dev/null
       ;;
   esac
@@ -972,6 +1023,7 @@ CH_POD='command -v clickhouse-client >/dev/null 2>&1 || exit 127
 exec clickhouse-client "$@"'
 ch_q() { local c="$1" q="$2"
   case "$c" in pid:*) pod_run "${c#pid:}" "$CH_POD" --query "$q"; return ;; esac
+  [ -z "$c" ] || dx_ok "$c" || return 0
   [ -n "$c" ] \
   && timeout $TO docker exec "$c" clickhouse-client --query "$q" 2>/dev/null \
   || timeout $TO clickhouse-client --query "$q" 2>/dev/null; }
@@ -1004,6 +1056,7 @@ TOP_CH=5
 # is read by line number
 ch_mq() { # container queries
   case "$1" in pid:*) pod_run "${1#pid:}" "$CH_POD" -n --format TSV --query "$2"; return ;; esac
+  [ -z "$1" ] || dx_ok "$1" || return 0
   if [ -n "$1" ]; then timeout $TO docker exec "$1" clickhouse-client -n --format TSV --query "$2" 2>/dev/null
   else timeout $TO clickhouse-client -n --format TSV --query "$2" 2>/dev/null; fi
 }
@@ -1086,7 +1139,7 @@ rd_pw() { # container -> the password or nothing
   [ -z "$pw" ] && pw=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" 2>/dev/null | sed -n 's/^REDIS_PASSWORD=//p' | head -1)
   if [ -z "$pw" ]; then
     conf=$(printf '%s\n' "$cmd" | grep -m1 '\.conf$')
-    [ -n "$conf" ] && pw=$(timeout $TO docker exec "$c" cat "$conf" 2>/dev/null | awk '$1 == "requirepass" {print $2; exit}' | tr -d "\"'")
+    [ -n "$conf" ] && dx_ok "$c" && pw=$(timeout $TO docker exec "$c" cat "$conf" 2>/dev/null | awk '$1 == "requirepass" {print $2; exit}' | tr -d "\"'")
   fi
   printf '%s' "$pw"
 }
@@ -1118,11 +1171,12 @@ export KERVAX_RDCONF=$(sq "$conf")"
 rd_cli() { # container args... -> redis-cli output; the password (RDPW) goes on stdin
   local c="$1"; shift
   case "$c" in pid:*) pod_run "${c#pid:}" "$RD_POD" "$@"; return ;; esac
+  [ -z "$c" ] || dx_ok "$c" || return 0
   if [ -z "$RDPW" ]; then
     if [ -n "$c" ]; then timeout $TO docker exec "$c" redis-cli "$@" 2>/dev/null
     else timeout $TO redis-cli "$@" 2>/dev/null; fi
   elif [ -n "$c" ]; then
-    printf '%s\n' "$RDPW" | timeout $TO docker exec -i "$c" sh -c 'read -r REDISCLI_AUTH; export REDISCLI_AUTH; exec redis-cli "$@"' sh "$@" 2>/dev/null
+    printf '%s\n' "$RDPW" | timeout $TO docker exec -i "$c" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; read -r REDISCLI_AUTH; export REDISCLI_AUTH; exec redis-cli "$@"' sh "$@" 2>/dev/null
   else
     printf '%s\n' "$RDPW" | timeout $TO sh -c 'read -r REDISCLI_AUTH; export REDISCLI_AUTH; exec redis-cli "$@"' sh "$@" 2>/dev/null
   fi
@@ -1269,7 +1323,9 @@ measure() { # key container dirs (one per line)
     if [ "$1" = qdrant ]; then
       # Same apparent storage size as the Qdrant snapshot space check. Bound the scan
       # inside the container too: timing out the Docker client alone may leave du running.
-      b=$(timeout "$((SIZE_TO + 5))" docker exec -w /qdrant "$2" sh -c '
+      b=-
+      ! dx_ok "$2" || b=$(timeout "$((SIZE_TO + 5))" docker exec -w /qdrant "$2" sh -c '
+        { echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null
         exec timeout "$1" nice -n 19 du -s --apparent-size -B1 -- "${QDRANT__STORAGE__STORAGE_PATH:-./storage}"
       ' sh "$SIZE_TO" 2>/dev/null) || b=-
       b=${b%%$'\t'*}

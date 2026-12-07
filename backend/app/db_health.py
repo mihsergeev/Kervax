@@ -1042,8 +1042,8 @@ def my_advice(x: dict, lv: dict | None, *, my_count: int = 1, db_size: int = 0) 
 
 
 # почему helper не опросил базу в поде (dbstat-setup 0.17): нет nsenter на ноде, нет клиента в образе,
-# база не пустила, не ответила вовремя, прочее
-FAIL_WHY = ("nsenter", "client", "auth", "timeout", "conn")
+# база не пустила, не ответила вовремя, прочее; 0.24 - контейнер у лимита памяти или приостановлен
+FAIL_WHY = ("nsenter", "client", "auth", "timeout", "conn", "memory", "frozen")
 
 
 def fails(rep: dict, now: datetime) -> list[dict] | None:
