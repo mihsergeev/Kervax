@@ -523,7 +523,8 @@ async def tg_send(
         raise TgRetry(delay)
     if code >= 400:
         raise RuntimeError(f"HTTP {code}: {_tg_why(r)}")
-    r.raise_for_status()
+    if not 200 <= code < 300:  # 3xx: raise_for_status положил бы в текст адрес с токеном
+        raise RuntimeError(f"HTTP {code}")
     try:
         return int(r.json()["result"]["message_id"])
     except Exception:  # noqa: BLE001 - без id сообщение просто не поправить потом
@@ -627,10 +628,10 @@ class _Link:
                     raise httpx.ConnectError(net_guard.FORBIDDEN_TEXT)
                 r = await http.post(url, json={"text": webhook_text(text, parse_mode)})
                 code = _status(r)
-                # без адреса: в адресе вебхука бывает секрет (у Discord токен прямо в пути)
-                if code >= 400:
+                # без адреса: в адресе вебхука бывает секрет (у Discord токен прямо в пути),
+                # а raise_for_status кладет его в текст ошибки - и на 3xx тоже
+                if not 200 <= code < 300:
                     raise RuntimeError(f"HTTP {code}")
-                r.raise_for_status()
                 if self.hook_err is None:
                     self.hook_err = ""
                 return ""

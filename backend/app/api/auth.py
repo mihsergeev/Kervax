@@ -516,7 +516,8 @@ async def _bot_name(api: str, token: str) -> str:
     try:
         async with httpx.AsyncClient(timeout=10) as http:
             r = await http.get(f"{api}/bot{token}/getMe")
-            r.raise_for_status()
+            if r.status_code != 200:  # не raise_for_status: в его тексте адрес с токеном
+                return ""
             return "@" + (r.json().get("result", {}).get("username") or "")
     except Exception:  # noqa: BLE001 — имя бота не критично, покажем пустым
         return ""
@@ -581,7 +582,8 @@ async def telegram_confirm(user: CurrentUser, session: SessionDep) -> TelegramOu
     try:
         async with httpx.AsyncClient(timeout=15) as http:
             r = await http.get(f"{api}/bot{token}/getUpdates", params={"limit": 100})
-            r.raise_for_status()
+            if r.status_code != 200:  # не raise_for_status: в его тексте адрес с токеном
+                raise RuntimeError(f"HTTP {r.status_code}")
             updates = r.json().get("result", [])
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
