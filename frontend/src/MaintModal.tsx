@@ -45,6 +45,18 @@ const DUR: [number, string][] = [
 // и считает дни недели в поясе алертов, а форма показывала часы браузера: "пн 01:00", выбранное в
 // Алматы при алертах по Москве, повторялось в пн 23:00 по Москве, то есть во вторник по Алматы.
 // tz не пришел - часы браузера, как раньше.
+// Пояс алертов под именем, которое ему дает Intl браузера (алиасы вроде Etc/UTC и UTC сходятся
+// в одно), или undefined, если браузер такого пояса не знает: на нем падали бы и wall, и
+// toLocale* в schedText, поэтому проверка одна - при загрузке, дальше время по часам браузера
+function knownTz(tz?: string): string | undefined {
+  if (!tz) return undefined
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: tz }).resolvedOptions().timeZone
+  } catch {
+    return undefined
+  }
+}
+
 function wall(ms: number, tz?: string): string {
   const p: Record<string, string> = {}
   for (const x of new Intl.DateTimeFormat('en-US', {
@@ -107,9 +119,10 @@ function inShort(iso: string, t: T): string {
   return t('{n} дн', { n: Math.round(sec / 86400) })
 }
 
-function emptyForm(): MaintIn {
-  const s = new Date(Date.now() + 3600_000)
-  s.setMinutes(0, 0, 0)
+// начало - следующий полный час по поясу алертов (в поясах со сдвигом xx:30 полный час браузера
+// там не полный)
+function emptyForm(tz?: string): MaintIn {
+  const s = new Date(fromLocalInput(`${wall(Date.now() + 3600_000, tz).slice(0, 13)}:00`, tz))
   return {
     title: '',
     server_ids: [],
@@ -159,11 +172,13 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const [checks, setChecks] = useState<Chk[]>([])
   const [sec, setSec] = useState('over')
   const [draft, setDraft] = useState<{ id: number; form: MaintIn } | null>(null)
-  const [nForm, setNForm] = useState<MaintIn>(emptyForm)
+  const [nForm, setNForm] = useState<MaintIn>(() => emptyForm())
+  const nForm0 = useRef(nForm)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
   const [tz, setTz] = useState<string | undefined>(undefined)
+  const [badTz, setBadTz] = useState<string | undefined>(undefined)
   const mainRef = useRef<HTMLDivElement>(null)
 
   const fail = useCallback(
@@ -177,7 +192,13 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   useEffect(() => {
     load()
     maintTz()
-      .then((r) => setTz(r.tz || undefined))
+      .then((r) => {
+        const z = knownTz(r.tz)
+        setTz(z)
+        setBadTz(r.tz && !z ? r.tz : undefined)
+        // нетронутая форма нового окна - с полным часом уже по поясу алертов
+        if (z) setNForm((f) => (f === nForm0.current ? emptyForm(z) : f))
+      })
       .catch(() => {})
     listServers()
       .then((ss) =>
@@ -250,7 +271,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const create = () =>
     act(async () => {
       const w = await createMaint(nForm)
-      setNForm(emptyForm())
+      setNForm(emptyForm(tz))
       await load()
       maintReload()
       setSec(`w${w.id}`)
@@ -533,7 +554,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                     {!isViewer && (
                       <>
                         <div className="srv-nav-grp rt-cap">{t('Настройки окна')}</div>
-                        <MaintFields form={form} setForm={setForm} servers={servers} checks={checks} full tz={tz} />
+                        <MaintFields form={form} setForm={setForm} servers={servers} checks={checks} full tz={tz} badTz={badTz} />
                         <div className="srv-nav-grp rt-cap">{t('Удаление')}</div>
                         <div className="ans-acts">
                           <button className="ghost danger-btn" disabled={busy} onClick={() => remove(curW)}>
@@ -550,7 +571,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                     <p className="muted small al-lead">
                       {t('Что делаем, когда и что затронет. Сверка после окна включена, ее и заметку можно поменять в разделе окна после создания.')}
                     </p>
-                    <MaintFields form={nForm} setForm={setNForm} servers={servers} checks={checks} tz={tz} />
+                    <MaintFields form={nForm} setForm={setNForm} servers={servers} checks={checks} tz={tz} badTz={badTz} />
                     <div className="ans-acts">
                       <button
                         onClick={create}
@@ -608,6 +629,7 @@ function MaintFields({
   checks,
   full,
   tz,
+  badTz,
 }: {
   form: MaintIn
   setForm: (f: MaintIn) => void
@@ -615,6 +637,7 @@ function MaintFields({
   checks: Chk[]
   full?: boolean
   tz?: string
+  badTz?: string
 }) {
   const { t } = useI18n()
   const set = (p: Partial<MaintIn>) => setForm({ ...form, ...p })
@@ -664,6 +687,11 @@ function MaintFields({
       </div>
       {tz && tz !== Intl.DateTimeFormat().resolvedOptions().timeZone && (
         <div className="muted small">{t('Время - по часовому поясу алертов: {tz}', { tz })}</div>
+      )}
+      {badTz && (
+        <div className="muted small">
+          {t('Браузер не знает часовой пояс алертов {tz}: время - по часам браузера', { tz: badTz })}
+        </div>
       )}
       <div className="rt-row">
         {!form.repeat && (
