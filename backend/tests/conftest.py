@@ -114,9 +114,9 @@ def pytest_collection_modifyitems(config, items):
 
 # Утилиты, без которых тесты helper'ов и скриптов уходят в skip (skipif по shutil.which). В CI
 # (job backend) KERVAX_REQUIRE_TOOLS=1: нет хотя бы одной - прогон не начинается. Иначе образ раннера
-# без gawk или restic тихо снимал бы их тесты (test_webserver_log_map_awk_has_no_unknown_regexp_escape)
+# без gawk, restic или busybox тихо снимал бы их тесты (test_webserver_log_map_awk_has_no_unknown_regexp_escape)
 REQUIRED_TOOLS = ("sh", "bash", "awk", "gawk", "sed", "grep", "git", "curl", "gzip", "openssl", "sha256sum",
-                  "mktemp", "base64", "date", "python3", "restic")
+                  "mktemp", "base64", "date", "python3", "restic", "dash", "busybox")
 
 
 def pytest_sessionstart(session):
