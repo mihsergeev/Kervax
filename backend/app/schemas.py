@@ -2144,7 +2144,7 @@ class AgentReportIn(BaseModel):
     def _hostname_ok(cls, v):
         # отчет не роняем: старые агенты и странные имена продолжают слать метрики, имя просто не берем.
         # Не строка (число, список, null) - кривой отчет, как и в других строковых полях: 422 от pydantic.
-        # Агент шлет hostname всегда строкой (agent/main.go)
+        # Агенты шлют hostname всегда строкой: agent/main.go (os.Hostname) и ops/windows-monitor.ps1 ($env:COMPUTERNAME)
         return safe_hostname(v) if isinstance(v, str) else v
 
     os: str = Field(default="", max_length=128)
