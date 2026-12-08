@@ -46,7 +46,7 @@ export function CheckEditWindow({
   const cur = secs.find((x) => x.id === sec) ?? secs[0]
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{title}</h3>
           <span className="muted small">{t('настройки')}</span>

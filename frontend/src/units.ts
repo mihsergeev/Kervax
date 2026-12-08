@@ -44,3 +44,6 @@ export function fmtInt(n: number): string {
     .toLocaleString(ru ? 'ru-RU' : 'en-US', { useGrouping: 'always' } as Intl.NumberFormatOptions)
     .replace(/[\u00a0\u202f]/g, ' ')
 }
+
+// Лимит трафика полем: пусто - без лимита, иначе число с точкой или запятой ("20", "1,5")
+export const trafficLimitOk = (s: string): boolean => s.trim() === '' || /^\d+([.,]\d+)?$/.test(s.trim())

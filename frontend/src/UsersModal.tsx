@@ -361,7 +361,7 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Пользователи')}</h3>
           {ov && <span className="muted small">{t('учеток: {n}', { n: users.length })}</span>}

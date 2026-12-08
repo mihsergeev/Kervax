@@ -44,7 +44,7 @@ export function AboutModal({ onClose, onBrandingChanged }: {
   const cur = SECS.find((s) => s.id === sec) ?? SECS[0]
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('О панели Kervax')}</h3>
           <button className="ghost" onClick={onClose}>{t('Закрыть')}</button>

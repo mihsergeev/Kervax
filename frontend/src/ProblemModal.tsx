@@ -20,11 +20,18 @@ const SECTION: Record<string, string> = {
 // сами. Скриншот не нужен. Админ видит сообщение в окне "Ошибки панели".
 export function ProblemModal({ onClose, onUnauthorized }: { onClose: () => void; onUnauthorized: () => void }) {
   const { t } = useI18n()
-  useEscape(onClose)
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [sent, setSent] = useState<{ attached: number; client_log: number } | null>(null)
+  // неотправленное описание не пропадает от Esc или клика мимо окна (в том числе когда выделяли
+  // текст мышью и отпустили кнопку за краем карточки)
+  const close = () => {
+    if (busy) return
+    if (text.trim() && !sent && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    onClose()
+  }
+  useEscape(close)
   const [version, setVersion] = useState('')
   // что было на экране в момент открытия окна: адрес не меняется, пока оно открыто
   const [page] = useState(() => uiPage())
@@ -51,11 +58,11 @@ export function ProblemModal({ onClose, onUnauthorized }: { onClose: () => void;
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="card modal pe-problem" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={close}>
+      <div role="dialog" aria-modal="true" className="card modal pe-problem" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Сообщить о проблеме')}</h3>
-          <button className="ghost" onClick={onClose}>
+          <button className="ghost" onClick={close}>
             {t('Закрыть')}
           </button>
         </div>
@@ -70,7 +77,7 @@ export function ProblemModal({ onClose, onUnauthorized }: { onClose: () => void;
                 : t('Ошибок за последние 15 минут не было: админ увидит только ваш текст и адрес страницы.')}
             </p>
             <div className="pe-acts">
-              <button onClick={onClose}>{t('Закрыть')}</button>
+              <button onClick={close}>{t('Закрыть')}</button>
             </div>
           </>
         ) : (
@@ -115,7 +122,7 @@ export function ProblemModal({ onClose, onUnauthorized }: { onClose: () => void;
             </div>
             {err && <p className="form-error">{err}</p>}
             <div className="pe-acts">
-              <button className="ghost" onClick={onClose}>
+              <button className="ghost" onClick={close}>
                 {t('Отмена')}
               </button>
               <button disabled={busy || !text.trim()} onClick={send}>

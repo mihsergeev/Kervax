@@ -1,26 +1,28 @@
 import { useEffect, useState } from 'react'
 import { listMaint, type MaintWindow } from './api'
+import { latest } from './poll'
 
 // Окна обслуживания для плашек в карточках и значков в списках: один запрос на всех и раз в
 // минуту (окно начинается и кончается по часам, чаще незачем)
 let cache: { ts: number; data: MaintWindow[] } = { ts: 0, data: [] }
-let inflight = false
 const subs = new Set<(d: MaintWindow[]) => void>()
 
+// latest (poll.ts): зависший запрос обрывается по сроку и не останавливает обновление навсегда, а
+// перечитывание после правки идет сразу, и старый ответ минутного опроса не ложится поверх него
+const reader = latest(
+  listMaint,
+  (d) => {
+    // Если прокси или старый бэкенд вернул не список, оставляем прежние окна.
+    if (!Array.isArray(d)) return
+    cache = { ts: Date.now(), data: d }
+    subs.forEach((f) => f(d))
+  },
+  () => {},
+)
+
 function refresh(force = false): void {
-  if (inflight || (!force && Date.now() - cache.ts < 55_000)) return
-  inflight = true
-  listMaint()
-    .then((d) => {
-      // Если прокси или старый бэкенд вернул не список, оставляем прежние окна.
-      if (!Array.isArray(d)) return
-      cache = { ts: Date.now(), data: d }
-      subs.forEach((f) => f(d))
-    })
-    .catch(() => {})
-    .finally(() => {
-      inflight = false
-    })
+  if (!force && (reader.busy() || Date.now() - cache.ts < 55_000)) return
+  void reader.run()
 }
 
 export function useMaint(): MaintWindow[] {

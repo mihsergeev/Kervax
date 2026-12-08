@@ -5,6 +5,7 @@ import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { fmtBytes } from './units'
+import { retentionCuts } from './retentionCut'
 
 // Окно "Хранение данных" как карточка сервера: сводка с размером базы и полосой по видам данных,
 // по разделу на каждый срок из настроек (сроки кнопками, сколько занимает, сколько прибавляется в
@@ -125,6 +126,16 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
     setWant((w) => ({ ...w, [id]: Math.max(1, Math.min(3650, Math.round(d) || 1)) }))
   }
   async function save() {
+    // меньший срок необратимо удаляет историю: случайно стертое поле превращалось в "1 день"
+    // называем каждую группу; группы нет в overview - текущий срок неизвестен, тоже спрашиваем
+    const cuts = retentionCuts(want, (id) => group(id)?.days)
+    const list = cuts
+      .map((c) => c.from == null
+        ? t('{g}: текущий срок панель не сообщила, станет {d} дн.', { g: t(GROUP[c.id].label), d: c.to })
+        : t('{g}: было {from} дн., станет {d} дн.', { g: t(GROUP[c.id].label), from: c.from, d: c.to }))
+      .join('\n')
+    if (cuts.length && !window.confirm(t('Срок хранения уменьшается: записи старше нового срока удалятся при ближайшей чистке и не вернутся.\n{list}\nСохранить?', { list })))
+      return
     setBusy(true)
     setErr(null)
     setMsg(null)
@@ -242,7 +253,7 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
   const g = sec === 'srv' || sec === 'chk' ? group(sec) : undefined
   return (
     <div className="modal-backdrop">
-      <div className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{t('Хранение данных')}</h3>
           {ov && (

@@ -83,7 +83,7 @@ import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
 import { currentLang, useI18n } from './i18n'
 import { useEscape } from './useEscape'
-import { browserEnv, metricsEvery, startTicker, usePoll } from './poll'
+import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { ServerDeleteDialog } from './ServerDeleteDialog'
 import { toastError } from './toast'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -1300,7 +1300,7 @@ function OomMute({ server: s, culprit, onChanged }: { server: Server; culprit: s
         <span key={a.key} className="snooze-active-chip snooze-perm">
           🔇 {label(a.key)}: {a.until ? t('не алертит {t}', { t: t('до {t}', { t: fmt(a.until) }) }) : t('не алертит, постоянно')}
           {!isViewer && (
-            <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(a.key, 0)}>
+            <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(a.key, 0)}>
               ✕
             </button>
           )}
@@ -1661,7 +1661,7 @@ function WebErrorList({
                 <span className="snooze-active-chip snooze-perm">
                   🔇 {perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(until!) }) })}
                   {!isViewer && (
-                    <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(kind, 0)}>
+                    <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(kind, 0)}>
                       ✕
                     </button>
                   )}
@@ -2574,6 +2574,8 @@ function DiskAnalyze({ server: s, mount, forecast, onChanged }: {
   // отчете разбора его запустили
   const duTs = diskUsage(s.last_report)?.ts
   const [sentAt, setSentAt] = useState<number | undefined>(undefined)
+  // закрыли карточку - ожидание команды прекращается
+  const closed = useUnmountSignal()
   if (isViewer) return null
   if (!s.disk_analyze) {
     return forecast ? (
@@ -2584,23 +2586,21 @@ function DiskAnalyze({ server: s, mount, forecast, onChanged }: {
   }
   const go = async () => {
     setSt('busy')
+    const signal = closed()
     try {
       const c = await backupCommand(s.id, { action: 'disk_fix', mode: 'run', fix: 'analyze', mount })
-      let last = c
-      for (let i = 0; i < 90 && last.status !== 'done' && last.status !== 'error'; i++) {
-        await new Promise((res) => setTimeout(res, 1000))
-        last = await backupCommandStatus(s.id, c.id)
-      }
+      const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), 90, signal, 1000)
       if (last.status === 'done' && last.ok) {
         setSt('sent')
         setSentAt(duTs)
         // du по большому разделу идет минуты, а отчет агент шлет раз в несколько десятков секунд
-        window.setTimeout(onChanged, 45_000)
-        window.setTimeout(onChanged, 150_000)
+        window.setTimeout(() => { if (!signal.aborted) onChanged() }, 45_000)
+        window.setTimeout(() => { if (!signal.aborted) onChanged() }, 150_000)
       } else {
         setSt(last.result || (last.status === 'error' ? t('не удалось') : t('нода не ответила вовремя')))
       }
     } catch (e) {
+      if (isAbort(e, signal)) return
       setSt(e instanceof Error ? e.message : t('не удалось'))
     }
   }
@@ -2693,6 +2693,8 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
   const [open, setOpen] = useState<string | null>(null)
   const [more, setMore] = useState<Record<string, boolean>>({})
   const [cmds, setCmds] = useState<string | null>(null)
+  // закрыли карточку или ушли из раздела - ожидание одиночной очистки (до 16 минут) прекращается
+  const closed = useUnmountSignal()
   const disks = r.disks ?? []
   if (!disks.length) return null
   const du = r.platform === 'windows' ? null : diskUsage(r)
@@ -2726,19 +2728,15 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       else delete next[mount]
       return next
     })
-  const command = async (it: DiskUsageItem, mode: 'preview' | 'run', maxMs: number) => {
+  // signal: null - ждать до конца и после закрытия (пакет: следующая очистка уходит только после этой)
+  const command = async (it: DiskUsageItem, mode: 'preview' | 'run', maxMs: number, signal: AbortSignal | null = closed()) => {
     const c = await backupCommand(s.id, {
       action: 'disk_fix',
       mode,
       fix: it.id,
       container: it.id === 'container-log' ? it.name : undefined,
     })
-    let last = c
-    const t0 = Date.now()
-    while (last.status !== 'done' && last.status !== 'error' && Date.now() - t0 < maxMs) {
-      await new Promise((res) => setTimeout(res, 1000))
-      last = await backupCommandStatus(s.id, c.id)
-    }
+    const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), Math.ceil(maxMs / 1000), signal ?? undefined, 1000)
     if (last.status === 'done' && last.ok) {
       try {
         return JSON.parse(last.result) as DuFixResult
@@ -2759,6 +2757,7 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
     try {
       set(key, { phase: 'confirm', data: await command(it, 'preview', 150_000) })
     } catch (e) {
+      if (isAbort(e, closed())) return
       set(key, { phase: 'error', msg: fixError(e) })
     }
   }
@@ -2769,9 +2768,12 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       // helper сразу пересчитывает место, новые цифры приедут со следующим отчетом агента
       window.setTimeout(onChanged, 20_000)
     } catch (e) {
+      if (isAbort(e, closed())) return
       set(key, { phase: 'error', msg: fixError(e) })
     }
   }
+  // пакет доводится до конца и после закрытия карточки или смены раздела, как раньше: агент выполняет
+  // команды параллельно, поэтому следующую шлем после окончания предыдущей; после закрытия обновлять нечего
   const runAll = async (mount: string, list: DiskUsageItem[]) => {
     let freed = 0
     const errs: string[] = []
@@ -2779,7 +2781,7 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       const it = list[i]
       setB(mount, { phase: 'run', i: i + 1, n: list.length, name: duShort(it, t).name, freed, errs })
       try {
-        freed += (await command(it, 'run', 16 * 60_000)).bytes
+        freed += (await command(it, 'run', 16 * 60_000, null)).bytes
       } catch (e) {
         errs.push(`${duShort(it, t).name}: ${fixError(e)}`)
       }
@@ -4907,6 +4909,8 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
   const [picking, setPicking] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [jr, setJr] = useState<string | null>(null)
+  // закрыли карточку или ушли из раздела - ожидание перезапуска одного юнита (до 7 минут) прекращается
+  const closed = useUnmountSignal()
   const r = s.last_report
   const ub = unitsBlock(r)
   if (!ub || !ub.units.length) return null
@@ -4935,16 +4939,14 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
         : t('Сбросить у {u} отметку "упал"? Сам юнит не запустится, алерт по нему закроется.', { u: unit })
     if (!window.confirm(q)) return
     setSt((cur) => ({ ...cur, [key]: { busy: true } }))
+    const signal = closed()
     try {
       let ok = false
       for (const one of units) {
         const c = await backupCommand(s.id, { action: 'unit_fix', mode, unit: one })
-        let last = c
-        const t0 = Date.now()
-        while (last.status !== 'done' && last.status !== 'error' && Date.now() - t0 < 7 * 60_000) {
-          await new Promise((res) => setTimeout(res, 1500))
-          last = await backupCommandStatus(s.id, c.id)
-        }
+        // несколько юнитов - доводим очередь до конца и после закрытия карточки (следующий - после
+        // ответа по предыдущему, до первой ошибки), одиночный - перестаем ждать
+        const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), 280, units.length > 1 ? undefined : signal, 1500)
         let data: UnitFixResult | null = null
         try {
           data = JSON.parse(last.result || '')
@@ -4958,6 +4960,7 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
       }
       if (ok) window.setTimeout(onChanged, 5000)
     } catch (e) {
+      if (isAbort(e, signal)) return
       setSt((cur) => ({ ...cur, [key]: { ok: false, msg: e instanceof Error ? e.message : String(e) } }))
     }
   }
@@ -5092,7 +5095,7 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
                   <span className="snooze-active-chip snooze-perm">
                     🔇 {perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(until!) }) })}
                     {!isViewer && (
-                      <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(kinds, 0)}>
+                      <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(kinds, 0)}>
                         ✕
                       </button>
                     )}
@@ -6080,7 +6083,7 @@ export function EnrollModal({
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
           <h3>{t('Добавить сервер')}</h3>
           <button className="ghost" onClick={onClose}>
@@ -6263,6 +6266,9 @@ export function InstallModal({
   useEffect(() => {
     if (connected) return
     let active = true
+    // через общий таймер (poll.ts): медленный /api/servers не копит запросы раз в 4 с, зависший
+    // перестает держать опрос по сроку, в фоновой вкладке не опрашиваем, вернулись - сразу проверка.
+    // Сам запрос не обрываем: его ответ после смены платформы просто не применяется (active)
     const poll = async () => {
       try {
         const [list, now] = await Promise.all([listServers(), installStatus(enroll.server.id)])
@@ -6276,11 +6282,10 @@ export function InstallModal({
         /* транзиентные сбои поллинга не мешают ожиданию */
       }
     }
-    void poll()
-    const id = window.setInterval(poll, 4000)
+    const stop = startTicker(poll, 4000, browserEnv())
     return () => {
       active = false
-      window.clearInterval(id)
+      stop()
     }
   }, [enroll.server.id, enroll.server.last_seen, connected, windows])
   // GRE, включенный кнопкой в этом окне, не остается включенным молча: закрыли окно, а агент так и
@@ -6320,7 +6325,7 @@ export function InstallModal({
   }
   return (
     <div className="modal-backdrop">
-      <div className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
           <h3>{title ?? t('Сервер создан')}</h3>
           <span className="ic-name mono">{enroll.server.name}</span>
@@ -6626,7 +6631,7 @@ function SnoozeBar({
           {mutes.map((k) => (
             <span key={'m' + k} className="snooze-active-chip snooze-perm">
               🔇 {t(labelOf(k))} · {muteAutoNote(k, t) ?? t('постоянно')}{liveOf(k, null)}
-              <button className="chip-x" disabled={busy} title={t('Снять')}
+              <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')}
                 onClick={() => onUnmute(k)}>
                 ✕
               </button>
@@ -6638,7 +6643,7 @@ function SnoozeBar({
               <button
                 className="chip-x"
                 disabled={busy}
-                title={t('Снять')}
+                title={t('Снять')} aria-label={t('Снять')}
                 onClick={() => onSnooze(null, 0)}
               >
                 ✕
@@ -6651,7 +6656,7 @@ function SnoozeBar({
               <button
                 className="chip-x"
                 disabled={busy}
-                title={t('Снять')}
+                title={t('Снять')} aria-label={t('Снять')}
                 onClick={() => onSnooze(k, 0)}
               >
                 ✕
@@ -6784,14 +6789,14 @@ function ServerChartModal({
 
   return (
     <div className="modal-backdrop chart-full-backdrop">
-      <div className="card chart-full">
+      <div role="dialog" aria-modal="true" className="card chart-full">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${server.online ? 'sdot-up' : 'sdot-down'}`} />
             <h3>{server.name}</h3>
             <span className="chart-full-metric">{mc.title}</span>
           </div>
-          <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+          <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
             ✕
           </button>
         </div>
@@ -7356,7 +7361,7 @@ function ServerDetail({
   return (
     <>
     <div className="modal-backdrop">
-      <div className="card detail detail-server">
+      <div role="dialog" aria-modal="true" className="card detail detail-server">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
@@ -7385,7 +7390,7 @@ function ServerDetail({
             {s.note && (
               <button
                 className="srv-head-chip srv-head-note"
-                title={s.note}
+                title={s.note} aria-label={s.note}
                 onClick={isViewer ? undefined : () => startEdit()}
               >
                 📝
@@ -7393,15 +7398,15 @@ function ServerDetail({
             )}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={() => setHistOpen(true)} title={t('История алертов')}>
+            <button className="ghost icon-btn" onClick={() => setHistOpen(true)} title={t('История алертов')} aria-label={t('История алертов')}>
               🔔
             </button>
             {!isViewer && (
-              <button className="ghost icon-btn" onClick={() => startEdit()} title={t('Изменить')}>
+              <button className="ghost icon-btn" onClick={() => startEdit()} title={t('Изменить')} aria-label={t('Изменить')}>
                 ✎
               </button>
             )}
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>

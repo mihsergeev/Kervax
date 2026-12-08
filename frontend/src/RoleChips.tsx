@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react'
+import type { KeyboardEvent, ReactNode } from 'react'
 import type { Server, VpnSvc } from './api'
 import type { TFn } from './mutes'
+import { activateHomeRow } from './homeKeyboard'
 
 // Роли сервера рядом с именем в списке и в шапке карточки: бэкап-сервер, ретранслятор (и нода за
 // ним), Kubernetes, LLM, VPN. Вид как у плашки GPU: рамка и заливка своего спокойного цвета с иконкой.
@@ -64,6 +65,7 @@ function Chip({ role, icon, title, onClick, children }: {
       className={`role-chip role-${role}${onClick ? ' clickable' : ''}`}
       title={title}
       onClick={onClick && ((e) => { e.stopPropagation(); onClick() })}
+      {...(onClick && { role: 'button', tabIndex: 0, onKeyDown: (e: KeyboardEvent<HTMLElement>) => activateHomeRow(e, onClick) })}
     >
       {icon}
       <span className="role-chip-t">{children}</span>

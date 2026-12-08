@@ -40,6 +40,7 @@ import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
+import { toastError } from './toast'
 import { CheckParentBar } from './ParentBar'
 import { KnownCheckBar, KnownDialog } from './KnownDialog'
 import { MaintBanner } from './MaintModal'
@@ -364,29 +365,29 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   useEffect(() => setRun(null), [check.id])
   const closeRun = useCallback(() => setRun(null), [])
 
-  // статусы/аптайм/инциденты/локации — с автообновлением (пока не редактируем)
+  // статусы/аптайм/инциденты/локации — с автообновлением (пока не редактируем). Каждый запрос - один
+  // за раз и со сроком: при медленном API они не копятся и старый ответ не ложится поверх свежего
   useEffect(() => {
     if (editing) return
-    let stopped = false
-    const fail = (e: unknown) => { if (!stopped) readError(e, setErr) }
-    const run = () => {
+    const fail = (e: unknown) => readError(e, setErr)
+    const stops = [
       // красная ошибка прошлого опроса уходит, как только API снова ответил
-      checkUptime(check.id).then((v) => { if (!stopped) { setUptime(v); setErr(null) } }).catch(fail)
-      listIncidents(50, check.id).then((rows) => { if (!stopped) setIncidents(rows) }).catch(fail)
-      if (check.check_locations)
-        checkLocations(check.id)
-          .then((rows) => {
-            if (stopped) return
-            setLocs(rows)
-            setSelectedLoc((cur) =>
-              cur ?? rows.find((r) => r.direct)?.location_id ?? rows[0]?.location_id ?? null,
-            )
-          })
-          .catch(fail)
-    }
-    run()
-    const id = window.setInterval(run, 12000)
-    return () => { stopped = true; window.clearInterval(id) }
+      pollCurrent((signal) => checkUptime(check.id, signal), (v) => { setUptime(v); setErr(null) }, fail, 12000),
+      pollCurrent((signal) => listIncidents(50, check.id, signal), setIncidents, fail, 12000),
+    ]
+    if (check.check_locations)
+      stops.push(pollCurrent(
+        (signal) => checkLocations(check.id, signal),
+        (rows) => {
+          setLocs(rows)
+          setSelectedLoc((cur) =>
+            cur ?? rows.find((r) => r.direct)?.location_id ?? rows[0]?.location_id ?? null,
+          )
+        },
+        fail,
+        12000,
+      ))
+    return () => stops.forEach((stop) => stop())
   }, [check.id, check.check_locations, editing, readError, refresh])
 
   useEffect(() => {
@@ -672,7 +673,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   return (
     <>
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal">
+      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot sdot-${check.last_status}`} />
@@ -683,7 +684,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
             {check.group_name && <span className="type-chip group-chip">{check.group_name}</span>}
             {/* что заглушено - значком, сами заглушки в разделе "Алерты" */}
             {(snoozed || mutes.length > 0) && !editing && (
-              <button className="srv-head-chip" onClick={() => go('alerts')} title={ok.alerts}>
+              <button className="srv-head-chip" onClick={() => go('alerts')} title={ok.alerts} aria-label={ok.alerts}>
                 🔕
               </button>
             )}
@@ -691,7 +692,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
             {check.note && !editing && (
               <button
                 className="srv-head-chip srv-head-note"
-                title={check.note}
+                title={check.note} aria-label={check.note}
                 onClick={isViewer ? undefined : () => startEdit('note')}
               >
                 📝
@@ -710,11 +711,11 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
               </button>
             )}
             {!editing && !isViewer && (
-              <button className="ghost icon-btn" onClick={() => startEdit()} title={t('Изменить')}>
+              <button className="ghost icon-btn" onClick={() => startEdit()} title={t('Изменить')} aria-label={t('Изменить')}>
                 ✎
               </button>
             )}
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>
@@ -1309,7 +1310,7 @@ function RetireApplicationDialog({ check, onClose, onSaved, onUnauthorized }: {
       <div className="card detail hs-modal retire-dialog" role="dialog" aria-modal="true" aria-label={t('Приложение больше не используется')}>
         <div className="detail-head">
           <h3>{t('Приложение больше не используется')}</h3>
-          <button className="ghost icon-btn" onClick={onClose} disabled={busy} title={t('Закрыть')}>✕</button>
+          <button className="ghost icon-btn" onClick={onClose} disabled={busy} title={t('Закрыть')} aria-label={t('Закрыть')}>✕</button>
         </div>
         <p>{t('Отметьте адреса этого приложения.')}</p>
         {candidates === null && !error && <p>{t('загрузка…')}</p>}
@@ -1405,7 +1406,7 @@ function CheckChartModal({
             <h3>{check.name}</h3>
             <span className="chart-full-metric">{title}</span>
           </div>
-          <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+          <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
             ✕
           </button>
         </div>
@@ -1560,7 +1561,7 @@ function RunVerdict({ run, onClose }: { run: RunState; onClose: () => void }) {
         {text && <div className="run-verdict-text">{text}</div>}
         {meta && <div className="run-verdict-meta">{meta}</div>}
       </div>
-      <button className="ghost icon-btn run-verdict-x" onClick={onClose} title={t('Закрыть')}>
+      <button className="ghost icon-btn run-verdict-x" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
         ✕
       </button>
     </div>
@@ -1612,6 +1613,9 @@ function PushInfo({ check, canEdit }: { check: Check; canEdit: boolean }) {
     try {
       const c = await rotatePushToken(check.id)
       setToken(c.push_token || '')
+    } catch (e) {
+      // старый адрес мог остаться в силе: без сообщения казалось, что ничего не произошло
+      toastError(e)
     } finally {
       setBusy(false)
     }

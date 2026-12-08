@@ -215,11 +215,19 @@ function LocalProbeHint({
 }) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+  // панель молча пропускает мониторы, которые этой учетке изнутри не настроить: без ответа
+  // кнопка выглядела бы сломанной, а ошибка запроса уходила бы в никуда
   const apply = async (ids: number[]) => {
     setBusy(true)
+    setNote(null)
     try {
-      await applyLocalProbe(ids)
+      const r = await applyLocalProbe(ids)
+      if (r.updated < ids.length)
+        setNote(t('Не применено к {n} из {all}: нет доступа к группе монитора, сервер домена не найден, проверка не http, метод не GET/HEAD или нужны права администратора', { n: ids.length - r.updated, all: ids.length }))
       onDone()
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : t('Ошибка'))
     } finally {
       setBusy(false)
     }
@@ -243,6 +251,7 @@ function LocalProbeHint({
           {t('применить ко всем {n}', { n: items.length })}
         </button>
       )}
+      {note && <p className="form-error small" role="alert">{note}</p>}
     </div>
   )
 }
@@ -314,7 +323,7 @@ function MuteHint({
             )}
             <button
               className="ghost small"
-              title={t('Открыть')}
+              title={t('Открыть')} aria-label={t('Открыть')}
               disabled={busy}
               onClick={() => onOpen(m.kind === 'server' ? 'servers' : 'sites', m.id)}
             >
@@ -1066,13 +1075,13 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   const liftWide = (s: Server, i: WideMute) => {
     const id = `${s.id}|${i.key}|${i.until ?? ''}`
     setWideBusy(id)
-    liftMute(s, i).then(load).catch(() => {}).finally(() => setWideBusy(''))
+    liftMute(s, i).then(load).catch(toastError).finally(() => setWideBusy(''))
   }
   // вернуть все, где тихо: по одной, у сервера по очереди (alert_snoozes сохраняется целиком)
   const wideQuiet = wideRows.flatMap(({ s, items }) => items.filter((i) => muteQuiet(i)).map((i) => ({ s, i })))
   const liftQuiet = async () => {
     setWideBusy('*')
-    for (const { s, i } of wideQuiet) await liftMute(s, i).catch(() => {})
+    for (const { s, i } of wideQuiet) await liftMute(s, i).catch(toastError)
     setWideBusy('')
     load()
   }

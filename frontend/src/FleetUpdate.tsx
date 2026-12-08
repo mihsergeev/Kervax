@@ -244,7 +244,7 @@ export function UpdCmd({ cmd }: { cmd: string }) {
 
 const OpenBtn = ({ onOpen }: { onOpen?: () => void }) => {
   const { t } = useI18n()
-  return onOpen ? <button className="ghost small upd-open" title={t('Открыть')} onClick={onOpen}>→</button> : null
+  return onOpen ? <button className="ghost small upd-open" title={t('Открыть')} aria-label={t('Открыть')} onClick={onOpen}>→</button> : null
 }
 
 // Строка агента: отстают -> "Точно?" -> обновились N из M -> готово (уходит сама) или

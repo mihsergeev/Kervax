@@ -895,8 +895,8 @@ export function probeDomains(domains: string[], force = false): Promise<{ items:
     body: JSON.stringify({ domains, force }),
   })
 }
-export function domainProbes(): Promise<{ items: DomainProbe[] }> {
-  return api('/api/checks/discovered/probes')
+export function domainProbes(signal?: AbortSignal): Promise<{ items: DomainProbe[] }> {
+  return api('/api/checks/discovered/probes', { signal })
 }
 
 // --- оформление панели ---
@@ -1238,8 +1238,8 @@ export function checkHistory(
 
 export type Uptime = { day: number | null; week: number | null; month: number | null }
 
-export function checkUptime(id: number): Promise<Uptime> {
-  return api<Uptime>(`/api/checks/${id}/uptime`)
+export function checkUptime(id: number, signal?: AbortSignal): Promise<Uptime> {
+  return api<Uptime>(`/api/checks/${id}/uptime`, { signal })
 }
 
 export function checkLog(
@@ -1267,9 +1267,9 @@ export type Incident = {
   interval_seconds?: number
 }
 
-export function listIncidents(limit = 50, checkId?: number): Promise<Incident[]> {
+export function listIncidents(limit = 50, checkId?: number, signal?: AbortSignal): Promise<Incident[]> {
   const q = checkId != null ? `&check_id=${checkId}` : ''
-  return api<Incident[]>(`/api/checks/incidents?limit=${limit}${q}`)
+  return api<Incident[]>(`/api/checks/incidents?limit=${limit}${q}`, { signal })
 }
 
 // --- алерты ---
@@ -4392,8 +4392,8 @@ export type LocationResult = {
   checked_at: string
 }
 
-export function checkLocations(id: number): Promise<LocationResult[]> {
-  return api<LocationResult[]>(`/api/checks/${id}/locations`)
+export function checkLocations(id: number, signal?: AbortSignal): Promise<LocationResult[]> {
+  return api<LocationResult[]>(`/api/checks/${id}/locations`, { signal })
 }
 
 // Новый адрес push-монитора: старый перестает приниматься сразу
@@ -4477,7 +4477,7 @@ export type MaintWindow = MaintIn & {
   finished: boolean
 }
 
-export const listMaint = () => api<MaintWindow[]>('/api/maintenance')
+export const listMaint = (signal?: AbortSignal) => api<MaintWindow[]>('/api/maintenance', { signal })
 // пояс алертов: в нем окно повторяется и считаются дни недели, в нем же форма показывает время
 export const maintTz = () => api<{ tz: string }>('/api/maintenance/tz')
 

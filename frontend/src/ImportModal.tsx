@@ -125,8 +125,8 @@ export function ImportModal({ groups = [], onClose, onImported, onUnauthorized }
             rows={8}
             placeholder={
               type === 'http'
-                ? 'example.com\nМой блог | blog.example.com\napi.service.com/health\nwikipedia.org\nПрод API | api.myapp.io/status\ngithub.com\nstatus.corp.ru'
-                : '8.8.8.8:53\nМоя БД | db.host:5432\nsmtp.mail.ru:587\nredis.internal:6379\ndns.google:853'
+                ? t('example.com\nМой блог | blog.example.com\napi.service.com/health\nwikipedia.org\nПрод API | api.myapp.io/status\ngithub.com\nstatus.corp.ru')
+                : t('8.8.8.8:53\nМоя БД | db.host:5432\nsmtp.mail.ru:587\nredis.internal:6379\ndns.google:853')
             }
           />
         </label>

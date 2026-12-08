@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { activateHomeRow } from './homeKeyboard'
 import {
   ApiError,
   bulkDeleteChecks,
@@ -24,6 +25,7 @@ import { AddMonitor } from './AddMonitor'
 import { StatusBar } from './charts/StatusBar'
 import { ImportModal } from './ImportModal'
 import { useI18n } from './i18n'
+import { usePoll } from './poll'
 import { MaintChip } from './MaintModal'
 import { useAuth } from './auth'
 import { knownActive, knownMeta, knownText } from './serverUtils'
@@ -134,26 +136,24 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
   const [dragOverId, setDragOverId] = useState<number | null>(null)
   const [dragOverKey, setDragOverKey] = useState<string | null>(null)
 
-  // Пока предыдущий запрос обзора не вернулся, новый по таймеру не шлём: при
-  // большом парке ответ шёл дольше интервала обновления, запросы накладывались
-  // и добивали и базу, и браузер (в сети было видно 6 одновременных overview).
-  const loadingRef = useRef(false)
-  const load = useCallback(() => {
-    if (loadingRef.current) return
-    loadingRef.current = true
-    checksOverview()
-      .then((o) => {
-        setOv(o)
-        setErr(null)
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) return onUnauthorized()
-        setErr(e instanceof Error ? e.message : t('Ошибка'))
-      })
-      .finally(() => {
-        loadingRef.current = false
-      })
-  }, [onUnauthorized, t])
+  // Опрос обзора без наложения (poll.ts): тик пропускается, пока прошлый запрос в пути, ручное
+  // обновление после действия идет сразу, а старый ответ таймера не ложится поверх него. Во время
+  // перетаскивания не обновляем - иначе порядок «прыгает»
+  const load = usePoll(
+    checksOverview,
+    (o) => {
+      setOv(o)
+      setErr(null)
+    },
+    (e) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setErr(e instanceof Error ? e.message : t('Ошибка'))
+    },
+    12000,
+    () => draggingRef.current,
+    // overview на большом парке бывает дольше 30 с: не обрываем его раньше минуты
+    60_000,
+  )
 
   // Найденные домены тянем один раз: это срез отчётов агентов, он меняется не чаще,
   // чем правят конфиг веб-сервера.
@@ -163,15 +163,6 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
       .then(setFound)
       .catch(() => setFound(null))
   }, [isViewer])
-
-  useEffect(() => {
-    load()
-    // во время перетаскивания не перезагружаем список — иначе порядок «прыгает»
-    const id = window.setInterval(() => {
-      if (!draggingRef.current) load()
-    }, 12000)
-    return () => window.clearInterval(id)
-  }, [load])
 
   // диплинк из алерта/главной (?check=id) → открыть деталь и «съесть» id
   useEffect(() => {
@@ -932,6 +923,7 @@ ${expSnoozeTip(e, t)}`
         : canPick ? `${what}
 ${t('Нажмите: напомнить позже или не следить')}` : what}
       onClick={canPick ? (ev) => { ev.stopPropagation(); setPick(true) } : undefined}
+      {...(canPick && { role: 'button', tabIndex: 0, onKeyDown: (ev: KeyboardEvent<HTMLElement>) => activateHomeRow(ev, () => setPick(true)) })}
     >
       {kind === 'ssl' ? '🔐' : '🌐'} {expiryText(days, t)}{hidden ? ' 🔕' : ''}
     </span>
@@ -983,7 +975,8 @@ function CheckRow({
       role="button"
       tabIndex={0}
       onClick={onOpen}
-      onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onOpen()}
+      // Enter/пробел на чипе срока, флажке или ручке - их собственные, карточку не открываем
+      onKeyDown={(e) => activateHomeRow(e, onOpen)}
       title={selecting ? t('Выбрать монитор') : t('Открыть детали')}
       onDragEnter={reorder && ((e) => { e.preventDefault(); reorder.onDragEnter() })}
       onDragOver={reorder && ((e) => e.preventDefault())}

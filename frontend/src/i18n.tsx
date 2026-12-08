@@ -7953,6 +7953,19 @@ const EN: Record<string, string> = {
   'Замеры агента раз в 30 минут, своими соединениями: по ним панель и советует GRE': 'Agent measurements every 30 minutes, each over its own connection: the panel suggests GRE based on them',
   'Панель не смогла отрисоваться': 'The panel failed to render',
   'Ошибка уже записана в журнал ошибок панели. Перезагрузите страницу. Если ошибка повторится, сообщите администратору панели.': 'The error has already been written to the panel error log. Reload the page. If the error happens again, tell the panel administrator.',
+  'Введите целое число': 'Enter a whole number',
+  'только администратор': 'administrator only',
+  'Прокси локации с учетными данными может использовать только администратор': 'Only an administrator can use a location proxy with credentials',
+  'Каталог дампов не в /backup задает только администратор': 'Only an administrator can set a dump directory outside /backup',
+  'Не применено к {n} из {all}: нет доступа к группе монитора, сервер домена не найден, проверка не http, метод не GET/HEAD или нужны права администратора':
+    "Not applied to {n} of {all}: no access to the monitor's group, the domain's server was not found, the check is not http, the method is not GET/HEAD, or administrator rights are needed",
+  'Лимит - число, например 20 или 1,5': 'The limit is a number, for example 20 or 1.5',
+  'Срок хранения уменьшается: записи старше нового срока удалятся при ближайшей чистке и не вернутся.\n{list}\nСохранить?':
+    'The retention period is getting shorter: records older than the new period will be deleted at the next cleanup and cannot be restored.\n{list}\nSave?',
+  '{g}: текущий срок панель не сообщила, станет {d} дн.': '{g}: the panel did not report the current period, it will become {d} days',
+  '{g}: было {from} дн., станет {d} дн.': '{g}: was {from} days, will become {d} days',
+  'example.com\nМой блог | blog.example.com\napi.service.com/health\nwikipedia.org\nПрод API | api.myapp.io/status\ngithub.com\nstatus.corp.ru': 'example.com\nMy blog | blog.example.com\napi.service.com/health\nwikipedia.org\nProd API | api.myapp.io/status\ngithub.com\nstatus.example.com',
+  '8.8.8.8:53\nМоя БД | db.host:5432\nsmtp.mail.ru:587\nredis.internal:6379\ndns.google:853': '8.8.8.8:53\nMy DB | db.host:5432\nsmtp.example.com:587\nredis.internal:6379\ndns.google:853',
 }
 
 type Ctx = {

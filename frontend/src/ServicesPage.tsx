@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { activateHomeRow } from './homeKeyboard'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
@@ -112,7 +113,7 @@ function SitesList({ sites, t, hosts, skip, onAdopt, onOpenCheck, full = false }
                   {id == null ? null : id > 0 && onOpenCheck ? (
                     <button
                       className="svc-site-on"
-                      title={t('Уже в мониторинге — открыть монитор')}
+                      title={t('Уже в мониторинге — открыть монитор')} aria-label={t('Уже в мониторинге — открыть монитор')}
                       onClick={() => onOpenCheck(id)}
                     >
                       ✓
@@ -434,6 +435,7 @@ function DbLoadBlock({ load, advice, fix, name, t }: {
           {ld.top.map((q, i) => (
             <div key={i} className="svc-db-load-q">
               <div className={q.q ? `mono svc-db-load-text${open === i ? ' open' : ''}` : 'muted small'} title={q.q || undefined}
+                {...(!!q.q && { role: 'button', tabIndex: 0, 'aria-expanded': open === i, onKeyDown: (e: KeyboardEvent<HTMLElement>) => activateHomeRow(e, () => setOpen(open === i ? null : i)) })}
                 onClick={() => q.q && setOpen(open === i ? null : i)}>
                 {q.q || (q.db ? t('текст скрыт: в нем пароль или секрет') : t('текст еще не прочитан'))}
               </div>
@@ -532,6 +534,7 @@ function MyLoadBlock({ load, advice, name, t }: {
           {ld.top.map((q, i) => (
             <div key={i} className="svc-db-load-q">
               <div className={q.q ? `mono svc-db-load-text${open === i ? ' open' : ''}` : 'muted small'} title={q.q || undefined}
+                {...(!!q.q && { role: 'button', tabIndex: 0, 'aria-expanded': open === i, onKeyDown: (e: KeyboardEvent<HTMLElement>) => activateHomeRow(e, () => setOpen(open === i ? null : i)) })}
                 onClick={() => q.q && setOpen(open === i ? null : i)}>
                 {q.q || t('текст скрыт: в нем пароль или секрет')}
               </div>
@@ -604,6 +607,7 @@ function ChTop({ top, t }: { top: ChHealth['top']; t: TFn }) {
       {top.map((q, i) => (
         <div key={i} className="svc-db-load-q">
           <div className={q.q ? `mono svc-db-load-text${open === i ? ' open' : ''}` : 'muted small'} title={q.q || undefined}
+            {...(!!q.q && { role: 'button', tabIndex: 0, 'aria-expanded': open === i, onKeyDown: (e: KeyboardEvent<HTMLElement>) => activateHomeRow(e, () => setOpen(open === i ? null : i)) })}
             onClick={() => q.q && setOpen(open === i ? null : i)}>
             {q.q || t('текст скрыт: в нем пароль или секрет')}
           </div>
@@ -1008,7 +1012,7 @@ function FailedJobs({ server, svc, f, busy, picking, onPick, mute, fmt }: {
           )}
         </span>
         {!isViewer && !fm && (f.h1 > 0 || f.spike) && (
-          <button className="ghost small q-mute-btn" disabled={busy} title={t('Не алертить о всплеске упавших задач этого брокера: на день, неделю или постоянно')}
+          <button className="ghost small q-mute-btn" disabled={busy} title={t('Не алертить о всплеске упавших задач этого брокера: на день, неделю или постоянно')} aria-label={t('Не алертить о всплеске упавших задач этого брокера: на день, неделю или постоянно')}
             onClick={() => onPick(!picking)}>
             🔕
           </button>
@@ -1027,7 +1031,7 @@ function FailedJobs({ server, svc, f, busy, picking, onPick, mute, fmt }: {
           <span className="snooze-active-chip snooze-perm">
             🔇 {fm.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(fm.until!) }) })}
             {!isViewer && (
-              <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(key, 0)}>✕</button>
+              <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(key, 0)}>✕</button>
             )}
           </span>
         </div>
@@ -1212,7 +1216,7 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
                       <span className="snooze-active-chip snooze-perm">
                         🔇 {qm.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(qm.until!) }) })}
                         {!isViewer && (
-                          <button className="chip-x" disabled={mBusy} title={t('Снять')} onClick={() => mute(QSTUCK_MUTE + key, 0)}>
+                          <button className="chip-x" disabled={mBusy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(QSTUCK_MUTE + key, 0)}>
                             ✕
                           </button>
                         )}
@@ -1244,7 +1248,7 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
                   )}
                 </div>
                 {!isViewer && !qm ? (
-                  <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить по этой очереди: на день, неделю или постоянно')}
+                  <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить по этой очереди: на день, неделю или постоянно')} aria-label={t('Не алертить по этой очереди: на день, неделю или постоянно')}
                     onClick={() => setPicking(picking === key ? null : key)}>
                     🔕
                   </button>
@@ -1388,7 +1392,7 @@ function WorkerList({ server, d, onChanged, onlyProblems }: {
                     <span className="snooze-active-chip snooze-perm">
                       🔇 {p.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(p.mute.until!) }) })}
                       {!isViewer && (
-                        <button className="chip-x" disabled={mBusy} title={t('Снять')} onClick={() => mute(p.mkey ?? p.key, 0)}>
+                        <button className="chip-x" disabled={mBusy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(p.mkey ?? p.key, 0)}>
                           ✕
                         </button>
                       )}
@@ -1414,7 +1418,7 @@ function WorkerList({ server, d, onChanged, onlyProblems }: {
                 )}
               </div>
               {!isViewer && !p.mute ? (
-                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить по этому воркеру: на день, неделю или постоянно')}
+                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить по этому воркеру: на день, неделю или постоянно')} aria-label={t('Не алертить по этому воркеру: на день, неделю или постоянно')}
                   onClick={() => setPicking(picking === p.key ? null : p.key)}>
                   🔕
                 </button>
@@ -1532,7 +1536,7 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
                     <span className="snooze-active-chip snooze-perm">
                       🔇 {j.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(j.mute.until!) }) })}
                       {!isViewer && (
-                        <button className="chip-x" disabled={mBusy} title={t('Снять')} onClick={() => mute(j.key, 0)}>
+                        <button className="chip-x" disabled={mBusy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(j.key, 0)}>
                           ✕
                         </button>
                       )}
@@ -1558,7 +1562,7 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
                 )}
               </div>
               {!isViewer && !j.mute ? (
-                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить по этой задаче: на день, неделю или постоянно')}
+                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить по этой задаче: на день, неделю или постоянно')} aria-label={t('Не алертить по этой задаче: на день, неделю или постоянно')}
                   onClick={() => setPicking(picking === j.key ? null : j.key)}>
                   🔕
                 </button>
@@ -1667,7 +1671,7 @@ function LogErrList({ server, sources, onChanged, onlySpikes }: {
                     <span className="snooze-active-chip snooze-perm">
                       🔇 {x.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(x.mute.until!) }) })}
                       {!isViewer && (
-                        <button className="chip-x" disabled={mBusy} title={t('Снять')} onClick={() => mute(x.key, 0)}>
+                        <button className="chip-x" disabled={mBusy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(x.key, 0)}>
                           ✕
                         </button>
                       )}
@@ -1693,7 +1697,7 @@ function LogErrList({ server, sources, onChanged, onlySpikes }: {
                 )}
               </div>
               {!isViewer && !x.mute ? (
-                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить о всплеске ошибок в этом логе: на день, неделю или постоянно')}
+                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить о всплеске ошибок в этом логе: на день, неделю или постоянно')} aria-label={t('Не алертить о всплеске ошибок в этом логе: на день, неделю или постоянно')}
                   onClick={() => setPicking(picking === x.key ? null : x.key)}>
                   🔕
                 </button>
@@ -1800,7 +1804,7 @@ function FpmList({ server, pools, onChanged, onlyProblems }: {
                     <span className="snooze-active-chip snooze-perm">
                       🔇 {x.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(x.mute.until!) }) })}
                       {!isViewer && (
-                        <button className="chip-x" disabled={mBusy} title={t('Снять')} onClick={() => mute(x.key, 0)}>
+                        <button className="chip-x" disabled={mBusy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(x.key, 0)}>
                           ✕
                         </button>
                       )}
@@ -1826,7 +1830,7 @@ function FpmList({ server, pools, onChanged, onlyProblems }: {
                 )}
               </div>
               {!isViewer && !x.mute ? (
-                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить о пуле PHP-FPM: на день, неделю или постоянно')}
+                <button className="ghost small q-mute-btn" disabled={mBusy} title={t('Не алертить о пуле PHP-FPM: на день, неделю или постоянно')} aria-label={t('Не алертить о пуле PHP-FPM: на день, неделю или постоянно')}
                   onClick={() => setPicking(picking === x.key ? null : x.key)}>
                   🔕
                 </button>
@@ -2103,7 +2107,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>

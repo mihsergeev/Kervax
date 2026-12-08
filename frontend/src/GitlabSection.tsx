@@ -204,7 +204,7 @@ function GitlabRow({ server, x, onChanged }: { server: Server; x: GitlabInst; on
             <span className="snooze-active-chip snooze-perm">
               🔇 {x.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: new Date(x.mute.until!).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }) })}
               {!isViewer && (
-                <button className="chip-x" disabled={busy} title={t('Снять')} onClick={() => mute(0)}>✕</button>
+                <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(0)}>✕</button>
               )}
             </span>
           </div>
@@ -224,7 +224,7 @@ function GitlabRow({ server, x, onChanged }: { server: Server; x: GitlabInst; on
         )}
       </div>
       {!isViewer && !x.mute ? (
-        <button className="ghost small q-mute-btn" disabled={busy} title={t('Не алертить об этом GitLab: на день, неделю или постоянно')}
+        <button className="ghost small q-mute-btn" disabled={busy} title={t('Не алертить об этом GitLab: на день, неделю или постоянно')} aria-label={t('Не алертить об этом GitLab: на день, неделю или постоянно')}
           onClick={() => setPicking(!picking)}>
           🔕
         </button>
