@@ -40,6 +40,11 @@ var listCases = []struct {
 	{"missing_items", 200, `{}`, false},
 	{"null_items", 200, `{"items":null}`, false},
 	{"continued", 200, `{"metadata":{"continue":"next"},"items":[]}`, false},
+	{"no_metadata_empty", 200, `{"items":[]}`, true},
+	{"kind_list_empty", 200, `{"kind":"CronJobList","apiVersion":"batch/v1","metadata":{"resourceVersion":"1"},"items":[]}`, true},
+	{"continue_with_items", 200, `{"metadata":{"continue":"abc"},"items":[{"metadata":{"name":"a","namespace":"b"}}]}`, false},
+	{"remaining_count", 200, `{"metadata":{"remainingItemCount":5},"items":[]}`, true},
+	{"truncated", 200, `{"items":[{"metadata":{"name":"a"`, false},
 }
 
 func TestKubeCronJobsCompleteness(t *testing.T) {

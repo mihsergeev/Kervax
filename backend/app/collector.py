@@ -3481,10 +3481,6 @@ def prune_off(extra: dict | None, name: str) -> bool:
     return isinstance(o, dict) and int(o.get("prune_off") or 0) == 1
 
 
-def _ver_tuple(v: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
-
-
 def bsrv_restic_old(rep: dict) -> str:
     """Версия restic сервера бэкапов, если она старше целевой, иначе "".
 
@@ -4575,6 +4571,27 @@ def kube_jobs_complete(rep: dict) -> bool:
     таймауте его тоже нет. Различает их jobs_complete (агент 2.78), старый агент - как раньше"""
     kube = rep.get("kube") or {}
     return bool(kube.get("access")) and kube.get("jobs_complete", True) is True
+
+
+# Виды, которые панель знает только из kube-api: без доступа к кластеру о них не известно ничего
+_KUBE_API_KINDS = frozenset({"kube_cron", "backup_cron", "kube_job", "kube_node", "kube_pod", "kube_restarts"})
+
+
+def mute_unknown(rep: dict) -> set[str]:
+    """Виды, источник которых в этом отчете не прочитан (app/mute_watch.py): заглушка на них не "тихая".
+    Кластер есть, а доступа нет - все виды kube-api; список CronJob или Job не прочитан - свои виды.
+    Нет блока kube - кластера нет, его беды правда кончились."""
+    kube = rep.get("kube")
+    if not isinstance(kube, dict):
+        return set()
+    if not kube.get("access"):
+        return set(_KUBE_API_KINDS)
+    out = set()
+    if not kube_cron.complete(rep):
+        out |= {"kube_cron", "backup_cron"}
+    if not kube_jobs_complete(rep):
+        out.add("kube_job")
+    return out
 
 
 def kube_failed_jobs(rep: dict, now: datetime | None = None, hours: int | None = None) -> list[dict]:
@@ -8074,17 +8091,21 @@ def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talk
     cur = mute_watch.keys(s, now)
     st = s.alert_state or {}
     judged: dict[str, tuple[bool, str] | None] = {}
+    unknown = mute_unknown(s.last_report or {}) if talking else set()
     if talking and cur:
         items = {k for k in cur if mute_watch.item(k)}
         probs = server_problems(s, now, pod_names, web_err)
         shadow = (server_problems(mute_watch.shadow(s), now, pod_names, web_err)  # type: ignore[arg-type]
                   if any(k.startswith(mute_watch.SHADOW_PREFIXES) for k in items) else None)
         present = mute_present(s, now, cur)
-        judged = {k: mute_watch.judge(k, conds, probs, shadow, present, items) for k in cur}
-    live = mute_watch.live_step(st.get(mute_watch.LIVE), cur, judged, now)
+        judged = {k: mute_watch.judge(k, conds, probs, shadow, present, items, unknown) for k in cur}
+    # нода говорит, а источник не прочитан: время вслепую тишиной не считается
+    blind = {k for k in cur if judged.get(k) is None} if talking else set()
+    live = mute_watch.live_step(st.get(mute_watch.LIVE), cur, judged, now, blind)
     stored: dict[str, str | None] = {str(k): str(v) for k, v in (s.alert_snoozes or {}).items()}
     stored[mute_watch.SERVER] = _aware(s.snooze_until).isoformat() if s.snooze_until else None
-    over, acts = mute_watch.plan(cur, live, st.get(mute_watch.OVER), conds, stored, now, lift=talking)
+    over, acts = mute_watch.plan(cur, live, st.get(mute_watch.OVER), conds, stored, now, lift=talking,
+                                 unknown=unknown)
     return live, over, acts
 
 
