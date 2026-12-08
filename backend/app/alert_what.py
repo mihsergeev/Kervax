@@ -213,7 +213,9 @@ def _pressure(body: str, extra: list[str]) -> list[tuple[str, str]] | None:
 
 def _web5xx(body: str, extra: list[str]) -> list[tuple[str, str]] | None:
     pct = re.match(r"^([\d.]+)% запросов", body)
-    site = re.search(r"Больше всего: ([^\s(]+)", body)
+    # лог целиком, с доменами в скобках: "nginx (shop.example, api.shop.example +2)". По одному
+    # имени контейнера непонятно, какой сайт падает
+    site = re.search(r"Больше всего: (.+?) - \d+(?=, |\.|$| и ещё)", body)
     path = re.search(r"Чаще всего падает: (\S+)", body)
     # Historical messages also used "Почему" for a single minority observation.
     # Recheck its count before treating it as the explanation of the whole window.
