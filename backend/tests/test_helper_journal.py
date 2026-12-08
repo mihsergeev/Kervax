@@ -408,6 +408,35 @@ def test_oom_failed_cursor_read_preserves_history_and_report(oom, status):
         assert path.read_bytes() == report_before
 
 
+def test_oom_cursor_read_out_of_time_is_replayed_from_the_cursor_not_a_week_back(oom):
+    # ревью L1 (units 0.10): после таймаута чтения по курсору повтор шел с начала недели, окном за
+    # запуск, и oom.json стоял 14 запусков и дольше. Теперь - со времени записи курсора (поле t=)
+    state, path, response, collect = oom
+    at = NOW - 120
+    cursor = f"s={SEQID};i=454fa1;b={SEQID};m=16d103d6e40;t={at * 1_000_000:x};x=df30fb9b1f5a48a9"
+    (state / "backfill_until").write_text(str(LAST), encoding="utf-8")
+    response("since", 0, _unit_line(NOW - 3000, "known") + f"-- cursor: {cursor}\n")
+    collect()
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == cursor
+    report_before = path.read_bytes()
+
+    response("cursor", 124, _unit_line(NOW - 60, "new") + "-- cursor: partial\n")
+    calls = collect()
+    assert len(calls) == 1 and f"--after-cursor={cursor}" in calls[0]
+    assert (state / "backfill_until").read_text(encoding="utf-8").strip() == str(at)
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == cursor and path.read_bytes() == report_before
+
+    # следующий запуск читает с курсора (минус 30 с), до конца, и отчет снова идет
+    response("since", 0, _unit_line(NOW - 60, "new") + "-- cursor: after\n")
+    calls = collect()
+    assert len(calls) == 1 and f"--since @{at - 30}" in calls[0], calls
+    assert "--until" not in calls[0] and "--show-cursor" in calls[0]
+    assert (state / "cursor").read_text(encoding="utf-8").strip() == "after"
+    assert not (state / "backfill_until").exists() and not (state / "backfill_span").exists()
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert [u["unit"] for u in report["units"]] == ["known.service", "new.service"]
+
+
 def test_oom_replays_rejected_cursor_without_duplicate_events(oom):
     state, path, response, collect = oom
     (state / "backfill_until").write_text(str(LAST), encoding="utf-8")
@@ -586,8 +615,8 @@ def _iso(when, tz=MSK):
 
 def _iso_awk():
     programs = {name: _helper(name).split("JISO_AWK='", 1)[1].split("\n{ print }'", 1)[0] + "\n{ print }"
-                for name in ("cron", "units")}
-    assert programs["cron"] == programs["units"]
+                for name in ("cron", "units", "changes")}
+    assert programs["cron"] == programs["units"] == programs["changes"]
     return programs["cron"]
 
 
@@ -674,6 +703,45 @@ def test_oom_reads_short_iso_where_short_unix_is_unknown(tmp_path, oom):
     assert f"U\t{WEEK_START + 10}.000000\told.service" in (state / "kills.tsv").read_text(encoding="utf-8")
 
 
+def _ssh_line(when, user, how="publickey", iso=False):
+    stamp = _iso(when) if iso else f"{when}.000000"
+    return f"{stamp} node sshd[7]: Accepted {how} for {user} from 203.0.113.7 port 50000 ssh2\n"
+
+
+def _lastseen(tmp_path, run):
+    """changes-setup: lastseen_update на синтетическом journalctl, файл записи - в каталоге теста."""
+    head = _helper("changes").split("\nnow=$(date +%s)\n", 1)[0]
+    run(head + f'\nLASTSEEN=$PWD/lastseen\nlastseen_update {NOW}\n')
+    lines = (tmp_path / "lastseen").read_text(encoding="utf-8").splitlines()
+    return lines[0], sorted(lines[1:])
+
+
+@pytest.mark.parametrize("iso", [False, True], ids=["short-unix", "short-iso"])
+def test_changes_records_ssh_logins_where_short_unix_is_unknown(tmp_path, journal, iso):
+    # changes 0.10 читал журнал sshd только в short-unix: на systemd 219 (CentOS 7) каждое чтение
+    # падало, и последние входы по SSH не записывались. Заголовок "-- Logs begin at" journalctl до 250
+    # первой строкой делал началом записи момент первого запуска
+    response, run = journal
+    if iso:
+        (tmp_path / "iso-only").touch()
+    old, recent = NOW - 3 * 86400, NOW - 600
+    response("tail", 0, LEGACY_HEADER + _ssh_line(old, "alice", iso=iso)
+             + _ssh_line(recent, "bob", "password", iso=iso))
+    since, users = _lastseen(tmp_path, run)
+    assert since == f"#since {old}" and users == [f"alice {old}", f"bob {recent}"]
+    calls = (tmp_path / "calls").read_text(encoding="utf-8")
+    assert ("-o short-iso" in calls) == iso and ("-o short-unix" in calls) != iso
+    # следующие запуски - последние минуты, тем же форматом
+    response("since", 0, _ssh_line(NOW - 60, "alice", iso=iso))
+    since, users = _lastseen(tmp_path, run)
+    assert since == f"#since {old}" and users == [f"alice {NOW - 60}", f"bob {recent}"]
+
+
+def test_jfmt_is_the_same_in_every_helper_that_reads_the_journal_as_text():
+    texts = {_function(_helper(n), "jfmt") for n in ("cron", "units", "changes")}
+    assert len(texts) == 1
+
+
 def test_short_unix_stays_where_journalctl_knows_it(tmp_path, oom):
     state, path, response, collect = oom
     (state / "cursor").write_text("before\n", encoding="utf-8")
@@ -743,8 +811,9 @@ def test_journal_file_functions_are_the_same_in_every_helper():
 
 def test_every_journal_read_of_a_minute_helper_names_its_files():
     # the first fill of the SSH logins in changes-setup reads the whole history once per node
-    once = {"since=$(timeout 20 journalctl -o short-unix --no-pager 2>/dev/null | head -1 | cut -d. -f1)",
-            'timeout 60 journalctl -r -u ssh -u sshd -o short-unix --no-pager 2>/dev/null | lastseen_parse > "$raw"'}
+    once = {"since=$(timeout 20 journalctl -o \"$JFMT\" --no-pager 2>/dev/null | jiso"
+            " | awk '!/^-- / { print; exit }' | cut -d. -f1)",
+            'timeout 60 journalctl -r -u ssh -u sshd -o "$JFMT" --no-pager 2>/dev/null | jiso | lastseen_parse > "$raw"'}
     for name in JOURNAL_HELPERS:
         src = _helper(name)
         assert re.search(r"\bjctl [0-9\"$]", src), name

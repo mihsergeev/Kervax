@@ -44,9 +44,13 @@
 # can hold what it asks for (jfiles): a read by cursor opens the active file. The log of a failed
 # unit is read once per failure and kept. The service runs at the lowest best-effort I/O priority
 # with a soft memory limit.
+#
+# 0.11: a read after the cursor that ran out of time was replayed by dates from the start of the
+# retained week, a window a run: oom.json stayed as it was for 14 runs and more, and fresh OOM kills
+# came late. The replay starts at the time of the entry of the cursor now.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.11  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads systemctl and the journal
 
 HELPER_DIR=/lib65/kervax
@@ -605,7 +609,7 @@ oom_checkpoint() {
 
 oom_scan() (
   command -v journalctl >/dev/null 2>&1 || return 0
-  local now cur from cut tmp pg prev next_cursor floor read_at
+  local now cur from cut tmp pg prev next_cursor floor read_at at
   local watermark saved_span since until start rc span max_span=86400 min_span=60 date_args=()
   now=$(date +%s)
   install -d -m 0700 "$OOM_DIR" || return 0
@@ -641,6 +645,10 @@ oom_scan() (
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
       # A large unread tail can time out indefinitely. Replay retained history in overlapping
       # date windows on the next run, keeping the old cursor and report until replay catches up.
+      # What is not read is after the cursor: the replay starts at the time of its entry (the
+      # 30 seconds before it are read again anyway), not a week back
+      at=$(jcur_ts "$cur")
+      if [ "$at" -gt "$cut" ] && [ "$at" -le "$now" ]; then oom_checkpoint backfill_until "$at"; fi
       oom_checkpoint backfill_span "$((max_span / 2))"
       return 0
     elif [ "$rc" != 0 ]; then
