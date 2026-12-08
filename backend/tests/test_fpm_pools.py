@@ -181,7 +181,7 @@ def test_kernel_crashes():
 
 def test_helper_script():
     src = (Path(__file__).resolve().parents[2] / "agent" / "fpm-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.6 " in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
+    assert "KERVAX_SETUP_VERSION=0.7 " in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
     assert 'fpm_master "$P" || continue' in src
     assert '[[ ${exe##*/} =~ ^php-fpm([0-9]+([.][0-9]+)*)?$ ]]' in src
     assert '[ -L "$cur" ] && return 0' in src

@@ -44,7 +44,9 @@ fi
 #      sha256, removals reach the copy only after KEEP_DAYS, a large loss at once freezes the copy
 # 0.2: keep repository files regardless of deletions at the source; accept only complete pulls
 # 0.3: weekly sandboxed restore from the destination, with an optional local recovery password
-KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.6: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+#      every pull, verify and spool request stopped at flock. It is root's own now, 0600.
+KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Only where the panel made this server a mirror (Backups -> Mirror servers). Being a mirror is a
 # decision of a person, not a property of the node: the playbook and the installer ask the panel.
 KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- $(sed -n s/^url=//p /etc/kervax-agent.conf 2>/dev/null)/api/agent/mirror-wanted | grep -qx yes"
@@ -125,7 +127,8 @@ if systemctl cat kervax-agent >/dev/null 2>&1 \
 fi
 
 # Do not report an upgrade while a pull is still running the old deletion policy.
-exec 9> /run/kervax-mirror.lock
+# root's own lock, 0600 (the umask of this run is put back)
+um=$(umask); umask 077; exec 9> /run/kervax-mirror.lock; umask "$um"; chmod 0600 /run/kervax-mirror.lock
 flock -w 60 9 || { echo "mirror-setup: a pull is running, try later" >&2; exit 2; }
 cat > "$HELPER_DIR/kervax-mirror-verify.py.new" <<'VERIFY_EOF'
 #!/usr/bin/python3 -I
@@ -355,6 +358,9 @@ hostkey_ok() {
   [[ "$1" =~ ^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa)\ ([A-Za-z0-9+/]+)={0,3}$ ]] \
     && (( ${#BASH_REMATCH[2]} >= 20 && ${#BASH_REMATCH[2]} <= 2000 ))
 }
+# fd 9 on the lock, root's own (0600): a lock file others can open is a lock they can hold, and
+# every pull stops at flock. exec in a function opens it for the whole helper
+lock_fd() { umask 077; exec 9> "$LOCK"; umask 022; chmod 0600 "$LOCK"; }
 num() { [[ "${1:-}" =~ ^[0-9]+$ ]] && printf '%s' "$1" || printf 0; }
 json_escape() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # a key=value file: the value of a key (empty when missing)
@@ -742,7 +748,7 @@ cmd_set_password() {
   printf '\n' > /dev/tty
   [ -n "$password" ] || { echo 'empty password, nothing changed' >&2; return 2; }
   load_conf
-  exec 9> "$LOCK"
+  lock_fd
   flock -w 60 9 || { unset password; echo 'a pull is running, try later' >&2; return 2; }
   tmp="$(mktemp "$PASSWORD_D/$src/.password.XXXXXX")"
   printf '%s\n' "$password" > "$tmp"; unset password
@@ -755,7 +761,7 @@ cmd_verify() {
   local src="${1:-}" repo="${2:-}"
   name_ok "$src" && name_ok "$repo" || { echo 'usage: verify <server> <repository>' >&2; return 2; }
   load_conf
-  exec 9> "$LOCK"
+  lock_fd
   flock -w 60 9 || { echo 'a pull is running, try later' >&2; return 2; }
   [ -f "$(copy_dir "$src" "$repo")/config" ] || { echo 'copy not available' >&2; return 2; }
   verify_one "$src" "$repo" 1
@@ -766,7 +772,7 @@ cmd_verify() {
 
 cmd_pull() {  # [src [repo]]
   local only_src="${1:-}" only_repo="${2:-}" src repo
-  exec 9> "$LOCK"
+  lock_fd
   flock -n 9 || { echo "a pull is already running"; return 0; }
   load_conf
   install -d -m 0755 "$DATA"
@@ -950,7 +956,7 @@ cmd_unfreeze() {
   local src="${1:-}" repo="${2:-}" st copy archive
   name_ok "$src" && name_ok "$repo" || { echo "usage: unfreeze <server> <repository>" >&2; return 2; }
   load_conf
-  exec 9> "$LOCK"
+  lock_fd
   flock -w 60 9 || { echo "a pull is running, try later" >&2; return 2; }
   st="$(state_dir "$src" "$repo")"
   [ -f "$st/frozen" ] || { echo "$src/$repo is not frozen"; return 0; }
@@ -988,7 +994,7 @@ cmd_drop() {
   name_ok "$src" && name_ok "$repo" || { echo "usage: drop <server> <repository> --yes" >&2; return 2; }
   [ "$yes" = --yes ] || { echo "this removes the copy $src/$repo for good; repeat with --yes" >&2; return 2; }
   load_conf
-  exec 9> "$LOCK"
+  lock_fd
   flock -w 60 9 || { echo "a pull is running, try later" >&2; return 2; }
   rm -rf -- "$(copy_dir "$src" "$repo")" "$(state_dir "$src" "$repo")"
   rmdir "$DATA/$src" "$DATA/.state/$src" 2>/dev/null || true

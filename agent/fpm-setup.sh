@@ -28,9 +28,11 @@
 # is skipped fail-closed; host FPM and container stderr logs keep working.
 # 0.6: the kernel journal read opened every journal file, 0.5 GB of disk reads a minute on a small
 # VPN node with a large journal; it now opens only the files written since the last run (jfiles).
+# 0.7: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+# every run stopped at flock. It is root's own now, 0600.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.6 # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.7 # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without php-fpm it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -59,7 +61,8 @@ CAP=8388608      # bytes of one log read in a run; more - only the last CAP
 BUDGET=67108864  # bytes of logs read in a run in all
 CONF_CAP=4194304 # bytes of one container's main config or one include expansion
 
-exec 9>/run/kervax-fpm.lock
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>/run/kervax-fpm.lock; umask 022; chmod 0600 /run/kervax-fpm.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
 

@@ -23,9 +23,11 @@
 # 0.2: a private source address is replaced from the last X-Forwarded-For field only when the
 # webserver-setup's map says that field is last. In the standard combined format the last quoted
 # field is User-Agent, which a remote scanner controls and could use to ban somebody else's IP.
+# 0.3: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+# every run and spool request stopped at flock. It is root's own now, 0600.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
 # Where nginx runs (on the host, in a container or a pod: pgrep sees them all) - the same sign
 # webserver-setup builds its log map by, and caddy:* lines have no log to read anyway. Not the map
 # itself: its timer writes it only minutes after the install, and a node installed in one pass got
@@ -529,7 +531,8 @@ process_spool() {
   run
 }
 
-exec 9>"$LOCK"
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>"$LOCK"; umask 022; chmod 0600 "$LOCK"
 case "${1:-run}" in
   run) flock -n 9 || exit 0; run ;;
   process-spool) flock -w 60 9 || exit 0; process_spool ;;
