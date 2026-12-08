@@ -6740,6 +6740,7 @@ async def web_error_where(session: AsyncSession, server_id: int, now: datetime,
     hosts: dict[str, int] = {}
     ups: dict = {}  # почему 502/504: до какого upstream nginx не достучался (helper 0.26)
     ups_by_log: dict = {}
+    hosts_by_log: dict = {}  # те же домены по логам: в коротком алерте - сайты именно его лога
     for r in sorted(rows, key=lambda x: x.ts):
         if web_label_key(r.label or r.log) in muted:
             continue  # заглушенный лог: про него не пишем, даже если он и шумит
@@ -6760,11 +6761,14 @@ async def web_error_where(session: AsyncSession, server_id: int, now: datetime,
         for it in (r.hosts or []):
             if isinstance(it, dict) and it.get("h") and it.get("h") != "-":
                 hosts[str(it["h"])] = hosts.get(str(it["h"]), 0) + int(it.get("n") or 0)
+                mine = hosts_by_log.setdefault(web_label_key(r.label or r.log), {})
+                mine[str(it["h"])] = mine.get(str(it["h"]), 0) + int(it.get("n") or 0)
         web_upstream.add(ups, getattr(r, "ups", None))
         web_upstream.add(ups_by_log.setdefault(web_label_key(r.label or r.log), {}), getattr(r, "ups", None))
     logs = sorted(by_log.values(), key=lambda x: -x[1])
     return {"logs": logs, "codes": codes, "paths": paths, "hosts": hosts, "ups": ups,
-            "ups_by_log": {label: ups_by_log[key] for key, (label, _) in by_log.items()}}
+            "ups_by_log": {label: ups_by_log[key] for key, (label, _) in by_log.items()},
+            "hosts_by_log": {label: hosts_by_log.get(key, {}) for key, (label, _) in by_log.items()}}
 
 
 def _where_label(label: str) -> str:

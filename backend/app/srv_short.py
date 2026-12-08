@@ -354,6 +354,31 @@ _CRON_WHAT = {"fail": "Упал CronJob", "nostart": "CronJob не запуск�
 _CRON_DAYS = re.compile(r"(\d+(?:\.\d+)?) дн(?!\w)")
 
 
+_WEB_LABEL = re.compile(r"([^()]*) \((.+)\)")
+_WEB_MORE = re.compile(r" \+\d+$")
+
+
+def _web_log(raw: str, hosts) -> str:
+    """Лог в строке алерта 5xx: "web (ads.example.test)". По одному "web" непонятно, какой сайт
+    падает. Сначала домены из разбивки ошибок по $host (helper 0.21) - сайты, где именно 5xx,
+    самый частый первым. Иначе домены из подписи лога, кроме подписи пода с несколькими сайтами:
+    у ingress-контроллера там все хосты его Ingress, а не упавшие (collector._where_label).
+    Не больше двух доменов и "+N", как в подписи."""
+    top = [str(h) for h, n in sorted((hosts if isinstance(hosts, dict) else {}).items(),
+                                     key=lambda kv: -kv[1]) if n and n > 0]
+    doms = ", ".join(top[:2]) + (f" +{len(top) - 2}" if len(top) > 2 else "")
+    m = _WEB_LABEL.fullmatch(raw)
+    head = m.group(1) if m else raw
+    head = podnames.workload(head.rsplit("/", 1)[-1] if "/" in head else head)
+    if top:
+        if not m and (raw in top or ", " in raw or _WEB_MORE.search(raw)):
+            return doms  # подпись - сами домены общего лога: называем те, что падают
+        return f"{head} ({doms})"
+    if m and not ("/" in m.group(1) and ("," in m.group(2) or " +" in m.group(2))):
+        return f"{head} ({m.group(2)})"
+    return head
+
+
 def _kube_cron(ctx: dict) -> tuple[str, list[str]]:
     """Один CronJob: упал (причина; лог читают в панели), не запускается
     (сколько и почему) или завис. Несколько - именами, разбор в панели."""
@@ -494,9 +519,10 @@ def _short(key: str, ctx: dict, s, level: int):
             if cause:
                 why = web_upstream.KINDS.get(str(cause.get("k")), "")
         if logs:
-            label = str(logs[0][0]).split(" (")[0]
-            label = label.rsplit("/", 1)[-1] if "/" in label else label
-            label = podnames.workload(label)
+            by_log = w.get("hosts_by_log")
+            hosts = by_log.get(logs[0][0]) if isinstance(by_log, dict) else (
+                w.get("hosts") if len(logs) == 1 else None)
+            label = _web_log(str(logs[0][0]), hosts)
             facts.append(label + (f": {codes[0][0]}" if codes else "") + (f", бэкенд {why}" if why else ""))
         elif codes:
             facts.append(f"код {codes[0][0]}")
