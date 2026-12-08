@@ -1,6 +1,9 @@
 // Unsaved note in the edit window of a monitor and a server: every way to close the window asks,
-// a section switch keeps the draft, Save takes the draft along. Run against the local Vite dev server
-// with PW_CHROME set to a Chrome executable. All API responses are synthetic.
+// a section switch keeps the draft, Save takes the draft along. The draft is compared with the text
+// at edit start, so a note changed elsewhere is neither a false "unsaved" question nor silently
+// overwritten; a note save already in flight is not sent twice; text typed while the settings are
+// being saved is the text sent. Run against the local Vite dev server with PW_CHROME set to a Chrome
+// executable. All API responses are synthetic.
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 
@@ -34,8 +37,10 @@ const host = () => ({
   note: 'Old note', note_by: 'fixture', note_at: now,
 })
 
-async function open(kind) {
-  const st = { accept: false, asked: [], notes: [], saves: [], errors: [] }
+const wait = (ms) => new Promise((ok) => setTimeout(ok, ms))
+
+async function open(kind, opt = {}) {
+  const st = { accept: false, asked: [], notes: [], saves: [], errors: [], noteDelay: opt.noteDelay || 0, saveDelay: opt.saveDelay || 0 }
   const check = monitor()
   const server = host()
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } })
@@ -55,6 +60,7 @@ async function open(kind) {
     if (method === 'PUT' && (pathname === '/api/checks/1/note' || pathname === '/api/servers/42/note')) {
       const { text } = req.postDataJSON()
       st.notes.push(text)
+      if (st.noteDelay) await wait(st.noteDelay)
       const obj = pathname.startsWith('/api/checks') ? check : server
       Object.assign(obj, { note: text, note_by: 'fixture', note_at: new Date().toISOString() })
       return route.fulfill({ json: obj })
@@ -62,8 +68,16 @@ async function open(kind) {
     if (method === 'PATCH' && pathname === '/api/servers/42') {
       const body = req.postDataJSON()
       st.saves.push(body)
+      if (st.saveDelay) await wait(st.saveDelay)
       Object.assign(server, { skip_kervax_updates: !!body.skip_kervax_updates })
       return route.fulfill({ json: server })
+    }
+    if (method === 'PATCH' && pathname === '/api/checks/1') {
+      const body = req.postDataJSON()
+      st.saves.push(body)
+      if (st.saveDelay) await wait(st.saveDelay)
+      Object.assign(check, { name: body.name ?? check.name })
+      return route.fulfill({ json: check })
     }
     if (method !== 'GET') return route.fulfill({ status: 405, json: { detail: `unexpected ${method} ${pathname}` } })
     const d = {
@@ -91,8 +105,21 @@ async function open(kind) {
   await edit.getByTitle('Изменить заметку', { exact: true }).click()
   const draft = edit.locator('.note-bar-edit textarea')
   await draft.waitFor()
-  return { page, st, card, edit, draft, nav, noteSec, otherSec: kind === 'check' ? 'Алерты' : 'Диск' }
+  return { page, st, obj: kind === 'check' ? check : server, card, edit, draft, nav, noteSec, otherSec: kind === 'check' ? 'Алерты' : 'Диск' }
 }
+
+// a settings change, so that the footer Save is enabled; ends on the note section
+async function dirty(kind, o) {
+  if (kind === 'server') {
+    await o.nav('Сервер')
+    await o.edit.getByRole('checkbox', { name: 'Пропускать обновления Kervax', exact: true }).check()
+  } else {
+    await o.nav('Алерты')
+    await o.edit.locator('label.field').filter({ has: o.page.locator('span', { hasText: /^Название$/ }) }).locator('input').fill('Alpha renamed')
+    await o.nav('Заметка')
+  }
+}
+const footSave = (o) => o.edit.locator('.al-foot').getByRole('button', { name: 'Сохранить', exact: true })
 
 for (const kind of ['check', 'server']) {
   await step(`${kind}: unchanged note, Close does not ask`, async () => {
@@ -150,6 +177,80 @@ for (const kind of ['check', 'server']) {
     await nav(noteSec)
     assert.equal(await draft.inputValue(), 'Unsaved synthetic draft')
     await page.close()
+  })
+
+  await step(`${kind}: untouched draft, note changed elsewhere: no question, Save does not revert it`, async () => {
+    // two windows with the note editor open on the old text, nothing typed: one is closed, the
+    // other saves a settings change
+    const c = await open(kind)
+    const s = await open(kind)
+    await dirty(kind, s)
+    c.obj.note = 'Colleague note'
+    s.obj.note = 'Colleague note'
+    // the list and the card poll every 12 s
+    await c.page.waitForTimeout(14000)
+    await c.edit.locator('.al-head').getByRole('button', { name: 'Закрыть', exact: true }).click()
+    await c.edit.waitFor({ state: 'detached' })
+    assert.deepEqual(c.st.asked, [], 'an untouched draft is not "unsaved"')
+    await footSave(s).click()
+    await s.edit.waitFor({ state: 'detached' })
+    assert.deepEqual(s.st.asked, [])
+    assert.deepEqual(s.st.notes, [], 'Save sent the old text over the note changed elsewhere')
+    assert.equal(s.obj.note, 'Colleague note')
+    assert.deepEqual([...c.st.errors, ...s.st.errors], [])
+    await c.page.close()
+    await s.page.close()
+  })
+
+  await step(`${kind}: typed draft, note changed elsewhere: Save asks; dismiss keeps the window, accept replaces`, async () => {
+    const o = await open(kind)
+    await dirty(kind, o)
+    await o.draft.fill('My synthetic note')
+    o.obj.note = 'Colleague note'
+    await footSave(o).click()
+    await o.edit.locator('.al-foot .form-error').waitFor()
+    assert.equal(o.st.asked.length, 1)
+    assert.match(o.st.asked[0], /Colleague note/)
+    assert.deepEqual(o.st.notes, [])
+    assert.equal(o.obj.note, 'Colleague note')
+    assert.equal(await o.edit.count(), 1)
+    assert.equal(await o.draft.inputValue(), 'My synthetic note')
+    o.st.accept = true
+    await footSave(o).click()
+    await o.edit.waitFor({ state: 'detached' })
+    assert.equal(o.st.asked.length, 2)
+    assert.deepEqual(o.st.notes, ['My synthetic note'])
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
+  })
+
+  await step(`${kind}: note Save in flight, then footer Save: one note PUT`, async () => {
+    const o = await open(kind, { noteDelay: 1500 })
+    await o.draft.fill('Typed note')
+    await o.edit.locator('.note-bar-actions').getByRole('button', { name: 'Сохранить', exact: true }).click()
+    // the text cannot change while it is being saved
+    assert.equal(await o.draft.getAttribute('readonly'), '')
+    await dirty(kind, o)
+    await footSave(o).click()
+    await o.edit.waitFor({ state: 'detached', timeout: 10000 })
+    assert.deepEqual(o.st.notes, ['Typed note'])
+    assert.deepEqual(o.st.asked, [])
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
+  })
+
+  await step(`${kind}: text typed while the settings are being saved is the text sent`, async () => {
+    const o = await open(kind, { saveDelay: 1500 })
+    await dirty(kind, o)
+    await o.draft.fill('Typed note')
+    await footSave(o).click()
+    await o.draft.press('End')
+    await o.draft.pressSequentially(' and more')
+    await o.edit.waitFor({ state: 'detached', timeout: 10000 })
+    assert.equal(o.st.saves.length, 1)
+    assert.deepEqual(o.st.notes, ['Typed note and more'])
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
   })
 }
 

@@ -39,7 +39,9 @@ async function runAndWait(
   // Пробный дамп на крупной базе идёт десятки секунд. Ждём до таймаута самой панели (90 с,
   // после него команда помечается «агент не ответил»), а не обрываем раньше: иначе
   // медленная, но успешная команда выглядела бы незавершённой.
-  // signal - закрытие карточки: команда доработает на агенте, а опрос ее статуса прекращается
+  // signal - блок ушел с экрана (закрыли карточку или перешли в другой раздел): команда доработает
+  // на агенте, а опрос ее статуса прекращается. onChanged зовется сразу (load страницы через
+  // usePoll, без страницы запроса нет), итог команды придет обычным опросом серверов
   return waitCommand(c, async () => {
     const last = await backupCommandStatus(serverId, c.id)
     onStatus?.(last.status)
@@ -214,7 +216,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
         onChanged()
       }
     } catch (e) {
-      if (isAbort(e, signal)) return
+      if (isAbort(e, signal)) return onChanged()
       phase('error', { ok: false, text: e instanceof Error && e.message ? t(e.message) : t('ошибка') })
     } finally {
       if (!signal.aborted) setDumpBusy(null)

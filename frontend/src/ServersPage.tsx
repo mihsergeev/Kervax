@@ -124,7 +124,7 @@ import { useAuth } from './auth'
 import { AlertHistoryModal } from './AlertHistoryModal'
 import type { Section } from './App'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, noteUnsaved, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
 import { ServerDeps, useDependentChecks } from './ParentBar'
 import { TimelineCard, TL_ICON } from './TimelineCard'
 import { PackagesCard } from './PackagesCard'
@@ -6925,10 +6925,19 @@ function ServerDetail({
   const [zoomKey, setZoomKey] = useState<MetricKey | null>(null)
   const [editing, setEditing] = useState(false)
   // черновик заметки - здесь, а не в разделе окна настроек: окно спрашивает про него при закрытии
-  const [noteDraft, setNoteDraft] = useNoteDraft()
+  const note = useNoteDraft()
   const closeEdit = () => {
     setEditing(false)
-    setNoteDraft(NO_NOTE_DRAFT)
+    note.set(NO_NOTE_DRAFT)
+  }
+  const putNote = async (text: string) => {
+    try {
+      await setServerNote(s.id, text)
+      onChanged()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) onUnauthorized()
+      throw e
+    }
   }
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
@@ -7117,7 +7126,7 @@ function ServerDetail({
       const was = new Set(mutes0.current)
       const keep = new Set(form.alert_mutes)
       const mutes = [...new Set([...(s.alert_mutes ?? []).filter((k) => keep.has(k) || !was.has(k)), ...form.alert_mutes])]
-      await updateServer(s.id, {
+      const fresh = await updateServer(s.id, {
         name: form.name.trim(),
         skip_kervax_updates: form.skip_kervax_updates === skipUpdatesAtOpen.current ? undefined : form.skip_kervax_updates,
         group_name: form.group_name.trim(),
@@ -7161,12 +7170,22 @@ function ServerDetail({
           setSaveErr(e instanceof Error ? t(e.message) : t('Ошибка'))
           return
         }
-      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
-      if (noteUnsaved(noteDraft, s.note))
+      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала.
+      // Черновик - нынешний (могли допечатать, пока шли запросы), сохранение кнопкой заметки -
+      // дожидаемся, а не шлем второй раз
+      await note.settle()
+      const d = note.latest()
+      const act = noteOnSave(d, fresh.note)
+      if (act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: fresh.note || '' }))) {
+        onChanged() // настройки уже сохранены
+        setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
+        return
+      }
+      if (act !== 'none')
         try {
-          await setServerNote(s.id, noteDraft.text.trim())
+          await note.save(d.text.trim(), putNote)
         } catch (e) {
-          if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+          if (e instanceof ApiError && e.status === 401) return
           onChanged()
           setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
           return
@@ -8098,20 +8117,12 @@ function ServerDetail({
             by={s.note_by}
             at={s.note_at}
             canEdit={!isViewer}
-            draft={noteDraft}
-            onDraft={setNoteDraft}
-            onSave={async (text) => {
-              try {
-                await setServerNote(s.id, text)
-                onChanged()
-              } catch (e) {
-                if (e instanceof ApiError && e.status === 401) onUnauthorized()
-                throw e
-              }
-            }}
+            draft={note.draft}
+            onDraft={note.set}
+            onSave={(text) => note.save(text, putNote)}
           />
         }
-        noteUnsaved={noteUnsaved(noteDraft, s.note)}
+        noteUnsaved={noteUnsaved(note.draft)}
         onSubmit={submitEdit}
         onCancel={closeEdit}
         onDelete={() => setDeleteIds([s.id])}

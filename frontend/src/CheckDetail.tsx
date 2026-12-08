@@ -40,7 +40,7 @@ import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, noteUnsaved, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
 import { toastError } from './toast'
 import { CheckParentBar } from './ParentBar'
 import { KnownCheckBar, KnownDialog } from './KnownDialog'
@@ -230,10 +230,10 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   // редактирование прямо в модалке: там же заметка и удаление, как у сервера
   const [editing, setEditing] = useState(false)
   // черновик заметки - здесь, а не в разделе окна правки: окно спрашивает про него при закрытии
-  const [noteDraft, setNoteDraft] = useNoteDraft()
+  const note = useNoteDraft()
   const closeEdit = () => {
     setEditing(false)
-    setNoteDraft(NO_NOTE_DRAFT)
+    note.set(NO_NOTE_DRAFT)
   }
   const [retireOpen, setRetireOpen] = useState(false)
   // Esc закрывает окно, но не во время правки: там он стер бы набранное
@@ -255,23 +255,24 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   }
   // старый монитор сертификата формы не имеет: его заводят и меняют только через API
   const certOnly = check.type === 'cert'
+  const putNote = async (text: string) => {
+    try {
+      await setCheckNote(check.id, text)
+      onSaved?.()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) onUnauthorized()
+      throw e
+    }
+  }
   const noteBar = (
     <NoteBar
       note={check.note}
       by={check.note_by}
       at={check.note_at}
       canEdit={!isViewer}
-      draft={noteDraft}
-      onDraft={setNoteDraft}
-      onSave={async (text) => {
-        try {
-          await setCheckNote(check.id, text)
-          onSaved?.()
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 401) onUnauthorized()
-          throw e
-        }
-      }}
+      draft={note.draft}
+      onDraft={note.set}
+      onSave={(text) => note.save(text, putNote)}
     />
   )
   const removeCheck = async () => {
@@ -286,13 +287,23 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     setSaveErr(null)
     setSaveErrFields([])
     try {
-      await updateCheck(check.id, body)
-      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
-      if (noteUnsaved(noteDraft, check.note))
+      const fresh = await updateCheck(check.id, body)
+      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала.
+      // Черновик - нынешний (могли допечатать, пока шел запрос), сохранение кнопкой заметки -
+      // дожидаемся, а не шлем второй раз
+      await note.settle()
+      const d = note.latest()
+      const act = noteOnSave(d, fresh.note)
+      if (act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: fresh.note || '' }))) {
+        onSaved?.() // настройки уже сохранены
+        setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
+        return
+      }
+      if (act !== 'none')
         try {
-          await setCheckNote(check.id, noteDraft.text.trim())
+          await note.save(d.text.trim(), putNote)
         } catch (e) {
-          if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+          if (e instanceof ApiError && e.status === 401) return
           onSaved?.() // настройки уже сохранены
           setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
           return
@@ -1226,7 +1237,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
         <CertEdit
           title={check.name}
           note={noteBar}
-          noteUnsaved={noteUnsaved(noteDraft, check.note)}
+          noteUnsaved={noteUnsaved(note.draft)}
           initialSec={editSec}
           err={saveErr}
           onDelete={onDelete && removeCheck}
@@ -1242,7 +1253,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
           error={saveErr}
           errorFields={saveErrFields}
           note={noteBar}
-          noteUnsaved={noteUnsaved(noteDraft, check.note)}
+          noteUnsaved={noteUnsaved(note.draft)}
           initialSec={editSec}
           onDelete={onDelete && removeCheck}
           onSubmit={submitEdit}

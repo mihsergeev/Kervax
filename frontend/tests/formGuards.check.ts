@@ -4,7 +4,7 @@
 import type { KeyboardEvent } from 'react'
 import { badNum } from '../src/checkUtils'
 import { activateHomeRow } from '../src/homeKeyboard'
-import { NO_NOTE_DRAFT, noteUnsaved } from '../src/noteDraft'
+import { NO_NOTE_DRAFT, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, type NoteDraft } from '../src/noteDraft'
 import { retentionCuts } from '../src/retentionCut'
 import { trafficLimitOk } from '../src/units'
 
@@ -31,14 +31,65 @@ const press = (key: string, target: object) => {
 }
 const keys = { rowEnter: press('Enter', row), rowSpace: press(' ', row), chipEnter: press('Enter', chip), chipSpace: press(' ', chip), rowTab: press('Tab', row) }
 
-// черновик заметки: окно правки спрашивает при закрытии, только если есть что терять
+// черновик заметки: окно правки спрашивает при закрытии, только если есть что терять. Сравнение -
+// с текстом на момент открытия правки, а не с заметкой, которую с тех пор поменяли в другом месте
+const typed = (base: string, text: string): NoteDraft => ({ ...openNoteDraft(base), text })
 const note = {
-  closed: noteUnsaved(NO_NOTE_DRAFT, 'old'),
-  same: noteUnsaved({ editing: true, text: ' old ' }, 'old'),
-  changed: noteUnsaved({ editing: true, text: 'new' }, 'old'),
-  emptyNew: noteUnsaved({ editing: true, text: '  ' }, undefined),
-  typedNew: noteUnsaved({ editing: true, text: 'new' }, ''),
-  cleared: noteUnsaved({ editing: true, text: '' }, 'old'),
+  closed: noteUnsaved(NO_NOTE_DRAFT),
+  same: noteUnsaved(typed('old', ' old ')),
+  changed: noteUnsaved(typed('old', 'new')),
+  emptyNew: noteUnsaved(openNoteDraft(undefined)),
+  typedNew: noteUnsaved(typed('', 'new')),
+  cleared: noteUnsaved(typed('old', '')),
+  opened: noteUnsaved(openNoteDraft(' old ')),
+}
+// "Сохранить" окна: заметка из ответа на сохранение настроек против черновика
+const onSave = {
+  closed: noteOnSave(NO_NOTE_DRAFT, 'old'),
+  // нетронутый черновик, заметку поменял коллега: ничего не шлем, старый текст его не затирает
+  untouchedChanged: noteOnSave(openNoteDraft('old'), 'colleague'),
+  typed: noteOnSave(typed('old', 'new'), 'old'),
+  typedChanged: noteOnSave(typed('old', 'new'), 'colleague'),
+  typedSame: noteOnSave(typed('old', 'new'), ' new '),
+  clearedChanged: noteOnSave(typed('old', ''), 'colleague'),
+  typedFirst: noteOnSave(typed('', 'new'), undefined),
 }
 
-console.log(JSON.stringify({ bulk, traffic, retention, keys, note }))
+// хранилище черновика: сохранение заметки кнопкой и вместе с настройками не идут дважды, допечатанное
+// за время запроса настроек видно, ошибка оставляет черновик
+const store = async () => {
+  const seen: NoteDraft[] = []
+  const s = noteDraftStore((d) => seen.push(d))
+  const puts: string[] = []
+  let release = () => {}
+  const slow = (text: string) => new Promise<void>((ok) => { puts.push(text); release = ok })
+  s.set(openNoteDraft('old'))
+  s.set({ ...s.latest(), text: 'new' })
+  const first = s.save('new', slow)
+  const lockedWhileSaving = s.latest().saving
+  // "Сохранить" окна во время сохранения кнопкой: дождаться, черновик уже закрыт - второго PUT нет
+  const settled = s.settle().then(() => noteOnSave(s.latest(), 'new'))
+  release()
+  await first
+  const afterSave = await settled
+  // допечатали после чтения на момент клика: latest() видит нынешний текст
+  s.set(openNoteDraft('a'))
+  const atClick = s.latest()
+  s.set({ ...s.latest(), text: 'ab' })
+  const latestText = s.latest().text
+  // ошибка сохранения: черновик и текст остаются, поле снова доступно
+  const failed = await s.save('ab', () => Promise.reject(new Error('x'))).then(() => 'ok', () => 'err')
+  const afterFail = s.latest()
+  return {
+    puts,
+    lockedWhileSaving,
+    afterSave,
+    draftAfterSave: seen.some((d) => d === NO_NOTE_DRAFT),
+    atClick: atClick.text,
+    latestText,
+    failed,
+    afterFail: { editing: afterFail.editing, text: afterFail.text, saving: afterFail.saving },
+  }
+}
+
+console.log(JSON.stringify({ bulk, traffic, retention, keys, note, onSave, store: await store() }))

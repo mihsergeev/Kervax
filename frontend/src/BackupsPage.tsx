@@ -80,8 +80,10 @@ function coverageLine(audit: BackupAudit[], selfDb: boolean, t: (k: string, p?: 
   return [okDb && t('бэкапится баз: {n}', { n: okDb }), ownDb && t('бэкапите сами: {n}', { n: ownDb })].filter(Boolean).join(', ')
 }
 
-// signal - закрытие карточки: команда уже у агента и доработает сама, а ждать ее итог
-// (до 24 с) некому, опрос статуса прекращается
+// signal - блок с кнопкой ушел с экрана: закрыли карточку или перешли в другой ее раздел. Команда
+// уже у агента и доработает сама, а ждать ее итог (до 24 с) некому: опрос статуса прекращается.
+// onChanged при этом зовется сразу: это load страницы через usePoll (ушла и страница - запроса нет),
+// уже сохраненное видно без ожидания, итог самой команды придет обычным опросом
 async function runAndWait(
   serverId: number,
   body: Parameters<typeof backupCommand>[1],
@@ -368,7 +370,7 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
       setMsg({ ok: st === 'ok', text: st === 'wait' ? cmdWaitText() : helperText(res.result, t) || (st === 'ok' ? t('готово') : t('ошибка')) })
       onChanged()
     } catch (e) {
-      if (isAbort(e, signal)) return
+      if (isAbort(e, signal)) return onChanged()
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
       if (!signal.aborted) setBusy(null)
@@ -411,7 +413,7 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
     try {
       if (winDirty) await updateServer(s.id, { backup_deadline_hour: deadline, backup_anytime: anytime })
       if (schedDirty) {
-        // пути уходят после ответа по расписанию: закрытие карточки не обрывает сохранение на середине
+        // пути уходят после ответа по расписанию: уход с раздела не обрывает сохранение на середине
         const r = await runAndWait(s.id, { action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
       }
@@ -419,11 +421,11 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
         const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList }, signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
       }
-      if (signal.aborted) return
+      if (signal.aborted) return onChanged()
       setMsg({ ok: true, text: t('Сохранено') })
       onChanged()
     } catch (e) {
-      if (isAbort(e, signal)) return
+      if (isAbort(e, signal)) return onChanged()
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
       if (!signal.aborted) setBusy(null)
@@ -1008,7 +1010,7 @@ function BackupModal({
       if (ok) setRdone(true)   // прячем кнопку до подтверждения отчётом
       onChanged()
     } catch (e) {
-      if (isAbort(e, signal)) return
+      if (isAbort(e, signal)) return onChanged()
       setRmsg(e instanceof Error ? e.message : t('ошибка'))
     } finally {
       if (!signal.aborted) setRbusy(false)
@@ -2417,7 +2419,7 @@ function RestServerUpdate({ server: s, info, onChanged }: {
       if (ok) setDone(true)
       onChanged()
     } catch (e) {
-      if (isAbort(e, signal)) return
+      if (isAbort(e, signal)) return onChanged()
       setMsg(e instanceof Error ? e.message : t('ошибка'))
     } finally {
       if (!signal.aborted) setBusy(false)
