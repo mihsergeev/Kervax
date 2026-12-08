@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import alerts, audit, backup, backup_growth, checks as checks_exec, custom_backups, docker_exposure, flaky, heartbeat, settings_store
 from app import backup_command_result, backup_state, backup_verify
-from app import bg_tasks
+from app import bg_tasks, instance_lock
 from app.dump_lifecycle import dump_paused, paused_dump_targets
 from app import report_progress
 from app import backup_transfer, bsrv_mirror
@@ -11074,6 +11074,21 @@ async def collector_loop(
     if settings.scheduler_tick <= 0:
         log.info("планировщик мониторов выключен (scheduler_tick=0)")
         return
+    # Один планировщик на базу (app/instance_lock.py): второй экземпляр ждет здесь, ничего не запуская -
+    # ни стадий, ни бота, ни пульса, - а не шлет те же алерты и сводки вторым
+    guard = instance_lock.InstanceLock(session_factory)
+    if not await guard.acquire(stop):
+        return
+    try:
+        await _collector_loop(session_factory, settings, stop, guard)
+    finally:
+        await guard.release()
+
+
+async def _collector_loop(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings,
+    stop: asyncio.Event | None, guard: "instance_lock.InstanceLock",
+) -> None:
     # «Пульс» для хостового watchdog — ОТДЕЛЬНОЙ задачей на фиксированной каденции
     # (60с), а НЕ в конце тика. Иначе длинный тик (много мониторов, медленные/
     # падающие проверки) или рестарт контейнера ложно «морили» пульс, и сторож
@@ -11121,6 +11136,8 @@ async def collector_loop(
 
     try:
         while True:
+            if not await guard.keep(stop):
+                return  # блокировку экземпляра потеряли и остановились, пока ждали ее снова
             heartbeat.tick_started()
             # Привязка локальных мониторов к нодам — ДО проверок, а не после: иначе
             # свежая галочка «проверять локально» встречает первый же цикл без ноды,
