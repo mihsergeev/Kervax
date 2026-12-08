@@ -50,7 +50,7 @@ def _srv(block: dict | None, exposure=None, mutes=None, web=None, agent="2.55") 
 # --- helper ---
 
 def test_helper_header():
-    assert "KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR" in SRC and "\r" not in SRC
+    assert "KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR" in SRC and "\r" not in SRC
     when = re.search(r'^KERVAX_SETUP_WHEN="([^"]*)"', SRC, re.M).group(1)
     assert not set(when) & set("{}';")
     assert 'chmod 0644 "$STATE_DIR/versions/autoban-setup.ver"' in SRC

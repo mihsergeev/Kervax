@@ -569,8 +569,14 @@ NO_SH = {
 }
 
 # DMODE: sh (в образе есть sh) или один из NO_SH; stopped - контейнер остановлен, slow - нет ответа.
-# Команда (psql или nginx) выполняется здесь же и пишет свой вызов в $DOCKLOG
+# Команда (psql или nginx) выполняется здесь же и пишет свой вызов в $DOCKLOG. docker inspect
+# отвечает id контейнера из $DIDDIR/<имя> (dxe 0.27/0.39 идет в контейнер по id) и в лог не пишет
+ID = {"c1": "c1" + "a" * 62, "c2": "c2" + "b" * 62}
 DOCKER_STUB = r'''
+if [ "$1" = inspect ]; then
+  cat "$DIDDIR/${*: -1}" 2>/dev/null || { echo "Error: No such object: ${*: -1}" >&2; exit 1; }
+  exit 0
+fi
 printf "%s|" "$@" >> "$DOCKLOG"; echo >> "$DOCKLOG"
 case "$DMODE" in
   stopped) echo "Error response from daemon: container c1 is not running" >&2; exit 1 ;;
@@ -584,14 +590,17 @@ case "$*" in
       *) if [ "$DWHERE" = out ]; then echo "$DMSG"; else echo "$DMSG" >&2; fi; exit "$DRC" ;;
     esac ;;
 esac
-while [ "$1" != c1 ] && [ "$1" != c2 ]; do shift; done; shift
+while :; do case $1 in c1*|c2*) break ;; esac; shift; done; shift
 "$@"
 '''
 
 
 def _stub_env(tmp, mode, **extra):
+    (tmp / "ids").mkdir(exist_ok=True)
+    for name, cid in ID.items():
+        (tmp / "ids" / name).write_text(cid + "\n")
     env = {**os.environ, "PATH": f"{tmp / 'stub'}:{tmp / 'bin'}:{os.environ['PATH']}", "DOCKLOG": str(tmp / "dk"),
-           "DMODE": mode, **extra}
+           "DMODE": mode, "DIDDIR": str(tmp / "ids"), **extra}
     if mode in NO_SH:
         env.update(DWHERE=NO_SH[mode][0], DRC=str(NO_SH[mode][1]), DMSG=NO_SH[mode][2])
     return env
@@ -620,14 +629,14 @@ def test_dxe_asks_once_whether_the_image_has_sh_and_runs_the_command_exactly_onc
                        capture_output=True, text=True, timeout=60)
     calls = (tmp_path / "dk").read_text().splitlines()
     probes = [c for c in calls if c.endswith("|sh|-c|:|")]
-    assert probes == ["exec|c1|sh|-c|:|", "exec|c2|sh|-c|:|"], calls           # раз на контейнер
+    assert probes == [f"exec|{ID['c1']}|sh|-c|:|", f"exec|{ID['c2']}|sh|-c|:|"], calls  # раз на контейнер
     runs = [c for c in calls if c not in probes]
     assert len(runs) == 3, calls                                                # команда - ровно раз на вызов
     if mode == "sh":
         assert all("|sh|-c|{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec \"$@\"|sh|psql|" in c
                    for c in runs), runs
     else:
-        assert runs[0] == f"exec|{opts.replace(' ', '|')}|c1|psql|-c|select 1|", runs
+        assert runs[0] == f"exec|{opts.replace(' ', '|')}|{ID['c1']}|psql|-c|select 1|", runs
     rc = {"ok": 0, "fails": 1, "cmd-127": 127, "stdin": 0}[case]
     out = [x for x in r.stdout.splitlines() if not x.startswith("rc=")]
     assert r.stdout.count(f"rc={rc}") == 3, r.stdout + r.stderr
@@ -652,7 +661,7 @@ def test_dxe_runs_nothing_when_the_container_does_not_answer_whether_it_has_sh(t
     r = subprocess.run([BASH, "-c", code + f'DXSH="{tmp_path}/dxsh"\ndxe 2 c1 psql; echo rc=$?'],
                        env=_stub_env(tmp_path, mode), capture_output=True, text=True, timeout=60)
     calls = (tmp_path / "dk").read_text().splitlines()
-    assert calls == ["exec|c1|sh|-c|:|"], calls
+    assert calls == [f"exec|{ID['c1']}|sh|-c|:|"], calls
     assert r.stdout.split() == ["rc=1" if mode == "stopped" else "rc=124"], r.stdout
     assert not (tmp_path / "dxsh").exists() or (tmp_path / "dxsh").read_text() == ""
     if mode == "stopped":
@@ -664,7 +673,39 @@ def test_dxe_without_a_time_limit_still_bounds_the_question_about_sh(tmp_path):
     _bin(tmp_path, "timeout", 'echo "$1" >> "$TOLOG"; shift; exec "$@"\n')
     subprocess.run([BASH, "-c", code + "dxe 0 c1 nginx -T; dxe 300 c2 nginx -T; dxe 7 c3 nginx -T"],
                    env=_stub_env(tmp_path, "sh", TOLOG=str(tmp_path / "to")), capture_output=True, text=True, timeout=60)
-    assert (tmp_path / "to").read_text().split() == ["30", "0", "30", "300", "7", "7"]
+    # docker inspect за id - со своим пределом в 10 с
+    assert (tmp_path / "to").read_text().split() == ["10", "30", "0", "10", "30", "300", "10", "7", "7"]
+
+
+def test_dxe_asks_again_when_the_container_of_that_name_is_another_one(tmp_path):
+    # ревью: ответ "есть ли sh" хранился по имени на весь прогон. Контейнер пересоздан под тем же
+    # именем из другого образа - ответ старого, и команда шла в новый. Теперь ключ и цель - id
+    _bin(tmp_path, "psql", 'echo "out $*"\n')
+    code = _dxe(tmp_path, DOCKER_STUB)
+    env = _stub_env(tmp_path, "sh")
+    new = "c1" + "c" * 62
+    run = f'DXSH="{tmp_path}/dxsh"\ndxe 5 c1 psql; echo rc=$?\necho {new} > "$DIDDIR/c1"\ndxe 5 c1 psql; echo rc=$?\n'
+    r = subprocess.run([BASH, "-c", code + run], env=env, capture_output=True, text=True, timeout=60)
+    calls = (tmp_path / "dk").read_text().splitlines()
+    probes = [c for c in calls if c.endswith("|sh|-c|:|")]
+    assert probes == [f"exec|{ID['c1']}|sh|-c|:|", f"exec|{new}|sh|-c|:|"], calls
+    runs = [c for c in calls if c not in probes]
+    assert [c.split("|")[1] for c in runs] == [ID["c1"], new], runs
+    assert r.stdout.split() == ["out", "rc=0", "out", "rc=0"], r.stdout + r.stderr
+    assert (tmp_path / "dxsh").read_text().split() == [ID["c1"], "sh", new, "sh"]
+
+
+def test_dxe_without_an_id_goes_by_the_name(tmp_path):
+    # среда без docker inspect --type (или чужой ответ) - по имени, как до 0.27
+    _bin(tmp_path, "psql", 'echo "out $*"\n')
+    code = _dxe(tmp_path, DOCKER_STUB)
+    env = _stub_env(tmp_path, "sh")
+    (tmp_path / "ids" / "c1").write_text("<no value>\n")
+    r = subprocess.run([BASH, "-c", code + f'DXSH="{tmp_path}/dxsh"\ndxe 5 c1 psql; echo rc=$?\n'],
+                       env=env, capture_output=True, text=True, timeout=60)
+    calls = (tmp_path / "dk").read_text().splitlines()
+    assert calls[0] == "exec|c1|sh|-c|:|" and calls[1].startswith("exec|c1|sh|-c|"), calls
+    assert r.stdout.split() == ["out", "rc=0"], r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("name", ["dbstat-setup.sh", "webserver-setup.sh"])

@@ -25,9 +25,20 @@
 # symlink the container made out of the mount to a file of the node, and a fifo there hung the
 # run: the real path must stay in the mount and be a regular file, else docker exec cat reads it;
 # the file opened is checked to be that one (a directory of the path swapped meanwhile).
+# 0.3: the source of a bind mount is a path of the node the container may write next to (compose
+# ./:/app and ./data:/data): swapped for a symlink, the real path of the mount itself led to a
+# file of the node, and a directory swapped between the check and the open of a SQLite base was
+# never checked at all (sqlite opens a path by name). A file of a container on its bind mount is
+# now opened as the container sees it: from the root of its process, one component at a time,
+# with O_NOFOLLOW, so no symlink is followed and the file read is the one opened. A SQLite base
+# (3x-ui, wg-easy) and its -wal are copied from the opened files into a private directory, and
+# sqlite reads the copy. The last component is taken with O_PATH and opened for reading only as a
+# regular file (a device node there had the open of its driver run by root); the copy stops at
+# DB_CAP however the file grows while it is read, and a SIGTERM anywhere in it removes the copy;
+# with the id of the container known, its process must be in a cgroup of that id.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
 # A WireGuard, AmneziaWG or Tailscale interface, a VPN daemon on the host or a VPN or proxy
 # container. No $, braces or apostrophes in the condition: it is double-quoted here and goes through
 # Jinja and YAML in the playbook. The panel asks for the helper only on a narrower set (app/vpn.py)
@@ -62,14 +73,23 @@ import glob
 import json
 import os
 import re
+import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 MAX = 500  # clients per service: the panel shows a table, not a dump of the base
 NOW = int(time.time())
+DB_CAP = 64 << 20  # bytes of a SQLite base of a container (and of its -wal) copied to be read
+TMP = set()  # private copies of bases not removed yet: SIGTERM removes them too
+try:
+    HOST_NS = os.readlink("/proc/1/ns/mnt")
+except OSError:
+    HOST_NS = None
 
 # the same images the panel knows (backend app/vpn.py CATALOG), first match wins
 CATALOG = [
@@ -224,42 +244,142 @@ def dexec(ct, *args, timeout=15):
     return run(["docker", "exec", ct] + list(args), timeout)
 
 
-def host_path(ct, path):
-    """a regular file of the container through its bind mount, or None. The container writes there:
-    a symlink in the path may lead out of the mount to a file of the node (root reads it), a fifo
-    would hang the run. The real path must stay under the source of the mount"""
-    best = None
+def on_mount(ct, path):
+    """whether a path of the container lies on one of its mounts with a source on the node: those
+    files are read directly, the rest by docker exec cat"""
     for m in ct.get("mounts") or []:
         d = (m.get("Destination") or "").rstrip("/")
-        if d and (path == d or path.startswith(d + "/")) and m.get("Source"):
-            if best is None or len(d) > len(best[0]):
-                best = (d, m["Source"])
-    if not best:
+        if d and m.get("Source") and (path == d or path.startswith(d + "/")):
+            return True
+    return False
+
+
+def ct_open(ct, path, also=()):
+    """fds of a regular file of the container (and of the files named path + each suffix in also,
+    None for one that is missing or not a regular file) as the container itself sees them, or None.
+    Opened from the root of its process one component at a time with O_NOFOLLOW: a symlink anywhere
+    in the path (the container makes them, the kernel would follow an absolute one from the root of
+    the node) or a directory swapped meanwhile cannot lead out, the mount source on the node is not
+    looked at, and a fifo or a device is not opened: the file is taken with O_PATH, and only a
+    regular one is opened for reading, through that fd. /proc/PID stays open: a pid reused by
+    another process meanwhile opens nothing, and with the id of the container known its process
+    must be in a cgroup of that id"""
+    parts = [x for x in path.split("/") if x not in ("", ".")]
+    pid = ct.get("pid") or 0
+    if not isinstance(pid, int) or pid <= 0 or not parts or ".." in parts or not on_mount(ct, path):
         return None
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    dirs, out = [], []
     try:
-        root = os.path.realpath(best[1])
-        real = os.path.realpath(best[1] + path[len(best[0]):])
-        if real != root and not real.startswith(root.rstrip("/") + "/"):
+        dirs.append(os.open("/proc/%d" % pid, flags | os.O_DIRECTORY))
+        if os.readlink("ns/mnt", dir_fd=dirs[0]) == HOST_NS:  # no container there (any more)
             return None
-        return real if stat.S_ISREG(os.lstat(real).st_mode) else None
-    except (OSError, ValueError):
+        cid = str(ct.get("id") or "")
+        if re.match(r"^[0-9a-f]{64}$", cid):  # the pid of another container or of its own mnt ns
+            cg = os.open("cgroup", flags, dir_fd=dirs[0])
+            try:
+                if cid.encode() not in os.read(cg, 1 << 16):
+                    return None
+            finally:
+                os.close(cg)
+        dirs.append(os.open("root", flags | os.O_DIRECTORY, dir_fd=dirs[0]))
+        for x in parts[:-1]:
+            dirs.append(os.open(x, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dirs[-1]))
+        for name in [parts[-1]] + [parts[-1] + a for a in also]:
+            # O_PATH opens nothing: a device node put there would have the open of its driver run
+            # by root (a watchdog reboots the node), a fifo would wait for a writer
+            try:
+                pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirs[-1])
+            except OSError:
+                if not out:
+                    raise
+                out.append(None)
+                continue
+            try:
+                fd = None
+                if stat.S_ISREG(os.fstat(pfd).st_mode):
+                    fd = os.open("/proc/self/fd/%d" % pfd, flags)
+            finally:
+                os.close(pfd)
+            if fd is None and not out:
+                raise OSError("not a regular file")
+            out.append(fd)
+        return out
+    except OSError:
+        for fd in out:
+            if fd is not None:
+                os.close(fd)
         return None
+    finally:
+        for fd in dirs:
+            os.close(fd)
 
 
 def cread(ct, path, timeout=10):
-    hp = host_path(ct, path)
-    if hp:
-        try:
-            # no symlink swapped in since host_path, no fifo or device: those go by docker exec cat
-            fd = os.open(hp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as f:
-                # and what was opened is that file: a directory of the path swapped for a symlink
-                # between host_path and open leads elsewhere
-                if os.readlink("/proc/self/fd/%d" % f.fileno()) == hp and stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                    return f.read(4 << 20).decode("utf-8", "replace")
-        except OSError:
-            pass
+    fds = ct_open(ct, path)
+    if fds:
+        with os.fdopen(fds[0], "rb") as f:
+            try:
+                return f.read(4 << 20).decode("utf-8", "replace")
+            except OSError:
+                pass
     return dexec(ct["name"], "cat", path, timeout=timeout)
+
+
+def copy_cap(fd, path):
+    """an open file to path, False when it has more than DB_CAP bytes. The size is counted as it
+    is read: the container may grow the file (sparse, ftruncate) after any look at it"""
+    if os.fstat(fd).st_size > DB_CAP:
+        return False
+    left = DB_CAP + 1
+    with open(path, "wb") as dst:
+        while left > 0:
+            b = os.read(fd, min(left, 1 << 20))
+            if not b:
+                return True
+            dst.write(b)
+            left -= len(b)
+    return False
+
+
+def ct_db(ct, path):
+    """(private directory, its copy of a SQLite base of the container) or (None, None). sqlite opens
+    a base by its path again, so the base and its -wal are copied from the files ct_open opened,
+    at most DB_CAP each; the directory goes with rm_db, and with anything that stops the copy"""
+    fds = ct_open(ct, path, ("-wal",))
+    if not fds:
+        return None, None
+    d = None
+    try:
+        d = tempfile.mkdtemp(prefix="kervax-vpn.")
+        TMP.add(d)
+        for fd, name in zip(fds, ("db", "db-wal")):
+            if fd is not None and not copy_cap(fd, os.path.join(d, name)):
+                rm_db(d)
+                return None, None
+        return d, os.path.join(d, "db")
+    except OSError:
+        rm_db(d)
+        return None, None
+    except BaseException:  # SIGTERM of timeout 100 (SystemExit): no copy of the users stays in /tmp
+        rm_db(d)
+        raise
+    finally:
+        for fd in fds:
+            if fd is not None:
+                os.close(fd)
+
+
+def rm_db(d):
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+        TMP.discard(d)
+
+
+def on_term(*_):
+    for d in list(TMP):
+        rm_db(d)
+    sys.exit(143)
 
 
 def containers():
@@ -279,7 +399,7 @@ def containers():
         if not kind:
             continue
         cfg = c.get("Config") or {}
-        out.append({"name": (c.get("Name") or "").lstrip("/"), "kind": kind, "image": img,
+        out.append({"name": (c.get("Name") or "").lstrip("/"), "kind": kind, "image": img, "id": str(c.get("Id") or ""),
                     "mounts": c.get("Mounts") or [], "pid": (c.get("State") or {}).get("Pid") or 0,
                     "cmd": [str(x) for x in (cfg.get("Entrypoint") or []) + (cfg.get("Cmd") or [])]})
     return out
@@ -306,17 +426,21 @@ def wgeasy_ct(ct):
     except (ValueError, AttributeError):
         pass
     if not names:
-        db = host_path(ct, "/etc/wireguard/wg-easy.db")
-        for r in sqlite_rows(db, "select public_key, name from clients_table"):
-            names[str(r[0])] = clean(r[1])
+        d, db = ct_db(ct, "/etc/wireguard/wg-easy.db")
+        try:
+            for r in sqlite_rows(db, "select public_key, name from clients_table", ro=False):
+                names[str(r[0])] = clean(r[1])
+        finally:
+            rm_db(d)
     return wg_service("wg", ct["name"], parse_dump(dump), names, {}, ct["pid"])
 
 
-def sqlite_rows(path, q):
+def sqlite_rows(path, q, ro=True):
+    """ro=False - a private copy (ct_db): sqlite may write its -shm next to it to read the -wal"""
     if not path or not os.path.isfile(path):
         return []
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+        c = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5) if ro else sqlite3.connect(path, timeout=5)
         try:
             return c.execute(q).fetchall()
         finally:
@@ -334,18 +458,18 @@ def protos_of(inbounds, key="protocol"):
     return sorted(out)
 
 
-def xui(src, db, pid=None):
-    ibs = sqlite_rows(db, "select id, protocol, port, enable, settings from inbounds")
+def xui(src, db, pid=None, ro=True):
+    ibs = sqlite_rows(db, "select id, protocol, port, enable, settings from inbounds", ro)
     if not ibs:
         return [{"k": "3x-ui", "src": src, "err": "no database"}]
     traffic = {}
-    for r in sqlite_rows(db, "select email, up, down, last_online from client_traffics"):
+    for r in sqlite_rows(db, "select email, up, down, last_online from client_traffics", ro):
         traffic[str(r[0])] = r
     if not traffic:
-        for r in sqlite_rows(db, "select email, up, down, 0 from client_traffics"):
+        for r in sqlite_rows(db, "select email, up, down, 0 from client_traffics", ro):
             traffic[str(r[0])] = r
     ips = {}
-    for r in sqlite_rows(db, "select client_email, ips from inbound_client_ips"):
+    for r in sqlite_rows(db, "select client_email, ips from inbound_client_ips", ro):
         try:
             v = json.loads(r[1] or "[]")
             ips[str(r[0])] = ep_ip(str(v[0]).split(" ", 1)[0]) if v else ""
@@ -655,6 +779,8 @@ def tailscale():
 
 
 def main():
+    # timeout 100 ends the run with SIGTERM: the copies of the bases go with it, wherever it comes
+    signal.signal(signal.SIGTERM, on_term)
     svc = []
     for ct in containers():
         try:
@@ -663,7 +789,11 @@ def main():
             elif ct["kind"] == "wg":
                 svc += wgeasy_ct(ct)
             elif ct["kind"] == "3x-ui":
-                svc += xui(ct["name"], host_path(ct, "/etc/x-ui/x-ui.db"), ct["pid"])
+                d, db = ct_db(ct, "/etc/x-ui/x-ui.db")
+                try:
+                    svc += xui(ct["name"], db, ct["pid"], ro=False)
+                finally:
+                    rm_db(d)
             elif ct["kind"] in ("xray", "v2ray", "sing-box"):
                 svc += xray_ct(ct)
             elif ct["kind"] == "openvpn":

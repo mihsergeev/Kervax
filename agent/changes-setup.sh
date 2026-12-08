@@ -45,9 +45,15 @@
 # 0.10: root ran ssh-keygen -l over every authorized_keys file of every user with no limit: a file
 # of gigabytes in a home directory kept the run busy until the unit's timeout. A file over 1 MB is
 # skipped, ssh-keygen gets 10 s.
+#
+# 0.11: systemd before 231 (CentOS 7 has 219) knows no -o short-unix: every read of the sshd log
+# failed there and the last SSH logins were never recorded. The format is asked once per run, as in
+# cron-setup and units-setup, and short-iso is turned into epoch seconds before the parser. The
+# oldest entry of the first fill skips the "-- Logs begin at" header journalctl before 250 prints:
+# that line made the record start at the first run.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.11  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads files and systemctl
 
 HELPER_DIR=/lib65/kervax
@@ -199,6 +205,38 @@ jctl() {
   return "$rc"
 }
 
+# short-iso (2026-12-01T14:45:05+0300, +03:00 or Z) -> the epoch seconds.microseconds of short-unix
+# at the start of a line; other lines as they are. Plain arithmetic, no mktime: mawk and busybox
+# awk have none or their own (days from civil, proleptic Gregorian).
+JISO_AWK='
+function civil(y, m, d,   era, yoe, doy) {
+  y -= (m <= 2); era = int((y >= 0 ? y : y - 399) / 400); yoe = y - era * 400
+  doy = int((153 * (m > 2 ? m - 3 : m + 9) + 2) / 5) + d - 1
+  return era * 146097 + yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy - 719468 }
+match($0, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?(Z|[+-][0-9][0-9]:?[0-9][0-9]) /) {
+  t = substr($0, 1, RLENGTH - 1); z = substr(t, 20); us = "000000"
+  if (substr(z, 1, 1) == ".") { f = z; sub(/[Z+-].*$/, "", f); z = substr(z, length(f) + 1); us = substr(substr(f, 2) "000000", 1, 6) }
+  s = civil(substr(t, 1, 4) + 0, substr(t, 6, 2) + 0, substr(t, 9, 2) + 0) * 86400
+  s += substr(t, 12, 2) * 3600 + substr(t, 15, 2) * 60 + substr(t, 18, 2)
+  if (z != "Z") { gsub(/:/, "", z); o = substr(z, 2, 2) * 3600 + substr(z, 4, 2) * 60; s += (substr(z, 1, 1) == "-") ? o : -o }
+  $0 = sprintf("%.0f.%s", s, us) substr($0, RLENGTH) }
+{ print }'
+# systemd before 231 (CentOS 7 has 219) knows no short-unix: it says so and exits 1 on every read.
+# Asked once per run, of the files in JF; any other answer (a timeout, an unreadable journal) keeps
+# short-unix.
+# Its answer is kept, not piped: under pipefail the exit 1 would fail a "journalctl | grep" test.
+jfmt() {
+  local e
+  e=$(jctl 10 -n 0 -o short-unix --no-pager 2>&1 >/dev/null) || true
+  case $e in
+    *'Unknown output format'*) echo short-iso ;;
+    *) echo short-unix ;;
+  esac
+}
+JFMT=short-unix
+# the journal as it was read, in short-unix: short-iso goes through JISO_AWK
+jiso() { if [ "$JFMT" = short-iso ]; then awk "$JISO_AWK"; else cat; fi; }
+
 # 0.9: the reads of the last minutes open only the journal files of those minutes (jfiles): with
 # every file one read cost 0.5 GB of disk reads on a small VPN node with a large journal.
 # Last SSH login per user from the sshd log, interactive or not: "user unixtime" lines, the first
@@ -210,14 +248,18 @@ lastseen_update() {
   command -v journalctl >/dev/null 2>&1 || return 0
   if [ -s "$LASTSEEN" ]; then
     since=$(sed -n 's/^#since //p' "$LASTSEEN" | head -1)
+    jfiles $((now - 900))
+    JFMT=$(jfmt)
     { grep -v '^#' "$LASTSEEN"
-      jfiles $((now - 900))
-      jctl 30 -u ssh -u sshd --since "-15min" -o short-unix --no-pager 2>/dev/null \
-        | lastseen_parse
+      jctl 30 -u ssh -u sshd --since "-15min" -o "$JFMT" --no-pager 2>/dev/null \
+        | jiso | lastseen_parse
     } | lastseen_max > "$raw"
   else
-    since=$(timeout 20 journalctl -o short-unix --no-pager 2>/dev/null | head -1 | cut -d. -f1)
-    timeout 60 journalctl -r -u ssh -u sshd -o short-unix --no-pager 2>/dev/null | lastseen_parse > "$raw"
+    # the format is asked of the active files only; the first fill itself reads them all
+    jfiles "$now"
+    JFMT=$(jfmt)
+    since=$(timeout 20 journalctl -o "$JFMT" --no-pager 2>/dev/null | jiso | awk '!/^-- / { print; exit }' | cut -d. -f1)
+    timeout 60 journalctl -r -u ssh -u sshd -o "$JFMT" --no-pager 2>/dev/null | jiso | lastseen_parse > "$raw"
     [ "${PIPESTATUS[0]}" = 0 ] || since=$(tail -n 1 "$raw" | cut -d' ' -f2)
     lastseen_max < "$raw" > "$raw.max" && mv -f "$raw.max" "$raw"
   fi

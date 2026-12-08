@@ -181,7 +181,7 @@ def test_kernel_crashes():
 
 def test_helper_script():
     src = (Path(__file__).resolve().parents[2] / "agent" / "fpm-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.6 " in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
+    assert "KERVAX_SETUP_VERSION=0.7 " in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
     assert 'fpm_master "$P" || continue' in src
     assert '[[ ${exe##*/} =~ ^php-fpm([0-9]+([.][0-9]+)*)?$ ]]' in src
     assert '[ -L "$cur" ] && return 0' in src
@@ -412,7 +412,10 @@ class _Node:
             os.chmod(stubs / n, 0o755)
         body = BODY.replace("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                             'export PATH="$KVX_STUBS:/usr/bin:/bin"')
-        body = body.replace("exec 9>/run/kervax-fpm.lock\nflock -n 9 || exit 0\n", "")
+        lock = ('um=$(umask); umask 077; exec 9>/run/kervax-fpm.lock; umask "$um"; chmod 0600 /run/kervax-fpm.lock\n'
+                "flock -n 9 || exit 0\n")
+        assert lock in body
+        body = body.replace(lock, "")
         # Этот тест подменяет /proc обычными файлами, где нет magic-link exe; проверка exe отдельно выше.
         body = body.replace('  fpm_master "$P" || continue\n', "")
         body = body.replace('"/proc/$', '"$KVX_PROC/$').replace("printf '/proc/%s/root%s' \"$p\"",

@@ -137,7 +137,7 @@ def test_helper_needed_and_written_right():
     assert not setup_scripts.setup_needed("webfiles-setup", {"extras": {"fpm": {"v": 1, "pools": [], "skipped": []}}})
     assert not setup_scripts.setup_needed("webfiles-setup", {"web_services": [{"kind": "Traefik"}]})
     src = SRC_FILE.read_text(encoding="utf-8")
-    assert "\r" not in src and "KERVAX_SETUP_VERSION=0.11 " in src and "report.d/webfiles.json" in src
+    assert "\r" not in src and "KERVAX_SETUP_VERSION=0.12 " in src and "report.d/webfiles.json" in src
     assert 'mv -f "$HELPER.new" "$HELPER"' in src and "versions/webfiles-setup.ver" in src
     # контейнер: только верхний слой overlay, ключ по контейнеру, старт - не правка, ассеты мимо
     assert "upperdir=" in src and 'key="c${cid:0:12}' in src and "START_WIN=600" in src
@@ -849,6 +849,12 @@ def test_helper_06_content_and_watch():
 @pytest.mark.parametrize(("prefix", "declared", "domains", "direct"), [
     ("", "", '"example.test"', True),
     ("", "public", '"example.test"', False),
+    # 0.12: объявлен /public (/web, /pub) и WordPress прямо в нем - корень листается от родителя,
+    # у ядра префикс "public/", и это все равно WordPress в объявленном корне
+    ("public", "public", '"example.test"', True),
+    ("web", "web", '"example.test"', True),
+    ("public", "", '"example.test"', False),
+    ("public", "web", '"example.test"', False),
     ("backup", "", '"example.test"', False),
     ("web/wp", "", '"example.test"', False),
     ("", "", "", False),
@@ -859,7 +865,7 @@ def test_helper_wordpress_version_path_provenance(tmp_path, prefix, declared, do
         pytest.skip("нет bash")
     src = SRC_FILE.read_text(encoding="utf-8")
     fragments = [re.search(rf"^{name}\(\) \{{.*?^\}}", src, re.M | re.S).group()
-                 for name in ("wp_versions", "wp_at_root")]
+                 for name in ("nolink", "wp_versions", "wp_at_root")]
     root = tmp_path / "root"
     version = root / prefix / "wp-includes" / "version.php"
     version.parent.mkdir(parents=True)

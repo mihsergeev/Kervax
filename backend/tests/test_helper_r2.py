@@ -332,7 +332,7 @@ def _git_check_run(tmp, top, ctr, old_git=False, more_path=None):
         (bin_ / f).chmod(0o755)
     (tmp / "work").mkdir()
     code = "\n".join([f"TAB=$'\\t'; work={tmp / 'work'}; declare -A GST=()",
-                      gs.group(0) if gs else "", _defs(body, "git_check"),
+                      gs.group(0) if gs else "", "PINS=''", _defs(body, "unpin", "git_check"),
                       f'git_check {top}/.git "" {top} {top} {tmp / "list"} {ctr}',
                       'for k in "${!GST[@]}"; do echo "GST $k=${GST[$k]}"; done'])
     path = f"{bin_}:{more_path}:{os.environ['PATH']}" if more_path else f"{bin_}:{os.environ['PATH']}"
@@ -524,8 +524,18 @@ def test_vpn_xray_user_without_a_name_is_not_named_by_its_credential():
         assert secret not in text, text
 
 
+def _vpn_ct(h, view):
+    """"Контейнер" - сам процесс теста: его корень - корень теста, путь в контейнере - путь здесь.
+    HOST_NS - чужой, иначе ct_open примет процесс за процесс узла"""
+    h["HOST_NS"] = "mnt:[not-this-one]"
+    return {"name": "amnezia-awg", "pid": os.getpid(),
+            "mounts": [{"Destination": str(view), "Source": "/srv/kervax-test/unused"}]}
+
+
 def test_vpn_file_behind_a_bind_mount_is_read_only_inside_it_and_only_a_regular_file(tmp_path):
-    # 0.1: root шел по симлинку, который контейнер положил в свой каталог, к файлу узла, а на fifo висел
+    # 0.1: root шел по симлинку, который контейнер положил в свой каталог, к файлу узла, а на fifo висел.
+    # 0.3: файл открывается как его видит контейнер, от корня его процесса, по компоненту с O_NOFOLLOW:
+    # любой симлинк (и внутри, и наружу) и не обычный файл - docker exec cat
     h = _vpn_py()
     src = tmp_path / "mnt"
     (src / "awg").mkdir(parents=True)
@@ -534,22 +544,24 @@ def test_vpn_file_behind_a_bind_mount_is_read_only_inside_it_and_only_a_regular_
     (src / "awg/clientsTable").symlink_to(tmp_path / "node-file")
     (src / "awg/inner").symlink_to("ok")
     os.mkfifo(src / "awg/fifo")
-    ct = {"name": "amnezia-awg", "mounts": [{"Destination": "/opt/amnezia", "Source": str(src)}]}
+    ct = _vpn_ct(h, src)
     calls = []
     h["dexec"] = lambda name, *a, timeout=15: calls.append(a) or "from-exec"
-    assert h["host_path"](ct, "/opt/amnezia/awg/clientsTable") is None
-    assert h["host_path"](ct, "/opt/amnezia/awg/fifo") is None
-    assert h["host_path"](ct, "/opt/amnezia/awg/inner") == str(src / "awg/ok")
-    assert h["cread"](ct, "/opt/amnezia/awg/ok") == "inside"
-    assert h["cread"](ct, "/opt/amnezia/awg/clientsTable") == "from-exec"
+    assert h["cread"](ct, f"{src}/awg/ok") == "inside"
+    assert h["cread"](ct, f"{src}/awg/clientsTable") == "from-exec"
+    assert h["cread"](ct, f"{src}/awg/inner") == "from-exec"
     got = []
-    t = threading.Thread(target=lambda: got.append(h["cread"](ct, "/opt/amnezia/awg/fifo")), daemon=True)
+    t = threading.Thread(target=lambda: got.append(h["cread"](ct, f"{src}/awg/fifo")), daemon=True)
     t.start()
     t.join(10)
     if t.is_alive():                                    # разбудить зависший open, чтобы тест не висел
         os.close(os.open(src / "awg/fifo", os.O_WRONLY | os.O_NONBLOCK))
     assert got == ["from-exec"]                         # не висит на fifo
-    assert calls == [("cat", "/opt/amnezia/awg/clientsTable"), ("cat", "/opt/amnezia/awg/fifo")]
+    (tmp_path / "other").write_text("not on a mount")
+    assert h["cread"](ct, f"{tmp_path}/other") == "from-exec"
+    assert h["cread"](ct, f"{src}/awg/../../node-file") == "from-exec"
+    assert [a[1] for a in calls] == [f"{src}/awg/clientsTable", f"{src}/awg/inner", f"{src}/awg/fifo",
+                                     f"{tmp_path}/other", f"{src}/awg/../../node-file"]
 
 
 # ---- cron: crontab контейнера ----
@@ -773,16 +785,67 @@ def test_cron_path_in_a_container_resolves_every_symlink_inside_its_root(tmp_pat
     assert _in_root(tmp_path, "/loop/x") == "/nonexistent/kervax-cron"
 
 
-def test_vpn_file_opened_must_be_the_one_checked(tmp_path):
-    # ревью: между host_path и open каталог пути подменяют симлинком за пределы mount -
-    # открытый файл сверяется с проверенным путем через /proc/self/fd
+def test_vpn_file_of_a_container_is_not_read_through_the_mount_source(tmp_path):
+    # ревью: Source bind mount - путь узла, рядом с которым контейнер может писать (compose ./:/app и
+    # ./data:/data). Подмененный симлинком, он сам (realpath якоря) вел к файлу узла: 0.2 читала NODE-ONLY.
+    # Каталог пути, подмененный симлинком между проверкой и open, тоже не проходит: O_NOFOLLOW на каждом
     h = _vpn_py()
     (tmp_path / "node/awg").mkdir(parents=True)
     (tmp_path / "node/awg/ok").write_text("NODE-ONLY")
-    src = tmp_path / "mnt"
-    src.mkdir()
-    (src / "awg").symlink_to(tmp_path / "node/awg")           # подменен уже после проверки
-    ct = {"name": "amnezia-awg", "mounts": [{"Destination": "/opt/amnezia", "Source": str(src)}]}
-    h["host_path"] = lambda ct, path: str(src / "awg/ok")     # что вернула проверка до подмены
+    view = tmp_path / "view"                                   # то, что видит контейнер
+    (view / "awg").mkdir(parents=True)
+    (view / "awg/ok").write_text("inside")
+    (view / "awg2").symlink_to(tmp_path / "node/awg")         # каталог подменен симлинком наружу
+    (tmp_path / "src").symlink_to(tmp_path / "node")           # Source подменен симлинком на узел
+    ct = _vpn_ct(h, view)
+    ct["mounts"][0]["Source"] = str(tmp_path / "src")
     h["dexec"] = lambda name, *a, timeout=15: "from-exec"
-    assert h["cread"](ct, "/opt/amnezia/awg/ok") == "from-exec"
+    assert h["cread"](ct, f"{view}/awg/ok") == "inside"
+    assert h["cread"](ct, f"{view}/awg2/ok") == "from-exec"
+    # pid достался процессу узла (контейнер ушел): ничего не открывается
+    h["HOST_NS"] = os.readlink("/proc/self/ns/mnt")
+    assert h["cread"](ct, f"{view}/awg/ok") == "from-exec"
+
+
+def _xui_db(path, email, wal=False):
+    import sqlite3
+    c = sqlite3.connect(str(path))
+    if wal:
+        c.execute("pragma journal_mode=wal")
+    c.execute("create table inbounds (id, protocol, port, enable, settings)")
+    c.execute("create table client_traffics (email, up, down, last_online)")
+    c.execute("insert into inbounds values (1, 'vless', 443, 1, ?)", (json.dumps({"clients": [{"email": email}]}),))
+    c.commit()
+    return c
+
+
+def test_vpn_sqlite_base_of_a_container_is_read_from_a_private_copy_of_the_opened_file(tmp_path, monkeypatch):
+    # ревью: sqlite открывал базу по пути заново - между проверкой пути и connect каталог подменяли.
+    # Теперь база (и -wal) копируется из открытых и проверенных fd в приватный каталог
+    import tempfile
+    h = _vpn_py()
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    (tmp_path / "node").mkdir()
+    _xui_db(tmp_path / "node/x-ui.db", "node-only@example.test").close()
+    view = tmp_path / "view"
+    view.mkdir()
+    live = _xui_db(view / "x-ui.db", "alice@example.test", wal=True)   # открыта: строки еще в -wal
+    assert (view / "x-ui.db-wal").stat().st_size > 0
+    (tmp_path / "src").symlink_to(tmp_path / "node")
+    ct = _vpn_ct(h, view)
+    ct["mounts"][0]["Source"] = str(tmp_path / "src")
+    d, db = h["ct_db"](ct, f"{view}/x-ui.db")
+    try:
+        assert d and os.path.dirname(db) == d and d.startswith(str(scratch)) and (os.stat(d).st_mode & 0o777) == 0o700
+        sv = h["xui"]("x-ui", db, 7, ro=False)[0]
+    finally:
+        h["rm_db"](d)
+    live.close()
+    assert [c["name"] for c in sv["clients"]] == ["alice@example.test"], sv
+    assert list(scratch.iterdir()) == []
+    # симлинк вместо базы - копии нет, и строк нет
+    (view / "y.db").symlink_to(tmp_path / "node/x-ui.db")
+    assert h["ct_db"](ct, f"{view}/y.db") == (None, None)
+    assert list(scratch.iterdir()) == []
