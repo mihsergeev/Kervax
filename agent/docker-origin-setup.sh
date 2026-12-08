@@ -3,8 +3,10 @@
 # Optional: unknown images stay warnings until fresh proof is available.
 # 0.2: str.isascii is Python 3.7+: on Python 3.6 (CentOS 7) a socket proxy with a timeout or a
 # port in its config failed the check with AttributeError instead of being read.
+# 0.3: the version marker was written as 0.1 whatever the version, so the panel kept the helper
+# outdated and the helpers playbook reinstalled it on every run.
 set -euo pipefail
-KERVAX_SETUP_VERSION=0.2
+KERVAX_SETUP_VERSION=0.3
 KERVAX_SETUP_MANUAL=1
 KERVAX_SETUP_WHEN="[ -S /var/run/docker.sock ]"
 [ "$(id -u)" = 0 ] || { echo 'Root required.' >&2; exit 1; }
@@ -457,7 +459,7 @@ def main():
 if __name__ == '__main__':
     main()
 PYTHON_COLLECTOR
-/usr/bin/python3 - "$payload" <<'PYTHON_INSTALL'
+/usr/bin/python3 - "$payload" "$KERVAX_SETUP_VERSION" <<'PYTHON_INSTALL'
 from pathlib import Path
 import os,stat,sys,tempfile
 
@@ -516,7 +518,7 @@ WantedBy=timers.target
 """
 write(Path('/etc/systemd/system/kervax-docker-origin.service'),service,0o644)
 write(Path('/etc/systemd/system/kervax-docker-origin.timer'),timer,0o644)
-write(Path('/var/lib/kervax/versions/docker-origin-setup.ver'),b'0.1\n',0o644)
+write(Path('/var/lib/kervax/versions/docker-origin-setup.ver'),(sys.argv[2]+'\n').encode(),0o644)
 PYTHON_INSTALL
 systemctl daemon-reload
 systemctl enable --now kervax-docker-origin.timer >/dev/null

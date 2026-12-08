@@ -703,6 +703,26 @@ def test_python_of_node_helpers_runs_on_python_36(name):
     assert not bad, (name, bad)
 
 
+@pytest.mark.parametrize("name", sorted(p.name for p in AGENT.glob("*.sh") if "\nKERVAX_SETUP_VERSION=" in _src(p.name)))
+def test_version_marker_is_the_version_of_the_helper(name):
+    # docker-origin-setup 0.2 wrote its marker as a literal 0.1: the panel kept the node outdated
+    # and the helpers playbook reinstalled the helper on every run. A marker written as a literal
+    # must say the version of the script
+    src = _src(name)
+    want = re.search(r"^KERVAX_SETUP_VERSION=([0-9][0-9.]*)\b", src, re.M).group(1)
+    marker = re.escape(f"/var/lib/kervax/versions/{name[:-3]}.ver")
+    for m in re.finditer(marker + r"""['"]?\s*\)?\s*,\s*b?['"]([0-9][0-9.]*)""", src):
+        assert m.group(1) == want, (name, m.group(1), want)
+    for m in re.finditer(r"""(?:echo|printf\s+'%s\\n')\s+['"]?([0-9][0-9.]*)['"]?\s*>\s*['"]?""" + marker, src):
+        assert m.group(1) == want, (name, m.group(1), want)
+
+
+def test_docker_origin_marker_takes_the_version_from_the_script(tmp_path):
+    src = _src("docker-origin-setup.sh")
+    assert "/usr/bin/python3 - \"$payload\" \"$KERVAX_SETUP_VERSION\" <<'PYTHON_INSTALL'" in src
+    assert "docker-origin-setup.ver'),(sys.argv[2]+'\\n').encode()" in src
+
+
 def test_changes_reads_a_bounded_authorized_keys_with_a_timeout():
     src = _src("changes-setup.sh")
     assert 'done < <(timeout 10 ssh-keygen -lf "$f" 2>/dev/null)' in src
