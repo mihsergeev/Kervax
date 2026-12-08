@@ -527,3 +527,58 @@ async def test_unasked_container_keeps_its_own_level_and_its_mute(tmp_path, monk
     assert not int((await state()).get("gitlab") or 0)
     assert len(sent) == 1
     await engine.dispose()
+
+
+async def test_unasked_container_that_is_broken_is_not_held(tmp_path, monkeypatch):
+    """Сломан после обновления: helper видит это по файлам автообновления на хосте и без опроса контейнера.
+    Такой инстанс не удерживается, рост до уровня 2 приходит с причиной, а не с пометкой о неопрошенном."""
+    import json
+
+    from sqlalchemy import select
+
+    from app import settings_store
+    from app.alerts import full_text
+    from app.config import Settings
+    from app.db import Base, create_engine_and_factory
+
+    monkeypatch.setattr(gl, "PATCH_DAYS", 7)
+    monkeypatch.setattr(gl, "STOP_DAYS", 14)
+    engine, fac = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 's.db').as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with fac() as s:
+        s.add(Server(name="web-a", token_hash="x", enabled=True, backup_not_required=True, last_seen=NOW,
+                     cpu_alert_percent=0, mem_alert_percent=0, last_report={"uptime_seconds": 100000}))
+        await settings_store.set_raw(s, gl.FEED_KEY, json.dumps(FEED))
+        await s.commit()
+    sent: list[str] = []
+
+    async def fake_send(cfg, text, parse_mode=None):
+        sent.append(text)
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", fake_send)
+    cfg = Settings(alert_webhook="http://hook")
+    failed = {"total": 757, "failed": 1, "open": 0, "list": [{"job": "BackfillX", "st": 4}]}
+    unasked = {"version": "", "edition": "ee", "bbm": None, "dx": "memory"}
+    broken = {"au": {"broken": "2026-10-22 10:00 19.4.2 -> 19.4.3: migration failed"}}
+
+    async def tick(minute, inst):
+        t = NOW.replace(minute=minute)
+        async with fac() as s:
+            srv = (await s.execute(select(Server))).scalars().one()
+            srv.last_seen = t
+            srv.last_report = {"uptime_seconds": 100000, **_rep([inst], ts=int(t.timestamp())),
+                               "clock_unix": t.timestamp()}
+            await s.commit()
+        await collector.evaluate_servers(fac, cfg, t)
+
+    await tick(1, _inst(version="19.4.3", bbm=failed))                 # миграции (1)
+    assert len(sent) == 1
+    await tick(2, _inst(**{**unasked, **broken}))                       # у лимита и сломан (2)
+    assert len(sent) == 2
+    text = full_text(sent[1])
+    assert "откат не удался" in text and "не опрошен" not in text
+    async with fac() as s:
+        assert (await s.execute(select(Server))).scalars().one().alert_state["gitlab"] == 2
+    await engine.dispose()
