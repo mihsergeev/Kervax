@@ -2142,8 +2142,10 @@ class AgentReportIn(BaseModel):
     @field_validator("hostname", mode="before")
     @classmethod
     def _hostname_ok(cls, v):
-        # отчет не роняем: старые агенты и странные имена продолжают слать метрики, имя просто не берем
-        return safe_hostname(v) if isinstance(v, str) else ""
+        # отчет не роняем: старые агенты и странные имена продолжают слать метрики, имя просто не берем.
+        # Не строка (число, список, null) - кривой отчет, как и в других строковых полях: 422 от pydantic.
+        # Агент шлет hostname всегда строкой (agent/main.go)
+        return safe_hostname(v) if isinstance(v, str) else v
 
     os: str = Field(default="", max_length=128)
     agent_version: str = Field(default="", max_length=32)
