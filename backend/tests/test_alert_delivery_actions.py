@@ -210,11 +210,30 @@ async def test_escalation_reaches_a_user_only_within_their_groups_and_sections(d
     assert sorted(job.target["chat"] for job in await values(factory, NotificationDelivery)) == ["701", "704"]
 
 
-async def test_escalation_waits_when_no_chosen_user_may_see_the_alert(database, paused_worker):
+async def test_escalation_level_passes_when_no_chosen_user_may_see_the_alert(database, paused_worker):
+    """A repeat nobody may receive still uses up its level: the row is not examined again every tick,
+    and an account added later gets the next repeat on schedule, not a late first one."""
     factory, _url = database
-    await setup(factory, users=["other-group"])
+    await setup(factory, users=["other-group", "later"])
     async with factory() as session:
         session.add(User(username="other-group", password_hash="fixture", tg_chat_id="702", server_groups=["other"]))
         await session.commit()
     assert await tg_bot.escalate(factory, SETTINGS, NOW) == 0
     assert await values(factory, NotificationDelivery) == []
+    row = (await values(factory, TgAlert))[0]
+    assert row.esc_level == 1 and tg_bot._aware(row.esc_at) == NOW
+    async with factory() as session:
+        session.add(User(username="later", password_hash="fixture", tg_chat_id="705"))
+        await session.commit()
+    assert await tg_bot.escalate(factory, SETTINGS, NOW + timedelta(minutes=5)) == 0
+    assert await tg_bot.escalate(factory, SETTINGS, NOW + timedelta(minutes=15)) == 1
+    assert [job.target["chat"] for job in await values(factory, NotificationDelivery)] == ["705"]
+    assert (await values(factory, TgAlert))[0].esc_level == 2
+
+
+async def test_escalation_level_passes_without_any_recipient(database, paused_worker):
+    """Escalation turned on before anyone can receive it does not save old alerts for a first repeat."""
+    factory, _url = database
+    await setup(factory, users=["not-linked"])
+    assert await tg_bot.escalate(factory, SETTINGS, NOW) == 0
+    assert (await values(factory, TgAlert))[0].esc_level == 1

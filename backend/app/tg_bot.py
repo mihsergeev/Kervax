@@ -447,8 +447,6 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
             for u in (await session.scalars(select(User).where(User.username.in_(esc["users"])))).all():
                 if u.tg_chat_id and (not u.tg_token or u.tg_token == cfg.get("telegram_token")):
                     users.append(u)
-        if not base and not users:
-            return 0
         after = timedelta(minutes=esc["after_min"])
         rows = (await session.scalars(select(TgAlert).where(
             TgAlert.acked_by == "", TgAlert.resolved_at.is_(None),
@@ -480,6 +478,10 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
                                        if c))
             if chats:
                 pending.append((row.id, row.esc_level + 1, chats, alerts.short_message(message, 'HTML')))
+            else:
+                # повторить некому - уровень все равно проходит: иначе строку разбирали бы каждый тик,
+                # а учетка, добавленная позже, получила бы первый повтор давнего алерта
+                row.esc_level, row.esc_at = row.esc_level + 1, now
         await session.commit()
     from app import alert_delivery, alert_delivery_actions
     for row_id, level, chats, message in pending:
