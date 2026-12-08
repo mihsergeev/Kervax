@@ -4570,6 +4570,13 @@ def kube_node_problems(rep: dict) -> list[str]:
     return out
 
 
+def kube_jobs_complete(rep: dict) -> bool:
+    """Список Job известен целиком: пустой failed_jobs агент не шлет (omitempty), и при 403 или
+    таймауте его тоже нет. Различает их jobs_complete (агент 2.78), старый агент - как раньше"""
+    kube = rep.get("kube") or {}
+    return bool(kube.get("access")) and kube.get("jobs_complete", True) is True
+
+
 def kube_failed_jobs(rep: dict, now: datetime | None = None, hours: int | None = None) -> list[dict]:
     """Упавшие разовые Job кластера (агент 2.26, за неделю); hours - только свежее."""
     kube = rep.get("kube") or {}
@@ -7705,10 +7712,14 @@ def _server_conditions(s: Server, now: datetime,
     # Дамп-CronJob'ы в кластере: мониторим прогоны НЕЗАВИСИМО от restic-бэкапа (kube-нода
     # часто без него). Панель раньше только детектила «дамп настроен» — теперь алертит,
     # если CronJob приостановлен или его последний прогон не завершился успехом.
-    # Поля cronjobs нет и при 403/таймауте, и у кластера без CronJob (omitempty): пустой список от
-    # ошибки агент не отличает, и без поля - как пусто (иначе алерт после удаления последнего
-    # CronJob не закрылся бы никогда). Нужен признак полноты от агента, как pods_complete
-    if online and (rep.get("kube") or {}).get("access"):
+    # Поля cronjobs нет и при 403/таймауте, и у кластера без CronJob (omitempty): их различает
+    # cronjobs_complete (агент 2.78, kube_cron.complete). Неполный список - не "все отработали":
+    # отбоя нет, открытый алерт ждет. Старый агент без признака - как раньше, без поля - пусто
+    if online and (rep.get("kube") or {}).get("access") and not kube_cron.complete(rep):
+        for k in ("backup_cron", "kube_cron"):
+            out[k] = (0, {"jobs": "", "n": 0, "sig": [], "items": [], "parts": [], "_news_field": "jobs",
+                          "_complete": False})
+    elif online and (rep.get("kube") or {}).get("access"):
         dumps = cron_job_issues(rep, now, True, state)
         cron = sorted(f"{n} ({why})" for n, why in dumps.items())
         # sig - дамп-CronJob'ы (ns/имя): еще один упавший при открытом алерте - новость
@@ -8035,12 +8046,12 @@ def mute_present(s: Server, now: datetime, cur: dict[str, str | None]) -> dict[s
             for p in kube_bad_pods(rep):
                 pods.setdefault(pod_item(p), []).append(p)
             out["kube_pod:"] = {k: bad_pods_text(v, 2) for k, v in pods.items()}
-        if "kube_job:" in need:
+        if "kube_job:" in need and kube_jobs_complete(rep):
             jobs: dict[str, list[dict]] = {}
             for j in kube_failed_jobs(rep, now, 24):
                 jobs.setdefault(job_item(j), []).append(j)
             out["kube_job:"] = {k: "упал Job: " + failed_jobs_text(v, 2) for k, v in jobs.items()}
-        if "kube_cron:" in need:
+        if "kube_cron:" in need and kube_cron.complete(rep):
             out["kube_cron:"] = {n: f"CronJob {n}: {why}" for n, why in cron_job_issues(rep, now, False, st).items()}
     if drive_mute.PREFIX in need:
         hb = disk_health_block(rep)
@@ -9415,9 +9426,11 @@ async def _evaluate_servers_serial(
         # Упавшие разовые Job кластера - событие на каждый новый провал, после выдержки
         # _KUBE_JOB_HOLD_S. Первое знакомство задает точку отсчета: упавшее за прошлую неделю
         # не шлем пачкой после обновления
-        # (агент без failed_jobs в отчете: пустой список он не шлет, старше 2.26 не шлет вовсе)
+        # (агент без failed_jobs в отчете: пустой список он не шлет, старше 2.26 не шлет вовсе).
+        # Список Job не прочитан (403, таймаут, jobs_complete=false) - не "упавших нет": иначе
+        # kube_jobs_seen опустел бы, и после сбоя упавшее за неделю пришло бы заново
         k_rep = s.last_report or {}
-        if (k_rep.get("kube") or {}).get("access") and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
+        if kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
             jobs = kube_failed_jobs(k_rep)
             keys = sorted(job_logs.job_key(j) for j in jobs)
             seen = st.get("kube_jobs_seen")
@@ -9645,8 +9658,9 @@ async def _evaluate_servers_serial(
             rstate = srv_restarts.update(st.get("restarts"), s.last_report or {}, now)
             if rstate != (st.get("restarts") or {}):
                 apply(s.id, "restarts", rstate)
-            # расписания CronJob: сменившееся расписание - не "не отработал" (kube_cron.track)
-            if kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY):
+            # расписания CronJob: сменившееся расписание - не "не отработал" (kube_cron.track).
+            # Неполный список (403, таймаут, нет доступа) - не "все CronJob удалены": cron_sched не трогаем
+            if kube_cron.complete(s.last_report) and (kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY)):
                 cstate = kube_cron.track(st.get(kube_cron.STATE_KEY), s.last_report, now)
                 if cstate != (st.get(kube_cron.STATE_KEY) or {}):
                     apply(s.id, kube_cron.STATE_KEY, cstate)
@@ -9761,8 +9775,8 @@ async def _evaluate_servers_serial(
         # там про свежесть и целостность, тут про то, что старое НЕ убирается.
         rot_r = rules.get("backup_rotation")
         bsrv_rot = (s.last_report or {}).get("backup_server") or {}
-        # Хранилище отмонтировано: агент шлет блок без repos (пустой список он опускает, а
-        # storage_unavailable helper'а до панели не доходит). Репозитории были, а теперь их нет -
+        # Хранилище отмонтировано: агент шлет блок без repos (пустой список он опускает) и с
+        # storage_unavailable (агент 2.78, старый его не передавал). Репозитории были, а теперь их нет -
         # о них ничего не известно, это не "все починилось": ложные отбои ротации, проверки, чистки
         # и репозиториев, а у чистки терялась выдержка сбоя (prune_fail). Сколько репозиториев
         # видели последний раз - bsrv_repos_n; до него (первый тик после обновления) о них говорят

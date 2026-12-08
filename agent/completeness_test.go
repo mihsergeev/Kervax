@@ -1,0 +1,114 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// listServer answers one kube list path the way the API server would; other paths are 404.
+func listServer(t *testing.T, path string, status int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+var listCases = []struct {
+	name     string
+	status   int
+	body     string
+	complete bool
+}{
+	{"empty", 200, `{"metadata":{},"items":[]}`, true},
+	{"one", 200, `{"metadata":{},"items":[{"metadata":{"name":"nightly-report","namespace":"shop-stage"}}]}`, true},
+	{"forbidden", 403, `{"kind":"Status","code":403}`, false},
+	{"unavailable", 503, ``, false},
+	{"missing_items", 200, `{}`, false},
+	{"null_items", 200, `{"items":null}`, false},
+	{"continued", 200, `{"metadata":{"continue":"next"},"items":[]}`, false},
+}
+
+func TestKubeCronJobsCompleteness(t *testing.T) {
+	for _, tc := range listCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := listServer(t, "/apis/batch/v1/cronjobs", tc.status, tc.body)
+			_, complete := kubeCronJobs(srv.Client(), &kubeConf{Server: srv.URL}, nil, time.Now())
+			if complete != tc.complete {
+				t.Fatalf("complete=%v want %v", complete, tc.complete)
+			}
+		})
+	}
+}
+
+func TestKubeJobListCompleteness(t *testing.T) {
+	for _, tc := range listCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := listServer(t, "/apis/batch/v1/jobs", tc.status, tc.body)
+			_, complete := kubeJobList(srv.Client(), &kubeConf{Server: srv.URL})
+			if complete != tc.complete {
+				t.Fatalf("complete=%v want %v", complete, tc.complete)
+			}
+		})
+	}
+}
+
+// An empty list is omitted (omitempty), so the markers must always be sent: false is the news.
+func TestKubeCompletenessMarkersAreAlwaysSent(t *testing.T) {
+	b, err := json.Marshal(kubeInfo{Present: true, Access: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{`"cronjobs_complete":false`, `"jobs_complete":false`} {
+		if !strings.Contains(string(b), k) {
+			t.Fatalf("%s missing in %s", k, b)
+		}
+	}
+	if strings.Contains(string(b), `"cronjobs":`) {
+		t.Fatalf("empty cronjobs must stay omitted: %s", b)
+	}
+}
+
+func TestBackupServerPassesStorageUnavailable(t *testing.T) {
+	old := backupStatsFile
+	t.Cleanup(func() { backupStatsFile = old })
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, helper string
+		want         bool
+	}{
+		{"unmounted", `{"present":true,"running":false,"storage_unavailable":true,"helper_version":41,"port":64100,"data_dir":"/srv/restic","repos":[]}`, true},
+		{"mounted", `{"present":true,"running":true,"helper_version":41,"port":64100,"data_dir":"/srv/restic","repos":[{"name":"web-a","valid":true,"snapshots":3}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backupStatsFile = filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(backupStatsFile, []byte(tc.helper), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			bs := collectBackupServer(nil)
+			if bs == nil {
+				t.Fatal("backup server not reported")
+			}
+			b, _ := json.Marshal(bs)
+			if got := strings.Contains(string(b), `"storage_unavailable":true`); got != tc.want {
+				t.Fatalf("storage_unavailable sent=%v want %v: %s", got, tc.want, b)
+			}
+			if tc.want && bs.Running {
+				t.Fatal("unmounted storage reported as running")
+			}
+		})
+	}
+}

@@ -45,7 +45,7 @@ import (
 	"time"
 )
 
-const version = "2.77"
+const version = "2.78"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -320,6 +320,8 @@ type backupServerInfo struct {
 	DiskUsed  int64      `json:"disk_used,omitempty"`
 	DiskFree  int64      `json:"disk_free,omitempty"`
 	Repos     []repoStat `json:"repos,omitempty"`
+	// helper could not read the storage (unmounted): no repos is "unknown", not "none"
+	StorageUnavailable bool `json:"storage_unavailable,omitempty"`
 }
 
 type repoStat struct {
@@ -393,6 +395,9 @@ type kubeInfo struct {
 	Volumes      []kubeVolume   `json:"volumes,omitempty"`  // тома: панель сверяет их с покрытием бэкапа
 	// упавшие за неделю Job, запущенные не по расписанию CronJob (миграции, разовые задачи)
 	FailedJobs []kubeJob `json:"failed_jobs,omitempty"`
+	// cronjobs and failed_jobs are omitempty: without these an empty list looks like a 403/timeout
+	CronJobsComplete bool `json:"cronjobs_complete"`
+	JobsComplete     bool `json:"jobs_complete"`
 	// сервисы NodePort и LoadBalancer: порты, открытые на каждой ноде кластера
 	NodePorts    []kubeNodePort `json:"nodeports,omitempty"`
 	ingressHosts []string       `json:"-"` // хосты из Ingress → вешаем на web_services, в отчёт не дублируем
@@ -608,7 +613,8 @@ var reQueueMetric = regexp.MustCompile(
 // Именно он, а не management API: /metrics отдаётся БЕЗ авторизации, т.е. панели не нужны
 // ни пароли, ни kubectl exec. Если плагин не включён — просто вернём пусто.
 func rabbitQueues(ip string) ([]queueStat, int) {
-	cl := &http.Client{Timeout: 4 * time.Second}
+	// свой же хост или контейнер: прокси окружения (HTTP_PROXY) тут ни к чему, как у соседей
+	cl := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
 	url := "http://" + ip + ":15692/metrics/detailed?family=queue_coarse_metrics&family=queue_consumer_count"
 	resp, err := cl.Get(url)
 	if err != nil {
@@ -7200,8 +7206,9 @@ func collectKube() *kubeInfo {
 			}
 		}
 	}
-	jobs := kubeJobList(cl, kc)
-	ki.CronJobs = kubeCronJobs(cl, kc, jobs, time.Now())
+	jobs, jobsOK := kubeJobList(cl, kc)
+	ki.JobsComplete = jobsOK
+	ki.CronJobs, ki.CronJobsComplete = kubeCronJobs(cl, kc, jobs, time.Now())
 	ki.FailedJobs = kubeFailedJobs(jobs, time.Now())
 	ki.NodePorts = kubeNodePorts(cl, kc)
 	ki.Volumes = kubeVolumes(cl, kc)
@@ -7277,8 +7284,12 @@ func kubeIngressHosts(cl *http.Client, kc *kubeConf) []string {
 // kubeCronJobs — расписания заданий кластера (обычно единицы). Панель по ним понимает,
 // что дамп СУБД уже настроен, и следит за прогонами. Требует batch/cronjobs:get,list (kube-setup v2);
 // на старом RBAC запрос вернёт 403 и мы просто отдадим пусто — не ломаемся.
-func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Time) []kubeCronJob {
+// Второе значение - список прочитан целиком: без него пустой кластер не отличить от 403.
+func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Time) ([]kubeCronJob, bool) {
 	var d struct {
+		Metadata struct {
+			Continue string `json:"continue"`
+		} `json:"metadata"`
 		Items []struct {
 			Metadata struct{ Name, Namespace string }
 			Spec     struct {
@@ -7306,7 +7317,7 @@ func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Ti
 		}
 	}
 	if kubeGet(cl, kc, "/apis/batch/v1/cronjobs", &d) != nil {
-		return nil
+		return nil, false
 	}
 	evs, done := kubeCronEvents(cl, kc, now)
 	byCron := map[string][]kubeJobItem{}
@@ -7350,7 +7361,7 @@ func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Ti
 		out = append(out, cj)
 	}
 	kubeCronForget(keep)
-	return out
+	return out, d.Items != nil && d.Metadata.Continue == ""
 }
 
 func unixRFC(s string) int64 {
@@ -7380,13 +7391,19 @@ type kubeJobItem struct {
 	}
 }
 
-// kubeJobList - все Job кластера одним запросом (batch/jobs, kube-setup 0.2+); нет прав - nil
-func kubeJobList(cl *http.Client, kc *kubeConf) []kubeJobItem {
-	var d struct{ Items []kubeJobItem }
-	if kubeGet(cl, kc, "/apis/batch/v1/jobs", &d) != nil {
-		return nil
+// kubeJobList - все Job кластера одним запросом (batch/jobs, kube-setup 0.2+); нет прав - nil.
+// Второе значение - список прочитан целиком (пустой failed_jobs тогда значит "упавших нет")
+func kubeJobList(cl *http.Client, kc *kubeConf) ([]kubeJobItem, bool) {
+	var d struct {
+		Metadata struct {
+			Continue string `json:"continue"`
+		} `json:"metadata"`
+		Items []kubeJobItem
 	}
-	return d.Items
+	if kubeGet(cl, kc, "/apis/batch/v1/jobs", &d) != nil {
+		return nil, false
+	}
+	return d.Items, d.Items != nil && d.Metadata.Continue == ""
 }
 
 // cronRunOf - чем кончился Job: ok, failed (с причиной условия Failed) или еще идет
@@ -9056,7 +9073,7 @@ func collectBackup() *backupInfo {
 // NoNewPrivileges не может повышать привилегии. root-таймеры (setup-скрипты) пишут
 // stats/config в *-json, а команды агент кладёт в спул backup-req, где их исполняет
 // root-процессор (path-unit) и пишет ответ в backup-res. Агент остаётся полностью изолирован.
-const backupStatsFile = "/var/lib/kervax/backupserver.json"
+var backupStatsFile = "/var/lib/kervax/backupserver.json" // var: тесты подменяют путь
 const backupConfigFile = "/var/lib/kervax/backup-config.json"
 const backupReqDir = "/var/lib/kervax/backup-req"
 const backupResDir = "/var/lib/kervax/backup-res"
@@ -9149,6 +9166,7 @@ func collectBackupServer(dk *dockerInfo) *backupServerInfo {
 			bs.DiskUsed = st.DiskUsed
 			bs.DiskFree = st.DiskFree
 			bs.Repos = st.Repos
+			bs.StorageUnavailable = st.StorageUnavailable
 		}
 	}
 	if !bs.Present {

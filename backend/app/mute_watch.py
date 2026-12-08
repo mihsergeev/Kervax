@@ -169,6 +169,8 @@ def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shado
     c = conds.get(kind)
     if c is None and kind not in PROBLEM_KINDS:
         return None
+    if not rows and c is not None and not _lvl(c) and (c[1] or {}).get("_complete", True) is False:
+        return None  # источник неполный (403, таймаут): ноль тут не "тихо", заглушка держит прежнее
     on = bool(rows) or (c is not None and _lvl(c) > 0)
     detail = "" if rows or c is None else str((c[1] or {}).get("detail") or "")
     return on, _texts(rows) or detail[:300]
