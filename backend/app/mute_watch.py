@@ -124,6 +124,13 @@ def _lvl(c: tuple[int, dict]) -> int:
     return max(int(lvl or 0), int(ctx.get("raw") or 0) if isinstance(ctx, dict) else 0)
 
 
+def blind_kinds(conds: dict[str, tuple[int, dict]], unknown: set[str] | frozenset[str] = frozenset()) -> set[str]:
+    """Виды, о которых панель в этом тике не знает: источник не прочитан (unknown от сборщика, например нет
+    доступа к кластеру) или условие пришло неполным с нулем (_complete=False). Ноль у них - не "тихо"."""
+    return set(unknown) | {k for k, c in conds.items() if not _lvl(c) and isinstance(c[1], dict)
+                           and c[1].get("_complete", True) is False}
+
+
 def _texts(rows: list[str]) -> str:
     rows = [r for r in rows if r]
     out = "; ".join(rows[:2]) + (f" и еще {len(rows) - 2}" if len(rows) > 2 else "")
@@ -131,11 +138,15 @@ def _texts(rows: list[str]) -> str:
 
 
 def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shadow_probs: list[dict] | None,
-          present: dict[str, dict[str, str]], muted_items: set[str]) -> tuple[bool, str] | None:
+          present: dict[str, dict[str, str]], muted_items: set[str],
+          unknown: set[str] | frozenset[str] = frozenset(),
+          open_blind: set[str] | frozenset[str] = frozenset()) -> tuple[bool, str] | None:
     """Есть ли сейчас то, что глушит ключ: (есть, что именно) или None - панель этого не видит.
     probs - "Что сломано" сервера, shadow_probs - то же без поштучных заглушек (None - их нет),
     present - вещи, которые сборщик проверяет сам ({"kube_pod:": {ns/ворклоад: текст}}), muted_items -
-    поштучные ключи, заглушенные сейчас (вид целиком судим без них: про них молчит не он)."""
+    поштучные ключи, заглушенные сейчас (вид целиком судим без них: про них молчит не он), unknown -
+    виды, источник которых в этом тике не прочитан (collector.mute_unknown), open_blind - те из них
+    (и неполные условия), у которых открыт алерт: пока они есть, весь сервер не "тихий"."""
     if key == "windows_service" or key.startswith("winsvc:"):
         # Unknown service telemetry must not make a held mute look healthy.
         ctx = conds.get("windows_service", (0, {}))[1]
@@ -145,6 +156,8 @@ def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shado
             return (True, _texts(rows)) if rows else None
     if key == SERVER:
         kinds = {k for k, c in conds.items() if _lvl(c) > 0} | {str(p.get("kind")) for p in probs}
+        if not kinds and open_blind:
+            return None  # открытый алерт вида, о котором панель сейчас не знает: не "тихо"
         return bool(kinds), _texts([str(p.get("text") or "") for p in probs])
     if item(key):
         pre = key.split(":", 1)[0] + ":"
@@ -169,15 +182,19 @@ def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shado
     c = conds.get(kind)
     if c is None and kind not in PROBLEM_KINDS:
         return None
+    if not rows and (kind in unknown or (c is not None and kind in blind_kinds({kind: c}))):
+        return None  # источник неполный (403, таймаут, нет доступа): ноль тут не "тихо", заглушка держит прежнее
     on = bool(rows) or (c is not None and _lvl(c) > 0)
     detail = "" if rows or c is None else str((c[1] or {}).get("detail") or "")
     return on, _texts(rows) or detail[:300]
 
 
 def live_step(prev: dict | None, cur: dict[str, str | None], judged: dict[str, tuple[bool, str] | None],
-              now: datetime) -> dict:
+              now: datetime, blind: set[str] | None = None) -> dict:
     """Новое alert_state["mute_live"]: on/t меняются со сменой "есть - нет", seen/u - со сменой срока.
     Заглушка, о которой судить нечего, держит прежнее (нода молчит - не значит, что тихо).
+    blind - заглушки, о которых нода говорит, а источник не прочитан: их "тихо" начинается заново,
+    время вслепую тишиной не считается (иначе снуз снялся бы через сутки 403).
     prev None - панель здесь еще не судила (первый тик после выкатки): у заглушек, которые она застала
     уже стоящими, начала не знаем, seen нет."""
     first = not isinstance(prev, dict)
@@ -198,6 +215,8 @@ def live_step(prev: dict | None, cur: dict[str, str | None], judged: dict[str, t
                 e["w"] = j[1]
             else:
                 e.pop("w", None)
+        elif blind and k in blind and e.get("on") == 0:
+            e["t"] = now.isoformat()
         out[k] = e
     return out
 
@@ -222,23 +241,51 @@ def _sig(c: tuple[int, dict] | None) -> list[str] | None:
     return sorted(map(str, c[1].get("sig") or []))
 
 
-def snapshot(key: str, conds: dict[str, tuple[int, dict]]) -> dict:
-    """Что было, когда удержание началось: по нему "стало хуже"."""
+def snapshot(key: str, conds: dict[str, tuple[int, dict]], blind: set[str] | None = None) -> dict:
+    """Что было, когда удержание началось: по нему "стало хуже". Вид, о котором панель сейчас не знает
+    (blind), в снимок не попадает: его ноль - не уровень. pending/unk - снять снимок, когда узнает."""
+    blind = blind or set()
     if key == SERVER:
-        return {"kinds": {k: _lvl(c) for k, c in conds.items() if _lvl(c) > 0}}
+        out: dict = {"kinds": {k: _lvl(c) for k, c in conds.items() if _lvl(c) > 0 and k not in blind}}
+        if blind:
+            out["unk"] = sorted(blind)
+        return out
     if item(key):
         return {}
-    c = conds.get(key.split("@", 1)[0])
+    kind = key.split("@", 1)[0]
+    if kind in blind:
+        return {"pending": True}
+    c = conds.get(kind)
     return {"lvl": _lvl(c) if c else 0, "sig": _sig(c)}
+
+
+def _resnap(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set[str]) -> dict:
+    """Снимок удержания, взятый вслепую, дополняется, когда источник прочитан: беда, которая и была,
+    не "стало хуже"."""
+    if key == SERVER:
+        if not snap.get("unk"):
+            return snap
+        known = [k for k in snap["unk"] if k not in blind]
+        if not known:
+            return snap
+        kinds = dict(snap.get("kinds") or {})
+        kinds.update({k: _lvl(conds[k]) for k in known if k in conds and _lvl(conds[k]) > 0})
+        out = {**snap, "kinds": kinds, "unk": [k for k in snap["unk"] if k in blind]}
+        if not out["unk"]:
+            out.pop("unk")
+        return out
+    if snap.get("pending") and key.split("@", 1)[0] not in blind:
+        return {**{f: v for f, v in snap.items() if f != "pending"}, **snapshot(key, conds, blind)}
+    return snap
 
 
 def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]]) -> str:
     """Стало хуже, чем при начале удержания: что именно ("" - не стало)."""
     if key == SERVER:
-        was = snap.get("kinds") or {}
-        up = [k for k, c in conds.items() if _lvl(c) > int(was.get(k) or 0)]
+        was, unk = snap.get("kinds") or {}, set(snap.get("unk") or [])
+        up = [k for k, c in conds.items() if k not in unk and _lvl(c) > int(was.get(k) or 0)]
         return f"новое: {', '.join(sorted(up))}" if up else ""
-    if item(key):
+    if item(key) or snap.get("pending"):
         return ""
     c = conds.get(key.split("@", 1)[0])
     if c is None:
@@ -252,14 +299,16 @@ def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]]) -> str:
 
 
 def plan(cur: dict[str, str | None], live: dict, over: dict | None, conds: dict[str, tuple[int, dict]],
-         stored: dict[str, str | None], now: datetime, lift: bool = True
-         ) -> tuple[dict, list[tuple[str, str, str | None, str]]]:
+         stored: dict[str, str | None], now: datetime, lift: bool = True,
+         unknown: set[str] | frozenset[str] = frozenset()) -> tuple[dict, list[tuple[str, str, str | None, str]]]:
     """Решения по временным заглушкам за тик: (новое alert_state["mute_over"], [(ключ, срок, который
     должен стоять сейчас, новый срок | None - снять, запись в журнал | "")]).
     cur - keys() (действующие), stored - сроки как лежат в базе (alert_snoozes и snooze_until, в том числе
     истекшие): сверка с ними - чтобы не затереть то, что человек поставил между тиками. lift False - тихие
-    не снимать (нода молчит, и "тихо" - это то, что было до нее)."""
+    не снимать (нода молчит, и "тихо" - это то, что было до нее). unknown - виды, источник которых в
+    этом тике не прочитан: снимок удержания по ним берется, когда прочитан (blind_kinds)."""
     over = dict(over) if isinstance(over, dict) else {}
+    blind = blind_kinds(conds, unknown)
     acts: list[tuple[str, str, str | None, str]] = []
     # удержание: человек поменял срок или снял - его решение; проблема ушла - снять молча; хуже - снять
     for k, o in list(over.items()):
@@ -273,6 +322,9 @@ def plan(cur: dict[str, str | None], live: dict, over: dict | None, conds: dict[
             over.pop(k)
             acts.append((k, ext, None, "заглушка снята: проблема ушла"))
             continue
+        fresh = _resnap(k, o, conds, blind)
+        if fresh != o:
+            o = over[k] = fresh
         why = worse(k, o, conds)
         if why:
             over.pop(k)
@@ -296,7 +348,7 @@ def plan(cur: dict[str, str | None], live: dict, over: dict | None, conds: dict[
             long_ = seen is None or (u - seen).total_seconds() >= HOLD_MIN
             if long_ and (u - now).total_seconds() <= LEAD:
                 ext = (u + timedelta(seconds=HOLD_STEP)).isoformat()
-                over[k] = {"at": until, "ext": ext, **snapshot(k, conds)}
+                over[k] = {"at": until, "ext": ext, **snapshot(k, conds, blind)}
                 acts.append((k, until, ext, ""))
             continue
         t = _ts(e.get("t"))

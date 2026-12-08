@@ -26,6 +26,17 @@ def cronjobs(rep: dict | None) -> list[dict]:
     return [c for c in (((rep or {}).get("kube") or {}).get("cronjobs") or []) if isinstance(c, dict)]
 
 
+def complete(rep: dict | None) -> bool:
+    """Список CronJob известен целиком. Пустое поле cronjobs агент не шлет (omitempty), и при 403 или
+    таймауте его тоже нет: различает их cronjobs_complete (агент 2.78). Без доступа к кластеру не
+    известно ничего. Старый агент без признака - как раньше: нет поля - пусто (иначе алерт после
+    удаления последнего CronJob не закрылся бы никогда)."""
+    kube = (rep or {}).get("kube")
+    if not isinstance(kube, dict) or not kube.get("access"):
+        return False
+    return kube.get("cronjobs_complete", True) is True
+
+
 def key(cj: dict) -> str:
     return f"{cj.get('ns', '?')}/{cj.get('name', '?')}"
 

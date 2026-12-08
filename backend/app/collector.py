@@ -3481,10 +3481,6 @@ def prune_off(extra: dict | None, name: str) -> bool:
     return isinstance(o, dict) and int(o.get("prune_off") or 0) == 1
 
 
-def _ver_tuple(v: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
-
-
 def bsrv_restic_old(rep: dict) -> str:
     """Версия restic сервера бэкапов, если она старше целевой, иначе "".
 
@@ -4567,6 +4563,44 @@ def kube_node_problems(rep: dict) -> list[str]:
         conds = [_KUBE_NODE_COND.get(str(c), str(c)) for c in n.get("pressure") or []]
         if conds:
             out.append(f"нода {name}: " + ", ".join(conds))
+    return out
+
+
+def kube_jobs_complete(rep: dict) -> bool:
+    """Список Job известен целиком: пустой failed_jobs агент не шлет (omitempty), и при 403 или
+    таймауте его тоже нет. Различает их jobs_complete (агент 2.78), старый агент - как раньше"""
+    kube = rep.get("kube") or {}
+    return bool(kube.get("access")) and kube.get("jobs_complete", True) is True
+
+
+# Виды, которые панель знает только из kube-api: без доступа к кластеру о них не известно ничего
+_KUBE_API_KINDS = frozenset({"kube_cron", "backup_cron", "kube_job", "kube_node", "kube_pod", "kube_restarts"})
+
+
+def kube_pods_unknown(rep: dict) -> bool:
+    """Список подов не прочитан (403, таймаут): поля pods нет, а агент сказал pods_complete=false.
+    Урезанный список большого кластера (все проблемные и добор здоровыми) - не то: pods в нем есть,
+    и беды в нем видны. Старый агент без признака - как раньше, без поля - пусто."""
+    kube = rep.get("kube") or {}
+    return bool(kube.get("access")) and kube.get("pods_complete", True) is False and not kube.get("pods")
+
+
+def mute_unknown(rep: dict) -> set[str]:
+    """Виды, источник которых в этом отчете не прочитан (app/mute_watch.py): заглушка на них не "тихая".
+    Кластер есть, а доступа нет - все виды kube-api; список CronJob или Job не прочитан - свои виды.
+    Нет блока kube - кластера нет, его беды правда кончились."""
+    kube = rep.get("kube")
+    if not isinstance(kube, dict):
+        return set()
+    if not kube.get("access"):
+        return set(_KUBE_API_KINDS)
+    out = set()
+    if not kube_cron.complete(rep):
+        out |= {"kube_cron", "backup_cron"}
+    if not kube_jobs_complete(rep):
+        out.add("kube_job")
+    if kube_pods_unknown(rep):
+        out.add("kube_pod")
     return out
 
 
@@ -7423,7 +7457,11 @@ def _server_conditions(s: Server, now: datetime,
     # панель об этом не сказала ни разу: в «Кубере» их видно, только если открыть.
     # Шума не будет: по парку в 26 нод таких подов было ровно четыре, все на этой ноде.
     kube = rep.get("kube") or {}
-    if online and kube.get("access") and ("pods" not in kube or podnames.inventory_known(kube)):
+    if online and kube_pods_unknown(rep):
+        # список подов не прочитан: не "все поды работают", открытый алерт ждет
+        out["kube_pod"] = (0, {"pods": "", "n": 0, "items": [], "sig": [], "parts": [], "sep": ", ",
+                               "_news_field": "pods", "_complete": False})
+    elif online and kube.get("access") and ("pods" not in kube or podnames.inventory_known(kube)):
         # заглушенные поштучно (кнопкой под алертом): kube_pod:<ns>/<ворклоад>
         pm = item_mutes(s, now, "kube_pod:")
         # новая ревизия, пока рядом работает прошлая, - идет выкатка, сервис жив: ждем час
@@ -7705,10 +7743,14 @@ def _server_conditions(s: Server, now: datetime,
     # Дамп-CronJob'ы в кластере: мониторим прогоны НЕЗАВИСИМО от restic-бэкапа (kube-нода
     # часто без него). Панель раньше только детектила «дамп настроен» — теперь алертит,
     # если CronJob приостановлен или его последний прогон не завершился успехом.
-    # Поля cronjobs нет и при 403/таймауте, и у кластера без CronJob (omitempty): пустой список от
-    # ошибки агент не отличает, и без поля - как пусто (иначе алерт после удаления последнего
-    # CronJob не закрылся бы никогда). Нужен признак полноты от агента, как pods_complete
-    if online and (rep.get("kube") or {}).get("access"):
+    # Поля cronjobs нет и при 403/таймауте, и у кластера без CronJob (omitempty): их различает
+    # cronjobs_complete (агент 2.78, kube_cron.complete). Неполный список - не "все отработали":
+    # отбоя нет, открытый алерт ждет. Старый агент без признака - как раньше, без поля - пусто
+    if online and (rep.get("kube") or {}).get("access") and not kube_cron.complete(rep):
+        for k in ("backup_cron", "kube_cron"):
+            out[k] = (0, {"jobs": "", "n": 0, "sig": [], "items": [], "parts": [], "_news_field": "jobs",
+                          "_complete": False})
+    elif online and (rep.get("kube") or {}).get("access"):
         dumps = cron_job_issues(rep, now, True, state)
         cron = sorted(f"{n} ({why})" for n, why in dumps.items())
         # sig - дамп-CronJob'ы (ns/имя): еще один упавший при открытом алерте - новость
@@ -8030,17 +8072,17 @@ def mute_present(s: Server, now: datetime, cur: dict[str, str | None]) -> dict[s
     out: dict[str, dict[str, str]] = {}
     kube = rep.get("kube") or {}
     if kube.get("access"):
-        if "kube_pod:" in need and ("pods" not in kube or podnames.inventory_known(kube)):
+        if "kube_pod:" in need and not kube_pods_unknown(rep) and ("pods" not in kube or podnames.inventory_known(kube)):
             pods: dict[str, list[dict]] = {}
             for p in kube_bad_pods(rep):
                 pods.setdefault(pod_item(p), []).append(p)
             out["kube_pod:"] = {k: bad_pods_text(v, 2) for k, v in pods.items()}
-        if "kube_job:" in need:
+        if "kube_job:" in need and kube_jobs_complete(rep):
             jobs: dict[str, list[dict]] = {}
             for j in kube_failed_jobs(rep, now, 24):
                 jobs.setdefault(job_item(j), []).append(j)
             out["kube_job:"] = {k: "упал Job: " + failed_jobs_text(v, 2) for k, v in jobs.items()}
-        if "kube_cron:" in need:
+        if "kube_cron:" in need and kube_cron.complete(rep):
             out["kube_cron:"] = {n: f"CronJob {n}: {why}" for n, why in cron_job_issues(rep, now, False, st).items()}
     if drive_mute.PREFIX in need:
         hb = disk_health_block(rep)
@@ -8063,17 +8105,23 @@ def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talk
     cur = mute_watch.keys(s, now)
     st = s.alert_state or {}
     judged: dict[str, tuple[bool, str] | None] = {}
+    unknown = mute_unknown(s.last_report or {}) if talking else set()
     if talking and cur:
         items = {k for k in cur if mute_watch.item(k)}
         probs = server_problems(s, now, pod_names, web_err)
         shadow = (server_problems(mute_watch.shadow(s), now, pod_names, web_err)  # type: ignore[arg-type]
                   if any(k.startswith(mute_watch.SHADOW_PREFIXES) for k in items) else None)
         present = mute_present(s, now, cur)
-        judged = {k: mute_watch.judge(k, conds, probs, shadow, present, items) for k in cur}
-    live = mute_watch.live_step(st.get(mute_watch.LIVE), cur, judged, now)
+        # открытый алерт вида, о котором сейчас не знаем: снуз всего сервера не "тихий"
+        open_blind = {k for k in mute_watch.blind_kinds(conds, unknown) if _int(st.get(k)) > 0}
+        judged = {k: mute_watch.judge(k, conds, probs, shadow, present, items, unknown, open_blind) for k in cur}
+    # нода говорит, а источник не прочитан: время вслепую тишиной не считается
+    blind = {k for k in cur if judged.get(k) is None} if talking else set()
+    live = mute_watch.live_step(st.get(mute_watch.LIVE), cur, judged, now, blind)
     stored: dict[str, str | None] = {str(k): str(v) for k, v in (s.alert_snoozes or {}).items()}
     stored[mute_watch.SERVER] = _aware(s.snooze_until).isoformat() if s.snooze_until else None
-    over, acts = mute_watch.plan(cur, live, st.get(mute_watch.OVER), conds, stored, now, lift=talking)
+    over, acts = mute_watch.plan(cur, live, st.get(mute_watch.OVER), conds, stored, now, lift=talking,
+                                 unknown=unknown)
     return live, over, acts
 
 
@@ -9415,9 +9463,11 @@ async def _evaluate_servers_serial(
         # Упавшие разовые Job кластера - событие на каждый новый провал, после выдержки
         # _KUBE_JOB_HOLD_S. Первое знакомство задает точку отсчета: упавшее за прошлую неделю
         # не шлем пачкой после обновления
-        # (агент без failed_jobs в отчете: пустой список он не шлет, старше 2.26 не шлет вовсе)
+        # (агент без failed_jobs в отчете: пустой список он не шлет, старше 2.26 не шлет вовсе).
+        # Список Job не прочитан (403, таймаут, jobs_complete=false) - не "упавших нет": иначе
+        # kube_jobs_seen опустел бы, и после сбоя упавшее за неделю пришло бы заново
         k_rep = s.last_report or {}
-        if (k_rep.get("kube") or {}).get("access") and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
+        if kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
             jobs = kube_failed_jobs(k_rep)
             keys = sorted(job_logs.job_key(j) for j in jobs)
             seen = st.get("kube_jobs_seen")
@@ -9645,8 +9695,9 @@ async def _evaluate_servers_serial(
             rstate = srv_restarts.update(st.get("restarts"), s.last_report or {}, now)
             if rstate != (st.get("restarts") or {}):
                 apply(s.id, "restarts", rstate)
-            # расписания CronJob: сменившееся расписание - не "не отработал" (kube_cron.track)
-            if kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY):
+            # расписания CronJob: сменившееся расписание - не "не отработал" (kube_cron.track).
+            # Неполный список (403, таймаут, нет доступа) - не "все CronJob удалены": cron_sched не трогаем
+            if kube_cron.complete(s.last_report) and (kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY)):
                 cstate = kube_cron.track(st.get(kube_cron.STATE_KEY), s.last_report, now)
                 if cstate != (st.get(kube_cron.STATE_KEY) or {}):
                     apply(s.id, kube_cron.STATE_KEY, cstate)
@@ -9761,8 +9812,8 @@ async def _evaluate_servers_serial(
         # там про свежесть и целостность, тут про то, что старое НЕ убирается.
         rot_r = rules.get("backup_rotation")
         bsrv_rot = (s.last_report or {}).get("backup_server") or {}
-        # Хранилище отмонтировано: агент шлет блок без repos (пустой список он опускает, а
-        # storage_unavailable helper'а до панели не доходит). Репозитории были, а теперь их нет -
+        # Хранилище отмонтировано: агент шлет блок без repos (пустой список он опускает) и с
+        # storage_unavailable (агент 2.78, старый его не передавал). Репозитории были, а теперь их нет -
         # о них ничего не известно, это не "все починилось": ложные отбои ротации, проверки, чистки
         # и репозиториев, а у чистки терялась выдержка сбоя (prune_fail). Сколько репозиториев
         # видели последний раз - bsrv_repos_n; до него (первый тик после обновления) о них говорят

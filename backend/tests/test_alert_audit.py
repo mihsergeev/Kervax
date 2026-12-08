@@ -342,13 +342,14 @@ async def test_second_docker_sock_proxy_is_news(tmp_path, monkeypatch):
 
 # 6. хранилище бэкап-сервера отмонтировано
 
-# блок backup_server так, как его шлет агент: без repos, когда их не видно (omitempty), и без
-# storage_unavailable (в структуре агента такого поля нет)
+# блок backup_server так, как его шлет агент: без repos, когда их не видно (omitempty). Агент до 2.78
+# storage_unavailable helper'а не передавал, 2.78 передает
 _BSRV = {"present": True, "running": False, "helper_version": 41, "port": 64100, "data_dir": "/srv/restic"}
 
 
+@pytest.mark.parametrize("flag", [{}, {"storage_unavailable": True}], ids=["agent_2_77", "agent_2_78"])
 @pytest.mark.parametrize("seen", [{}, {"bsrv_repos_n": 2}])
-async def test_unmounted_backup_storage_is_not_a_recovery(tmp_path, monkeypatch, seen):
+async def test_unmounted_backup_storage_is_not_a_recovery(tmp_path, monkeypatch, seen, flag):
     state = {"backup_checks": {"repos": ["web-a"], "ts": 1}, "backup_prunes": {"repos": ["web-a"], "ts": 1},
              "prune_fail": {"web-b": 1.0}, "backup_repos": {"repos": ["web-a"], "ts": 1}, "rotation_stale": 1,
              **seen}
@@ -356,7 +357,7 @@ async def test_unmounted_backup_storage_is_not_a_recovery(tmp_path, monkeypatch,
     for minute in (1, 2, 3):
         t = T0 + timedelta(minutes=minute)
         await _tick(factory, cfg, t, {"clock_unix": int(t.timestamp()), "uptime_seconds": 100000 + minute * 60,
-                                      "backup_server": dict(_BSRV)})
+                                      "backup_server": {**_BSRV, **flag}})
     assert [m for m in sent if getattr(m, "recovery", False)] == []
     st = (await _srv(factory)).alert_state
     assert st["prune_fail"] == {"web-b": 1.0} and st["backup_checks"]["repos"] == ["web-a"]
@@ -511,8 +512,8 @@ async def test_missing_nodes_field_is_not_a_recovery(tmp_path, monkeypatch):
 
 
 async def test_deleted_last_cronjob_closes_its_alerts(tmp_path, monkeypatch):
-    """Удалили последний CronJob: агент не шлет поле cronjobs (omitempty), и это - пусто, а не сбой.
-    Отличить его от 403 агент пока не дает: нужен признак полноты, как pods_complete"""
+    """Удалили последний CronJob: агент не шлет поле cronjobs (omitempty). Агент до 2.78 без признака
+    cronjobs_complete: как раньше, без поля - пусто (2.78 - test_kube_list_completeness)"""
     engine, factory, sent, cfg = await _env(tmp_path, monkeypatch)
     for minute in (1, 2):
         t = T0 + timedelta(minutes=minute)

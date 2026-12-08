@@ -21,6 +21,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,19 @@ from _signing import (  # noqa: E402
 GO_IMAGE = "golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280"
 ARCHES = ("amd64", "arm64")
 BUILD_HOST_FILE = os.path.join(HERE, "build-host.txt")
+# Агент сравнивает версии по числам через точку (versionNewer: Atoi каждой части), панель тоже делит
+# по точкам (collector._ver_tuple), но на нечисловой части дает (0,). "2.77-rc1" агент прочел бы как
+# 2.0 и отверг как откат, панель - как (0,), а "2.7.7" оба сочли бы старше 2.77. Поэтому только два
+# числа без ведущих нулей: так обе стороны сравнивают одинаково
+VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+def check_version(version: str) -> str:
+    """Версия релиза в формате, который понимают сравнения агента и панели, иначе выход до сборки."""
+    if not VERSION_RE.fullmatch(version):
+        sys.exit(f"Версия агента {version!r} не подходит: нужно два числа через точку без ведущих нулей "
+                 "(например 2.78). Суффиксы (-rc1) и третья часть (2.7.7) ломают сравнение версий у агентов.")
+    return version
 
 
 def win(p: str) -> str:
@@ -127,7 +141,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     if len(args) != 1:
         sys.exit("Использование: release.py <версия>  (напр. 1.8)")
-    version = args[0].strip().lstrip("v")
+    version = check_version(args[0].strip().lstrip("v"))
 
     # --- PREFLIGHT ---
     ver_const = read_agent_version()
