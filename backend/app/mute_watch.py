@@ -139,12 +139,14 @@ def _texts(rows: list[str]) -> str:
 
 def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shadow_probs: list[dict] | None,
           present: dict[str, dict[str, str]], muted_items: set[str],
-          unknown: set[str] | frozenset[str] = frozenset()) -> tuple[bool, str] | None:
+          unknown: set[str] | frozenset[str] = frozenset(),
+          open_blind: set[str] | frozenset[str] = frozenset()) -> tuple[bool, str] | None:
     """Есть ли сейчас то, что глушит ключ: (есть, что именно) или None - панель этого не видит.
     probs - "Что сломано" сервера, shadow_probs - то же без поштучных заглушек (None - их нет),
     present - вещи, которые сборщик проверяет сам ({"kube_pod:": {ns/ворклоад: текст}}), muted_items -
     поштучные ключи, заглушенные сейчас (вид целиком судим без них: про них молчит не он), unknown -
-    виды, источник которых в этом тике не прочитан (collector.mute_unknown)."""
+    виды, источник которых в этом тике не прочитан (collector.mute_unknown), open_blind - те из них
+    (и неполные условия), у которых открыт алерт: пока они есть, весь сервер не "тихий"."""
     if key == "windows_service" or key.startswith("winsvc:"):
         # Unknown service telemetry must not make a held mute look healthy.
         ctx = conds.get("windows_service", (0, {}))[1]
@@ -154,6 +156,8 @@ def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shado
             return (True, _texts(rows)) if rows else None
     if key == SERVER:
         kinds = {k for k, c in conds.items() if _lvl(c) > 0} | {str(p.get("kind")) for p in probs}
+        if not kinds and open_blind:
+            return None  # открытый алерт вида, о котором панель сейчас не знает: не "тихо"
         return bool(kinds), _texts([str(p.get("text") or "") for p in probs])
     if item(key):
         pre = key.split(":", 1)[0] + ":"

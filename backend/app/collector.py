@@ -4577,6 +4577,14 @@ def kube_jobs_complete(rep: dict) -> bool:
 _KUBE_API_KINDS = frozenset({"kube_cron", "backup_cron", "kube_job", "kube_node", "kube_pod", "kube_restarts"})
 
 
+def kube_pods_unknown(rep: dict) -> bool:
+    """Список подов не прочитан (403, таймаут): поля pods нет, а агент сказал pods_complete=false.
+    Урезанный список большого кластера (все проблемные и добор здоровыми) - не то: pods в нем есть,
+    и беды в нем видны. Старый агент без признака - как раньше, без поля - пусто."""
+    kube = rep.get("kube") or {}
+    return bool(kube.get("access")) and kube.get("pods_complete", True) is False and not kube.get("pods")
+
+
 def mute_unknown(rep: dict) -> set[str]:
     """Виды, источник которых в этом отчете не прочитан (app/mute_watch.py): заглушка на них не "тихая".
     Кластер есть, а доступа нет - все виды kube-api; список CronJob или Job не прочитан - свои виды.
@@ -4591,6 +4599,8 @@ def mute_unknown(rep: dict) -> set[str]:
         out |= {"kube_cron", "backup_cron"}
     if not kube_jobs_complete(rep):
         out.add("kube_job")
+    if kube_pods_unknown(rep):
+        out.add("kube_pod")
     return out
 
 
@@ -7447,7 +7457,11 @@ def _server_conditions(s: Server, now: datetime,
     # панель об этом не сказала ни разу: в «Кубере» их видно, только если открыть.
     # Шума не будет: по парку в 26 нод таких подов было ровно четыре, все на этой ноде.
     kube = rep.get("kube") or {}
-    if online and kube.get("access") and ("pods" not in kube or podnames.inventory_known(kube)):
+    if online and kube_pods_unknown(rep):
+        # список подов не прочитан: не "все поды работают", открытый алерт ждет
+        out["kube_pod"] = (0, {"pods": "", "n": 0, "items": [], "sig": [], "parts": [], "sep": ", ",
+                               "_news_field": "pods", "_complete": False})
+    elif online and kube.get("access") and ("pods" not in kube or podnames.inventory_known(kube)):
         # заглушенные поштучно (кнопкой под алертом): kube_pod:<ns>/<ворклоад>
         pm = item_mutes(s, now, "kube_pod:")
         # новая ревизия, пока рядом работает прошлая, - идет выкатка, сервис жив: ждем час
@@ -8058,7 +8072,7 @@ def mute_present(s: Server, now: datetime, cur: dict[str, str | None]) -> dict[s
     out: dict[str, dict[str, str]] = {}
     kube = rep.get("kube") or {}
     if kube.get("access"):
-        if "kube_pod:" in need and ("pods" not in kube or podnames.inventory_known(kube)):
+        if "kube_pod:" in need and not kube_pods_unknown(rep) and ("pods" not in kube or podnames.inventory_known(kube)):
             pods: dict[str, list[dict]] = {}
             for p in kube_bad_pods(rep):
                 pods.setdefault(pod_item(p), []).append(p)
@@ -8098,7 +8112,9 @@ def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talk
         shadow = (server_problems(mute_watch.shadow(s), now, pod_names, web_err)  # type: ignore[arg-type]
                   if any(k.startswith(mute_watch.SHADOW_PREFIXES) for k in items) else None)
         present = mute_present(s, now, cur)
-        judged = {k: mute_watch.judge(k, conds, probs, shadow, present, items, unknown) for k in cur}
+        # открытый алерт вида, о котором сейчас не знаем: снуз всего сервера не "тихий"
+        open_blind = {k for k in mute_watch.blind_kinds(conds, unknown) if _int(st.get(k)) > 0}
+        judged = {k: mute_watch.judge(k, conds, probs, shadow, present, items, unknown, open_blind) for k in cur}
     # нода говорит, а источник не прочитан: время вслепую тишиной не считается
     blind = {k for k in cur if judged.get(k) is None} if talking else set()
     live = mute_watch.live_step(st.get(mute_watch.LIVE), cur, judged, now, blind)
