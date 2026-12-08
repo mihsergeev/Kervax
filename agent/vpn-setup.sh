@@ -17,9 +17,17 @@
 # Whether the node serves the VPN or only sits in it: a WireGuard interface whose config has a peer
 # without Endpoint (that peer connects to us) or with many peers is a server, a tunnel to one or two
 # fixed peers is not. Tailscale is a server only as an exit node or a subnet router.
+#
+# 0.2: an Xray or sing-box user without a name of its own went to the panel as the first 8
+# characters of its id - for trojan and shadowsocks of its password; with email = UUID (Amnezia)
+# and no clientsTable entry the whole UUID went, and the UUID is the credential of VLESS and VMess.
+# Such users are "user N" now. A file of a container read through its bind mount followed a
+# symlink the container made out of the mount to a file of the node, and a fifo there hung the
+# run: the real path must stay in the mount and be a regular file, else docker exec cat reads it;
+# the file opened is checked to be that one (a directory of the path swapped meanwhile).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.1  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR; compared component-wise
 # A WireGuard, AmneziaWG or Tailscale interface, a VPN daemon on the host or a VPN or proxy
 # container. No $, braces or apostrophes in the condition: it is double-quoted here and goes through
 # Jinja and YAML in the playbook. The panel asks for the helper only on a narrower set (app/vpn.py)
@@ -55,6 +63,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -216,22 +225,38 @@ def dexec(ct, *args, timeout=15):
 
 
 def host_path(ct, path):
-    """a file of the container through its bind mount, or None"""
+    """a regular file of the container through its bind mount, or None. The container writes there:
+    a symlink in the path may lead out of the mount to a file of the node (root reads it), a fifo
+    would hang the run. The real path must stay under the source of the mount"""
     best = None
     for m in ct.get("mounts") or []:
         d = (m.get("Destination") or "").rstrip("/")
         if d and (path == d or path.startswith(d + "/")) and m.get("Source"):
             if best is None or len(d) > len(best[0]):
                 best = (d, m["Source"])
-    return best[1] + path[len(best[0]):] if best else None
+    if not best:
+        return None
+    try:
+        root = os.path.realpath(best[1])
+        real = os.path.realpath(best[1] + path[len(best[0]):])
+        if real != root and not real.startswith(root.rstrip("/") + "/"):
+            return None
+        return real if stat.S_ISREG(os.lstat(real).st_mode) else None
+    except (OSError, ValueError):
+        return None
 
 
 def cread(ct, path, timeout=10):
     hp = host_path(ct, path)
     if hp:
         try:
-            with open(hp, encoding="utf-8", errors="replace") as f:
-                return f.read(4 << 20)
+            # no symlink swapped in since host_path, no fifo or device: those go by docker exec cat
+            fd = os.open(hp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                # and what was opened is that file: a directory of the path swapped for a symlink
+                # between host_path and open leads elsewhere
+                if os.readlink("/proc/self/fd/%d" % f.fileno()) == hp and stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return f.read(4 << 20).decode("utf-8", "replace")
         except OSError:
             pass
     return dexec(ct["name"], "cat", path, timeout=timeout)
@@ -406,13 +431,15 @@ def xray_ct(ct):
                 continue
             uid = str(u.get("id") or u.get("uuid") or u.get("password") or "")
             em = str(u.get("email") or u.get("name") or "")
-            # Amnezia sets email = UUID; its names live in clientsTable by the UUID
-            users.append((em or uid, names.get(uid) or names.get(em) or em))
+            # Amnezia sets email = UUID; its names live in clientsTable by the UUID. The id, UUID or
+            # password is what the client logs in with: never a name, not a part of it either
+            name = names.get(uid) or names.get(em) or (em if em != uid else "")
+            users.append((em or uid, name))
     stats = xray_stats(ct, conf) if not singbox else {}
     cl = []
-    for key, name in users:
+    for i, (key, name) in enumerate(users):
         st = stats.get(key) or {}
-        cl.append({"name": clean(name or key[:8]), "ip": "", "hs": 0, "rx": st.get("up", 0), "tx": st.get("down", 0), "ep": ""})
+        cl.append({"name": clean(name or "user %d" % (i + 1)), "ip": "", "hs": 0, "rx": st.get("up", 0), "tx": st.get("down", 0), "ep": ""})
     cl.sort(key=lambda x: -(x["rx"] + x["tx"]))
     # only a local SOCKS or HTTP inbound and no users: the entry of a cascade or a proxy for this node,
     # it goes out through someone else and serves nobody

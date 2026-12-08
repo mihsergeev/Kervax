@@ -31,9 +31,14 @@
 #
 # 0.4: the report is valid UTF-8. The example line is cut by bytes and once ended in half a
 # Cyrillic letter; the panel rejected every report of that node with 400 and it looked down.
+#
+# 0.5: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+# every run stopped at flock. It is root's own now, 0600.
+# A log path with an apostrophe or a control character is not read: the path goes into the
+# command line awk hands to sh, in apostrophes.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without Docker and pods it writes an empty report
 
 HELPER_DIR=/lib65/kervax
@@ -62,7 +67,8 @@ CAP=8388608       # bytes of one log read in a run; more is counted by proportio
 BUDGET=67108864   # bytes read in a run in all; past it a log only moves its offset
 MAX_SRC=150       # logs in the report: those with errors in a day, the most erring first
 
-exec 9>/run/kervax-logerr.lock
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>/run/kervax-logerr.lock; umask 022; chmod 0600 /run/kervax-logerr.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
 TMPD=$(mktemp -d /tmp/kervax-logerr.XXXXXX) || exit 0
@@ -91,6 +97,9 @@ if [ -d "$PODS" ]; then
     printf '%s\tpod %s/%s\t%s\n' "$best" "$ns" "$pod" "$c" >> "$TMPD/src"
   done
 fi
+
+# a path goes to sh in apostrophes (AWKFN): one with an apostrophe or a control character is not read
+awk -F'\t' '$1 !~ /[\047\001-\037]/' "$TMPD/src" > "$TMPD/src.ok" && mv -f "$TMPD/src.ok" "$TMPD/src"
 
 # inode and size of each, one stat
 cut -f1 "$TMPD/src" | tr '\n' '\0' | xargs -0 -r stat -c '%i	%s	%n' 2>/dev/null > "$TMPD/stat"

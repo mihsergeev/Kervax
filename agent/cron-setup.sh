@@ -36,9 +36,19 @@
 # and an 8 MB disk read-ahead one call read 0.5 GB from disk and a run took 40 s and 0.6 GB of page
 # cache. The read by cursor now opens only the files written since the last read (jfiles), and
 # the service runs at the lowest best-effort I/O priority with a soft memory limit.
+#
+# 0.8: a crontab of a container was read by root as it was: a symlink there led out of the
+# container's root to a file of the node, a symlink to /proc/kcore or a fifo kept the run busy
+# until the unit's timeout, and a backslash sequence in a crontab file name (awk -v) made a row of
+# its own in the report. A symlink of a container is skipped, a read is cut at 256 KB and 10 s, a
+# name with a control character is not read, and names reach awk through its environment. A path
+# in a container is resolved inside its root component by component: a symlink halfway
+# (/var/spool -> a directory of the node) no longer led to the node. And:
+# the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+# every run stopped at flock. It is root's own now, 0600.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a cron daemon it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -66,7 +76,8 @@ MAX_JOBS=300   # jobs in the report
 MAX_RUN=5      # running copies of one job listed; all of them are counted
 FIRST_S=86400  # the first journal read looks a day back
 
-exec 9>/run/kervax-cron.lock
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>/run/kervax-cron.lock; umask 022; chmod 0600 /run/kervax-cron.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
 # A run killed by SIGKILL leaves its staging directory behind: the EXIT trap never ran.
@@ -149,20 +160,45 @@ where_of() { # pid -> "container X" | "pod ns/name" | "host"
   echo "container ${id:0:12}"
 }
 # a path inside the root of process $1: an absolute symlink there points into ITS root, while the
-# kernel would follow it from ours (Alpine links /var/spool/cron/crontabs to /etc/crontabs)
+# kernel would follow it from ours (Alpine links /var/spool/cron/crontabs to /etc/crontabs). Every
+# component is resolved here, inside that root ("/var/spool" -> "/srv" of the container, never of
+# the node; ".." stops at its root): what is printed has no symlink left to follow. A loop or a
+# component that cannot be read gives a path that does not exist
 in_root() {
-  local p=$1 path=$2 t
-  if [ -L "/proc/$p/root$path" ]; then
-    t=$(readlink "/proc/$p/root$path" 2>/dev/null)
-    case "$t" in /*) path=$t ;; *) path="${path%/*}/$t" ;; esac
-  fi
-  printf '/proc/%s/root%s' "$p" "$path"
+  local p=$1 rest=${2#/} out="" c t n=0
+  while [ -n "$rest" ]; do
+    c=${rest%%/*}
+    if [ "$c" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    case "$c" in
+      ''|.) continue ;;
+      ..) out=${out%/*}; continue ;;
+    esac
+    if [ -L "/proc/$p/root$out/$c" ]; then
+      n=$((n + 1))
+      t=$(readlink "/proc/$p/root$out/$c" 2>/dev/null) || t=""
+      if [ "$n" -gt 40 ] || [ -z "$t" ]; then printf '/nonexistent/kervax-cron'; return 0; fi
+      case "$t" in /*) out="" ;; esac
+      rest=${t#/}${rest:+/$rest}
+    else
+      out=$out/$c
+    fi
+  done
+  printf '/proc/%s/root%s' "$p" "${out:-/}"
 }
 
 # one crontab file -> "T master file user schedule mailto command" rows; $4 = 1 for a system
-# crontab (a user field before the command); mailto: "none" after MAILTO="", "set", or empty
+# crontab (a user field before the command); mailto: "none" after MAILTO="", "set", or empty.
+# A crontab of a container is a file of the container: a symlink there may lead out of its root
+# (the kernel follows an absolute one from ours), a fifo hangs the read, /proc/kcore never ends -
+# a symlink of a container is skipped, a read stops at 256 KB and 10 s. The name and the user go
+# to awk through the environment: -v turned "\n" in a file name into a row of its own
 cron_file() {
-  awk -v OFS='\t' -v mp="$1" -v src="$2" -v sys="$3" -v user="$4" '
+  case "$2$4" in *[[:cntrl:]]*) return 0 ;; esac
+  [ -L "$5" ] && [ "${W:-}" != host ] && return 0
+  [ -f "$5" ] || return 0
+  timeout 10 head -c 262144 -- "$5" 2>/dev/null |
+  KV_MP="$1" KV_SRC="$2" KV_USER="$4" awk -v OFS='\t' -v sys="$3" '
+    BEGIN { mp = ENVIRON["KV_MP"]; src = ENVIRON["KV_SRC"]; user = ENVIRON["KV_USER"] }
     { l = $0; gsub(/\t/, " ", l); sub(/\r$/, "", l); sub(/^ +/, "", l)
       if (l == "" || l ~ /^#/) next
       if (l ~ /^[A-Za-z_][A-Za-z0-9_]*[ ]*=/) {
@@ -177,7 +213,7 @@ cron_file() {
       } else next
       u = user
       if (sys) { u = c; sub(/ .*/, "", u); sub(/^[^ ]+ */, "", c) }
-      if (c != "") print "T", mp, src, u, sched, mt, c }' "$5" 2>/dev/null | head -200 >> "$TMPD/rows"
+      if (c != "") print "T", mp, src, u, sched, mt, c }' 2>/dev/null | head -200 >> "$TMPD/rows" || true
 }
 
 : > "$TMPD/rows"

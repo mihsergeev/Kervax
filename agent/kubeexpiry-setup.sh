@@ -36,9 +36,14 @@
 # it went to the first time (/var/lib/kervax/kubeexpiry-hosts.json, root only): whoever may edit
 # a GitRepository but not read its secret can no longer point the url at a server of their own.
 # A forge that really moved: remove that file. The temporary list of rows is made by mktemp.
+# 0.6: the stderr of kubectl went to "<mktemp name>.err" in /tmp, a name anyone could plant a
+# symlink at once the list was made: both live in a directory of their own now. The lock moved
+# from /var/lock, open to every user, to root's /run, 0600. The capture_output argument of
+# subprocess.run does not exist in Python 3.6 (CentOS 7): the certificates of Flux sources and
+# the forge were never read there.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
 # helper lands where it belongs without anyone editing the playbook.
@@ -77,8 +82,13 @@ FLUX_ONLY=0
 
 # Both passes write the same file and the slow one runs for a while: without a lock the hourly
 # pass could land on top of a fresher Ready state with its own, older copy.
+# The lock is root's own in /run: /var/lock is open to every user (a file planted there, or one
+# anyone could open and hold the lock on, stopped every pass)
 if command -v flock >/dev/null 2>&1; then
-  exec 9>/var/lock/kervax-kube-expiry.lock
+  umask 077
+  exec 9>/run/kervax-kube-expiry.lock
+  chmod 0600 /run/kervax-kube-expiry.lock
+  umask 022
   flock -w 60 9 || exit 0
 fi
 
@@ -154,8 +164,11 @@ elif have microk8s; then KC="microk8s kubectl"
 fi
 
 FLUX_STATE="[]"
-ROWS=$(mktemp) || exit 0
-trap 'rm -f "$ROWS" "$ROWS.err"' EXIT
+# rows and the stderr of kubectl in a directory of our own: "$ROWS.err" next to a mktemp file in
+# /tmp was a name anyone could guess and plant a symlink at between the two
+RDIR=$(mktemp -d) || exit 0
+ROWS=$RDIR/rows
+trap 'rm -rf "$RDIR"' EXIT
 
 if [ -n "$KC" ] && have python3; then
   # Sources carry the URL and the name of the secret with the credentials; the secrets hold the
@@ -228,7 +241,7 @@ for s in secrets.get("items", []):
 
 def run(cmd, timeout=12, data=None):
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout, input=data)
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, input=data)
     except Exception:
         return None
 
@@ -392,13 +405,13 @@ for s in data.get("items", []):
     try:
         pem = base64.b64decode(blob)
         p = subprocess.run(["openssl", "x509", "-noout", "-enddate", "-fingerprint", "-sha256"], input=pem,
-                           capture_output=True, timeout=10)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
         lines = p.stdout.decode().splitlines()
         end = next((x[9:] for x in lines if x.startswith("notAfter=")), "")
         fp = next((x.split("=", 1)[1] for x in lines if "Fingerprint=" in x), "")
         if not end:
             continue
-        d = subprocess.run(["date", "-d", end, "+%s"], capture_output=True, timeout=10)
+        d = subprocess.run(["date", "-d", end, "+%s"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
         ts = int((d.stdout or b"").strip() or 0)
     except Exception:
         continue

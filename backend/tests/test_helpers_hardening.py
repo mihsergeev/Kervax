@@ -13,7 +13,7 @@ def _src(name: str) -> str:
 
 def test_spool_answers_are_root_only():
     # каталог ответов root (агент только читает), ответ через mktemp, без chmod по имени после mv
-    for name, ver in (("timesync-setup.sh", "0.8"), ("diskusage-setup.sh", "0.7"), ("units-setup.sh", "0.10")):
+    for name, ver in (("timesync-setup.sh", "0.8"), ("diskusage-setup.sh", "0.8"), ("units-setup.sh", "0.10")):
         s = _src(name)
         assert f"KERVAX_SETUP_VERSION={ver}  # " in s
         assert '-m 0750 "$RES_DIR"' in s and '-m 0770 "$RES_DIR"' not in s
@@ -76,7 +76,7 @@ def test_agent_private_tmp_and_child_home():
 
 def test_kube_patch_only_under_admission_policy():
     s = _src("kube-setup.sh")
-    assert "KERVAX_SETUP_VERSION=0.15  # " in s and "kind: ValidatingAdmissionPolicy" in s
+    assert "KERVAX_SETUP_VERSION=0.16  # " in s and "kind: ValidatingAdmissionPolicy" in s
     assert 'WORKLOAD_VERBS="get, list, watch"' in s and 'WORKLOAD_VERBS="get, list, watch, patch"' in s
     assert "object.spec.template.spec == oldObject.spec.template.spec" in s
     assert re.search(r"resources: \[replicasets\]\n\s+verbs: \[get, list, watch\]", s)

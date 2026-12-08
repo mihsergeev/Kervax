@@ -111,7 +111,10 @@ fi
 # 0.44: Restic 0.20.0 and a dry-run estimate for the configured retention policy.
 # 0.45: empty argument lists (restic without --retry-lock, an all-zero legacy policy) expand
 #       safely under set -u on bash 4.2 (CentOS 7)
-KERVAX_SETUP_VERSION=0.45  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.46: rest-server --version runs in the container only with room under its memory limit and not
+#       paused (cg_of/dx_why), under its sh that asks the OOM killer to take it first; else the
+#       compose tag stands in for the version.
+KERVAX_SETUP_VERSION=0.46  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
 # helper lands where it belongs without anyone editing the playbook.
@@ -426,6 +429,88 @@ prune_hand_off() {
 prune_off_reason() {
   sed -n 's/^# kervax-prune-off: //p' "$(prune_cron "$1")" 2>/dev/null | head -n1 | cut -c1-200 || true
 }
+# docker exec runs in the container's cgroup and counts against its memory limit: nothing is exec'd
+# into a container with too little left under it (a quarter of the limit, 8 to 64 MiB; under
+# memory.oom.group half of it, 16 to 64 MiB) or a frozen (paused) one, and what is exec'd runs under
+# the container's sh, which asks the OOM killer to take it first. cg_of and dx_why are the same as in
+# the collector helpers (queues, workers, webserver, dbstat).
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u n g
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           # the room left must be a quarter of the limit, 8 MiB at least and 64 MiB at most: a flat
+           # 64 MiB never let anything into a container limited to 64-128 MiB. Where the OOM killer
+           # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
+           # child: half of the limit, 16 MiB at least
+           g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
+           n=$((m / (4 / g))); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           [ $((m - u + c)) -ge "$n" ] || return 2 ;;
+      esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
+  else
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
+}
+DX_SH='{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"'
+# rest-server --version inside the container, only when dx_why lets it (else nothing: the compose tag stands in)
+rest_ver() { # container id
+  dx_why "$1" > /dev/null && return 0
+  timeout 30 docker exec "$1" sh -c "$DX_SH" sh rest-server --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+  return 0
+}
 
 # client name validation (it is also the repository and htpasswd user name): hostname-safe characters only
 # (not . or .., and no leading dot or dash: .htpasswd lives next to the repositories)
@@ -465,7 +550,7 @@ cmd_stats() {
   # was current.
   local ver="" cid
   cid="$(docker ps -qf 'name=rest-server' 2>/dev/null | head -1 || true)"
-  [ -n "$cid" ] && ver="$(docker exec "$cid" rest-server --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  [ -n "$cid" ] && ver="$(rest_ver "$cid")"
   # fall back to the compose tag if the container is missing or did not answer
   [ -n "$ver" ] || { [ -f "$COMPOSE" ] && ver="$(grep -oE 'rest-server:[A-Za-z0-9._-]+' "$COMPOSE" | head -1 | cut -d: -f2)"; }
   local repos_json="" extra_json="" repo name snaps last locked lock_ts valid size prune kl kd kw km
@@ -1728,7 +1813,7 @@ cmd_update_image() {
     echo "rest-server does not answer after the update (port $port) - check docker logs rest-server" >&2; return 2
   fi
   local newver cid; cid="$(docker ps -qf 'name=rest-server' 2>/dev/null | head -1)"
-  [ -n "$cid" ] && newver="$(docker exec "$cid" rest-server --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+  [ -n "$cid" ] && newver="$(rest_ver "$cid")"
   refresh_stats
   echo "OK rest-server updated -> ${REST_IMAGE#*:} (was ${cur#*:}, now ${newver:-?}), answering $code"
 }

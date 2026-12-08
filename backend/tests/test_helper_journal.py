@@ -546,7 +546,8 @@ NON_EMPTY = {
     "fpm-setup.sh": {"args": "проверка длины"},
     "mirror-setup.sh": {"SSH": "собран из константы", "kvs": "awk всегда печатает десять полей"},
     "queues-setup.sh": {"args": "всегда содержит -N -B ..."},
-    "webfiles-setup.sh": {"paths": "список непуст ([ -s ])", "untracked": "проверка длины"},
+    "webfiles-setup.sh": {"paths": "список непуст ([ -s ])", "untracked": "проверка длины",
+                          "GIT_SAFE": "константа, всегда непуст"},
     "webserver-setup.sh": {
         "CFG_ENVS": "проверка длины", "CFG_ARGV": "cfg_find успешен только с непустым",
         "extra": "проверка длины (haproxy)", "CFG_CMD": "задан, когда cfg_* успешен",

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Read-only local image ancestry and restricted socket-proxy role evidence.
 # Optional: unknown images stay warnings until fresh proof is available.
+# 0.2: str.isascii is Python 3.7+: on Python 3.6 (CentOS 7) a socket proxy with a timeout or a
+# port in its config failed the check with AttributeError instead of being read.
 set -euo pipefail
-KERVAX_SETUP_VERSION=0.1
+KERVAX_SETUP_VERSION=0.2
 KERVAX_SETUP_MANUAL=1
 KERVAX_SETUP_WHEN="[ -S /var/run/docker.sock ]"
 [ "$(id -u)" = 0 ] || { echo 'Root required.' >&2; exit 1; }
@@ -314,7 +316,7 @@ def restricted_command(config):
             if not limited_clients(value):
                 return False
         elif key in ('shutdowngracetime', 'watchdoginterval', 'listenport'):
-            if not value.isascii() or not value.isdigit() or int(value) > 86400:
+            if not re.fullmatch(r'[0-9]+', value) or int(value) > 86400:
                 return False
         elif key == 'listenip':
             try:

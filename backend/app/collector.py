@@ -3064,6 +3064,21 @@ _DUMP_REASON_BACKUP = "бэкап идёт, а дамп не обновился 
 _DUMP_REASON_LOCAL = "свежего дампа нет больше двух суток, а файлового бэкапа на ноде нет"
 
 
+# Дамп контейнера не запускался: helper бэкапа (0.59) не делает docker exec в контейнер, у которого
+# слишком мало памяти до лимита (дамп внутри мог бы вызвать OOM самой базы) или который на паузе.
+DUMP_ERROR_WHY = {
+    "memory": "дамп не снимался: у контейнера слишком мало памяти до лимита, дамп внутри него мог вызвать OOM базы",
+    "frozen": "дамп не снимался: контейнер приостановлен (pause)",
+}
+_DUMP_REASON_ERROR = "последний запуск дампа завершился ошибкой, проверьте журнал дампов"
+
+
+def dump_error_reason(dumps: list[dict]) -> str:
+    """Почему упали дампы с error_ts: одна общая причина helper-а (memory, frozen) или общий текст."""
+    whys = {d.get("error_why") or "" for d in dumps if d.get("error_ts")}
+    return DUMP_ERROR_WHY.get(whys.pop(), _DUMP_REASON_ERROR) if len(whys) == 1 else _DUMP_REASON_ERROR
+
+
 def _dump_label(d: dict) -> str:
     eng = d.get("engine") or "?"
     cont = d.get("container") or ""
@@ -7066,7 +7081,7 @@ def dump_issues(rep: dict, now: datetime) -> tuple[list[str], str, list[str], in
     # monitoring; a missing/crashed target and a subsequent restart do not.
     bk = {**bk, "dumps": [d for d in bk.get("dumps") or [] if not dump_paused(rep, d)]}
     failed = sorted(_dump_label(d) for d in bk.get("dumps", []) if d.get("error_ts"))
-    error_reason = "последний запуск дампа завершился ошибкой, проверьте журнал дампов"
+    error_reason = dump_error_reason(bk.get("dumps", []))
     from_systemd = bk.get("ts_source") == "systemd"
     # метрика без restic и таймера - следы старого бэкапа: дампы тогда сверяем по часам, как без
     # файлового бэкапа (одно правило с разделом "Бэкапы", app/backup_state.py)
@@ -7939,7 +7954,11 @@ def _server_conditions(s: Server, now: datetime,
     # GitLab: поводы - даты выпусков и состояние автообновления, не всплески; выдержка не нужна. sig - инстансы
     # Выпусков нет (база пустая или не прочиталась): "устарел" не проверить. Объявленный алерт
     # замирает как был, без отбоя; сломанное автообновление и миграции видны и без выпусков
+    # Контейнер у лимита памяти или на паузе helper не спрашивал (dx, gitlab-setup 0.3): его версия и
+    # фоновые миграции в этот раз неизвестны - открытый алерт тоже замирает, а не снимается до следующего опроса
     gp = gitlab_mod.problems(s, now) if online and gitlab_mod.block(rep) is not None else None
+    if gp is not None and gitlab_mod.unasked(rep) and int(state.get("gitlab", 0)):
+        gp = None
     if gp is not None and (gp or gitlab_mod.feed() is not None or not int(state.get("gitlab", 0))):
         out["gitlab"] =(max((x["level"] for x in gp), default=0),
                          {"detail": "\n".join(x["text"] for x in gp[:3])

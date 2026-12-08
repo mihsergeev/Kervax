@@ -137,7 +137,7 @@ def test_helper_needed_and_written_right():
     assert not setup_scripts.setup_needed("webfiles-setup", {"extras": {"fpm": {"v": 1, "pools": [], "skipped": []}}})
     assert not setup_scripts.setup_needed("webfiles-setup", {"web_services": [{"kind": "Traefik"}]})
     src = SRC_FILE.read_text(encoding="utf-8")
-    assert "\r" not in src and "KERVAX_SETUP_VERSION=0.10 " in src and "report.d/webfiles.json" in src
+    assert "\r" not in src and "KERVAX_SETUP_VERSION=0.11 " in src and "report.d/webfiles.json" in src
     assert 'mv -f "$HELPER.new" "$HELPER"' in src and "versions/webfiles-setup.ver" in src
     # контейнер: только верхний слой overlay, ключ по контейнеру, старт - не правка, ассеты мимо
     assert "upperdir=" in src and 'key="c${cid:0:12}' in src and "START_WIN=600" in src
@@ -149,7 +149,9 @@ def test_helper_needed_and_written_right():
     # сверка с HEAD: от git только ls-tree и check-ignore (без хуков, фильтров и fsmonitor), без
     # транспорта (ленивая докачка частичного клона), без системного и глобального конфига, от
     # владельца каталога .git
-    assert src.count(" git -c ") == 2 and src.count("protocol.allow=never") == 2 and "ls-tree -z --full-tree HEAD" in src
+    # 0.11: все транспорты выключены поименно (config репозитория сильнее protocol.allow), докачки нет
+    assert src.count(' git "${GIT_SAFE[@]}" ') == 3 and "ls-tree -z --full-tree HEAD" in src
+    assert "-c protocol.allow=never -c protocol.ext.allow=never" in src and src.count("GIT_NO_LAZY_FETCH=1") == 3
     assert "GIT_CONFIG_NOSYSTEM=1" in src and 'setpriv --reuid="$uid"' in src and "safe.directory" in src
 
 

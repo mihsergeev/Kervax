@@ -374,6 +374,45 @@ def test_queues_memory_headroom_and_freeze_along_the_chain(tmp_path, case, rc):
         assert f"rc={rc}" in r.stdout and why in (tmp_path / "dberr").read_text(), r.stdout + r.stderr
 
 
+
+@pytest.mark.parametrize("limit,used,group,rc", [
+    (64, 30, "0", 0), (64, 52, "0", 122), (32, 22, "0", 0), (128, 90, "0", 0), (128, 90, "1", 122),
+    (64, 30, "1", 0), (64, 40, "1", 122), (1024, 1024 - 63, "0", 122), (1024, 1024 - 65, "0", 0)])
+def test_queues_memory_headroom_is_relative_to_the_limit(tmp_path, limit, used, group, rc):
+    # 0.13 требовал 64 МиБ запаса на любом лимите: socket-proxy (mem=64m), nginx и redis с лимитом
+    # 64-128 МиБ не опрашивались никогда. Запас - четверть лимита (8..64 МиБ), с memory.oom.group
+    # (OOM убьет весь контейнер) - половина (16..64 МиБ)
+    fake = _proc(tmp_path, uid=1000)
+    _stubs(tmp_path)
+    own, parent = CG.lstrip("/"), CG.lstrip("/").rsplit("/", 1)[0]
+    _levels(tmp_path, **{own: {"memory.max": str(limit * M), "memory.current": str(used * M), "cgroup.freeze": "0",
+                               "memory.oom.group": group},
+                         parent: {"memory.max": "max", "memory.current": str(900 * M), "cgroup.freeze": "0"}})
+    r, calls = _run(tmp_path, _queues(fake) + MY % (PID, tmp_path / "none", tmp_path)
+                    + 'M_CLI=/usr/bin/env\nmyrun "select 1"; echo rc=$?\n')
+    if rc == 0:
+        assert calls and len(_joined(fake)) == 1, r.stdout + r.stderr
+    else:
+        assert calls == [] and f"rc={rc}" in r.stdout, (calls, r.stdout)
+        assert "too little memory" in (tmp_path / "dberr").read_text()
+
+
+def _fn_copies(name, fn):
+    return re.findall(r"^%s\(\) \{.*?^\}$" % fn, _src(name), re.S | re.M)
+
+
+@pytest.mark.parametrize("fn", ["cg_of", "nsx", "dx_why", "dxe"])
+def test_cgroup_guards_are_the_same_in_every_helper(fn):
+    # одна и та же проверка в семи helper-ах (в webserver - дважды): правка одной копии без
+    # остальных оставляла бы разные пороги
+    names = ("queues-setup.sh", "workers-setup.sh", "dbstat-setup.sh", "webserver-setup.sh", "backup-setup.sh",
+             "gitlab-setup.sh", "backupserver-setup.sh")
+    copies = [(n, c) for n in names for c in _fn_copies(n, fn)]
+    assert copies and len({c for _, c in copies}) == 1, [n for n, _ in copies]
+    if fn == "cg_of":
+        assert len(copies) == 8, [n for n, _ in copies]
+
+
 @pytest.mark.parametrize("cgroup", ["two-v2", "v2-and-newline", "tab", "v1-devices-twice", "same-hierarchy-twice"])
 def test_queues_cgroup_file_named_twice_or_with_control_characters_is_refused(tmp_path, cgroup):
     # имя cgroup с переводом строки (его создает тот, кому cgroup делегирован) добавляет строку
@@ -458,7 +497,8 @@ def test_every_docker_exec_into_a_container_checks_its_memory_and_freeze_first(n
             fn, start = m.group(1), i
         elif line == "}":
             fn = None
-        if line.lstrip().startswith("#") or not re.search(r"\bdocker exec\b", line):
+        # dxe - сама обертка docker exec, проверяют места ее вызова
+        if line.lstrip().startswith("#") or fn == "dxe" or not re.search(r"\bdocker exec\b|\bdxe [0-9\"]", line):
             continue
         scope = lines[start:i] if fn else lines[max(0, i - 4):i]
         if not any(re.search(r"\bdx_(ok|why)\b", x) for x in scope + [line]):
@@ -474,7 +514,191 @@ def test_scripts_run_by_docker_exec_ask_the_oom_killer_to_take_them_first():
     assert '"/proc/self/oom_score_adj", "w"' in sup.split("import xmlrpc", 1)[0]
     assert 'writeFileSync("/proc/self/oom_score_adj", "1000")' in pm2.split("let axon", 1)[0]
     assert my.startswith("{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null\n")
-    assert d.count("{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null") == 3
+
+
+@pytest.mark.parametrize("name", ["dbstat-setup.sh", "webserver-setup.sh", "gitlab-setup.sh", "backupserver-setup.sh"])
+def test_every_docker_exec_runs_under_a_shell_that_asks_the_oom_killer_first(name):
+    # 0.25/0.37: psql, printenv, clickhouse-client, redis-cli без пароля, cat конфига и nginx -T шли
+    # docker exec как есть - с oom_score_adj контейнера, и OOM у лимита мог взять базу или nginx
+    lines, bad, fn = _src(name).split("\n"), [], None
+    for i, line in enumerate(lines):
+        m = re.match(r"^([a-z_0-9]+)\(\) \{", line)
+        if m:
+            fn = m.group(1)
+        elif line == "}":
+            fn = None
+        if fn == "dxe" or line.lstrip().startswith("#") or not re.search(r"\bdocker exec [-\"$]", line):
+            continue
+        if not any("echo 1000 > /proc/self/oom_score_adj" in x or '"$MY_SH"' in x or '"$DX_SH"' in x
+                   for x in lines[i:i + 3]):
+            bad.append(line.strip())
+    assert not bad, bad
+
+
+def _dxe(tmp, docker):
+    stub = tmp / "stub"
+    stub.mkdir(exist_ok=True)
+    (stub / "docker").write_text("#!/bin/bash\n" + docker)
+    (stub / "docker").chmod(0o755)
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    return "set -u\n" + _defs(body, "dxe") + "\n"
+
+
+def test_dxe_runs_the_command_under_sh_with_oom_score_adj_1000(tmp_path):
+    # docker exec C sh -c ... sh CMD: заглушка выполняет команду после имени контейнера здесь же,
+    # под /bin/sh узла теста (dash или busybox) - он и должен поднять oom_score_adj
+    code = _dxe(tmp_path, 'while [ "${1#-}" != "$1" ] || [ "$1" = exec ]; do shift; done; shift; exec "$@"\n')
+    r = subprocess.run([BASH, "-c", code + "dxe 5 c1 cat /proc/self/oom_score_adj; echo rc=$?"],
+                       env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}"},
+                       capture_output=True, text=True, timeout=30)
+    assert r.stdout.split() == ["1000", "rc=0"], r.stdout + r.stderr
+
+
+# Как настоящие среды выполнения говорят, что в образе нет sh (ревью: проверено на docker 19.03-29 и
+# podman 4.9): docker - в STDOUT, stderr пуст, rc 126 (29: 127), старый runc экранирует кавычки;
+# podman - в stderr, rc 127. Заглушка docker повторяет это на любой "sh -c"
+NO_SH = {
+    "docker126": ("out", 126, 'OCI runtime exec failed: exec failed: unable to start container process: '
+                              'exec: "sh": executable file not found in $PATH: unknown'),
+    "docker127": ("out", 127, 'OCI runtime exec failed: exec failed: unable to start container process: '
+                              'exec: "sh": executable file not found in $PATH'),
+    "old-runc": ("out", 126, 'OCI runtime exec failed: exec failed: container_linux.go:349: starting container '
+                             'process caused "exec: \\"sh\\": executable file not found in $PATH": unknown'),
+    "podman": ("err", 127, 'Error: crun: executable file `sh` not found in $PATH: No such file or directory: '
+                           'OCI runtime attempted to invoke a command that was not found'),
+}
+
+# DMODE: sh (в образе есть sh) или один из NO_SH; stopped - контейнер остановлен, slow - нет ответа.
+# Команда (psql или nginx) выполняется здесь же и пишет свой вызов в $DOCKLOG
+DOCKER_STUB = r'''
+printf "%s|" "$@" >> "$DOCKLOG"; echo >> "$DOCKLOG"
+case "$DMODE" in
+  stopped) echo "Error response from daemon: container c1 is not running" >&2; exit 1 ;;
+  slow) exec sleep 20 ;;
+esac
+case "$*" in
+  *" sh -c "*)
+    case "$DMODE" in
+      sh) [ "${*: -1}" != : ] || exit 0
+          while [ "$1" != sh ]; do shift; done; shift 2; exec /bin/sh -c "$@" ;;
+      *) if [ "$DWHERE" = out ]; then echo "$DMSG"; else echo "$DMSG" >&2; fi; exit "$DRC" ;;
+    esac ;;
+esac
+while [ "$1" != c1 ] && [ "$1" != c2 ]; do shift; done; shift
+"$@"
+'''
+
+
+def _stub_env(tmp, mode, **extra):
+    env = {**os.environ, "PATH": f"{tmp / 'stub'}:{tmp / 'bin'}:{os.environ['PATH']}", "DOCKLOG": str(tmp / "dk"),
+           "DMODE": mode, **extra}
+    if mode in NO_SH:
+        env.update(DWHERE=NO_SH[mode][0], DRC=str(NO_SH[mode][1]), DMSG=NO_SH[mode][2])
+    return env
+
+
+def _bin(tmp, name, script):
+    (tmp / "bin").mkdir(exist_ok=True)
+    (tmp / "bin" / name).write_text("#!/bin/bash\n" + script)
+    (tmp / "bin" / name).chmod(0o755)
+
+
+@pytest.mark.parametrize("mode", ["sh", *NO_SH])
+@pytest.mark.parametrize("case", ["ok", "fails", "cmd-127", "stdin"])
+def test_dxe_asks_once_whether_the_image_has_sh_and_runs_the_command_exactly_once(tmp_path, mode, case):
+    # ревью 0b30423: dxe искал сообщение docker про sh в stderr, а docker пишет его в stdout - в
+    # образе без sh команда не выполнялась вовсе, а текст ошибки уходил в вывод (printenv, nginx -T).
+    # Теперь sh -c : спрашивается раз на контейнер за прогон (DXSH), команда идет ровно один раз:
+    # под sh с oom_score_adj или как есть; 126/127 и stderr самой команды - ее ответ
+    _bin(tmp_path, "psql", {"ok": 'echo "out $*"\n', "fails": 'echo "psql: FATAL: role missing" >&2; exit 1\n',
+                            "cmd-127": 'exit 127\n', "stdin": 'echo "in $(cat)"\n'}[case])
+    code = _dxe(tmp_path, DOCKER_STUB)
+    opts = "-i -u postgres" if case == "stdin" else "-u postgres -w /x"
+    run = f"dxe 5 {opts} c1 psql -c 'select 1'; echo rc=$?; "
+    r = subprocess.run([BASH, "-c", code + f'DXSH="{tmp_path}/dxsh"\n' + run + run + "dxe 5 c2 psql; echo rc=$?"],
+                       env=_stub_env(tmp_path, mode), input="pw\n" if case == "stdin" else "",
+                       capture_output=True, text=True, timeout=60)
+    calls = (tmp_path / "dk").read_text().splitlines()
+    probes = [c for c in calls if c.endswith("|sh|-c|:|")]
+    assert probes == ["exec|c1|sh|-c|:|", "exec|c2|sh|-c|:|"], calls           # раз на контейнер
+    runs = [c for c in calls if c not in probes]
+    assert len(runs) == 3, calls                                                # команда - ровно раз на вызов
+    if mode == "sh":
+        assert all("|sh|-c|{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec \"$@\"|sh|psql|" in c
+                   for c in runs), runs
+    else:
+        assert runs[0] == f"exec|{opts.replace(' ', '|')}|c1|psql|-c|select 1|", runs
+    rc = {"ok": 0, "fails": 1, "cmd-127": 127, "stdin": 0}[case]
+    out = [x for x in r.stdout.splitlines() if not x.startswith("rc=")]
+    assert r.stdout.count(f"rc={rc}") == 3, r.stdout + r.stderr
+    if mode in NO_SH:
+        assert "sh" not in r.stdout.replace("psql", "") and "OCI" not in r.stderr, (r.stdout, r.stderr)
+    if case == "ok":
+        assert out == ["out -c select 1", "out -c select 1", "out "], r.stdout
+    elif case == "stdin":
+        assert out[0] == "in pw", r.stdout                                      # stdin дошел до команды
+    elif case == "fails":
+        assert r.stderr.splitlines() == ["psql: FATAL: role missing"] * 3, r.stderr
+    else:
+        assert out == [] and r.stderr == "", (r.stdout, r.stderr)
+
+
+@pytest.mark.parametrize("mode", ["stopped", "slow"])
+def test_dxe_runs_nothing_when_the_container_does_not_answer_whether_it_has_sh(tmp_path, mode):
+    # остановленный контейнер или нет ответа вовремя - не "нет sh": голая команда не идет, ответ
+    # не запоминается, ошибка docker - в stderr и его код
+    _bin(tmp_path, "psql", 'echo ran\n')
+    code = _dxe(tmp_path, DOCKER_STUB)
+    r = subprocess.run([BASH, "-c", code + f'DXSH="{tmp_path}/dxsh"\ndxe 2 c1 psql; echo rc=$?'],
+                       env=_stub_env(tmp_path, mode), capture_output=True, text=True, timeout=60)
+    calls = (tmp_path / "dk").read_text().splitlines()
+    assert calls == ["exec|c1|sh|-c|:|"], calls
+    assert r.stdout.split() == ["rc=1" if mode == "stopped" else "rc=124"], r.stdout
+    assert not (tmp_path / "dxsh").exists() or (tmp_path / "dxsh").read_text() == ""
+    if mode == "stopped":
+        assert "is not running" in r.stderr, r.stderr
+
+
+def test_dxe_without_a_time_limit_still_bounds_the_question_about_sh(tmp_path):
+    code = _dxe(tmp_path, 'printf "%s|" "$@" >> "$DOCKLOG"; echo >> "$DOCKLOG"\n')
+    _bin(tmp_path, "timeout", 'echo "$1" >> "$TOLOG"; shift; exec "$@"\n')
+    subprocess.run([BASH, "-c", code + "dxe 0 c1 nginx -T; dxe 300 c2 nginx -T; dxe 7 c3 nginx -T"],
+                   env=_stub_env(tmp_path, "sh", TOLOG=str(tmp_path / "to")), capture_output=True, text=True, timeout=60)
+    assert (tmp_path / "to").read_text().split() == ["30", "0", "30", "300", "7", "7"]
+
+
+@pytest.mark.parametrize("name", ["dbstat-setup.sh", "webserver-setup.sh"])
+def test_the_answer_about_sh_lives_in_a_file_of_the_run(name):
+    # dxe зовется в $(...) - переменная оболочки там не доживает до следующего вызова
+    body = _heredoc(_src(name), "HELPER_EOF")
+    head = body.split("\ndxe() {", 1)[0]
+    assert re.search(r'^DXSH="\$PDIR/sh"', head, re.M) or re.search(r'^DXSH=\$\(mktemp 2>/dev/null\) \|\| DXSH=""$', head, re.M)
+    trap = re.search(r"^trap '(rm [^']*)' EXIT$", head, re.M).group(1)
+    assert "$PDIR" in trap or '${DXSH:+"$DXSH"}' in trap, trap
+
+
+@pytest.mark.parametrize("mode", ["sh", *NO_SH])
+@pytest.mark.parametrize("conf", ["good", "broken"])
+def test_webserver_config_test_in_an_image_without_sh_still_gives_a_verdict(tmp_path, mode, conf):
+    # ревью: nginx:alpine без busybox. 88c613e не запускал nginx -t вовсе (сообщение docker про sh в
+    # stdout), и строки не было ни для хорошего, ни для сломанного конфига (в 1.8.195 была)
+    _bin(tmp_path, "nginx", {
+        "good": 'echo "nginx: the configuration file /etc/nginx/nginx.conf syntax is ok" >&2\n'
+                'echo "nginx: configuration file /etc/nginx/nginx.conf test is successful" >&2\n',
+        "broken": 'echo \'nginx: [emerg] unknown directive "foo" in /etc/nginx/conf.d/x.conf:3\' >&2\n'
+                  'echo "nginx: configuration file /etc/nginx/nginx.conf test failed" >&2; exit 1\n'}[conf])
+    (tmp_path / "stub").mkdir()
+    (tmp_path / "stub" / "docker").write_text("#!/bin/bash\n" + DOCKER_STUB)
+    (tmp_path / "stub" / "docker").chmod(0o755)
+    body = _heredoc(_src("webserver-setup.sh"), "HELPER_EOF")
+    na = re.search(r"^CFG_NA=.*$", body, re.M).group(0)
+    code = "\n".join(["set -u", 'CFG=""; CFG_ENVS=(); CFG_CWD=""', na, _defs(body, "cesc", "dxe", "cfg_run"),
+                      'cfg_run nginx "container web" dxe 30 c1 nginx -t', 'echo "$CFG"'])
+    r = subprocess.run([BASH, "-c", code], env=_stub_env(tmp_path, mode), capture_output=True, text=True, timeout=60)
+    want = ('{"server":"nginx","where":"container web","ok":true,"err":""}' if conf == "good" else
+            '{"server":"nginx","where":"container web","ok":false,'
+            '"err":"[emerg] unknown directive \\"foo\\" in /etc/nginx/conf.d/x.conf:3"}')
+    assert r.stdout.strip() == want, r.stdout + r.stderr
 
 
 def test_webserver_keeps_the_log_map_rows_of_a_container_it_skipped(tmp_path):

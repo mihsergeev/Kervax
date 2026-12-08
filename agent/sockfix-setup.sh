@@ -24,10 +24,18 @@
 # 0.3: a compose file that ends with the YAML end marker "..." (or starts with "---") is edited
 # inside its one document, a file with several documents gets a reason. The fixed file is checked
 # by docker compose before it lands in /var/lib/kervax/sockfix: a refused one is not left there.
+# 0.4: the diff in the report masked a value only by the name of its key: a password in a URL
+# (DATABASE_URL=postgres://app:...@db) and one after a flag in a command (--password x) went to
+# the panel as written. The password of a URL (an empty user and an @ in the password too) and
+# the value of such a flag (--requirepass, --auth=, -a of redis-cli, valkey-cli and keydb-cli,
+# quoted, in the exec form ["--password", "x"]) are masked now; cp -a x and an image pinned by
+# its digest stay.
+# The lock file in /run was 0644: anyone on the node could open it and hold the lock, and every
+# run stopped at flock. It is root's own now, 0600.
 # Writes /var/lib/kervax/report.d/sockfix.json; the agent hands report.d to the panel as is.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="command -v docker >/dev/null 2>&1 && docker ps 2>/dev/null | grep -q -e caddy -e traefik -e nginx-proxy -e docker-gen"
 
 HELPER_DIR=/lib65/kervax
@@ -53,7 +61,8 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 OUT=${KERVAX_SOCKFIX_OUT:-/var/lib/kervax/report.d/sockfix.json}
 export KERVAX_SOCKFIX_DIR=${KERVAX_SOCKFIX_DIR:-/var/lib/kervax/sockfix}
 
-exec 9>/run/kervax-sockfix.lock
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>/run/kervax-sockfix.lock; umask 022; chmod 0600 /run/kervax-sockfix.lock
 flock -n 9 || exit 0
 TMPD=$(mktemp -d /tmp/kervax-sockfix.XXXXXX) || exit 0
 trap 'rm -rf "$TMPD"' EXIT
@@ -324,12 +333,25 @@ def fix_caddy(text, svc, nets, has_ingress, gid, sock):
     return "".join(out + tail)
 
 
+# the password of a URL with a scheme: the user may be empty (redis://:pass@host), the password may
+# hold an @ - up to the last @ before the host. Not an image pinned by its digest (an @ then sha256:...)
+URL_USER = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@'\"]*:)[^\s'\"/]*@(?![A-Za-z0-9]+:[0-9a-fA-F]{32,})")
+# a password-like flag and its value: "--flag=x", "--flag x", "--flag 'a b'", the exec form
+# "--flag", "x"
+VALUE = r"(?:\"[^\"]*\"|'[^']*'|(?![-*])[^\s,'\"\]]+)"
+FLAG = re.compile(r"((?<![\w-])--?[A-Za-z0-9_-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|credential|auth)"
+                  r"[A-Za-z0-9_-]*(?:=|\s+|[\"']\s*,\s*[\"']))" + VALUE, re.I)
+# -a x only after redis-cli (or valkey-cli, keydb-cli): cp -a, ls -a keep their argument
+REDIS_A = re.compile(r"(\b(?:redis|valkey|keydb)-cli(?![\w-]).*?(?<![\w-])-a(?:\s+|[\"']\s*,\s*[\"']))" + VALUE)
+
+
 def mask(line):
-    """a diff line with a secret value: the key stays, the value goes"""
+    """a diff line with a secret value: the key stays, the value goes; so does the password of a URL
+    and the value after a --password-like flag anywhere in the line"""
     m = re.match(r"^([+ -]?\s*-?\s*[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=]\s*)(.+)$", line)
     if m and SECRET.search(m.group(2)):
         return m.group(1) + "***"
-    return line
+    return REDIS_A.sub(r"\1***", FLAG.sub(r"\1***", URL_USER.sub(r"\1***@", line)))
 
 
 def run(cmd, timeout):

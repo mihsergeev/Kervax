@@ -41,9 +41,13 @@
 #
 # Only fingerprints, names and hashes leave the node: no key material, no crontab or sudoers
 # contents, no password hashes (only "set", "locked" or "empty"). The helper changes nothing.
+#
+# 0.10: root ran ssh-keygen -l over every authorized_keys file of every user with no limit: a file
+# of gigabytes in a home directory kept the run busy until the unit's timeout. A file over 1 MB is
+# skipped, ssh-keygen gets 10 s.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads files and systemctl
 
 HELPER_DIR=/lib65/kervax
@@ -103,6 +107,8 @@ keys() {
       f=${f//$'\001'/%}
       case "$f" in /*) ;; *) f="$home/$f" ;; esac
       [ -f "$f" ] || continue
+      # the user's own file: a big one is not read (ssh-keygen reads it whole, as root)
+      [ "$(stat -L -c %s -- "$f" 2>/dev/null || echo 0)" -le 1048576 ] || continue
       case "$seen" in *" $user:$f "*) continue ;; esac
       seen="$seen$user:$f "
       while read -r bits fp rest; do
@@ -114,7 +120,7 @@ keys() {
         out="$out${out:+,}{\"u\":\"$(esc "$user")\",\"t\":\"$(esc "$type")\",\"b\":${bits//[!0-9]/},\"fp\":\"$(esc "$fp")\",\"c\":\"$(esc "$(printf '%s' "$comment" | cut -c1-60)")\",\"f\":\"$(esc "$f")\"}"
         n=$((n + 1))
         [ "$n" -ge "$MAX" ] && break 3
-      done < <(ssh-keygen -lf "$f" 2>/dev/null)
+      done < <(timeout 10 ssh-keygen -lf "$f" 2>/dev/null)
     done
   done < /etc/passwd
   printf '%s' "$out"

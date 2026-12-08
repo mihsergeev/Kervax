@@ -88,9 +88,21 @@
 #
 # 0.10: bash 4.2 (CentOS 7) called the empty privilege-drop prefix of a root-owned repository
 # unbound under set -u: git never ran and every file of the site looked untracked.
+# 0.11: git ran as root on a repository a container writes (behind its bind mount, uid 0 of the
+# container): its config could turn a transport back on (protocol.ext.allow) and a promisor remote
+# ext::<command> ran that command as root on the first missing object. Every transport is off by
+# name now, lazy fetch is off, and git on a checkout of a container runs as nobody (in /proc/PID/root
+# not at all). The hostname of a container came from its /etc/hostname read by root, and a symlink
+# there sent the first bytes of a file of the host to the panel: it comes from the UTS namespace now,
+# the pod namespace from the kubelet's log directory. A file name with a tab or a newline broke the
+# columns and the JSON of the whole block: such names are counted in the journal, not listed.
+# On git before 2.44 (no GIT_NO_LAZY_FETCH) a transport the repository config allowed by name
+# (protocol.<name>.allow, a git-remote-<name> in PATH) still ran: GIT_ALLOW_PROTOCOL is empty now.
+# A file compared with HEAD was read by root with cat, whatever it was by then and whatever its
+# size: now only a regular file once opened, up to 32 MB and 10 s.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.10 # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.11 # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x nginx || pgrep -x apache2 || pgrep -x httpd || pgrep php-fpm || pgrep -x php || pgrep lsphp || pgrep frankenphp"
 
 HELPER_DIR=/lib65/kervax
@@ -382,8 +394,17 @@ git_branch() {
 # or ignored (by .gitignore: local configs, vendor). Arguments: git dir, path prefix of the root
 # in the checkout, root, top of the checkout, file with paths
 declare -A GST=()
-git_check() {
-  local gd=$1 pre=$2 root=$3 top=$4 list=$5 cdir=$1 uid gid f h t gcfg
+# Transports off one by one: a repository may set protocol.<name>.allow=always in its own config, and
+# that wins over protocol.allow=never on the command line (git asks the named key first). With a
+# promisor remote ext::<command> (a partial clone) a missing object made ls-tree fetch it, and the
+# command ran as whoever ran git. GIT_NO_LAZY_FETCH stops that fetch on git 2.44+; on an older git a
+# protocol named nowhere here (a git-remote-<name> in PATH) stayed open to that config: an empty
+# GIT_ALLOW_PROTOCOL allows none, whatever the repository says
+GIT_SAFE=(-c safe.directory='*' -c protocol.allow=never -c protocol.ext.allow=never -c protocol.file.allow=never
+          -c protocol.ssh.allow=never -c protocol.git.allow=never -c protocol.http.allow=never
+          -c protocol.https.allow=never -c core.fsmonitor= -c core.hooksPath=/dev/null)
+git_check() { # git dir, path prefix, root, checkout top, file with paths, "c" for a checkout of a container
+  local gd=$1 pre=$2 root=$3 top=$4 list=$5 ctr=${6:-} cdir=$1 uid gid f h t gcfg
   local -a run=() paths=() untracked=()
   local -A tree=()
   GST=()
@@ -402,6 +423,14 @@ git_check() {
   for f in "$cdir" "$cdir/config"; do
     if [ -e "$f" ] && [ "$(stat -c %u "$f" 2>/dev/null)" != "$uid" ]; then return 0; fi
   done
+  # A checkout of a container - in it or behind its bind mount - is written by the container: its
+  # root is not the root of the node, its uid 33 not the www-data of the node. git reads its config,
+  # so it runs there as nobody, never as root or as that uid of the host; in /proc/PID/root (only root
+  # gets in there) not at all
+  if [ -n "$ctr" ]; then
+    case "$gd" in /proc/*) return 0 ;; esac
+    uid=65534 gid=65534
+  fi
   if [ "$uid" != 0 ]; then
     case "$gd" in /proc/*) return 0 ;; esac
     command -v setpriv >/dev/null 2>&1 || return 0
@@ -410,18 +439,30 @@ git_check() {
   while IFS= read -r f; do paths+=("$pre$f"); done < "$list"
   printf '[safe]\n\tdirectory = *\n' > "$work/gitconfig"
   gcfg=$([ "$uid" = 0 ] && echo "$work/gitconfig" || echo /dev/null)
+  # a user who cannot read the repository would see every file untracked: no verdicts then
+  if [ "${#run[@]}" -gt 0 ]; then
+    (cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" \
+       GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --git-dir="$gd" \
+       rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1) || return 0
+  fi
   # "mode type blob TAB path", NUL-terminated: paths come as they are
   while IFS="$TAB" read -r -d '' h f; do
     tree[$f]=${h##* }
   done < <(cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 \
-             GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 \
-             ${run[@]+"${run[@]}"} git -c safe.directory='*' -c protocol.allow=never --literal-pathspecs --git-dir="$gd" \
+             GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= \
+             ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --literal-pathspecs --git-dir="$gd" \
              ls-tree -z --full-tree HEAD -- "${paths[@]}" 2>/dev/null)
   while IFS= read -r f; do
     [ -f "$root/$f" ] || continue
     t=${tree[$pre$f]:-}
     if [ -z "$t" ]; then untracked+=("$pre$f"); continue; fi
-    h=$({ printf 'blob %s\0' "$(stat -c %s "$root/$f")"; cat "$root/$f"; } 2>/dev/null | sha1sum | cut -c1-40)
+    # the site's own file, read by root: what was opened must be a regular file (a fifo or a device
+    # swapped in after find), 32 MB at most, 10 s at most; else no verdict for it
+    [ ! -L "$root/$f" ] || continue
+    h=$(timeout 10 bash -c 'exec 3<"$1" || exit 1; [ -f /dev/fd/3 ] || exit 1
+          s=$(stat -L -c %s /dev/fd/3) || exit 1; [ "$s" -le 33554432 ] || exit 1
+          { printf "blob %s\0" "$s"; head -c "$s" <&3; } | sha1sum' _ "$root/$f" 2>/dev/null | cut -c1-40) || h=""
+    [ ${#h} = 40 ] || continue
     if [ "$h" = "$t" ]; then GST[$f]=same; else GST[$f]=dirty; fi
   done < "$list"
   [ "${#untracked[@]}" -gt 0 ] && [ -d "$top" ] || return 0
@@ -432,8 +473,8 @@ git_check() {
     f=${f#./}
     [ -n "${GST[${f#"$pre"}]+x}" ] && GST[${f#"$pre"}]=ignored
   done < <(cd "$top" && printf './%s\0' "${untracked[@]}" | timeout 30 env -i PATH="$PATH" HOME=/nonexistent \
-             GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 \
-             ${run[@]+"${run[@]}"} git -c safe.directory='*' -c protocol.allow=never -c core.fsmonitor= \
+             GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= \
+             ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" \
              -c core.excludesFile=/dev/null --git-dir="$gd" --work-tree=. \
              check-ignore --no-index -z --stdin 2>/dev/null)
 }
@@ -632,6 +673,18 @@ if command -v docker >/dev/null 2>&1; then
   done < <(timeout 20 docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null || true)
 fi
 
+# the namespace of the pod a process belongs to, from /var/log/pods/<namespace>_<pod>_<uid> of its pod
+# uid (the kubelet's own directory on the node), nothing outside Kubernetes
+pod_ns() { # pid
+  local uid d
+  uid=$(grep -oE 'pod[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}' "/proc/$1/cgroup" 2>/dev/null | head -1 | tr _ -)
+  [ -n "$uid" ] || return 0
+  for d in /var/log/pods/*_"${uid#pod}"; do
+    [ -d "$d" ] || continue
+    d=${d##*/}; printf '%s' "${d%%_*}" | tr -cd 'a-z0-9-' | head -c 63
+    return 0
+  done
+}
 # pid -> host, the Docker name or the container hostname (the pod name in Kubernetes, with its
 # namespace when the service account is mounted: "tech1/backend-7fc48994cb-7kqmt")
 where_of() {
@@ -640,8 +693,11 @@ where_of() {
   if [ "$ns" = "$host_ns" ]; then echo host; return; fi
   id=$(grep -oE '[0-9a-f]{64}' "/proc/$pid/cgroup" 2>/dev/null | head -1 || true)
   if [ -n "$id" ] && [ -n "${DNAME[$id]:-}" ]; then echo "${DNAME[$id]}"; return; fi
-  h=$(head -c 120 "/proc/$pid/root/etc/hostname" 2>/dev/null | tr -d '\n' || true)
-  kns=$(head -c 64 "/proc/$pid/root/var/run/secrets/kubernetes.io/serviceaccount/namespace" 2>/dev/null | tr -cd 'a-z0-9-' || true)
+  # the hostname from its UTS namespace with the binary of the host: /etc/hostname of the container
+  # may be a symlink, and root followed an absolute one to a file of the host (its first 120 bytes
+  # went to the panel as the name). The pod namespace from the pod's own log directory on the node
+  h=$(timeout 5 nsenter -t "$pid" -u -- uname -n 2>/dev/null | head -c 120 | tr -cd 'A-Za-z0-9._-' || true)
+  kns=$(pod_ns "$pid")
   if [ -n "$h" ] && [ -n "$kns" ]; then echo "$kns/$h"; return; fi
   echo "${h:-${id:0:12}}"
 }
@@ -715,10 +771,15 @@ scan_path() {
 }
 
 # "path TAB mtime TAB size" of the code files, sorted by path. Caches and compiled templates
-# (php too) are skipped, published assets are listed only for php - the app writes them itself
+# (php too) are skipped, published assets are listed only for php - the app writes them itself.
+# A name with a tab or a newline in it shifted the columns, a bare word went into the JSON as a number
+# and the agent dropped the whole block: such names are not listed, their number goes to the journal
 listing() {
+  local odd
+  odd=$(timeout 60 find "$1" -name '*[[:cntrl:]]*' 2>/dev/null | grep -c '' || true)
+  [ "${odd:-0}" = 0 ] || echo "webfiles: $1: $odd names with a control character (a tab, a newline) not listed" >&2
   timeout 300 nice -n 15 find "$1" \
-    \( -name .git -o -name node_modules -o -name cache -o -name .cache -o -name managed_cache \
+    \( -name '*[[:cntrl:]]*' -o -name .git -o -name node_modules -o -name cache -o -name .cache -o -name managed_cache \
        -o -name stack_cache -o -name templates_c -o -path '*/storage/framework' -o -path '*/var/cache' \
        -o -path '*/bootstrap/cache' -o -path '*/runtime' -o -path '*/files/php/twig' \
        -o -path '*/var/view_preprocessed' \) -prune \
@@ -726,7 +787,8 @@ listing() {
        -o \( -name '*.js' -o -name .htaccess -o -name .user.ini \) ! -path '*/web/assets/*' \
           ! -path '*/public/assets/*' ! -path '*/pub/static/*' ! -path '*/web/cpresources/*' \) \
     -printf '%P\t%T@\t%s\n' 2>/dev/null \
-    | head -n "$MAXFILES" | awk -F '\t' '{ sub(/\..*/, "", $2); printf "%s\t%s\t%s\n", $1, $2, $3 }' \
+    | head -n "$MAXFILES" | awk -F '\t' 'NF == 3 && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $3 ~ /^[0-9]+$/ {
+        sub(/\..*/, "", $2); printf "%s\t%s\t%s\n", $1, $2, $3 }' \
     | sort -t "$TAB" -k1,1
 }
 
@@ -734,7 +796,8 @@ listing() {
 jlist() {
   awk -F '\t' -v k="$1" -v max="$MAXLIST" '
     function e(s) { gsub(/[\000-\037]/, "", s); gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
-    $1 == k && n < max { printf "%s[\"%s\",%s,%s%s]", (n++ ? "," : ""), e($2), ($3 == "" ? 0 : $3), ($4 == "" ? 0 : $4),
+    function num(v) { return v ~ /^[0-9]+$/ ? v : 0 }
+    $1 == k && n < max { printf "%s[\"%s\",%s,%s%s]", (n++ ? "," : ""), e($2), num($3), num($4),
                                 ($5 ~ /^[0-9]+$/ ? "," $5 : "") }' "$2"
 }
 
@@ -953,7 +1016,7 @@ while IFS="$TAB" read -r pid dir names; do
   GST=()
   if [ -n "$gd" ] && [ -n "$gtop" ]; then
     cut -f1 "$work/wcur" | cat "$work/listed" - | sort -u > "$work/gitfiles"
-    git_check "$gd" "$gpre" "$p" "$gtop" "$work/gitfiles"
+    git_check "$gd" "$gpre" "$p" "$gtop" "$work/gitfiles" "$([ "$p" = "$inner" ] || echo c)"
   fi
   # files a plugin keeps by itself: the ones sent and those watched
   cut -f1 "$work/wcur" | cat "$work/listed" - | sort -u > "$work/genfiles"

@@ -161,3 +161,17 @@ async def test_collector_clears_existing_alert_and_does_not_repeat_stop_recovery
         assert len(sent) == 1
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("whys,expect", [
+    (["memory"], "мало памяти до лимита"), (["frozen"], "приостановлен"), ([""], "журнал дампов"),
+    (["memory", ""], "журнал дампов"), (["memory", "memory"], "мало памяти до лимита")])
+def test_dump_skipped_for_container_memory_says_why(whys, expect):
+    # helper бэкапа 0.59 не запускает дамп в контейнере у лимита памяти или на паузе: это ошибка
+    # дампа с причиной, а не тихий успех и не "проверьте журнал"
+    rep = report(state="running", exit=0)
+    d0 = rep["backup"]["dumps"][0]
+    rep["backup"]["dumps"] = [dict(d0, container=f"db{i}", error_why=w) for i, w in enumerate(whys)]
+    rep["docker"]["containers"] = [dict(rep["docker"]["containers"][0], name=f"db{i}") for i in range(len(whys))]
+    broken, reason, _skipped, _free = collector.dump_issues(rep, NOW)
+    assert broken == [f"qdrant@db{i}" for i in range(len(whys))] and expect in reason, (broken, reason)

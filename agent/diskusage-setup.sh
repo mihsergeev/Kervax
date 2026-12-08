@@ -20,9 +20,12 @@
 # go through mktemp and are moved in already 0644; root removes the ones the agent did not take
 # within 10 minutes. A request that is a symlink or not a regular file is dropped unread, and only
 # its first 4 KB are read.
+# Since 0.8 a line of du is taken only with a number for its size: a directory named with a newline
+# and a text after it made a line of its own, the text went into the JSON as the size, and the
+# report of the node was broken by anyone who can make a directory on a filling filesystem.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: while disks have room it only reads df
 
 HELPER_DIR=/lib65/kervax
@@ -357,7 +360,7 @@ while IFS="$TAB" read -r mnt size used avail pct ipct iused itot; do
       rc=$?
       st=ok; [ "$rc" -eq 124 ] && st=partial
       { printf '%s\t%s\t%s\n' "$st" "$now" "${ino:-0}"
-        awk -F'\t' -v min="$min" -v root="$mnt" '$1 >= min && $2 != root' "$f.raw" \
+        awk -F'\t' -v min="$min" -v root="$mnt" '$1 ~ /^[0-9]+$/ && $1 + 0 >= min + 0 && $2 != root' "$f.raw" \
           | sort -t "$(printf '\t')" -k1,1nr | head -40
       } > "$f.tmp"
       mv -f "$f.tmp" "$f"
@@ -368,6 +371,8 @@ while IFS="$TAB" read -r mnt size used avail pct ipct iused itot; do
   st=$(printf '%s' "$hdr" | cut -f1); tts=$(printf '%s' "$hdr" | cut -f2); ino=$(printf '%s' "$hdr" | cut -f3)
   top=""
   while IFS="$TAB" read -r b p; do
+    # a directory name with a newline in it makes a line of its own: only a number goes in as one
+    case "$b" in ''|*[!0-9]*) continue ;; esac
     [ -n "$p" ] || continue
     top="$top${top:+,}{\"path\":\"$(esc "$p")\",\"bytes\":$b}"
   done <<EOF_TOP
@@ -385,7 +390,7 @@ EOF_TOP
       ist=ok; [ "$rc" -eq 124 ] && ist=partial
       [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ ! -s "$g.raw" ] && ist=failed
       { printf '%s\t%s\n' "$ist" "$now"
-        awk -F'\t' -v min="$imin" -v root="$mnt" '$1 >= min && $2 != root' "$g.raw" \
+        awk -F'\t' -v min="$imin" -v root="$mnt" '$1 ~ /^[0-9]+$/ && $1 + 0 >= min + 0 && $2 != root' "$g.raw" \
           | sort -t "$(printf '\t')" -k1,1nr | head -40
       } > "$g.tmp"
       mv -f "$g.tmp" "$g"
@@ -393,6 +398,7 @@ EOF_TOP
     fi
     ist=$(head -1 "$g" | cut -f1); its=$(head -1 "$g" | cut -f2)
     while IFS="$TAB" read -r n p; do
+      case "$n" in ''|*[!0-9]*) continue ;; esac
       [ -n "$p" ] || continue
       itop="$itop${itop:+,}{\"path\":\"$(esc "$p")\",\"files\":$n}"
     done <<EOF_ITOP

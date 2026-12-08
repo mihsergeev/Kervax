@@ -26,9 +26,14 @@
 #
 # 0.2: a container without mounts stopped the path lookup on bash 4.2 (CentOS 7): an empty
 # array is unbound there under set -u.
+# 0.3: the cat of VERSION and gitlab-psql went into the container by docker exec whatever was left
+# under its memory limit: a container at its limit or paused is not asked now (cg_of/dx_why, as the
+# collector helpers), its row says why ("dx"), and what runs there asks the OOM killer to take it first.
+# And: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
+# every run stopped at flock. It is root's own now, 0600.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
 # the panel wants this helper for a compose service named gitlab on an image of its own too
 # (setup_needed); with only the grep the playbook skipped such a node, and it stayed in kervax_outdated
 KERVAX_SETUP_WHEN="command -v docker >/dev/null 2>&1 && (docker ps -a 2>/dev/null | grep -qi -e gitlab-ce -e gitlab-ee || docker ps -aq --filter label=com.docker.compose.service=gitlab 2>/dev/null | grep -q .)"
@@ -58,10 +63,87 @@ AU_SCRIPT=${KERVAX_GITLAB_AU:-/lib65/scripts/gitlab-autoupgrade.sh}
 AU_DIR=${KERVAX_GITLAB_AU_DIR:-/lib65/gitlab-autoupgrade}
 CRON_FILES=${KERVAX_GITLAB_CRON:-"/etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /var/spool/cron/*"}
 
-exec 9>/run/kervax-gitlab.lock
+# root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
+umask 077; exec 9>/run/kervax-gitlab.lock; umask 022; chmod 0600 /run/kervax-gitlab.lock
 flock -n 9 || exit 0
 NOW=$(date +%s)
 
+# docker exec runs in the container's cgroup and counts against its memory limit: nothing is exec'd
+# into a container with too little left under it (a quarter of the limit, 8 to 64 MiB; under
+# memory.oom.group half of it, 16 to 64 MiB) or a frozen (paused) one, and what is exec'd runs under
+# the container's sh, which asks the OOM killer to take it first. cg_of and dx_why are the same as in
+# the collector helpers (queues, workers, webserver, dbstat).
+cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
+  local c d x m u n g
+  # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
+  # would add a line of its own
+  LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
+  awk -F: '$0 !~ /^[0-9]+:[^:]*:\// { bad = 1 }
+    seen[$1]++ { bad = 1 }
+    { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && ctl[a[i]]++) bad = 1 }
+    $1 == "0" && $2 == "" && v2++ { bad = 1 }
+    END { exit bad || !NR }' "/proc/$1/cgroup" 2>/dev/null || return 1
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    d=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+    case "$d" in /*) ;; *) return 1 ;; esac
+    d=${d%/}
+    [ -f "/sys/fs/cgroup$d/cgroup.procs" ] || return 1
+    x=$d
+    while :; do
+      [ "$(cat "/sys/fs/cgroup$x/cgroup.freeze" 2>/dev/null)" = 1 ] && return 3
+      m=$(cat "/sys/fs/cgroup$x/memory.max" 2>/dev/null); u=$(cat "/sys/fs/cgroup$x/memory.current" 2>/dev/null)
+      # page cache the kernel can drop is not in use: file pages but shmem/tmpfs (they stay), on a
+      # kernel without shmem in memory.stat inactive_file; no memory.stat - all of current is in use
+      case "$m:$u" in
+        *[!0-9:]*|:*|*:) ;;
+        *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
+             END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
+           case "$c" in ''|*[!0-9]*) c=0 ;; esac
+           # the room left must be a quarter of the limit, 8 MiB at least and 64 MiB at most: a flat
+           # 64 MiB never let anything into a container limited to 64-128 MiB. Where the OOM killer
+           # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
+           # child: half of the limit, 16 MiB at least
+           g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
+           n=$((m / (4 / g))); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           [ $((m - u + c)) -ge "$n" ] || return 2 ;;
+      esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    printf '%s\n' "/sys/fs/cgroup$d/cgroup.procs"
+  else
+    d=$(awk -F: '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == "freezer") { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+        "/proc/$1/cgroup" 2>/dev/null)
+    x=${d%/}
+    while [ -n "$d" ]; do
+      case "$(cat "/sys/fs/cgroup/freezer$x/freezer.state" 2>/dev/null)" in FROZEN|FREEZING) return 3 ;; esac
+      [ -n "$x" ] || break
+      x=${x%/*}
+    done
+    for c in devices pids; do
+      d=$(awk -F: -v c="$c" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { sub(/^[^:]*:[^:]*:/, ""); print; exit } }' \
+          "/proc/$1/cgroup" 2>/dev/null)
+      case "$d" in /*) ;; *) d="" ;; esac
+      if [ -n "$d" ] && [ -f "/sys/fs/cgroup/$c${d%/}/cgroup.procs" ]; then
+        printf '%s\n' "/sys/fs/cgroup/$c${d%/}/cgroup.procs"
+      elif [ "$c" = devices ]; then
+        return 1
+      fi
+    done
+  fi
+}
+dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
+  local p=${2:-} r=0
+  [ -n "$p" ] || p=$(docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  cg_of "$p" > /dev/null || r=$?
+  case $r in
+    2) echo memory ;;
+    3) echo frozen ;;
+    *) return 1 ;;
+  esac
+}
+DX_SH='{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"'
 write() { # $1 - the instances array
   mkdir -p "${OUT%/*}"
   printf '{"v":1,"ts":%s,"instances":[%s]}\n' "$NOW" "$1" > "$OUT.tmp.$$" && chmod 0644 "$OUT.tmp.$$" && mv -f "$OUT.tmp.$$" "$OUT"
@@ -187,8 +269,14 @@ while IFS= read -r info <&3; do
   plain "$conf" || conf=""
   run=0; [ "$state" = running ] && run=1
   ver=""; ed=""; url=""
+  # a container at its memory limit or paused: nothing is run in it, the row says why (dx)
+  dx=""
+  if [ $run = 1 ] && dx=$(dx_why "$cid"); then
+    echo "container $name: ${dx/memory/too little memory left under its memory limit}, docker exec skipped" >&2
+    run=0
+  else dx=""; fi
   if [ $run = 1 ]; then
-    ver=$(timeout 15 docker exec "$cid" cat /opt/gitlab/embedded/service/gitlab-rails/VERSION 2>/dev/null | tr -d '\r\n ')
+    ver=$(timeout 15 docker exec "$cid" sh -c "$DX_SH" sh cat /opt/gitlab/embedded/service/gitlab-rails/VERSION 2>/dev/null | tr -d '\r\n ')
   fi
   case "$ver" in *-ee) ed=ee ;; ?*) ed=ce ;; esac
   ver=${ver%-ee}; ver=${ver%-ce}
@@ -275,14 +363,14 @@ while IFS= read -r info <&3; do
   # batched background migrations: 0 paused, 1 active, 3 finished, 4 failed, 5 finalizing, 6 finalized
   bbm=""
   if [ $run = 1 ]; then
-    q=$(timeout 60 docker exec "$cid" gitlab-psql -d gitlabhq_production -tA -F'|' -c \
+    q=$(timeout 60 docker exec "$cid" sh -c "$DX_SH" sh gitlab-psql -d gitlabhq_production -tA -F'|' -c \
       "select status, count(*) from batched_background_migrations group by 1 order by 1" 2>/dev/null | tr -d '\r')
     if printf '%s\n' "$q" | grep -qE '^[0-9]+\|[0-9]+$'; then
       cnt=$(printf '%s\n' "$q" | awk -F'|' '/^[0-9]+\|[0-9]+$/ { t += $2; if ($1 == 4) f += $2; else if ($1 != 3 && $1 != 6) u += $2 }
         END { printf "\"total\":%d,\"failed\":%d,\"open\":%d", t, f, u }')
       lst=""
       if printf '%s' "$cnt" | grep -qvE '"failed":0,"open":0$'; then
-        lst=$(timeout 60 docker exec "$cid" gitlab-psql -d gitlabhq_production -tA -F'|' -c \
+        lst=$(timeout 60 docker exec "$cid" sh -c "$DX_SH" sh gitlab-psql -d gitlabhq_production -tA -F'|' -c \
           "select status, job_class_name, table_name, column_name from batched_background_migrations where status not in (3, 6) order by status desc, id limit 8" 2>/dev/null \
           | tr -d '\r' | while IFS='|' read -r st job tb col; do
               case "$st" in ''|*[!0-9]*) continue ;; esac
@@ -311,11 +399,11 @@ while IFS= read -r info <&3; do
         "$hist" "$(js "${agb:-yes}" 10)" "$(js "${askip:-artifacts,registry}" 80)" "$(js "${amaj:-no}" 10)" "$(num "${astale:-7}")")
     fi
   fi
-  row=$(printf '{"ct":%s,"state":%s,"image":%s,"dir":%s,"service":%s,"files":%s,"mode":%s,"from":%s,"dockerfile":%s,"version":%s,"edition":%s,"url":%s,"data":%s,"config":%s,"secrets":%d,"bdir":%s,"keep":%s%s%s%s%s,"sched":[%s]}' \
+  row=$(printf '{"ct":%s,"state":%s,"image":%s,"dir":%s,"service":%s,"files":%s,"mode":%s,"from":%s,"dockerfile":%s,"version":%s,"edition":%s,"url":%s,"data":%s,"config":%s,"secrets":%d,"bdir":%s,"keep":%s%s%s%s%s%s,"sched":[%s]}' \
     "$(js "$name" 120)" "$(js "$state" 20)" "$(js "$image" 200)" "$(js "$dir" 200)" "$(js "$svc" 80)" "$(js "$files" 300)" \
     "$(js "$mode" 10)" "$(js "$from" 120)" "$(js "$dfile" 200)" "$(js "$ver" 20)" "$(js "$ed" 4)" "$(js "$url" 200)" \
     "$(js "$data" 200)" "$(js "$conf" 200)" "$sec" "$(js "$bdir" 200)" "$(num "$keep")" \
-    "${bk:+,\"bk\":$bk}" "$cfgj" "$bbm" "$au" "$sch")
+    "${bk:+,\"bk\":$bk}" "$cfgj" "$bbm" "$au" "${dx:+,\"dx\":\"$dx\"}" "$sch")
   ROWS="$ROWS${ROWS:+,}$row"
 done 3<<< "$GL"
 write "$ROWS"

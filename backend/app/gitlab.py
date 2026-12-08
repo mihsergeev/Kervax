@@ -77,6 +77,10 @@ _last_look: datetime | None = None
 
 # ---- блок helper'а ----
 
+# почему helper не спрашивал контейнер (gitlab-setup 0.3, поле dx): docker exec в контейнер у лимита
+# памяти мог вызвать OOM самого GitLab, в приостановленном - повиснуть
+DX_WHY = ("memory", "frozen")
+
 def block(rep: dict) -> dict | None:
     b = ((rep or {}).get("extras") or {}).get("gitlab")
     if not isinstance(b, dict) or b.get("v") != 1:
@@ -90,6 +94,11 @@ def block(rep: dict) -> dict | None:
 
 def instances(rep: dict) -> list[dict]:
     return [x for x in (block(rep) or {}).get("instances") or [] if isinstance(x, dict)]
+
+
+def unasked(rep: dict) -> list[str]:
+    """Инстансы, которые helper в этот раз не спрашивал (dx: контейнер у лимита памяти или на паузе)"""
+    return [key(x) for x in instances(rep) if str(x.get("dx") or "") in DX_WHY]
 
 
 def host(x: dict) -> str:
@@ -549,7 +558,7 @@ def backup_notes(x: dict, rep: dict, now: datetime) -> list[dict]:
 
 
 _INST = ("ct", "state", "image", "dir", "service", "files", "mode", "from", "dockerfile", "version", "edition",
-         "url", "data", "config", "bdir")
+         "url", "data", "config", "bdir", "dx")
 
 
 def view(s: Server, now: datetime) -> dict | None:

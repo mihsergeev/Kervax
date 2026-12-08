@@ -45,6 +45,20 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
+# 0.38: the room a container must have left under its memory limit before anything runs in it was a flat
+# 64 MiB: a container limited to 64-128 MiB (a socket proxy, nginx, redis) was never asked. It is a
+# quarter of the limit now, 8 MiB at least and 64 MiB at most, on every level; where the OOM killer takes
+# the whole cgroup (memory.oom.group, pods) half of it, 16 MiB at least.
+# nginx -T, cat of a certificate, the type of a log and the config test went in by docker exec with the
+# oom_score_adj of the container; they run under the container's sh now, which asks the OOM killer to
+# take them first (dxe; an image without sh gets the command as is: whether it has sh is asked
+# once per container and run by docker exec sh -c :, and the command itself runs exactly once.
+# Reading docker's message about a missing sh did not work: docker puts it on stdout, and the bare
+# command never ran. The config test of an image without sh gives its verdict as before).
+# web-rate rebuilt the log map as a background child of its own oneshot unit, systemd stopped it half way when the unit ended, and empty
+# web-logs.tsv.tmp.PID files piled up: the rebuild is a unit of its own now (systemctl start --no-block),
+# a stopped run removes its scratch files and older leftovers go after an hour. The awk of the log map
+# no longer has \" in a regexp, gawk warned about it on every run.
 # 0.37: a container skipped for its memory or freeze (0.36) left the log map, and the counter of
 # its nginx fell silent; its rows of the last map stay now.
 # 0.36: page cache counted as used: a container with a big cache but little else under its limit was
@@ -71,7 +85,7 @@ set -euo pipefail
 #       the process' own root now, by kervax-web-rootio.py: one component at a time with
 #       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
 #       the files of a server on the host itself are read
-KERVAX_SETUP_VERSION=0.37  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.38  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -276,6 +290,16 @@ set -u
 exec {NSX_ERR}>&2
 OUT=/var/lib/kervax/web-sites.json
 TMP="$OUT.tmp.$$"
+LOGTMP="/var/lib/kervax/web-logs.tsv.tmp.$$"
+# which containers have sh (dxe), root's own mktemp file
+DXSH=$(mktemp 2>/dev/null) || DXSH=""
+# a run stopped half way (the unit's stop, a SIGTERM) left its empty .tmp.PID files behind, one more
+# every time: they go on any exit now, and those of older runs after an hour
+trap 'rm -f "$TMP" "$LOGTMP" ${DXSH:+"$DXSH"} /var/lib/kervax/report.d/web-config.json.tmp.$$ /var/lib/kervax/report.d/web-certs.json.tmp.$$ /var/lib/kervax/report.d/web-realip.json.tmp.$$' EXIT
+trap 'exit 143' TERM INT HUP
+find /var/lib/kervax /var/lib/kervax/report.d -maxdepth 1 -type f \
+  \( -name 'web-sites.json.tmp.*' -o -name 'web-logs.tsv.tmp.*' -o -name 'web-config.json.tmp.*' \
+     -o -name 'web-certs.json.tmp.*' -o -name 'web-realip.json.tmp.*' \) -mmin +60 -delete 2>/dev/null
 
 # server_name from nginx -T: drop _/localhost/garbage and reduce regexes to a readable form.
 # IMPORTANT: quotes are stripped BEFORE the checks — regexes are often written exactly like
@@ -311,7 +335,7 @@ collect_nginx() {
     # nginx containers (root dumps them via docker exec directly, bypassing the agent proxy)
     docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null \
       | awk '/nginx/{print $1}' | sort -u | while read -r c; do
-        [ -n "$c" ] && dx_ok "$c" && docker exec "$c" nginx -T 2>/dev/null | extract_nginx
+        [ -n "$c" ] && dx_ok "$c" && dxe 0 "$c" nginx -T 2>/dev/null | extract_nginx
       done
   fi
 }
@@ -391,7 +415,8 @@ extract_logs() {
       return (f ~ /\$(host|http_host|server_name)([^A-Za-z0-9_]|$)/ || f ~ /\$\{(host|http_host|server_name)\}/) ? f : ""
     }
     function xfflast(f) { sub(/[ \t]+$/, "", f)
-      return (f ~ /\$http_x_forwarded_for\"?$/ || f ~ /\$\{http_x_forwarded_for\}\"?$/) ? 1 : 0 }
+      # ["] and not \": gawk warns about an unknown regexp escape on every run (the journal of web-sites)
+      return (f ~ /\$http_x_forwarded_for["]?$/ || f ~ /\$\{http_x_forwarded_for\}["]?$/) ? 1 : 0 }
     # лог печатаем и без доменов: общий access.log ловит всё, что не разложено по
     # виртуальным хостам, и его поток тоже надо видеть
     function flush() { if (slog!="") print slog "\t" names "\t\t" hostfmt(fmtdef[sfmt]) "\t" selog "\t" xfflast(fmtdef[sfmt]) }
@@ -505,7 +530,7 @@ container_logs() {
   label=$(docker inspect --format '{{index .Config.Labels "coolify.resourceName"}}' "$c" 2>/dev/null)
   case "$label" in ""|"<no value>") label=$cname ;; esac
   T=$(printf '\t')
-  docker exec "$c" nginx -T 2>/dev/null | extract_logs | while IFS= read -r line; do
+  dxe 0 "$c" nginx -T 2>/dev/null | extract_logs | while IFS= read -r line; do
     # колонки разбираем руками: read с IFS=таб склеивает пустые поля, и формат вставал бы
     # на место пустых доменов
     # (0.26: extract_logs печатает пятую колонку - error-лог; у контейнера она не нужна, его
@@ -516,7 +541,7 @@ container_logs() {
     # Обычный файл - берём его путь, иначе это поток: в образе nginx access.log ведёт в
     # /dev/stdout, а оттуда в pipe, и readlink -f отвечает то /dev/..., то /proc/...,
     # то «/pipe:[816111754]» (busybox во фронте панели). Спрашиваем тип, а не путь.
-    real=$(docker exec "$c" sh -c 'if [ -f "$1" ] && [ ! -c "$1" ]; then readlink -f "$1"; else echo STREAM; fi' _ "$lg" 2>/dev/null)
+    real=$(dxe 0 "$c" sh -c 'if [ -f "$1" ] && [ ! -c "$1" ]; then readlink -f "$1"; else echo STREAM; fi' _ "$lg" 2>/dev/null)
     [ -n "$real" ] || real="$lg"
     case "$real" in
       STREAM|/dev/*|/proc/*|*pipe:*|*socket:*)
@@ -567,13 +592,14 @@ HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# too little left under a memory.max of its cgroup or any above it (cg_of: a quarter of that limit,
+# 8 to 64 MiB; half of it, 16 to 64 MiB, under memory.oom.group), page cache the kernel
 # can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
 cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
-  local c d x m u
+  local c d x m u n g
   # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
   # would add a line of its own
   LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
@@ -598,7 +624,13 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
         *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
              END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
            case "$c" in ''|*[!0-9]*) c=0 ;; esac
-           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+           # the room left must be a quarter of the limit, 8 MiB at least and 64 MiB at most: a flat
+           # 64 MiB never let anything into a container limited to 64-128 MiB. Where the OOM killer
+           # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
+           # child: half of the limit, 16 MiB at least
+           g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
+           n=$((m / (4 / g))); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           [ $((m - u + c)) -ge "$n" ] || return 2 ;;
       esac
       [ -n "$x" ] || break
       x=${x%/*}
@@ -634,7 +666,7 @@ nsx() { # pid seconds "nsenter options" command... -> the command in those names
       [ "$r" != 0 ] || [ -n "$l" ] || r=1
       case "$r" in
         0) mapfile -t f <<< "$l" ;;
-        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        2) echo "pid $p: too little memory left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 122 ;;
         3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 123 ;;
@@ -648,7 +680,7 @@ while [ "$1" != -- ]; do echo $$ > "$1" || exit 125; shift; done; shift; exec "$
     sh ${f[@]+"${f[@]}"} -- nsenter -t "$p" $o -- "$@"
 }
 # docker exec runs in the container's cgroup too, so the same limits as for nsx: nothing is exec'd
-# into a container with less than 64 MiB left under its memory limit or a frozen one. A cgroup
+# into a container with too little memory left under its limit (cg_of) or a frozen one. A cgroup
 # cg_of cannot join is no reason here: docker exec confines the command itself
 dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there is to be skipped
   local p=${2:-} r=0
@@ -661,10 +693,49 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
     *) return 1 ;;
   esac
 }
+# docker exec keeps the container's own oom_score_adj, and the command counts against the memory
+# limit of the container (cgroup v1 and v2 alike): with nothing to spare it, the OOM killer could
+# take the database or nginx instead of it. The command runs under the container's sh, which asks
+# to be taken first; a read-only /proc only loses that. Whether the image has sh at all is asked
+# once per container and run (sh -c :, the answer kept in DXSH): an image without it (126/127 -
+# docker could not start sh) gets the command as is. Either way the command runs exactly once.
+# The message about a missing sh is not read: docker puts it on stdout, podman on stderr, and its
+# wording differs between runtimes and versions. A container that did not answer (stopped,
+# no answer in time) gets nothing: docker's error goes to stderr and its exit is returned.
+# seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
+dxe() { # seconds [options] container command...
+  local t=$1 o=() s e r=0
+  shift
+  while :; do
+    case "$1" in
+      -u|-w|-e) o+=("$1" "$2"); shift 2 ;;
+      -i) o+=("$1"); shift ;;
+      *) break ;;
+    esac
+  done
+  s=$(awk -F'\t' -v c="$1" '$1 == c { print $2; exit }' "${DXSH:-/dev/null}" 2>/dev/null)
+  if [ -z "$s" ]; then
+    # the question has its own time limit even when the command has none, and never reads stdin
+    e=$(timeout "$([ "$t" -gt 0 ] && [ "$t" -le 30 ] && echo "$t" || echo 30)" docker exec "$1" sh -c : < /dev/null 2>&1) || r=$?
+    case $r in
+      0) s="sh" ;;
+      126|127) s=bare ;;
+      *) [ -z "$e" ] || printf '%s\n' "$e" >&2
+         return "$r" ;;
+    esac
+    [ -z "${DXSH:-}" ] || printf '%s\t%s\n' "$1" "$s" >> "$DXSH"
+  fi
+  if [ "$s" = sh ]; then
+    # shellcheck disable=SC2016
+    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}"
+  else
+    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@"
+  fi
+}
 dx_ok() { # container [its pid] -> status 1 and a line in the journal when docker exec is skipped
   local w
   w=$(dx_why "$@") || return 0
-  echo "container $1: ${w/memory/less than 64 MiB left under its memory limit}, docker exec skipped" >&"${NSX_ERR:-2}"
+  echo "container $1: ${w/memory/too little memory left under its memory limit}, docker exec skipped" >&"${NSX_ERR:-2}"
   return 1
 }
 root_cat() { # pid path-or-pattern...
@@ -761,7 +832,6 @@ caddy_sources() {
   done | awk -F'\t' '!seen[$1]++'
 }
 
-LOGTMP="/var/lib/kervax/web-logs.tsv.tmp.$$"
 collect_logs | merge_logs | sort > "$LOGTMP" 2>/dev/null || : > "$LOGTMP"
 # Caddy - только если nginx на ноде не нашелся. Обычно Caddy стоит перед nginx (так у
 # самой панели: caddy-docker-proxy -> фронт на nginx), и один запрос считался бы дважды.
@@ -781,7 +851,7 @@ cfg_run() { # server where command...
   shift 2
   # the environment and the working directory of the server under test (cfg_test), only for it
   out=$([ "${#CFG_ENVS[@]}" -eq 0 ] || export "${CFG_ENVS[@]}"; [ -z "$CFG_CWD" ] || cd "$CFG_CWD" 2>/dev/null
-        timeout 30 "$@" 2>&1); rc=$?
+        if [ "$1" = dxe ]; then "$@"; else timeout 30 "$@"; fi 2>&1); rc=$?  # dxe has its own timeout
   [ "$rc" -eq 124 ] && return 0  # the test did not finish in time: no verdict
   [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qiE "$CFG_NA" && return 0
   err=""
@@ -919,7 +989,7 @@ cfg_test() {
     CFG_CWD=$(readlink "/proc/$CFG_PID/cwd" 2>/dev/null) || CFG_CWD=""
     cfg_run "$srv" host "${CFG_CMD[@]}"
   else
-    cfg_run "$srv" "$c" docker exec ${CFG_EARGS[@]+"${CFG_EARGS[@]}"} "$c" "${CFG_CMD[@]}"
+    cfg_run "$srv" "$c" dxe 30 ${CFG_EARGS[@]+"${CFG_EARGS[@]}"} "$c" "${CFG_CMD[@]}"
   fi
   CFG_ENVS=() CFG_EARGS=() CFG_CWD=""
 }
@@ -978,8 +1048,8 @@ collect_certs() {
     [ -n "$c" ] || continue
     dx_ok "$c" || continue
     while IFS= read -r f; do
-      docker exec "$c" cat "$f" 2>/dev/null | cert_add "$c" "$f"
-    done < <(docker exec "$c" nginx -T 2>/dev/null | cert_paths)
+      dxe 0 "$c" cat "$f" 2>/dev/null | cert_add "$c" "$f"
+    done < <(dxe 0 "$c" nginx -T 2>/dev/null | cert_paths)
   done < <(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk '/nginx/{print $1}' | sort -u)
 }
 # who renews Let's Encrypt certificates: the certbot timer, a cron line, or nobody.
@@ -1097,7 +1167,7 @@ collect_realip_nginx() {
   nginx_container_ids | while read -r id pid; do
     if command -v docker >/dev/null 2>&1 && name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null); then
       dx_ok "$id" "$pid" || continue
-      docker exec "$id" nginx -T 2>/dev/null | extract_realip | realip_item nginx "${name#/}"
+      dxe 0 "$id" nginx -T 2>/dev/null | extract_realip | realip_item nginx "${name#/}"
     elif [ -d "/proc/$pid/root/etc/nginx" ]; then
       root_cat "$pid" /etc/nginx/nginx.conf '/etc/nginx/conf.d/*.conf' '/etc/nginx/sites-enabled/*' \
         | extract_realip | realip_item nginx "pod $(pod_of "$id")"
@@ -1232,6 +1302,9 @@ MAP=/var/lib/kervax/web-logs.tsv
 STATE=/var/lib/kervax/web-rate.state
 TMP="$OUT.tmp.$$"
 NEW="$STATE.tmp.$$"
+# stopped half way (a SIGTERM), the run leaves none of its scratch files behind
+trap 'rm -f "$TMP" "$NEW"; [ -z "${ETMP:-}" ] || rm -rf "$ETMP"' EXIT
+trap 'exit 143' TERM INT HUP
 CAP=$((64 * 1024 * 1024))     # больше за раз не вычитываем
 SAMPLE=$((8 * 1024 * 1024))   # на таком куске оцениваем среднюю длину строки
 TAB=$(printf '\t')
@@ -1584,13 +1657,14 @@ HOSTMNT=$(readlink /proc/1/ns/mnt 2>/dev/null) || HOSTMNT=""
 # there) and its pids limit. nsx moves the child into the cgroup of the process first (cgroup v2: its
 # one cgroup; v1: devices, and pids where it is mounted, never memory) and runs nothing when it
 # cannot: 125, and a line in the journal. Nor when it may cost the container its memory: on v2 with
-# less than 64 MiB left under a memory.max of its cgroup or any above it, page cache the kernel
+# too little left under a memory.max of its cgroup or any above it (cg_of: a quarter of that limit,
+# 8 to 64 MiB; half of it, 16 to 64 MiB, under memory.oom.group), page cache the kernel
 # can drop counted as free (122; the child counts
 # against that limit, and with memory.oom.group the whole container would be killed for it), and the
 # child asks the OOM killer to take it first (oom_score_adj 1000). Nor in a frozen (paused) cgroup:
 # 123 at once instead of the timeout. timeout stays in the helper's own cgroup.
 cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none, 2 - memory, 3 - frozen
-  local c d x m u
+  local c d x m u n g
   # one line per hierarchy, one 0:: line, no control characters: a cgroup name with a newline in it
   # would add a line of its own
   LC_ALL=C grep -q '[[:cntrl:]]' "/proc/$1/cgroup" 2>/dev/null && return 1
@@ -1615,7 +1689,13 @@ cg_of() { # pid -> the cgroup.procs files of its cgroups, one per line; 1 - none
         *) c=$(awk '$1 == "file" { f = $2 } $1 == "shmem" { s = $2; h = 1 } $1 == "inactive_file" { i = $2 }
              END { r = h ? f - s : i; printf "%.0f\n", (r > 0 ? r : 0) }' "/sys/fs/cgroup$x/memory.stat" 2>/dev/null)
            case "$c" in ''|*[!0-9]*) c=0 ;; esac
-           [ $((m - u + c)) -ge 67108864 ] || return 2 ;;
+           # the room left must be a quarter of the limit, 8 MiB at least and 64 MiB at most: a flat
+           # 64 MiB never let anything into a container limited to 64-128 MiB. Where the OOM killer
+           # takes the whole cgroup (memory.oom.group, pods) the stake is the container, not the
+           # child: half of the limit, 16 MiB at least
+           g=1; [ "$(cat "/sys/fs/cgroup$x/memory.oom.group" 2>/dev/null)" = 1 ] && g=2
+           n=$((m / (4 / g))); [ "$n" -ge $((8388608 * g)) ] || n=$((8388608 * g)); [ "$n" -le 67108864 ] || n=67108864
+           [ $((m - u + c)) -ge "$n" ] || return 2 ;;
       esac
       [ -n "$x" ] || break
       x=${x%/*}
@@ -1651,7 +1731,7 @@ nsx() { # pid seconds "nsenter options" command... -> the command in those names
       [ "$r" != 0 ] || [ -n "$l" ] || r=1
       case "$r" in
         0) mapfile -t f <<< "$l" ;;
-        2) echo "pid $p: less than 64 MiB left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
+        2) echo "pid $p: too little memory left under the memory limit of its cgroup, nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 122 ;;
         3) echo "pid $p: its cgroup is frozen (paused), nothing run in its namespaces" >&"${NSX_ERR:-2}"
            return 123 ;;
@@ -1939,7 +2019,9 @@ chmod 0600 "$STATE"
 # контейнеров сборка занимает минуту, а пропавший навсегда лог иначе дёргал бы её каждый раз.
 if [ "$MISSING" -gt 0 ] && [ -x /lib65/kervax/kervax-web-sites ] \
    && [ -z "$(find "$MAP" -mmin -5 2>/dev/null)" ]; then
-  (/lib65/kervax/kervax-web-sites >/dev/null 2>&1 &)
+  # its own unit, not a child of this one: systemd stops whatever is left in the cgroup of a
+  # oneshot when it ends, and the rebuild died half way, its .tmp.PID files left behind (0.38)
+  systemctl start --no-block kervax-web-sites.service >/dev/null 2>&1 || true
 fi
 # Ни одного посчитанного лога - блок не пишем вовсе (и убираем старый). Пустой блок
 # означал бы "запросов ноль", хотя правда в другом: логи уехали в stdout контейнера

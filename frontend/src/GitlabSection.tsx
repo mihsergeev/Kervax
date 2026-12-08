@@ -98,6 +98,9 @@ function GitlabRow({ server, x, onChanged }: { server: Server; x: GitlabInst; on
           {x.edition && <span className="type-chip">{x.edition.toUpperCase()}</span>}{' '}
           <span className="mono">{x.version || t('версия неизвестна')}</span>
           {x.state !== 'running' && <span className="q-stuck small"> · {t('контейнер {s}', { s: x.state })}</span>}
+          {x.dx && <span className="q-stuck small"> · {x.dx === 'frozen'
+            ? t('контейнер приостановлен - не опрашивался, версия и миграции в этот раз неизвестны')
+            : t('у контейнера слишком мало памяти до лимита - не опрашивался, чтобы его не убил OOM; версия и миграции в этот раз неизвестны')}</span>}
         </div>
         {st && (
           <div className="docker-c-img small">

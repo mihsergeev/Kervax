@@ -80,7 +80,7 @@ from app.disk_forecast import disk_inventory
 from app.collector import (
     _OFFLINE_ALERT_EXTRA, _backup_problem_repos, alert_since, awaiting_after_pause, backup_cadence, backup_rotation_items, backup_unmonitored,
     bsrv_extra, bsrv_restic_old, clock_skew_window, cron_job_issues, disk_analyze_ok, prune_problems, repo_reason, docker_since,
-    archived_repo, backup_run_start, dump_local_stale, needed_pod_names, panel_server_names, pod_uid_names, server_backup_names,
+    DUMP_ERROR_WHY, archived_repo, backup_run_start, dump_local_stale, needed_pod_names, panel_server_names, pod_uid_names, server_backup_names,
     disk_health_block, send_alerts_soon, send_autofix_note, server_problems, web_5xx_total, web_breakdown,
     web_error_window, web_label_key, web_log_label, web_rate_total, panel_started_at, backup_busy, seen_online,
 )
@@ -1458,10 +1458,12 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
             seen_ts = (server.last_seen.replace(tzinfo=server.last_seen.tzinfo or timezone.utc).timestamp()
                        if server.last_seen else datetime.now(timezone.utc).timestamp())
             if dump and dump.get("error_ts"):
+                why = DUMP_ERROR_WHY.get(dump.get("error_why") or "")
                 out.append(BackupAudit(
                     kind="db", subject=eng, gap=False, instance=inst,
-                    detail=f"{where_txt} — последний запуск дампа завершился ошибкой; проверьте доступ к базе, инструменты и журнал дампов",
-                    note="последний запуск дампа завершился ошибкой; проверьте доступ, инструменты и журнал дампов",
+                    detail=f"{where_txt} — {why}" if why else f"{where_txt} — последний запуск дампа завершился ошибкой; "
+                    "проверьте доступ к базе, инструменты и журнал дампов",
+                    note=why or "последний запуск дампа завершился ошибкой; проверьте доступ, инструменты и журнал дампов",
                     dump_engine=code, can_dump=True, container=inst, pods=inst_pods[:4],
                 ))
                 continue

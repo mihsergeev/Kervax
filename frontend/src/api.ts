@@ -3109,6 +3109,7 @@ export type GitlabInst = {
   mode: string // image | build
   from: string
   dockerfile: string
+  dx?: string
   version: string
   edition: string
   url: string
