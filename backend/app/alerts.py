@@ -590,7 +590,7 @@ class _Link:
             else:
                 self._stack = self._stack or AsyncExitStack()
                 transport = net_guard.MonitorTransport(verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect,
-                                                       dns_timeout=TG_TIMEOUT.connect)
+                                                       dns_timeout=TG_TIMEOUT.connect, failover_on_timeout=True)
                 self.hook_http = await self._stack.enter_async_context(
                     httpx.AsyncClient(timeout=TG_TIMEOUT, transport=transport, trust_env=False))
         return self.hook_http
