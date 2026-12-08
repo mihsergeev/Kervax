@@ -31,6 +31,7 @@ _METADATA_NAMES = {"metadata.google.internal", "metadata", "instance-data", "ins
 FORBIDDEN_TEXT = "адрес закрыт для проверок из панели (метаданные облака, link-local)"
 INTERNAL_TEXT = "редирект во внутреннюю сеть не выполняется"
 ADMIN_ONLY_TEXT = "Проверку внутреннего адреса (localhost, частные сети, имя без точки) задает только администратор"
+DNS_FAILED_TEXT = "DNS lookup failed"
 
 _RANK = {PUBLIC: 0, INTERNAL: 1, FORBIDDEN: 2}
 
@@ -240,7 +241,7 @@ class MonitorTransport(httpx.AsyncBaseTransport):
 
     def __init__(
         self, verify: bool, allow_internal: bool, timeout: float,
-        address: str | None = None,
+        address: str | None = None, dns_timeout: float | None = None,
     ):
         # The pool sees numeric origins. Don't reuse TLS connections for another hostname.
         self.transport = httpx.AsyncHTTPTransport(
@@ -251,6 +252,7 @@ class MonitorTransport(httpx.AsyncBaseTransport):
         self.first: str | None = None
         self.first_origin: tuple[str, str, int | None] | None = None
         self.address = address
+        self.dns_timeout = min(2.0, timeout) if dns_timeout is None else dns_timeout
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
@@ -264,7 +266,7 @@ class MonitorTransport(httpx.AsyncBaseTransport):
                 cls = address_cls
             addresses = [self.address]
         else:
-            cls, addresses = await classified_addresses(host, min(2.0, self.timeout))
+            cls, addresses = await classified_addresses(host, self.dns_timeout)
         if self.first is None:
             self.first = cls
         if cls == FORBIDDEN:
@@ -273,17 +275,30 @@ class MonitorTransport(httpx.AsyncBaseTransport):
             message = INTERNAL_TEXT if self.allow_internal else ADMIN_ONLY_TEXT
             raise httpx.ConnectError(message, request=request)
         if not addresses:
-            raise httpx.ConnectError("DNS lookup failed", request=request)
+            raise httpx.ConnectError(DNS_FAILED_TEXT, request=request)
         extensions = dict(request.extensions)
         extensions["sni_hostname"] = request.url.raw_host.decode("ascii").strip("[]")
+        # Адреса перебираются по очереди, как при подключении по имени: отказ или таймаут
+        # соединения (AAAA есть, а IPv6 до хоста не доходит) - следующий адрес. На все попытки
+        # не больше двух таймаутов соединения, чтобы пачка мертвых адресов не держала запрос.
+        timeouts = dict(extensions.get("timeout") or {})
+        connect = timeouts.get("connect")
+        loop = asyncio.get_running_loop()
+        deadline = None if connect is None else loop.time() + 2 * connect
+        last_error: Exception | None = None
         for address in addresses:
+            if deadline is not None:
+                left = deadline - loop.time()
+                if left <= 0 and last_error is not None:
+                    break
+                extensions["timeout"] = {**timeouts, "connect": max(min(connect, left), 0.1)}
             pinned = httpx.Request(
                 request.method, request.url.copy_with(host=address), headers=request.headers,
                 stream=request.stream, extensions=extensions,
             )
             try:
                 return await self.transport.handle_async_request(pinned)
-            except httpx.ConnectError as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 last_error = exc
         raise last_error
 

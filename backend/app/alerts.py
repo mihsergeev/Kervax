@@ -550,6 +550,14 @@ def webhook_text(text: str, parse_mode: str | None = None) -> str:
 # иначе имя, сменившее ответ DNS после сохранения, увело бы POST с текстом алерта к метаданным.
 # Редиректы вебхук не выполняет (follow_redirects у httpx выключен по умолчанию)
 HOOK_FORBIDDEN_TEXT = "адрес закрыт (метаданные облака, link-local)"
+# имя вебхука посреди пачки сменило внешний адрес на внутренний (net_guard.INTERNAL_TEXT)
+HOOK_INTERNAL_TEXT = "имя вебхука стало указывать на внутренний адрес, отправка остановлена"
+HOOK_DNS_TEXT = "имя вебхука не находится в DNS"
+_HOOK_TRANSPORT_TEXT = {
+    net_guard.FORBIDDEN_TEXT: HOOK_FORBIDDEN_TEXT,
+    net_guard.INTERNAL_TEXT: HOOK_INTERNAL_TEXT,
+    net_guard.DNS_FAILED_TEXT: HOOK_DNS_TEXT,
+}
 
 
 class _Link:
@@ -581,7 +589,8 @@ class _Link:
                 self.hook_http = await self.client()
             else:
                 self._stack = self._stack or AsyncExitStack()
-                transport = net_guard.MonitorTransport(verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect)
+                transport = net_guard.MonitorTransport(verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect,
+                                                       dns_timeout=TG_TIMEOUT.connect)
                 self.hook_http = await self._stack.enter_async_context(
                     httpx.AsyncClient(timeout=TG_TIMEOUT, transport=transport, trust_env=False))
         return self.hook_http
@@ -614,7 +623,7 @@ class _Link:
                 text = notification_text.brief(text, (parse_mode or '').upper() == 'HTML')
                 http = await self.hook_client(url)
                 if (self.hook_proxied
-                        and await net_guard.host_class(urlsplit(url).hostname or "", 2.0) == net_guard.FORBIDDEN):
+                        and await net_guard.host_class(urlsplit(url).hostname or "", TG_TIMEOUT.connect) == net_guard.FORBIDDEN):
                     raise httpx.ConnectError(net_guard.FORBIDDEN_TEXT)
                 r = await http.post(url, json={"text": webhook_text(text, parse_mode)})
                 code = _status(r)
@@ -626,8 +635,7 @@ class _Link:
                     self.hook_err = ""
                 return ""
             except httpx.TransportError as exc:
-                closed = str(exc) == net_guard.FORBIDDEN_TEXT
-                self.hook_down = err = HOOK_FORBIDDEN_TEXT if closed else f"не отвечает ({type(exc).__name__})"
+                self.hook_down = err = _HOOK_TRANSPORT_TEXT.get(str(exc), f"не отвечает ({type(exc).__name__})")
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:300]
         self.hook_err = err
