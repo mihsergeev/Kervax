@@ -7966,7 +7966,7 @@ def _server_conditions(s: Server, now: datetime,
     if gp is not None and not gp and gitlab_mod.feed() is None and gl_prev:
         gp = None
     if gp is not None and gl_prev:
-        gp = gitlab_mod.hold_unasked(rep, gp, state.get("gitlab_sig"), gl_prev)
+        gp = gitlab_mod.hold_unasked(s, rep, gp, state.get("gitlab_sig"), now)
     if gp is not None:
         out["gitlab"] =(max((x["level"] for x in gp), default=0),
                          {"detail": "\n".join(x["text"] for x in gp[:3])

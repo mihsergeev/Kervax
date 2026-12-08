@@ -104,19 +104,23 @@ def unasked(rep: dict) -> list[str]:
 _DX_TEXT = {"memory": "контейнер у лимита памяти", "frozen": "контейнер на паузе"}
 
 
-def hold_unasked(rep: dict, items: list[dict], told: list | None, level: int) -> list[dict]:
-    """Открытый алерт: неопрошенный инстанс (dx), о котором алерт уже говорил, остается в нем как был, с
-    уровнем алерта - его версия и миграции в этот раз неизвестны, ни отбоя, ни нового по нему. Остальные
-    инстансы ноды судятся как обычно: заморозка была общей на сервер, и пока один GitLab стоял у лимита,
-    изменения и отбой второго не приходили. Новый неопрошенный (о нем не говорили) алерта не поднимает"""
-    said = {str(k) for k in told or []}
-    held = {key(x): x for x in instances(rep) if str(x.get("dx") or "") in DX_WHY and key(x) in said}
+def hold_unasked(s: Server, rep: dict, items: list[dict], told: list | None, now: datetime) -> list[dict]:
+    """Открытый алерт: неопрошенный инстанс (dx), о котором алерт уже говорил, остается в нем - его версия
+    и миграции в этот раз неизвестны, ни отбоя, ни нового по нему. Остальные инстансы ноды судятся как
+    обычно: заморозка была общей на сервер, и пока один GitLab стоял у лимита, изменения и отбой второго не
+    приходили. Новый неопрошенный (о нем не говорили) алерта не поднимает, заглушенный - не держит.
+    Уровень - свой: "сломан" (2) helper видит по файлам автообновления на хосте и без опроса контейнера,
+    остальные поводы - уровня 1. Уровень всего алерта сделал бы его критическим из-за "не опрошен" и
+    после того, как критичное у соседа починили"""
+    said, muted = {str(k) for k in told or []}, _muted(s, now)
+    held = {key(x): x for x in instances(rep)
+            if str(x.get("dx") or "") in DX_WHY and key(x) in said and key(x) not in muted}
     if not held:
         return items
     out = [x for x in items if x["key"] not in held]
     for k, x in held.items():
         w = f"в этот раз не опрошен ({_DX_TEXT.get(str(x.get('dx')), 'контейнер не опрошен')}), алерт по нему держится"
-        out.append({"key": k, "label": label(x), "level": max(int(level), 1), "why": w,
+        out.append({"key": k, "label": label(x), "level": 2 if _au_broken(x) else 1, "why": w,
                     "text": f"GitLab {label(x)}: {w}", "causes": [], "held": True, "version": "", "lp": "",
                     "patch_days": None, "stop": "", "target": "", "blocked": "", "bbm_jobs": [], "bbm": 0})
     out.sort(key=lambda x: (-x["level"], x["key"]))

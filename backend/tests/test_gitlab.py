@@ -458,3 +458,72 @@ async def test_unasked_container_freezes_only_its_own_part_of_the_alert(tmp_path
     await tick(9, main(), code())                                # спросили снова - в порядке
     assert len(sent) == 5 and "снова в порядке" in sent[4]
     await engine.dispose()
+
+
+async def test_unasked_container_keeps_its_own_level_and_its_mute(tmp_path, monkeypatch):
+    """Удержанный неопрошенный инстанс держит алерт своим уровнем, а не уровнем всего алерта: починили
+    критичное у соседа - алерт не остается критическим из-за "не опрошен". Заглушенный инстанс алерт не держит"""
+    import json
+
+    from sqlalchemy import select
+
+    from app import settings_store
+    from app.config import Settings
+    from app.db import Base, create_engine_and_factory
+
+    monkeypatch.setattr(gl, "PATCH_DAYS", 7)
+    monkeypatch.setattr(gl, "STOP_DAYS", 14)
+    engine, fac = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 's.db').as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with fac() as s:
+        s.add(Server(name="web-a", token_hash="x", enabled=True, backup_not_required=True, last_seen=NOW,
+                     cpu_alert_percent=0, mem_alert_percent=0, last_report={"uptime_seconds": 100000}))
+        await settings_store.set_raw(s, gl.FEED_KEY, json.dumps(FEED))
+        await s.commit()
+    sent: list[str] = []
+
+    async def fake_send(cfg, text, parse_mode=None):
+        sent.append(text)
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", fake_send)
+    cfg = Settings(alert_webhook="http://hook")
+    failed = {"total": 757, "failed": 1, "open": 0, "list": [{"job": "BackfillX", "st": 4}]}
+    unasked = {"version": "", "edition": "ee", "bbm": None, "dx": "memory"}
+    broken = {"au": {"broken": "2026-10-22 10:00 19.4.2 -> 19.4.3: migration failed"}}
+
+    def main(**kw):
+        return _inst(**{"version": "19.4.3", **kw})
+
+    def code(**kw):
+        return _inst(**{"ct": "gitlab-code-1", "url": "https://code.example.org", "version": "19.4.3", **kw})
+
+    async def tick(minute, *insts, mutes=None):
+        t = NOW.replace(minute=minute)
+        async with fac() as s:
+            srv = (await s.execute(select(Server))).scalars().one()
+            srv.last_seen = t
+            srv.last_report = {"uptime_seconds": 100000, **_rep(list(insts), ts=int(t.timestamp())),
+                               "clock_unix": t.timestamp()}
+            if mutes is not None:
+                srv.alert_mutes = mutes
+            await s.commit()
+        await collector.evaluate_servers(fac, cfg, t)
+
+    async def state():
+        async with fac() as s:
+            return (await s.execute(select(Server))).scalars().one().alert_state
+
+    await tick(1, main(bbm=failed), code(**broken))           # сломан code (2), миграции у main (1)
+    assert len(sent) == 1 and (await state())["gitlab"] == 2
+    await tick(2, main(**unasked), code(**broken))
+    await tick(3, main(**unasked), code())                    # code починили, main не опрошен
+    st = await state()
+    assert st["gitlab"] == 1 and st["gitlab_sig"] == ["gitlab.example.com"]
+    assert len(sent) == 1                                       # ни отбоя, ни нового
+    # main заглушили, пока он не опрошен: держать алерт больше нечему, закрытие тихое
+    await tick(4, main(**unasked), code(), mutes=[gl.MUTE_PREFIX + "gitlab.example.com"])
+    assert not int((await state()).get("gitlab") or 0)
+    assert len(sent) == 1
+    await engine.dispose()
