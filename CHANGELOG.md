@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.199] - 2026-12-09
+
+- 5xx alert: the short message names the failing site, e.g. "web (ads.example.test): 500" instead of "web: 500": sites from the per-host 5xx split of that log first (the one with the most errors first), otherwise from the log label, at most two plus "+N"; logs without a vhost and multi-site ingress controller labels read as before. Alert history names the full log label too.
+
 ## [1.8.198] - 2026-12-08
 
 - Scheduler: a second scheduler instance on the same database now waits for an instance lock instead of duplicating alerts, digests, the bot and auto backups (PostgreSQL: session advisory lock on a dedicated connection with server-side keepalives, PostgreSQL 13 supported; SQLite: file lock). The lock is released when the process dies.
