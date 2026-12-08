@@ -1096,8 +1096,9 @@ async def test_backup_export_and_download_are_audited(client: httpx.AsyncClient,
 
 
 async def test_backup_export_and_download_need_the_audit_record(client: httpx.AsyncClient, auth_headers, monkeypatch):
-    """Журнал не записался - конфигурацию и файл бэкапа не отдаем: выгрузка без следа не нужна."""
+    """Журнал не записался - конфигурацию и файл бэкапа не отдаем: 503 с понятным текстом, без файла."""
     from app import audit
+    from app.api import backup as backup_api
 
     name = (await client.post("/api/backup/run", headers=auth_headers)).json()["name"]
 
@@ -1106,8 +1107,6 @@ async def test_backup_export_and_download_need_the_audit_record(client: httpx.As
 
     monkeypatch.setattr(audit, "AuditLog", broken)
     for path in ("/api/backup/export", f"/api/backup/file/{name}"):
-        try:
-            r = await client.get(path, headers=auth_headers)
-        except RuntimeError:
-            continue
-        assert r.status_code == 500, (path, r.status_code)
+        r = await client.get(path, headers=auth_headers)
+        assert r.status_code == 503, (path, r.status_code, r.text)
+        assert r.json() == {"detail": backup_api._AUDIT_DOWN}, path  # только ошибка, без файла
