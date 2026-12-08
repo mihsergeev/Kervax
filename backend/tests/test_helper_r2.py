@@ -314,9 +314,10 @@ def _site_repo(tmp):
     return top
 
 
-def _git_check_run(tmp, top, ctr):
+def _git_check_run(tmp, top, ctr, old_git=False, more_path=None):
     """git_check helper-а на репозитории в каталоге теста. setpriv и git - обертки, которые пишут в журнал,
-    с чем их позвали (от root тест не идет, сменить uid по-настоящему нельзя)."""
+    с чем их позвали (от root тест не идет, сменить uid по-настоящему нельзя). old_git: git до 2.44,
+    который GIT_NO_LAZY_FETCH не знает (обертка его снимает)."""
     body = _webfiles()
     gs = re.search(r"^GIT_SAFE=\(.*?\)$", body, re.S | re.M)
     bin_ = tmp / "bin"
@@ -324,8 +325,9 @@ def _git_check_run(tmp, top, ctr):
     log = tmp / "log"
     (bin_ / "setpriv").write_text(f'#!/bin/sh\necho "SETPRIV $*" >> {log}\n'
                                   'while [ $# -gt 0 ]; do case "$1" in --*) shift ;; *) break ;; esac; done\nexec "$@"\n')
-    (bin_ / "git").write_text(f'#!/bin/sh\n{{ echo "ARGS $*"; echo "LAZY ${{GIT_NO_LAZY_FETCH:-}}"; }} >> {log}\n'
-                              f'exec {GIT} "$@"\n')
+    (bin_ / "git").write_text(f'#!/bin/sh\n{{ echo "ARGS $*"; echo "LAZY ${{GIT_NO_LAZY_FETCH:-}}"; '
+                              f'echo "ALLOW ${{GIT_ALLOW_PROTOCOL-unset}}"; }} >> {log}\n'
+                              + ("unset GIT_NO_LAZY_FETCH\n" if old_git else "") + f'exec {GIT} "$@"\n')
     for f in ("setpriv", "git"):
         (bin_ / f).chmod(0o755)
     (tmp / "work").mkdir()
@@ -333,7 +335,8 @@ def _git_check_run(tmp, top, ctr):
                       gs.group(0) if gs else "", _defs(body, "git_check"),
                       f'git_check {top}/.git "" {top} {top} {tmp / "list"} {ctr}',
                       'for k in "${!GST[@]}"; do echo "GST $k=${GST[$k]}"; done'])
-    r = _bash(code, {"PATH": f"{bin_}:{os.environ['PATH']}"})
+    path = f"{bin_}:{more_path}:{os.environ['PATH']}" if more_path else f"{bin_}:{os.environ['PATH']}"
+    r = _bash(code, {"PATH": path})
     return r, (log.read_text() if log.exists() else "")
 
 
@@ -368,6 +371,45 @@ def test_webfiles_git_does_not_fetch_a_missing_object_by_a_transport_the_reposit
     r, log = _git_check_run(tmp_path, top, "")
     assert "ARGS" in log, log + r.stderr                       # git звали - проверка не пропущена целиком
     assert not marker.exists(), log + r.stderr
+
+
+@pytest.mark.skipif(not GIT, reason="нужен git")
+def test_webfiles_old_git_does_not_run_a_transport_the_repository_allows_by_name(tmp_path):
+    # 0.11 до правки: git без GIT_NO_LAZY_FETCH (ubuntu 18.04 - 2.17) докачивал недостающий объект через
+    # git-remote-<имя> из PATH, если config репозитория разрешал protocol.<имя>.allow=always, - имени нет
+    # в списке выключенных. Пустой GIT_ALLOW_PROTOCOL не разрешает ни одного
+    top = _site_repo(tmp_path)
+    marker = tmp_path / "ran"
+    env = {**os.environ, **_git_env(tmp_path)}
+    for k, v in (("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"),
+                 ("remote.origin.promisor", "true"), ("remote.origin.url", "kvxtest::anything"),
+                 ("protocol.kvxtest.allow", "always")):
+        subprocess.run([GIT, "config", k, v], cwd=top, env=env, check=True)
+    tree = subprocess.run([GIT, "rev-parse", "HEAD^{tree}"], cwd=top, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    (top / ".git/objects" / tree[:2] / tree[2:]).unlink()
+    rb = tmp_path / "remote-bin"
+    rb.mkdir()
+    (rb / "git-remote-kvxtest").write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+    (rb / "git-remote-kvxtest").chmod(0o755)
+    r, log = _git_check_run(tmp_path, top, "", old_git=True, more_path=rb)
+    assert "ARGS" in log, log + r.stderr
+    assert not marker.exists(), log + r.stderr
+    assert {x for x in log.splitlines() if x.startswith("ALLOW")} == {"ALLOW "}, log
+
+
+@pytest.mark.skipif(not GIT, reason="нужен git")
+def test_webfiles_git_check_gives_no_verdict_for_a_symlink_in_place_of_a_file(tmp_path):
+    # 0.11 до правки: файл сайта читался cat от root как есть - симлинк вел к файлу узла (и давал same),
+    # fifo держал прогон, размер не ограничен. Теперь только обычный файл после открытия, 32 МБ, 10 с
+    top = _site_repo(tmp_path)
+    (tmp_path / "elsewhere.php").write_text("<?php\n")
+    (top / "index.php").unlink()
+    (top / "index.php").symlink_to(tmp_path / "elsewhere.php")
+    r, log = _git_check_run(tmp_path, top, "")
+    assert "GST index.php" not in r.stdout, r.stdout + r.stderr
+    body = _defs(_webfiles(), "git_check")
+    assert "[ -f /dev/fd/3 ]" in body and '[ "$s" -le 33554432 ]' in body and "timeout 10 bash -c" in body
 
 
 def test_webfiles_container_name_comes_from_its_uts_namespace_not_a_file_root_reads(tmp_path):
@@ -591,6 +633,21 @@ def test_sockfix_diff_masks_a_url_password_and_a_password_flag():
     assert mask('+    command: ["app", "--db-password=fakepass"]') == '+    command: ["app", "--db-password=***"]'
     assert mask("     image: caddy:2") == "     image: caddy:2"
     assert mask("+      - ACME_TOKEN=abc") == "+      - ACME_TOKEN=***"
+    # ревью: пустой пользователь, @ в пароле, exec-форма, кавычки, -a, --auth=
+    cases = {
+        "+      - CACHE=redis://:fakepass@cache:6379/0": "+      - CACHE=redis://:***@cache:6379/0",
+        "+      - DSN=postgres://app:fa@kepass@db/app": "+      - DSN=postgres://app:***@db/app",
+        '+    command: ["redis-server", "--requirepass", "fakepass"]': '+    command: ["redis-server", "--requirepass", "***"]',
+        '+    command: ["redis-server","--requirepass","fakepass"]': '+    command: ["redis-server","--requirepass","***"]',
+        '+    command: app --password "fake pass" --x 1': "+    command: app --password *** --x 1",
+        "+    command: app --password 'fake pass'": "+    command: app --password ***",
+        "+    healthcheck: redis-cli -a fakepass ping": "+    healthcheck: redis-cli -a *** ping",
+        "+    command: proxy --auth=fakepass": "+    command: proxy --auth=***",
+        "+    command: ls -al /data": "+    command: ls -al /data",
+        "     - http://cache:6379/x@y": "     - http://cache:6379/x@y",
+    }
+    for line, want in cases.items():
+        assert mask(line) == want, (line, mask(line))
 
 
 def test_logerr_does_not_read_a_log_path_with_an_apostrophe(tmp_path):
@@ -637,3 +694,49 @@ def test_kube_setup_goes_on_when_nothing_listens_on_6443(tmp_path):
     (bin_ / "ss").chmod(0o755)
     r = _bash(f"set -euo pipefail\n{line}\necho \"port=$PORT\"\n", {"PATH": f"{bin_}:{os.environ['PATH']}"})
     assert r.stdout.strip() == "port=6443" and r.returncode == 0, r.stdout + r.stderr
+
+
+def _in_root(tmp, path):
+    body = _heredoc(_src("cron-setup.sh"), "HELPER_EOF")
+    code = _defs(body, "in_root").replace("/proc/", f"{tmp}/proc/")
+    return _bash(f"set -euo pipefail\n{code}\nin_root {PID} {path}\n").stdout
+
+
+def test_cron_path_in_a_container_resolves_every_symlink_inside_its_root(tmp_path):
+    # 0.8 до правки: проверялся только последний компонент. /var/spool -> абсолютный каталог узла:
+    # ядро шло по нему от корня узла, и crontab узла попадали в отчет под именем контейнера
+    node = tmp_path / "node-spool"
+    (node / "cron/crontabs").mkdir(parents=True)
+    (node / "cron/crontabs/root").write_text("0 3 * * * /node/only/job\n")
+    root = tmp_path / "proc" / PID / "root"
+    (root / "var").mkdir(parents=True)
+    (root / "var/spool").symlink_to(node)                        # абсолютный, ведет за корень контейнера
+    got = _in_root(tmp_path, "/var/spool/cron/crontabs")
+    assert got == f"{root}{node}/cron/crontabs", got             # тот же путь, но внутри корня контейнера
+    assert not os.path.exists(got)
+    # относительный и абсолютный симлинки внутри корня, "..", петля
+    (root / "srv/spool/cron/crontabs").mkdir(parents=True)
+    (root / "etc").mkdir()
+    (root / "etc/crontabs").symlink_to("/srv/spool/cron/crontabs")
+    (root / "var/spool").unlink()
+    (root / "var/spool").symlink_to("../srv/spool")
+    assert _in_root(tmp_path, "/var/spool/cron/crontabs") == f"{root}/srv/spool/cron/crontabs"
+    assert _in_root(tmp_path, "/etc/crontabs") == f"{root}/srv/spool/cron/crontabs"
+    assert _in_root(tmp_path, "/../../etc/crontabs") == f"{root}/srv/spool/cron/crontabs"
+    (root / "loop").symlink_to("/loop")
+    assert _in_root(tmp_path, "/loop/x") == "/nonexistent/kervax-cron"
+
+
+def test_vpn_file_opened_must_be_the_one_checked(tmp_path):
+    # ревью: между host_path и open каталог пути подменяют симлинком за пределы mount -
+    # открытый файл сверяется с проверенным путем через /proc/self/fd
+    h = _vpn_py()
+    (tmp_path / "node/awg").mkdir(parents=True)
+    (tmp_path / "node/awg/ok").write_text("NODE-ONLY")
+    src = tmp_path / "mnt"
+    src.mkdir()
+    (src / "awg").symlink_to(tmp_path / "node/awg")           # подменен уже после проверки
+    ct = {"name": "amnezia-awg", "mounts": [{"Destination": "/opt/amnezia", "Source": str(src)}]}
+    h["host_path"] = lambda ct, path: str(src / "awg/ok")     # что вернула проверка до подмены
+    h["dexec"] = lambda name, *a, timeout=15: "from-exec"
+    assert h["cread"](ct, "/opt/amnezia/awg/ok") == "from-exec"

@@ -41,7 +41,9 @@
 # container's root to a file of the node, a symlink to /proc/kcore or a fifo kept the run busy
 # until the unit's timeout, and a backslash sequence in a crontab file name (awk -v) made a row of
 # its own in the report. A symlink of a container is skipped, a read is cut at 256 KB and 10 s, a
-# name with a control character is not read, and names reach awk through its environment. And:
+# name with a control character is not read, and names reach awk through its environment. A path
+# in a container is resolved inside its root component by component: a symlink halfway
+# (/var/spool -> a directory of the node) no longer led to the node. And:
 # the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
 # every run stopped at flock. It is root's own now, 0600.
 set -euo pipefail
@@ -158,14 +160,30 @@ where_of() { # pid -> "container X" | "pod ns/name" | "host"
   echo "container ${id:0:12}"
 }
 # a path inside the root of process $1: an absolute symlink there points into ITS root, while the
-# kernel would follow it from ours (Alpine links /var/spool/cron/crontabs to /etc/crontabs)
+# kernel would follow it from ours (Alpine links /var/spool/cron/crontabs to /etc/crontabs). Every
+# component is resolved here, inside that root ("/var/spool" -> "/srv" of the container, never of
+# the node; ".." stops at its root): what is printed has no symlink left to follow. A loop or a
+# component that cannot be read gives a path that does not exist
 in_root() {
-  local p=$1 path=$2 t
-  if [ -L "/proc/$p/root$path" ]; then
-    t=$(readlink "/proc/$p/root$path" 2>/dev/null)
-    case "$t" in /*) path=$t ;; *) path="${path%/*}/$t" ;; esac
-  fi
-  printf '/proc/%s/root%s' "$p" "$path"
+  local p=$1 rest=${2#/} out="" c t n=0
+  while [ -n "$rest" ]; do
+    c=${rest%%/*}
+    if [ "$c" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    case "$c" in
+      ''|.) continue ;;
+      ..) out=${out%/*}; continue ;;
+    esac
+    if [ -L "/proc/$p/root$out/$c" ]; then
+      n=$((n + 1))
+      t=$(readlink "/proc/$p/root$out/$c" 2>/dev/null) || t=""
+      if [ "$n" -gt 40 ] || [ -z "$t" ]; then printf '/nonexistent/kervax-cron'; return 0; fi
+      case "$t" in /*) out="" ;; esac
+      rest=${t#/}${rest:+/$rest}
+    else
+      out=$out/$c
+    fi
+  done
+  printf '/proc/%s/root%s' "$p" "${out:-/}"
 }
 
 # one crontab file -> "T master file user schedule mailto command" rows; $4 = 1 for a system

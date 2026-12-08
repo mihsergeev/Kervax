@@ -23,7 +23,8 @@
 # and no clientsTable entry the whole UUID went, and the UUID is the credential of VLESS and VMess.
 # Such users are "user N" now. A file of a container read through its bind mount followed a
 # symlink the container made out of the mount to a file of the node, and a fifo there hung the
-# run: the real path must stay in the mount and be a regular file, else docker exec cat reads it.
+# run: the real path must stay in the mount and be a regular file, else docker exec cat reads it;
+# the file opened is checked to be that one (a directory of the path swapped meanwhile).
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.2  # MAJOR.MINOR; compared component-wise
@@ -252,7 +253,9 @@ def cread(ct, path, timeout=10):
             # no symlink swapped in since host_path, no fifo or device: those go by docker exec cat
             fd = os.open(hp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as f:
-                if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                # and what was opened is that file: a directory of the path swapped for a symlink
+                # between host_path and open leads elsewhere
+                if os.readlink("/proc/self/fd/%d" % f.fileno()) == hp and stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                     return f.read(4 << 20).decode("utf-8", "replace")
         except OSError:
             pass

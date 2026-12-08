@@ -96,6 +96,10 @@
 # there sent the first bytes of a file of the host to the panel: it comes from the UTS namespace now,
 # the pod namespace from the kubelet's log directory. A file name with a tab or a newline broke the
 # columns and the JSON of the whole block: such names are counted in the journal, not listed.
+# On git before 2.44 (no GIT_NO_LAZY_FETCH) a transport the repository config allowed by name
+# (protocol.<name>.allow, a git-remote-<name> in PATH) still ran: GIT_ALLOW_PROTOCOL is empty now.
+# A file compared with HEAD was read by root with cat, whatever it was by then and whatever its
+# size: now only a regular file once opened, up to 32 MB and 10 s.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.11 # MAJOR.MINOR; compared component-wise
@@ -393,7 +397,9 @@ declare -A GST=()
 # Transports off one by one: a repository may set protocol.<name>.allow=always in its own config, and
 # that wins over protocol.allow=never on the command line (git asks the named key first). With a
 # promisor remote ext::<command> (a partial clone) a missing object made ls-tree fetch it, and the
-# command ran as whoever ran git. GIT_NO_LAZY_FETCH stops that fetch on git 2.44+
+# command ran as whoever ran git. GIT_NO_LAZY_FETCH stops that fetch on git 2.44+; on an older git a
+# protocol named nowhere here (a git-remote-<name> in PATH) stayed open to that config: an empty
+# GIT_ALLOW_PROTOCOL allows none, whatever the repository says
 GIT_SAFE=(-c safe.directory='*' -c protocol.allow=never -c protocol.ext.allow=never -c protocol.file.allow=never
           -c protocol.ssh.allow=never -c protocol.git.allow=never -c protocol.http.allow=never
           -c protocol.https.allow=never -c core.fsmonitor= -c core.hooksPath=/dev/null)
@@ -436,21 +442,27 @@ git_check() { # git dir, path prefix, root, checkout top, file with paths, "c" f
   # a user who cannot read the repository would see every file untracked: no verdicts then
   if [ "${#run[@]}" -gt 0 ]; then
     (cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" \
-       GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --git-dir="$gd" \
+       GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --git-dir="$gd" \
        rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1) || return 0
   fi
   # "mode type blob TAB path", NUL-terminated: paths come as they are
   while IFS="$TAB" read -r -d '' h f; do
     tree[$f]=${h##* }
   done < <(cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 \
-             GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 \
+             GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= \
              ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --literal-pathspecs --git-dir="$gd" \
              ls-tree -z --full-tree HEAD -- "${paths[@]}" 2>/dev/null)
   while IFS= read -r f; do
     [ -f "$root/$f" ] || continue
     t=${tree[$pre$f]:-}
     if [ -z "$t" ]; then untracked+=("$pre$f"); continue; fi
-    h=$({ printf 'blob %s\0' "$(stat -c %s "$root/$f")"; cat "$root/$f"; } 2>/dev/null | sha1sum | cut -c1-40)
+    # the site's own file, read by root: what was opened must be a regular file (a fifo or a device
+    # swapped in after find), 32 MB at most, 10 s at most; else no verdict for it
+    [ ! -L "$root/$f" ] || continue
+    h=$(timeout 10 bash -c 'exec 3<"$1" || exit 1; [ -f /dev/fd/3 ] || exit 1
+          s=$(stat -L -c %s /dev/fd/3) || exit 1; [ "$s" -le 33554432 ] || exit 1
+          { printf "blob %s\0" "$s"; head -c "$s" <&3; } | sha1sum' _ "$root/$f" 2>/dev/null | cut -c1-40) || h=""
+    [ ${#h} = 40 ] || continue
     if [ "$h" = "$t" ]; then GST[$f]=same; else GST[$f]=dirty; fi
   done < "$list"
   [ "${#untracked[@]}" -gt 0 ] && [ -d "$top" ] || return 0
@@ -461,7 +473,7 @@ git_check() { # git dir, path prefix, root, checkout top, file with paths, "c" f
     f=${f#./}
     [ -n "${GST[${f#"$pre"}]+x}" ] && GST[${f#"$pre"}]=ignored
   done < <(cd "$top" && printf './%s\0' "${untracked[@]}" | timeout 30 env -i PATH="$PATH" HOME=/nonexistent \
-             GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 \
+             GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= \
              ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" \
              -c core.excludesFile=/dev/null --git-dir="$gd" --work-tree=. \
              check-ignore --no-index -z --stdin 2>/dev/null)
