@@ -54,11 +54,18 @@ jobs:
       - name: Install frontend
         working-directory: frontend
         run: npm ci
+      # gawk и restic не обязаны быть в образе раннера: без них их тесты уходили в skip молча
+      # (разбор логов webserver-setup под gawk, проверка и восстановление restic)
+      - name: Install test tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gawk restic
       - name: Lint (ruff, pyflakes)
         run: ruff check --config pyproject.toml . ../ops # ruff из requirements-dev.txt
       - name: Tests
         env:
           KERVAX_REQUIRE_FRONT: "1" # пропуск теста фронта - падение, а не тихий skip
+          KERVAX_REQUIRE_TOOLS: "1" # нет утилиты из tests/conftest.py REQUIRED_TOOLS - падение, а не skip
         run: pytest -q -n auto
       - name: Agent source host security regression
         run: python -m pytest --noconftest -q ../ops/tests

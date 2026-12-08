@@ -128,3 +128,19 @@ def test_checkout_does_not_keep_the_token(workflow):
     assert checkouts, workflow
     # ни один job не пушит через git: токен в .git/config не нужен никому после checkout
     assert all(step.get("with", {}).get("persist-credentials") is False for step in checkouts), workflow
+
+
+def test_backend_tests_in_ci_do_not_skip_for_a_missing_tool():
+    """Было: gawk и restic в CI не ставились, и если их нет в образе ubuntu-latest, тесты с
+    skipif(not shutil.which(...)) пропускались молча. Стало: job backend их ставит, а прогон с
+    KERVAX_REQUIRE_TOOLS=1 падает при отсутствии любой утилиты из conftest.REQUIRED_TOOLS."""
+    from tests.conftest import REQUIRED_TOOLS
+
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["backend"]
+    runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
+    tests = next(step for step in job["steps"] if str(step.get("run", "")).startswith("pytest "))
+    assert tests.get("env", {}).get("KERVAX_REQUIRE_TOOLS") == "1"
+    assert {"gawk", "restic"} <= set(REQUIRED_TOOLS)
+    install = re.search(r"apt-get install [^\n]*", runs)
+    assert install and {"gawk", "restic"} <= set(install.group(0).split())
+    assert runs.index("apt-get install") < runs.index(tests["run"])

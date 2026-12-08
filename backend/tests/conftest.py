@@ -1,4 +1,5 @@
 import os
+import shutil
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 
@@ -109,6 +110,21 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.path.name.endswith("_pg.py"):
             item.add_marker(pytest.mark.pg)
+
+
+# Утилиты, без которых тесты helper'ов и скриптов уходят в skip (skipif по shutil.which). В CI
+# (job backend) KERVAX_REQUIRE_TOOLS=1: нет хотя бы одной - прогон не начинается. Иначе образ раннера
+# без gawk или restic тихо снимал бы их тесты (test_webserver_log_map_awk_has_no_unknown_regexp_escape)
+REQUIRED_TOOLS = ("sh", "bash", "awk", "gawk", "sed", "grep", "git", "curl", "gzip", "openssl", "sha256sum",
+                  "mktemp", "base64", "date", "python3", "restic")
+
+
+def pytest_sessionstart(session):
+    if os.environ.get("KERVAX_REQUIRE_TOOLS") != "1":
+        return
+    missing = [t for t in REQUIRED_TOOLS if shutil.which(t) is None]
+    if missing:
+        raise pytest.UsageError(f"KERVAX_REQUIRE_TOOLS=1, а утилит нет: {' '.join(missing)} - их тесты ушли бы в skip")
 
 
 @pytest.hookimpl(wrapper=True)
