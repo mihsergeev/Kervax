@@ -9,6 +9,7 @@ import html
 import ipaddress
 import json
 import logging
+import math
 import random
 import re
 import statistics
@@ -4641,9 +4642,10 @@ _PEER_MIN_TOTAL = 30  # повторов за просмотр: по меньш�
 
 def _num(v) -> float:
     try:
-        return float(v or 0)
-    except (TypeError, ValueError):
+        f = float(v or 0)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+    return f if math.isfinite(f) else 0.0
 
 
 def retrans_peers(tcp: dict) -> tuple[list[dict], float]:
@@ -6159,8 +6161,8 @@ def web_rate_field(extras: dict | None, now: datetime, clock_unix: float = 0,
     block = ((extras or {}).get("web-rate")) or {}
     if not isinstance(block, dict):
         return None
-    ts = float(block.get("ts") or 0)
-    ref = float(clock_unix or 0) or now.timestamp()
+    ts = _num(block.get("ts"))
+    ref = _num(clock_unix) or now.timestamp()
     if ts <= 0 or ref - ts > max_age:
         return None
     v = block.get(field)
@@ -6571,7 +6573,7 @@ def web_log_label(entry: dict) -> str:
     лога есть $host. Имя контейнера впереди объясняет, откуда такая группа. "+N", а не
     "и еще N": подпись попадает и в легенду графика английского интерфейса."""
     name = str(entry.get("name") or "")
-    sites = [str(x) for x in (entry.get("sites") or []) if x]
+    sites = [str(x) for x in (entry.get("sites") if isinstance(entry.get("sites"), list) else []) if x]
     if "/" in name:
         # под kubernetes - по контроллеру (имя пода меняется с каждым выкатом), с
         # доменами из его nginx, если helper их нашел (у ingress-nginx - хосты Ingress)
@@ -6634,7 +6636,8 @@ def web_breakdown(extras: dict | None, now: datetime, clock_unix: float = 0,
     по всем логам). (None, None), если блока нет или он протух."""
     if web_rate_total(extras, now, clock_unix) is None:
         return None, None
-    logs = [x for x in ((extras or {}).get("web-rate") or {}).get("logs") or [] if isinstance(x, dict)]
+    logs = ((extras or {}).get("web-rate") or {}).get("logs")
+    logs = [x for x in logs if isinstance(x, dict)] if isinstance(logs, list) else []
     # Полоса графика - по подписи, и одинаковые подписи складываются. Поды одного
     # деплоймента - одна полоса (имя пода меняется с каждым выкатом, и полоса менялась бы
     # вместе с ним), два контейнера одного приложения Coolify - тоже.
@@ -6643,13 +6646,13 @@ def web_breakdown(extras: dict | None, now: datetime, clock_unix: float = 0,
         name = web_log_label(x)
         if "/" in name and "(" not in name:
             name = web_label_key(name)
-        rpm, e5 = int(x.get("rpm") or 0), int(x.get("e5") or 0)
+        rpm, e5 = int(_num(x.get("rpm"))), int(_num(x.get("e5")))
         # Общий лог нескольких сайтов, у которого helper (0.21) разложил поток по доменам
         # (в формате есть $host): полоса на каждый сайт. Что не разложилось - под подписью лога.
-        for h in (x.get("hosts") or []):
+        for h in (x.get("hosts") if isinstance(x.get("hosts"), list) else []):
             if not isinstance(h, dict) or not h.get("h") or h.get("h") == "-":
                 continue
-            hr, he = int(h.get("rpm") or 0), int(h.get("e5") or 0)
+            hr, he = int(_num(h.get("rpm"))), int(_num(h.get("e5")))
             slot = agg.setdefault(str(h["h"])[:120], [0, 0])
             slot[0] += hr
             slot[1] += he
@@ -6663,11 +6666,11 @@ def web_breakdown(extras: dict | None, now: datetime, clock_unix: float = 0,
     tops = [{"k": k, "r": r, "e": e} for k, r, e in busiest[:top]]
     codes: dict[str, float] = {}
     for x in logs:
-        e5 = int(x.get("e5") or 0)
+        e5 = int(_num(x.get("e5")))
         if e5 <= 0:
             continue
         c5 = x.get("c5") if isinstance(x.get("c5"), dict) else {}
-        got = sum(int(n or 0) for n in c5.values())
+        got = sum(int(_num(n)) for n in c5.values())
         if got <= 0:  # хелпер до 0.12 кодов не присылает
             codes["5xx"] = codes.get("5xx", 0) + e5
             continue
@@ -6675,7 +6678,7 @@ def web_breakdown(extras: dict | None, now: datetime, clock_unix: float = 0,
         # (они про то, какие ошибки). Растягиваем коды до числа ошибок, иначе полосы по
         # кодам не доставали бы до общей линии.
         for c, n in c5.items():
-            codes[str(c)] = codes.get(str(c), 0) + int(n or 0) * e5 / got
+            codes[str(c)] = codes.get(str(c), 0) + int(_num(n)) * e5 / got
     return tops, [{"c": c, "n": round(n, 1)} for c, n in sorted(codes.items())]
 
 

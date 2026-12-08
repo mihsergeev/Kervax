@@ -15,11 +15,13 @@ disk_writers (2.33) - сколько записал и прочитал, и за
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
 from app.models import Server, ServerUsage
+from app.report_data import I64
 
 STEP = timedelta(minutes=10)
 KEEP = timedelta(days=8)  # неделя по дням в часовом поясе зрителя и сутки запаса
@@ -45,7 +47,9 @@ def spread(items, keys: tuple[str, str], start: datetime, end: datetime) -> dict
         try:
             s = float(it.get("s") or 0)
             a, b = float(it.get(keys[0]) or 0), float(it.get(keys[1]) or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(s) and math.isfinite(a) and math.isfinite(b)):
             continue
         name = str(it.get("name") or "")[:NAME_MAX]
         if s <= 0 or not name or (a <= 0 and b <= 0):
@@ -85,8 +89,9 @@ async def ingest(session, server: Server, net_users, disk_writers, now: datetime
         if r is None:
             r = ServerUsage(server_id=server.id, metric=metric, hour=h, name=name, kind=kind, a=0, b=0)
             session.add(r)
-        r.a = (r.a or 0) + round(a)
-        r.b = (r.b or 0) + round(b)
+        # доля за час из окна в доли секунды бывает inf, а 1e300 не влезает в BIGINT: прием отчета падал
+        r.a = min((r.a or 0) + round(min(max(a, 0.0), I64)), I64)
+        r.b = min((r.b or 0) + round(min(max(b, 0.0), I64)), I64)
         if kind:
             r.kind = kind
 

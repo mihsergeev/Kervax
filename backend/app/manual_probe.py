@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import checks as checks_exec
-from app import expiry_snooze, inside_probe, probe_scope
+from app import expiry_snooze, inside_probe, probe_scope, report_data
 from app.collector import _aware, record_outcome
 from app.models import AgentPathProbe, AgentProbe, Check, DomainProbe, ProbeRequest, Server
 from app.secret_masks import mask_probe_urls
@@ -246,20 +246,21 @@ async def tasks_for_report(session: AsyncSession, server: Server, now: datetime)
 
 
 async def ingest(
-    session: AsyncSession, server: Server, results: list, now: datetime
+    session: AsyncSession, server: Server, results: list, now: datetime, pending: list | None = None
 ) -> list:
     """Раскладывает ответы агента на ручные проверки (номера < 0).
 
-    Возвращает очередь алертов: успех закрывает инцидент, и если о падении уже
-    написали, нужен отбой. Не коммитит."""
+    Копит алерты в pending и его же возвращает: успех закрывает инцидент, и если о
+    падении уже написали, нужен отбой. Список вызывающего не теряет собранное, если
+    разбор упадет дальше. Не коммитит."""
     server_id = server.id
-    pending: list = []
+    pending = [] if pending is None else pending
     for r in results:
         try:
             rid = -int(r.get("id") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        if rid <= 0:
+        if not 0 < rid <= report_data.I32:
             continue
         req = await session.get(ProbeRequest, rid)
         if req is None or req.server_id != server_id or req.ts is not None:
@@ -271,16 +272,13 @@ async def ingest(
         if check is not None and not probe_scope.server_allowed(check, server):
             continue
         req.ts = now
-        req.code = int(r.get("code") or 0)
+        req.code = report_data.count(r.get("code"), 999)
         lat = r.get("latency_ms")
-        req.latency_ms = int(lat) if isinstance(lat, (int, float)) else None
+        req.latency_ms = report_data.count(lat) if isinstance(lat, (int, float)) and not isinstance(lat, bool) else None
         req.error = mask_probe_urls(str(r.get("error") or ""))[:512]
         req.kw_up_found = bool(r.get("kw_up_found", True))
         req.kw_down_found = bool(r.get("kw_down_found", False))
-        try:
-            req.cert_expires = int(r.get("cert_expires") or 0)
-        except (TypeError, ValueError):
-            req.cert_expires = 0
+        req.cert_expires = report_data.count(r.get("cert_expires"), 2**53)
         req.cert_issuer = str(r.get("cert_issuer") or "")[:128]
         req.via = str(r.get("via") or "")[:128]
 

@@ -2,8 +2,9 @@ import re
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator, model_validator
 
+from app import report_data
 from app.deps import ALL_SECTIONS
 from app.secret_masks import mask_probe_urls
 from app.security import MIN_PASSWORD_LEN
@@ -2119,6 +2120,21 @@ def safe_hostname(value: str) -> str:
 
 
 class AgentReportIn(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _sane_numbers(cls, data):
+        # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет
+        data = report_data.finite(data, _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
+        if isinstance(data, dict):
+            # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
+            # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,
+            # имя, платформа) не трогаем: число там - кривой отчет, и 422 лучше, чем отчет с
+            # умолчаниями, который затер бы версию агента и снял цель обновления
+            for k in [k for k, v in data.items() if k in _REPORT_NUMBERS
+                      and isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > report_data.I64]:
+                del data[k]
+        return data
+
     windows_services: dict | None = None
     platform: Literal["linux", "windows"] = "linux"
     hostname: str = Field(default="", max_length=255)
@@ -2256,6 +2272,15 @@ class AgentReportIn(BaseModel):
     setup_versions: dict | None = None  # версии setup-скриптов на ноде: {backup-setup:1, kube-setup:1,…}
     clock: dict | None = None  # статус синхронизации времени: {synced,ntp,service}
     clock_unix: int = 0  # локальные часы ноды на момент отправки (для расчёта сдвига панелью)
+
+    @field_validator("clock_unix", mode="before")
+    @classmethod
+    def _clock_sane(cls, v):
+        # часы ноды за пределами 0..2**40 - не часы: float(10**400) в разборах блоков ронял прием
+        # отчета. Как у агента без часов (0), сдвиг и свежесть блоков - по часам панели
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 2**40:
+            return 0
+        return int(v)
     # DNS ноды (агент 2.25): {mode, servers:[{addr,ms,err}], miss_ms, miss_err, miss_ts, ts}
     dns: dict | None = None
     # агент 2.26: слушающие сокеты [{p, ip, port, u}], публичные адреса интерфейсов, давление
@@ -2277,6 +2302,14 @@ class AgentReportIn(BaseModel):
     links: list[dict] = Field(default_factory=list, max_length=64)
     # блоки root-хелперов как есть: {"custom-backups": {...}} (агент 2.8+, report.d)
     extras: dict | None = None
+
+
+# поля отчета с числом (int, float, в том числе необязательные)
+_REPORT_NUMBERS = frozenset(n for n, f in AgentReportIn.model_fields.items()
+                            if f.annotation in (int, float, int | None, float | None))
+# списки чисел (load, cpu_cores_pct): NaN в них - 0.0, None список не пропустит
+_REPORT_FLOAT_LISTS = frozenset(n for n, f in AgentReportIn.model_fields.items()
+                                if f.annotation in (list[float], list[float] | None))
 
 
 class AgentConfigOut(BaseModel):

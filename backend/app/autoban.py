@@ -36,6 +36,7 @@ from zoneinfo import ZoneInfo
 
 from app import alerts, geoip, settings_store, tg_fmt
 from app.models import AppSetting, AutobanBan, BackupCommand, Location, Server
+from app.report_data import count
 
 STALE = 900  # helper пишет раз в минуту: блок старше 15 минут - helper не работает
 MUTE_PREFIX = "autoban:"
@@ -55,7 +56,7 @@ _ENDS = ("expired", "unban", "gone")
 def _num(v, default: float = 0.0) -> float:
     try:
         return float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -89,7 +90,12 @@ def _list(b: dict, key: str) -> list[dict]:
 
 def _ts(v) -> datetime | None:
     x = _num(v)
-    return datetime.fromtimestamp(x, timezone.utc) if x > 0 else None
+    if not x > 0:
+        return None
+    try:
+        return datetime.fromtimestamp(x, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None  # 1e300, inf: время не время, а прием отчета падал
 
 
 def _paths(x: dict) -> list[str]:
@@ -269,8 +275,8 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
     ts = _num(b.get("ts"))
     if _last_ts.get(srv.id) == ts:
         return
-    _last_ts[srv.id] = ts
-    cur = {(x["ip"], int(_num(x.get("since")))): x for x in _list(b, "bans") if _num(x.get("since")) > 0}
+    cur = {(str(x["ip"])[:64], int(_ts(x.get("since")).timestamp())): x
+           for x in _list(b, "bans") if _ts(x.get("since"))}
     rows = list(await session.scalars(select(AutobanBan).where(
         AutobanBan.server_id == srv.id, AutobanBan.ended_at.is_(None))))
     have = {(r.ip, int(r.since.timestamp())): r for r in rows}
@@ -279,11 +285,11 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
         if r is None:
             session.add(AutobanBan(
                 server_id=srv.id, ip=str(x["ip"])[:64], since=_ts(x.get("since")), until=_ts(x.get("until")) or now,
-                n=int(_num(x.get("n"), 1)), hits=int(_num(x.get("hits"))), paths=_paths(x), more=int(_num(x.get("more"))),
-                where=str(x.get("where") or "")[:120], watch=bool(x.get("w")), seen=int(_num(x.get("seen"))),
+                n=count(_num(x.get("n"), 1)), hits=count(x.get("hits")), paths=_paths(x), more=count(x.get("more")),
+                where=str(x.get("where") or "")[:120], watch=bool(x.get("w")), seen=count(x.get("seen")),
                 end="", digested=bool(x.get("w"))))
             continue
-        r.seen = int(_num(x.get("seen")))
+        r.seen = count(x.get("seen"))
         r.until = _ts(x.get("until")) or r.until
     for key, r in have.items():
         if key in cur:
@@ -291,6 +297,9 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
         until = r.until if r.until.tzinfo else r.until.replace(tzinfo=timezone.utc)
         r.ended_at = now
         r.end = "expired" if until <= now + timedelta(seconds=120) else (r.end or "gone")
+    # блок разобран: его повторы пропускаем. Упавший разбор повторится со следующим отчетом,
+    # и пункт "часть отчета не принята" не пропадает до починки блока
+    _last_ts[srv.id] = ts
 
 
 async def history(session, server_id: int, days: int = 30, limit: int = 300,
