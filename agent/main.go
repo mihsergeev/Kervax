@@ -45,7 +45,7 @@ import (
 	"time"
 )
 
-const version = "2.76"
+const version = "2.77"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -1260,25 +1260,39 @@ func cleanStaleParts() {
 // 5.7, упирался в предел неудач, терял всё и на следующем цикле начинал с нуля — так
 // две ноды за DPI простояли на старой версии пять дней, повторяя одну и ту же ошибку.
 func httpGetChunked(u string, size int, ver string) ([]byte, error) {
+	return httpGetChunkedFrom(u, size, ver, nil)
+}
+
+// httpGetChunkedFrom - то же; *resumed = true, если скачанное начато с огрызка прошлой попытки
+func httpGetChunkedFrom(u string, size int, ver string, resumed *bool) ([]byte, error) {
 	if size <= 0 || size > 128<<20 {
 		return nil, fmt.Errorf("нереальный размер артефакта: %d", size)
 	}
 	part := partPath(ver, size)
 	buf := make([]byte, 0, size)
-	if part != "" {
-		if old, err := os.ReadFile(part); err == nil && len(old) > 0 && len(old) < size {
-			buf = append(buf, old...) // продолжаем прошлую попытку
-		} else if err == nil && len(old) >= size {
-			os.Remove(part) // мусор: столько байт не бывает, качаем заново
-		}
-	}
 	// Дописываем по мере скачивания. Если файл открыть не вышло (нет прав, нет места) —
 	// работаем как раньше, в памяти: обновление важнее, чем возможность его возобновить.
+	// Огрызок общий у экземпляров агента с общим бинарем (kervax-agent и kervax-agent@<имя>):
+	// два скачивания одной версии сразу дописывали в него вперемешку, докачка собирала из
+	// этого бинарь, и sha256 отвергал версию навсегда. Файл держим под flock; занят другим
+	// экземпляром - качаем только в памяти, его огрызок не трогаем.
 	var f *os.File
 	if part != "" {
-		if fh, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			f = fh
-			defer f.Close()
+		if fh, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600); err == nil {
+			if lerr := flockFn(int(fh.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); errors.Is(lerr, syscall.EWOULDBLOCK) {
+				fh.Close()
+			} else {
+				f = fh
+				defer f.Close()
+				if old, err := io.ReadAll(io.LimitReader(fh, int64(size))); err == nil && len(old) > 0 && len(old) < size {
+					buf = append(buf, old...) // продолжаем прошлую попытку
+					if resumed != nil {
+						*resumed = true
+					}
+				} else if err == nil && len(old) >= size {
+					fh.Truncate(0) // мусор: столько байт не бывает, качаем заново
+				}
+			}
 		}
 	}
 	client := panelClient(60 * time.Second)
@@ -1401,11 +1415,38 @@ func downloadBinary(base, ver string, art artifact) ([]byte, error) {
 	if errors.Is(gzErr, errGzBroken) {
 		fmt.Printf("kervax-agent: %v, качаю несжатый\n", gzErr)
 	}
-	bin, err := httpGetChunked(base+"/api/agent/download/"+runtime.GOARCH, art.Size, ver)
+	u := base + "/api/agent/download/" + runtime.GOARCH
+	resumed := false
+	bin, err := httpGetChunkedFrom(u, art.Size, ver, &resumed)
+	key := ver + " " + art.SHA256
+	if err == nil && resumed && !artifactMatches(bin, art) && resumeMismatch.Swap(key) != key {
+		// Огрызок прошлой попытки мог испортиться (сбой питания до записи данных на диск, порча
+		// файла), и склейка с ним не сходится с подписанным sha256. Это еще не подмена: огрызок
+		// выбрасываем и качаем с нуля. Вердикт выносит selfUpdate - по скачанному целиком или по
+		// второму несовпадению этой версии: на канале, который за попытку файл целиком не тянет,
+		// скачивание с нуля тоже кончается докачкой, и без этого чужой бинарь качался бы по кругу.
+		fmt.Printf("kervax-agent: докачанный бинарь %s не сошелся с подписанным, качаю заново с нуля\n", ver)
+		if pp := partPath(ver, art.Size); pp != "" {
+			os.Remove(pp)
+		}
+		bin, err = httpGetChunked(u, art.Size, ver)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("скачивание бинаря: %w", err)
 	}
+	if artifactMatches(bin, art) {
+		resumeMismatch.CompareAndSwap(key, "") // порча была своя: следующая снова получит перекачку
+	}
 	return bin, nil
+}
+
+// resumeMismatch - "<версия> <sha256>", у которой докачка уже раз не сошлась с подписанным
+var resumeMismatch atomic.Value // string
+
+// artifactMatches - размер и sha256 совпали с подписанным манифестом
+func artifactMatches(bin []byte, art artifact) bool {
+	sum := sha256.Sum256(bin)
+	return len(bin) == art.Size && hex.EncodeToString(sum[:]) == art.SHA256
 }
 
 // headSize - размер файла по HEAD (Content-Length); не 200 - ошибка.
@@ -7636,7 +7677,7 @@ func kubeCronEvents(cl *http.Client, kc *kubeConf, now time.Time) (map[string]ku
 var (
 	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;&]+`)
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretURL   = regexp.MustCompile(`(://[^/\s:@]+):[^@/\s]+@`)
+	secretURL   = regexp.MustCompile(`(://[^/\s:@"]*):[^/\s"]+@`) // и без логина, и с @ в пароле; не за кавычку строки JSON
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
 )
 
@@ -7670,11 +7711,14 @@ var (
 	}
 )
 
-// Пароли в аргументах внутри строки журнала (sudo пишет COMMAND=... целиком)
+// Пароли в аргументах внутри строки журнала (sudo пишет COMMAND=... целиком). У sshpass -p ПАРОЛЬ
+// и -pПАРОЛЬ - только среди опций самого sshpass (getopt "+f:d:p:P:heVv"), до команды, которую он
+// запускает: у ssh -p2221 - это порт. Значение в кавычках ('a b', "x") маскируется целиком
 var (
 	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--(?:password|passwd|pass|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)[^\s"']+`)
-	logSecretShort = regexp.MustCompile(`(\b(?:sshpass\s+-p|redis-cli\b[^\n]*?\s-a)\s+)[^\s"']+`)
+	logSecretShort = regexp.MustCompile(`(\bredis-cli\b[^\n]*?\s-a\s+)[^\s"']+`)
 	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader)\b[^\n]*?\s-p)[^\s"']+`)
+	logSshpass     = regexp.MustCompile(`(\bsshpass(?:\s+-[hVve]*[fdP]\s*(?:'[^']*'|"[^"]*"|[^\s"']+)|\s+-[hVve]+)*\s+-[hVve]*p\s*)(?:'[^']*'|"[^"]*"|[^\s"']+)`)
 )
 
 // scrubLog - журнал системы без секретов. Тот же scrubSecrets, кроме правила длинных токенов:
@@ -7685,6 +7729,7 @@ func scrubLog(s string) string {
 	s = secretKV.ReplaceAllString(s, "${1}***")
 	s = logSecretFlag.ReplaceAllString(s, "${1}***")
 	s = logSecretShort.ReplaceAllString(s, "${1}***")
+	s = logSshpass.ReplaceAllString(s, "${1}***")
 	return logMysqlP.ReplaceAllString(s, "${1}***")
 }
 
@@ -7696,23 +7741,86 @@ func scrubCmdline(cl string) string {
 		prog = filepath.Base(words[0])
 	}
 	maskNext := false
+	// пароль в кавычках из нескольких слов (bash -c "sshpass -p 'a b' ..."): маскируем до закрывающей
+	var quote byte
+	// sshpass в любом месте строки (sudo sshpass, timeout 30 sshpass, env A=1 sshpass, bash -c
+	// 'sshpass ...'): его опции - до первого слова без '-', дальше его команда (ssh -p2221 - это порт)
+	sshOpts, sshArg := false, false
 	for i, w := range words {
+		if quote != 0 {
+			words[i] = "***"
+			if strings.IndexByte(w, quote) >= 0 {
+				quote = 0
+			}
+			continue
+		}
 		if maskNext && w != "" {
 			words[i] = "***"
 			maskNext = false
+			quote = openQuote(w)
+			continue
+		}
+		if sshOpts && w != "" {
+			if sshArg { // аргумент -f/-d/-P
+				sshArg = false
+				continue
+			}
+			if w == "--" {
+				sshOpts = false
+				continue
+			}
+			if len(w) > 1 && w[0] == '-' {
+				out, next, pass := sshpassOpt(w)
+				if out != w { // пароль слитно: -pПАРОЛЬ, -p'начало пароля
+					quote = openQuote(w[len(out)-len("***"):])
+				}
+				words[i] = out
+				maskNext, sshArg = next && pass, next && !pass
+				continue
+			}
+			sshOpts = false
+		}
+		if !sshOpts && filepath.Base(w[strings.LastIndexAny(w, ";&|('\"")+1:]) == "sshpass" {
+			sshOpts, sshArg = true, false
 			continue
 		}
 		lw := strings.ToLower(w)
 		switch {
 		case cmdSecretFlags[lw]:
 			maskNext = true
-		case (prog == "sshpass" && w == "-p") || (prog == "redis-cli" && w == "-a"):
+		case prog == "redis-cli" && w == "-a":
 			maskNext = true
 		case cmdMysqlLike[prog] && strings.HasPrefix(w, "-p") && len(w) > 2 && !strings.HasPrefix(w, "-port"):
 			words[i] = "-p***"
 		}
 	}
 	return scrubSecrets(strings.Join(words, " "))
+}
+
+// openQuote - значение начинается кавычкой и в этом слове не закрыто: вернуть кавычку
+func openQuote(v string) byte {
+	if v == "" || (v[0] != '\'' && v[0] != '"') || (len(v) > 1 && strings.IndexByte(v[1:], v[0]) >= 0) {
+		return 0
+	}
+	return v[0]
+}
+
+// sshpassOpt - слово опций sshpass как его разбирает getopt "+f:d:p:P:heVv": флаги можно
+// склеить (-vpПАРОЛЬ), у f, d, P и p аргумент слитно или следующим словом. Пароль слитно
+// маскируется здесь; next - следующее слово аргумент опции, pass - этот аргумент пароль.
+func sshpassOpt(w string) (out string, next, pass bool) {
+	for j := 1; j < len(w); j++ {
+		switch w[j] {
+		case 'p':
+			if j+1 < len(w) {
+				return w[:j+1] + "***", false, false
+			}
+			return w, true, true
+		case 'f', 'd', 'P':
+			return w, j+1 == len(w), false
+		}
+	}
+	return w, false, false
 }
 
 // kubeVolumes — постоянные тома (PV). Нужны аудиту бэкапа: том на hostPath/local — это
@@ -7847,7 +7955,7 @@ func credVarLike(n string) bool {
 // secretVarLike — переменная СЕКРЕТНАЯ (пароль/токен)? plain-значение таких НЕ отдаём.
 func secretVarLike(n string) bool {
 	u := strings.ToUpper(n)
-	for _, k := range []string{"PASS", "SECRET", "TOKEN", "KEY"} {
+	for _, k := range []string{"PASS", "PWD", "SECRET", "TOKEN", "KEY"} {
 		if strings.Contains(u, k) {
 			return true
 		}
@@ -7984,8 +8092,11 @@ func kubePods(cl *http.Client, kc *kubeConf) ([]kubePod, bool) {
 					if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Name != "" {
 						ref.Secret = e.ValueFrom.SecretKeyRef.Name
 						ref.Key = e.ValueFrom.SecretKeyRef.Key
-					} else if e.Value != "" && !secretVarLike(e.Name) {
-						ref.Value = e.Value // plain — только НЕсекретные (user/database)
+					} else if e.Value != "" && !secretVarLike(e.Name) &&
+						!secretURL.MatchString(e.Value) && !secretKV.MatchString(e.Value) {
+						// plain — только НЕсекретные (user/database); DATABASE_URL с паролем в
+						// адресе - тоже кред-переменная по имени, но ее значение не отдаем
+						ref.Value = e.Value
 					} else {
 						continue // пароль plain-значением не отдаём; без источника бесполезен
 					}

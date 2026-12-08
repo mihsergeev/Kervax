@@ -6,7 +6,10 @@ package main
 // и том же месте.
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -260,4 +264,158 @@ func TestFetchRangeChecksContentRange(t *testing.T) {
 	if err == nil || len(b) != 0 {
 		t.Fatalf("кусок не с того байта принят: err=%v len=%d", err, len(b))
 	}
+}
+
+// Огрызок общий у экземпляров агента с общим бинарем. Пока его держит один экземпляр, второй
+// качает в памяти: не продолжает чужую недокачку и не дописывает в нее свои куски.
+func TestDownloadLeavesPartLockedByOtherInstance(t *testing.T) {
+	cleanupParts(t)
+	defer cleanupParts(t)
+	data := make([]byte, 64<<10)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	pp := partPath("9.7", len(data))
+	foreign := []byte("bytes of another instance")
+	if err := os.WriteFile(pp, foreign, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(pp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX); err != nil {
+		t.Skipf("flock: %v", err)
+	}
+	srv := flakyServer(t, data, len(data))
+	defer srv.Close()
+	bin, err := httpGetChunked(srv.URL, len(data), "9.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bin) != string(data) {
+		t.Fatal("скачанное собрано с чужим огрызком")
+	}
+	if b, _ := os.ReadFile(pp); string(b) != string(foreign) {
+		t.Fatalf("чужой огрызок изменен: %d байт", len(b))
+	}
+}
+
+// Битый огрызок прошлой попытки (сбой питания, порча) не выдается за подмену: склейка с ним не
+// сошлась с подписанным sha256 - огрызок выбрасывается, бинарь качается с нуля. Не сходится и
+// скачанное с нуля - его и получает selfUpdate для вердикта, без бесконечных перекачек.
+func TestResumedMismatchRedownloadsFromScratch(t *testing.T) {
+	cleanupParts(t)
+	defer cleanupParts(t)
+	data := make([]byte, 64<<10)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	run := func(served []byte, art artifact) ([]byte, int, error) {
+		pp := partPath("9.6", len(data))
+		if err := os.WriteFile(pp, make([]byte, 4096), 0o600); err != nil { // нули вместо данных
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		full := 0
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/agent/download-gz/", http.NotFound)
+		mux.HandleFunc("/api/agent/download/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+				mu.Lock()
+				full++
+				mu.Unlock()
+			}
+			http.ServeContent(w, r, "a", time.Time{}, strings.NewReader(string(served)))
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+		bin, err := downloadBinary(srv.URL, "9.6", art)
+		return bin, full, err
+	}
+	sum := sha256.Sum256(data)
+	art := artifact{SHA256: hex.EncodeToString(sum[:]), Size: len(data)}
+	bin, full, err := run(data, art)
+	if err != nil || !bytes.Equal(bin, data) || full != 1 {
+		t.Fatalf("битый огрызок: err=%v совпало=%v скачиваний с нуля=%d", err, bytes.Equal(bin, data), full)
+	}
+	// панель отдает не тот бинарь: одна перекачка с нуля, и selfUpdate увидит несовпадение
+	other := append([]byte{data[0] ^ 1}, data[1:]...)
+	bin, full, err = run(other, art)
+	if err != nil || !bytes.Equal(bin, other) || full != 1 {
+		t.Fatalf("чужой бинарь: err=%v скачиваний с нуля=%d", err, full)
+	}
+}
+
+// Канал за попытку целиком файл не тянет, а панель отдает не тот бинарь: перекачка с нуля тоже
+// кончается докачкой. Второе несовпадение той же версии - вердикт (бинарь уходит в selfUpdate),
+// а не новый круг: иначе нода качала бы чужой бинарь бесконечно. Вердикт - по второй целой копии:
+// 2 x 64 КБ по 40 КБ за цикл - четвертый цикл (первая копия сходится на втором).
+func TestResumedMismatchOnLossyLinkGivesVerdict(t *testing.T) {
+	cleanupParts(t)
+	defer cleanupParts(t)
+	oldB, oldM := dlBackoff, dlBackoffMax
+	dlBackoff, dlBackoffMax = time.Millisecond, 2*time.Millisecond
+	defer func() { dlBackoff, dlBackoffMax = oldB, oldM }()
+	data := make([]byte, 64<<10)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	other := append([]byte{data[0] ^ 1}, data[1:]...)
+	sum := sha256.Sum256(data)
+	art := artifact{SHA256: hex.EncodeToString(sum[:]), Size: len(data)}
+	for cycle := 1; cycle <= 6; cycle++ {
+		var mu sync.Mutex
+		sent := 0 // за цикл канал отдает не больше 40 КБ, дальше 502
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/agent/download-gz/", http.NotFound)
+		mux.HandleFunc("/api/agent/download/", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			left := 40<<10 - sent
+			mu.Unlock()
+			if left <= 0 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			rw := &cutWriter{ResponseWriter: w, left: left}
+			defer func() {
+				mu.Lock()
+				sent += rw.n
+				mu.Unlock()
+			}()
+			http.ServeContent(rw, r, "a", time.Time{}, bytes.NewReader(other))
+		})
+		srv := httptest.NewServer(mux)
+		bin, err := downloadBinary(srv.URL, "9.05", art)
+		srv.Close()
+		if err == nil {
+			if !bytes.Equal(bin, other) {
+				t.Fatalf("цикл %d: скачано не то, что отдала панель", cycle)
+			}
+			if cycle > 4 {
+				t.Fatalf("вердикт только на цикле %d", cycle)
+			}
+			return
+		}
+	}
+	t.Fatal("за 6 циклов вердикта нет: чужой бинарь качается по кругу")
+}
+
+// cutWriter обрывает ответ, отдав left байт
+type cutWriter struct {
+	http.ResponseWriter
+	n, left int
+}
+
+func (c *cutWriter) Write(b []byte) (int, error) {
+	if len(b) > c.left-c.n {
+		k, _ := c.ResponseWriter.Write(b[:c.left-c.n])
+		c.n += k
+		c.ResponseWriter.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	n, err := c.ResponseWriter.Write(b)
+	c.n += n
+	return n, err
 }
