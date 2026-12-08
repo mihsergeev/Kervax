@@ -7677,7 +7677,7 @@ func kubeCronEvents(cl *http.Client, kc *kubeConf, now time.Time) (map[string]ku
 var (
 	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;&]+`)
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretURL   = regexp.MustCompile(`(://[^/\s:@]*):[^/\s]+@`) // и без логина, и с @ в пароле: до последнего @ перед путем
+	secretURL   = regexp.MustCompile(`(://[^/\s:@"]*):[^/\s"]+@`) // и без логина, и с @ в пароле; не за кавычку строки JSON
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
 )
 

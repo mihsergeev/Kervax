@@ -373,3 +373,17 @@ func TestScrubSshpassAnywhereAndQuoted(t *testing.T) {
 		}
 	}
 }
+
+// Маска адреса не выходит за кавычку строки JSON; пароль с @ по-прежнему целиком
+func TestScrubURLStaysInsideJSONString(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"url":"http://h:80","by":"@ops"}`:                `{"url":"http://h:80","by":"@ops"}`,
+		`{"url":"redis://:fakepw@cache:6379","by":"@ops"}`: `{"url":"redis://:***@cache:6379","by":"@ops"}`,
+		"redis://:p@ss@cache:6379":                         "redis://:***@cache:6379",
+		"amqp://guest:fake@pw@mq:5672/vh":                  "amqp://guest:***@mq:5672/vh",
+	} {
+		if got := scrubSecrets(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
