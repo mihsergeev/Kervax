@@ -10,6 +10,7 @@ TOAST). SQLite без dbstat знает только размер всей ба�
 from __future__ import annotations
 
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select, text, update
@@ -62,7 +63,36 @@ FIXED = [
 # Чистка (collector._prune): строк в одной транзакции и секунд на запуск, остаток - в следующий
 PRUNE_BATCH = 20_000
 PRUNE_BUDGET_S = 60.0
+# Не уложилась в бюджет - следующий запуск через столько секунд, а не через prune_interval_seconds:
+# остаток в час по минуте разбирал бы снижение срока хранения (десятки миллионов строк) сутками
+PRUNE_CATCHUP_S = 300.0
 _clock = time.monotonic
+# остался ли остаток после последней чистки, по фабрике сессий (prune_batches -> prune_due)
+_backlog: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+# Строки 5xx обнуляются полосой (collector._prune): докуда дошла последняя доделанная чистка, по
+# фабрике сессий. Полоса - от этой границы с запасом в сутки; до первой доделанной (старт процесса)
+# - от начала. Фиксированная полоса в два дня оставляла строки с адресами клиентов на весь срок
+# хранения метрик, стоило чистке не пройти два дня (панель стояла, стадия падала)
+_lines_done: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def lines_floor(factory) -> datetime | None:
+    done = _lines_done.get(factory)
+    return None if done is None else done - timedelta(days=1)
+
+
+def lines_cleared(factory, until: datetime) -> None:
+    _lines_done[factory] = until
+
+
+def prune_due(factory, last: datetime | None, now: datetime, interval: float) -> bool:
+    """Пора ли чистка: раз в interval, а с остатком от прошлого запуска - через PRUNE_CATCHUP_S."""
+    if last is None:
+        return True
+    every = min(float(interval), PRUNE_CATCHUP_S) if _backlog.get(factory) else float(interval)
+    return (now - last).total_seconds() >= every
 
 
 async def prune_batches(factory, jobs, *, batch: int | None = None,
@@ -77,22 +107,33 @@ async def prune_batches(factory, jobs, *, batch: int | None = None,
     batch = max(1, int(PRUNE_BATCH if batch is None else batch))
     deadline = _clock() + max(0.0, float(PRUNE_BUDGET_S if budget is None else budget))
     done = {name: 0 for name, *_rest in jobs}
+    # следующая пачка - после последнего id предыдущей: строки, что не подошли под условие (у
+    # UPDATE это и вся уже обработанная часть), иначе перечитывались бы каждой пачкой заново,
+    # время пачки росло с размером таблицы. Условие по сроку постоянно, новые строки - с большим id
+    after: dict[str, int] = {}
     todo = list(jobs)
     while todo:
         for job in list(todo):
             if _clock() >= deadline:
+                _backlog[factory] = True
                 return done, [name for name, *_rest in todo]
             name, model, cond, values = job
-            ids = select(model.id).where(cond).order_by(model.id).limit(batch)
+            ids = select(model.id).where(cond)
+            if name in after:
+                ids = ids.where(model.id > after[name])
+            ids = ids.order_by(model.id).limit(batch)
             stmt = delete(model) if values is None else update(model).values(**values)
             async with factory() as session:
-                res = await session.execute(stmt.where(model.id.in_(ids))
-                                            .execution_options(synchronize_session=False))
+                got = (await session.execute(stmt.where(model.id.in_(ids)).returning(model.id)
+                                             .execution_options(synchronize_session=False))).scalars().all()
                 await session.commit()
-            n = max(res.rowcount or 0, 0)
+            n = len(got)
+            if got:
+                after[name] = max(got)
             done[name] += n
             if n < batch:
                 todo.remove(job)
+    _backlog.pop(factory, None)
     return done, []
 
 

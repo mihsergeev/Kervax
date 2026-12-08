@@ -370,6 +370,33 @@ async def test_prune_commits_each_batch_and_resumes(client, auth_headers, monkey
     assert len(commits) >= 3  # остаток (по строке в двух таблицах) и прочие таблицы - отдельными транзакциями
 
 
+async def test_prune_backlog_reruns_before_the_hour(client, auth_headers, monkeypatch):
+    """Чистка не уложилась в бюджет - следующая через PRUNE_CATCHUP_S, а не через час: остаток
+    после снижения срока хранения по минуте в час разбирался сутками. Доделала - снова раз в час."""
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "backlog-node")
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=4000)
+    async with factory() as s:
+        s.add_all([ServerMetric(server_id=sid, ts=old + timedelta(minutes=i)) for i in range(5)])
+        await s.commit()
+    jobs = [("server_metrics", ServerMetric, ServerMetric.ts < now - timedelta(days=1), None)]
+    hour = 3600
+    soon = now + timedelta(seconds=retention.PRUNE_CATCHUP_S + 1)
+    assert retention.prune_due(factory, None, now, hour)
+    ticks = iter([0.0, 0.0])  # срок и одна пачка, дальше бюджет кончился
+    monkeypatch.setattr(retention, "_clock", lambda: next(ticks, 1e9))
+    _done, left = await retention.prune_batches(factory, jobs, batch=2)
+    assert left == ["server_metrics"]
+    assert not retention.prune_due(factory, now, now + timedelta(seconds=60), hour)
+    assert retention.prune_due(factory, now, soon, hour)
+    monkeypatch.setattr(retention, "_clock", lambda: 0.0)
+    _done, left = await retention.prune_batches(factory, jobs, batch=2)
+    assert left == [] and await _count(factory, ServerMetric) == 0
+    assert not retention.prune_due(factory, now, soon, hour)
+    assert retention.prune_due(factory, now, now + timedelta(seconds=hour), hour)
+
+
 async def test_prune_clears_web_lines_once(client, auth_headers):
     """Строки 5xx старше недели обнуляются один раз: уже пустые (JSON null из ORM или NULL)
     повторно не переписываются, свежие остаются."""
@@ -390,6 +417,59 @@ async def test_prune_clears_web_lines_once(client, auth_headers):
     async with factory() as s:
         got = {r.src_ts: r.lines for r in await s.scalars(select(WebErrorSample).where(WebErrorSample.server_id == sid))}
     assert got == {1: None, 2: None, 3: None, 4: ["GET /b 502"]}
+
+
+async def test_prune_clears_web_lines_missed_by_the_band(client, auth_headers):
+    """Чистка не шла дольше двух дней (панель стояла, стадия падала): строки 5xx за пропущенные
+    дни тоже обнуляются, а не живут весь срок хранения метрик. Дальше - полосой с прошлой чистки."""
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "missed-node")
+    now = datetime.now(timezone.utc)
+    missed = now - retention.WEB_LINES_KEEP - timedelta(days=13)  # моложе server_days (30)
+    async with factory() as s:
+        s.add(WebErrorSample(server_id=sid, ts=missed, src_ts=1, e5=3, lines=["GET /a?ip=203.0.113.9 502"]))
+        await s.commit()
+    first = await collector._prune(factory, Settings())
+    assert first["web_error_lines"] == 1
+    async with factory() as s:
+        assert await s.scalar(select(WebErrorSample.lines).where(WebErrorSample.src_ts == 1)) is None
+    assert retention.lines_floor(factory) is not None
+    with _Sql(client) as sql:
+        await collector._prune(factory, Settings())
+    upd = [q for q in sql.stmts if q.lstrip().upper().startswith("UPDATE WEB_ERROR_SAMPLES")]
+    assert upd and all(q.count("web_error_samples.ts") >= 2 for q in upd)  # полоса: снизу и сверху
+
+
+async def test_prune_batches_continue_after_the_last_id(client, auth_headers, monkeypatch):
+    """Каждая следующая пачка начинается после последнего id предыдущей: обнуление строк 5xx без
+    нижней границы (первый запуск процесса) перечитывало уже обработанное каждой пачкой, и время
+    пачки росло с таблицей. Все строки в окне обнулены, пустые и свежие не тронуты."""
+    from sqlalchemy import Text, and_, cast
+
+    factory = _factory(client)
+    sid, _token = await _server(client, auth_headers, "after-id-node")
+    now = datetime.now(timezone.utc)
+    old = now - retention.WEB_LINES_KEEP - timedelta(days=20)
+    async with factory() as s:
+        for i in range(9):
+            s.add(WebErrorSample(server_id=sid, ts=old + timedelta(minutes=i), src_ts=i, e5=3,
+                                 lines=None if i in (2, 5) else [f"GET /{i} 502"]))
+        s.add(WebErrorSample(server_id=sid, ts=now, src_ts=99, e5=3, lines=["GET /new 502"]))
+        await s.commit()
+    W = WebErrorSample
+    cond = and_(W.server_id == sid, W.ts < now - retention.WEB_LINES_KEEP, W.lines.is_not(None),
+                cast(W.lines, Text) != "null")
+    monkeypatch.setattr(retention, "_clock", lambda: 0.0)
+    with _Sql(client) as sql:
+        done, left = await retention.prune_batches(factory, [("lines", W, cond, {"lines": null()})], batch=2)
+    assert done == {"lines": 7} and left == []
+    async with factory() as s:
+        got = {r.src_ts: r.lines for r in await s.scalars(select(W).where(W.server_id == sid))}
+    assert got == {**{i: None for i in range(9)}, 99: ["GET /new 502"]}
+    upd = [q for q in sql.stmts if q.lstrip().upper().startswith("UPDATE WEB_ERROR_SAMPLES")]
+    assert len(upd) == 4  # 2 + 2 + 2 + 1
+    assert "web_error_samples.id >" not in upd[0]
+    assert all("web_error_samples.id >" in q for q in upd[1:])
 
 
 # --- простои в отчете --------------------------------------------------------------------------

@@ -10664,6 +10664,10 @@ async def _prune(
     # docker/kube-команды (с логами) держим коротко — неделя, не тайм-серия
     cmd_floor = now - retention_mod.COMMANDS_KEEP
     W = WebErrorSample
+    lines_cut = now - lines_keep
+    lines_cond = [W.ts < lines_cut, W.lines.is_not(None), cast(W.lines, Text) != "null"]
+    if (floor := retention_mod.lines_floor(session_factory)) is not None:
+        lines_cond.append(W.ts > floor)
     # Таблицы с историей - пачками, каждая пачка своей транзакцией, с общим бюджетом времени
     # (retention_mod.prune_batches): после снижения срока или простоя одна транзакция на все
     # не укладывалась в command_timeout и откатывала всю чистку
@@ -10674,11 +10678,10 @@ async def _prune(
         ("server_metrics", ServerMetric, ServerMetric.ts < srv_cutoff, None),
         ("web_error_samples", W, W.ts < srv_cutoff, None),
         # Сами строки с 5xx - неделю: в них адреса клиентов и запросы целиком. Обнуляем
-        # полосой в два дня, чтобы не переписывать каждый раз весь месяц истории, и только там,
-        # где они еще есть: None из ORM лежит как JSON null, и без этого условия вся полоса
-        # переписывалась каждый час заново
-        ("web_error_lines", W, and_(W.ts < now - lines_keep, W.ts > now - lines_keep - timedelta(days=2),
-                                    W.lines.is_not(None), cast(W.lines, Text) != "null"), {"lines": null()}),
+        # полосой с прошлой доделанной чистки (retention_mod.lines_floor), чтобы не читать каждый
+        # раз весь месяц истории, и только там, где они еще есть: None из ORM лежит как JSON null,
+        # и без этого условия вся полоса переписывалась каждый час заново
+        ("web_error_lines", W, and_(*lines_cond), {"lines": null()}),
         ("oom_events", OomEvent, OomEvent.ts < srv_cutoff, None),
         ("link_samples", LinkSample, LinkSample.ts < srv_cutoff, None),
         # история алертов маленькая, а нужна надолго: "как часто это было за квартал"
@@ -10698,6 +10701,8 @@ async def _prune(
          and_(CheckIncident.ended_at.is_not(None), CheckIncident.ended_at < cutoff), None),
     ]
     done, left = await retention_mod.prune_batches(session_factory, jobs)
+    if "web_error_lines" not in left:
+        retention_mod.lines_cleared(session_factory, lines_cut)
     if left:
         log.info("чистка не уложилась в бюджет, остаток в следующий запуск: %s", ", ".join(left))
     # мелкие таблицы (свои правила, составной ключ) - одной короткой транзакцией
@@ -11140,10 +11145,9 @@ async def collector_loop(
                 session_factory, datetime.now(timezone.utc)))
             # Прунинг двигает границу ретеншена медленно — незачем каждый тик гонять
             # DELETE по 3 большим таблицам. Раз в prune_interval_seconds (по умолч. час).
+            # Не уложилась в бюджет - остаток через retention_mod.PRUNE_CATCHUP_S, а не через час.
             now = datetime.now(timezone.utc)
-            if last_prune is None or (
-                now - last_prune
-            ).total_seconds() >= settings.prune_interval_seconds:
+            if retention_mod.prune_due(session_factory, last_prune, now, settings.prune_interval_seconds):
                 await stage("прунинг", _prune(session_factory, settings))
                 last_prune = now
             await stage("учёт непокрытого", _track_uncovered(

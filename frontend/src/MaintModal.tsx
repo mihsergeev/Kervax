@@ -6,6 +6,7 @@ import {
   deleteMaint,
   listMaint,
   listServers,
+  maintTz,
   updateMaint,
   type CheckStatus,
   type MaintIn,
@@ -40,20 +41,62 @@ const DUR: [number, string][] = [
   [480, '8 ч'],
 ]
 
-const pad = (n: number) => String(n).padStart(2, '0')
-
-// datetime-local живет в часах браузера, API - в UTC
-function toLocalInput(iso: string): string {
-  const d = new Date(iso)
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+// Время окна - в поясе алертов tz (GET /api/maintenance/tz), API - в UTC. Сервер повторяет окно
+// и считает дни недели в поясе алертов, а форма показывала часы браузера: "пн 01:00", выбранное в
+// Алматы при алертах по Москве, повторялось в пн 23:00 по Москве, то есть во вторник по Алматы.
+// tz не пришел - часы браузера, как раньше.
+// Пояс алертов под именем, которое ему дает Intl браузера (алиасы вроде Etc/UTC и UTC сходятся
+// в одно), или undefined, если браузер такого пояса не знает: на нем падали бы и wall, и
+// toLocale* в schedText, поэтому проверка одна - при загрузке, дальше время по часам браузера
+function knownTz(tz?: string): string | undefined {
+  if (!tz) return undefined
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: tz }).resolvedOptions().timeZone
+  } catch {
+    return undefined
+  }
 }
 
-function schedText(w: MaintIn, t: T): string {
+function wall(ms: number, tz?: string): string {
+  const p: Record<string, string> = {}
+  for (const x of new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).formatToParts(new Date(ms)))
+    p[x.type] = x.value
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`
+}
+
+function toLocalInput(iso: string, tz?: string): string {
+  return wall(Date.parse(iso), tz)
+}
+
+// "2026-03-08T02:30" в поясе tz -> ISO в UTC, как это время понимает сервер (zoneinfo, fold=0):
+// двусмысленное (перевод назад) - первое из двух, несуществующее (перевод вперед) - со сдвигом
+// до перехода, то есть на час позже по часам после него
+function fromLocalInput(v: string, tz?: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(v)
+  if (!m) return new Date(v).toISOString()
+  const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5])
+  const shift = (ms: number) => Date.parse(`${wall(ms, tz)}:00Z`) - Math.floor(ms / 60_000) * 60_000
+  const before = guess - shift(guess - 86_400_000)
+  const after = guess - shift(guess + 86_400_000)
+  const ok = [before, after].filter((ms) => wall(ms, tz) === v.slice(0, 16))
+  return new Date(ok.length ? Math.min(...ok) : before).toISOString()
+}
+
+function schedText(w: MaintIn, t: T, tz?: string): string {
   const s = new Date(w.starts_at)
   const e = new Date(w.ends_at)
-  const hm = (d: Date) => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  const dm = (d: Date) => d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })
-  if (!w.repeat) return `${dm(s)} ${hm(s)} - ${s.toDateString() === e.toDateString() ? hm(e) : `${dm(e)} ${hm(e)}`}`
+  const hm = (d: Date) => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: tz })
+  const dm = (d: Date) => d.toLocaleDateString([], { day: '2-digit', month: '2-digit', timeZone: tz })
+  const sameDay = wall(s.getTime(), tz).slice(0, 10) === wall(e.getTime(), tz).slice(0, 10)
+  if (!w.repeat) return `${dm(s)} ${hm(s)} - ${sameDay ? hm(e) : `${dm(e)} ${hm(e)}`}`
   const days = w.repeat === 'daily' ? t('каждый день') : w.weekdays.map((d) => t(WD[d])).join(', ')
   return `${days} ${hm(s)}-${hm(e)}`
 }
@@ -76,9 +119,10 @@ function inShort(iso: string, t: T): string {
   return t('{n} дн', { n: Math.round(sec / 86400) })
 }
 
-function emptyForm(): MaintIn {
-  const s = new Date(Date.now() + 3600_000)
-  s.setMinutes(0, 0, 0)
+// начало - следующий полный час по поясу алертов (в поясах со сдвигом xx:30 полный час браузера
+// там не полный)
+function emptyForm(tz?: string): MaintIn {
+  const s = new Date(fromLocalInput(`${wall(Date.now() + 3600_000, tz).slice(0, 13)}:00`, tz))
   return {
     title: '',
     server_ids: [],
@@ -128,10 +172,13 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const [checks, setChecks] = useState<Chk[]>([])
   const [sec, setSec] = useState('over')
   const [draft, setDraft] = useState<{ id: number; form: MaintIn } | null>(null)
-  const [nForm, setNForm] = useState<MaintIn>(emptyForm)
+  const [nForm, setNForm] = useState<MaintIn>(() => emptyForm())
+  const nForm0 = useRef(nForm)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
+  const [tz, setTz] = useState<string | undefined>(undefined)
+  const [badTz, setBadTz] = useState<string | undefined>(undefined)
   const mainRef = useRef<HTMLDivElement>(null)
 
   const fail = useCallback(
@@ -144,6 +191,15 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const load = useCallback(() => listMaint().then(setItems).catch(fail), [fail])
   useEffect(() => {
     load()
+    maintTz()
+      .then((r) => {
+        const z = knownTz(r.tz)
+        setTz(z)
+        setBadTz(r.tz && !z ? r.tz : undefined)
+        // нетронутая форма нового окна - с полным часом уже по поясу алертов
+        if (z) setNForm((f) => (f === nForm0.current ? emptyForm(z) : f))
+      })
+      .catch(() => {})
     listServers()
       .then((ss) =>
         setServers(
@@ -215,7 +271,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const create = () =>
     act(async () => {
       const w = await createMaint(nForm)
-      setNForm(emptyForm())
+      setNForm(emptyForm(tz))
       await load()
       maintReload()
       setSec(`w${w.id}`)
@@ -430,7 +486,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                                 </button>{' '}
                                 {w.active && <span className="type-chip maint-live">{t('идет')}</span>}
                               </td>
-                              <td className="small">{schedText(w, t)}</td>
+                              <td className="small">{schedText(w, t, tz)}</td>
                               <td className="muted small hide-m">{scope(w)}</td>
                             </tr>
                           ))}
@@ -451,7 +507,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                     </p>
                     <div className="ans-kv small">
                       <span className="muted">{t('Когда')}</span>
-                      <span>{schedText(curW, t)}</span>
+                      <span>{schedText(curW, t, tz)}</span>
                       <span className="muted">{t('Затронет')}</span>
                       <span>{scope(curW)}</span>
                       <span className="muted">{t('Сверка после окна')}</span>
@@ -498,7 +554,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                     {!isViewer && (
                       <>
                         <div className="srv-nav-grp rt-cap">{t('Настройки окна')}</div>
-                        <MaintFields form={form} setForm={setForm} servers={servers} checks={checks} full />
+                        <MaintFields form={form} setForm={setForm} servers={servers} checks={checks} full tz={tz} badTz={badTz} />
                         <div className="srv-nav-grp rt-cap">{t('Удаление')}</div>
                         <div className="ans-acts">
                           <button className="ghost danger-btn" disabled={busy} onClick={() => remove(curW)}>
@@ -515,7 +571,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                     <p className="muted small al-lead">
                       {t('Что делаем, когда и что затронет. Сверка после окна включена, ее и заметку можно поменять в разделе окна после создания.')}
                     </p>
-                    <MaintFields form={nForm} setForm={setNForm} servers={servers} checks={checks} />
+                    <MaintFields form={nForm} setForm={setNForm} servers={servers} checks={checks} tz={tz} badTz={badTz} />
                     <div className="ans-acts">
                       <button
                         onClick={create}
@@ -539,7 +595,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
           ) : dirty ? (
             <span className="al-dirty small">
               <span className="lk-dot lk-dot-warn" />
-              {t('Есть несохраненные изменения')} · {form && schedText(form, t)}
+              {t('Есть несохраненные изменения')} · {form && schedText(form, t, tz)}
             </span>
           ) : items && sorted.length > 0 ? (
             <span className="muted small">
@@ -572,18 +628,22 @@ function MaintFields({
   servers,
   checks,
   full,
+  tz,
+  badTz,
 }: {
   form: MaintIn
   setForm: (f: MaintIn) => void
   servers: Srv[]
   checks: Chk[]
   full?: boolean
+  tz?: string
+  badTz?: string
 }) {
   const { t } = useI18n()
   const set = (p: Partial<MaintIn>) => setForm({ ...form, ...p })
   const setTime = (key: 'starts_at' | 'ends_at', v: string) => {
     if (!v) return
-    const iso = new Date(v).toISOString()
+    const iso = fromLocalInput(v, tz)
     // сдвинули начало - конец едет следом, длительность та же
     if (key === 'starts_at') {
       const dur = Date.parse(form.ends_at) - Date.parse(form.starts_at)
@@ -610,11 +670,11 @@ function MaintFields({
       <div className="maint-times">
         <label className="field">
           <span>{t('Начало')}</span>
-          <input type="datetime-local" value={toLocalInput(form.starts_at)} onChange={(e) => setTime('starts_at', e.target.value)} />
+          <input type="datetime-local" value={toLocalInput(form.starts_at, tz)} onChange={(e) => setTime('starts_at', e.target.value)} />
         </label>
         <label className="field">
           <span>{t('Конец')}</span>
-          <input type="datetime-local" value={toLocalInput(form.ends_at)} onChange={(e) => setTime('ends_at', e.target.value)} />
+          <input type="datetime-local" value={toLocalInput(form.ends_at, tz)} onChange={(e) => setTime('ends_at', e.target.value)} />
         </label>
         <label className="field">
           <span>{t('Повтор')}</span>
@@ -625,6 +685,14 @@ function MaintFields({
           </select>
         </label>
       </div>
+      {tz && tz !== Intl.DateTimeFormat().resolvedOptions().timeZone && (
+        <div className="muted small">{t('Время - по часовому поясу алертов: {tz}', { tz })}</div>
+      )}
+      {badTz && (
+        <div className="muted small">
+          {t('Браузер не знает часовой пояс алертов {tz}: время - по часам браузера', { tz: badTz })}
+        </div>
+      )}
       <div className="rt-row">
         {!form.repeat && (
           <button className="ghost small" onClick={startNow}>

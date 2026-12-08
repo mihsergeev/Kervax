@@ -26,6 +26,9 @@ s = pathlib.Path(os.environ['DEPLOY_FIXTURE_STATE'])
 with (s/'calls').open('a') as f: f.write(json.dumps(a)+'\n')
 mode = os.environ.get('DEPLOY_FIXTURE_MODE', '')
 if a[0] == 'inspect':
+    if 'config-hash' in a[2]:
+        print('db-hash')
+        sys.exit(0)
     if a[2] == '{{.State.StartedAt}}':
         from datetime import datetime, timezone
         print(datetime.fromtimestamp(time.time()-1, timezone.utc).isoformat())
@@ -34,11 +37,19 @@ if a[0] == 'inspect':
     service = a[-1].removeprefix('kervax-').removesuffix('-1')
     print('fixture-'+service+':latest' if 'Config.Image' in a[2] else 'sha256:old-'+service)
 elif a[:2] == ['image', 'inspect']:
+    if a[-1] == 'postgres:fixture' and mode in ('db-pull-fail', 'db-pulled'): sys.exit(0)
     print('sha256:older-image')
 elif a[0] == 'tag':
     if mode == 'tag-fail' and a[-1].endswith(':prev'): sys.exit(23)
 elif a[0] == 'compose':
-    if 'config' in a:
+    if 'config' in a and '--hash' in a:
+        new = mode.startswith('db-') and pathlib.Path('app.txt').read_text() == 'new application'
+        print('db ' + ('new-db-hash' if new else 'db-hash'))
+    elif 'config' in a and '--images' in a:
+        print('postgres:fixture')
+    elif 'pull' in a:
+        if mode == 'db-pull-fail': print('manifest unknown', file=sys.stderr); sys.exit(27)
+    elif 'config' in a:
         print(json.dumps({'services':{'backend':{'environment':{'KERVAX_AGENT_SOURCE_GUARD':'1'}}}}))
     elif 'build' in a:
         (s/'built').touch()
@@ -282,6 +293,39 @@ def test_success_and_repeat_keep_private_settings_and_report_stderr_progress(dep
     assert repeat.returncode == 0, repeat.stdout+repeat.stderr
     assert (second / 'run.status').read_text().strip() == 'ok'
     assert_protected(deployment)
+
+
+@pytest.mark.parametrize('mode', ['', 'db-changed'])
+def test_changed_db_definition_stops_services_before_db_is_recreated(deployment, mode):
+    """compose recreates db whose definition changed together with the release: the old backend
+    and scheduler stop first, so Postgres does not restart under an alert being sent."""
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode == 0 and status == 'ok', result.stdout+result.stderr
+    stops = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'stop' in a]
+    ups = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'up' in a]
+    if mode:
+        assert len(stops) == 1 and stops[0] < ups[0]
+        assert calls[stops[0]][-2:] == ['backend', 'frontend']
+        assert 'the db definition changed' in result.stdout
+    else:
+        assert not stops
+
+
+@pytest.mark.parametrize('mode', ['db-changed', 'db-pulled', 'db-pull-fail'])
+def test_db_image_is_here_before_the_services_stop(deployment, mode):
+    """A new db image is pulled before the services stop; a failed pull leaves them running."""
+    result, status, calls = execute(deployment, mode)
+    stops = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'stop' in a]
+    pulls = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'pull' in a]
+    if mode == 'db-changed':
+        assert status == 'ok' and not pulls and len(stops) == 1
+    elif mode == 'db-pulled':
+        assert status == 'ok', result.stdout+result.stderr
+        assert len(pulls) == 1 and len(stops) == 1 and pulls[0] < stops[0]
+    else:
+        assert status == 'rolled-back', result.stdout+result.stderr
+        assert pulls and not stops
+        assert 'the services were not stopped' in result.stdout
 
 
 def test_database_password_is_not_in_docker_arguments(deployment):
