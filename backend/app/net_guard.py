@@ -18,6 +18,8 @@ from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 import httpx
+# приватные имена httpx (env_proxied): пропали при обновлении - падает импорт, старт и CI, а не отправка
+from httpx._utils import URLPattern, get_environment_proxies
 
 FORBIDDEN = "forbidden"
 INTERNAL = "internal"
@@ -184,8 +186,6 @@ def env_proxied(url: str) -> bool:
     правилам httpx, а не urllib): разойдись они - вебхук за прокси шел бы напрямую или клиент
     без закрепления адреса ходил бы напрямую. Приватные API httpx, версию фиксирует
     tests/test_webhook_proxy.py."""
-    from httpx._utils import URLPattern, get_environment_proxies
-
     try:
         target = httpx.URL(url)
     except httpx.InvalidURL:
