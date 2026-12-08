@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.197] - 2026-12-08
+
+- docker-origin-setup 0.3 writes its version marker from the script version. 0.2 still wrote 0.1, so the panel kept every node with it outdated and the helpers playbook reinstalled it on every run. Update it with the helpers playbook.
+
 ## [1.8.196] - 2026-12-08
 
 - Nothing runs in a container unless a quarter of its memory limit is left (8 to 64 MiB; half, at least 16 MiB, where memory.oom.group makes the OOM killer take the whole cgroup), instead of a flat 64 MiB that never let a helper into a container limited to 64-128 MiB. The same check now guards the dumps of backup-setup, the version and background migration reads of gitlab-setup and rest-server --version of backupserver-setup.
