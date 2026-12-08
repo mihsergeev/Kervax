@@ -108,7 +108,7 @@ async def test_filesystem_without_locks_does_not_stop_the_only_scheduler(tmp_pat
     try:
         assert await lock.acquire(stop)
         assert "недоступна" in caplog.text and "держит другой" not in caplog.text
-        assert not lock.needed and await lock.held()
+        assert await lock.held()  # без блокировки, но работаем
     finally:
         await lock.release()
         await engine.dispose()
@@ -163,3 +163,63 @@ async def test_stop_while_waiting_releases_the_lock_resources(tmp_path, monkeypa
         await holder.release()
         await holder_engine.dispose()
         await engine.dispose()
+
+
+async def test_lock_is_taken_again_once_the_filesystem_allows_it(tmp_path, monkeypatch, caplog):
+    # сбой блокировки бывает временным (EMFILE, ENOLCK): без нее планировщик пробует ее снова перед стадиями и
+    # возвращает защиту от второго экземпляра. ERROR в лог - при переходе, а не на каждой попытке
+    import errno
+
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'again.db').as_posix()}"
+    (e1, f1), (e2, f2) = create_engine_and_factory(url), create_engine_and_factory(url)
+    broken = {"on": True}
+    real = instance_lock.fcntl.flock if instance_lock.fcntl is not None else instance_lock.msvcrt.locking
+
+    def flaky(*args):
+        if broken["on"]:
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+        return real(*args)
+
+    if instance_lock.fcntl is not None:
+        monkeypatch.setattr(instance_lock.fcntl, "flock", flaky)
+    else:
+        monkeypatch.setattr(instance_lock.msvcrt, "locking", flaky)
+    monkeypatch.setattr(instance_lock, "RETRY_S", 0.05)
+    caplog.set_level(logging.INFO, logger="kervax.scheduler")
+    first, second = instance_lock.InstanceLock(f1), instance_lock.InstanceLock(f2)
+    try:
+        assert await first.acquire()  # без блокировки
+        for _ in range(5):
+            assert await first.held()  # попытки перед стадиями
+        assert [r.levelname for r in caplog.records] == ["ERROR"]  # один раз, при переходе
+        broken["on"] = False
+        assert await first.held()  # блокировка снова взята
+        assert "снова взята" in caplog.text and len(caplog.records) == 2
+        stop = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.3, stop.set)
+        assert not await second.acquire(stop)  # второй снова ждет
+    finally:
+        await first.release()
+        await second.release()
+        await e1.dispose()
+        await e2.dispose()
+
+
+async def test_instance_that_ran_without_the_lock_stops_when_another_one_took_it(tmp_path, monkeypatch):
+    # первый шел без блокировки, за это время ее взял второй: первый при следующей проверке останавливается
+    import errno
+
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'took.db').as_posix()}"
+    (e1, f1), (e2, f2) = create_engine_and_factory(url), create_engine_and_factory(url)
+    first, second = instance_lock.InstanceLock(f1), instance_lock.InstanceLock(f2)
+    try:
+        with monkeypatch.context() as patch:
+            _no_locks(patch, errno.ENOLCK)
+            assert await first.acquire()
+        assert await second.acquire()
+        assert not await first.held()
+    finally:
+        await first.release()
+        await second.release()
+        await e1.dispose()
+        await e2.dispose()

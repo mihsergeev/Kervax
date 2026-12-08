@@ -8,7 +8,8 @@ PostgreSQL: session advisory lock на отдельном соединении �
 keepalive сессии (_PG_SESSION) за пару минут, а не за два часа по умолчанию ядра.
 SQLite: flock на файле рядом с базой, его снимает ОС при смерти процесса. Файловая система без
 блокировок или каталог без права записи - работаем без нее, как до нее: SQLite - один контейнер, и
-остановить единственный планировщик хуже, чем не защититься от второго.
+остановить единственный планировщик хуже, чем не защититься от второго. Без нее блокировка пробуется
+снова при каждой проверке (acquire, held перед стадией): сбой мог быть временным (EMFILE, ENOLCK).
 """
 from __future__ import annotations
 
@@ -51,12 +52,12 @@ class InstanceLock:
         self._engine: AsyncEngine | None = None
         self._conn: AsyncConnection | None = None
         self._fd: int | None = None
-        self._without = False  # SQLite: блокировку взять нечем, работаем без нее
+        self._without = False  # SQLite: блокировку взять нечем, работаем без нее и пробуем снова
 
     @property
     def needed(self) -> bool:
         if self._kind == "sqlite":
-            return bool(self._url.database) and self._url.database != ":memory:" and not self._without
+            return bool(self._url.database) and self._url.database != ":memory:"
         return self._kind == "postgresql"
 
     async def _setup(self, conn: AsyncConnection) -> None:
@@ -101,11 +102,19 @@ class InstanceLock:
                     return False
                 raise
         except OSError as exc:
-            # не "занято", а нечем: только второй экземпляр без защиты, а не стоящий единственный
-            log.error("блокировка экземпляра планировщика недоступна (%s: %s, файл %s): работаю без нее, второй "
-                      "экземпляр с этой базой не будет остановлен", type(exc).__name__, exc.strerror or exc, path)
+            # не "занято", а нечем: только второй экземпляр без защиты, а не стоящий единственный. В лог - при
+            # переходе, а не на каждой попытке (они идут перед каждой стадией)
+            if not self._without:
+                log.error("блокировка экземпляра планировщика недоступна (%s: %s, файл %s): работаю без нее, второй "
+                          "экземпляр с этой базой не будет остановлен; пробую снова", type(exc).__name__,
+                          exc.strerror or exc, path)
             await self._drop()
             self._without = True
+            return True
+        if self._without:
+            log.error("блокировка экземпляра планировщика снова взята (файл %s): второй экземпляр снова будет ждать",
+                      path)
+            self._without = False
         return True
 
     async def _drop(self) -> None:
@@ -161,8 +170,12 @@ class InstanceLock:
     async def held(self) -> bool:
         """Блокировка все еще наша. Соединение с ней оборвалось (рестарт базы, сессию закрыли) - она ушла
         вместе с сессией, ее мог взять другой экземпляр: False, соединение закрыто, ждать снова - acquire."""
-        if not self.needed or self._kind != "postgresql":
+        if not self.needed:
             return True
+        if self._kind != "postgresql":
+            # SQLite: flock держится, пока открыт дескриптор. Работали без блокировки - пробуем взять ее снова;
+            # занята - ее взял другой экземпляр, пока мы шли без нее: останавливаемся, как при потере
+            return not self._without or await self._try()
         try:
             if self._conn is not None:
                 await self._conn.scalar(text("SELECT 1"))
