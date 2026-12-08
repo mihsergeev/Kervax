@@ -46,7 +46,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app import backup_unit, tg_fmt
+from app import backup_unit, bg_tasks, tg_fmt
 from app.models import Server
 
 log = logging.getLogger("kervax.gitlab")
@@ -273,7 +273,7 @@ async def refresh(session_factory, now: datetime) -> None:
             await session.commit()
         set_feed(d)
 
-    _running = asyncio.create_task(run())
+    _running = bg_tasks.spawn(run(), "выпуски GitLab")
 
 
 def _empty(fd: dict | None) -> set[tuple[str, int]]:

@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import alerts, audit, backup, backup_growth, checks as checks_exec, custom_backups, docker_exposure, flaky, heartbeat, settings_store
 from app import backup_command_result, backup_state, backup_verify
+from app import bg_tasks
 from app.dump_lifecycle import dump_paused, paused_dump_targets
 from app import report_progress
 from app import backup_transfer, bsrv_mirror
@@ -11038,6 +11039,8 @@ _CLOSE_RESERVE = 3.0
 # уточнит просрочка аренды (LeaseExpired, uncertain). Сверх бюджета ждать нельзя: main отменяет
 # планировщик через _STOP_GRACE после сигнала и ждет отмену только _CANCEL_WAIT
 _SETTLE_DELIVERY = STOP_BUDGET - _CLOSE_RESERVE
+# Остановка: сколько ждать отмену фоновых задач стадий (bg_tasks) - как отмену бота и пульса
+_BG_CANCEL_WAIT = 2.0
 
 
 def _settle_timeout(elapsed: float | None, budget: float = STOP_BUDGET) -> float:
@@ -11210,8 +11213,11 @@ async def collector_loop(
         heartbeat.IN_SCHEDULER.reset(in_scheduler)
         # STOP снимаем и при повторной отмене посреди ожиданий ниже
         try:
-            # дождаться отмены: иначе бот и пульс доживают до закрытия базы и цикла событий
-            await asyncio.wait({hb_task, tg_task, pause_task}, timeout=2)
+            # дождаться отмены: иначе бот и пульс доживают до закрытия базы и цикла событий. Фоновые
+            # задачи стадий (порты, эталон связи, признаки взлома, выпуски GitLab, базы уязвимостей)
+            # тоже: после выхода вызывающий закрывает пул (engine.dispose)
+            await asyncio.gather(asyncio.wait({hb_task, tg_task, pause_task}, timeout=2),
+                                 bg_tasks.shutdown(_BG_CANCEL_WAIT))
             # отмена бота не обрывает его POST в Telegram: исход дописывается, ждем его до закрытия базы,
             # но не дольше остатка бюджета остановки
             if stop_seen is not None:
