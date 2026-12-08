@@ -177,6 +177,25 @@ async def host_class(host: str, timeout: float = 3.0) -> str:
     return cls
 
 
+def env_proxied(url: str) -> bool:
+    """Пойдет ли запрос обычного httpx-клиента (trust_env) на url через прокси из окружения.
+    Решение то же, что у httpx (0.28: Client._get_proxy_map и _transport_for_url, NO_PROXY по
+    правилам httpx, а не urllib): разойдись они - вебхук за прокси шел бы напрямую или клиент
+    без закрепления адреса ходил бы напрямую. Приватные API httpx, версию фиксирует
+    tests/test_webhook_proxy.py."""
+    from httpx._utils import URLPattern, get_environment_proxies
+
+    try:
+        target = httpx.URL(url)
+    except httpx.InvalidURL:
+        return False
+    mounts = sorted(((URLPattern(k), v) for k, v in get_environment_proxies().items()), key=lambda m: m[0])
+    for pattern, proxy in mounts:
+        if pattern.matches(target):
+            return proxy is not None
+    return False
+
+
 def request_hook(allow_internal: bool = True):
     """event_hooks["request"] для httpx: первый запрос задает, внешний ли это адрес, каждый
     следующий (редирект) не может уйти внутрь, если начинали снаружи. Для проверки из локации

@@ -8,7 +8,6 @@ import contextvars
 import html
 import logging
 import re
-import urllib.request
 
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
@@ -553,15 +552,6 @@ def webhook_text(text: str, parse_mode: str | None = None) -> str:
 HOOK_FORBIDDEN_TEXT = "адрес закрыт (метаданные облака, link-local)"
 
 
-def _env_proxied(url: str) -> bool:
-    """Панели задан прокси в окружении (HTTPS_PROXY): адрес вебхука тогда резолвит прокси, и
-    закрепить его панель не может - остается проверка имени по DNS панели перед отправкой."""
-    parts = urlsplit(url)
-    proxies = urllib.request.getproxies_environment()
-    return bool(proxies.get(parts.scheme) or proxies.get("all")) and not urllib.request.proxy_bypass_environment(
-        parts.hostname or "", proxies)
-
-
 class _Link:
     """Связь на одну отправку пачки (dispatch): один http-клиент на все сообщения и память о
     том, что Telegram или вебхук не отвечают. Без нее при недоступном api.telegram.org каждое
@@ -586,7 +576,7 @@ class _Link:
         """Клиент вебхука на всю пачку. Без прокси - со своим транспортом (net_guard.MonitorTransport):
         адрес проверяется и закрепляется на каждом запросе. С прокси из окружения - общий клиент."""
         if self.hook_http is None:
-            if _env_proxied(url):
+            if net_guard.env_proxied(url):
                 self.hook_proxied = True
                 self.hook_http = await self.client()
             else:
