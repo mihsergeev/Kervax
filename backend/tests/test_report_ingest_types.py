@@ -152,3 +152,20 @@ async def test_site_probe_results_are_capped(client, auth_headers, monkeypatch):
     body = {"hostname": "h", "agent_version": "2.90", "clock_unix": int(time.time()), "site_probes": probes}
     assert (await client.post("/api/agent/report", json=body, headers=h)).status_code == 200
     assert seen == [servers_api._PROBE_RESULTS_MAX]
+
+
+async def test_autoban_ban_number_defaults_to_one(client, auth_headers, fresh_autoban):
+    """Номер бана адреса за 30 дней: нет его или он кривой - первый, как раньше."""
+    from app.models import AutobanBan
+
+    sid, h = await _enroll(client, auth_headers, "ab-n1")
+    now = int(time.time())
+    bans = [{"ip": f"198.51.100.{i + 10}", "since": now - 60, "until": now + 600, **extra}
+            for i, extra in enumerate([{}, {"n": None}, {"n": "x"}, {"n": [2]}, {"n": 3}, {"n": 10**400}])]
+    body = {"hostname": "h", "agent_version": "2.90", "clock_unix": now,
+            "extras": {"autoban": {"v": 1, "ts": now, "bans": bans}}}
+    assert (await client.post("/api/agent/report", json=body, headers=h)).status_code == 200
+    factory = client._transport.app.state.session_factory
+    async with factory() as s:
+        rows = {r.ip: r.n for r in await s.scalars(select(AutobanBan).where(AutobanBan.server_id == sid))}
+    assert [rows[b["ip"]] for b in bans] == [1, 1, 1, 1, 3, 1]

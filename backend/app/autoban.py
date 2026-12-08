@@ -56,7 +56,7 @@ _ENDS = ("expired", "unban", "gone")
 def _num(v, default: float = 0.0) -> float:
     try:
         return float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -285,7 +285,7 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
         if r is None:
             session.add(AutobanBan(
                 server_id=srv.id, ip=str(x["ip"])[:64], since=_ts(x.get("since")), until=_ts(x.get("until")) or now,
-                n=count(x.get("n", 1)), hits=count(x.get("hits")), paths=_paths(x), more=count(x.get("more")),
+                n=count(_num(x.get("n"), 1)), hits=count(x.get("hits")), paths=_paths(x), more=count(x.get("more")),
                 where=str(x.get("where") or "")[:120], watch=bool(x.get("w")), seen=count(x.get("seen")),
                 end="", digested=bool(x.get("w"))))
             continue
