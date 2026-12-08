@@ -357,6 +357,9 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         (tpl / ".git").mkdir(parents=True)
         (tpl / "ops").mkdir()
         shutil.copy(ROOT / ".env.example", tpl / ".env.example")
+        # режим как в клоне git: копия дерева с другим режимом (0777 с файловой системы Windows)
+        # давала бы .env 0700 и ложное падение проверки режима ниже
+        (tpl / ".env.example").chmod(0o644)
         (tpl / "ops" / "agent-proxy-peers-setup.sh").write_text("exit 0\n")
         real_cp = shutil.which("cp")
         _stub(b, "id", 'echo 0\n')
