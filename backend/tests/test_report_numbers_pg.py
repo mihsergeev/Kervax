@@ -139,10 +139,18 @@ async def test_number_in_text_field_is_rejected(client, auth_headers):
         srv = await s.get(Server, sid)
         srv.target_agent_version = "2.91"
         await s.commit()
-    # hostname - исключение и раньше: кривое имя не берется, отчет принимается (schemas._hostname_ok)
-    for bad in ({"agent_version": 1e300}, {"agent_version": 2**70}, {"platform": 2**70}):
+    # hostname - как остальные строковые поля: не строка - 422 (раньше schemas._hostname_ok превращал
+    # ее в "" и принимал отчет). Кривая строка по-прежнему не роняет отчет, имя просто не берется
+    for bad in ({"agent_version": 1e300}, {"agent_version": 2**70}, {"platform": 2**70},
+                {"hostname": 2**70}, {"hostname": 1e300}, {"hostname": 7}, {"hostname": None},
+                {"hostname": ["h"]}, {"hostname": {"n": "h"}}):
         r = await client.post("/api/agent/report", json=_body(**bad), headers=h)
         assert r.status_code == 422, (bad, r.text)
     async with _factory(client)() as s:
         srv = await s.get(Server, sid)
-    assert srv.agent_version == "2.90" and srv.target_agent_version == "2.91"
+    assert srv.agent_version == "2.90" and srv.target_agent_version == "2.91" and srv.hostname == "h"
+    r = await client.post("/api/agent/report", json=_body(hostname="h; rm -rf /"), headers=h)
+    assert r.status_code == 200, r.text
+    async with _factory(client)() as s:
+        srv = await s.get(Server, sid)
+    assert srv.hostname == "h"  # кривое имя не берется, прежнее остается

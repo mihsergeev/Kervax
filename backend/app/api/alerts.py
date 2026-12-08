@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from sqlalchemy import func, or_, select, update
 
-from app import alerts, audit, collector, heartbeat, notification_store, panel_errors, settings_store, tg_bot
+from app import (
+    alerts, audit, collector, heartbeat, net_guard, notification_store, panel_errors, settings_store, tg_bot,
+)
 from app.config import get_settings
 from app.deps import AdminUser, SessionDep
 from app.models import AuditLog, Check, NotificationDelivery, NotificationEvent, Server, User
@@ -200,12 +202,27 @@ def _channel_error(body: AlertConfigIn) -> str:
     return ""
 
 
+# Внутренний адрес у вебхука и API Telegram законен (Mattermost или свой Bot API в той же сети), а
+# метаданные облака, link-local и мультикаст закрыты, как у мониторов (app/net_guard.py). Вебхук
+# проверяется еще и при каждой отправке (alerts._Link.hook): DNS может смениться после сохранения
+HOOK_CLOSED_TEXT = "URL вебхука ведет на закрытый адрес (метаданные облака, link-local)"
+API_CLOSED_TEXT = "Адрес API Telegram ведет на закрытый адрес (метаданные облака, link-local)"
+
+
+async def _closed_address_error(body: AlertConfigIn) -> str:
+    for value, text in ((body.webhook, HOOK_CLOSED_TEXT), (body.telegram_api, API_CLOSED_TEXT)):
+        host = urlsplit(value.strip()).hostname if value.strip() else ""
+        if host and await net_guard.host_class(host, 3.0) == net_guard.FORBIDDEN:
+            return text
+    return ""
+
+
 @router.put("", response_model=AlertConfigOut)
 async def put_alerts(
     body: AlertConfigIn, user: AdminUser, session: SessionDep
 ) -> AlertConfigOut:
     settings = get_settings()
-    if err := _channel_error(body):
+    if err := _channel_error(body) or await _closed_address_error(body):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, err)
     if body.tz.strip():
         try:

@@ -232,6 +232,9 @@ const EN: Record<string, string> = {
   'Объем данных Qdrant на диске. Размер сжатого снапшота будет известен после первого бэкапа.':
     'Qdrant data size on disk. The compressed snapshot size is available after the first backup.',
   'Объем пока не измерен': 'Size not measured yet',
+  // цена включения дампа (api/servers.py _DUMP_DOWNTIME)
+  'потребуется кратковременная остановка базы: онлайн-дамп есть только в Enterprise':
+    'the database will be stopped briefly: online dumps are Enterprise only',
   'база {name}': 'database {name}',
   'Геолокация IP от DB-IP': 'IP geolocation by DB-IP',
   'Уведомления приглушены': 'Notifications muted',
@@ -5746,6 +5749,10 @@ const EN: Record<string, string> = {
     'The webhook URL must be a full http:// or https:// address without spaces',
   'Адрес API должен быть полным адресом http:// или https:// без пробелов':
     'The API address must be a full http:// or https:// address without spaces',
+  'URL вебхука ведет на закрытый адрес (метаданные облака, link-local)':
+    'The webhook URL points to a blocked address (cloud metadata, link-local)',
+  'Адрес API Telegram ведет на закрытый адрес (метаданные облака, link-local)':
+    'The Telegram API address points to a blocked address (cloud metadata, link-local)',
   'Чат для групп':
     'Group chat',
   '+ Чат для групп':

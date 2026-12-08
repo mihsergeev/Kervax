@@ -18,6 +18,8 @@ from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 import httpx
+# приватные имена httpx (env_proxied): пропали при обновлении - падает импорт, старт и CI, а не отправка
+from httpx._utils import URLPattern, get_environment_proxies
 
 FORBIDDEN = "forbidden"
 INTERNAL = "internal"
@@ -31,6 +33,7 @@ _METADATA_NAMES = {"metadata.google.internal", "metadata", "instance-data", "ins
 FORBIDDEN_TEXT = "адрес закрыт для проверок из панели (метаданные облака, link-local)"
 INTERNAL_TEXT = "редирект во внутреннюю сеть не выполняется"
 ADMIN_ONLY_TEXT = "Проверку внутреннего адреса (localhost, частные сети, имя без точки) задает только администратор"
+DNS_FAILED_TEXT = "DNS lookup failed"
 
 _RANK = {PUBLIC: 0, INTERNAL: 1, FORBIDDEN: 2}
 
@@ -44,7 +47,7 @@ _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 _V4_COMPAT = ipaddress.ip_network("::/96")
 # Где лежат байты IPv4 при префиксе NAT64 длиной /48, /56, /64 и /96 (RFC 6052, 2.2): байт 8
 # ("u") в адрес не входит. Префикс внутри 64:ff9b:1::/48 короче /48 не бывает, поэтому /32 и /40
-# не разбираются. Какой префикс у оператора, по адресу не видно - берем худшую из раскладок
+# не разбираются. Какой префикс у оператора, по адресу не видно - смотрим все раскладки
 _NAT64_LAYOUTS = ((6, 7, 9, 10), (7, 9, 10, 11), (9, 10, 11, 12), (12, 13, 14, 15))
 
 
@@ -54,17 +57,26 @@ def _embedded_ipv4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
         out.append(addr.sixtofour)
     if addr.teredo:
         out.extend(addr.teredo)  # сервер и клиент (Python уже снял инверсию клиента)
-    raw = addr.packed
     if addr in _V4_COMPAT and int(addr) > 1:
-        out.append(ipaddress.IPv4Address(raw[12:]))
-    if addr in _NAT64_LOCAL:
-        for layout in _NAT64_LAYOUTS:
-            # у раскладок короче /96 байт u обязан быть нулем, а 0.0.0.0 - это чужая раскладка
-            if layout[0] < 12 and raw[8]:
-                continue
-            v4 = ipaddress.IPv4Address(bytes(raw[i] for i in layout))
-            if int(v4):
-                out.append(v4)
+        out.append(ipaddress.IPv4Address(addr.packed[12:]))
+    return out
+
+
+def _local_nat64_ipv4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """IPv4 за локальным NAT64 по каждой раскладке. Чужая раскладка читает байты подсети оператора
+    и соседних октетов: за префиксом /56 64:ff9b:1:e0::/56 раскладка /48 дает мультикаст любому
+    адресу, а 203.0.113.230 за /64 в раскладке /96 тоже выглядит мультикастом (первый октет 230).
+    Поэтому отсюда в счет идут только метаданные и link-local (ip_class): мультикаст и 0.0.0.0
+    через NAT64 недостижимы, а класс "внутренний" адрес из 64:ff9b:1::/48 получает и так."""
+    out: list[ipaddress.IPv4Address] = []
+    raw = addr.packed
+    for layout in _NAT64_LAYOUTS:
+        # у раскладок короче /96 байт u обязан быть нулем, а 0.0.0.0 - это чужая раскладка
+        if layout[0] < 12 and raw[8]:
+            continue
+        v4 = ipaddress.IPv4Address(bytes(raw[i] for i in layout))
+        if int(v4):
+            out.append(v4)
     return out
 
 
@@ -80,6 +92,11 @@ def ip_class(ip: str) -> str:
         addr = ipaddress.IPv4Address(addr.packed[12:])
     if isinstance(addr, ipaddress.IPv6Address):
         classes = [_ip_class(addr), *(_ip_class(v4) for v4 in _embedded_ipv4(addr))]
+        if addr in _NAT64_LOCAL:
+            # префикс локального пользования (RFC 8215): из интернета он не маршрутизируется
+            classes.append(INTERNAL)
+            if any(v4 in _METADATA or v4.is_link_local for v4 in _local_nat64_ipv4(addr)):
+                classes.append(FORBIDDEN)
         return max(classes, key=_RANK.__getitem__)
     return _ip_class(addr)
 
@@ -163,6 +180,23 @@ async def host_class(host: str, timeout: float = 3.0) -> str:
     return cls
 
 
+def env_proxied(url: str) -> bool:
+    """Пойдет ли запрос обычного httpx-клиента (trust_env) на url через прокси из окружения.
+    Решение то же, что у httpx (0.28: Client._get_proxy_map и _transport_for_url, NO_PROXY по
+    правилам httpx, а не urllib): разойдись они - вебхук за прокси шел бы напрямую или клиент
+    без закрепления адреса ходил бы напрямую. Приватные API httpx, версию фиксирует
+    tests/test_webhook_proxy.py."""
+    try:
+        target = httpx.URL(url)
+    except httpx.InvalidURL:
+        return False
+    mounts = sorted(((URLPattern(k), v) for k, v in get_environment_proxies().items()), key=lambda m: m[0])
+    for pattern, proxy in mounts:
+        if pattern.matches(target):
+            return proxy is not None
+    return False
+
+
 def request_hook(allow_internal: bool = True):
     """event_hooks["request"] для httpx: первый запрос задает, внешний ли это адрес, каждый
     следующий (редирект) не может уйти внутрь, если начинали снаружи. Для проверки из локации
@@ -207,7 +241,8 @@ class MonitorTransport(httpx.AsyncBaseTransport):
 
     def __init__(
         self, verify: bool, allow_internal: bool, timeout: float,
-        address: str | None = None,
+        address: str | None = None, dns_timeout: float | None = None,
+        failover_on_timeout: bool = False,
     ):
         # The pool sees numeric origins. Don't reuse TLS connections for another hostname.
         self.transport = httpx.AsyncHTTPTransport(
@@ -218,6 +253,10 @@ class MonitorTransport(httpx.AsyncBaseTransport):
         self.first: str | None = None
         self.first_origin: tuple[str, str, int | None] | None = None
         self.address = address
+        self.dns_timeout = min(2.0, timeout) if dns_timeout is None else dns_timeout
+        # Только для вебхука: монитор после таймаута на адресе показывает сломанный адрес, а не
+        # уходит на соседний (все адреса проверяет check_all_ips)
+        self.failover_on_timeout = failover_on_timeout
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
@@ -231,7 +270,7 @@ class MonitorTransport(httpx.AsyncBaseTransport):
                 cls = address_cls
             addresses = [self.address]
         else:
-            cls, addresses = await classified_addresses(host, min(2.0, self.timeout))
+            cls, addresses = await classified_addresses(host, self.dns_timeout)
         if self.first is None:
             self.first = cls
         if cls == FORBIDDEN:
@@ -240,17 +279,32 @@ class MonitorTransport(httpx.AsyncBaseTransport):
             message = INTERNAL_TEXT if self.allow_internal else ADMIN_ONLY_TEXT
             raise httpx.ConnectError(message, request=request)
         if not addresses:
-            raise httpx.ConnectError("DNS lookup failed", request=request)
+            raise httpx.ConnectError(DNS_FAILED_TEXT, request=request)
         extensions = dict(request.extensions)
         extensions["sni_hostname"] = request.url.raw_host.decode("ascii").strip("[]")
+        # Адреса перебираются по очереди: отказ соединения - следующий адрес. С failover_on_timeout
+        # (вебхук) и таймаут соединения тоже (AAAA есть, а IPv6 до хоста не доходит); на все
+        # попытки тогда не больше двух таймаутов соединения, чтобы пачка мертвых адресов не
+        # держала запрос.
+        retry = (httpx.ConnectError, httpx.ConnectTimeout) if self.failover_on_timeout else httpx.ConnectError
+        timeouts = dict(extensions.get("timeout") or {})
+        connect = timeouts.get("connect")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2 * connect if self.failover_on_timeout and connect is not None else None
+        last_error: Exception | None = None
         for address in addresses:
+            if deadline is not None:
+                left = deadline - loop.time()
+                if left <= 0 and last_error is not None:
+                    break
+                extensions["timeout"] = {**timeouts, "connect": max(min(connect, left), 0.1)}
             pinned = httpx.Request(
                 request.method, request.url.copy_with(host=address), headers=request.headers,
                 stream=request.stream, extensions=extensions,
             )
             try:
                 return await self.transport.handle_async_request(pinned)
-            except httpx.ConnectError as exc:
+            except retry as exc:
                 last_error = exc
         raise last_error
 

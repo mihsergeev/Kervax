@@ -154,9 +154,10 @@ async def test_common_route_personal_webhook_and_history_use_the_same_policy(tmp
         await session.commit()
         sid = server.id
     http = FakeHTTP()
-    async def client(self):
+    async def client(self, *url):
         return http
     monkeypatch.setattr(alerts._Link, 'client', client)
+    monkeypatch.setattr(alerts._Link, 'hook_client', client)  # у вебхука свой клиент (net_guard)
     full = 'ДИАГНОСТИКА '+('detail '*300)
     msg = alerts.Msg(f'🔴 <a href="{BASE}">node-a</a>\nДиск заполнен\n'+('fact\n'*20),
                      'servers', 'ops', 'disk', 'node-a', full=full, ref=f'srv:{sid}')
@@ -179,9 +180,10 @@ async def test_common_route_personal_webhook_and_history_use_the_same_policy(tmp
 
 async def test_direct_legacy_notifications_and_edits_are_also_bounded(monkeypatch):
     http = FakeHTTP()
-    async def client(self):
+    async def client(self, *url):
         return http
     monkeypatch.setattr(alerts._Link, 'client', client)
+    monkeypatch.setattr(alerts._Link, 'hook_client', client)  # у вебхука свой клиент (net_guard)
     text = f'<a href="{BASE}">node-a</a>\nОшибка\n'+('details\n'*30)
     assert not await alerts.send_alert({'telegram_token': 'fixture', 'telegram_chat': 'main',
                                         'webhook': 'https://hook.example.test'}, text, 'HTML')
