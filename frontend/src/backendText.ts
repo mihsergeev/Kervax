@@ -8,6 +8,15 @@ type Rule = [RegExp, string]
 
 // Длинные фразы раньше коротких: "открыто в интернет" входит в "служебное открыто в интернет"
 const PHRASES: Rule[] = [
+  // ошибки отправки алерта ("Тест", проверка чата): "Webhook: ..." (alerts.py _Link.hook,
+  // HOOK_*_TEXT) и "Telegram: ..." (_Link.tg), панель склеивает их через "; "
+  [/адрес закрыт \(метаданные облака, link-local\)/g, 'the address is closed (cloud metadata, link-local)'],
+  [/имя вебхука стало указывать на внутренний адрес, отправка остановлена/g,
+    'the webhook name now points to an internal address, sending stopped'],
+  [/имя вебхука не находится в DNS/g, 'the webhook name is not found in DNS'],
+  [/^Webhook: не отвечает \(([A-Za-z]+)\)/g, 'Webhook: not responding ($1)'],
+  [/Telegram не отвечает \(([A-Za-z]+)\), остальное в этот раз не слали/g,
+    'Telegram is not responding ($1), the rest was not sent this time'],
   // аудит покрытия бэкапа: detail и note находок (api/servers.py _backup_coverage) и почему дамп
   // сломан (collector.DUMP_ERROR_WHY, _DUMP_REASON_*, хвост алерта backup_dump). Сначала целые
   // причины, потом "где" (контейнер, под, процесс) и общие хвосты

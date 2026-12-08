@@ -20,6 +20,7 @@ import {
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
 import { useI18n } from './i18n'
+import { trBackend } from './backendText'
 import { useEscape } from './useEscape'
 import { untilText } from './dupPause'
 import { AlertDeliveryStatus } from './AlertDeliveryStatus'
@@ -88,6 +89,8 @@ const key = (x: unknown) => JSON.stringify(x)
 
 export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryCount, onDeliveryCount }: Props) {
   const { t, lang } = useI18n()
+  // ошибки отправки ("Webhook: ...", "Telegram: ...") бэкенд пишет по-русски, английская панель переводит по фразам
+  const sendErrors = (errors: string[]) => errors.map((e) => (lang === 'en' ? trBackend(e) : e)).join('; ')
   // последний конфиг с сервера: то, что не правится (опрос бота, группы, сбои чатов)
   const [cfg, setCfg] = useState<AlertConfig | null>(null)
   const [f, setF] = useState<Form | null>(null)
@@ -207,7 +210,7 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     try {
       await persist()
       const r = await testAlertRoute(chat)
-      return r.sent ? '' : r.errors.join('; ') || t('Не отправлено — проверьте настройки.')
+      return r.sent ? '' : sendErrors(r.errors) || t('Не отправлено — проверьте настройки.')
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
       return e instanceof Error ? e.message : t('Ошибка')
@@ -241,7 +244,7 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
       }
       const r = await testAlerts()
       if (r.sent) setMsg(t('Тестовое уведомление отправлено.'))
-      else setErr(r.errors.join('; ') || t('Не отправлено — проверьте настройки.'))
+      else setErr(sendErrors(r.errors) || t('Не отправлено — проверьте настройки.'))
     } catch (e) {
       fail(e)
     } finally {
