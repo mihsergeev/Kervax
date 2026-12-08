@@ -105,7 +105,12 @@
 # from the root of the node: /var/www -> / in a container listed the code files of the node under
 # its name. Every component is resolved inside the container's root now (in_root, as cron-setup),
 # and what is listed has no symlink left to follow. A WordPress right in a declared /public, /web or
-# /pub root, listed from its parent, is again version evidence at the root.
+# /pub root, listed from its parent, is again version evidence at the root. The root so resolved
+# is opened once, one component at a time with no symlink, and the listing, the hashes, the reads
+# and the WordPress versions reach it only through that fd: a directory of its path swapped for a
+# symlink after the check leads nowhere else. WordPress, its wp-content and its Bedrock app are
+# looked for in the root only: a symlink there (/srv/www/blog -> /wp) led, in a container from the
+# root of the node, to the WordPress of the node.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.12 # MAJOR.MINOR; compared component-wise
@@ -447,14 +452,14 @@ git_check() { # git dir, path prefix, root, checkout top, file with paths, "c" f
   gcfg=$([ "$uid" = 0 ] && echo "$work/gitconfig" || echo /dev/null)
   # a user who cannot read the repository would see every file untracked: no verdicts then
   if [ "${#run[@]}" -gt 0 ]; then
-    (cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" \
+    (cd / && unpin && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" \
        GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --git-dir="$gd" \
        rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1) || return 0
   fi
   # "mode type blob TAB path", NUL-terminated: paths come as they are
   while IFS="$TAB" read -r -d '' h f; do
     tree[$f]=${h##* }
-  done < <(cd / && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 \
+  done < <(cd / && unpin && timeout 30 env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 \
              GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= \
              ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" --literal-pathspecs --git-dir="$gd" \
              ls-tree -z --full-tree HEAD -- "${paths[@]}" 2>/dev/null)
@@ -478,7 +483,7 @@ git_check() { # git dir, path prefix, root, checkout top, file with paths, "c" f
   while IFS= read -r -d '' f; do
     f=${f#./}
     [ -n "${GST[${f#"$pre"}]+x}" ] && GST[${f#"$pre"}]=ignored
-  done < <(cd "$top" && printf './%s\0' "${untracked[@]}" | timeout 30 env -i PATH="$PATH" HOME=/nonexistent \
+  done < <(cd "$top" && unpin && printf './%s\0' "${untracked[@]}" | timeout 30 env -i PATH="$PATH" HOME=/nonexistent \
              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$gcfg" GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= \
              ${run[@]+"${run[@]}"} git "${GIT_SAFE[@]}" \
              -c core.excludesFile=/dev/null --git-dir="$gd" --work-tree=. \
@@ -795,25 +800,64 @@ sys_dir() {
   esac
   return 1
 }
-# SP - the directory to list as the host sees it, empty when it is not a web root; SD - the root as
-# declared, without /public, /web or /pub. In a container the path is resolved inside its root
-# (in_root): the kernel would follow an absolute symlink there from the root of the node, and the
-# listing, the hashes and the WordPress versions would be of a directory of the node
+# Opens the directory $2 under $1 on a new fd of this shell, one component at a time: none may be a
+# symlink, and each must be a directory whose parent is the one opened before it (a symlink swapped
+# in between the look and the open leads elsewhere). PIN - the fd, else 1. The fds stay open (PINS)
+# till unpin: a directory opened once is reached through $FDS/PIN by every command, and a component
+# of its path swapped for a symlink later changes nothing
+FDS=/proc/$$/fd PINS="" PIN=""
+pin_dir() {
+  local cur n c rest=$2 a b
+  PIN=""
+  { exec {cur}<"$1/"; } 2>/dev/null || return 1
+  while [ -n "$rest" ]; do
+    c=${rest%%/*}
+    if [ "$c" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    case "$c" in
+      ''|.) continue ;;
+      ..) eval "exec $cur<&-"; return 1 ;;
+    esac
+    n="" a="" b=""
+    if [ ! -L "$FDS/$cur/$c" ] && [ -d "$FDS/$cur/$c" ] && { exec {n}<"$FDS/$cur/$c"; } 2>/dev/null; then
+      a=$(stat -c %d:%i "$FDS/$n/.." 2>/dev/null) b=$(stat -c %d:%i "$FDS/$cur/." 2>/dev/null)
+    fi
+    eval "exec $cur<&-"
+    if [ -z "$a" ] || [ "$a" != "$b" ]; then
+      [ -z "$n" ] || eval "exec $n<&-"
+      return 1
+    fi
+    cur=$n
+  done
+  PIN=$cur PINS="$PINS $cur"
+}
+unpin() {
+  local f
+  for f in $PINS; do eval "exec $f<&-"; done
+  PINS=""
+}
+# SP - the directory to list as the host sees it, empty when it is not a web root; SF - the same
+# directory to reach it by (in a container its fd); SD - the root as declared, without /public, /web
+# or /pub. In a container the path is resolved inside its root (in_root): the kernel would follow an
+# absolute symlink there from the root of the node, and the listing, the hashes and the WordPress
+# versions would be of a directory of the node; then it is opened (pin_dir)
 scan_path() {
-  local pid=$1 d=$2 p
-  SP="" SD=""
+  local pid=$1 d=$2 p f
+  SP="" SD="" SF=""
+  unpin
   case "$d" in */public|*/web|*/pub) d=${d%/*} ;; esac
   sys_dir "$d" && return 0
   if [ "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" = "$host_ns" ]; then
-    p=$d
+    p=$d f=$d
   else
     p=$(in_root "$pid" "$d")
     sys_dir "${p#/proc/"$pid"/root}" && return 0
+    pin_dir "/proc/$pid/root" "${p#/proc/"$pid"/root}" || return 0
+    f=$FDS/$PIN/.
   fi
-  [ -d "$p" ] || return 0
+  [ -d "$f" ] || return 0
   # a web root has php near the top
-  find "$p" -maxdepth 2 -type f -name '*.php' -print -quit 2>/dev/null | grep -q . || return 0
-  SP=$p SD=$d
+  find "$f" -maxdepth 2 -type f -name '*.php' -print -quit 2>/dev/null | grep -q . || return 0
+  SP=$p SD=$d SF=$f
 }
 
 # "path TAB mtime TAB size" of the code files, sorted by path. Caches and compiled templates
@@ -847,12 +891,26 @@ jlist() {
                                 ($5 ~ /^[0-9]+$/ ? "," $5 : "") }' "$2"
 }
 
+# no component of the path $2 under $1 is a symlink
+nolink() {
+  local b=$1 c rest=$2
+  while [ -n "$rest" ]; do
+    c=${rest%%/*}
+    if [ "$c" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    [ -n "$c" ] || continue
+    b=$b/$c
+    [ ! -L "$b" ] || return 1
+  done
+}
+
 # WordPress in the root: "kind TAB slug TAB version TAB path prefix", kind is core, plugin or
-# theme. Only the first lines of plugin and theme headers are looked at, for the Version: line
+# theme. Only the first lines of plugin and theme headers are looked at, for the Version: line.
+# Looked for in the root only, with no symlink on the way: in a container the kernel would follow
+# one from the root of the node (/srv/www/blog -> /wp: the versions of the node's WordPress)
 wp_versions() {
   local p=$1 v w="" c rel loc
   for v in "$p/wp-includes/version.php" "$p"/*/wp-includes/version.php "$p/web/wp/wp-includes/version.php"; do
-    if [ -f "$v" ]; then w=${v%/wp-includes/version.php}; break; fi
+    if [ -f "$v" ] && nolink "$p" "${v#"$p"/}"; then w=${v%/wp-includes/version.php}; break; fi
   done
   [ -n "$w" ] || return 0
   rel=${w#"$p"}; rel=${rel#/}; rel=${rel:+$rel/}
@@ -861,8 +919,8 @@ wp_versions() {
   loc=$(awk -F "'" '/^\$wp_local_package *=/ { print $2; exit }' "$w/wp-includes/version.php" 2>/dev/null | tr -cd 'A-Za-z0-9_' | head -c 20)
   printf 'core\t\t%s\t%s\t%s\n' "$v" "$rel" "$loc"
   c=$w/wp-content
-  [ -d "$c" ] || c=${w%/*}/app  # Bedrock: web/wp and web/app
-  [ -d "$c" ] || return 0
+  [ -d "$c" ] || [ "$w" = "$p" ] || c=${w%/*}/app  # Bedrock: web/wp and web/app
+  [ -d "$c" ] && nolink "$p" "${c#"$p"/}/plugins" && nolink "$p" "${c#"$p"/}/themes" || return 0
   rel=${c#"$p"}; rel=${rel#/}/
   { find "$c/plugins" -mindepth 1 -maxdepth 2 -type f -name '*.php' 2>/dev/null | head -2000
     find "$c/themes" -mindepth 2 -maxdepth 2 -type f -name style.css 2>/dev/null | head -500
@@ -907,16 +965,18 @@ roots="" deltas="" n=0 nfull=0 nhashed=0 seen=" "
 while IFS="$TAB" read -r pid dir names; do
   [ "$n" -lt "$MAXROOTS" ] || break
   scan_path "$pid" "$dir"
-  p=$SP shown=$SD
+  p=$SF shown=$SD
   [ -n "$p" ] || continue
-  inner=${p#/proc/"$pid"/root}
+  inner=${SP#/proc/"$pid"/root}
   # in a container: its id for the key, the upper layer to list and whether it has just started
-  cid="" upper="" young=false
-  if [ "$p" != "$inner" ]; then
+  cid="" upper="" uf="" young=false
+  if [ "$SP" != "$inner" ]; then
     cid=$(grep -oE '[0-9a-f]{64}' "/proc/$pid/cgroup" 2>/dev/null | head -1 || true)
     up=$(upper_of "$pid")
     if [ -n "$up" ] && [ -d "$up" ] && [ "$(stat -c %d "$p" 2>/dev/null)" = "$(stat -c %d "/proc/$pid/root/" 2>/dev/null)" ]; then
-      upper=$up$inner
+      # the layer too is reached by its fd: the path in it is the container's to swap
+      upper=$up$inner uf=/nonexistent/kervax-webfiles
+      pin_dir "$up" "$inner" && uf=$FDS/$PIN/.
     fi
     st=$(started "$pid")
     [ -n "$st" ] && [ "$((now - st))" -lt "$START_WIN" ] && young=true
@@ -938,7 +998,7 @@ while IFS="$TAB" read -r pid dir names; do
   layer=false
   if [ -n "$upper" ]; then
     layer=true
-    if [ -d "$upper" ]; then listing "$upper" > "$work/new"; else : > "$work/new"; fi
+    if [ -d "$uf" ]; then listing "$uf" > "$work/new"; else : > "$work/new"; fi
   else
     listing "$p" > "$work/new"
   fi
@@ -947,9 +1007,9 @@ while IFS="$TAB" read -r pid dir names; do
   [ "$files" -ge "$MAXFILES" ] && big=true
   # the reflog of the checkout: in the container, else on the host behind the bind mount
   # gbase - the root as seen next to the checkout top, for paths in the checkout
-  gbase=$p
-  if [ "$p" = "$inner" ]; then
-    gt=$(gitdir_of "" "$p" || true)
+  gbase=$SP
+  if [ "$SP" = "$inner" ]; then
+    gt=$(gitdir_of "" "$SP" || true)
   else
     gt=$(gitdir_of "/proc/$pid/root" "$inner" || true)
     if [ -z "$gt" ]; then
@@ -982,7 +1042,7 @@ while IFS="$TAB" read -r pid dir names; do
   wpdirect=false
   if [ -n "$wpv" ] && wp_at_root "$shown" "$dir" "$doms" "$work/wp"; then wpdirect=true; fi
   snap="$SNAP/$key.lst" wf="$SNAP/$key.watch" lroot=$p
-  [ -n "$upper" ] && lroot=$upper
+  [ -n "$upper" ] && lroot=$uf
   old=$snap
   [ -e "$snap" ] || { : > "$work/none"; old=$work/none; }
   # hashes of the files unchanged since the last run are carried over; the changed and new ones
@@ -1071,7 +1131,7 @@ while IFS="$TAB" read -r pid dir names; do
   GST=()
   if [ -n "$gd" ] && [ -n "$gtop" ]; then
     cut -f1 "$work/wcur" | cat "$work/listed" - | sort -u > "$work/gitfiles"
-    git_check "$gd" "$gpre" "$p" "$gtop" "$work/gitfiles" "$([ "$p" = "$inner" ] || echo c)"
+    git_check "$gd" "$gpre" "$p" "$gtop" "$work/gitfiles" "$([ "$SP" = "$inner" ] || echo c)"
   fi
   # files a plugin keeps by itself: the ones sent and those watched
   cut -f1 "$work/wcur" | cat "$work/listed" - | sort -u > "$work/genfiles"
@@ -1109,7 +1169,7 @@ while IFS="$TAB" read -r pid dir names; do
     # directory mounted into a container is written from the host (a deploy) or by the container:
     # the host names the user first, the container the uids the host does not know
     pw=/etc/passwd pw2=""
-    if [ "$p" != "$inner" ]; then
+    if [ "$SP" != "$inner" ]; then
       if [ "$layer" = true ]; then pw=/proc/$pid/root/etc/passwd; else pw2=/proc/$pid/root/etc/passwd; fi
     fi
     owners_of "$lroot" "$pw" "$WEBALL" "$work/listed" "$pw2"

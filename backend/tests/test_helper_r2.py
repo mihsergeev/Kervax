@@ -332,7 +332,7 @@ def _git_check_run(tmp, top, ctr, old_git=False, more_path=None):
         (bin_ / f).chmod(0o755)
     (tmp / "work").mkdir()
     code = "\n".join([f"TAB=$'\\t'; work={tmp / 'work'}; declare -A GST=()",
-                      gs.group(0) if gs else "", _defs(body, "git_check"),
+                      gs.group(0) if gs else "", "PINS=''", _defs(body, "unpin", "git_check"),
                       f'git_check {top}/.git "" {top} {top} {tmp / "list"} {ctr}',
                       'for k in "${!GST[@]}"; do echo "GST $k=${GST[$k]}"; done'])
     path = f"{bin_}:{more_path}:{os.environ['PATH']}" if more_path else f"{bin_}:{os.environ['PATH']}"

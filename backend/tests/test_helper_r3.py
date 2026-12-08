@@ -88,12 +88,21 @@ def test_mirror_setup_takes_its_lock_root_only_and_keeps_its_umask(tmp_path):
 
 # ---- webfiles: корень контейнера разрешается внутри его корня ----
 
-def _scan(tmp, pid, path):
+_WF_FNS = ("in_root", "sys_dir", "pin_dir", "unpin", "scan_path", "nolink", "wp_versions", "listing")
+
+
+def _wf(tmp, after):
+    """функции webfiles, /proc - каталог теста (кроме своих fd: $FDS), затем код after"""
     body = _heredoc(_src("webfiles-setup.sh"), "HELPER_EOF")
-    code = _defs(body, "in_root", "sys_dir", "scan_path").replace("/proc/", f"{tmp}/proc/")
+    code = _defs(body, *_WF_FNS).replace("/proc/", f"{tmp}/proc/")
+    return _bash(f"set -u\nTAB=$'\\t' MAXFILES=200000 FDS=/proc/$$/fd PINS='' PIN=''\nhost_ns='mnt:[host]'\n"
+                 f"{code}\n{after}\n")
+
+
+def _scan(tmp, pid, path):
     out = tmp / "scan.out"
-    r = _bash(f"set -u\nhost_ns='mnt:[host]'\n{code}\nscan_path {pid} {path} > {out}\n"
-              f'printf "SP=%s\\nSD=%s\\n" "${{SP-}}" "${{SD-}}" >> {out}\n')
+    r = _wf(tmp, f"scan_path {pid} {path} > {out}\n"
+                 f'printf "SP=%s\\nSD=%s\\nSF=%s\\n" "${{SP-}}" "${{SD-}}" "${{SF-}}" >> {out}')
     assert r.returncode == 0, r.stderr
     return out.read_text().splitlines()
 
@@ -142,7 +151,7 @@ def test_in_root_is_the_same_in_cron_and_webfiles():
 
 def test_webfiles_reports_the_root_as_declared_and_lists_the_resolved_one():
     body = _heredoc(_src("webfiles-setup.sh"), "HELPER_EOF")
-    assert 'scan_path "$pid" "$dir"\n  p=$SP shown=$SD\n' in body
+    assert 'scan_path "$pid" "$dir"\n  p=$SF shown=$SD\n' in body and 'inner=${SP#/proc/"$pid"/root}' in body
     assert '\\"path\\":\\"$(esc "$shown")\\"' in body and 'wp_at_root "$shown" "$dir"' in body
     assert "/proc/$pid/root$d" not in body
 
@@ -280,3 +289,74 @@ def test_vpn_pid_of_another_container_opens_nothing(tmp_path):
     if own:                                                 # тест сам в контейнере: его id подходит
         ct["id"] = own.group(0)
         assert h["cread"](ct, f"{view}/f") == "inside"
+
+
+def _node_wp(tmp):
+    """WordPress узла: ядро и плагин с метками NODE"""
+    wp = tmp / "nodewp"
+    (wp / "wp-includes").mkdir(parents=True)
+    (wp / "wp-includes/version.php").write_text("<?php\n$wp_version = '9.9.9-NODE';\n")
+    (wp / "wp-content/plugins/akismet").mkdir(parents=True)
+    (wp / "wp-content/plugins/akismet/akismet.php").write_text(
+        "<?php\n/*\nPlugin Name: Node Plugin\nVersion: 7.7.7-NODE\n*/\n")
+    return wp
+
+
+def test_webfiles_wordpress_is_looked_for_in_the_root_only(tmp_path):
+    # ревью 0.12: корень разрешен в контейнере, но wp_versions раскрывал "$p"/*/wp-includes,
+    # $w/wp-content и plugins по путям: симлинк ВНУТРИ корня (/srv/www/blog -> /HOSTWP) ядро
+    # проходило от корня узла, и в панель шли версии WordPress узла (akismet 7.7.7-NODE)
+    wp = _node_wp(tmp_path)
+    root = _ct_root(tmp_path)
+    (root / "srv/www").mkdir(parents=True)
+    (root / "srv/www/index.php").write_text("<?php // container site\n")
+    (root / "srv/www/blog").symlink_to(wp)
+    (root / "srv/site2/wp-includes").mkdir(parents=True)          # свой WordPress, wp-content - узла
+    (root / "srv/site2/wp-includes/version.php").write_text("<?php\n$wp_version = '6.5.2';\n")
+    (root / "srv/site2/index.php").write_text("<?php\n")
+    (root / "srv/site2/wp-content").symlink_to(wp / "wp-content")
+    r = _wf(tmp_path, f"scan_path {PID} /srv/www; wp_versions \"${{SF:-$SP}}\"; echo ---\n"
+                      f"scan_path {PID} /srv/site2; wp_versions \"${{SF:-$SP}}\"")
+    assert r.returncode == 0, r.stderr
+    first, second = r.stdout.split("---\n")
+    assert "NODE" not in r.stdout, r.stdout
+    assert first == "" and second.startswith("core\t\t6.5.2\t"), r.stdout
+
+
+def test_webfiles_root_swapped_after_the_check_is_still_the_one_checked(tmp_path):
+    # ревью 0.12: in_root возвращал строку, а [ -d ], find, listing, wp_versions, hashes разрешали
+    # путь заново: каталог пути, подмененный после scan_path симлинком наружу, давал листинг и
+    # чтение файлов узла. Теперь корень открыт один раз (pin_dir), и все идут через его fd
+    wp = _node_wp(tmp_path)
+    (wp / "node-secret.php").write_text("<?php // NODE code\n")
+    host = tmp_path / "hostp"
+    host.mkdir()
+    (host / "www").symlink_to(wp)
+    root = _ct_root(tmp_path)
+    (root / "srv/www").mkdir(parents=True)
+    (root / "srv/www/index.php").write_text("<?php // container site\n")
+    r = _wf(tmp_path, f"scan_path {PID} /srv/www\np=${{SF:-$SP}}\n"
+                      f"mv {root}/srv {root}/srv.real && ln -s {host} {root}/srv\n"   # арендатор подменил путь
+                      'listing "$p"; wp_versions "$p"; cat "$p"/*.php')
+    assert r.returncode == 0, r.stderr
+    assert "NODE" not in r.stdout and "node-secret" not in r.stdout, r.stdout
+    assert r.stdout.startswith("index.php\t") and "container site" in r.stdout, r.stdout
+
+
+def test_webfiles_pin_dir_takes_no_symlink_and_no_way_up(tmp_path):
+    (tmp_path / "a/b/c").mkdir(parents=True)
+    (tmp_path / "a/l").symlink_to("b")
+    r = _wf(tmp_path, f"for x in b/c l/c b/../b nope; do\n"
+                      f'  if pin_dir {tmp_path}/a "$x"; then echo "$x ok $(stat -c %i "$FDS/$PIN/.")"; else echo "$x no"; fi\n'
+                      'done\necho "pins: $(echo $PINS | wc -w)"; unpin; echo "after: ${#PINS}"')
+    assert r.returncode == 0, r.stderr
+    ino = os.stat(tmp_path / "a/b/c").st_ino
+    assert r.stdout.split("\n")[:6] == [f"b/c ok {ino}", "l/c no", "b/../b no", "nope no", "pins: 1", "after: 0"], r.stdout
+
+
+def test_webfiles_upper_layer_and_git_users_go_by_the_opened_root():
+    body = _heredoc(_src("webfiles-setup.sh"), "HELPER_EOF")
+    assert 'pin_dir "$up" "$inner" && uf=$FDS/$PIN/.' in body and 'listing "$uf"' in body
+    assert '[ -n "$upper" ] && lroot=$uf' in body and 'listing "$upper"' not in body
+    # git от другого uid не получает открытые корни
+    assert body.count("&& unpin &&") == 3

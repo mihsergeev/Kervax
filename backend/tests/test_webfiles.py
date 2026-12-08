@@ -865,7 +865,7 @@ def test_helper_wordpress_version_path_provenance(tmp_path, prefix, declared, do
         pytest.skip("нет bash")
     src = SRC_FILE.read_text(encoding="utf-8")
     fragments = [re.search(rf"^{name}\(\) \{{.*?^\}}", src, re.M | re.S).group()
-                 for name in ("wp_versions", "wp_at_root")]
+                 for name in ("nolink", "wp_versions", "wp_at_root")]
     root = tmp_path / "root"
     version = root / prefix / "wp-includes" / "version.php"
     version.parent.mkdir(parents=True)
