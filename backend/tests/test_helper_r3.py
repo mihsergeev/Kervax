@@ -142,3 +142,138 @@ def test_webfiles_reports_the_root_as_declared_and_lists_the_resolved_one():
     assert 'scan_path "$pid" "$dir"\n  p=$SP shown=$SD\n' in body
     assert '\\"path\\":\\"$(esc "$shown")\\"' in body and 'wp_at_root "$shown" "$dir"' in body
     assert "/proc/$pid/root$d" not in body
+
+
+# ---- vpn: устройство вместо базы, рост базы во время копии, SIGTERM, чужой pid ----
+
+def _vpn_py():
+    src = _src("vpn-setup.sh")
+    body = src.split("<<'PY'\n", 1)[1].split("\nPY\nthen", 1)[0]
+    ns: dict = {}
+    exec(compile(body.rstrip()[: -len("main()")], "vpn-setup", "exec"), ns)
+    ns["HOST_NS"] = "mnt:[not-this-one]"                  # процесс теста - "контейнер"
+    return ns
+
+
+def _vpn_view(tmp):
+    view = tmp / "view"
+    view.mkdir()
+    return view, {"name": "x-ui", "kind": "3x-ui", "pid": os.getpid(),
+                  "mounts": [{"Destination": str(view), "Source": "/srv/kervax-test/unused"}]}
+
+
+_NODES = [pytest.param("fifo", id="fifo"),
+          pytest.param("chardev", id="chardev-1-3", marks=pytest.mark.skipif(
+              os.geteuid() != 0, reason="mknod символьного устройства - только root"))]
+
+
+@pytest.mark.parametrize("node", _NODES)
+def test_vpn_device_or_fifo_in_place_of_a_file_is_never_opened_for_reading(tmp_path, monkeypatch, node):
+    # ревью 0.3: последний компонент открывался O_RDONLY|O_NONBLOCK и проверялся уже по fd - open
+    # драйвера устройства (mknod c 10 130, watchdog) успевал выполниться от root. Теперь O_PATH,
+    # тип по fstat, и на чтение открывается только обычный файл
+    h = _vpn_py()
+    view, ct = _vpn_view(tmp_path)
+    for name in ("x-ui.db", "clientsTable"):
+        if node == "fifo":
+            os.mkfifo(view / name)
+        else:
+            os.mknod(view / name, 0o600 | __import__("stat").S_IFCHR, os.makedev(1, 3))
+    opened = []
+    real = os.open
+
+    def spy(path, flags, *a, **kw):
+        opened.append((str(path), flags))
+        return real(path, flags, *a, **kw)
+    monkeypatch.setattr(os, "open", spy)
+    h["dexec"] = lambda name, *a, timeout=15: "from-exec"
+    assert h["cread"](ct, f"{view}/clientsTable") == "from-exec"
+    assert h["ct_db"](ct, f"{view}/x-ui.db") == (None, None)
+    mine = [(p, f) for p, f in opened if p in ("x-ui.db", "x-ui.db-wal", "clientsTable")]
+    assert mine and all(f & os.O_PATH for p, f in mine), mine
+    assert not [p for p, f in opened if p.startswith("/proc/self/fd/")], opened
+
+
+def test_vpn_sqlite_copy_stops_at_its_cap_however_the_base_grows(tmp_path, monkeypatch):
+    # ревью 0.3: размер проверялся один раз (fstat), copyfileobj читал до EOF: база маленькая на
+    # проверке и растет разреженным ftruncate во время копии - root писал в /tmp (tmpfs) гигабайты.
+    # Здесь fstat "видит" базу до роста, а копия читает выросшую
+    import stat as st
+    import tempfile
+    h = _vpn_py()
+    h["DB_CAP"] = 4096
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    view, ct = _vpn_view(tmp_path)
+    with open(view / "x-ui.db", "wb") as f:
+        f.truncate(1 << 20)
+    real = os.fstat
+
+    def small(fd):
+        r = real(fd)
+        if st.S_ISREG(r.st_mode) and r.st_size == 1 << 20:
+            r = os.stat_result(r[:6] + (100,) + r[7:])
+        return r
+    monkeypatch.setattr(os, "fstat", small)
+    copies = []
+    orig_rm = h["rm_db"]
+    h["rm_db"] = lambda d: (copies.append(sum(p.stat().st_size for p in Path(d).iterdir()) if d else 0), orig_rm(d))
+    assert h["ct_db"](ct, f"{view}/x-ui.db") == (None, None)
+    assert copies and max(copies) <= 4097, copies
+    assert list(scratch.iterdir()) == []
+
+
+def test_vpn_sigterm_while_the_base_is_copied_leaves_no_copy(tmp_path):
+    # ревью 0.3: try/finally с rm_db был только у вызывающего, после возврата ct_db: SIGTERM
+    # (timeout 100) во время копии оставлял kervax-vpn.*/db с пользователями VPN
+    view = tmp_path / "view"
+    view.mkdir()
+    (view / "x-ui.db").write_bytes(b"SECRET-VPN-USER " * 4096)
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    code = r'''
+import os, signal, sys, tempfile
+tempfile.tempdir = sys.argv[2]
+src = open(sys.argv[1], encoding="utf-8").read()
+body = src.split("<<'PY'\n", 1)[1].split("\nPY\nthen", 1)[0]
+h = {}
+exec(compile(body.rstrip()[: -len("main()")], "vpn-setup", "exec"), h)
+h["HOST_NS"] = "mnt:[not-this-one]"
+class W:
+    def __init__(s, f): s.f = f
+    def __enter__(s): return s
+    def __exit__(s, *a): s.f.close()
+    def write(s, b):
+        n = s.f.write(b); s.f.flush()
+        os.kill(os.getpid(), signal.SIGTERM)          # timeout 100 - посреди копии
+        return n
+h["open"] = lambda p, m="r", *a, **k: W(open(p, m, *a, **k)) if "kervax-vpn." in str(p) else open(p, m, *a, **k)
+ct = {"name": "x-ui", "kind": "3x-ui", "pid": os.getpid(), "cmd": [],
+      "mounts": [{"Destination": sys.argv[3], "Source": "/srv/kervax-test/unused"}]}
+h["containers"] = lambda: [ct]
+ct_db = h["ct_db"]                                    # /etc/x-ui/x-ui.db "контейнера" - в каталоге теста
+h["ct_db"] = lambda ct, path: ct_db(ct, sys.argv[3] + "/x-ui.db")
+h["host_wg"] = h["host_openvpn"] = h["host_xui"] = h["tailscale"] = lambda: []
+h["main"]()
+'''
+    r = subprocess.run([sys.executable, "-c", code, str(AGENT / "vpn-setup.sh"), str(scratch), str(view)],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 143, r.stderr[-2000:]
+    assert list(scratch.rglob("*")) == []
+
+
+def test_vpn_pid_of_another_container_opens_nothing(tmp_path):
+    # ревью: pid контейнера мог достаться процессу со своим mnt ns - с известным id контейнера его
+    # процесс должен быть в cgroup этого id
+    h = _vpn_py()
+    view, ct = _vpn_view(tmp_path)
+    (view / "f").write_text("inside")
+    h["dexec"] = lambda name, *a, timeout=15: "from-exec"
+    assert h["cread"](ct, f"{view}/f") == "inside"
+    ct["id"] = "0" * 64
+    assert h["cread"](ct, f"{view}/f") == "from-exec"
+    own = re.search(r"[0-9a-f]{64}", Path("/proc/self/cgroup").read_text())
+    if own:                                                 # тест сам в контейнере: его id подходит
+        ct["id"] = own.group(0)
+        assert h["cread"](ct, f"{view}/f") == "inside"

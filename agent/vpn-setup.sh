@@ -32,7 +32,10 @@
 # now opened as the container sees it: from the root of its process, one component at a time,
 # with O_NOFOLLOW, so no symlink is followed and the file read is the one opened. A SQLite base
 # (3x-ui, wg-easy) and its -wal are copied from the opened files into a private directory, and
-# sqlite reads the copy.
+# sqlite reads the copy. The last component is taken with O_PATH and opened for reading only as a
+# regular file (a device node there had the open of its driver run by root); the copy stops at
+# DB_CAP however the file grows while it is read, and a SIGTERM anywhere in it removes the copy;
+# with the id of the container known, its process must be in a cgroup of that id.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
@@ -82,6 +85,7 @@ import time
 MAX = 500  # clients per service: the panel shows a table, not a dump of the base
 NOW = int(time.time())
 DB_CAP = 64 << 20  # bytes of a SQLite base of a container (and of its -wal) copied to be read
+TMP = set()  # private copies of bases not removed yet: SIGTERM removes them too
 try:
     HOST_NS = os.readlink("/proc/1/ns/mnt")
 except OSError:
@@ -256,8 +260,10 @@ def ct_open(ct, path, also=()):
     Opened from the root of its process one component at a time with O_NOFOLLOW: a symlink anywhere
     in the path (the container makes them, the kernel would follow an absolute one from the root of
     the node) or a directory swapped meanwhile cannot lead out, the mount source on the node is not
-    looked at, and a fifo or a device is not read. /proc/PID stays open: a pid reused by another
-    process meanwhile opens nothing"""
+    looked at, and a fifo or a device is not opened: the file is taken with O_PATH, and only a
+    regular one is opened for reading, through that fd. /proc/PID stays open: a pid reused by
+    another process meanwhile opens nothing, and with the id of the container known its process
+    must be in a cgroup of that id"""
     parts = [x for x in path.split("/") if x not in ("", ".")]
     pid = ct.get("pid") or 0
     if not isinstance(pid, int) or pid <= 0 or not parts or ".." in parts or not on_mount(ct, path):
@@ -268,23 +274,36 @@ def ct_open(ct, path, also=()):
         dirs.append(os.open("/proc/%d" % pid, flags | os.O_DIRECTORY))
         if os.readlink("ns/mnt", dir_fd=dirs[0]) == HOST_NS:  # no container there (any more)
             return None
+        cid = str(ct.get("id") or "")
+        if re.match(r"^[0-9a-f]{64}$", cid):  # the pid of another container or of its own mnt ns
+            cg = os.open("cgroup", flags, dir_fd=dirs[0])
+            try:
+                if cid.encode() not in os.read(cg, 1 << 16):
+                    return None
+            finally:
+                os.close(cg)
         dirs.append(os.open("root", flags | os.O_DIRECTORY, dir_fd=dirs[0]))
         for x in parts[:-1]:
             dirs.append(os.open(x, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dirs[-1]))
         for name in [parts[-1]] + [parts[-1] + a for a in also]:
+            # O_PATH opens nothing: a device node put there would have the open of its driver run
+            # by root (a watchdog reboots the node), a fifo would wait for a writer
             try:
-                fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirs[-1])
+                pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirs[-1])
             except OSError:
                 if not out:
                     raise
                 out.append(None)
                 continue
+            try:
+                fd = None
+                if stat.S_ISREG(os.fstat(pfd).st_mode):
+                    fd = os.open("/proc/self/fd/%d" % pfd, flags)
+            finally:
+                os.close(pfd)
+            if fd is None and not out:
+                raise OSError("not a regular file")
             out.append(fd)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                if len(out) == 1:
-                    raise OSError("not a regular file")
-                out[-1] = None
-                os.close(fd)
         return out
     except OSError:
         for fd in out:
@@ -307,35 +326,60 @@ def cread(ct, path, timeout=10):
     return dexec(ct["name"], "cat", path, timeout=timeout)
 
 
+def copy_cap(fd, path):
+    """an open file to path, False when it has more than DB_CAP bytes. The size is counted as it
+    is read: the container may grow the file (sparse, ftruncate) after any look at it"""
+    if os.fstat(fd).st_size > DB_CAP:
+        return False
+    left = DB_CAP + 1
+    with open(path, "wb") as dst:
+        while left > 0:
+            b = os.read(fd, min(left, 1 << 20))
+            if not b:
+                return True
+            dst.write(b)
+            left -= len(b)
+    return False
+
+
 def ct_db(ct, path):
     """(private directory, its copy of a SQLite base of the container) or (None, None). sqlite opens
     a base by its path again, so the base and its -wal are copied from the files ct_open opened,
-    at most DB_CAP each; the directory goes with rm_db"""
+    at most DB_CAP each; the directory goes with rm_db, and with anything that stops the copy"""
     fds = ct_open(ct, path, ("-wal",))
     if not fds:
         return None, None
-    d = tempfile.mkdtemp(prefix="kervax-vpn.")
-    ok = True
-    for fd, name in zip(fds, ("db", "db-wal")):
-        if fd is None:
-            continue
-        try:
-            with os.fdopen(fd, "rb") as src, open(os.path.join(d, name), "wb") as dst:
-                if os.fstat(src.fileno()).st_size > DB_CAP:
-                    ok = False
-                    continue
-                shutil.copyfileobj(src, dst)
-        except OSError:
-            ok = False
-    if not ok:
+    d = None
+    try:
+        d = tempfile.mkdtemp(prefix="kervax-vpn.")
+        TMP.add(d)
+        for fd, name in zip(fds, ("db", "db-wal")):
+            if fd is not None and not copy_cap(fd, os.path.join(d, name)):
+                rm_db(d)
+                return None, None
+        return d, os.path.join(d, "db")
+    except OSError:
         rm_db(d)
         return None, None
-    return d, os.path.join(d, "db")
+    except BaseException:  # SIGTERM of timeout 100 (SystemExit): no copy of the users stays in /tmp
+        rm_db(d)
+        raise
+    finally:
+        for fd in fds:
+            if fd is not None:
+                os.close(fd)
 
 
 def rm_db(d):
     if d:
         shutil.rmtree(d, ignore_errors=True)
+        TMP.discard(d)
+
+
+def on_term(*_):
+    for d in list(TMP):
+        rm_db(d)
+    sys.exit(143)
 
 
 def containers():
@@ -355,7 +399,7 @@ def containers():
         if not kind:
             continue
         cfg = c.get("Config") or {}
-        out.append({"name": (c.get("Name") or "").lstrip("/"), "kind": kind, "image": img,
+        out.append({"name": (c.get("Name") or "").lstrip("/"), "kind": kind, "image": img, "id": str(c.get("Id") or ""),
                     "mounts": c.get("Mounts") or [], "pid": (c.get("State") or {}).get("Pid") or 0,
                     "cmd": [str(x) for x in (cfg.get("Entrypoint") or []) + (cfg.get("Cmd") or [])]})
     return out
@@ -735,8 +779,8 @@ def tailscale():
 
 
 def main():
-    # timeout 100 ends the run with SIGTERM: the copies of the bases go with it (finally of ct_db users)
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))
+    # timeout 100 ends the run with SIGTERM: the copies of the bases go with it, wherever it comes
+    signal.signal(signal.SIGTERM, on_term)
     svc = []
     for ct in containers():
         try:
