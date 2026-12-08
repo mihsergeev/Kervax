@@ -645,6 +645,14 @@ def test_sockfix_diff_masks_a_url_password_and_a_password_flag():
         "+    command: proxy --auth=fakepass": "+    command: proxy --auth=***",
         "+    command: ls -al /data": "+    command: ls -al /data",
         "     - http://cache:6379/x@y": "     - http://cache:6379/x@y",
+        # ревью: -a - только у redis-cli, @ - только в userinfo URL со схемой, не дайджест образа
+        "+    command: cp -a /src /dst": "+    command: cp -a /src /dst",
+        '+    entrypoint: ["cp", "-a", "/src", "/dst"]': '+    entrypoint: ["cp", "-a", "/src", "/dst"]',
+        '+    test: ["CMD", "redis-cli", "-a", "fakepass", "ping"]': '+    test: ["CMD", "redis-cli", "-a", "***", "ping"]',
+        "+    healthcheck: redis-cli -h cache -a fakepass ping": "+    healthcheck: redis-cli -h cache -a *** ping",
+        "+    image: docker://nginx:fakepass@sha256:" + "0123abcd" * 8: "+    image: docker://nginx:fakepass@sha256:" + "0123abcd" * 8,
+        "+      - SRC=docker://app:fakepass@registry.local/x": "+      - SRC=docker://app:***@registry.local/x",
+        "+    command: run x://a:b@c": "+    command: run x://a:***@c",
     }
     for line, want in cases.items():
         assert mask(line) == want, (line, mask(line))

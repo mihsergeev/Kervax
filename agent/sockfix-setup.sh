@@ -27,8 +27,8 @@
 # 0.4: the diff in the report masked a value only by the name of its key: a password in a URL
 # (DATABASE_URL=postgres://app:...@db) and one after a flag in a command (--password x) went to
 # the panel as written. The password of a URL (an empty user and an @ in the password too) and
-# the value of such a flag (--requirepass, --auth=, -a, quoted, in the exec form ["--password",
-# "x"]) are masked now.
+# the value of such a flag (--requirepass, --auth=, redis-cli -a, quoted, in the exec form
+# ["--password", "x"]) are masked now; cp -a x and an image pinned by its digest stay.
 # The lock file in /run was 0644: anyone on the node could open it and hold the lock, and every
 # run stopped at flock. It is root's own now, 0600.
 # Writes /var/lib/kervax/report.d/sockfix.json; the agent hands report.d to the panel as is.
@@ -332,14 +332,16 @@ def fix_caddy(text, svc, nets, has_ingress, gid, sock):
     return "".join(out + tail)
 
 
-# the password of a URL: the user may be empty (redis://:pass@host), the password may hold an @ -
-# up to the last @ before the host
-URL_USER = re.compile(r"(://[^/\s:@'\"]*:)[^\s'\"/]*@")
+# the password of a URL with a scheme: the user may be empty (redis://:pass@host), the password may
+# hold an @ - up to the last @ before the host. Not an image pinned by its digest (an @ then sha256:...)
+URL_USER = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@'\"]*:)[^\s'\"/]*@(?![A-Za-z0-9]+:[0-9a-fA-F]{32,})")
 # a password-like flag and its value: "--flag=x", "--flag x", "--flag 'a b'", the exec form
-# "--flag", "x" and redis-cli -a x
-FLAG = re.compile(r"((?<![\w-])(?:--?[A-Za-z0-9_-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|credential|auth)"
-                  r"[A-Za-z0-9_-]*|-a)(?:=|\s+|[\"']\s*,\s*[\"']))"
-                  r"(?:\"[^\"]*\"|'[^']*'|(?![-*])[^\s,'\"\]]+)", re.I)
+# "--flag", "x"
+VALUE = r"(?:\"[^\"]*\"|'[^']*'|(?![-*])[^\s,'\"\]]+)"
+FLAG = re.compile(r"((?<![\w-])--?[A-Za-z0-9_-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|credential|auth)"
+                  r"[A-Za-z0-9_-]*(?:=|\s+|[\"']\s*,\s*[\"']))" + VALUE, re.I)
+# -a x only after redis-cli: cp -a, ls -a keep their argument
+REDIS_A = re.compile(r"(\bredis-cli\b.*?(?<![\w-])-a(?:\s+|[\"']\s*,\s*[\"']))" + VALUE)
 
 
 def mask(line):
@@ -348,7 +350,7 @@ def mask(line):
     m = re.match(r"^([+ -]?\s*-?\s*[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=]\s*)(.+)$", line)
     if m and SECRET.search(m.group(2)):
         return m.group(1) + "***"
-    return FLAG.sub(r"\1***", URL_USER.sub(r"\1***@", line))
+    return REDIS_A.sub(r"\1***", FLAG.sub(r"\1***", URL_USER.sub(r"\1***@", line)))
 
 
 def run(cmd, timeout):
