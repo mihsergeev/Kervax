@@ -43,6 +43,11 @@ _FALLBACK_WINDOW = timedelta(minutes=10)
 STOP: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar("kervax_delivery_stop", default=None)
 # POST с записью исхода, которые идут сейчас: остановка ждет их (settle), отмена их не обрывает
 _in_flight: set[asyncio.Future] = set()
+# Отправка после выхода из-под блокировки: вызывающий, который держит блокировку наблюдения и приема
+# (advisory lock серверных алертов, collector.evaluate_servers), ставит сюда список. dispatch тогда только
+# принимает в очередь и записывает, что проход нужен; сам проход с POST идет после снятия блокировки
+# (deferred_drain). Двойную отправку исключает аренда строки доставки, а не эта блокировка
+DEFER: contextvars.ContextVar[list | None] = contextvars.ContextVar("kervax_delivery_defer", default=None)
 
 
 def _hash(*parts) -> str:
@@ -1124,6 +1129,12 @@ async def drain(factory, cfg, now=None, *, limit=100):
         _degraded("проход очереди прерван")
 
 
+async def deferred_drain(factory, deferred: list) -> None:
+    """Проходы очереди, отложенные под блокировкой (DEFER), по порядку их dispatch."""
+    for cfg, now in deferred:
+        await drain(factory, cfg, now)
+
+
 async def _drain(factory, cfg, now, limit):
     # now вызывающего - начало стадии сборщика, к доставке он отстает на минуты. Аренда от него
     # истекла бы еще до POST: параллельный drain (tg_bot) объявил бы доставку неизвестной,
@@ -1251,7 +1262,11 @@ async def dispatch(cfg, can_send, messages, threshold, parse_mode, factory, *,
     queued, event_map = await admit(factory, cfg, messages, threshold, parse_mode, now, on_accept)
     if accepted is not None:
         accepted.update(queued)
-    await drain(factory, cfg, now)
+    deferred = DEFER.get()
+    if deferred is not None:
+        deferred.append((cfg, now))  # проход - после снятия блокировки вызывающего (deferred_drain)
+    else:
+        await drain(factory, cfg, now)
     all_ids = [event for events in event_map.values() for event in events if event is not None]
     deliveries = await store.deliveries(factory, all_ids)
     complete = {event_id for event_id in all_ids if any(

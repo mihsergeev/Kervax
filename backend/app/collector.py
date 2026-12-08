@@ -8089,16 +8089,33 @@ def mute_watch_label(k: str) -> str:
 
 
 async def evaluate_servers(session_factory, settings: Settings, now: datetime) -> None:
-    """Serialize observation and durable admission across scheduler processes."""
+    """Serialize observation and durable admission across scheduler processes.
+
+    Отправка (проход очереди с POST) - после снятия блокировки: иначе соединение с advisory lock
+    стояло idle in transaction все время сетевой отправки, а второй экземпляр ждал ее целиком.
+    Принятое в очередь уже записано вместе с состоянием алерта, двойную отправку исключает аренда
+    строки доставки (alert_delivery._post_owned), как и для параллельного прохода бота."""
+    from app import alert_delivery
     lock = _server_alert_locks.get(session_factory)
     if lock is None:
         lock = _server_alert_locks[session_factory] = asyncio.Lock()
-    async with lock:
-        async with session_factory() as lock_session:
-            if lock_session.get_bind().dialect.name == "postgresql":
-                await lock_session.execute(select(func.pg_advisory_xact_lock(
-                    func.hashtextextended("kervax/server_alerts", 0))))
-            await _evaluate_servers_serial(session_factory, settings, now)
+    deferred: list = []
+    try:
+        async with lock:
+            defer = alert_delivery.DEFER.set(deferred)
+            try:
+                async with session_factory() as lock_session:
+                    if lock_session.get_bind().dialect.name == "postgresql":
+                        await lock_session.execute(select(func.pg_advisory_xact_lock(
+                            func.hashtextextended("kervax/server_alerts", 0))))
+                    await _evaluate_servers_serial(session_factory, settings, now)
+            finally:
+                alert_delivery.DEFER.reset(defer)
+    except Exception:
+        # стадия упала после приема: принятое уходит сейчас, как ушло бы внутри dispatch
+        await alert_delivery.deferred_drain(session_factory, deferred)
+        raise
+    await alert_delivery.deferred_drain(session_factory, deferred)
 
 
 async def _evaluate_servers_serial(

@@ -129,3 +129,23 @@ async def test_pg_known_confirmation_gap_preserves_note_and_state(client, monkey
         assert not server.known_issues and server.alert_state["fixture_marker"] == "keep"
     finally:
         await engine.dispose()
+
+
+async def test_pg_server_alert_lock_is_free_while_the_alert_is_posted(client, monkeypatch):
+    # Сетевая отправка идет после снятия advisory lock серверных алертов: соединение с блокировкой не
+    # стоит idle in transaction все время POST, второй экземпляр не ждет его целиком
+    factory, cfg, _sent = await _env(client, monkeypatch)
+    free_during_post = []
+
+    async def capture(*_args, **_kwargs):
+        async with factory() as session:
+            free_during_post.append(await session.scalar(text(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('kervax/server_alerts', 0))")))
+            await session.rollback()
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", capture)
+    t0 = datetime.now(timezone.utc) + timedelta(days=1)
+    await _tick(factory, cfg, t0, _workers(t0, fatal=["mailer"]))
+    assert free_during_post == [True]  # отправили один раз, блокировка в это время свободна
+    assert int((await _server(factory)).alert_state["workers"]) > 0
