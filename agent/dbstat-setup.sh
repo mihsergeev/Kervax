@@ -397,7 +397,7 @@ dxe() { # seconds [options] container command...
     # the question has its own time limit even when the command has none, and never reads stdin
     e=$(timeout "$([ "$t" -gt 0 ] && [ "$t" -le 30 ] && echo "$t" || echo 30)" docker exec "$1" sh -c : < /dev/null 2>&1) || r=$?
     case $r in
-      0) s=sh ;;
+      0) s="sh" ;;
       126|127) s=bare ;;
       *) [ -z "$e" ] || printf '%s\n' "$e" >&2
          return "$r" ;;
