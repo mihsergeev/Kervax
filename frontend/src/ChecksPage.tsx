@@ -151,6 +151,8 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
     },
     12000,
     () => draggingRef.current,
+    // overview на большом парке бывает дольше 30 с: не обрываем его раньше минуты
+    60_000,
   )
 
   // Найденные домены тянем один раз: это срез отчётов агентов, он меняется не чаще,
@@ -973,7 +975,8 @@ function CheckRow({
       role="button"
       tabIndex={0}
       onClick={onOpen}
-      onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onOpen()}
+      // Enter/пробел на чипе срока, флажке или ручке - их собственные, карточку не открываем
+      onKeyDown={(e) => activateHomeRow(e, onOpen)}
       title={selecting ? t('Выбрать монитор') : t('Открыть детали')}
       onDragEnter={reorder && ((e) => { e.preventDefault(); reorder.onDragEnter() })}
       onDragOver={reorder && ((e) => e.preventDefault())}

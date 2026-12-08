@@ -150,6 +150,7 @@ export function InstallPath({
       setBusy(true)
       // адрес попадет в список ретранслятора, как только панель примет запрос: ушли с ретранслятора,
       // пока ответ в пути, - следующий выбор все равно снимет адрес
+      const was = viaRelay.current
       if (body.mode === 'relay') viaRelay.current = true
       try {
         const res = await installVia(server.id, body)
@@ -159,6 +160,8 @@ export function InstallPath({
         }
         viaRelay.current = body.mode === 'relay'
       } catch (e) {
+        // панель отказала - этот выбор адрес в список не добавил: снимать нужно, только если ходил раньше
+        if (body.mode === 'relay') viaRelay.current = was
         if (!gone) {
           onProxy(selectProxy(''))
           setErr(e instanceof Error ? e.message : t('Ошибка'))

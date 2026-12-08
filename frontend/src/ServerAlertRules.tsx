@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { type ServerAlertRule as Rule, type ServerAlertRules as Rules } from './api'
 import { useI18n } from './i18n'
+import { activateHomeRow } from './homeKeyboard'
 
 // Редактор ГЛОБАЛЬНЫХ правил алертов (серверов или сайтов): тумблер вкл/выкл + текст.
 // Правила применяются КО ВСЕМ. Пороги и точечные исключения — в карточке сущности.
@@ -73,9 +74,8 @@ export function AlertRulesList({
                 role="button"
                 tabIndex={0}
                 onClick={() => setOpen(expanded ? null : k.key)}
-                onKeyDown={(e) =>
-                  (e.key === 'Enter' || e.key === ' ') && setOpen(expanded ? null : k.key)
-                }
+                // пробел на флажке включает правило, а не раскрывает его
+                onKeyDown={(e) => activateHomeRow(e, () => setOpen(expanded ? null : k.key))}
               >
                 <input
                   type="checkbox"

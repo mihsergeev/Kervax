@@ -106,10 +106,18 @@ def test_alive_ref_survives_strict_mode():
     assert text.count("alive.current = true\n    return () => { alive.current = false }") == 4
 
 
-def test_retention_shrink_asks():
-    text = src("RetentionModal.tsx")
-    assert "want[id] < (group(id)?.days ?? 0)" in text
-    assert "Срок хранения уменьшается" in text
+def test_retention_shrink_asks(result):
+    cuts = result["retention"]
+    # уменьшены оба срока - названы оба, а не только меньший
+    assert cuts["both"] == [{"id": "srv", "from": 30, "to": 7}, {"id": "chk", "from": 90, "to": 14}]
+    assert cuts["one"] == [{"id": "chk", "from": 90, "to": 14}]
+    assert cuts["none"] == []
+    # группы нет в overview: текущий срок неизвестен, не считаем его нулем и спрашиваем
+    assert cuts["missing"] == [{"id": "chk", "from": None, "to": 30}]
+    body = components("RetentionModal.tsx")["RetentionModal"]
+    assert "retentionCuts(want, (id) => group(id)?.days)" in body
+    assert "текущий срок панель не сообщила" in body and "было {from} дн., станет {d} дн." in body
+    assert "Math.min(...cut)" not in body
 
 
 # --- права
@@ -119,7 +127,10 @@ def test_dump_dir_outside_backup_only_for_admin():
     text = src("CoverageAudit.tsx")
     assert text.count("admin={isAdmin}") == 2
     body = components("CoverageAudit.tsx")["DumpConfig"]
-    assert "!admin && !dumpDirDefault(" in body
+    # проверяем то, что уйдет: хвост на весь путь дает корень "/", а не пустую строку (каталог по умолчанию)
+    assert "const sent = full.slice(0, -suffix.length) || '/'" in body
+    assert "!admin && !dumpDirDefault(sent)" in body
+    assert "onApply({ dump_dir: sent," in body
     assert "disabled={busy || !dirOk || dirDenied}" in body
     # то же правило, что dump_dir_default в backend/app/schemas.py
     assert "p === '/backup' || p.startsWith('/backup/')" in components("CoverageAudit.tsx")["dumpDirDefault"]
@@ -129,6 +140,9 @@ def test_local_probe_apply_reports_skipped():
     body = components("HomePage.tsx")["LocalProbeHint"]
     assert "if (r.updated < ids.length)" in body
     assert "} catch (e) {" in body
+    # причин пропуска несколько (local_probe_apply в backend/app/api/checks.py), не только права
+    assert ("нет доступа к группе монитора, сервер домена не найден, проверка не http, метод не GET/HEAD "
+            "или нужны права администратора") in body
 
 
 def test_action_errors_are_shown():
@@ -144,6 +158,9 @@ def test_action_errors_are_shown():
 def test_checks_list_polls_through_shared_hook():
     text = src("ChecksPage.tsx")
     assert re.search(r"usePoll\(\s*checksOverview,", text)
+    # overview на большом парке бывает дольше 30 с: срок задан явно
+    assert re.search(r"usePoll\(\s*checksOverview,[\s\S]{0,400}12000,\s*\(\) => draggingRef\.current,\s*//[^\n]*\n\s*60_000,\s*\)", text)
+    assert "interval == null ? null : (timeout ?? pollTimeout(interval))" in components("poll.ts")["usePoll"]
     assert "loadingRef" not in text and "setInterval" not in text
 
 
@@ -173,6 +190,9 @@ def test_relay_address_is_tracked_before_reply():
     text = src("InstallPath.tsx")
     sent = text.index("if (body.mode === 'relay') viaRelay.current = true")
     assert sent < text.index("const res = await installVia(server.id, body)")
+    # отказ панели: адрес в список не попал, viaRelay возвращается к прежнему значению
+    assert "const was = viaRelay.current" in text
+    assert re.search(r"\} catch \(e\) \{\n\s*//[^\n]*\n\s*if \(body\.mode === 'relay'\) viaRelay\.current = was", text)
 
 
 # --- доступность
@@ -230,6 +250,21 @@ def test_clickable_chips_work_from_keyboard(name, code):
     assert code in src(name)
 
 
+@pytest.mark.parametrize(("name", "code"), [
+    ("ChecksPage.tsx", "onKeyDown={(e) => activateHomeRow(e, onOpen)}"),
+    ("NetLinks.tsx", "onKeyDown={(e) => activateHomeRow(e, () => setOpen(open === l.id ? null : l.id))}"),
+    ("ServerAlertRules.tsx", "onKeyDown={(e) => activateHomeRow(e, () => setOpen(expanded ? null : k.key))}"),
+])
+def test_row_ignores_keys_of_nested_controls(result, name, code):
+    # Enter/пробел на чипе SSL, кнопке "Убрать" или флажке всплывал в строку и открывал ее вдобавок
+    keys = result["keys"]
+    assert keys["rowEnter"] == keys["rowSpace"] == {"opened": 1, "prevented": True}
+    assert keys["chipEnter"] == keys["chipSpace"] == keys["rowTab"] == {"opened": 0, "prevented": False}
+    text = src(name)
+    assert code in text
+    assert "(e.key === 'Enter' || e.key === ' ') && " not in text
+
+
 def test_query_text_toggles_from_keyboard():
     assert src("ServicesPage.tsx").count("'aria-expanded': open === i, onKeyDown") == 3
 
@@ -251,6 +286,18 @@ def test_command_wait_stops_when_card_closes(name, comp):
     assert "await new Promise((res) => setTimeout(res" not in body
     assert "await new Promise((r) => setTimeout(r" not in body
     assert "isAbort(e, " in body
+
+
+def test_batch_commands_finish_after_close():
+    # пакет очисток и перезапуск нескольких юнитов доводятся до конца и после закрытия карточки или
+    # смены раздела: агент выполняет команды параллельно, следующая уходит после ответа по предыдущей
+    disk = components("ServersPage.tsx")["DiskSpaceCard"]
+    run_all = disk[disk.index("const runAll"): disk.index("const freedOn")]
+    assert "await command(it, 'run', 16 * 60_000, null)" in run_all
+    assert "isAbort" not in run_all and "return" not in run_all
+    assert "signal: AbortSignal | null = closed()" in disk and "signal ?? undefined" in disk
+    units = components("ServersPage.tsx")["FailedUnits"]
+    assert "280, units.length > 1 ? undefined : signal, 1500)" in units
 
 
 def test_autoban_command_wait_takes_signal():

@@ -655,8 +655,10 @@ function DumpConfig({ init, suffix, busy, admin, onApply }: {
   const [minfree, setMinfree] = useState(init.minfree)
   const dirOk = /^\/[A-Za-z0-9._/-]*$/.test(dir) && !dir.includes('..') && dir !== '/'
   const full = dir.endsWith(suffix) ? dir : dir.replace(/\/+$/, '') + suffix
+  // уходит база без хвоста; хвост на весь путь (/k8s) - это корень "/", а не пусто
+  const sent = full.slice(0, -suffix.length) || '/'
   // не админ со своим каталогом получил бы 403 после нажатия, а форма уже закрылась бы
-  const dirDenied = dirOk && !admin && !dumpDirDefault(full.slice(0, -suffix.length))
+  const dirDenied = dirOk && !admin && !dumpDirDefault(sent)
   return (
     <div className="dump-config">
       <div className="dump-cfg-title">{t('Настройки дампа')}</div>
@@ -692,7 +694,7 @@ function DumpConfig({ init, suffix, busy, admin, onApply }: {
         onClick={() => {
           // хвост движка дописываем, если его стёрли: путь в поле = то, что реально будет
           setDir(full)
-          onApply({ dump_dir: full.slice(0, -suffix.length) || '/', dump_keep: keep, dump_minfree: minfree })
+          onApply({ dump_dir: sent, dump_keep: keep, dump_minfree: minfree })
         }}>
         {busy ? '…' : t('Применить')}
       </button>

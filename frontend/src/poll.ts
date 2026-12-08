@@ -161,12 +161,14 @@ export const metricsEvery = (hours: number, base: number): number => (hours >= 1
 // Опрос с ответом в состояние страницы. Возвращает ручное обновление (после действия): оно идет
 // сразу, даже если запрос таймера в пути, а старый ответ потом не ляжет поверх нового.
 // read меняется - опрос начинается заново; apply, fail и skip берутся последние.
+// timeout - срок запроса, если тяжелому чтению мало pollTimeout(interval).
 export function usePoll<T>(
   read: (signal: AbortSignal) => Promise<T>,
   apply: (value: T) => void,
   fail: (error: unknown) => void,
   interval: number | null,
   skip?: () => boolean,
+  timeout?: number,
 ): () => Promise<void> {
   const cb = useRef({ apply, fail, skip })
   useEffect(() => {
@@ -174,7 +176,7 @@ export function usePoll<T>(
   })
   const current = useRef<Latest | null>(null)
   useEffect(() => {
-    const l = latest(read, (v) => cb.current.apply(v), (e) => cb.current.fail(e), interval == null ? null : pollTimeout(interval))
+    const l = latest(read, (v) => cb.current.apply(v), (e) => cb.current.fail(e), interval == null ? null : (timeout ?? pollTimeout(interval)))
     current.current = l
     // срок держит сам latest: и у запросов таймера, и у ручных
     const stop = startTicker(() => l.run(), interval, browserEnv(), {
@@ -185,7 +187,7 @@ export function usePoll<T>(
       l.stop()
       if (current.current === l) current.current = null
     }
-  }, [read, interval])
+  }, [read, interval, timeout])
   return useCallback(() => current.current?.run() ?? Promise.resolve(), [])
 }
 

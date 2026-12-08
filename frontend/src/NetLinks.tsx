@@ -16,6 +16,7 @@ import {
 import { useAuth } from './auth'
 import { MultiLineChart } from './charts/MultiLineChart'
 import { useI18n } from './i18n'
+import { activateHomeRow } from './homeKeyboard'
 import { toastError } from './toast'
 import { byteUnits, trafficLimitOk } from './units'
 
@@ -337,7 +338,8 @@ export function LinksCard({ server: s }: { server: Server }) {
                   tabIndex={0}
                   title={t('График за период')}
                   onClick={() => setOpen(open === l.id ? null : l.id)}
-                  onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && setOpen(open === l.id ? null : l.id)}
+                  // Enter на кнопке "Убрать" - ее собственный, график не раскрываем
+                  onKeyDown={(e) => activateHomeRow(e, () => setOpen(open === l.id ? null : l.id))}
                 >
                   <span className={`lk-dot lk-dot-${v.tone}`} />
                   <div className="lk-name">

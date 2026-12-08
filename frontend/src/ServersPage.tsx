@@ -2693,7 +2693,7 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
   const [open, setOpen] = useState<string | null>(null)
   const [more, setMore] = useState<Record<string, boolean>>({})
   const [cmds, setCmds] = useState<string | null>(null)
-  // закрыли карточку - ожидание очистки (до 16 минут) прекращается
+  // закрыли карточку или ушли из раздела - ожидание одиночной очистки (до 16 минут) прекращается
   const closed = useUnmountSignal()
   const disks = r.disks ?? []
   if (!disks.length) return null
@@ -2728,14 +2728,15 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       else delete next[mount]
       return next
     })
-  const command = async (it: DiskUsageItem, mode: 'preview' | 'run', maxMs: number) => {
+  // signal: null - ждать до конца и после закрытия (пакет: следующая очистка уходит только после этой)
+  const command = async (it: DiskUsageItem, mode: 'preview' | 'run', maxMs: number, signal: AbortSignal | null = closed()) => {
     const c = await backupCommand(s.id, {
       action: 'disk_fix',
       mode,
       fix: it.id,
       container: it.id === 'container-log' ? it.name : undefined,
     })
-    const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), Math.ceil(maxMs / 1000), closed(), 1000)
+    const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), Math.ceil(maxMs / 1000), signal ?? undefined, 1000)
     if (last.status === 'done' && last.ok) {
       try {
         return JSON.parse(last.result) as DuFixResult
@@ -2771,6 +2772,8 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       set(key, { phase: 'error', msg: fixError(e) })
     }
   }
+  // пакет доводится до конца и после закрытия карточки или смены раздела, как раньше: агент выполняет
+  // команды параллельно, поэтому следующую шлем после окончания предыдущей; после закрытия обновлять нечего
   const runAll = async (mount: string, list: DiskUsageItem[]) => {
     let freed = 0
     const errs: string[] = []
@@ -2778,9 +2781,8 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
       const it = list[i]
       setB(mount, { phase: 'run', i: i + 1, n: list.length, name: duShort(it, t).name, freed, errs })
       try {
-        freed += (await command(it, 'run', 16 * 60_000)).bytes
+        freed += (await command(it, 'run', 16 * 60_000, null)).bytes
       } catch (e) {
-        if (isAbort(e, closed())) return
         errs.push(`${duShort(it, t).name}: ${fixError(e)}`)
       }
     }
@@ -4907,7 +4909,7 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
   const [picking, setPicking] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [jr, setJr] = useState<string | null>(null)
-  // закрыли карточку - ожидание перезапуска (до 7 минут) прекращается
+  // закрыли карточку или ушли из раздела - ожидание перезапуска одного юнита (до 7 минут) прекращается
   const closed = useUnmountSignal()
   const r = s.last_report
   const ub = unitsBlock(r)
@@ -4942,7 +4944,9 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
       let ok = false
       for (const one of units) {
         const c = await backupCommand(s.id, { action: 'unit_fix', mode, unit: one })
-        const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), 280, signal, 1500)
+        // несколько юнитов - доводим очередь до конца и после закрытия карточки (следующий - после
+        // ответа по предыдущему, до первой ошибки), одиночный - перестаем ждать
+        const last = await waitCommand(c, () => backupCommandStatus(s.id, c.id), 280, units.length > 1 ? undefined : signal, 1500)
         let data: UnitFixResult | null = null
         try {
           data = JSON.parse(last.result || '')

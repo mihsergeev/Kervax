@@ -5,6 +5,7 @@ import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { fmtBytes } from './units'
+import { retentionCuts } from './retentionCut'
 
 // Окно "Хранение данных" как карточка сервера: сводка с размером базы и полосой по видам данных,
 // по разделу на каждый срок из настроек (сроки кнопками, сколько занимает, сколько прибавляется в
@@ -126,8 +127,14 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
   }
   async function save() {
     // меньший срок необратимо удаляет историю: случайно стертое поле превращалось в "1 день"
-    const cut = (['srv', 'chk'] as Gid[]).filter((id) => want[id] < (group(id)?.days ?? 0)).map((id) => want[id])
-    if (cut.length && !window.confirm(t('Срок хранения уменьшается: записи старше {d} дн. удалятся при ближайшей чистке и не вернутся. Сохранить?', { d: Math.min(...cut) })))
+    // называем каждую группу; группы нет в overview - текущий срок неизвестен, тоже спрашиваем
+    const cuts = retentionCuts(want, (id) => group(id)?.days)
+    const list = cuts
+      .map((c) => c.from == null
+        ? t('{g}: текущий срок панель не сообщила, станет {d} дн.', { g: t(GROUP[c.id].label), d: c.to })
+        : t('{g}: было {from} дн., станет {d} дн.', { g: t(GROUP[c.id].label), from: c.from, d: c.to }))
+      .join('\n')
+    if (cuts.length && !window.confirm(t('Срок хранения уменьшается: записи старше нового срока удалятся при ближайшей чистке и не вернутся.\n{list}\nСохранить?', { list })))
       return
     setBusy(true)
     setErr(null)

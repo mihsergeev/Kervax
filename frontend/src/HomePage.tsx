@@ -224,7 +224,7 @@ function LocalProbeHint({
     try {
       const r = await applyLocalProbe(ids)
       if (r.updated < ids.length)
-        setNote(t('Не применено к {n} из {all}: такую проверку изнутри задает только администратор (порт не 80/443, ключевое слово) или метод не GET/HEAD', { n: ids.length - r.updated, all: ids.length }))
+        setNote(t('Не применено к {n} из {all}: нет доступа к группе монитора, сервер домена не найден, проверка не http, метод не GET/HEAD или нужны права администратора', { n: ids.length - r.updated, all: ids.length }))
       onDone()
     } catch (e) {
       setNote(e instanceof Error ? e.message : t('Ошибка'))
