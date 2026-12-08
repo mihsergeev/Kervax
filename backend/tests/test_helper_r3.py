@@ -360,3 +360,29 @@ def test_webfiles_upper_layer_and_git_users_go_by_the_opened_root():
     assert '[ -n "$upper" ] && lroot=$uf' in body and 'listing "$upper"' not in body
     # git от другого uid не получает открытые корни
     assert body.count("&& unpin &&") == 3
+
+
+def test_webfiles_wordpress_of_the_node_follows_the_admins_symlinks_and_a_container_does_not(tmp_path):
+    # ревью 92c44ce: nolink в wp_versions действовал и на корни узла (путь не через fd): раскладки
+    # site/wp -> /var/www/wp-core и wp-content -> /mnt/... перестали давать версию WordPress.
+    # На узле симлинки ставит администратор - по ним идем; в корне контейнера - нет
+    core = tmp_path / "wpcore"
+    (core / "wp-includes").mkdir(parents=True)
+    (core / "wp-includes/version.php").write_text("<?php\n$wp_version = '6.5.2';\n")
+    content = tmp_path / "mnt/content"
+    (content / "plugins/akismet").mkdir(parents=True)
+    (content / "plugins/akismet/akismet.php").write_text("<?php\n/*\nPlugin Name: Akismet\nVersion: 5.3\n*/\n")
+    (core / "wp-content").symlink_to(content)
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.php").write_text("<?php\n")
+    (site / "wp").symlink_to(core)
+    root = _ct_root(tmp_path)                                  # та же раскладка в корне контейнера
+    (root / "srv/www").mkdir(parents=True)
+    (root / "srv/www/index.php").write_text("<?php\n")
+    (root / "srv/www/wp").symlink_to(core)
+    r = _wf(tmp_path, f'wp_versions {site}; echo ---\nscan_path {PID} /srv/www; wp_versions "${{SF:-$SP}}"')
+    assert r.returncode == 0, r.stderr
+    node, ct = r.stdout.split("---\n")
+    assert node.splitlines() == ["core\t\t6.5.2\twp/\t", "plugin\takismet\t5.3\twp/wp-content/plugins/akismet/"], r.stdout
+    assert ct == "", r.stdout

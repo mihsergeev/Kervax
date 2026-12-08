@@ -109,8 +109,9 @@
 # is opened once, one component at a time with no symlink, and the listing, the hashes, the reads
 # and the WordPress versions reach it only through that fd: a directory of its path swapped for a
 # symlink after the check leads nowhere else. WordPress, its wp-content and its Bedrock app are
-# looked for in the root only: a symlink there (/srv/www/blog -> /wp) led, in a container from the
-# root of the node, to the WordPress of the node.
+# looked for in the root of a container only: a symlink there (/srv/www/blog -> /wp) led, from the
+# root of the node, to the WordPress of the node. On the node itself the symlinks are the admin's
+# (site/wp -> /var/www/wp-core, wp-content -> /mnt/...) and are followed as before.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.12 # MAJOR.MINOR; compared component-wise
@@ -905,12 +906,14 @@ nolink() {
 
 # WordPress in the root: "kind TAB slug TAB version TAB path prefix", kind is core, plugin or
 # theme. Only the first lines of plugin and theme headers are looked at, for the Version: line.
-# Looked for in the root only, with no symlink on the way: in a container the kernel would follow
-# one from the root of the node (/srv/www/blog -> /wp: the versions of the node's WordPress)
+# In the root of a container (opened, $FDS/...) with no symlink on the way: the kernel would follow
+# one from the root of the node (/srv/www/blog -> /wp: the versions of the node's WordPress). On
+# the node the symlinks are its admin's and are followed (site/wp -> /var/www/wp-core)
 wp_versions() {
-  local p=$1 v w="" c rel loc
+  local p=$1 v w="" c rel loc strict=""
+  case "$p" in "${FDS-}"/*) strict=1 ;; esac
   for v in "$p/wp-includes/version.php" "$p"/*/wp-includes/version.php "$p/web/wp/wp-includes/version.php"; do
-    if [ -f "$v" ] && nolink "$p" "${v#"$p"/}"; then w=${v%/wp-includes/version.php}; break; fi
+    if [ -f "$v" ] && { [ -z "$strict" ] || nolink "$p" "${v#"$p"/}"; }; then w=${v%/wp-includes/version.php}; break; fi
   done
   [ -n "$w" ] || return 0
   rel=${w#"$p"}; rel=${rel#/}; rel=${rel:+$rel/}
@@ -919,8 +922,9 @@ wp_versions() {
   loc=$(awk -F "'" '/^\$wp_local_package *=/ { print $2; exit }' "$w/wp-includes/version.php" 2>/dev/null | tr -cd 'A-Za-z0-9_' | head -c 20)
   printf 'core\t\t%s\t%s\t%s\n' "$v" "$rel" "$loc"
   c=$w/wp-content
-  [ -d "$c" ] || [ "$w" = "$p" ] || c=${w%/*}/app  # Bedrock: web/wp and web/app
-  [ -d "$c" ] && nolink "$p" "${c#"$p"/}/plugins" && nolink "$p" "${c#"$p"/}/themes" || return 0
+  [ -d "$c" ] || { [ -n "$strict" ] && [ "$w" = "$p" ]; } || c=${w%/*}/app  # Bedrock: web/wp and web/app
+  [ -d "$c" ] || return 0
+  [ -z "$strict" ] || { nolink "$p" "${c#"$p"/}/plugins" && nolink "$p" "${c#"$p"/}/themes"; } || return 0
   rel=${c#"$p"}; rel=${rel#/}/
   { find "$c/plugins" -mindepth 1 -maxdepth 2 -type f -name '*.php' 2>/dev/null | head -2000
     find "$c/themes" -mindepth 2 -maxdepth 2 -type f -name style.css 2>/dev/null | head -500
