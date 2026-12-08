@@ -2098,10 +2098,12 @@ class AgentReportIn(BaseModel):
         # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет
         data = report_data.finite(data)
         if isinstance(data, dict):
-            # число поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение колонки
-            # теряли весь отчет. Такое поле - как не присланное
-            for k in [k for k, v in data.items()
-                      if isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > report_data.I64]:
+            # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
+            # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,
+            # имя, платформа) не трогаем: число там - кривой отчет, и 422 лучше, чем отчет с
+            # умолчаниями, который затер бы версию агента и снял цель обновления
+            for k in [k for k, v in data.items() if k in _REPORT_NUMBERS
+                      and isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > report_data.I64]:
                 del data[k]
         return data
 
@@ -2272,6 +2274,11 @@ class AgentReportIn(BaseModel):
     links: list[dict] = Field(default_factory=list, max_length=64)
     # блоки root-хелперов как есть: {"custom-backups": {...}} (агент 2.8+, report.d)
     extras: dict | None = None
+
+
+# поля отчета с числом (int, float, в том числе необязательные)
+_REPORT_NUMBERS = frozenset(n for n, f in AgentReportIn.model_fields.items()
+                            if f.annotation in (int, float, int | None, float | None))
 
 
 class AgentConfigOut(BaseModel):

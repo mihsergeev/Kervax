@@ -122,3 +122,25 @@ async def test_recovery_is_sent_when_later_part_fails(client, auth_headers, monk
     incs = await _incidents(client, cid)
     assert isinstance(incs[0], CheckIncident) and incs[0].ended_at is not None
     assert any("✅" in m for m in sent), sent
+
+
+async def test_number_in_text_field_is_rejected(client, auth_headers):
+    """Число в строковом поле - кривой отчет: 422, а не отчет с умолчаниями, который затер бы версию
+    агента и снял выставленную админом цель обновления."""
+    from app import schemas
+
+    assert {"cpu_percent", "mem_used", "oom_total"} <= schemas._REPORT_NUMBERS
+    assert not {"agent_version", "hostname", "platform"} & schemas._REPORT_NUMBERS
+    sid, h = await _enroll(client, auth_headers, "ver-a")
+    assert (await client.post("/api/agent/report", json=_body(), headers=h)).status_code == 200
+    async with _factory(client)() as s:
+        srv = await s.get(Server, sid)
+        srv.target_agent_version = "2.91"
+        await s.commit()
+    # hostname - исключение и раньше: кривое имя не берется, отчет принимается (schemas._hostname_ok)
+    for bad in ({"agent_version": 1e300}, {"agent_version": 2**70}, {"platform": 2**70}):
+        r = await client.post("/api/agent/report", json=_body(**bad), headers=h)
+        assert r.status_code == 422, (bad, r.text)
+    async with _factory(client)() as s:
+        srv = await s.get(Server, sid)
+    assert srv.agent_version == "2.90" and srv.target_agent_version == "2.91"
