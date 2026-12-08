@@ -232,6 +232,9 @@ const EN: Record<string, string> = {
   'Объем данных Qdrant на диске. Размер сжатого снапшота будет известен после первого бэкапа.':
     'Qdrant data size on disk. The compressed snapshot size is available after the first backup.',
   'Объем пока не измерен': 'Size not measured yet',
+  // цена включения дампа (api/servers.py _DUMP_DOWNTIME)
+  'потребуется кратковременная остановка базы: онлайн-дамп есть только в Enterprise':
+    'the database will be stopped briefly: online dumps are Enterprise only',
   'база {name}': 'database {name}',
   'Геолокация IP от DB-IP': 'IP geolocation by DB-IP',
   'Уведомления приглушены': 'Notifications muted',

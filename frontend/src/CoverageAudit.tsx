@@ -377,7 +377,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
         {/* форма до первого включения: цена включения (простой) видна до применения */}
         {canEnable && cfgFor === cfgKey && (
           <div className="cov-full">
-            {x.downtime && <div className="coverage-downtime small">⏸ {x.downtime}</div>}
+            {x.downtime && <div className="coverage-downtime small">⏸ {t(x.downtime)}</div>}
             <DumpConfig
               init={{ dir: '/backup', keep: 2, minfree: 10 }}
               suffix={`/${x.dump_engine}${x.container ? '/' + x.container : ''}`}
