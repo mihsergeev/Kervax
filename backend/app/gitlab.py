@@ -101,6 +101,28 @@ def unasked(rep: dict) -> list[str]:
     return [key(x) for x in instances(rep) if str(x.get("dx") or "") in DX_WHY]
 
 
+_DX_TEXT = {"memory": "контейнер у лимита памяти", "frozen": "контейнер на паузе"}
+
+
+def hold_unasked(rep: dict, items: list[dict], told: list | None, level: int) -> list[dict]:
+    """Открытый алерт: неопрошенный инстанс (dx), о котором алерт уже говорил, остается в нем как был, с
+    уровнем алерта - его версия и миграции в этот раз неизвестны, ни отбоя, ни нового по нему. Остальные
+    инстансы ноды судятся как обычно: заморозка была общей на сервер, и пока один GitLab стоял у лимита,
+    изменения и отбой второго не приходили. Новый неопрошенный (о нем не говорили) алерта не поднимает"""
+    said = {str(k) for k in told or []}
+    held = {key(x): x for x in instances(rep) if str(x.get("dx") or "") in DX_WHY and key(x) in said}
+    if not held:
+        return items
+    out = [x for x in items if x["key"] not in held]
+    for k, x in held.items():
+        w = f"в этот раз не опрошен ({_DX_TEXT.get(str(x.get('dx')), 'контейнер не опрошен')}), алерт по нему держится"
+        out.append({"key": k, "label": label(x), "level": max(int(level), 1), "why": w,
+                    "text": f"GitLab {label(x)}: {w}", "causes": [], "held": True, "version": "", "lp": "",
+                    "patch_days": None, "stop": "", "target": "", "blocked": "", "bbm_jobs": [], "bbm": 0})
+    out.sort(key=lambda x: (-x["level"], x["key"]))
+    return out
+
+
 def host(x: dict) -> str:
     try:
         return urlparse(str(x.get("url") or "")).hostname or ""
@@ -467,6 +489,8 @@ def tg_short(items: list[dict]) -> tuple[str, list[str]] | None:
     инстанс (первый), остальные именами"""
     if not items:
         return None
+    # о неопрошенном (hold_unasked) сказать нечего, кроме имени: первым идет тот, о ком есть что сказать
+    items = sorted(items, key=lambda y: bool(y.get("held")))
     x = items[0]
     cs = x.get("causes") or []
     name = x["label"]

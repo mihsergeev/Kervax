@@ -379,3 +379,82 @@ async def test_container_not_asked_for_memory_keeps_the_open_alert(tmp_path, mon
     await tick(7, _inst(**unasked))
     assert len(sent) == 2
     await engine.dispose()
+
+
+async def test_unasked_container_freezes_only_its_own_part_of_the_alert(tmp_path, monkeypatch):
+    """Два GitLab на одной ноде, один у лимита памяти (dx): замирает только его часть открытого алерта.
+    Изменения второго приходят, отбой по второму - тоже, если неопрошенный в алерте не был"""
+    import json
+
+    from sqlalchemy import select
+
+    from app import settings_store
+    from app.alerts import full_text
+    from app.config import Settings
+    from app.db import Base, create_engine_and_factory
+
+    monkeypatch.setattr(gl, "PATCH_DAYS", 7)
+    monkeypatch.setattr(gl, "STOP_DAYS", 14)
+    engine, fac = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 's.db').as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with fac() as s:
+        s.add(Server(name="web-a", token_hash="x", enabled=True, backup_not_required=True, last_seen=NOW,
+                     cpu_alert_percent=0, mem_alert_percent=0, last_report={"uptime_seconds": 100000}))
+        await settings_store.set_raw(s, gl.FEED_KEY, json.dumps(FEED))
+        await s.commit()
+    sent: list[str] = []
+
+    async def fake_send(cfg, text, parse_mode=None):
+        sent.append(text)
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", fake_send)
+    cfg = Settings(alert_webhook="http://hook")
+    failed = {"total": 757, "failed": 1, "open": 0, "list": [{"job": "BackfillX", "st": 4}]}
+    unasked = {"version": "", "edition": "ee", "bbm": None, "dx": "memory"}
+
+    def main(**kw):
+        return _inst(**{"version": "19.4.3", **kw})
+
+    def code(**kw):
+        return _inst(**{"ct": "gitlab-code-1", "url": "https://code.example.org", "version": "19.4.3", **kw})
+
+    async def tick(minute, *insts):
+        t = NOW.replace(minute=minute)
+        async with fac() as s:
+            srv = (await s.execute(select(Server))).scalars().one()
+            srv.last_seen = t
+            srv.last_report = {"uptime_seconds": 100000, **_rep(list(insts), ts=int(t.timestamp())),
+                               "clock_unix": t.timestamp()}
+            await s.commit()
+        await collector.evaluate_servers(fac, cfg, t)
+
+    async def sig():
+        async with fac() as s:
+            return (await s.execute(select(Server))).scalars().one().alert_state.get("gitlab_sig")
+
+    # алерт только про code.example.org, gitlab.example.com в порядке и потом встает у лимита памяти
+    await tick(1, main(), code(bbm=failed))
+    assert len(sent) == 1 and "code.example.org" in full_text(sent[0])
+    await tick(2, main(**unasked), code(bbm=failed))
+    assert len(sent) == 1
+    await tick(3, main(**unasked), code())                      # code.example.org починили
+    assert len(sent) == 2 and "снова в порядке" in sent[1]       # отбой приходит, хоть сосед не опрошен
+    await tick(4, main(**unasked), code())
+    assert len(sent) == 2                                        # неопрошенный алерт не поднимает
+
+    # алерт про gitlab.example.com, он встает у лимита: его часть держится, а новое у соседа приходит
+    await tick(5, main(bbm=failed), code())
+    assert len(sent) == 3 and "gitlab.example.com" in full_text(sent[2])
+    await tick(6, main(**unasked), code())
+    assert len(sent) == 3 and await sig() == ["gitlab.example.com"]
+    await tick(7, main(**unasked), code(bbm=failed))
+    assert len(sent) == 4 and "code.example.org" in full_text(sent[3])  # новое у соседа - новостью
+    assert "уже сообщали" in full_text(sent[3])
+    assert sorted(await sig()) == ["code.example.org", "gitlab.example.com"]
+    await tick(8, main(**unasked), code())                      # сосед починился, неопрошенный держит алерт
+    assert len(sent) == 4 and await sig() == ["gitlab.example.com"]
+    await tick(9, main(), code())                                # спросили снова - в порядке
+    assert len(sent) == 5 and "снова в порядке" in sent[4]
+    await engine.dispose()
