@@ -27,8 +27,9 @@
 # 0.4: the diff in the report masked a value only by the name of its key: a password in a URL
 # (DATABASE_URL=postgres://app:...@db) and one after a flag in a command (--password x) went to
 # the panel as written. The password of a URL (an empty user and an @ in the password too) and
-# the value of such a flag (--requirepass, --auth=, redis-cli -a, quoted, in the exec form
-# ["--password", "x"]) are masked now; cp -a x and an image pinned by its digest stay.
+# the value of such a flag (--requirepass, --auth=, -a of redis-cli, valkey-cli and keydb-cli,
+# quoted, in the exec form ["--password", "x"]) are masked now; cp -a x and an image pinned by
+# its digest stay.
 # The lock file in /run was 0644: anyone on the node could open it and hold the lock, and every
 # run stopped at flock. It is root's own now, 0600.
 # Writes /var/lib/kervax/report.d/sockfix.json; the agent hands report.d to the panel as is.
@@ -340,8 +341,8 @@ URL_USER = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@'\"]*:)[^\s'\"/]*@(?
 VALUE = r"(?:\"[^\"]*\"|'[^']*'|(?![-*])[^\s,'\"\]]+)"
 FLAG = re.compile(r"((?<![\w-])--?[A-Za-z0-9_-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|credential|auth)"
                   r"[A-Za-z0-9_-]*(?:=|\s+|[\"']\s*,\s*[\"']))" + VALUE, re.I)
-# -a x only after redis-cli: cp -a, ls -a keep their argument
-REDIS_A = re.compile(r"(\bredis-cli\b.*?(?<![\w-])-a(?:\s+|[\"']\s*,\s*[\"']))" + VALUE)
+# -a x only after redis-cli (or valkey-cli, keydb-cli): cp -a, ls -a keep their argument
+REDIS_A = re.compile(r"(\b(?:redis|valkey|keydb)-cli(?![\w-]).*?(?<![\w-])-a(?:\s+|[\"']\s*,\s*[\"']))" + VALUE)
 
 
 def mask(line):

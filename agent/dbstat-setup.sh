@@ -95,7 +95,8 @@
 # listens on, read from its own descriptors: omnibus GitLab keeps PostgreSQL in /var/opt/gitlab/postgresql
 # and Redis on /var/opt/gitlab/redis/redis.socket, and psql tried /tmp/.s.PGSQL.5432, redis-cli
 # 127.0.0.1:6379 (why=conn every run). There psql logs in as the OS user of the server (gitlab-psql):
-# omnibus has no postgres role.
+# omnibus has no postgres role. A run stopped by SIGTERM (the unit's stop) left its
+# /tmp/kervax-dbstat.* directory behind: the EXIT trap runs on TERM too now.
 # 0.25: the client error file and its .rc and .dx (0.24) were named after a mktemp file in /tmp, and
 # a local user could make the .dx one first and keep a container from being asked; they are in
 # a mktemp -d directory of root now.
@@ -206,6 +207,7 @@ PERR="$PDIR/err"
 DXSH="$PDIR/sh"  # which containers have sh (dxe)
 : > "$PERR"
 trap 'rm -rf "$PDIR"' EXIT
+trap 'exit 143' TERM
 POD_ADD=""  # extra "export NAME='value'" lines after the container's environment (a Redis password)
 FAILS=""
 # a value in single quotes for sh

@@ -650,12 +650,30 @@ def test_sockfix_diff_masks_a_url_password_and_a_password_flag():
         '+    entrypoint: ["cp", "-a", "/src", "/dst"]': '+    entrypoint: ["cp", "-a", "/src", "/dst"]',
         '+    test: ["CMD", "redis-cli", "-a", "fakepass", "ping"]': '+    test: ["CMD", "redis-cli", "-a", "***", "ping"]',
         "+    healthcheck: redis-cli -h cache -a fakepass ping": "+    healthcheck: redis-cli -h cache -a *** ping",
+        "+    healthcheck: valkey-cli -a fakepass ping": "+    healthcheck: valkey-cli -a *** ping",
+        '+    test: ["CMD", "keydb-cli", "-a", "fakepass", "ping"]': '+    test: ["CMD", "keydb-cli", "-a", "***", "ping"]',
+        "+    command: valkey-cli-dump -a x": "+    command: valkey-cli-dump -a x",
         "+    image: docker://nginx:fakepass@sha256:" + "0123abcd" * 8: "+    image: docker://nginx:fakepass@sha256:" + "0123abcd" * 8,
         "+      - SRC=docker://app:fakepass@registry.local/x": "+      - SRC=docker://app:***@registry.local/x",
         "+    command: run x://a:b@c": "+    command: run x://a:***@c",
     }
     for line, want in cases.items():
         assert mask(line) == want, (line, mask(line))
+
+
+def test_dbstat_stopped_by_sigterm_leaves_no_scratch_directory(tmp_path):
+    # без trap на TERM bash умирал от сигнала, EXIT не срабатывал и /tmp/kervax-dbstat.* с файлами
+    # err, .rc, .dx и sh оставался после каждой остановки юнита
+    body = _heredoc(_src("dbstat-setup.sh"), "HELPER_EOF")
+    head = body[body.index("PDIR=$(mktemp -d /tmp/kervax-dbstat.XXXXXX)"):body.index('POD_ADD=""')]
+    head = head.replace("/tmp/kervax-dbstat.XXXXXX", f"{tmp_path}/kervax-dbstat.XXXXXX")
+    code = "set -u\n" + head + 'echo x > "$DXSH"; echo "$PDIR"\nsleep 20 > /dev/null & wait $!\n'
+    p = subprocess.Popen([BASH, "-c", code], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
+    pdir = p.stdout.readline().strip()
+    assert pdir.startswith(str(tmp_path)) and os.path.isdir(pdir), pdir
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(timeout=10) == 143
+    assert not os.path.exists(pdir), os.listdir(pdir)
 
 
 def test_logerr_does_not_read_a_log_path_with_an_apostrophe(tmp_path):
