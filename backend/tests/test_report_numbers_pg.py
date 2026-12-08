@@ -75,15 +75,17 @@ async def test_nan_and_infinity_are_dropped(client, auth_headers):
     """Разбор JSON принимает NaN и Infinity, а колонка json в PostgreSQL - нет."""
     sid, h = await _enroll(client, auth_headers, "nan-a")
     nan, inf = float("nan"), float("inf")
-    body = _body(cpu_percent=nan, net_rx=inf, load=[nan, 1.0, 2.0],
+    body = _body(cpu_percent=nan, net_rx=inf, load=[nan, 1.0, 2.0], cpu_cores_pct=[5.0, -inf, 7.0],
                  extras={"x": {"v": inf, "w": 1, "l": [1, -inf, {"z": nan}]}})
     r = await client.post("/api/agent/report", content=json.dumps(body),
                           headers={**h, "Content-Type": "application/json"})
     assert r.status_code == 200, r.text
     async with _factory(client)() as s:
         rep = (await s.get(Server, sid)).last_report
-    assert rep["cpu_percent"] == 0.0 and rep["net_rx"] == 0.0 and rep["load"] == [1.0, 2.0]
-    assert rep["extras"]["x"] == {"w": 1, "l": [1, {}]}
+    assert rep["cpu_percent"] == 0.0 and rep["net_rx"] == 0.0
+    # позиции в списках не съезжают: load - [1м, 5м, 15м], cpu_cores_pct - по ядрам
+    assert rep["load"] == [0.0, 1.0, 2.0] and rep["cpu_cores_pct"] == [5.0, 0.0, 7.0]
+    assert rep["extras"]["x"] == {"v": None, "w": 1, "l": [1, None, {"z": None}]}
     assert (await client.get("/api/servers", headers=auth_headers)).status_code == 200
 
 

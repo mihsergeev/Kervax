@@ -102,23 +102,37 @@ def _bad(v) -> bool:
     return isinstance(v, float) and not math.isfinite(v)
 
 
-def finite(data):
-    """Убирает из разобранного JSON отчета NaN и Infinity (ключ словаря или элемент списка, на
-    месте). Разбор JSON их принимает, а колонка json в PostgreSQL - нет: отчет с одним NaN в любом
-    блоке не сохранялся целиком. Обход без рекурсии: вложенность отчета ограничивает только JSON."""
+def finite(data, drop=frozenset(), zero=frozenset()):
+    """Убирает из разобранного JSON отчета NaN и Infinity (на месте). Разбор JSON их принимает, а
+    колонка json в PostgreSQL - нет: отчет с одним NaN в любом блоке не сохранялся целиком.
+    Значение заменяется, а не удаляется, чтобы не съезжали позиции в списках ([1м, 5м, 15м] у
+    load): в списках чисел верхнего уровня (zero) - на 0.0, в остальных местах - на None. Число
+    верхнего уровня из drop удаляется: поле - как не присланное, с умолчанием модели. Обход без
+    рекурсии: вложенность отчета ограничивает только разбор JSON."""
     try:
         json.dumps(data, allow_nan=False)
         return data  # обычный отчет: проверка на скорости C, без обхода
     except (ValueError, TypeError, RecursionError):
         pass
+    if isinstance(data, dict):
+        for k in [k for k in drop if _bad(data.get(k))]:
+            del data[k]
+        for k in zero:
+            if isinstance(data.get(k), list):
+                data[k] = [0.0 if _bad(v) else v for v in data[k]]
     stack = [data]
     while stack:
         cur = stack.pop()
         if isinstance(cur, dict):
-            for k in [k for k, v in cur.items() if _bad(v)]:
-                del cur[k]
-            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+            for k, v in cur.items():
+                if _bad(v):
+                    cur[k] = None
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
         elif isinstance(cur, list):
-            cur[:] = [v for v in cur if not _bad(v)]
-            stack.extend(v for v in cur if isinstance(v, (dict, list)))
+            for i, v in enumerate(cur):
+                if _bad(v):
+                    cur[i] = None
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
     return data

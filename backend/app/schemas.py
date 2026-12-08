@@ -2096,7 +2096,7 @@ class AgentReportIn(BaseModel):
     @classmethod
     def _sane_numbers(cls, data):
         # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет
-        data = report_data.finite(data)
+        data = report_data.finite(data, _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
         if isinstance(data, dict):
             # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
             # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,
@@ -2279,6 +2279,9 @@ class AgentReportIn(BaseModel):
 # поля отчета с числом (int, float, в том числе необязательные)
 _REPORT_NUMBERS = frozenset(n for n, f in AgentReportIn.model_fields.items()
                             if f.annotation in (int, float, int | None, float | None))
+# списки чисел (load, cpu_cores_pct): NaN в них - 0.0, None список не пропустит
+_REPORT_FLOAT_LISTS = frozenset(n for n, f in AgentReportIn.model_fields.items()
+                                if f.annotation in (list[float], list[float] | None))
 
 
 class AgentConfigOut(BaseModel):
