@@ -8,15 +8,17 @@ import contextvars
 import html
 import logging
 import re
+import urllib.request
 
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import listen_watch, notification_text, settings_store, tg_buttons, tg_fmt
+from app import listen_watch, net_guard, notification_text, settings_store, tg_buttons, tg_fmt
 from app.config import Settings
 from app.models import AlertEvent, Check, Server, TgAlert, User
 
@@ -542,6 +544,23 @@ def webhook_text(text: str, parse_mode: str | None = None) -> str:
     return _HOOK_MD.sub(r"\\\1", s).replace("@", "@\u200b")
 
 
+# Адрес вебхука задает админ, внутренний (Mattermost в той же сети) - законный случай. Закрыты
+# только метаданные облака, link-local и мультикаст (app/net_guard.py): адрес проверяется при
+# сохранении (api/alerts.py) и при каждой отправке, на адресе, к которому идет соединение, -
+# иначе имя, сменившее ответ DNS после сохранения, увело бы POST с текстом алерта к метаданным.
+# Редиректы вебхук не выполняет (follow_redirects у httpx выключен по умолчанию)
+HOOK_FORBIDDEN_TEXT = "адрес закрыт (метаданные облака, link-local)"
+
+
+def _env_proxied(url: str) -> bool:
+    """Панели задан прокси в окружении (HTTPS_PROXY): адрес вебхука тогда резолвит прокси, и
+    закрепить его панель не может - остается проверка имени по DNS панели перед отправкой."""
+    parts = urlsplit(url)
+    proxies = urllib.request.getproxies_environment()
+    return bool(proxies.get(parts.scheme) or proxies.get("all")) and not urllib.request.proxy_bypass_environment(
+        parts.hostname or "", proxies)
+
+
 class _Link:
     """Связь на одну отправку пачки (dispatch): один http-клиент на все сообщения и память о
     том, что Telegram или вебхук не отвечают. Без нее при недоступном api.telegram.org каждое
@@ -550,15 +569,31 @@ class _Link:
     def __init__(self) -> None:
         self._stack: AsyncExitStack | None = None
         self.http = None
+        self.hook_http = None
+        self.hook_proxied = False
         self.tg_down = ""
         self.hook_down = ""
         self.hook_err: str | None = None  # None - вебхук не звали, "" - принял, иначе ошибка
 
     async def client(self):
         if self.http is None:
-            self._stack = AsyncExitStack()
+            self._stack = self._stack or AsyncExitStack()
             self.http = await self._stack.enter_async_context(httpx.AsyncClient(timeout=TG_TIMEOUT))
         return self.http
+
+    async def hook_client(self, url: str):
+        """Клиент вебхука на всю пачку. Без прокси - со своим транспортом (net_guard.MonitorTransport):
+        адрес проверяется и закрепляется на каждом запросе. С прокси из окружения - общий клиент."""
+        if self.hook_http is None:
+            if _env_proxied(url):
+                self.hook_proxied = True
+                self.hook_http = await self.client()
+            else:
+                self._stack = self._stack or AsyncExitStack()
+                transport = net_guard.MonitorTransport(verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect)
+                self.hook_http = await self._stack.enter_async_context(
+                    httpx.AsyncClient(timeout=TG_TIMEOUT, transport=transport, trust_env=False))
+        return self.hook_http
 
     async def close(self) -> None:
         if self._stack is not None:
@@ -566,7 +601,7 @@ class _Link:
                 await self._stack.aclose()
             except Exception:  # noqa: BLE001
                 log.warning("http-клиент алертов не закрыт", exc_info=True)
-        self._stack, self.http = None, None
+        self._stack, self.http, self.hook_http = None, None, None
 
     async def tg(self, api: str, token: str, chat: str, text: str, parse_mode: str | None = None,
                  reply_markup: dict | None = None) -> int | None:
@@ -586,7 +621,11 @@ class _Link:
         else:
             try:
                 text = notification_text.brief(text, (parse_mode or '').upper() == 'HTML')
-                r = await (await self.client()).post(url, json={"text": webhook_text(text, parse_mode)})
+                http = await self.hook_client(url)
+                if (self.hook_proxied
+                        and await net_guard.host_class(urlsplit(url).hostname or "", 2.0) == net_guard.FORBIDDEN):
+                    raise httpx.ConnectError(net_guard.FORBIDDEN_TEXT)
+                r = await http.post(url, json={"text": webhook_text(text, parse_mode)})
                 code = _status(r)
                 # без адреса: в адресе вебхука бывает секрет (у Discord токен прямо в пути)
                 if code >= 400:
@@ -596,7 +635,8 @@ class _Link:
                     self.hook_err = ""
                 return ""
             except httpx.TransportError as exc:
-                self.hook_down = err = f"не отвечает ({type(exc).__name__})"
+                closed = str(exc) == net_guard.FORBIDDEN_TEXT
+                self.hook_down = err = HOOK_FORBIDDEN_TEXT if closed else f"не отвечает ({type(exc).__name__})"
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:300]
         self.hook_err = err

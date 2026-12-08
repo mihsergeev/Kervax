@@ -408,7 +408,8 @@ async def test_one_client_per_dispatch(http):
     msgs = [alerts.Msg(f"🔴 <b>{n}</b>: диск {90 + i}%", "servers", "", "disk", n, ref=f"srv:{i}")
             for i, n in enumerate(("node-a", "node-b", "node-c"))]
     assert await alerts.dispatch(cfg, True, msgs, 0, parse_mode="HTML")
-    assert len(http.tg()) == 3 and len(http.hook()) == 3 and http.made == 1
+    # клиент Telegram и клиент вебхука (свой транспорт, app/net_guard.py) - по одному на пачку
+    assert len(http.tg()) == 3 and len(http.hook()) == 3 and http.made == 2
 
 
 # ---- значения от агента (веб 13) ----

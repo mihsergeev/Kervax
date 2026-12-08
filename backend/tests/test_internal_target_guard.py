@@ -66,6 +66,11 @@ def test_embedded_ipv4_uses_ipv4_rules(ip, cls):
     ("64:ff9b:1::a00:1", net_guard.INTERNAL),              # /96
     # /96 с ненулевым байтом u: раскладки короче /96 тут невозможны, хотя дали бы 169.254.x.x
     ("64:ff9b:1:a9fe:ffa9:fe00:a00:1", net_guard.INTERNAL),
+    # чужая раскладка дает мультикаст: адрес внутренний, а не закрытый. Префикс оператора /56
+    # 64:ff9b:1:e0::/56 в раскладке /48 давал мультикаст любому адресу за ним
+    ("64:ff9b:1:e0cb:0:7105::", net_guard.INTERNAL),       # /56, 203.0.113.5 (в /48 - 224.203.0.113)
+    ("64:ff9b:1:0:cb:71:e600:0", net_guard.INTERNAL),      # /64, 203.0.113.230 (в /96 - мультикаст)
+    ("64:ff9b:1::cb00:7105", net_guard.INTERNAL),          # /96, 203.0.113.5
 ])
 def test_local_nat64_layouts(ip, cls):
     assert net_guard.ip_class(ip) == cls

@@ -5746,6 +5746,10 @@ const EN: Record<string, string> = {
     'The webhook URL must be a full http:// or https:// address without spaces',
   'Адрес API должен быть полным адресом http:// или https:// без пробелов':
     'The API address must be a full http:// or https:// address without spaces',
+  'URL вебхука ведет на закрытый адрес (метаданные облака, link-local)':
+    'The webhook URL points to a blocked address (cloud metadata, link-local)',
+  'Адрес API Telegram ведет на закрытый адрес (метаданные облака, link-local)':
+    'The Telegram API address points to a blocked address (cloud metadata, link-local)',
   'Чат для групп':
     'Group chat',
   '+ Чат для групп':

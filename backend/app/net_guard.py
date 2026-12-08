@@ -44,7 +44,7 @@ _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 _V4_COMPAT = ipaddress.ip_network("::/96")
 # Где лежат байты IPv4 при префиксе NAT64 длиной /48, /56, /64 и /96 (RFC 6052, 2.2): байт 8
 # ("u") в адрес не входит. Префикс внутри 64:ff9b:1::/48 короче /48 не бывает, поэтому /32 и /40
-# не разбираются. Какой префикс у оператора, по адресу не видно - берем худшую из раскладок
+# не разбираются. Какой префикс у оператора, по адресу не видно - смотрим все раскладки
 _NAT64_LAYOUTS = ((6, 7, 9, 10), (7, 9, 10, 11), (9, 10, 11, 12), (12, 13, 14, 15))
 
 
@@ -54,17 +54,26 @@ def _embedded_ipv4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
         out.append(addr.sixtofour)
     if addr.teredo:
         out.extend(addr.teredo)  # сервер и клиент (Python уже снял инверсию клиента)
-    raw = addr.packed
     if addr in _V4_COMPAT and int(addr) > 1:
-        out.append(ipaddress.IPv4Address(raw[12:]))
-    if addr in _NAT64_LOCAL:
-        for layout in _NAT64_LAYOUTS:
-            # у раскладок короче /96 байт u обязан быть нулем, а 0.0.0.0 - это чужая раскладка
-            if layout[0] < 12 and raw[8]:
-                continue
-            v4 = ipaddress.IPv4Address(bytes(raw[i] for i in layout))
-            if int(v4):
-                out.append(v4)
+        out.append(ipaddress.IPv4Address(addr.packed[12:]))
+    return out
+
+
+def _local_nat64_ipv4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """IPv4 за локальным NAT64 по каждой раскладке. Чужая раскладка читает байты подсети оператора
+    и соседних октетов: за префиксом /56 64:ff9b:1:e0::/56 раскладка /48 дает мультикаст любому
+    адресу, а 203.0.113.230 за /64 в раскладке /96 тоже выглядит мультикастом (первый октет 230).
+    Поэтому отсюда в счет идут только метаданные и link-local (ip_class): мультикаст и 0.0.0.0
+    через NAT64 недостижимы, а класс "внутренний" адрес из 64:ff9b:1::/48 получает и так."""
+    out: list[ipaddress.IPv4Address] = []
+    raw = addr.packed
+    for layout in _NAT64_LAYOUTS:
+        # у раскладок короче /96 байт u обязан быть нулем, а 0.0.0.0 - это чужая раскладка
+        if layout[0] < 12 and raw[8]:
+            continue
+        v4 = ipaddress.IPv4Address(bytes(raw[i] for i in layout))
+        if int(v4):
+            out.append(v4)
     return out
 
 
@@ -80,6 +89,11 @@ def ip_class(ip: str) -> str:
         addr = ipaddress.IPv4Address(addr.packed[12:])
     if isinstance(addr, ipaddress.IPv6Address):
         classes = [_ip_class(addr), *(_ip_class(v4) for v4 in _embedded_ipv4(addr))]
+        if addr in _NAT64_LOCAL:
+            # префикс локального пользования (RFC 8215): из интернета он не маршрутизируется
+            classes.append(INTERNAL)
+            if any(v4 in _METADATA or v4.is_link_local for v4 in _local_nat64_ipv4(addr)):
+                classes.append(FORBIDDEN)
         return max(classes, key=_RANK.__getitem__)
     return _ip_class(addr)
 
