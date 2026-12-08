@@ -6,11 +6,14 @@ PostgreSQL: session advisory lock на отдельном соединении �
 открытой транзакции и снимка (не idle in transaction). Процесс упал или контейнер убит - сессия
 закрывается, блокировка уходит вместе с ней; хост пропал без закрытия TCP - сервер замечает это по
 keepalive сессии (_PG_SESSION) за пару минут, а не за два часа по умолчанию ядра.
-SQLite: flock на файле рядом с базой, его снимает ОС при смерти процесса.
+SQLite: flock на файле рядом с базой, его снимает ОС при смерти процесса. Файловая система без
+блокировок или каталог без права записи - работаем без нее, как до нее: SQLite - один контейнер, и
+остановить единственный планировщик хуже, чем не защититься от второго.
 """
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 
@@ -36,6 +39,8 @@ REMIND_S = 600.0
 # появился он только в PostgreSQL 14: (настройка, с какой версии сервера)
 _PG_SESSION = (("SET tcp_keepalives_idle = 60", 0), ("SET tcp_keepalives_interval = 10", 0),
                ("SET tcp_keepalives_count = 3", 0), ("SET idle_session_timeout = 0", 140000))
+# flock занят другим (EWOULDBLOCK = EAGAIN), на Windows - блокировка байта (EACCES, EDEADLK)
+_BUSY = {errno.EAGAIN, errno.EWOULDBLOCK} | ({errno.EACCES, errno.EDEADLK} if fcntl is None else set())
 
 
 class InstanceLock:
@@ -46,11 +51,12 @@ class InstanceLock:
         self._engine: AsyncEngine | None = None
         self._conn: AsyncConnection | None = None
         self._fd: int | None = None
+        self._without = False  # SQLite: блокировку взять нечем, работаем без нее
 
     @property
     def needed(self) -> bool:
         if self._kind == "sqlite":
-            return bool(self._url.database) and self._url.database != ":memory:"
+            return bool(self._url.database) and self._url.database != ":memory:" and not self._without
         return self._kind == "postgresql"
 
     async def _setup(self, conn: AsyncConnection) -> None:
@@ -80,16 +86,26 @@ class InstanceLock:
                     raise
                 self._conn = conn
             return bool(await self._conn.scalar(select(func.pg_try_advisory_lock(func.hashtextextended(LOCK_NAME, 0)))))
-        if self._fd is None:
-            self._fd = os.open(f"{self._url.database}.scheduler.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        path = f"{self._url.database}.scheduler.lock"
         try:
-            if fcntl is not None:
-                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            else:
-                os.lseek(self._fd, 0, os.SEEK_SET)
-                msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+            if self._fd is None:
+                self._fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    os.lseek(self._fd, 0, os.SEEK_SET)
+                    msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if exc.errno in _BUSY:
+                    return False
+                raise
+        except OSError as exc:
+            # не "занято", а нечем: только второй экземпляр без защиты, а не стоящий единственный
+            log.error("блокировка экземпляра планировщика недоступна (%s: %s, файл %s): работаю без нее, второй "
+                      "экземпляр с этой базой не будет остановлен", type(exc).__name__, exc.strerror or exc, path)
+            await self._drop()
+            self._without = True
         return True
 
     async def _drop(self) -> None:

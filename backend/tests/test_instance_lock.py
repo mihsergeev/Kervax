@@ -84,6 +84,61 @@ async def test_memory_database_needs_no_lock():
         await engine.dispose()
 
 
+def _no_locks(monkeypatch, err):
+    """Файловая система без блокировок: flock (на Windows - блокировка байта) отвечает err."""
+    def fail(*_args):
+        raise OSError(err, os.strerror(err))
+    if instance_lock.fcntl is not None:
+        monkeypatch.setattr(instance_lock.fcntl, "flock", fail)
+    else:
+        monkeypatch.setattr(instance_lock.msvcrt, "locking", fail)
+
+
+async def test_filesystem_without_locks_does_not_stop_the_only_scheduler(tmp_path, monkeypatch, caplog):
+    # ENOLCK/EOPNOTSUPP (CIFS, FUSE) - не "держит другой экземпляр": ошибка в лог и работа без блокировки, как
+    # до нее, а не вечное ожидание с ложным текстом
+    import errno
+
+    engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 'x.db').as_posix()}")
+    _no_locks(monkeypatch, errno.ENOLCK)
+    caplog.set_level(logging.INFO, logger="kervax.scheduler")
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(2, stop.set)
+    lock = instance_lock.InstanceLock(factory)
+    try:
+        assert await lock.acquire(stop)
+        assert "недоступна" in caplog.text and "держит другой" not in caplog.text
+        assert not lock.needed and await lock.held()
+    finally:
+        await lock.release()
+        await engine.dispose()
+
+
+async def test_lock_file_that_cannot_be_created_does_not_stop_the_scheduler(tmp_path, monkeypatch, caplog):
+    # файл блокировки чужой или каталог только на чтение: тоже работа без блокировки с ошибкой в логе
+    import errno
+
+    engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 'y.db').as_posix()}")
+    real_open = instance_lock.os.open
+
+    def denied(path, *args, **kwargs):
+        if str(path).endswith(".scheduler.lock"):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(instance_lock.os, "open", denied)
+    caplog.set_level(logging.INFO, logger="kervax.scheduler")
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(2, stop.set)
+    lock = instance_lock.InstanceLock(factory)
+    try:
+        assert await lock.acquire(stop)
+        assert "PermissionError" in caplog.text
+    finally:
+        await lock.release()
+        await engine.dispose()
+
+
 async def test_stop_while_waiting_releases_the_lock_resources(tmp_path, monkeypatch):
     # остановка, пока ждали блокировку: release все равно вызывается (соединение NullPool, дескриптор файла)
     url = f"sqlite+aiosqlite:///{(tmp_path / 'stop.db').as_posix()}"
