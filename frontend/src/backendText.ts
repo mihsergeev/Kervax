@@ -8,6 +8,10 @@ type Rule = [RegExp, string]
 
 // Длинные фразы раньше коротких: "открыто в интернет" входит в "служебное открыто в интернет"
 const PHRASES: Rule[] = [
+  // кривой отчет агента (app/report_data.py)
+  [/часть данных отчета агента не разобралась \(([^)]*)\) и не показана/g,
+    'part of the agent report data could not be parsed ($1) and is not shown'],
+  [/часть отчета агента не принята/g, 'part of the agent report was not accepted'],
   [/Qdrant снова в порядке/g, 'Qdrant is healthy again'],
   [/Qdrant недоступен/g, 'Qdrant is unavailable'],
   [/Qdrant: ошибка коллекции/g, 'Qdrant: collection error'],

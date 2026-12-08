@@ -44,9 +44,9 @@ async def test_bad_report_block_does_not_break_list(client, auth_headers, case, 
     by = {s["id"]: s for s in r.json()}
     assert set(by) == {good_id, bad_id}
     assert not [p for p in by[good_id]["problems"] if p["kind"] == report_data.KIND]
-    if any(p["kind"] == report_data.KIND for p in by[bad_id]["problems"]):
-        assert by[bad_id]["online"] is True
-        assert any("не разобрался" in m for m in caplog.messages)
+    assert [p for p in by[bad_id]["problems"] if p["kind"] == report_data.KIND]
+    assert by[bad_id]["online"] is True
+    assert any("не разобрался" in m for m in caplog.messages)
 
     r = await client.get(f"/api/servers/{bad_id}", headers=auth_headers)
     assert r.status_code == 200, r.text
@@ -70,6 +70,8 @@ async def test_bad_block_marks_only_its_server(client, auth_headers):
     by = {s["id"]: s for s in r.json()}
     probs = [p for p in by[bad_id]["problems"] if p["kind"] == report_data.KIND]
     assert len(probs) == 1 and probs[0]["level"] == 1 and "не разобралась" in probs[0]["text"]
+    # заглушка - по месту поломки, а не одна на все
+    assert probs[0]["mute"].startswith("report_data:") and probs[0]["mute"] != "report_data:"
     assert by[bad_id]["name"] == "bad-b" and by[bad_id]["last_report"]["backup_server"]["repos"] == ["x"]
 
 
@@ -83,3 +85,11 @@ def test_fleet_skips_only_broken_servers():
 
     report_data._logged.clear()
     assert report_data.fleet(names, [S(1, "a"), S(2, 5), S(3, "b")]) == {"S1a", "S3b"}
+
+    def pair(servers):
+        # падает только на сочетании серверов, по отдельности каждый разбирается
+        if len(servers) > 1:
+            raise ValueError("pair")
+        return {s.name for s in servers}
+
+    assert report_data.fleet(pair, [S(1, "a"), S(2, "b")]) == set()

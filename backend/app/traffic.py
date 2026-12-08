@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from app import tg_fmt
 from app.models import Server, ServerTraffic
+from app.report_data import I64
 
 SUM_EVERY = timedelta(minutes=10)  # сводку за период пересчитываем не чаще
 KEEP = timedelta(days=400)  # сутки трафика храним больше года: их мало, а сравнить с прошлым годом хочется
@@ -44,7 +45,8 @@ async def ingest(session, server: Server, ifaces, now: datetime) -> None:
         if not isinstance(i, dict) or not i.get("phys"):
             continue
         rx, tx = i.get("rx_total"), i.get("tx_total")
-        if isinstance(rx, int) and isinstance(tx, int) and rx >= 0 and tx >= 0:
+        # счетчик ядра - uint64; больше колонки BIGINT (2**70) ронял прием всего отчета на PostgreSQL
+        if isinstance(rx, int) and isinstance(tx, int) and 0 <= rx <= I64 and 0 <= tx <= I64:
             cur[str(i.get("if") or "?")] = [rx, tx]
     if not cur:
         return
@@ -64,8 +66,8 @@ async def ingest(session, server: Server, ifaces, now: datetime) -> None:
         if row is None:
             row = ServerTraffic(server_id=server.id, day=day, rx=0, tx=0)
             session.add(row)
-        row.rx = (row.rx or 0) + drx
-        row.tx = (row.tx or 0) + dtx
+        row.rx = min((row.rx or 0) + drx, I64)
+        row.tx = min((row.tx or 0) + dtx, I64)
     old = server.traffic_sum if isinstance(server.traffic_sum, dict) else {}
     at = _iso(old.get("at"))
     if at is None or now - at >= SUM_EVERY or str(old.get("day")) != str(now.date()):

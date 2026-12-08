@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import fixed, podnames, tg_fmt
+from app import fixed, podnames, report_data, tg_fmt
 from app.models import OomKill, Server
 
 EXTRA_KEY = "oom"
@@ -94,7 +94,10 @@ def counter_step(prev: dict, body) -> tuple[int, int]:
         pu = prev.get("uptime_seconds") or 0
         rebooted = bool(pu and body.uptime_seconds and body.uptime_seconds < pu - 60)
         delta = cur if rebooted else max(0, cur - pt)
-    return delta, int(prev.get("oom_pend") or 0) + delta
+    # счетчик 2**40 после 0 - не убийства, а сбой: дельта вне колонки (oom_total, OomEvent.count)
+    # роняла прием всего отчета на PostgreSQL
+    delta = report_data.count(delta)
+    return delta, report_data.count(report_data.count(prev.get("oom_pend")) + delta)
 
 
 # -- блок helper'а --

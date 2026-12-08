@@ -2,8 +2,9 @@ import re
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator, model_validator
 
+from app import report_data
 from app.secret_masks import mask_probe_urls
 from app.security import MIN_PASSWORD_LEN
 
@@ -2091,6 +2092,19 @@ def safe_hostname(value: str) -> str:
 
 
 class AgentReportIn(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _sane_numbers(cls, data):
+        # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет
+        data = report_data.finite(data)
+        if isinstance(data, dict):
+            # число поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение колонки
+            # теряли весь отчет. Такое поле - как не присланное
+            for k in [k for k, v in data.items()
+                      if isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > report_data.I64]:
+                del data[k]
+        return data
+
     windows_services: dict | None = None
     platform: Literal["linux", "windows"] = "linux"
     hostname: str = Field(default="", max_length=255)

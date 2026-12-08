@@ -69,27 +69,39 @@ def test_count():
     assert report_data.count(1e300) == report_data.I32 and report_data.count(1e300, 999) == 999
 
 
-async def test_failed_block_is_dropped_and_shown(client, auth_headers):
-    """Разбор блока helper'а упал на середине: его строки не пишутся, отчет принят, в карточке
-    пункт "часть отчета агента не принята"."""
+@pytest.fixture
+def fresh_autoban(monkeypatch):
+    from app import autoban
+
+    monkeypatch.setattr(autoban, "_last_ts", {})
+
+
+async def test_failed_block_is_dropped_and_shown(client, auth_headers, fresh_autoban):
+    """Разбор блока helper'а упал на середине: его еще не записанные строки снимаются, отчет
+    принят, в карточке пункт "часть отчета агента не принята" - и он не пропадает, пока агент
+    повторяет тот же блок."""
     from app.models import AutobanBan
 
     sid, h = await _enroll(client, auth_headers, "ab-a")
     now = int(time.time())
-    bans = [{"ip": "198.51.100.7", "since": now - 60, "until": now + 600, "n": 3},
-            {"ip": "198.51.100.8", "since": 1e300, "until": now + 600}]
+    bans = [{"ip": "198.51.100.7", "since": now - 60, "until": now + 600, "n": 3, "paths": ["/.env"]},
+            {"ip": "198.51.100.8", "since": now - 30, "until": now + 600, "paths": 5}]
     body = {"hostname": "h", "agent_version": "2.90", "clock_unix": now, "cpu_percent": 3,
             "extras": {"autoban": {"v": 1, "ts": now, "bans": bans}}}
-    r = await client.post("/api/agent/report", json=body, headers=h)
-    assert r.status_code == 200, r.text
     factory = client._transport.app.state.session_factory
-    async with factory() as s:
-        assert (await s.scalar(select(AutobanBan).where(AutobanBan.server_id == sid))) is None
-        srv = await s.scalar(select(Server).where(Server.id == sid))
-        assert srv.last_report[report_data.INGEST_KEY] == ["autoban._ts"] and srv.last_report["cpu_percent"] == 3
-    r = await client.get(f"/api/servers/{sid}", headers=auth_headers)
-    probs = [p for p in r.json()["problems"] if p["kind"] == report_data.KIND]
-    assert len(probs) == 1 and "autoban._ts" in probs[0]["text"]
+    # helper обновляет блок раз в минуту, агент шлет его с каждым отчетом
+    for _ in range(2):
+        r = await client.post("/api/agent/report", json=body, headers=h)
+        assert r.status_code == 200, r.text
+        async with factory() as s:
+            assert (await s.scalar(select(AutobanBan).where(AutobanBan.server_id == sid))) is None
+            srv = await s.scalar(select(Server).where(Server.id == sid))
+            assert srv.last_report[report_data.INGEST_KEY] == ["autoban._paths"]
+            assert srv.last_report["cpu_percent"] == 3
+        r = await client.get(f"/api/servers/{sid}", headers=auth_headers)
+        probs = [p for p in r.json()["problems"] if p["kind"] == report_data.KIND]
+        assert len(probs) == 1 and "autoban._paths" in probs[0]["text"]
+        assert probs[0]["mute"] == "report_data:ingest:autoban._paths"
     # блок починился - пункт уходит со следующим отчетом
     body["extras"]["autoban"] = {"v": 1, "ts": now + 1, "bans": bans[:1]}
     assert (await client.post("/api/agent/report", json=body, headers=h)).status_code == 200
@@ -97,6 +109,29 @@ async def test_failed_block_is_dropped_and_shown(client, auth_headers):
     assert not [p for p in r.json()["problems"] if p["kind"] == report_data.KIND]
     async with factory() as s:
         assert (await s.scalar(select(AutobanBan).where(AutobanBan.server_id == sid))).ip == "198.51.100.7"
+
+
+async def test_failed_container_names_keep_previous(client, auth_headers, monkeypatch):
+    """Имена контейнеров не разобрались - остаются прежние, а не пропадают."""
+    from app import oom
+
+    sid, h = await _enroll(client, auth_headers, "ct-a")
+    body = {"hostname": "h", "agent_version": "2.90", "clock_unix": int(time.time())}
+    assert (await client.post("/api/agent/report", json=body, headers=h)).status_code == 200
+    factory = client._transport.app.state.session_factory
+    async with factory() as s:
+        srv = await s.get(Server, sid)
+        srv.last_report = {**srv.last_report, oom.CT_SEEN_KEY: {"prev": 1}}
+        await s.commit()
+
+    def broken(*_a, **_k):
+        raise ValueError("bad containers")
+
+    monkeypatch.setattr(oom, "remember_containers", broken)
+    assert (await client.post("/api/agent/report", json=body, headers=h)).status_code == 200
+    async with factory() as s:
+        rep = (await s.get(Server, sid)).last_report
+    assert rep[oom.CT_SEEN_KEY] == {"prev": 1} and rep[report_data.INGEST_KEY]
 
 
 async def test_site_probe_results_are_capped(client, auth_headers, monkeypatch):
@@ -107,9 +142,9 @@ async def test_site_probe_results_are_capped(client, auth_headers, monkeypatch):
     seen = []
     real = manual_probe.ingest
 
-    async def spy(session, server, results, now):
+    async def spy(session, server, results, now, pending=None):
         seen.append(len(results))
-        return await real(session, server, results, now)
+        return await real(session, server, results, now, pending)
 
     monkeypatch.setattr(manual_probe, "ingest", spy)
     _sid, h = await _enroll(client, auth_headers, "probe-a")

@@ -9,6 +9,7 @@ nodes: [1]) роняла разбор, и /api/servers отвечал 500 все
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -43,7 +44,8 @@ def problem(server, exc: BaseException) -> dict:
             _logged.clear()
         _logged[key] = now
         log.error("сервер %s: отчет агента не разобрался (%s)", getattr(server, "name", "?"), at, exc_info=exc)
-    return {"kind": KIND, "level": 1, "sec": "", "mute": KIND, "since": None,
+    # заглушка - по месту: заглушенная поломка одного разбора не прячет новую в другом
+    return {"kind": KIND, "level": 1, "sec": "", "mute": f"{KIND}:{at}", "since": None,
             "text": f"часть данных отчета агента не разобралась ({at}) и не показана"}
 
 
@@ -53,8 +55,9 @@ INGEST_KEY = "ingest_failed"
 
 def ingest_problem(where_list) -> dict:
     """Пункт "что не так" для отчета, часть которого прием не разобрал."""
-    at = ", ".join(str(x)[:60] for x in where_list[:3]) if isinstance(where_list, list) else ""
-    return {"kind": KIND, "level": 1, "sec": "", "mute": KIND, "since": None,
+    names = [str(x)[:60] for x in where_list[:3]] if isinstance(where_list, list) else []
+    at = ", ".join(names)
+    return {"kind": KIND, "level": 1, "sec": "", "mute": f"{KIND}:ingest:{','.join(names)}", "since": None,
             "text": f"часть отчета агента не принята ({at})" if at else "часть отчета агента не принята"}
 
 
@@ -72,10 +75,15 @@ def fleet(fn, servers):
                 problem(s, exc)
             else:
                 ok.append(s)
-        return fn(ok)
+        try:
+            return fn(ok)
+        except Exception as exc:  # noqa: BLE001 - падает и без них (сочетание серверов): сводка пустая
+            problem(None, exc)
+            return fn([])
 
 
 I32 = 2**31 - 1
+I64 = 2**63 - 1
 
 
 def count(v, hi: int = I32) -> int:
@@ -88,3 +96,29 @@ def count(v, hi: int = I32) -> int:
     except (TypeError, ValueError, OverflowError):
         return 0
     return int(min(max(f, 0.0), float(hi))) if math.isfinite(f) else 0
+
+
+def _bad(v) -> bool:
+    return isinstance(v, float) and not math.isfinite(v)
+
+
+def finite(data):
+    """Убирает из разобранного JSON отчета NaN и Infinity (ключ словаря или элемент списка, на
+    месте). Разбор JSON их принимает, а колонка json в PostgreSQL - нет: отчет с одним NaN в любом
+    блоке не сохранялся целиком. Обход без рекурсии: вложенность отчета ограничивает только JSON."""
+    try:
+        json.dumps(data, allow_nan=False)
+        return data  # обычный отчет: проверка на скорости C, без обхода
+    except (ValueError, TypeError, RecursionError):
+        pass
+    stack = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k in [k for k, v in cur.items() if _bad(v)]:
+                del cur[k]
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            cur[:] = [v for v in cur if not _bad(v)]
+            stack.extend(v for v in cur if isinstance(v, (dict, list)))
+    return data

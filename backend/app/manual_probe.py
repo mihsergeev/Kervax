@@ -246,14 +246,15 @@ async def tasks_for_report(session: AsyncSession, server: Server, now: datetime)
 
 
 async def ingest(
-    session: AsyncSession, server: Server, results: list, now: datetime
+    session: AsyncSession, server: Server, results: list, now: datetime, pending: list | None = None
 ) -> list:
     """Раскладывает ответы агента на ручные проверки (номера < 0).
 
-    Возвращает очередь алертов: успех закрывает инцидент, и если о падении уже
-    написали, нужен отбой. Не коммитит."""
+    Копит алерты в pending и его же возвращает: успех закрывает инцидент, и если о
+    падении уже написали, нужен отбой. Список вызывающего не теряет собранное, если
+    разбор упадет дальше. Не коммитит."""
     server_id = server.id
-    pending: list = []
+    pending = [] if pending is None else pending
     for r in results:
         try:
             rid = -int(r.get("id") or 0)

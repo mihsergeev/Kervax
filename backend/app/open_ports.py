@@ -152,7 +152,9 @@ def _public(ip: str) -> bool:
     # прочие служебные сети IANA (общий NAT, тестовые, протокольные), кроме сетей документации
     if not a.is_global and not any(a.version == n.version and a in n for n in _DOC):
         return False
-    # 6to4 и Teredo ведут на встроенный IPv4: он тоже должен быть публичным
+    # 6to4 и Teredo ведут на встроенный IPv4: он тоже должен быть публичным. Python 3.12.4+ (и образ
+    # панели на 3.15) отсекает 2002::/16 и 2001::/32 целиком уже в is_global выше; проверка - для
+    # 3.12.0-3.12.3 (requires-python >=3.12), где 6to4 считался глобальным
     if a.version == 6:
         inner = [a.sixtofour, *(a.teredo or ())]
         if not all(_public(str(v4)) for v4 in inner if v4 is not None):

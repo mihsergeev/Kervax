@@ -2642,8 +2642,12 @@ async def _part(session, server: Server, failed: list[str], fn, *args, **kw):
     """Часть приема отчета, которая разбирает блок агента или helper'а: кривой блок (строка вместо
     списка, число вне диапазона) раньше ронял прием целиком - отчет терялся, нода выглядела
     недоступной. Теперь ошибка - в журнал и в отчет (report_data.INGEST_KEY, пункт в карточке),
-    строки, добавленные этой частью, снимаются, остальной отчет принимается. Ошибку базы не
-    глотаем: после нее сессия уже не годится."""
+    остальной отчет принимается. Часть не атомарна: изменения существующих строк и новые строки,
+    уже ушедшие в базу (autoflush перед запросом), остаются и коммитятся с отчетом. Снимаются
+    только новые строки части, еще не ушедшие в базу: среди них бывает строка с тем самым кривым
+    значением, и она уронила бы коммит. Поэтому то, что часть собирает для отправки после коммита
+    (алерты), она копит в списке вызывающего, а не возвращает: иначе состояние ушло бы в базу без
+    своего сообщения. Ошибку базы не глотаем: после нее сессия уже не годится."""
     before = set(session.new)
     try:
         out = fn(*args, **kw)
@@ -4493,7 +4497,7 @@ async def agent_report(
     # collector'е по last_report — дельта живёт лишь один тик и терялась при поллинге.
     # Сколько их, считает oom_mod.counter_step по счетчику ядра (агент 2.42)
     if oom_delta > 0:
-        server.oom_total = (server.oom_total or 0) + oom_delta
+        server.oom_total = min((server.oom_total or 0) + oom_delta, report_data.I32)
         victim = (getattr(body, "oom_victim", "") or "")[:200]
         if victim:
             server.oom_victim = victim
@@ -4522,9 +4526,10 @@ async def agent_report(
     report_dict["oom_pend"] = 0 if write_metric else oom_pend
     # имена контейнеров по id переносятся из отчета в отчет: OOM называет контейнер по cgroup с id,
     # а после OOM его часто пересоздают с новым (app/oom.py)
-    report_dict[oom_mod.CT_SEEN_KEY] = await _part(session, server, failed, oom_mod.remember_containers,
-                                                   prev_rep.get(oom_mod.CT_SEEN_KEY), report_dict,
-                                                                   now.timestamp())
+    seen = await _part(session, server, failed, oom_mod.remember_containers,
+                       prev_rep.get(oom_mod.CT_SEEN_KEY), report_dict, now.timestamp())
+    # не разобрались - остаются прежние имена, а не пустота
+    report_dict[oom_mod.CT_SEEN_KEY] = prev_rep.get(oom_mod.CT_SEEN_KEY) if seen is None else seen
     await _part(session, server, failed, oom_mod.store, session, server, body.extras, now, report_dict)
     if boot:
         report_dict["boot"] = boot
@@ -4601,8 +4606,9 @@ async def agent_report(
         cmds = await _take_docker_commands(session, server.id)
         kcmds = await _take_kube_commands(session, server.id)
         bcmds = await _take_backup_commands(session, server.id)
-    pending = await _part(session, server, failed, _store_site_probes, session, server, body.site_probes or [],
-                          now) or []
+    # алерты копятся здесь: упади разбор после закрытия инцидента, отбой все равно уйдет (_part)
+    pending: list = []
+    await _part(session, server, failed, _store_site_probes, session, server, body.site_probes or [], now, pending)
     # Ручные проверки — первыми: агент проходит задания по порядку, и «Проверить
     # сейчас» не должно ждать, пока он переберёт медленные плановые сайты.
     manual = await manual_probe.tasks_for_report(session, server, now)
@@ -4646,15 +4652,16 @@ async def agent_packages(
 _PROBE_RESULTS_MAX = 2000
 
 
-async def _store_site_probes(session, server: Server, results: list, now) -> list:
+async def _store_site_probes(session, server: Server, results: list, now, pending: list | None = None) -> list:
     """Кладёт присланные агентом результаты локальных проверок.
 
     Только для мониторов, которым ЭТОТ сервер назначен проверяющим: иначе агент
     (или тот, кто добыл его токен) мог бы объявить любой чужой монитор упавшим.
-    Отрицательные номера — ответы на ручную проверку (см. manual_probe); вернёт
-    очередь алертов, которые они вызвали."""
+    Отрицательные номера — ответы на ручную проверку (см. manual_probe); алерты,
+    которые они вызвали, добавит в pending (его же и вернёт)."""
+    pending = [] if pending is None else pending
     if not results:
-        return []
+        return pending
 
     def _id(r) -> int:
         # номер вне диапазона колонки (1e300) ронял прием всего отчета: такой ответ ни о чем
@@ -4672,7 +4679,7 @@ async def _store_site_probes(session, server: Server, results: list, now) -> lis
     by_id = {i: r for r in results if isinstance(r, dict) and (i := _id(r))}
     results = list(by_id.values())[-_PROBE_RESULTS_MAX:]
     server_id = server.id
-    pending = await manual_probe.ingest(session, server, [r for r in results if _id(r) < 0], now)
+    await manual_probe.ingest(session, server, [r for r in results if _id(r) < 0], now, pending)
     await _store_path_probes(
         session, server, [r for r in results if _id(r) >= manual_probe.PATH_TASK_BASE], now
     )
