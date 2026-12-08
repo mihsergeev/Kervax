@@ -51,12 +51,11 @@ set -euo pipefail
 # the whole cgroup (memory.oom.group, pods) half of it, 16 MiB at least.
 # nginx -T, cat of a certificate, the type of a log and the config test went in by docker exec with the
 # oom_score_adj of the container; they run under the container's sh now, which asks the OOM killer to
-# take them first (dxe; an image without sh gets the command as is, only when docker says the
-# image has no sh, and the message of
-# that first try is dropped; a 126/127 of the command itself is its answer, not run twice).
-# Without that, the config test of an image without sh read docker's "sh not found" as "no nginx
-# here" and lost its verdict. web-rate rebuilt the log map as a
-# background child of its own oneshot unit, systemd stopped it half way when the unit ended, and empty
+# take them first (dxe; an image without sh gets the command as is: whether it has sh is asked
+# once per container and run by docker exec sh -c :, and the command itself runs exactly once.
+# Reading docker's message about a missing sh did not work: docker puts it on stdout, and the bare
+# command never ran. The config test of an image without sh gives its verdict as before).
+# web-rate rebuilt the log map as a background child of its own oneshot unit, systemd stopped it half way when the unit ended, and empty
 # web-logs.tsv.tmp.PID files piled up: the rebuild is a unit of its own now (systemctl start --no-block),
 # a stopped run removes its scratch files and older leftovers go after an hour. The awk of the log map
 # no longer has \" in a regexp, gawk warned about it on every run.
@@ -292,9 +291,11 @@ exec {NSX_ERR}>&2
 OUT=/var/lib/kervax/web-sites.json
 TMP="$OUT.tmp.$$"
 LOGTMP="/var/lib/kervax/web-logs.tsv.tmp.$$"
+# which containers have sh (dxe), root's own mktemp file
+DXSH=$(mktemp 2>/dev/null) || DXSH=""
 # a run stopped half way (the unit's stop, a SIGTERM) left its empty .tmp.PID files behind, one more
 # every time: they go on any exit now, and those of older runs after an hour
-trap 'rm -f "$TMP" "$LOGTMP" /var/lib/kervax/report.d/web-config.json.tmp.$$ /var/lib/kervax/report.d/web-certs.json.tmp.$$ /var/lib/kervax/report.d/web-realip.json.tmp.$$' EXIT
+trap 'rm -f "$TMP" "$LOGTMP" ${DXSH:+"$DXSH"} /var/lib/kervax/report.d/web-config.json.tmp.$$ /var/lib/kervax/report.d/web-certs.json.tmp.$$ /var/lib/kervax/report.d/web-realip.json.tmp.$$' EXIT
 trap 'exit 143' TERM INT HUP
 find /var/lib/kervax /var/lib/kervax/report.d -maxdepth 1 -type f \
   \( -name 'web-sites.json.tmp.*' -o -name 'web-logs.tsv.tmp.*' -o -name 'web-config.json.tmp.*' \
@@ -695,29 +696,41 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
 # docker exec keeps the container's own oom_score_adj, and the command counts against the memory
 # limit of the container (cgroup v1 and v2 alike): with nothing to spare it, the OOM killer could
 # take the database or nginx instead of it. The command runs under the container's sh, which asks
-# to be taken first; a read-only /proc only loses that. A container without sh (126/127: docker
-# could not start it) gets the command as is, unless it reads stdin (-i), which is gone by then.
+# to be taken first; a read-only /proc only loses that. Whether the image has sh at all is asked
+# once per container and run (sh -c :, the answer kept in DXSH): an image without it (126/127 -
+# docker could not start sh) gets the command as is. Either way the command runs exactly once.
+# The message about a missing sh is not read: docker puts it on stdout, podman on stderr, and its
+# wording differs between runtimes and versions. A container that did not answer (stopped,
+# no answer in time) gets nothing: docker's error goes to stderr and its exit is returned.
 # seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
 dxe() { # seconds [options] container command...
-  local t=$1 o=() i="" r=0 e
+  local t=$1 o=() s e r=0
   shift
   while :; do
     case "$1" in
       -u|-w|-e) o+=("$1" "$2"); shift 2 ;;
-      -i) o+=("$1"); i=1; shift ;;
+      -i) o+=("$1"); shift ;;
       *) break ;;
     esac
   done
-  # stdout goes on as it comes, stderr is held: when docker says the image has no sh, the bare
-  # command runs again and the first stderr is dropped (a config test read "sh not found" as "no
-  # nginx here" and lost its verdict). A 126/127 of the command itself is its answer, not run twice
-  { e=$(timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}" 2>&1 1>&3 3>&-) || r=$?; } 3>&1
-  case "$r:$i:$e" in
-    126::*'"sh": executable file not found'*|127::*'"sh": executable file not found'*|126::*'executable file '?sh?' not found'*|127::*'executable file '?sh?' not found'*)
-      timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@" ;;
-    *) [ -z "$e" ] || printf '%s\n' "$e" >&2
-       return "$r" ;;
-  esac
+  s=$(awk -F'\t' -v c="$1" '$1 == c { print $2; exit }' "${DXSH:-/dev/null}" 2>/dev/null)
+  if [ -z "$s" ]; then
+    # the question has its own time limit even when the command has none, and never reads stdin
+    e=$(timeout "$([ "$t" -gt 0 ] && [ "$t" -le 30 ] && echo "$t" || echo 30)" docker exec "$1" sh -c : < /dev/null 2>&1) || r=$?
+    case $r in
+      0) s=sh ;;
+      126|127) s=bare ;;
+      *) [ -z "$e" ] || printf '%s\n' "$e" >&2
+         return "$r" ;;
+    esac
+    [ -z "${DXSH:-}" ] || printf '%s\t%s\n' "$1" "$s" >> "$DXSH"
+  fi
+  if [ "$s" = sh ]; then
+    # shellcheck disable=SC2016
+    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}"
+  else
+    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@"
+  fi
 }
 dx_ok() { # container [its pid] -> status 1 and a line in the journal when docker exec is skipped
   local w
