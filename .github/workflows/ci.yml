@@ -56,11 +56,14 @@ jobs:
         run: npm ci
       # gawk, restic и busybox не обязаны быть в образе раннера: без них их тесты уходили в skip
       # молча (разбор логов webserver-setup под gawk, проверка и восстановление restic, установщик
-      # агента под busybox sh)
+      # агента под busybox sh). gawk при установке забирает alternatives awk (приоритет 10 против 5
+      # у mawk): awk возвращается на mawk, иначе тесты совместимости с mawk молча шли бы под gawk.
+      # Зеркала apt иногда отвечают не сразу - update до трех раз
       - name: Install test tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends gawk restic busybox
+          for i in 1 2 3; do sudo apt-get update -q && break; sleep 5; done
+          sudo apt-get install -y -q --no-install-recommends gawk mawk restic busybox
+          sudo update-alternatives --set awk /usr/bin/mawk
       - name: Lint (ruff, pyflakes)
         run: ruff check --config pyproject.toml . ../ops # ruff из requirements-dev.txt
       - name: Tests

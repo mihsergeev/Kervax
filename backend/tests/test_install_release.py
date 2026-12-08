@@ -383,7 +383,8 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  image) [ -z "$DB_IMG_LOCAL" ] || echo sha256:fixture ;;\n'
                            # хеш определения db в файлах ($DB_HASH), pull, который падает при $PULL_FAIL
                            '  compose) case "$*" in *" config --hash db"*) [ -z "$DB_HASH" ] || echo "db $DB_HASH" ;;\n'
-                           '    *" config --services"*) printf "db\\nbackend\\nfrontend\\n" ;;\n'
+                           '    *" config --services"*) [ -z "$SERVICES_FAIL" ] || exit 1\n'
+                           '      printf "db\\nbackend\\nfrontend\\n" ;;\n'
                            '    *" config --images db"*) echo postgres:fixture ;;\n'
                            '    *" pull"*) [ -z "$PULL_FAIL" ] || exit 1 ;;\n'
                            '    *" ps -q db"*) [ -z "$DB_PS_FAIL" ] || exit 1\n'
@@ -1027,6 +1028,36 @@ def test_quickstart_keeps_the_usual_start_when_db_is_unchanged(name, db, tmp_pat
     assert r.returncode == 0, r.stdout + r.stderr
     assert " stop " not in log and "up -d --pull always" in log
     assert " pull" not in log.replace("--pull always", "")
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("build", [False, True])
+def test_quickstart_says_the_services_stay_stopped_when_the_start_fails(name, build, tmp_path):
+    # Было: после остановки backend упавший up заканчивался "startup failed", и что backend лежит,
+    # видно не было
+    args = ["--build"] if build else []
+    r, d, _ = _quickstart(name, tmp_path, args, tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, args, env_extra={**CHANGED_DB, "UP_FAIL": d.as_posix()})
+    assert r.returncode == 1 and _at(log, " stop backend") < _at(log, " up -d")
+    said = ("backend, stopped for the database recreation, stay stopped" if name == "quickstart.sh"
+            else "backend, остановленные для пересоздания базы, остаются остановленными")
+    again = "run this script again" if name == "quickstart.sh" else "запустите этот скрипт снова"
+    assert said in r.stderr and again in r.stderr and "logs db" in r.stderr, r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_claim_a_stop_it_did_not_make(name, tmp_path):
+    # compose не выдал список сервисов: останавливать нечего, и сказано именно это
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**CHANGED_DB, "SERVICES_FAIL": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert " stop " not in log and "--pull missing" in log
+    said = "nothing was stopped" if name == "quickstart.sh" else "ничего не остановлено"
+    assert said in r.stdout and "stopping the services" not in r.stdout and "останавливаю сервисы" not in r.stdout
 
 
 def _start_code(name: str) -> str:

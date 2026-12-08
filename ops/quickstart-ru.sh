@@ -638,10 +638,23 @@ db_changed() {
 stop_db_clients() {
     svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null | grep -x -e backend -e scheduler | tr '\n' ' ')
     svcs=${svcs% }
-    say "Определение базы изменилось: ее контейнер пересоздается, сначала останавливаю ${svcs:-сервисы}"
-    [ -z "$svcs" ] || docker compose $FILES stop $svcs </dev/null \
-        || echo "  остановка не удалась, compose все равно их пересоздаст"
+    if [ -z "$svcs" ]; then
+        say "Определение базы изменилось: ее контейнер пересоздается (compose не выдал список сервисов, ничего не остановлено)"
+        return 0
+    fi
+    say "Определение базы изменилось: ее контейнер пересоздается, сначала останавливаю $svcs"
+    docker compose $FILES stop $svcs </dev/null || echo "  остановка не удалась, compose все равно их пересоздаст"
+    STOPPED=$svcs
 }
+# Если после остановки запуск не удался, backend лежит: так и сказано, вместе с выходом. Руками здесь
+# ничего не запускается - db может быть пересоздана наполовину, а повторный запуск идет тем же путем
+up_failed() {
+    [ -n "$STOPPED" ] || die "запуск не удался"
+    die "запуск не удался, а $STOPPED, остановленные для пересоздания базы, остаются остановленными.
+  Причина: docker compose $FILES logs db --tail=50
+  Исправьте ее и запустите этот скрипт снова: он их поднимет"
+}
+STOPPED=""
 DB_CHANGED=0
 db_changed && DB_CHANGED=1
 EPOCH=$(date -u +%G-%V)
@@ -659,7 +672,7 @@ if [ "$BUILD" = "1" ]; then
                 || die "не удалось скачать образ базы - работающая панель не остановлена"
         fi
         stop_db_clients
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || die "запуск не удался"
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || up_failed
     else
         env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --build || die "сборка не удалась"
     fi
@@ -672,7 +685,7 @@ else
         docker compose $FILES pull </dev/null \
             || die "не удалось скачать образы - работающая панель не остановлена (образы выпуска появляются через несколько минут после его тега)"
         stop_db_clients
-        docker compose $FILES up -d --pull missing || die "запуск не удался"
+        docker compose $FILES up -d --pull missing || up_failed
     else
         docker compose $FILES up -d --pull always || die "запуск не удался (образы выпуска появляются через несколько минут после его тега)"
     fi

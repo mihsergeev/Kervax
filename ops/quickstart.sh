@@ -640,10 +640,23 @@ db_changed() {
 stop_db_clients() {
     svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null | grep -x -e backend -e scheduler | tr '\n' ' ')
     svcs=${svcs% }
-    say "The database definition changed: its container is recreated, stopping ${svcs:-the services} first"
-    [ -z "$svcs" ] || docker compose $FILES stop $svcs </dev/null \
-        || echo "  stop failed, compose recreates them anyway"
+    if [ -z "$svcs" ]; then
+        say "The database definition changed: its container is recreated (compose did not list the services, nothing was stopped)"
+        return 0
+    fi
+    say "The database definition changed: its container is recreated, stopping $svcs first"
+    docker compose $FILES stop $svcs </dev/null || echo "  stop failed, compose recreates them anyway"
+    STOPPED=$svcs
 }
+# After the stop a failed start leaves the backend down: said so, with the way back. Nothing is
+# started here by hand - db may be half recreated, and a repeated run takes the same path again
+up_failed() {
+    [ -n "$STOPPED" ] || die "startup failed"
+    die "startup failed, and $STOPPED, stopped for the database recreation, stay stopped.
+  The cause: docker compose $FILES logs db --tail=50
+  Fix it and run this script again: it starts them"
+}
+STOPPED=""
 DB_CHANGED=0
 db_changed && DB_CHANGED=1
 EPOCH=$(date -u +%G-%V)
@@ -661,7 +674,7 @@ if [ "$BUILD" = "1" ]; then
                 || die "the database image could not be pulled - the running panel was not stopped"
         fi
         stop_db_clients
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || die "startup failed"
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || up_failed
     else
         env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --build || die "the build failed"
     fi
@@ -674,7 +687,7 @@ else
         docker compose $FILES pull </dev/null \
             || die "the images could not be pulled - the running panel was not stopped (the images of a release appear a few minutes after its tag)"
         stop_db_clients
-        docker compose $FILES up -d --pull missing || die "startup failed"
+        docker compose $FILES up -d --pull missing || up_failed
     else
         docker compose $FILES up -d --pull always || die "startup failed (the images of a release appear a few minutes after its tag)"
     fi
