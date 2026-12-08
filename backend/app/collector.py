@@ -8096,7 +8096,8 @@ async def evaluate_servers(session_factory, settings: Settings, now: datetime) -
     """Serialize observation and durable admission across scheduler processes.
 
     Отправка (проход очереди с POST) - после снятия блокировки: иначе соединение с advisory lock
-    стояло idle in transaction все время сетевой отправки, а второй экземпляр ждал ее целиком.
+    стояло idle in transaction все время сетевой отправки, а второй экземпляр ждал ее целиком. Проходов
+    столько же и в том же порядке, что и без отсрочки: алерты тика, потом его отбои (deferred_drain).
     Принятое в очередь уже записано вместе с состоянием алерта, двойную отправку исключает аренда
     строки доставки (alert_delivery._post_owned), как и для параллельного прохода бота."""
     from app import alert_delivery

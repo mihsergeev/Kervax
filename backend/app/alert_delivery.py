@@ -45,8 +45,9 @@ STOP: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar("ker
 _in_flight: set[asyncio.Future] = set()
 # Отправка после выхода из-под блокировки: вызывающий, который держит блокировку наблюдения и приема
 # (advisory lock серверных алертов, collector.evaluate_servers), ставит сюда список. dispatch тогда только
-# принимает в очередь и записывает, что проход нужен; сам проход с POST идет после снятия блокировки
-# (deferred_drain). Двойную отправку исключает аренда строки доставки, а не эта блокировка
+# принимает в очередь и записывает свою пачку; проходы с POST идут после снятия блокировки (deferred_drain),
+# по одному на пачку в порядке dispatch, как шли бы сразу. Двойную отправку исключает аренда строки
+# доставки, а не эта блокировка
 DEFER: contextvars.ContextVar[list | None] = contextvars.ContextVar("kervax_delivery_defer", default=None)
 
 
@@ -1117,25 +1118,29 @@ def _wall() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def drain(factory, cfg, now=None, *, limit=100):
+async def drain(factory, cfg, now=None, *, limit=100, exclude=None):
     """Claim recipient jobs before POST; never send without durable ownership.
 
     Сбой не выходит наружу: вызывающий - стадия сборщика, и ее запись состояния важнее.
+    exclude - события, которые этот проход не берет (deferred_drain).
     """
     try:
-        await _drain(factory, cfg, now, limit)
+        await _drain(factory, cfg, now, limit, exclude)
     except Exception:  # noqa: BLE001
         log.exception("доставка уведомлений: проход очереди прерван")
         _degraded("проход очереди прерван")
 
 
 async def deferred_drain(factory, deferred: list) -> None:
-    """Проходы очереди, отложенные под блокировкой (DEFER), по порядку их dispatch."""
-    for cfg, now in deferred:
-        await drain(factory, cfg, now)
+    """Проходы очереди, отложенные под блокировкой (DEFER): по одному на пачку dispatch в ее порядке. Проход
+    пачки не берет события пачек, принятых после нее: без этого алерты и отбои одного тика шли одним
+    проходом - порог шторма считался по их сумме, и они склеивались в одну сводку вперемешку."""
+    for index, (cfg, now, _events) in enumerate(deferred):
+        later = set().union(*(events for _cfg, _now, events in deferred[index + 1:]))
+        await drain(factory, cfg, now, exclude=later)
 
 
-async def _drain(factory, cfg, now, limit):
+async def _drain(factory, cfg, now, limit, exclude=None):
     # now вызывающего - начало стадии сборщика, к доставке он отстает на минуты. Аренда от него
     # истекла бы еще до POST: параллельный drain (tg_bot) объявил бы доставку неизвестной,
     # транспорт встал бы на 15 минут, потом ушел бы дубль "Повтор". Аренда и решения о просрочке -
@@ -1167,7 +1172,7 @@ async def _drain(factory, cfg, now, limit):
     except Exception:  # noqa: BLE001
         log.exception("доставка уведомлений: закрытые эпизоды не свернуты, отправляем дальше")
         _degraded("сводка закрытых эпизодов")
-    due = await store.due(factory, current_time(), limit=limit)
+    due = await store.due(factory, current_time(), limit=limit, exclude=exclude)
     due.sort(key=lambda row: (row["occurred_at"], row["payload"].get("batch_order", 0), row["id"]))
     groups = defaultdict(list)
     for row in due:
@@ -1262,12 +1267,12 @@ async def dispatch(cfg, can_send, messages, threshold, parse_mode, factory, *,
     queued, event_map = await admit(factory, cfg, messages, threshold, parse_mode, now, on_accept)
     if accepted is not None:
         accepted.update(queued)
+    all_ids = [event for events in event_map.values() for event in events if event is not None]
     deferred = DEFER.get()
     if deferred is not None:
-        deferred.append((cfg, now))  # проход - после снятия блокировки вызывающего (deferred_drain)
+        deferred.append((cfg, now, set(all_ids)))  # проход - после снятия блокировки (deferred_drain)
     else:
         await drain(factory, cfg, now)
-    all_ids = [event for events in event_map.values() for event in events if event is not None]
     deliveries = await store.deliveries(factory, all_ids)
     complete = {event_id for event_id in all_ids if any(
         row["event_id"] == event_id and row["target"].get("required") and row["status"] == "confirmed"

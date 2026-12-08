@@ -958,3 +958,35 @@ def test_delivery_window_tells_a_missing_message_id_from_no_answer():
     assert "if (code === 'NoMessageId') return 'no_receipt'" in source
     assert f"if (group === 'no_receipt') return t('{text}')" in source
     assert f"'{text}':" in (front / "i18n.tsx").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("defer", [False, True])
+async def test_deferred_drain_keeps_fires_and_recoveries_of_a_tick_apart(database, http, defer):
+    # Серверные алерты шлют после снятия блокировки (DEFER): алерты и отбои одного тика все равно уходят
+    # двумя проходами по порядку, как без отсрочки. Одним проходом порог шторма (4) считался по их сумме,
+    # и четыре сообщения склеивались в одну сводку вперемешку
+    factory, _url = database
+    cfg = configuration()
+    for source in (3, 4):
+        await alerts.dispatch(cfg, True, [message(source)], 4, parse_mode="HTML", session_factory=factory, now=NOW)
+    before = len(http.sent())
+    at = NOW + timedelta(minutes=5)
+    fires = [message(1, at=at), message(2, at=at)]
+    recoveries = [message(3, at=at, phase="recovery"), message(4, at=at, phase="recovery")]
+    deferred = []
+    token = alert_delivery.DEFER.set(deferred) if defer else None
+    try:
+        for batch in (fires, recoveries):
+            accepted = set()
+            await alerts.dispatch(cfg, True, batch, 4, parse_mode="HTML", session_factory=factory, now=at,
+                                  accepted=accepted)
+            assert accepted == {0, 1}
+    finally:
+        if token is not None:
+            alert_delivery.DEFER.reset(token)
+    if defer:
+        assert len(http.sent()) == before  # под блокировкой ничего не отправлено
+        await alert_delivery.deferred_drain(factory, deferred)
+    texts = [" ".join(str(post.get("text", "")).split()) for post in http.sent()[before:]]
+    assert len(texts) == 4
+    assert all("node-1" in t or "node-2" in t for t in texts[:2]) and all("восстановилась" in t for t in texts[2:])

@@ -241,16 +241,21 @@ async def _expired(factory, now: datetime) -> None:
                     transport.lease_owner, transport.lease_until = "", None
 
 
-async def due(factory, now: datetime, limit: int = 100) -> list[dict]:
+async def due(factory, now: datetime, limit: int = 100, exclude=None) -> list[dict]:
+    """exclude - события, которые этот проход не берет (alert_delivery.deferred_drain: пачки, принятые позже)."""
     now = _aware(now)
     await _expired(factory, now)
     async with factory() as session:
-        rows = (await session.execute(select(Delivery, Event).join(Event).join(
+        query = select(Delivery, Event).join(Event).join(
             Transport, Transport.key == Delivery.transport_key).where(
                 Delivery.status.in_(_READY), Delivery.next_attempt_at <= now,
                 or_(Transport.blocked_until.is_(None), Transport.blocked_until <= now),
                 or_(Transport.lease_until.is_(None), Transport.lease_until <= now),
-            ).order_by(Event.occurred_at, Delivery.id).limit(max(0, int(limit))))).all()
+            )
+        if exclude:
+            query = query.where(Delivery.event_id.not_in(sorted(exclude)))
+        rows = (await session.execute(query.order_by(Event.occurred_at, Delivery.id)
+                                      .limit(max(0, int(limit))))).all()
         return [_view(row, event) for row, event in rows]
 
 
