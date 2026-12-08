@@ -143,4 +143,38 @@ const reopened = async () => {
   return { editing: d.editing, text: d.text, base: d.base, otherBase: t.latest().base }
 }
 
-console.log(JSON.stringify({ bulk, traffic, retention, keys, note, onSave, store: await store(), shown, ownSave: await ownSave(), reopened: await reopened() }))
+// своя заметка держится только до перечитывания списка после записи: у пустой заметки времени нет,
+// и по сравнению с ответом списка она залипала, когда заметку потом поменяли в другом месте
+const ownUntilRefresh = async () => {
+  const seen: (SavedNote | null)[] = []
+  const s = noteDraftStore(() => {}, (n) => seen.push(n))
+  let refreshed = () => {}
+  const list = new Promise<void>((ok) => { refreshed = ok })
+  s.set({ ...openNoteDraft('Old note'), text: '' })
+  await s.save('', async () => ({ note: '', note_by: '', note_at: null, refreshed: list }))
+  const before = seen.map((n) => n && n.note)
+  refreshed()
+  await new Promise((ok) => setTimeout(ok, 0))
+  return { before, after: seen.map((n) => n && n.note) }
+}
+
+// окно закрыли, пока шло сохранение, а запрос упал: текст не пропадает молча. Черновик возвращается
+// (правку открыли заново с новым черновиком - его не трогаем), ошибка всплывает сообщением
+const lostSave = async (reopen: boolean) => {
+  const lost: string[] = []
+  const s = noteDraftStore(() => {}, () => {}, (e) => lost.push((e as Error).message))
+  let fail = () => {}
+  s.set({ ...openNoteDraft('Old note'), text: 'Will fail' })
+  const p = s.save('Will fail', () => new Promise<SavedNote>((_, no) => { fail = () => no(new Error('synthetic note failure')) }))
+  s.set(NO_NOTE_DRAFT)
+  if (reopen) s.set({ ...openNoteDraft('Old note'), text: 'New draft' })
+  fail()
+  const res = await p.then(() => 'ok', () => 'err')
+  const d = s.latest()
+  return { res, lost, draft: { editing: d.editing, text: d.text, saving: d.saving, unsaved: noteUnsaved(d) } }
+}
+
+console.log(JSON.stringify({
+  bulk, traffic, retention, keys, note, onSave, store: await store(), shown, ownSave: await ownSave(), reopened: await reopened(),
+  ownUntilRefresh: await ownUntilRefresh(), lostClosed: await lostSave(false), lostReopened: await lostSave(true),
+}))

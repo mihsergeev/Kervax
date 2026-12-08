@@ -173,8 +173,12 @@ def test_own_saved_note_is_not_someone_elses(result):
     assert result["ownSave"] == {"shown": "Mine 1", "onSave": "send"}
     check = components("CheckDetail.tsx")["CheckDetail"]
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "const saved = await setCheckNote(check.id, text)" in check and "return saved" in check
-    assert "const saved = await setServerNote(s.id, text)" in server and "return saved" in server
+    assert "const saved = await setCheckNote(check.id, text)" in check
+    assert "const saved = await setServerNote(s.id, text)" in server
+    # своя заметка - до первого перечитывания списка после записи (onSaved/onChanged - его load)
+    assert "refreshed: Promise.resolve(onSaved?.()) }" in check
+    assert "refreshed: Promise.resolve(onChanged()) }" in server
+    assert result["ownUntilRefresh"] == {"before": [""], "after": ["", None]}
     assert "const noteShown = note.shown(check)" in check and "note={noteShown.note}" in check
     assert "const noteShown = note.shown(s)" in server and "note={noteShown.note}" in server
     assert "note={check.note}" not in check and "note={s.note}" not in server
@@ -190,6 +194,19 @@ def test_old_note_save_keeps_new_draft(result):
     # сбрасывает черновик только хранилище, NoteBar после своего сохранения его не трогает
     bar = components("NoteBar.tsx")["NoteBar"]
     assert "await onSave(value.trim())\n    } catch" in bar
+
+
+def test_failed_note_save_after_close_is_not_lost(result):
+    # закрытие окна во время сохранения заметки не спрашивает (текст уже ушел), но если запрос упал,
+    # текст не пропадает молча: черновик возвращается к следующему открытию правки, ошибка - сообщением
+    assert result["lostClosed"] == {"res": "err", "lost": ["synthetic note failure"],
+                                    "draft": {"editing": True, "text": "Will fail", "saving": False, "unsaved": True}}
+    # правку уже открыли заново: новый черновик остается, об ошибке старого сообщение все равно есть
+    assert result["lostReopened"] == {"res": "err", "lost": ["synthetic note failure"],
+                                      "draft": {"editing": True, "text": "New draft", "saving": False, "unsaved": True}}
+    hook = components("noteDraft.ts")["useNoteDraft"]
+    assert "toastError(tr('Заметка не сохранена: {error}'" in hook
+    assert "if (e instanceof ApiError && e.status === 401) return" in hook
 
 
 def test_backup_mode_switch_keeps_own_paths():

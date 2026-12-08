@@ -42,7 +42,7 @@ const host = () => ({
 const wait = (ms) => new Promise((ok) => setTimeout(ok, ms))
 
 async function open(kind, opt = {}) {
-  const st = { accept: false, asked: [], notes: [], saves: [], errors: [], noteDelay: opt.noteDelay || 0, saveDelay: opt.saveDelay || 0, listDelay: 0 }
+  const st = { accept: false, asked: [], notes: [], saves: [], errors: [], noteDelay: opt.noteDelay || 0, saveDelay: opt.saveDelay || 0, listDelay: 0, noteFail: opt.noteFail || 0 }
   const check = monitor()
   const server = host()
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } })
@@ -65,8 +65,13 @@ async function open(kind, opt = {}) {
       // the list (overview of a big fleet) catches up with the saved note slowly
       if (opt.listSlowAfterPut) st.listDelay = opt.listSlowAfterPut
       if (st.noteDelay) await wait(st.noteDelay)
+      if (st.noteFail > 0) {
+        st.noteFail--
+        return route.fulfill({ status: 500, json: { detail: 'synthetic note failure' } })
+      }
       const obj = pathname.startsWith('/api/checks') ? check : server
-      Object.assign(obj, { note: text, note_by: 'fixture', note_at: new Date().toISOString() })
+      // the panel keeps no author and time for an empty note
+      Object.assign(obj, { note: text, note_by: text ? 'fixture' : '', note_at: text ? new Date().toISOString() : null })
       return route.fulfill({ json: obj })
     }
     if (method === 'PATCH' && pathname === '/api/servers/42') {
@@ -280,6 +285,53 @@ for (const kind of ['check', 'server']) {
     assert.equal(await o.draft.count(), 1, 'the finished old save wiped the new draft')
     assert.equal(await o.draft.inputValue(), 'New draft')
     // the new draft is still unsaved: Close asks
+    await o.edit.locator('.al-head').getByRole('button', { name: 'Закрыть', exact: true }).click()
+    await o.page.waitForTimeout(200)
+    assert.equal(o.st.asked.length, 1)
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
+  })
+
+  const noteText = async (o) => (await o.edit.locator('.note-bar-text').count()) ? o.edit.locator('.note-bar-text').innerText() : '(none)'
+
+  await step(`${kind}: own note removed, then a colleague adds one: the colleague note is shown`, async () => {
+    const o = await open(kind)
+    await o.edit.locator('.note-bar-actions').getByRole('button', { name: 'Убрать заметку', exact: true }).click()
+    await o.edit.locator('.note-bar-edit').waitFor({ state: 'detached' })
+    assert.equal(await noteText(o), '(none)')
+    Object.assign(o.obj, { note: 'Colleague note', note_by: 'colleague', note_at: new Date().toISOString() })
+    // the list and the card poll every 12 s
+    await o.page.waitForTimeout(14000)
+    assert.equal(await noteText(o), 'Colleague note')
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
+  })
+
+  await step(`${kind}: own note saved, then a colleague removes it: no note is shown`, async () => {
+    const o = await open(kind)
+    await o.draft.fill('Mine')
+    await barSave(o).click()
+    await o.edit.locator('.note-bar-edit').waitFor({ state: 'detached' })
+    assert.equal(await noteText(o), 'Mine')
+    Object.assign(o.obj, { note: '', note_by: '', note_at: null })
+    await o.page.waitForTimeout(14000)
+    assert.equal(await noteText(o), '(none)')
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
+  })
+
+  await step(`${kind}: window closed during a note save that fails: the error is shown and the text kept`, async () => {
+    const o = await open(kind, { noteDelay: 2000, noteFail: 1 })
+    await o.draft.fill('Will fail')
+    await barSave(o).click()
+    await o.edit.locator('.al-head').getByRole('button', { name: 'Закрыть', exact: true }).click()
+    await o.edit.waitFor({ state: 'detached' })
+    assert.deepEqual(o.st.asked, [])
+    await o.page.locator('.toast', { hasText: 'synthetic note failure' }).waitFor({ timeout: 5000 })
+    await o.card.getByTitle('Изменить', { exact: true }).first().click()
+    await o.nav(o.noteSec)
+    assert.equal(await o.draft.inputValue(), 'Will fail')
+    // the text is unsaved again: Close asks
     await o.edit.locator('.al-head').getByRole('button', { name: 'Закрыть', exact: true }).click()
     await o.page.waitForTimeout(200)
     assert.equal(o.st.asked.length, 1)

@@ -6878,7 +6878,7 @@ function ServerDetail({
   groups: string[]
   initialSection?: string | null
   onClose: () => void
-  onChanged: () => void
+  onChanged: () => void | Promise<void>
   onUnauthorized: () => void
   // проблема разбирается в другом разделе панели (Бэкапы, Кубер): закрыть карточку и открыть там
   onOpenSection?: (section: Section, srv?: boolean, sec?: string) => void
@@ -6933,8 +6933,8 @@ function ServerDetail({
   const putNote = async (text: string) => {
     try {
       const saved = await setServerNote(s.id, text)
-      onChanged()
-      return saved
+      // свою заметку карточка показывает, пока не перечитан список (onChanged - его load)
+      return { note: saved.note, note_by: saved.note_by, note_at: saved.note_at, refreshed: Promise.resolve(onChanged()) }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
       throw e

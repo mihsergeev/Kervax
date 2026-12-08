@@ -452,6 +452,7 @@ const EN: Record<string, string> = {
   'Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.':
     'Settings saved. The note was changed elsewhere meanwhile; your text was not saved.',
   'Файл не найден': 'File not found',
+  'Заметка не сохранена: {error}': 'The note was not saved: {error}',
   // отказы проверок полей бэкенда (app/schemas.py), приходят как value_error
   'дополнительных путей не больше 10': 'at most 10 extra paths',
   'IP сервера - один адрес IPv4 или IPv6, без подсети': 'Server IP - a single IPv4 or IPv6 address, without a subnet',

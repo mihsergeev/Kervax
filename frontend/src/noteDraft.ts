@@ -1,4 +1,7 @@
 import { useState } from 'react'
+import { ApiError } from './api'
+import { tr } from './i18n'
+import { toastError } from './toast'
 
 // Черновик заметки живет в карточке, а не в NoteBar: NoteBar стоит в разделе "Заметка" окна
 // правки и пропадает с переходом в другой раздел, а окно при закрытии (кнопкой, Отменой, Esc)
@@ -31,7 +34,9 @@ export type SavedNote = { note?: string; note_by?: string; note_at?: string | nu
 
 // Что показать в карточке: свою только что сохраненную заметку, пока опрос списка не принес ее же
 // или более новую (обзор большого парка перечитывается десятки секунд). Иначе карточка показывала бы
-// старый текст, правка открывалась бы с ним, и "Сохранить" окна принимал свою же заметку за чужую
+// старый текст, правка открывалась бы с ним, и "Сохранить" окна принимал свою же заметку за чужую.
+// Свою заметку хранилище держит только до первого перечитывания списка после записи (save, refreshed):
+// время у пустой заметки null, и по одному сравнению она залипала бы, когда заметку потом поменяли
 export function shownNote(listed: SavedNote, saved: SavedNote | null): SavedNote {
   if (!saved) return listed
   const a = Date.parse(listed.note_at || '')
@@ -40,38 +45,59 @@ export function shownNote(listed: SavedNote, saved: SavedNote | null): SavedNote
   return fresh ? listed : saved
 }
 
+export type NotePut = SavedNote & { refreshed?: Promise<unknown> }
+
 export type NoteDraftStore = {
   set: (d: NoteDraft) => void
   // черновик сейчас, а не на момент отрисовки: сохранение настроек читает его после своего запроса
   latest: () => NoteDraft
   // одно сохранение заметки за раз, и кнопкой NoteBar, и вместе с настройками: пока идет, поле
   // только для чтения (saving), после успеха правка закрыта, после ошибки черновик остается.
-  // put возвращает сохраненную заметку (ответ панели)
-  save: (text: string, put: (text: string) => Promise<SavedNote | void>) => Promise<void>
+  // put возвращает сохраненную заметку (ответ панели) и перечитывание списка, начатое после записи
+  save: (text: string, put: (text: string) => Promise<NotePut | void>) => Promise<void>
   // дождаться сохранения, которое уже идет (ошибку покажет тот, кто его начал)
   settle: () => Promise<void>
 }
 
-export function noteDraftStore(apply: (d: NoteDraft) => void, onSaved: (n: SavedNote) => void = () => {}): NoteDraftStore {
+export function noteDraftStore(
+  apply: (d: NoteDraft) => void,
+  onSaved: (n: SavedNote | null) => void = () => {},
+  onLost: (e: unknown) => void = () => {},
+): NoteDraftStore {
   let cur = NO_NOTE_DRAFT
   let flight: Promise<void> | null = null
+  let own: SavedNote | null = null
   const set = (d: NoteDraft) => {
     cur = d
     apply(d)
   }
-  const save = (text: string, put: (text: string) => Promise<SavedNote | void>) => {
+  const save = (text: string, put: (text: string) => Promise<NotePut | void>) => {
     const run = async () => {
       const mine = { ...cur, saving: true }
       set(mine)
-      let res: SavedNote | void
+      let res: NotePut | void
       try {
         res = await put(text)
       } catch (e) {
         if (cur === mine) set({ ...mine, saving: false })
+        else {
+          // правку закрыли, пока шел запрос (закрытие не спрашивало: текст уже ушел). NoteBar, который
+          // показал бы ошибку, ушел с экрана: черновик возвращается и найдется при следующем открытии
+          // правки, если на его месте нет нового, а ошибка всплывает сообщением
+          if (!cur.editing) set({ ...mine, saving: false })
+          onLost(e)
+        }
         throw e
       }
       const saved: SavedNote = res && typeof res === 'object' ? { note: res.note ?? text, note_by: res.note_by, note_at: res.note_at } : { note: text }
+      own = saved
       onSaved(saved)
+      if (res && res.refreshed)
+        void res.refreshed.catch(() => {}).then(() => {
+          if (own !== saved) return
+          own = null
+          onSaved(null)
+        })
       // черновик сбрасываем, только если он все тот же: окно могли закрыть, пока шел запрос, и
       // открыть правку заново - новый текст не пропадает. Открыли ее с того же текста, что и
       // сохраняемый черновик: исходным для нее теперь стала сохраненная заметка, а не чужая правка
@@ -94,6 +120,11 @@ export function noteDraftStore(apply: (d: NoteDraft) => void, onSaved: (n: Saved
 export function useNoteDraft(): NoteDraftStore & { draft: NoteDraft; shown: (listed: SavedNote) => SavedNote } {
   const [draft, setDraft] = useState<NoteDraft>(NO_NOTE_DRAFT)
   const [saved, setSaved] = useState<SavedNote | null>(null)
-  const [store] = useState(() => noteDraftStore(setDraft, setSaved))
+  const [store] = useState(() =>
+    noteDraftStore(setDraft, setSaved, (e) => {
+      if (e instanceof ApiError && e.status === 401) return
+      toastError(tr('Заметка не сохранена: {error}', { error: e instanceof Error ? e.message : String(e) }))
+    }),
+  )
   return { draft, ...store, shown: (listed) => shownNote(listed, saved) }
 }

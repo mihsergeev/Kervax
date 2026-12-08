@@ -58,7 +58,7 @@ type Props = {
   groups?: string[]
   initialSec?: string | null // раздел из ссылки алерта: ?check=id&sec=exp
   onClose: () => void
-  onSaved?: () => void
+  onSaved?: () => void | Promise<void>
   onRun?: () => void // ручная проверка закончилась — обновить список
   // вернет текст отказа, если удалить не вышло
   onDelete?: () => Promise<string | null> | void
@@ -258,8 +258,8 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   const putNote = async (text: string) => {
     try {
       const saved = await setCheckNote(check.id, text)
-      onSaved?.()
-      return saved
+      // свою заметку карточка показывает, пока не перечитан список (onSaved - его load)
+      return { note: saved.note, note_by: saved.note_by, note_at: saved.note_at, refreshed: Promise.resolve(onSaved?.()) }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
       throw e
