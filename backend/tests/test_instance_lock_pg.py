@@ -150,3 +150,57 @@ async def test_pg_lost_lock_stops_the_bot_pulse_and_the_rest_of_the_tick(monkeyp
         for engine in (e1, e2, e3):
             await engine.dispose()
 
+
+async def test_pg_session_settings_follow_the_server_version(monkeypatch, caplog):
+    # idle_session_timeout есть только с PostgreSQL 14: на 13 блокировка берется без него, а не ждется вечно.
+    # Ошибка настройки сессии - ошибка в лог, блокировка все равно берется
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    _engine, factory = create_engine_and_factory(os.environ["KERVAX_TEST_PG"])
+    real_scalar = AsyncConnection.scalar
+
+    async def pretend_13(self, statement, *args, **kwargs):
+        if str(statement).strip() == "SHOW server_version_num":
+            return "130020"
+        return await real_scalar(self, statement, *args, **kwargs)
+
+    sent = []
+    real_execute = AsyncConnection.execute
+
+    async def record(self, statement, *args, **kwargs):
+        sent.append(str(statement))
+        if "tcp_keepalives_count" in str(statement):
+            await real_execute(self, text("SET no_such_setting_here = 1"))
+        return await real_execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncConnection, "scalar", pretend_13)
+    monkeypatch.setattr(AsyncConnection, "execute", record)
+    caplog.set_level(logging.INFO, logger="kervax.scheduler")
+    lock = instance_lock.InstanceLock(factory)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(5, stop.set)
+    try:
+        assert await lock.acquire(stop)
+        assert not any("idle_session_timeout" in stmt for stmt in sent)
+        assert "tcp_keepalives_count" in caplog.text and "ERROR" in caplog.text
+    finally:
+        await lock.release()
+        await _engine.dispose()
+
+
+async def test_pg13_scheduler_takes_the_lock(caplog):
+    # настоящий PostgreSQL 13 (KERVAX_TEST_PG13): без idle_session_timeout, без ошибок настройки
+    url = os.getenv("KERVAX_TEST_PG13")
+    if not url:
+        pytest.skip("no PostgreSQL 13")
+    engine, factory = create_engine_and_factory(url)
+    caplog.set_level(logging.INFO, logger="kervax.scheduler")
+    lock = instance_lock.InstanceLock(factory)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(5, stop.set)
+    try:
+        assert await lock.acquire(stop)
+        assert "ERROR" not in caplog.text
+    finally:
+        await lock.release()
+        await engine.dispose()

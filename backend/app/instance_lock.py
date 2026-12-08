@@ -15,6 +15,7 @@ import logging
 import os
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -31,9 +32,10 @@ LOCK_NAME = "kervax/scheduler"
 RETRY_S = 10.0
 REMIND_S = 600.0
 # Сессия с блокировкой: сервер сам проверяет, жив ли клиент (простаивает 60 с - проба раз в 10 с, три
-# без ответа - сессия закрыта, блокировка свободна). idle_session_timeout базы закрыл бы ее зря
-_PG_SESSION = ("SET tcp_keepalives_idle = 60", "SET tcp_keepalives_interval = 10", "SET tcp_keepalives_count = 3",
-               "SET idle_session_timeout = 0")
+# без ответа - сессия закрыта, блокировка свободна). idle_session_timeout базы закрыл бы ее зря, а
+# появился он только в PostgreSQL 14: (настройка, с какой версии сервера)
+_PG_SESSION = (("SET tcp_keepalives_idle = 60", 0), ("SET tcp_keepalives_interval = 10", 0),
+               ("SET tcp_keepalives_count = 3", 0), ("SET idle_session_timeout = 0", 140000))
 
 
 class InstanceLock:
@@ -51,6 +53,18 @@ class InstanceLock:
             return bool(self._url.database) and self._url.database != ":memory:"
         return self._kind == "postgresql"
 
+    async def _setup(self, conn: AsyncConnection) -> None:
+        """Настройки сессии - не условие блокировки: не применилась - в лог, блокировка все равно берется."""
+        version = int(await conn.scalar(text("SHOW server_version_num")) or 0)
+        for stmt, since in _PG_SESSION:
+            if version < since:
+                continue
+            try:
+                await conn.execute(text(stmt))
+            except DBAPIError as exc:
+                log.error("блокировка экземпляра планировщика: настройка сессии «%s» не применилась (%s)",
+                          stmt, type(exc.orig).__name__ if exc.orig is not None else type(exc).__name__)
+
     async def _try(self) -> bool:
         if self._kind == "postgresql":
             if self._conn is None:
@@ -60,8 +74,7 @@ class InstanceLock:
                 conn = await self._engine.connect()
                 try:
                     conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
-                    for stmt in _PG_SESSION:
-                        await conn.execute(text(stmt))
+                    await self._setup(conn)
                 except BaseException:
                     await conn.close()
                     raise
@@ -97,22 +110,27 @@ class InstanceLock:
         loop = asyncio.get_running_loop()
         started = told = None
         while True:
+            failed = None
             try:
                 if await self._try():
                     if started is not None:
                         log.info("блокировка экземпляра планировщика получена после %.0f с ожидания, работаю",
                                  loop.time() - started)
                     return True
-                why = "ее держит другой экземпляр планировщика с этой же базой"
-            except Exception as exc:  # noqa: BLE001 - база недоступна: ждем, как и занятую блокировку
+            except Exception as exc:  # noqa: BLE001 - база недоступна или отвечает ошибкой: пробуем снова
                 await self._drop()
-                why = f"не удалось ее проверить ({type(exc).__name__}: {exc})"[:300]
+                failed = f"{type(exc).__name__}: {exc}"[:300]
             now = loop.time()
             if started is None:
                 started = now
             if told is None or now - told >= REMIND_S:
-                log.warning("планировщик ждет блокировку экземпляра (%s): мониторы, алерты и рассылки работают в "
-                            "одном экземпляре; повтор каждые %.0f с, ждем %.0f с", why, RETRY_S, now - started)
+                if failed is not None:
+                    log.error("планировщик не может взять блокировку экземпляра (%s): мониторы и алерты стоят; "
+                              "повтор каждые %.0f с, %.0f с без работы", failed, RETRY_S, now - started)
+                else:
+                    log.warning("планировщик ждет блокировку экземпляра (ее держит другой экземпляр планировщика с "
+                                "этой же базой): мониторы, алерты и рассылки работают в одном экземпляре; повтор "
+                                "каждые %.0f с, ждем %.0f с", RETRY_S, now - started)
                 told = now
             if stop is None:
                 await asyncio.sleep(RETRY_S)
