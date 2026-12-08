@@ -100,9 +100,15 @@
 # (protocol.<name>.allow, a git-remote-<name> in PATH) still ran: GIT_ALLOW_PROTOCOL is empty now.
 # A file compared with HEAD was read by root with cat, whatever it was by then and whatever its
 # size: now only a regular file once opened, up to 32 MB and 10 s.
+# 0.12: a root of a container (its working directory, a root of its nginx config) was listed by
+# root through /proc/PID/root plus the path, and the kernel followed an absolute symlink there
+# from the root of the node: /var/www -> / in a container listed the code files of the node under
+# its name. Every component is resolved inside the container's root now (in_root, as cron-setup),
+# and what is listed has no symlink left to follow. A WordPress right in a declared /public, /web or
+# /pub root, listed from its parent, is again version evidence at the root.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.11 # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.12 # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x nginx || pgrep -x apache2 || pgrep -x httpd || pgrep php-fpm || pgrep -x php || pgrep lsphp || pgrep frankenphp"
 
 HELPER_DIR=/lib65/kervax
@@ -756,18 +762,58 @@ cands() {
   done
 }
 
-# the directory to list as the host sees it, or nothing when it is not a web root
-scan_path() {
-  local pid=$1 d=$2 p
-  case "$d" in */public|*/web|*/pub) d=${d%/*} ;; esac
-  case "$d" in
+# a path inside the root of process $1: an absolute symlink there points into ITS root, while the
+# kernel would follow it from ours (Alpine links /var/spool/cron/crontabs to /etc/crontabs). Every
+# component is resolved here, inside that root ("/var/spool" -> "/srv" of the container, never of
+# the node; ".." stops at its root): what is printed has no symlink left to follow. A loop or a
+# component that cannot be read gives a path that does not exist
+in_root() {
+  local p=$1 rest=${2#/} out="" c t n=0
+  while [ -n "$rest" ]; do
+    c=${rest%%/*}
+    if [ "$c" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    case "$c" in
+      ''|.) continue ;;
+      ..) out=${out%/*}; continue ;;
+    esac
+    if [ -L "/proc/$p/root$out/$c" ]; then
+      n=$((n + 1))
+      t=$(readlink "/proc/$p/root$out/$c" 2>/dev/null) || t=""
+      if [ "$n" -gt 40 ] || [ -z "$t" ]; then printf '/nonexistent/kervax-cron'; return 0; fi
+      case "$t" in /*) out="" ;; esac
+      rest=${t#/}${rest:+/$rest}
+    else
+      out=$out/$c
+    fi
+  done
+  printf '/proc/%s/root%s' "$p" "${out:-/}"
+}
+# not a web root, whatever runs there
+sys_dir() {
+  case "$1" in
     ''|/|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/usr|/usr/*|/etc|/etc/*|/bin|/bin/*|/sbin|/sbin/*|/lib*|/root|/tmp|/tmp/*|/run|/run/*|/var|/var/lib|/var/lib/*|/var/log|/var/log/*|/home) return 0 ;;
   esac
-  if [ "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" = "$host_ns" ]; then p=$d; else p=/proc/$pid/root$d; fi
+  return 1
+}
+# SP - the directory to list as the host sees it, empty when it is not a web root; SD - the root as
+# declared, without /public, /web or /pub. In a container the path is resolved inside its root
+# (in_root): the kernel would follow an absolute symlink there from the root of the node, and the
+# listing, the hashes and the WordPress versions would be of a directory of the node
+scan_path() {
+  local pid=$1 d=$2 p
+  SP="" SD=""
+  case "$d" in */public|*/web|*/pub) d=${d%/*} ;; esac
+  sys_dir "$d" && return 0
+  if [ "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" = "$host_ns" ]; then
+    p=$d
+  else
+    p=$(in_root "$pid" "$d")
+    sys_dir "${p#/proc/"$pid"/root}" && return 0
+  fi
   [ -d "$p" ] || return 0
   # a web root has php near the top
   find "$p" -maxdepth 2 -type f -name '*.php' -print -quit 2>/dev/null | grep -q . || return 0
-  printf '%s\n' "$p"
+  SP=$p SD=$d
 }
 
 # "path TAB mtime TAB size" of the code files, sorted by path. Caches and compiled templates
@@ -837,10 +883,18 @@ wp_versions() {
     }' 2>/dev/null | sort -t "$TAB" -k1,2 | awk -F '\t' '!seen[$1 FS $2]++'
 }
 
-# The monitor needs version.php directly under the declared document root for a named site.
+# The monitor needs version.php directly under the declared document root for a named site:
+# the root listed (1), the root as declared (2), its domains, the versions. A declared /public, /web
+# or /pub is listed from its parent, and its WordPress there has the path prefix "public/"
 wp_at_root() {
-  [ -n "$3" ] && [ "${1%/}" = "${2%/}" ] &&
-    awk -F '\t' '$1 == "core" && NF >= 5 && $3 != "" && $4 == "" { direct = 1 } END { exit !direct }' "$4"
+  local rel
+  case "${2%/}" in
+    "${1%/}") rel="" ;;
+    "${1%/}"/public|"${1%/}"/web|"${1%/}"/pub) rel=${2%/}; rel=${rel##*/}/ ;;
+    *) return 1 ;;
+  esac
+  [ -n "$3" ] &&
+    awk -F '\t' -v rel="$rel" '$1 == "core" && NF >= 5 && $3 != "" && $4 == rel { direct = 1 } END { exit !direct }' "$4"
 }
 
 now=$(date +%s)
@@ -852,7 +906,8 @@ trap 'rm -rf "$work"' EXIT
 roots="" deltas="" n=0 nfull=0 nhashed=0 seen=" "
 while IFS="$TAB" read -r pid dir names; do
   [ "$n" -lt "$MAXROOTS" ] || break
-  p=$(scan_path "$pid" "$dir") || continue
+  scan_path "$pid" "$dir"
+  p=$SP shown=$SD
   [ -n "$p" ] || continue
   inner=${p#/proc/"$pid"/root}
   # in a container: its id for the key, the upper layer to list and whether it has just started
@@ -925,7 +980,7 @@ while IFS="$TAB" read -r pid dir names; do
   doms=$(printf '%s\n' "$names" | tr ' ' '\n' | grep -E '^[A-Za-z0-9*][A-Za-z0-9.*-]*\.[A-Za-z]{2,}$' | sort -u | head -20 \
     | awk '{ printf "%s\"%s\"", (NR > 1 ? "," : ""), $0 }')
   wpdirect=false
-  if [ -n "$wpv" ] && wp_at_root "$inner" "$dir" "$doms" "$work/wp"; then wpdirect=true; fi
+  if [ -n "$wpv" ] && wp_at_root "$shown" "$dir" "$doms" "$work/wp"; then wpdirect=true; fi
   snap="$SNAP/$key.lst" wf="$SNAP/$key.watch" lroot=$p
   [ -n "$upper" ] && lroot=$upper
   old=$snap
@@ -1076,7 +1131,7 @@ while IFS="$TAB" read -r pid dir names; do
     [ -n "$fsums" ] && finfo="$finfo,\"sums\":{$fsums}"
     deltas="$deltas${deltas:+,}{\"key\":\"$key\",\"n_new\":$nn,\"n_changed\":$nc,\"n_gone\":$ng,\"n_same\":$ns,\"new\":[$(jlist N "$work/diff")],\"changed\":[$(jlist C "$work/diff")],\"gone\":[$(jlist G "$work/diff")],\"same\":[$(jlist S "$work/diff")]${wpup:+,\"wp\":[$wpup]}$finfo}"
   fi
-  roots="$roots${roots:+,}{\"key\":\"$key\",\"where\":\"$(esc "$where")\",\"path\":\"$(esc "$inner")\",\"domains\":[$doms],\"files\":$files,\"big\":$big,\"layer\":$layer${src:+,\"src\":\"$src\"}${GEV:+,\"git\":[$GEV]}${branch:+,\"branch\":\"$branch\"}${wpv:+,\"wp\":\"$wpv\",\"wp_at_root\":$wpdirect}${wploc:+,\"wploc\":\"$wploc\"}${clean:+,\"clean\":[$clean]}}"
+  roots="$roots${roots:+,}{\"key\":\"$key\",\"where\":\"$(esc "$where")\",\"path\":\"$(esc "$shown")\",\"domains\":[$doms],\"files\":$files,\"big\":$big,\"layer\":$layer${src:+,\"src\":\"$src\"}${GEV:+,\"git\":[$GEV]}${branch:+,\"branch\":\"$branch\"}${wpv:+,\"wp\":\"$wpv\",\"wp_at_root\":$wpdirect}${wploc:+,\"wploc\":\"$wploc\"}${clean:+,\"clean\":[$clean]}}"
   cp -f "$work/cur" "$snap.tmp" && mv -f "$snap.tmp" "$snap"
   [ -e "$wf" ] || : > "$wf"
   cp -f "$work/wp" "$SNAP/$key.wp.tmp" && mv -f "$SNAP/$key.wp.tmp" "$SNAP/$key.wp"

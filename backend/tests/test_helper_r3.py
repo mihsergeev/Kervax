@@ -81,3 +81,64 @@ def test_mirror_setup_takes_its_lock_root_only_and_keeps_its_umask(tmp_path):
     lf.chmod(0o644)
     r = _bash("umask 027\n" + line.replace("/run/kervax-mirror.lock", str(lf)) + f'\nstat -c %a "{lf}"; umask\n')
     assert r.stdout.split() == ["600", "0027"], r.stdout + r.stderr
+
+
+# ---- webfiles: корень контейнера разрешается внутри его корня ----
+
+def _scan(tmp, pid, path):
+    body = _heredoc(_src("webfiles-setup.sh"), "HELPER_EOF")
+    code = _defs(body, "in_root", "sys_dir", "scan_path").replace("/proc/", f"{tmp}/proc/")
+    out = tmp / "scan.out"
+    r = _bash(f"set -u\nhost_ns='mnt:[host]'\n{code}\nscan_path {pid} {path} > {out}\n"
+              f'printf "SP=%s\\nSD=%s\\n" "${{SP-}}" "${{SD-}}" >> {out}\n')
+    assert r.returncode == 0, r.stderr
+    return out.read_text().splitlines()
+
+
+def _ct_root(tmp):
+    root = tmp / "proc" / PID / "root"
+    (tmp / "proc" / PID / "ns").mkdir(parents=True)
+    (tmp / "proc" / PID / "ns" / "mnt").symlink_to("mnt:[ct]")
+    (root / "var").mkdir(parents=True)
+    return root
+
+
+def test_webfiles_root_of_a_container_does_not_lead_to_a_directory_of_the_node(tmp_path):
+    # 0.11: /proc/PID/root + путь, и ядро шло по абсолютному симлинку контейнера от корня узла:
+    # /var/www -> каталог узла, и root листал код узла под именем контейнера
+    node = tmp_path / "node"
+    (node / "site").mkdir(parents=True)
+    (node / "site" / "index.php").write_text("<?php // node only\n")
+    root = _ct_root(tmp_path)
+    (root / "var" / "www").symlink_to(node)
+    lines = _scan(tmp_path, PID, "/var/www/site")
+    listed = [x.split("=", 1)[-1] for x in lines if x.split("=", 1)[-1]]
+    assert not any(os.path.realpath(x).startswith(str(node)) for x in listed), lines
+    assert "SP=" in lines
+
+
+def test_webfiles_root_of_a_container_follows_its_symlinks_inside_its_root(tmp_path):
+    root = _ct_root(tmp_path)
+    (root / "srv/www/site/public").mkdir(parents=True)
+    (root / "srv/www/site/public/index.php").write_text("<?php\n")
+    (root / "var" / "www").symlink_to("/srv/www")              # абсолютный - от корня контейнера
+    lines = _scan(tmp_path, PID, "/var/www/site/public")
+    assert f"SP={root}/srv/www/site" in lines and "SD=/var/www/site" in lines, lines
+    # системный каталог контейнера, куда бы ни вел путь, не корень сайта
+    (root / "var" / "www2").symlink_to("/")
+    assert "SP=" in _scan(tmp_path, PID, "/var/www2")
+    # петля симлинков - пути нет
+    (root / "var" / "loop").symlink_to("/var/loop")
+    assert "SP=" in _scan(tmp_path, PID, "/var/loop/site")
+
+
+def test_in_root_is_the_same_in_cron_and_webfiles():
+    copies = {n: _defs(_heredoc(_src(n), "HELPER_EOF"), "in_root") for n in ("cron-setup.sh", "webfiles-setup.sh")}
+    assert copies["cron-setup.sh"] and copies["cron-setup.sh"] == copies["webfiles-setup.sh"]
+
+
+def test_webfiles_reports_the_root_as_declared_and_lists_the_resolved_one():
+    body = _heredoc(_src("webfiles-setup.sh"), "HELPER_EOF")
+    assert 'scan_path "$pid" "$dir"\n  p=$SP shown=$SD\n' in body
+    assert '\\"path\\":\\"$(esc "$shown")\\"' in body and 'wp_at_root "$shown" "$dir"' in body
+    assert "/proc/$pid/root$d" not in body
