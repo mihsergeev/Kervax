@@ -10775,6 +10775,9 @@ async def _prune(
     from app import notification_store
     await notification_store.prune(session_factory, now - retention_mod.NOTIFY_KEEP,
                                    now - retention_mod.NOTIFY_STALE_KEEP)
+    if notification_store.backlog(session_factory):
+        # остаток очереди - тоже через PRUNE_CATCHUP_S, а не через час, как остаток таблиц выше
+        retention_mod.note_backlog(session_factory)
     return done
 
 

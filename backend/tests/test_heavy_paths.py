@@ -397,6 +397,27 @@ async def test_prune_backlog_reruns_before_the_hour(client, auth_headers, monkey
     assert retention.prune_due(factory, now, now + timedelta(seconds=hour), hour)
 
 
+async def test_prune_backlog_of_the_notification_queue_reruns_before_the_hour(client, monkeypatch):
+    """Очередь уведомлений чистится своим бюджетом после таблиц. Не уложилась - следующая чистка тоже
+    через PRUNE_CATCHUP_S: остаток событий после простоя иначе разбирался по 10 с в час."""
+    from app import notification_store
+
+    factory = _factory(client)
+    now = datetime.now(timezone.utc)
+    hour = 3600
+    soon = now + timedelta(seconds=retention.PRUNE_CATCHUP_S + 1)
+    monkeypatch.setattr(retention, "_clock", lambda: 0.0)  # таблицы доделаны
+    ticks = iter([0.0])  # срок очереди, дальше ее бюджет кончился
+    monkeypatch.setattr(notification_store, "_monotonic", lambda: next(ticks, 1e9))
+    await collector._prune(factory, Settings())
+    assert notification_store.backlog(factory)
+    assert retention.prune_due(factory, now, soon, hour)
+    monkeypatch.setattr(notification_store, "_monotonic", lambda: 0.0)
+    await collector._prune(factory, Settings())
+    assert not notification_store.backlog(factory)
+    assert not retention.prune_due(factory, now, soon, hour)
+
+
 async def test_prune_clears_web_lines_once(client, auth_headers):
     """Строки 5xx старше недели обнуляются один раз: уже пустые (JSON null из ORM или NULL)
     повторно не переписываются, свежие остаются."""

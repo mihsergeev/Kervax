@@ -635,6 +635,11 @@ async def prune(factory, cutoff: datetime, stale: datetime, *, batch: int = 500,
     return done
 
 
+def backlog(factory) -> bool:
+    """Последняя prune не уложилась в бюджет: остаток ждет следующего запуска."""
+    return factory in _resume
+
+
 class _Reopened(Exception):
     """Доставку пачки открыли заново (retry) между проверкой и удалением."""
 
