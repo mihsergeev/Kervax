@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import open_ports
+from app import bg_tasks, open_ports
 from app.models import Server
 
 log = logging.getLogger("kervax.liveness")
@@ -275,4 +275,4 @@ async def start_baseline(session_factory: async_sessionmaker[AsyncSession], now:
         except Exception:  # noqa: BLE001 - фоновая задача не должна ронять планировщик
             log.exception("эталон проверки связи упал")
 
-    _running = asyncio.create_task(run())
+    _running = bg_tasks.spawn(run(), "эталон связи")

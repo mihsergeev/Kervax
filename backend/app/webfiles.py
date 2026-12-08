@@ -49,7 +49,7 @@ from urllib.parse import quote, urlparse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import podnames, probe_scope, tg_fmt
+from app import bg_tasks, podnames, probe_scope, tg_fmt
 
 log = logging.getLogger("kervax.webfiles")
 
@@ -676,7 +676,7 @@ def _start_fetch(keys: list[tuple[str, str, str]]) -> None:
     """Загрузка эталонов фоном: стадия не ждет сеть, сверка возьмет их следующим тиком."""
     global _fetch_task
     if keys and (_fetch_task is None or _fetch_task.done()):
-        _fetch_task = asyncio.get_running_loop().create_task(_fetch(keys[:10]))
+        _fetch_task = bg_tasks.spawn(_fetch(keys[:10]), "эталоны WordPress")
 
 
 def verify(state: dict | None, now: datetime, sums=_sums_get) -> dict:

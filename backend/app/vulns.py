@@ -31,6 +31,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app import bg_tasks
 from app.models import Server, ServerPackages, VulnFeed
 
 log = logging.getLogger(__name__)
@@ -500,4 +501,4 @@ async def start_refresh(session_factory: async_sessionmaker[AsyncSession], now: 
         except Exception:  # noqa: BLE001 - фоновая задача не должна ронять планировщик
             log.exception("обновление баз уязвимостей упало")
 
-    _running = asyncio.create_task(run())
+    _running = bg_tasks.spawn(run(), "базы уязвимостей")

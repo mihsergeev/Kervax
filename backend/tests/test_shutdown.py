@@ -178,3 +178,56 @@ async def test_repeated_cancel_during_shutdown_still_resets_the_delivery_stop(tm
 
 async def _idle(*_args, **_kwargs):
     return 0
+
+
+async def test_stop_cancels_background_stage_tasks_before_the_pool_closes(tmp_path, monkeypatch):
+    # Фоновые задачи стадий (порты, эталон связи, признаки взлома, выпуски GitLab, базы уязвимостей) тик
+    # не ждет. Выход планировщика их отменяет и дожидается: после него закрывается пул базы
+    from app import collector, gitlab, liveness, open_ports, tamper, vulns
+    from app.config import Settings
+    from app.db import Base, create_engine_and_factory
+
+    engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 'bg.db').as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    stop, started, cancelled = asyncio.Event(), [], []
+
+    def blocker(name):
+        async def work(*_args, **_kwargs):
+            started.append(name)
+            try:
+                await asyncio.Event().wait()  # порт, закрытый файрволом, отвечает только таймаутом
+            except asyncio.CancelledError:
+                cancelled.append(name)
+                raise
+        return work
+
+    async def due_release(*_args):
+        return ["fixture-release"]
+
+    async def last_stage(*_args, **_kwargs):
+        await asyncio.sleep(0.05)  # фоновые задачи успели начать работу
+        stop.set()
+
+    mods = (open_ports, liveness, tamper, gitlab, vulns)
+    for mod in mods:
+        monkeypatch.setattr(mod, "_running", None)
+        monkeypatch.setattr(mod, "_last_start" if hasattr(mod, "_last_start") else "_last_look", None)
+    monkeypatch.setattr(open_ports, "_scan_due", blocker("ports"))
+    monkeypatch.setattr(liveness, "_base_due", blocker("liveness"))
+    monkeypatch.setattr(tamper, "_scan_due", blocker("tamper"))
+    monkeypatch.setattr(gitlab, "_needed", lambda _servers: {("ee", 19)})
+    monkeypatch.setattr(gitlab, "fetch", blocker("gitlab"))
+    monkeypatch.setattr(vulns, "due_releases", due_release)
+    monkeypatch.setattr(vulns, "refresh", blocker("vulns"))
+    monkeypatch.setattr(collector, "_track_uncovered", last_stage)
+    try:
+        await asyncio.wait_for(collector.collector_loop(factory, Settings(scheduler_tick=30), stop), 30)
+        assert sorted(started) == ["gitlab", "liveness", "ports", "tamper", "vulns"]
+        assert sorted(cancelled) == sorted(started)
+        assert all(mod._running.done() for mod in mods)
+    finally:
+        for mod in mods:
+            if mod._running is not None:
+                mod._running.cancel()
+        await engine.dispose()

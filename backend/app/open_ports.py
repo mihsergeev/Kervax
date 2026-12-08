@@ -52,7 +52,7 @@ from urllib.parse import unquote, urlsplit
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import net_guard, tg_fmt
+from app import bg_tasks, net_guard, tg_fmt
 from app.models import Location, Server
 
 log = logging.getLogger("kervax.open_ports")
@@ -1056,5 +1056,5 @@ async def start_scan(session_factory: async_sessionmaker[AsyncSession], now: dat
         except Exception:  # noqa: BLE001 - фоновая задача не должна ронять планировщик
             log.exception("внешняя проверка портов упала")
 
-    _running = asyncio.create_task(run())
+    _running = bg_tasks.spawn(run(), "внешняя проверка портов")
 

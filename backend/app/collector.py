@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import alerts, audit, backup, backup_growth, checks as checks_exec, custom_backups, docker_exposure, flaky, heartbeat, settings_store
 from app import backup_command_result, backup_state, backup_verify
+from app import bg_tasks, instance_lock
 from app.dump_lifecycle import dump_paused, paused_dump_targets
 from app import report_progress
 from app import backup_transfer, bsrv_mirror
@@ -8000,11 +8001,15 @@ def _server_conditions(s: Server, now: datetime,
     # Выпусков нет (база пустая или не прочиталась): "устарел" не проверить. Объявленный алерт
     # замирает как был, без отбоя; сломанное автообновление и миграции видны и без выпусков
     # Контейнер у лимита памяти или на паузе helper не спрашивал (dx, gitlab-setup 0.3): его версия и
-    # фоновые миграции в этот раз неизвестны - открытый алерт тоже замирает, а не снимается до следующего опроса
+    # фоновые миграции в этот раз неизвестны - его часть открытого алерта замирает до следующего опроса,
+    # остальные GitLab на ноде судятся как обычно (gitlab_mod.hold_unasked)
     gp = gitlab_mod.problems(s, now) if online and gitlab_mod.block(rep) is not None else None
-    if gp is not None and gitlab_mod.unasked(rep) and int(state.get("gitlab", 0)):
+    gl_prev = int(state.get("gitlab", 0))
+    if gp is not None and not gp and gitlab_mod.feed() is None and gl_prev:
         gp = None
-    if gp is not None and (gp or gitlab_mod.feed() is not None or not int(state.get("gitlab", 0))):
+    if gp is not None and gl_prev:
+        gp = gitlab_mod.hold_unasked(s, rep, gp, state.get("gitlab_sig"), now)
+    if gp is not None:
         out["gitlab"] =(max((x["level"] for x in gp), default=0),
                          {"detail": "\n".join(x["text"] for x in gp[:3])
                                     + (f"\nи еще {len(gp) - 3}" if len(gp) > 3 else ""),
@@ -8136,16 +8141,34 @@ def mute_watch_label(k: str) -> str:
 
 
 async def evaluate_servers(session_factory, settings: Settings, now: datetime) -> None:
-    """Serialize observation and durable admission across scheduler processes."""
+    """Serialize observation and durable admission across scheduler processes.
+
+    Отправка (проход очереди с POST) - после снятия блокировки: иначе соединение с advisory lock
+    стояло idle in transaction все время сетевой отправки, а второй экземпляр ждал ее целиком. Проходов
+    столько же и в том же порядке, что и без отсрочки: алерты тика, потом его отбои (deferred_drain).
+    Принятое в очередь уже записано вместе с состоянием алерта, двойную отправку исключает аренда
+    строки доставки (alert_delivery._post_owned), как и для параллельного прохода бота."""
+    from app import alert_delivery
     lock = _server_alert_locks.get(session_factory)
     if lock is None:
         lock = _server_alert_locks[session_factory] = asyncio.Lock()
-    async with lock:
-        async with session_factory() as lock_session:
-            if lock_session.get_bind().dialect.name == "postgresql":
-                await lock_session.execute(select(func.pg_advisory_xact_lock(
-                    func.hashtextextended("kervax/server_alerts", 0))))
-            await _evaluate_servers_serial(session_factory, settings, now)
+    deferred: list = []
+    try:
+        async with lock:
+            defer = alert_delivery.DEFER.set(deferred)
+            try:
+                async with session_factory() as lock_session:
+                    if lock_session.get_bind().dialect.name == "postgresql":
+                        await lock_session.execute(select(func.pg_advisory_xact_lock(
+                            func.hashtextextended("kervax/server_alerts", 0))))
+                    await _evaluate_servers_serial(session_factory, settings, now)
+            finally:
+                alert_delivery.DEFER.reset(defer)
+    except Exception:
+        # стадия упала после приема: принятое уходит сейчас, как ушло бы внутри dispatch
+        await alert_delivery.deferred_drain(session_factory, deferred)
+        raise
+    await alert_delivery.deferred_drain(session_factory, deferred)
 
 
 async def _evaluate_servers_serial(
@@ -10804,6 +10827,9 @@ async def _prune(
     from app import notification_store
     await notification_store.prune(session_factory, now - retention_mod.NOTIFY_KEEP,
                                    now - retention_mod.NOTIFY_STALE_KEEP)
+    if notification_store.backlog(session_factory):
+        # остаток очереди - тоже через PRUNE_CATCHUP_S, а не через час, как остаток таблиц выше
+        retention_mod.note_backlog(session_factory)
     return done
 
 
@@ -11089,6 +11115,8 @@ _CLOSE_RESERVE = 3.0
 # уточнит просрочка аренды (LeaseExpired, uncertain). Сверх бюджета ждать нельзя: main отменяет
 # планировщик через _STOP_GRACE после сигнала и ждет отмену только _CANCEL_WAIT
 _SETTLE_DELIVERY = STOP_BUDGET - _CLOSE_RESERVE
+# Остановка: сколько ждать отмену фоновых задач стадий (bg_tasks) - как отмену бота и пульса
+_BG_CANCEL_WAIT = 2.0
 
 
 def _settle_timeout(elapsed: float | None, budget: float = STOP_BUDGET) -> float:
@@ -11105,6 +11133,24 @@ async def collector_loop(
     if settings.scheduler_tick <= 0:
         log.info("планировщик мониторов выключен (scheduler_tick=0)")
         return
+    # Один планировщик на базу (app/instance_lock.py): второй экземпляр ждет здесь, ничего не запуская -
+    # ни стадий, ни бота, ни пульса, - а не шлет те же алерты и сводки вторым. Потерял блокировку (рестарт
+    # базы, сессию закрыли) - ее мог взять другой: работа останавливается целиком, с ботом, пульсом и
+    # фоновыми задачами, и экземпляр снова ждет ее здесь
+    guard = instance_lock.InstanceLock(session_factory)
+    try:
+        while await guard.acquire(stop):
+            if not await _collector_loop(session_factory, settings, stop, guard):
+                return
+    finally:
+        await guard.release()
+
+
+async def _collector_loop(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings,
+    stop: asyncio.Event | None, guard: "instance_lock.InstanceLock",
+) -> bool:
+    """Работа под блокировкой экземпляра. True - блокировку потеряли (ждать ее снова), иначе остановка."""
     # «Пульс» для хостового watchdog — ОТДЕЛЬНОЙ задачей на фиксированной каденции
     # (60с), а НЕ в конце тика. Иначе длинный тик (много мониторов, медленные/
     # падающие проверки) или рестарт контейнера ложно «морили» пульс, и сторож
@@ -11134,9 +11180,20 @@ async def collector_loop(
     err_handler = heartbeat.SchedulerErrors(session_factory)
     logging.getLogger("kervax").addHandler(err_handler)
     in_scheduler = heartbeat.IN_SCHEDULER.set(True)
+    lost = False
+
+    async def halted() -> bool:
+        """Дальше не идем: остановка или потеря блокировки экземпляра. Блокировка проверяется перед каждой
+        стадией: потерявший ее доделывает только идущую стадию, а не весь тик рядом с новым владельцем"""
+        nonlocal lost
+        if stop is not None and stop.is_set():
+            return True
+        if not lost and not await guard.held():
+            lost = True
+        return lost
 
     async def stage(name: str, coro) -> None:
-        if stop is not None and stop.is_set():
+        if await halted():
             # SIGTERM (выкладка): выходим после текущей стадии, а не всего тика - docker ждет
             # stop_grace_period, тик идет минуты. Стадии независимы, каждая пишет свое состояние
             # сама: пропущенная просто отработает после старта, как будто тик кончился здесь
@@ -11152,13 +11209,15 @@ async def collector_loop(
 
     try:
         while True:
+            if await halted():
+                return lost
             heartbeat.tick_started()
             # Привязка локальных мониторов к нодам — ДО проверок, а не после: иначе
             # свежая галочка «проверять локально» встречает первый же цикл без ноды,
             # и монитор минуту горит «проверять некому» с открытым инцидентом.
             await stage("привязка локальных проверок", rebind_local_probes(session_factory))
             try:
-                if stop is None or not stop.is_set():  # остановка: как stage(), дальше не идем
+                if not await halted():  # остановка или потеря блокировки: как stage(), дальше не идем
                     n = await run_due_checks(session_factory, settings)
                     if n:
                         log.info("исполнено мониторов: %d", n)
@@ -11241,7 +11300,9 @@ async def collector_loop(
                 # SIGTERM (выкладка): идущая стадия доделана и записала состояние, выходим. Убитый между
                 # отправкой алерта и записью состояния процесс слал после старта тот же алерт
                 log.info("планировщик остановлен по сигналу после тика")
-                return
+                return False
+            if lost:
+                return True  # бот, пульс и фоновые задачи останавливаются в finally, ждем блокировку снова
             pause = await _next_tick_in(session_factory, settings)
             if stop is None:
                 await asyncio.sleep(pause)
@@ -11252,7 +11313,7 @@ async def collector_loop(
                     pass
                 if stop.is_set():
                     log.info("планировщик остановлен по сигналу")
-                    return
+                    return False
     finally:
         hb_task.cancel()
         tg_task.cancel()
@@ -11261,8 +11322,11 @@ async def collector_loop(
         heartbeat.IN_SCHEDULER.reset(in_scheduler)
         # STOP снимаем и при повторной отмене посреди ожиданий ниже
         try:
-            # дождаться отмены: иначе бот и пульс доживают до закрытия базы и цикла событий
-            await asyncio.wait({hb_task, tg_task, pause_task}, timeout=2)
+            # дождаться отмены: иначе бот и пульс доживают до закрытия базы и цикла событий. Фоновые
+            # задачи стадий (порты, эталон связи, признаки взлома, выпуски GitLab, базы уязвимостей)
+            # тоже: после выхода вызывающий закрывает пул (engine.dispose)
+            await asyncio.gather(asyncio.wait({hb_task, tg_task, pause_task}, timeout=2),
+                                 bg_tasks.shutdown(_BG_CANCEL_WAIT))
             # отмена бота не обрывает его POST в Telegram: исход дописывается, ждем его до закрытия базы,
             # но не дольше остатка бюджета остановки
             if stop_seen is not None:

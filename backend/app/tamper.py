@@ -47,7 +47,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import checks as checks_exec
-from app import net_guard, probe_scope
+from app import bg_tasks, net_guard, probe_scope
 
 log = logging.getLogger("kervax.tamper")
 
@@ -1146,7 +1146,7 @@ async def start_scan(session_factory: async_sessionmaker[AsyncSession], now: dat
         except Exception:  # noqa: BLE001 - фоновая задача не должна ронять планировщик
             log.exception("разбор признаков взлома упал")
 
-    _running = asyncio.create_task(run())
+    _running = bg_tasks.spawn(run(), "признаки взлома")
 
 
 # ---------- алерты ----------

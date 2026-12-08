@@ -46,7 +46,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app import backup_unit, tg_fmt
+from app import backup_unit, bg_tasks, tg_fmt
 from app.models import Server
 
 log = logging.getLogger("kervax.gitlab")
@@ -99,6 +99,33 @@ def instances(rep: dict) -> list[dict]:
 def unasked(rep: dict) -> list[str]:
     """Инстансы, которые helper в этот раз не спрашивал (dx: контейнер у лимита памяти или на паузе)"""
     return [key(x) for x in instances(rep) if str(x.get("dx") or "") in DX_WHY]
+
+
+_DX_TEXT = {"memory": "контейнер у лимита памяти", "frozen": "контейнер на паузе"}
+
+
+def hold_unasked(s: Server, rep: dict, items: list[dict], told: list | None, now: datetime) -> list[dict]:
+    """Открытый алерт: неопрошенный инстанс (dx), о котором алерт уже говорил, остается в нем - его версия
+    и миграции в этот раз неизвестны, ни отбоя, ни нового по нему. Остальные инстансы ноды судятся как
+    обычно: заморозка была общей на сервер, и пока один GitLab стоял у лимита, изменения и отбой второго не
+    приходили. Новый неопрошенный (о нем не говорили) алерта не поднимает, заглушенный - не держит.
+    "Сломан после обновления" (уровень 2) helper видит по файлам автообновления на хосте и без опроса
+    контейнера: такой инстанс не удерживается, его пункт из problems() идет как есть, с причиной. Удержанный -
+    уровня 1: уровень всего алерта сделал бы его критическим из-за "не опрошен" и после того, как
+    критичное у соседа починили"""
+    said, muted = {str(k) for k in told or []}, _muted(s, now)
+    held = {key(x): x for x in instances(rep)
+            if str(x.get("dx") or "") in DX_WHY and key(x) in said and key(x) not in muted and not _au_broken(x)}
+    if not held:
+        return items
+    out = [x for x in items if x["key"] not in held]
+    for k, x in held.items():
+        w = f"в этот раз не опрошен ({_DX_TEXT.get(str(x.get('dx')), 'контейнер не опрошен')}), алерт по нему держится"
+        out.append({"key": k, "label": label(x), "level": 1, "why": w,
+                    "text": f"GitLab {label(x)}: {w}", "causes": [], "held": True, "version": "", "lp": "",
+                    "patch_days": None, "stop": "", "target": "", "blocked": "", "bbm_jobs": [], "bbm": 0})
+    out.sort(key=lambda x: (-x["level"], x["key"]))
+    return out
 
 
 def host(x: dict) -> str:
@@ -273,7 +300,7 @@ async def refresh(session_factory, now: datetime) -> None:
             await session.commit()
         set_feed(d)
 
-    _running = asyncio.create_task(run())
+    _running = bg_tasks.spawn(run(), "выпуски GitLab")
 
 
 def _empty(fd: dict | None) -> set[tuple[str, int]]:
@@ -467,6 +494,8 @@ def tg_short(items: list[dict]) -> tuple[str, list[str]] | None:
     инстанс (первый), остальные именами"""
     if not items:
         return None
+    # о неопрошенном (hold_unasked) сказать нечего, кроме имени: первым идет тот, о ком есть что сказать
+    items = sorted(items, key=lambda y: bool(y.get("held")))
     x = items[0]
     cs = x.get("causes") or []
     name = x["label"]
