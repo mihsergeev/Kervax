@@ -2254,7 +2254,7 @@ async def delete_server(
         .values(parent_server_id=None, parent_mode="auto"))
     await timeline_mod.forget(session, server_id)
     await netlinks.forget(session, server_id)
-    await maint.forget(session, servers=(server_id,))
+    windows_gone = await maint.forget(session, servers=(server_id,))
     await session.execute(sa_delete(ServerTraffic).where(ServerTraffic.server_id == server_id))
     await session.execute(sa_delete(ServerUsage).where(ServerUsage.server_id == server_id))
     await session.delete(server)
@@ -2262,7 +2262,8 @@ async def delete_server(
     await _write_agent_allowlist(session)
     if had_gre:  # хост панели снимает его туннель
         await gre_mod.write_tunnels(session)
-    detail = ", ".join(f"srv={backup_id}/{repo}" for backup_id, repo in sorted(requested))
+    detail = ", ".join([*(f"srv={backup_id}/{repo}" for backup_id, repo in sorted(requested)),
+                        *filter(None, [maint.forgotten(windows_gone)])])
     await audit.record(session, user.username, "server_delete", name, detail)
 
 

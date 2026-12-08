@@ -542,9 +542,10 @@ async def bulk_delete_checks(
                   AgentProbe, ProbeRequest):
         await session.execute(sa_delete(model).where(model.check_id.in_(ids)))
     await session.execute(sa_delete(Check).where(Check.id.in_(ids)))
-    await maint.forget(session, checks=ids)
+    windows_gone = await maint.forget(session, checks=ids)
     await session.commit()
-    await audit.record(session, user.username, "checks_bulk_delete", str(len(ids)), names)
+    await audit.record(session, user.username, "checks_bulk_delete", str(len(ids)),
+                       "; ".join(filter(None, [names, maint.forgotten(windows_gone)])))
     return BulkResult(updated=len(ids))
 
 
@@ -1766,10 +1767,10 @@ async def delete_check(
     await session.execute(sa_delete(AgentProbe).where(AgentProbe.check_id == check_id))
     await session.execute(sa_delete(AgentPathProbe).where(AgentPathProbe.check_id == check_id))
     await session.execute(sa_delete(ProbeRequest).where(ProbeRequest.check_id == check_id))
-    await maint.forget(session, checks=(check_id,))
+    windows_gone = await maint.forget(session, checks=(check_id,))
     await session.delete(check)
     await session.commit()
-    await audit.record(session, user.username, "check_delete", name)
+    await audit.record(session, user.username, "check_delete", name, maint.forgotten(windows_gone))
 
 
 @router.post("/{check_id}/run", response_model=CheckRunOut)

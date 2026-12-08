@@ -196,6 +196,10 @@ async def test_deleted_servers_and_monitors_leave_maintenance_windows(client, au
     mixed = (await client.post("/api/maintenance", json=_body(server_ids=[own, gone], check_ids=checks),
                                headers=auth_headers)).json()
     only = (await client.post("/api/maintenance", json=_body(server_ids=[gone]), headers=auth_headers)).json()
+    one = (await client.post("/api/maintenance", json=_body(check_ids=[checks[0]], title="сайт а"),
+                             headers=auth_headers)).json()
+    bulk = (await client.post("/api/maintenance", json=_body(check_ids=[checks[1]], title="сайт б"),
+                              headers=auth_headers)).json()
     assert (await client.delete(f"/api/servers/{gone}", headers=auth_headers)).status_code == 204
     assert (await client.delete(f"/api/checks/{checks[0]}", headers=auth_headers)).status_code == 204
     r = await client.post("/api/checks/bulk-delete", json={"ids": [checks[1]]}, headers=auth_headers)
@@ -209,6 +213,11 @@ async def test_deleted_servers_and_monitors_leave_maintenance_windows(client, au
     assert only["id"] not in {w.id for w in windows}
     srv, chk = maint.active(windows, datetime.now(timezone.utc), TZ)
     assert srv == {own} and chk == {checks[2]}
+    # пустое окно ушло вместе с объектом - в журнале это видно в записи об удалении
+    log = {e["action"]: e["detail"] for e in (await client.get("/api/audit?limit=100", headers=auth_headers)).json()}
+    assert f'#{only["id"]} "обновление ядра"' in log["server_delete"]
+    assert log["check_delete"] == f'удалены опустевшие окна обслуживания: #{one["id"]} "сайт а"'
+    assert log["checks_bulk_delete"] == f'site-b; удалены опустевшие окна обслуживания: #{bulk["id"]} "сайт б"'
 
 
 async def test_tick_drops_ids_of_servers_and_monitors_deleted_earlier(tmp_path, monkeypatch):
