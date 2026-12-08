@@ -51,7 +51,11 @@ set -euo pipefail
 # the whole cgroup (memory.oom.group, pods) half of it, 16 MiB at least.
 # nginx -T, cat of a certificate, the type of a log and the config test went in by docker exec with the
 # oom_score_adj of the container; they run under the container's sh now, which asks the OOM killer to
-# take them first (dxe; an image without sh gets the command as is). web-rate rebuilt the log map as a
+# take them first (dxe; an image without sh gets the command as is, only when docker says the
+# image has no sh, and the message of
+# that first try is dropped; a 126/127 of the command itself is its answer, not run twice).
+# Without that, the config test of an image without sh read docker's "sh not found" as "no nginx
+# here" and lost its verdict. web-rate rebuilt the log map as a
 # background child of its own oneshot unit, systemd stopped it half way when the unit ended, and empty
 # web-logs.tsv.tmp.PID files piled up: the rebuild is a unit of its own now (systemctl start --no-block),
 # a stopped run removes its scratch files and older leftovers go after an hour. The awk of the log map
@@ -695,7 +699,7 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
 # could not start it) gets the command as is, unless it reads stdin (-i), which is gone by then.
 # seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
 dxe() { # seconds [options] container command...
-  local t=$1 o=() i="" r=0
+  local t=$1 o=() i="" r=0 e
   shift
   while :; do
     case "$1" in
@@ -704,10 +708,15 @@ dxe() { # seconds [options] container command...
       *) break ;;
     esac
   done
-  timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}" || r=$?
-  case "$r:$i" in
-    126:|127:) timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@" ;;
-    *) return "$r" ;;
+  # stdout goes on as it comes, stderr is held: when docker says the image has no sh, the bare
+  # command runs again and the first stderr is dropped (a config test read "sh not found" as "no
+  # nginx here" and lost its verdict). A 126/127 of the command itself is its answer, not run twice
+  { e=$(timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}" 2>&1 1>&3 3>&-) || r=$?; } 3>&1
+  case "$r:$i:$e" in
+    126::*'"sh": executable file not found'*|127::*'"sh": executable file not found'*|126::*'`sh` not found'*|127::*'`sh` not found'*)
+      timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@" ;;
+    *) [ -z "$e" ] || printf '%s\n' "$e" >&2
+       return "$r" ;;
   esac
 }
 dx_ok() { # container [its pid] -> status 1 and a line in the journal when docker exec is skipped

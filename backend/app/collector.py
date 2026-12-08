@@ -7954,7 +7954,11 @@ def _server_conditions(s: Server, now: datetime,
     # GitLab: поводы - даты выпусков и состояние автообновления, не всплески; выдержка не нужна. sig - инстансы
     # Выпусков нет (база пустая или не прочиталась): "устарел" не проверить. Объявленный алерт
     # замирает как был, без отбоя; сломанное автообновление и миграции видны и без выпусков
+    # Контейнер у лимита памяти или на паузе helper не спрашивал (dx, gitlab-setup 0.3): его версия и
+    # фоновые миграции в этот раз неизвестны - открытый алерт тоже замирает, а не снимается до следующего опроса
     gp = gitlab_mod.problems(s, now) if online and gitlab_mod.block(rep) is not None else None
+    if gp is not None and gitlab_mod.unasked(rep) and int(state.get("gitlab", 0)):
+        gp = None
     if gp is not None and (gp or gitlab_mod.feed() is not None or not int(state.get("gitlab", 0))):
         out["gitlab"] =(max((x["level"] for x in gp), default=0),
                          {"detail": "\n".join(x["text"] for x in gp[:3])

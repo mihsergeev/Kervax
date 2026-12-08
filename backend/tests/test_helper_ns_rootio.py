@@ -554,26 +554,58 @@ def test_dxe_runs_the_command_under_sh_with_oom_score_adj_1000(tmp_path):
     assert r.stdout.split() == ["1000", "rc=0"], r.stdout + r.stderr
 
 
-@pytest.mark.parametrize("case", ["ok", "no-sh", "no-sh-stdin", "fails"])
+NO_SH = 'OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH: unknown'
+
+
+@pytest.mark.parametrize("case", ["ok", "no-sh", "no-sh-podman", "no-sh-stdin", "fails", "cmd-127"])
 def test_dxe_falls_back_to_the_bare_command_only_without_sh(tmp_path, case):
-    # образ без sh (distroless nginx): docker exec отвечает 126/127, и команда идет как раньше;
-    # с -i (пароль в stdin) повтора нет - stdin уже прочитан
-    rc = {"ok": 0, "no-sh": 127, "no-sh-stdin": 127, "fails": 1}[case]
+    # образ без sh (distroless nginx): docker exec говорит, что sh нет, и команда идет как раньше, а его
+    # stderr не уходит дальше; с -i (пароль в stdin) повтора нет - stdin уже прочитан. 126/127 самой
+    # команды (без сообщения docker про sh) - ее ответ, второй раз она не запускается
+    rc = {"ok": 0, "no-sh": 127, "no-sh-podman": 127, "no-sh-stdin": 127, "fails": 1, "cmd-127": 127}[case]
+    msg = {"no-sh": NO_SH, "no-sh-stdin": NO_SH, "fails": "psql: FATAL: role missing",
+           "no-sh-podman": "Error: crun: executable file `sh` not found in $PATH: No such file or directory",
+           "cmd-127": "sh: psql: not found"}.get(case, "")
     code = _dxe(tmp_path, 'printf "%s|" "$@" >> "$DOCKLOG"; echo >> "$DOCKLOG"\n'
-                          'case "$*" in *" sh -c "*) exit ' + str(rc) + ' ;; esac\nexit 0\n')
+                          'case "$*" in *" sh -c "*) echo out1; echo "$DMSG" >&2; exit ' + str(rc) + ' ;; esac\n'
+                          'echo out2; echo err2 >&2; exit 0\n')
     opts = "-i -u postgres" if case == "no-sh-stdin" else "-u postgres -w /x"
     log = tmp_path / "dk"
     r = subprocess.run([BASH, "-c", code + f"dxe 5 {opts} c1 psql -c 'select 1'; echo rc=$?"],
-                       env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}", "DOCKLOG": str(log)},
-                       capture_output=True, text=True, timeout=30)
+                       env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}", "DOCKLOG": str(log),
+                            "DMSG": msg}, capture_output=True, text=True, timeout=30)
     calls = log.read_text().splitlines()
     first = calls[0].split("|")
     assert first[:first.index("c1") + 3] == ["exec", *opts.split(), "c1", "sh", "-c"], calls
     assert first[-5:] == ["sh", "psql", "-c", "select 1", ""], calls
-    if case == "no-sh":
+    if case in ("no-sh", "no-sh-podman"):
         assert calls[1] == "exec|-u|postgres|-w|/x|c1|psql|-c|select 1|" and "rc=0" in r.stdout, calls
+        assert r.stderr.strip() == "err2", r.stderr                  # сообщение docker про sh не уходит
     else:
-        assert len(calls) == 1 and f"rc={0 if case == 'ok' else rc}" in r.stdout, (calls, r.stdout)
+        assert len(calls) == 1 and f"rc={rc}" in r.stdout, (calls, r.stdout)
+        assert r.stderr.strip() == msg, r.stderr                     # свой stderr команды - как был
+
+
+def test_webserver_config_test_in_an_image_without_sh_still_gives_a_verdict(tmp_path):
+    # ревью: nginx:alpine без busybox, сломанный конфиг. dxe писал в stderr сообщение docker
+    # 'exec: "sh": executable file not found', cfg_run собирал 2>&1, CFG_NA принимал его за "нечем
+    # проверить" - строки о сломанном конфиге не было (до dxe была {"ok":false,"err":"[emerg] ..."})
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "docker").write_text('#!/bin/bash\ncase "$*" in\n'
+                                 '  *" sh -c "*) echo "$DMSG" >&2; exit 127 ;;\n'
+                                 '  *"nginx -t"*) echo \'nginx: [emerg] unknown directive "foo" in /etc/nginx/conf.d/x.conf:3\' >&2\n'
+                                 '               echo "nginx: configuration file /etc/nginx/nginx.conf test failed" >&2; exit 1 ;;\n'
+                                 'esac\nexit 0\n')
+    (stub / "docker").chmod(0o755)
+    body = _heredoc(_src("webserver-setup.sh"), "HELPER_EOF")
+    na = re.search(r"^CFG_NA=.*$", body, re.M).group(0)
+    code = "\n".join(["set -u", 'CFG=""; CFG_ENVS=(); CFG_CWD=""', na, _defs(body, "cesc", "dxe", "cfg_run"),
+                      'cfg_run nginx "container web" dxe 30 c1 nginx -t', 'echo "$CFG"'])
+    r = subprocess.run([BASH, "-c", code], env={**os.environ, "PATH": f"{stub}:{os.environ['PATH']}", "DMSG": NO_SH},
+                       capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == ('{"server":"nginx","where":"container web","ok":false,'
+                                '"err":"[emerg] unknown directive \\"foo\\" in /etc/nginx/conf.d/x.conf:3"}'), r.stdout + r.stderr
 
 
 def test_webserver_keeps_the_log_map_rows_of_a_container_it_skipped(tmp_path):

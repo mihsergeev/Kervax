@@ -88,7 +88,9 @@
 # psql, printenv, clickhouse-client, redis-cli without a password and the cat of a Redis config went
 # in by docker exec as they were, with the oom_score_adj of the container (cgroup v1 and v2 alike):
 # they run under the container's sh now, which asks the OOM killer to take them first (dxe; an image
-# without sh gets the command as is). In a pod the client connects to the unix socket the server
+# without sh gets the command as is, only when docker says the image has no sh, and the message of
+# that first try is dropped; a 126/127 of the command itself is its answer, not run twice). In a
+# pod the client connects to the unix socket the server
 # listens on, read from its own descriptors: omnibus GitLab keeps PostgreSQL in /var/opt/gitlab/postgresql
 # and Redis on /var/opt/gitlab/redis/redis.socket, and psql tried /tmp/.s.PGSQL.5432, redis-cli
 # 127.0.0.1:6379 (why=conn every run). There psql logs in as the OS user of the server (gitlab-psql):
@@ -375,7 +377,7 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
 # could not start it) gets the command as is, unless it reads stdin (-i), which is gone by then.
 # seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
 dxe() { # seconds [options] container command...
-  local t=$1 o=() i="" r=0
+  local t=$1 o=() i="" r=0 e
   shift
   while :; do
     case "$1" in
@@ -384,10 +386,15 @@ dxe() { # seconds [options] container command...
       *) break ;;
     esac
   done
-  timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}" || r=$?
-  case "$r:$i" in
-    126:|127:) timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@" ;;
-    *) return "$r" ;;
+  # stdout goes on as it comes, stderr is held: when docker says the image has no sh, the bare
+  # command runs again and the first stderr is dropped (a config test read "sh not found" as "no
+  # nginx here" and lost its verdict). A 126/127 of the command itself is its answer, not run twice
+  { e=$(timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}" 2>&1 1>&3 3>&-) || r=$?; } 3>&1
+  case "$r:$i:$e" in
+    126::*'"sh": executable file not found'*|127::*'"sh": executable file not found'*|126::*'`sh` not found'*|127::*'`sh` not found'*)
+      timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@" ;;
+    *) [ -z "$e" ] || printf '%s\n' "$e" >&2
+       return "$r" ;;
   esac
 }
 # docker exec into a container only when dx_why lets it; once per container and run, the answer

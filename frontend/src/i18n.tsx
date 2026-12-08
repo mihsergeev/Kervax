@@ -7634,6 +7634,8 @@ const EN: Record<string, string> = {
   'остановки: {s}': 'stops: {s}',
   'версия неизвестна': 'version unknown',
   'контейнер {s}': 'container {s}',
+  'контейнер приостановлен - не опрашивался, версия и миграции в этот раз неизвестны': 'the container is paused: it was not asked, its version and migrations are unknown this time',
+  'у контейнера слишком мало памяти до лимита - не опрашивался, чтобы его не убил OOM; версия и миграции в этот раз неизвестны': 'too little memory left under the memory limit of the container: it was not asked so that OOM would not kill it, its version and migrations are unknown this time',
   'вышла {v}, переход на новую мажорную - руками': '{v} is out, a new major is a manual upgrade',
   'актуальная {v}': 'current {v}',
   'путь: {p}': 'path: {p}',
