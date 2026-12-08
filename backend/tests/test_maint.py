@@ -181,6 +181,60 @@ async def test_api_window_with_a_deleted_server_stays_editable(client, auth_head
     assert r.status_code == 200 and r.json()["server_ids"] == [own], r.text
     assert (await client.delete(f"/api/maintenance/{k['id']}", headers=auth_headers)).status_code == 204
 
+async def test_deleted_servers_and_monitors_leave_maintenance_windows(client, auth_headers):
+    """Удаленный сервер или монитор уходит из окон, окно без объектов - тоже. Иначе id оставался
+    в окне, и сервер другой группы, получивший тот же id (SQLite, восстановление бэкапа), молчал
+    бы под чужим окном, а окно из одних удаленных не видел и не правил никто."""
+    own = await _server(client, "web-a", "web")
+    gone = await _server(client, "web-b", "web")
+    checks = []
+    for name in ("site-a", "site-b", "site-c"):
+        r = await client.post("/api/checks", json={"name": name, "type": "http", "target": f"https://{name}.example"},
+                              headers=auth_headers)
+        assert r.status_code in (200, 201), r.text
+        checks.append(r.json()["id"])
+    mixed = (await client.post("/api/maintenance", json=_body(server_ids=[own, gone], check_ids=checks),
+                               headers=auth_headers)).json()
+    only = (await client.post("/api/maintenance", json=_body(server_ids=[gone]), headers=auth_headers)).json()
+    assert (await client.delete(f"/api/servers/{gone}", headers=auth_headers)).status_code == 204
+    assert (await client.delete(f"/api/checks/{checks[0]}", headers=auth_headers)).status_code == 204
+    r = await client.post("/api/checks/bulk-delete", json={"ids": [checks[1]]}, headers=auth_headers)
+    assert r.status_code == 200, r.text
+    f = client._transport.app.state.session_factory  # noqa: SLF001
+    async with f() as s:
+        s.add(Server(id=gone, name="db-a", token_hash="t-db-a", group_name="db"))  # тот же id - другой сервер
+        await s.commit()
+        windows = list(await s.scalars(select(MaintenanceWindow)))
+    assert [(w.id, w.server_ids, w.check_ids) for w in windows] == [(mixed["id"], [own], [checks[2]])]
+    assert only["id"] not in {w.id for w in windows}
+    srv, chk = maint.active(windows, datetime.now(timezone.utc), TZ)
+    assert srv == {own} and chk == {checks[2]}
+
+
+async def test_tick_drops_ids_of_servers_and_monitors_deleted_earlier(tmp_path, monkeypatch):
+    """Окна, где id удаленных остались с прежних версий: сборщик их вычищает, пустое окно удаляет."""
+    engine, factory = await _panel(tmp_path)
+    now = datetime.now(timezone.utc)
+    async with factory() as s:
+        s.add(Server(name="web-a", token_hash="a", enabled=True, last_seen=now))
+        s.add(Check(name="site-a", type="http", target="a.example", last_status="up"))
+        s.add(MaintenanceWindow(title="ядро", server_ids=[1, 7], check_ids=[1, 8], starts_at=now,
+                                ends_at=now + timedelta(hours=1), repeat=""))
+        s.add(MaintenanceWindow(title="старое", server_ids=[7], check_ids=[8], starts_at=now,
+                                ends_at=now + timedelta(hours=1), repeat=""))
+        await s.commit()
+
+    async def fake_dispatch(cfg, can_send, texts, threshold, **kw):
+        return True
+
+    monkeypatch.setattr("app.alerts.dispatch", fake_dispatch)
+    await collector.maintenance_tick(factory, Settings(alert_webhook="http://hook"), now)
+    async with factory() as s:
+        windows = list(await s.scalars(select(MaintenanceWindow)))
+    assert [(w.title, w.server_ids, w.check_ids) for w in windows] == [("ядро", [1], [1])]
+    await engine.dispose()
+
+
 # ---------------------------------------------------------------- сборщик
 
 

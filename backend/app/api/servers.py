@@ -24,6 +24,7 @@ from app import backup_verify
 from app.dump_lifecycle import dump_paused
 from app import gre as gre_mod, relay as relay_mod
 from app import disk_wear
+from app import maint
 from app import mute_watch
 from app import drive_mute
 from app import request_watch
@@ -2253,6 +2254,7 @@ async def delete_server(
         .values(parent_server_id=None, parent_mode="auto"))
     await timeline_mod.forget(session, server_id)
     await netlinks.forget(session, server_id)
+    await maint.forget(session, servers=(server_id,))
     await session.execute(sa_delete(ServerTraffic).where(ServerTraffic.server_id == server_id))
     await session.execute(sa_delete(ServerUsage).where(ServerUsage.server_id == server_id))
     await session.delete(server)

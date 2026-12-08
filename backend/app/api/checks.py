@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
 from sqlalchemy import case, delete as sa_delete, func, select, true, update as sa_update
 
-from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, manual_probe, net_guard, probe_scope, site_group, try_probe
+from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, maint, manual_probe, net_guard, probe_scope, site_group, try_probe
 from app import parents as parents_mod
 from app.checks import status_matches
 from app import checks as checks_exec
@@ -542,6 +542,7 @@ async def bulk_delete_checks(
                   AgentProbe, ProbeRequest):
         await session.execute(sa_delete(model).where(model.check_id.in_(ids)))
     await session.execute(sa_delete(Check).where(Check.id.in_(ids)))
+    await maint.forget(session, checks=ids)
     await session.commit()
     await audit.record(session, user.username, "checks_bulk_delete", str(len(ids)), names)
     return BulkResult(updated=len(ids))
@@ -1764,6 +1765,7 @@ async def delete_check(
     await session.execute(sa_delete(AgentProbe).where(AgentProbe.check_id == check_id))
     await session.execute(sa_delete(AgentPathProbe).where(AgentPathProbe.check_id == check_id))
     await session.execute(sa_delete(ProbeRequest).where(ProbeRequest.check_id == check_id))
+    await maint.forget(session, checks=(check_id,))
     await session.delete(check)
     await session.commit()
     await audit.record(session, user.username, "check_delete", name)
