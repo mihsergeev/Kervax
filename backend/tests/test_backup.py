@@ -1093,3 +1093,21 @@ async def test_backup_export_and_download_are_audited(client: httpx.AsyncClient,
     assert (await client.get(f"/api/backup/file/{name}", headers=auth_headers)).status_code == 200
     acts = [(e["action"], e["target"]) for e in (await client.get("/api/audit", headers=auth_headers)).json()]
     assert ("backup_export", "") in acts and ("backup_download", name) in acts
+
+
+async def test_backup_export_and_download_need_the_audit_record(client: httpx.AsyncClient, auth_headers, monkeypatch):
+    """Журнал не записался - конфигурацию и файл бэкапа не отдаем: выгрузка без следа не нужна."""
+    from app import audit
+
+    name = (await client.post("/api/backup/run", headers=auth_headers)).json()["name"]
+
+    def broken(**_kw):
+        raise RuntimeError("audit log unavailable")
+
+    monkeypatch.setattr(audit, "AuditLog", broken)
+    for path in ("/api/backup/export", f"/api/backup/file/{name}"):
+        try:
+            r = await client.get(path, headers=auth_headers)
+        except RuntimeError:
+            continue
+        assert r.status_code == 500, (path, r.status_code)
