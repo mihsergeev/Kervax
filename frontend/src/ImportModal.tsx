@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { ApiError, importChecks, type CheckForm, type CheckType } from './api'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
@@ -47,6 +47,7 @@ function parseItems(text: string, type: CheckType, group: string): CheckForm[] {
 }
 
 export function ImportModal({ groups = [], onClose, onImported, onUnauthorized }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const [text, setText] = useState('')
   const [type, setType] = useState<CheckType>('http')
@@ -81,9 +82,9 @@ export function ImportModal({ groups = [], onClose, onImported, onUnauthorized }
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal import-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal import-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3>{t('Массово добавить сайты')}</h3>
+          <h3 id={titleId}>{t('Массово добавить сайты')}</h3>
           <button className="ghost" onClick={close}>
             {t('Закрыть')}
           </button>

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type { KnownIssue, Server } from './api'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
@@ -46,6 +46,7 @@ export function KnownDialog({
   onSave: (text: string, days: number) => Promise<void>
   onClose: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [text, setText] = useState('')
   const [days, setDays] = useState(0)
@@ -70,8 +71,8 @@ export function KnownDialog({
   }
   return (
     <div className="modal-backdrop">
-      <div className="card known-dialog" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-        <h3>📌 {t('Известная проблема')}</h3>
+      <div className="card known-dialog" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <h3 id={titleId}>📌 {t('Известная проблема')}</h3>
         <div className="muted small">{title}</div>
         <textarea
           rows={3}

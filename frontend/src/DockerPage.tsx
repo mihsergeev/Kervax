@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
@@ -836,6 +836,7 @@ function LogsModal({
   onClose: () => void
   onGone?: () => void // контейнера уже нет (пересоздан): обновить список
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   // через ref: onChanged родителя меняется на каждом его обновлении и перезапускал бы логи
   const gone = useRef(onGone)
@@ -900,9 +901,9 @@ function LogsModal({
   const view = truncated ? logs!.slice(-VIEW_MAX) : logs
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3 className="mono">
+          <h3 id={titleId} className="mono">
             {container} <span className="muted small">· <CountryFlag code={server.country} /> {server.name}</span>
           </h3>
           <button className="ghost" onClick={onClose}>
@@ -985,6 +986,7 @@ function DockerHostModal({
   onClose: () => void
   onChanged: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   // логи - тоже команда агенту (POST): учетке только для просмотра - если админ разрешил галкой
@@ -1186,13 +1188,13 @@ function DockerHostModal({
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">

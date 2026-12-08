@@ -2,14 +2,16 @@
 
 - массовая правка мониторов не шлет нечисловое значение (NaN уходил в JSON как null, и панель
   пыталась записать пустое значение во все мониторы), лимит трафика не снимается мусором в поле;
-- поля и окна не теряют ввод молча: описание проблемы, недописанная заметка, свои пути бэкапа,
-  уменьшение срока хранения спрашивают;
+- поля и окна не теряют ввод молча: описание проблемы, недописанная заметка (и Esc, и кнопка
+  "Закрыть" или "Отмена" окна правки), свои пути бэкапа, уменьшение срока хранения спрашивают;
+- английская панель переводит отказ своей проверки поля (422 value_error), а не показывает его
+  по-русски;
 - не админ не получает 403 за свой каталог дампов после нажатия, "проверять изнутри" не молчит,
   когда панель пропустила мониторы;
 - опрос списка мониторов, карточки монитора, окна установки агента, проб доменов и окон
   обслуживания идет через poll.ts: без наложения, со сроком, старый ответ не ложится поверх нового;
-- кнопки-символы подписаны для скринридера, окна размечены как диалоги, раскрывашки и чипы
-  доступны с клавиатуры.
+- кнопки-символы подписаны для скринридера, окна размечены как диалоги и названы своим
+  заголовком, раскрывашки и чипы доступны с клавиатуры.
 
 Логику полей проверяет frontend/tests/formGuards.check.ts (rolldown из node_modules фронта),
 разводку по окнам - чтение исходников."""
@@ -36,6 +38,22 @@ def result(tmp_path_factory):
     subprocess.run(
         [node, str(CLI), "tests/formGuards.check.ts", "--format", "esm", "--platform", "node",
          "--banner", "globalThis.localStorage={getItem(){return null},setItem(){},removeItem(){}};",
+         "-o", str(out)],
+        cwd=FRONT, check=True, capture_output=True,
+    )
+    run = subprocess.run([node, str(out)], cwd=FRONT, check=True, capture_output=True, text=True)
+    return json.loads(run.stdout)
+
+
+@pytest.fixture(scope="module")
+def en_result(tmp_path_factory):
+    node = shutil.which("node")
+    if not node or not CLI.exists():
+        pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
+    out = tmp_path_factory.mktemp("ui-lang") / "check.mjs"
+    subprocess.run(
+        [node, str(CLI), "tests/langText.check.ts", "--format", "esm", "--platform", "node",
+         "--banner", "globalThis.localStorage={getItem(k){return k==='kervax_lang'?'en':null},setItem(){},removeItem(){}};",
          "-o", str(out)],
         cwd=FRONT, check=True, capture_output=True,
     )
@@ -88,7 +106,107 @@ def test_problem_report_asks_before_close():
 
 def test_note_draft_holds_escape():
     body = components("NoteBar.tsx")["NoteBar"]
-    assert "useEscapeHold(editing && draft.trim() !== text" in body
+    assert "useEscapeHold(noteUnsaved(draft)" in body
+    # пока заметка сохраняется (кнопкой или вместе с настройками окна), текст не правится
+    assert "const locked = busy || draft.saving" in body and "readOnly={locked}" in body
+    assert "onDraft({ ...draft, text: e.target.value })" in body
+    assert "onDraft(openNoteDraft(text))" in body and "onDraft(openNoteDraft(''))" in body
+
+
+def test_note_draft_is_asked_on_any_close(result):
+    n = result["note"]
+    assert n == {"closed": False, "same": False, "changed": True, "emptyNew": False, "typedNew": True,
+                 "cleared": True, "opened": False, "saving": False}
+    # черновик живет в карточке: раздел "Заметка" окна правки при переходе в другой раздел пропадает
+    bar = components("NoteBar.tsx")["NoteBar"]
+    assert "const [draft" not in bar and "const [editing" not in bar
+    # кнопки "Закрыть" и "Отмена" окна правки и Esc окна спрашивают и про заметку
+    assert "if ((dirty || noteUnsaved) && !window.confirm(" in components("CheckEdit.tsx")["CheckEditWindow"]
+    assert "if ((dirty || noteUnsaved) && !window.confirm(" in components("ServerEdit.tsx")["ServerEditModal"]
+    assert "noteUnsaved={noteUnsaved}" in components("CheckEdit.tsx")["CertEdit"]
+    assert "noteUnsaved={noteUnsaved}" in components("AddMonitor.tsx")["AddMonitor"]
+    check = components("CheckDetail.tsx")["CheckDetail"]
+    assert check.count("noteUnsaved={noteUnsaved(note.draft)}") == 2
+    assert "onClose={closeEdit}" in check and "onCancel={closeEdit}" in check
+    server = components("ServersPage.tsx")["ServerDetail"]
+    assert "noteUnsaved={noteUnsaved(note.draft)}" in server and "onCancel={closeEdit}" in server
+    for body in (check, server):
+        assert "draft={note.draft}" in body and "onDraft={note.set}" in body
+        assert "note.set(NO_NOTE_DRAFT)" in body
+        assert "() => setEditing(false)" not in body
+    assert "await setCheckNote(check.id, text)" in check and "await setServerNote(s.id, text)" in server
+
+
+def test_note_saved_with_settings_once_and_fresh(result):
+    # "Сохранить" окна закрывает его: недописанная заметка уходит вместе с настройками, но
+    # - сравнивается с текстом на момент открытия правки, а не с заметкой из опроса;
+    # - заметку, измененную за это время в другом месте, молча не затирает;
+    # - сохранение кнопкой заметки, которое уже идет, не повторяет вторым PUT;
+    # - берет черновик после запроса настроек, а не на момент клика
+    assert result["onSave"] == {"closed": "none", "untouchedChanged": "none", "typed": "send",
+                                "typedChanged": "stale", "typedSame": "none", "clearedChanged": "stale",
+                                "typedFirst": "send"}
+    st = result["store"]
+    assert st["puts"] == ["new"] and st["lockedWhileSaving"] is True
+    assert st["afterSave"] == "none" and st["draftAfterSave"] is True
+    assert st["atClick"] == "a" and st["latestText"] == "ab"
+    assert st["failed"] == "err" and st["afterFail"] == {"editing": True, "text": "ab", "saving": False}
+    check = components("CheckDetail.tsx")["CheckDetail"]
+    server = components("ServersPage.tsx")["ServerDetail"]
+    assert "const fresh = await updateCheck(check.id, body)" in check
+    assert "const fresh = await updateServer(s.id, {" in server
+    for body in (check, server):
+        assert "onSave={(text) => note.save(text, putNote)}" in body
+        save = body[body.index("await note.settle()"):]
+        assert save.index("const d = note.latest()") < save.index("noteOnSave(d, fresh.note)")
+        assert "act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте" in save
+        assert "await note.save(d.text.trim(), putNote)" in save
+        assert "noteDraft.text" not in body
+
+
+def test_own_saved_note_is_not_someone_elses(result):
+    # заметку сохранили кнопкой, а список еще не перечитан (обзор большого парка - десятки секунд):
+    # карточка показывает и открывает на правку свою сохраненную заметку, и "Сохранить" окна не
+    # спрашивает "изменили в другом месте" про свою же заметку
+    assert result["shown"] == {"none": "old", "stale": "mine", "same": "mine", "newer": "colleague",
+                               "noTime": "mine", "noTimeSame": "x"}
+    assert result["ownSave"] == {"shown": "Mine 1", "onSave": "send"}
+    check = components("CheckDetail.tsx")["CheckDetail"]
+    server = components("ServersPage.tsx")["ServerDetail"]
+    assert "const saved = await setCheckNote(check.id, text)" in check
+    assert "const saved = await setServerNote(s.id, text)" in server
+    # своя заметка - до первого перечитывания списка после записи (onSaved/onChanged - его load)
+    assert "refreshed: Promise.resolve(onSaved?.()) }" in check
+    assert "refreshed: Promise.resolve(onChanged()) }" in server
+    assert result["ownUntilRefresh"] == {"before": [""], "after": ["", None]}
+    assert "const noteShown = note.shown(check)" in check and "note={noteShown.note}" in check
+    assert "const noteShown = note.shown(s)" in server and "note={noteShown.note}" in server
+    assert "note={check.note}" not in check and "note={s.note}" not in server
+
+
+def test_old_note_save_keeps_new_draft(result):
+    # окно закрыли, пока шло сохранение заметки (вопроса нет: текст уже ушел), и открыли правку
+    # снова: конец старого запроса не стирает новый черновик
+    assert result["reopened"] == {"editing": True, "text": "New draft", "base": "Old flight", "otherBase": "Colleague"}
+    save = components("noteDraft.ts")["noteDraftStore"]
+    assert "if (cur === mine) set(NO_NOTE_DRAFT)" in save
+    assert "if (cur === mine) set({ ...mine, saving: false })" in save
+    # сбрасывает черновик только хранилище, NoteBar после своего сохранения его не трогает
+    bar = components("NoteBar.tsx")["NoteBar"]
+    assert "await onSave(value.trim())\n    } catch" in bar
+
+
+def test_failed_note_save_after_close_is_not_lost(result):
+    # закрытие окна во время сохранения заметки не спрашивает (текст уже ушел), но если запрос упал,
+    # текст не пропадает молча: черновик возвращается к следующему открытию правки, ошибка - сообщением
+    assert result["lostClosed"] == {"res": "err", "lost": ["synthetic note failure"],
+                                    "draft": {"editing": True, "text": "Will fail", "saving": False, "unsaved": True}}
+    # правку уже открыли заново: новый черновик остается, об ошибке старого сообщение все равно есть
+    assert result["lostReopened"] == {"res": "err", "lost": ["synthetic note failure"],
+                                      "draft": {"editing": True, "text": "New draft", "saving": False, "unsaved": True}}
+    hook = components("noteDraft.ts")["useNoteDraft"]
+    assert "toastError(tr('Заметка не сохранена: {error}'" in hook
+    assert "if (e instanceof ApiError && e.status === 401) return" in hook
 
 
 def test_backup_mode_switch_keeps_own_paths():
@@ -118,6 +236,42 @@ def test_retention_shrink_asks(result):
     assert "retentionCuts(want, (id) => group(id)?.days)" in body
     assert "текущий срок панель не сообщила" in body and "было {from} дн., станет {d} дн." in body
     assert "Math.min(...cut)" not in body
+
+
+# --- язык
+
+
+def test_field_check_refusal_is_translated(en_result):
+    # 422 value_error: текст своей проверки бэкенда, по-русски; английская панель показывала как есть
+    assert en_result["empty"] == 'Field "Retries on failure": cannot be empty'
+    assert en_result["path"] == 'Field "Additional paths": invalid path: /srv/a b'
+    assert en_result["agent"] == 'Field "Additional agent source IPs": Each agent source is a separate IPv4 or IPv6 address'
+    # перевода нет: строка как пришла, без полуанглийской смеси
+    assert en_result["unknown"] == 'Field "Name": синтетическая проверка без перевода'
+    # отказы бэкапа (backend/app/backup.py, app/api/backup.py) тоже по-английски
+    assert en_result["foreignKey"] == (
+        "The file is encrypted with the key of another panel (fingerprint ab12cd34). Put KERVAX_BACKUP_KEY "
+        "into the .env of this panel with the value of KERVAX_BACKUP_KEY or KERVAX_JWT_SECRET of the panel "
+        "where the file was made, and restart it")
+    assert en_result["notFound"] == "File not found"
+
+
+def test_backend_field_names_have_labels():
+    # поле из 422 называется своей подписью, а не именем из API: и в окне сервера с IP источников
+    text = src("api.ts")
+    labels = text[text.index("const FIELD_LABEL"):]
+    labels = labels[:labels.index("\n}")]
+    for key in ("agent_ip", "agent_source_ips", "relay_port"):
+        assert f"\n  {key}: '" in labels
+
+
+def test_field_check_texts_have_english():
+    # свои проверки полей пишут отказ по-русски: у каждого постоянного текста есть перевод
+    schemas = (FRONT.parent / "backend" / "app" / "schemas.py").read_text(encoding="utf-8")
+    texts = re.findall(r'raise ValueError\("([^"]*[а-яё][^"]*)"\)', schemas, re.I)
+    assert len(texts) >= 10
+    i18n = src("i18n.tsx")
+    assert [x for x in texts if f"\n  '{x}':" not in i18n] == []
 
 
 # --- права
@@ -230,6 +384,50 @@ def test_symbol_buttons_have_accessible_name():
     assert missing == []
 
 
+def _tag(text: str, start: int) -> str:
+    """Открывающий тег с атрибутами: '>' внутри {...} (стрелки обработчиков) тег не заканчивает."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        elif c == ">" and depth == 0:
+            break
+        i += 1
+    return text[start: i + 1]
+
+
+def test_dialogs_are_named_by_their_title():
+    # скринридер называет окно его заголовком, а не "диалог"
+    unnamed, dangling, found = [], [], 0
+    for path in sorted(SRC.glob("*.tsx")):
+        for comp, body in components(path.name).items():
+            for m in re.finditer(r"""(?<=\s)role=(?:"dialog"|\{[^{}]*'dialog'[^{}]*\})""", body):
+                found += 1
+                start = body.rindex("<", 0, m.start())
+                tag = _tag(body, start)
+                where = f"{path.name}:{comp}"
+                if "aria-label=" in tag:
+                    continue
+                ref = re.search(r"""aria-labelledby=(?:"([^"]+)"|\{(?:\w+ \? )?(\w+)(?: : undefined)?\}|\{`\$\{(\w+)\} \$\{\3\}-m`\})""", tag)
+                if not ref:
+                    unnamed.append(where)
+                    continue
+                if ref.group(1):
+                    ok = f'id="{ref.group(1)}"' in body
+                elif ref.group(2):
+                    ok = f"id={{{ref.group(2)}}}" in body
+                else:
+                    ok = f"id={{{ref.group(3)}}}" in body and f"id={{`${{{ref.group(3)}}}-m`}}" in body
+                if not ok:
+                    dangling.append(where)
+    assert found >= 40
+    assert unnamed == []
+    assert dangling == []
+
+
 def test_backdrop_windows_are_dialogs():
     missing = []
     for path in sorted(SRC.glob("*.tsx")):
@@ -278,6 +476,10 @@ def test_query_text_toggles_from_keyboard():
     ("ServersPage.tsx", "FailedUnits"),
     ("BackupsPage.tsx", "SetupProblemRow"),
     ("AutobanSection.tsx", "AutobanSection"),
+    ("BackupsPage.tsx", "ManageSection"),
+    ("BackupsPage.tsx", "BackupModal"),
+    ("BackupsPage.tsx", "RestServerUpdate"),
+    ("CoverageAudit.tsx", "CoverageAudit"),
 ])
 def test_command_wait_stops_when_card_closes(name, comp):
     body = components(name)[comp]
@@ -286,6 +488,22 @@ def test_command_wait_stops_when_card_closes(name, comp):
     assert "await new Promise((res) => setTimeout(res" not in body
     assert "await new Promise((r) => setTimeout(r" not in body
     assert "isAbort(e, " in body
+
+
+@pytest.mark.parametrize(("name", "comp", "n"), [
+    ("BackupsPage.tsx", "ManageSection", 3),
+    ("BackupsPage.tsx", "BackupModal", 1),
+    ("BackupsPage.tsx", "RestServerUpdate", 1),
+    ("CoverageAudit.tsx", "CoverageAudit", 1),
+])
+def test_backup_wait_abort_still_refreshes(name, comp, n):
+    # блок ушел с экрана и при переходе в другой раздел карточки, а не только при ее закрытии: опрос
+    # команды прекращается, но страница перечитывается сразу (onChanged - ее load, она на экране),
+    # чтобы уже сохраненное не ждало следующего опроса
+    body = components(name)[comp]
+    got = body.count("if (isAbort(e, signal)) return onChanged()") + body.count("if (signal.aborted) return onChanged()")
+    assert got == n
+    assert "if (isAbort(e, signal)) return\n" not in body
 
 
 def test_batch_commands_finish_after_close():
@@ -298,6 +516,25 @@ def test_batch_commands_finish_after_close():
     assert "signal: AbortSignal | null = closed()" in disk and "signal ?? undefined" in disk
     units = components("ServersPage.tsx")["FailedUnits"]
     assert "280, units.length > 1 ? undefined : signal, 1500)" in units
+
+
+@pytest.mark.parametrize(("name", "tries"), [("BackupsPage.tsx", 60), ("CoverageAudit.tsx", 240)])
+def test_backup_command_wait_takes_signal(name, tries):
+    # до 24 с (бэкап) и 96 с (пробный дамп): после закрытия карточки опрос статуса прекращается
+    run = components(name)["runAndWait"]
+    assert "signal?: AbortSignal," in run and "signal?.throwIfAborted()" in run
+    assert "setTimeout" not in run
+    assert re.search(rf"return waitCommand\(c, [\s\S]*?, {tries}, signal, 400\)", run)
+    calls = re.findall(r"await runAndWait\(([^\n]*)\)\n", src(name))
+    assert calls and all(c.rstrip(")").endswith("signal") or c.endswith("pathsDirty ? undefined : signal") for c in calls), calls
+
+
+def test_backup_save_finishes_after_close():
+    # расписание и пути - одно сохранение: пути уходят после ответа по расписанию, закрытие карточки
+    # не обрывает его на середине
+    save = components("BackupsPage.tsx")["ManageSection"]
+    assert "{ action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)" in save
+    assert "{ action: 'set_paths', mode, paths: curList }, signal)" in save
 
 
 def test_autoban_command_wait_takes_signal():

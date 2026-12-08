@@ -450,6 +450,28 @@ const EN: Record<string, string> = {
   'должно быть не больше {n}': 'must be at most {n}',
   'должно быть меньше {n}': 'must be less than {n}',
   'не может быть пустым': 'cannot be empty',
+  'Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?':
+    'The note was changed elsewhere meanwhile: "{note}". Replace it with your text?',
+  'Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.':
+    'Settings saved. The note was changed elsewhere meanwhile; your text was not saved.',
+  'Файл не найден': 'File not found',
+  'Заметка не сохранена: {error}': 'The note was not saved: {error}',
+  // отказы проверок полей бэкенда (app/schemas.py), приходят как value_error
+  'дополнительных путей не больше 10': 'at most 10 extra paths',
+  'IP сервера - один адрес IPv4 или IPv6, без подсети': 'Server IP - a single IPv4 or IPv6 address, without a subnet',
+  'IP сервера - адрес конкретной машины': 'Server IP - the address of a specific machine',
+  'Дополнительные источники агента - список не более 16 IP-адресов': 'Extra agent sources - a list of at most 16 IP addresses',
+  'Каждый источник агента - отдельный IPv4 или IPv6': 'Each agent source is a separate IPv4 or IPv6 address',
+  'Каждый источник агента - отдельный IPv4 или IPv6, без подсети и имени':
+    'Each agent source is a separate IPv4 or IPv6 address, without a subnet or name',
+  'Источник агента - адрес конкретной машины': 'Agent source - the address of a specific machine',
+  'порт ретранслятора - от 1024 до 65535': 'relay port - from 1024 to 65535',
+  'нужен абсолютный путь точки монтирования без . и ..': 'an absolute mount point path without . and .. is required',
+  // отказ файла бэкапа панели (app/backup.py)
+  'Недопустимое имя файла': 'Invalid file name',
+  'Это не файл бэкапа Kervax': 'This is not a Kervax backup file',
+  'Файл бэкапа поврежден': 'The backup file is damaged',
+  'Неизвестный формат шифрования бэкапа': 'Unknown backup encryption format',
   'не короче {n} символов': 'at least {n} characters',
   'не длиннее {n} символов': 'at most {n} characters',
   'не больше {n} значений': 'at most {n} values',

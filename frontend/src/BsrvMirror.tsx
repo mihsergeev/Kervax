@@ -3,7 +3,7 @@
 // только для чтения на основном; панель только называет, что копировать. Удалить копию, сменить
 // адрес известного основного, разморозить копию - команды root на самом резервном, здесь они только
 // показаны.
-import { Fragment, useState } from 'react'
+import { Fragment, useId, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   backupMirrorPull, backupMirrorRole, backupMirrorSync, backupRepoMirror, backupRepoMirrors,
@@ -294,18 +294,19 @@ const TONE_DOT: Record<RepoTone, string> = { bad: ' lk-dot-bad', warn: ' lk-dot-
 export function MirrorModal({ server: s, servers, canAct, onChanged, onClose }: {
   server: Server; servers: Server[]; canAct: boolean; onChanged: () => Promise<void>; onClose: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useUrlParam('sec', 'mirror')
   useEscape(onClose)
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             <span className="type-chip">{t('резервный')}</span>
           </div>
           <div className="detail-head-actions">

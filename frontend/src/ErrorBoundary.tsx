@@ -1,4 +1,4 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { Component, useId, type ErrorInfo, type ReactNode } from 'react'
 import { errorFields, reloadToFresh, reportFront, staleBuild } from './errorLog'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
@@ -51,10 +51,12 @@ export class ErrorBoundary extends Component<Props, State> {
 
 function Crashed({ error, onReport, onClose, root }: { error: Error; onReport?: () => void; onClose?: () => void; root?: boolean }) {
   const { t } = useI18n()
+  const titleId = useId()
   useEscape(() => onClose?.(), !!onClose)
   return (
-    <div className="card pe-crash" role={onClose ? 'dialog' : undefined} aria-modal={onClose ? true : undefined}>
-      <h3>{root ? t('Панель не смогла отрисоваться') : t('Этот экран сломался')}</h3>
+    <div className="card pe-crash" role={onClose ? 'dialog' : undefined} aria-modal={onClose ? true : undefined}
+      aria-labelledby={onClose ? titleId : undefined}>
+      <h3 id={titleId}>{root ? t('Панель не смогла отрисоваться') : t('Этот экран сломался')}</h3>
       <p className="muted small">
         {root
           ? t('Ошибка уже записана в журнал ошибок панели. Перезагрузите страницу. Если ошибка повторится, сообщите администратору панели.')

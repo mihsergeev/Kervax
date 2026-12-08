@@ -124,6 +124,7 @@ import { useAuth } from './auth'
 import { AlertHistoryModal } from './AlertHistoryModal'
 import type { Section } from './App'
 import { NoteBar } from './NoteBar'
+import { NO_NOTE_DRAFT, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
 import { ServerDeps, useDependentChecks } from './ParentBar'
 import { TimelineCard, TL_ICON } from './TimelineCard'
 import { PackagesCard } from './PackagesCard'
@@ -6043,6 +6044,7 @@ export function EnrollModal({
   onUnauthorized: () => void
   allowWindows?: boolean
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [name, setName] = useState(initial?.name ?? '')
@@ -6083,9 +6085,9 @@ export function EnrollModal({
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3>{t('Добавить сервер')}</h3>
+          <h3 id={titleId}>{t('Добавить сервер')}</h3>
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}
           </button>
@@ -6241,6 +6243,7 @@ export function InstallModal({
   mode?: InstallMode // с чего открыть выбор пути (подсказка "агент не достает до панели")
   platform?: AgentPlatform
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [copied, setCopied] = useState('')
   const [selectedPlatform, setSelectedPlatform] = useState<AgentPlatform>(platform ?? enroll.server.last_report?.platform ?? 'linux')
@@ -6325,9 +6328,9 @@ export function InstallModal({
   }
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{title ?? t('Сервер создан')}</h3>
+          <h3 id={titleId}>{title ?? t('Сервер создан')}</h3>
           <span className="ic-name mono">{enroll.server.name}</span>
           <button className="ghost" onClick={close}>
             {t('Закрыть')}
@@ -6746,6 +6749,7 @@ function ServerChartModal({
   metricKey: MetricKey
   onClose: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [hours, setHours] = useState(6)
@@ -6789,12 +6793,12 @@ function ServerChartModal({
 
   return (
     <div className="modal-backdrop chart-full-backdrop">
-      <div role="dialog" aria-modal="true" className="card chart-full">
+      <div role="dialog" aria-labelledby={`${titleId} ${titleId}-m`} aria-modal="true" className="card chart-full">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${server.online ? 'sdot-up' : 'sdot-down'}`} />
-            <h3>{server.name}</h3>
-            <span className="chart-full-metric">{mc.title}</span>
+            <h3 id={titleId}>{server.name}</h3>
+            <span id={`${titleId}-m`} className="chart-full-metric">{mc.title}</span>
           </div>
           <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
             ✕
@@ -6874,11 +6878,12 @@ function ServerDetail({
   groups: string[]
   initialSection?: string | null
   onClose: () => void
-  onChanged: () => void
+  onChanged: () => void | Promise<void>
   onUnauthorized: () => void
   // проблема разбирается в другом разделе панели (Бэкапы, Кубер): закрыть карточку и открыть там
   onOpenSection?: (section: Section, srv?: boolean, sec?: string) => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const { isAdmin, isViewer } = useAuth()
   const canReissue = !isViewer && (isAdmin || (!s.first_report_at && !s.last_seen))
@@ -6919,6 +6924,24 @@ function ServerDetail({
   const [hours, setHours] = useState(6)
   const [zoomKey, setZoomKey] = useState<MetricKey | null>(null)
   const [editing, setEditing] = useState(false)
+  // черновик заметки - здесь, а не в разделе окна настроек: окно спрашивает про него при закрытии
+  const note = useNoteDraft()
+  const closeEdit = () => {
+    setEditing(false)
+    note.set(NO_NOTE_DRAFT)
+  }
+  const putNote = async (text: string) => {
+    try {
+      const saved = await setServerNote(s.id, text)
+      // свою заметку карточка показывает, пока не перечитан список (onChanged - его load)
+      return { note: saved.note, note_by: saved.note_by, note_at: saved.note_at, refreshed: Promise.resolve(onChanged()) }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) onUnauthorized()
+      throw e
+    }
+  }
+  // своя только что сохраненная заметка, пока список ее не перечитал
+  const noteShown = note.shown(s)
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
   const skipUpdatesAtOpen = useRef(false)
@@ -7106,7 +7129,7 @@ function ServerDetail({
       const was = new Set(mutes0.current)
       const keep = new Set(form.alert_mutes)
       const mutes = [...new Set([...(s.alert_mutes ?? []).filter((k) => keep.has(k) || !was.has(k)), ...form.alert_mutes])]
-      await updateServer(s.id, {
+      const fresh = await updateServer(s.id, {
         name: form.name.trim(),
         skip_kervax_updates: form.skip_kervax_updates === skipUpdatesAtOpen.current ? undefined : form.skip_kervax_updates,
         group_name: form.group_name.trim(),
@@ -7150,8 +7173,28 @@ function ServerDetail({
           setSaveErr(e instanceof Error ? t(e.message) : t('Ошибка'))
           return
         }
+      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала.
+      // Черновик - нынешний (могли допечатать, пока шли запросы), сохранение кнопкой заметки -
+      // дожидаемся, а не шлем второй раз
+      await note.settle()
+      const d = note.latest()
+      const act = noteOnSave(d, fresh.note)
+      if (act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: fresh.note || '' }))) {
+        onChanged() // настройки уже сохранены
+        setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
+        return
+      }
+      if (act !== 'none')
+        try {
+          await note.save(d.text.trim(), putNote)
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) return
+          onChanged()
+          setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
+          return
+        }
       onChanged()
-      setEditing(false)
+      closeEdit()
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) return onUnauthorized()
       setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
@@ -7361,13 +7404,13 @@ function ServerDetail({
   return (
     <>
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card detail detail-server">
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card detail detail-server">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={windows ? 'Windows' : s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
             {s.onboard && <span className="type-chip onb-chip">{t('подключается')}</span>}
             {s.is_dev && (
@@ -8073,23 +8116,18 @@ function ServerDetail({
         devHint={!!s.dev_hint}
         note={
           <NoteBar
-            note={s.note}
-            by={s.note_by}
-            at={s.note_at}
+            note={noteShown.note}
+            by={noteShown.note_by}
+            at={noteShown.note_at}
             canEdit={!isViewer}
-            onSave={async (text) => {
-              try {
-                await setServerNote(s.id, text)
-                onChanged()
-              } catch (e) {
-                if (e instanceof ApiError && e.status === 401) onUnauthorized()
-                throw e
-              }
-            }}
+            draft={note.draft}
+            onDraft={note.set}
+            onSave={(text) => note.save(text, putNote)}
           />
         }
+        noteUnsaved={noteUnsaved(note.draft)}
         onSubmit={submitEdit}
-        onCancel={() => setEditing(false)}
+        onCancel={closeEdit}
         onDelete={() => setDeleteIds([s.id])}
       />
     )}

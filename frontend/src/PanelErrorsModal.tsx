@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
   getPanelErrors,
@@ -50,6 +50,7 @@ const PERIODS = [1, 7, 30]
 // как у остальных окон шестеренки: меню слева, один раздел; разделы - по видам записей и
 // разобранное. Отметка "разобрано" ставится сразу, без сохранения.
 export function PanelErrorsModal({ onClose, onUnauthorized, onChanged, onOpenServer }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [sec, setSec] = useState('over')
@@ -180,9 +181,9 @@ export function PanelErrorsModal({ onClose, onUnauthorized, onChanged, onOpenSer
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Ошибки панели')}</h3>
+          <h3 id={titleId}>{t('Ошибки панели')}</h3>
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}
           </button>

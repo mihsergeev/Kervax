@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, getRetentionOverview, putRetention, type RetentionGroup, type RetentionOverview } from './api'
 import { CardNav, type SecDef } from './cardLayout'
 import { useI18n } from './i18n'
@@ -79,6 +79,7 @@ const daysOf = (ov: RetentionOverview): Want => ({
 })
 
 export function RetentionModal({ onClose, onUnauthorized }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const [ov, setOv] = useState<RetentionOverview | null>(null)
   const [want, setWant] = useState<Want>({ srv: 30, chk: 30 })
@@ -253,9 +254,9 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
   const g = sec === 'srv' || sec === 'chk' ? group(sec) : undefined
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Хранение данных')}</h3>
+          <h3 id={titleId}>{t('Хранение данных')}</h3>
           {ov && (
             <span className="muted small">
               {t('База {n}', { n: fmt(ov.db_bytes) })}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
   checkHistory,
@@ -40,6 +40,7 @@ import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
+import { NO_NOTE_DRAFT, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
 import { toastError } from './toast'
 import { CheckParentBar } from './ParentBar'
 import { KnownCheckBar, KnownDialog } from './KnownDialog'
@@ -57,7 +58,7 @@ type Props = {
   groups?: string[]
   initialSec?: string | null // раздел из ссылки алерта: ?check=id&sec=exp
   onClose: () => void
-  onSaved?: () => void
+  onSaved?: () => void | Promise<void>
   onRun?: () => void // ручная проверка закончилась — обновить список
   // вернет текст отказа, если удалить не вышло
   onDelete?: () => Promise<string | null> | void
@@ -189,6 +190,7 @@ function pollCurrent<T>(
 }
 
 export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun, onDelete, onUnauthorized }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const [hours, setHours] = useState(24)
@@ -227,6 +229,12 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
 
   // редактирование прямо в модалке: там же заметка и удаление, как у сервера
   const [editing, setEditing] = useState(false)
+  // черновик заметки - здесь, а не в разделе окна правки: окно спрашивает про него при закрытии
+  const note = useNoteDraft()
+  const closeEdit = () => {
+    setEditing(false)
+    note.set(NO_NOTE_DRAFT)
+  }
   const [retireOpen, setRetireOpen] = useState(false)
   // Esc закрывает окно, но не во время правки: там он стер бы набранное
   useEscape(onClose, !editing && !retireOpen)
@@ -247,21 +255,26 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   }
   // старый монитор сертификата формы не имеет: его заводят и меняют только через API
   const certOnly = check.type === 'cert'
+  const putNote = async (text: string) => {
+    try {
+      const saved = await setCheckNote(check.id, text)
+      // свою заметку карточка показывает, пока не перечитан список (onSaved - его load)
+      return { note: saved.note, note_by: saved.note_by, note_at: saved.note_at, refreshed: Promise.resolve(onSaved?.()) }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) onUnauthorized()
+      throw e
+    }
+  }
+  const noteShown = note.shown(check)
   const noteBar = (
     <NoteBar
-      note={check.note}
-      by={check.note_by}
-      at={check.note_at}
+      note={noteShown.note}
+      by={noteShown.note_by}
+      at={noteShown.note_at}
       canEdit={!isViewer}
-      onSave={async (text) => {
-        try {
-          await setCheckNote(check.id, text)
-          onSaved?.()
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 401) onUnauthorized()
-          throw e
-        }
-      }}
+      draft={note.draft}
+      onDraft={note.set}
+      onSave={(text) => note.save(text, putNote)}
     />
   )
   const removeCheck = async () => {
@@ -276,8 +289,28 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     setSaveErr(null)
     setSaveErrFields([])
     try {
-      await updateCheck(check.id, body)
-      setEditing(false)
+      const fresh = await updateCheck(check.id, body)
+      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала.
+      // Черновик - нынешний (могли допечатать, пока шел запрос), сохранение кнопкой заметки -
+      // дожидаемся, а не шлем второй раз
+      await note.settle()
+      const d = note.latest()
+      const act = noteOnSave(d, fresh.note)
+      if (act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: fresh.note || '' }))) {
+        onSaved?.() // настройки уже сохранены
+        setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
+        return
+      }
+      if (act !== 'none')
+        try {
+          await note.save(d.text.trim(), putNote)
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) return
+          onSaved?.() // настройки уже сохранены
+          setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
+          return
+        }
+      closeEdit()
       onSaved?.()
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) return onUnauthorized()
@@ -673,11 +706,11 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   return (
     <>
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal">
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card detail detail-server hs-modal">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot sdot-${check.last_status}`} />
-            <h3>{check.name}</h3>
+            <h3 id={titleId}>{check.name}</h3>
             <span className="type-chip">
               {{ http: 'HTTP', tcp_port: 'TCP', cert: 'TLS', push: 'PUSH', dns: 'DNS' }[check.type]}
             </span>
@@ -1206,10 +1239,11 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
         <CertEdit
           title={check.name}
           note={noteBar}
+          noteUnsaved={noteUnsaved(note.draft)}
           initialSec={editSec}
           err={saveErr}
           onDelete={onDelete && removeCheck}
-          onClose={() => setEditing(false)}
+          onClose={closeEdit}
         />
       ) : (
         <AddMonitor
@@ -1221,10 +1255,11 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
           error={saveErr}
           errorFields={saveErrFields}
           note={noteBar}
+          noteUnsaved={noteUnsaved(note.draft)}
           initialSec={editSec}
           onDelete={onDelete && removeCheck}
           onSubmit={submitEdit}
-          onCancel={() => setEditing(false)}
+          onCancel={closeEdit}
           onUnauthorized={onUnauthorized}
         />
       )
@@ -1354,6 +1389,7 @@ function CheckChartModal({
   onError: (e: unknown, show: (message: string) => void) => void
   onClose: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [hours, setHours] = useState(initialHours)
@@ -1399,12 +1435,12 @@ function CheckChartModal({
 
   return (
     <div className="modal-backdrop chart-full-backdrop">
-      <div className="card chart-full" role="dialog" aria-modal="true">
+      <div className="card chart-full" role="dialog" aria-labelledby={`${titleId} ${titleId}-m`} aria-modal="true">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot sdot-${check.last_status}`} />
-            <h3>{check.name}</h3>
-            <span className="chart-full-metric">{title}</span>
+            <h3 id={titleId}>{check.name}</h3>
+            <span id={`${titleId}-m`} className="chart-full-metric">{title}</span>
           </div>
           <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
             ✕

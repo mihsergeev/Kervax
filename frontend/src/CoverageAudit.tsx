@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { backupCommand, backupCommandStatus, updateServer, type BackupAudit, type BackupCommand, type DumpStat, type Server, backupAuditMute } from './api'
 import { CommandProgress, nextPhase, type CmdProgressState } from './CommandProgress'
+import { isAbort, useUnmountSignal, waitCommand } from './poll'
 import { dumpFailText, helperText } from './helperText'
 import { useAuth } from './auth'
 import { useI18n } from './i18n'
@@ -30,19 +31,22 @@ async function runAndWait(
   serverId: number,
   body: Parameters<typeof backupCommand>[1],
   onStatus?: (status: string) => void,
+  signal?: AbortSignal,
 ): Promise<BackupCommand> {
   const c = await backupCommand(serverId, body)
-  let last = c
-  onStatus?.(last.status)
+  signal?.throwIfAborted()
+  onStatus?.(c.status)
   // Пробный дамп на крупной базе идёт десятки секунд. Ждём до таймаута самой панели (90 с,
   // после него команда помечается «агент не ответил»), а не обрываем раньше: иначе
   // медленная, но успешная команда выглядела бы незавершённой.
-  for (let i = 0; i < 240 && last.status !== 'done' && last.status !== 'error'; i++) {
-    await new Promise((r) => setTimeout(r, 400))
-    last = await backupCommandStatus(serverId, c.id)
+  // signal - блок ушел с экрана (закрыли карточку или перешли в другой раздел): команда доработает
+  // на агенте, а опрос ее статуса прекращается. onChanged зовется сразу (load страницы через
+  // usePoll, без страницы запроса нет), итог команды придет обычным опросом серверов
+  return waitCommand(c, async () => {
+    const last = await backupCommandStatus(serverId, c.id)
     onStatus?.(last.status)
-  }
-  return last
+    return last
+  }, 240, signal, 400)
 }
 
 // что делает helper на этапе «выполняет» — у каждого движка своя проверка
@@ -94,6 +98,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
   const { isAdmin } = useAuth()
   const [busy, setBusy] = useState(false)
   const [dumpBusy, setDumpBusy] = useState<string | null>(null)
+  const closed = useUnmountSignal()
   // Ход команды дампа — в карточке той базы, которую включают или выключают. Ключ
   // «движок|контейнер»: на ноде бывает несколько postgres, и полоса должна стоять у своей.
   const [op, setOp] = useState<{
@@ -187,6 +192,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
       !window.confirm(t('Выключить дампы {eng}? Локальные файлы дампов будут удалены; история останется в restic.', { eng: engine })))
       return
     const key = `${engine}|${container}`
+    const signal = closed()
     const start = Date.now()
     setDumpBusy(engine); setDumpMsg(null); setCfgFor(null)
     setOp({ key, engine, container, action, msg: null, progress: { phase: 'sent', since: start, phaseSince: start } })
@@ -196,7 +202,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
       const body = action === 'dump_setup'
         ? { action, engine, container, ...opts } as const
         : { action, engine, container } as const
-      const res = await runAndWait(s.id, body, (st) => { if (st === 'running') phase('running') })
+      const res = await runAndWait(s.id, body, (st) => { if (st === 'running') phase('running') }, signal)
       if (res.status === 'error') {
         phase('error', { ok: false, text: dumpFailText(res.result, t) })
       } else if (res.status === 'done') {
@@ -210,9 +216,10 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
         onChanged()
       }
     } catch (e) {
+      if (isAbort(e, signal)) return onChanged()
       phase('error', { ok: false, text: e instanceof Error && e.message ? t(e.message) : t('ошибка') })
     } finally {
-      setDumpBusy(null)
+      if (!signal.aborted) setDumpBusy(null)
     }
   }
   // статус включённого дампа: показываем и у «под вопросом», и у закрытых находок —

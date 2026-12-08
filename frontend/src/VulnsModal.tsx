@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, getFleetVulns, type FleetVulnServer, type FleetVulns, type VulnCve, type VulnFinding } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { useI18n } from './i18n'
@@ -56,6 +56,7 @@ function packages(servers: FleetVulnServer[]): Pkg[] {
 }
 
 export function VulnsModal({ onClose, onUnauthorized, onOpen }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [data, setData] = useState<FleetVulns | null>(null)
@@ -441,9 +442,9 @@ export function VulnsModal({ onClose, onUnauthorized, onOpen }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Уязвимости')}</h3>
+          <h3 id={titleId}>{t('Уязвимости')}</h3>
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}
           </button>

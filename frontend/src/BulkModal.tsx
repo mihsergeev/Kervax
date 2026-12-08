@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { ApiError, bulkUpdateChecks, type CheckBulk } from './api'
 import { badNum } from './checkUtils'
 import { useI18n } from './i18n'
@@ -32,6 +32,7 @@ const FIELDS: { key: keyof CheckBulk; label: string; kind: Kind; def: string }[]
 const parseDays = (s: string) => s.split(/[^0-9]+/).filter(Boolean).map(Number)
 
 export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const [on, setOn] = useState<Record<string, boolean>>({})
   const [val, setVal] = useState<Record<string, string>>(() =>
@@ -77,9 +78,9 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div className="card modal bulk-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal bulk-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3>
+          <h3 id={titleId}>
             {ids
               ? t('Применить к выбранным ({n})', { n: ids.length })
               : t('Применить ко всем мониторам')}

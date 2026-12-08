@@ -221,6 +221,9 @@ const FIELD_LABEL: Record<string, string> = {
   password: 'Пароль',
   alert_after_failures: 'Алерт после N сбоев подряд',
   offline_after_seconds: 'Считать оффлайн после, сек',
+  agent_ip: 'IP сервера',
+  agent_source_ips: 'Дополнительные IP источников агента',
+  relay_port: 'Порт ретранслятора',
   cpu_alert_percent: 'Порог CPU, %',
   mem_alert_percent: 'Порог памяти, %',
   disk_alert_percent: 'Порог диска, %',
@@ -260,8 +263,8 @@ function invalidWhat(e: Invalid): string {
     case 'int_from_float':
       return tr('нужно целое число')
     case 'value_error':
-      // свои проверки бэкенда пишут текст сами
-      return (e.msg ?? '').replace(/^Value error, /, '')
+      // свои проверки бэкенда пишут текст сами, по-русски: английской панели - перевод
+      return errText((e.msg ?? '').replace(/^Value error, /, ''))
   }
   return e.msg ?? ''
 }

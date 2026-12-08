@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
   getAlerts,
@@ -88,6 +88,7 @@ const LEAD: Record<string, string> = {
 const key = (x: unknown) => JSON.stringify(x)
 
 export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryCount, onDeliveryCount }: Props) {
+  const titleId = useId()
   const { t, lang } = useI18n()
   // ошибки отправки ("Webhook: ...", "Telegram: ...") бэкенд пишет по-русски, английская панель переводит по фразам
   const sendErrors = (errors: string[]) => errors.map((e) => (lang === 'en' ? trBackend(e) : e)).join('; ')
@@ -285,9 +286,9 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Алерты')}</h3>
+          <h3 id={titleId}>{t('Алерты')}</h3>
           {state && (
             <span className="al-state muted small">
               <span className={`lk-dot lk-dot-${state.dot}`} />

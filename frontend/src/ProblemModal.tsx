@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { ApiError, getHealth, sendProblemReport } from './api'
 import { recentClientLog, uiPage, uiSection } from './errorLog'
 import { useI18n } from './i18n'
@@ -19,6 +19,7 @@ const SECTION: Record<string, string> = {
 // ошибки за последние минуты (что записал бэкенд и неудачные запросы этой вкладки) прикладываются
 // сами. Скриншот не нужен. Админ видит сообщение в окне "Ошибки панели".
 export function ProblemModal({ onClose, onUnauthorized }: { onClose: () => void; onUnauthorized: () => void }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
@@ -59,9 +60,9 @@ export function ProblemModal({ onClose, onUnauthorized }: { onClose: () => void;
 
   return (
     <div className="modal-backdrop" onClick={close}>
-      <div role="dialog" aria-modal="true" className="card modal pe-problem" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal pe-problem" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Сообщить о проблеме')}</h3>
+          <h3 id={titleId}>{t('Сообщить о проблеме')}</h3>
           <button className="ghost" onClick={close}>
             {t('Закрыть')}
           </button>

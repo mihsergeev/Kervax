@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { ApiError } from './api'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
@@ -32,6 +32,7 @@ export function FixedDialog({
   onKnown?: () => void
   onClose: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
@@ -60,8 +61,8 @@ export function FixedDialog({
   }
   return (
     <div className="modal-backdrop">
-      <div className="card known-dialog" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-        <h3>✅ {t('Починили')}</h3>
+      <div className="card known-dialog" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <h3 id={titleId}>✅ {t('Починили')}</h3>
         <div className="muted small">{title}</div>
         <textarea
           rows={2}

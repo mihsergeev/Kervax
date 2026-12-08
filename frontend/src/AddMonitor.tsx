@@ -67,6 +67,7 @@ type Props = {
   onUnauthorized: () => void
   // только в правке: заметка (сохраняется сама, отдельно от формы), удаление и раздел, с которого открыть
   note?: ReactNode
+  noteUnsaved?: boolean // в заметке недописанный текст: закрытие окна спрашивает и про него
   onDelete?: () => void
   initialSec?: string
 }
@@ -193,6 +194,7 @@ export function AddMonitor({
   onOpenCheck,
   onUnauthorized,
   note,
+  noteUnsaved,
   onDelete,
   initialSec,
 }: Props) {
@@ -1544,6 +1546,7 @@ export function AddMonitor({
         sec={at}
         side={side}
         dirty={dirty}
+        noteUnsaved={noteUnsaved}
         busy={busy}
         err={error}
         canSave={canAdd}
