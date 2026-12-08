@@ -345,3 +345,31 @@ func TestKubeCredLongPlainValueKept(t *testing.T) {
 		t.Fatalf("cred %s", b)
 	}
 }
+
+// sshpass не первым словом (sudo, timeout, env, bash -c) и пароль в кавычках
+func TestScrubSshpassAnywhereAndQuoted(t *testing.T) {
+	for in, want := range map[string]string{
+		"sudo sshpass -pfakepw ssh -p2221 host":              "sudo sshpass -p*** ssh -p2221 host",
+		"timeout 30 sshpass -p fakepw ssh -p 2221 host":      "timeout 30 sshpass -p *** ssh -p 2221 host",
+		"env A=1 /usr/bin/sshpass -pfakepw scp -P 2221 a b":  "env A=1 /usr/bin/sshpass -p*** scp -P 2221 a b",
+		"bash -c sshpass -pfakepw ssh host":                  "bash -c sshpass -p*** ssh host",
+		"sh -c true;sshpass -pfakepw ssh host":               "sh -c true;sshpass -p*** ssh host",
+		"bash -c sshpass -p 'fake pw' ssh -p2221 host":       "bash -c sshpass -p *** *** ssh -p2221 host",
+		"bash -c sshpass -p'fake pw x' ssh host":             "bash -c sshpass -p*** *** *** ssh host",
+		"bash -c sshpass -f /etc/pw rsync -pav src host:dst": "bash -c sshpass -f /etc/pw rsync -pav src host:dst",
+	} {
+		if got := scrubCmdline(in); got != want {
+			t.Errorf("cmdline %q -> %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{
+		`COMMAND=/usr/bin/sshpass -p 'fake pw' ssh host`:          `COMMAND=/usr/bin/sshpass -p *** ssh host`,
+		`COMMAND=/usr/bin/sshpass -p "fakepw" ssh host`:           `COMMAND=/usr/bin/sshpass -p *** ssh host`,
+		`COMMAND=/usr/bin/sshpass -p'fakepw' ssh -p2221 host`:     `COMMAND=/usr/bin/sshpass -p*** ssh -p2221 host`,
+		`COMMAND=/usr/bin/sshpass -P 'Pass word:' -p "fake pw" x`: `COMMAND=/usr/bin/sshpass -P 'Pass word:' -p *** x`,
+	} {
+		if got := scrubLog(in); got != want {
+			t.Errorf("log %q -> %q, want %q", in, got, want)
+		}
+	}
+}

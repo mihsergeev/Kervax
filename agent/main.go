@@ -7713,12 +7713,12 @@ var (
 
 // Пароли в аргументах внутри строки журнала (sudo пишет COMMAND=... целиком). У sshpass -p ПАРОЛЬ
 // и -pПАРОЛЬ - только среди опций самого sshpass (getopt "+f:d:p:P:heVv"), до команды, которую он
-// запускает: у ssh -p2221 - это порт
+// запускает: у ssh -p2221 - это порт. Значение в кавычках ('a b', "x") маскируется целиком
 var (
 	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--(?:password|passwd|pass|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)[^\s"']+`)
 	logSecretShort = regexp.MustCompile(`(\bredis-cli\b[^\n]*?\s-a\s+)[^\s"']+`)
 	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader)\b[^\n]*?\s-p)[^\s"']+`)
-	logSshpass     = regexp.MustCompile(`(\bsshpass(?:\s+-[hVve]*[fdP]\s*[^\s"']+|\s+-[hVve]+)*\s+-[hVve]*p\s*)[^\s"']+`)
+	logSshpass     = regexp.MustCompile(`(\bsshpass(?:\s+-[hVve]*[fdP]\s*(?:'[^']*'|"[^"]*"|[^\s"']+)|\s+-[hVve]+)*\s+-[hVve]*p\s*)(?:'[^']*'|"[^"]*"|[^\s"']+)`)
 )
 
 // scrubLog - журнал системы без секретов. Тот же scrubSecrets, кроме правила длинных токенов:
@@ -7741,15 +7741,26 @@ func scrubCmdline(cl string) string {
 		prog = filepath.Base(words[0])
 	}
 	maskNext := false
-	// опции sshpass - до первого слова без '-': дальше идет его команда (ssh -p2221 - это порт)
-	sshOpts, sshArg := prog == "sshpass", false
+	// пароль в кавычках из нескольких слов (bash -c "sshpass -p 'a b' ..."): маскируем до закрывающей
+	var quote byte
+	// sshpass в любом месте строки (sudo sshpass, timeout 30 sshpass, env A=1 sshpass, bash -c
+	// 'sshpass ...'): его опции - до первого слова без '-', дальше его команда (ssh -p2221 - это порт)
+	sshOpts, sshArg := false, false
 	for i, w := range words {
+		if quote != 0 {
+			words[i] = "***"
+			if strings.IndexByte(w, quote) >= 0 {
+				quote = 0
+			}
+			continue
+		}
 		if maskNext && w != "" {
 			words[i] = "***"
 			maskNext = false
+			quote = openQuote(w)
 			continue
 		}
-		if sshOpts && i > 0 && w != "" {
+		if sshOpts && w != "" {
 			if sshArg { // аргумент -f/-d/-P
 				sshArg = false
 				continue
@@ -7759,12 +7770,19 @@ func scrubCmdline(cl string) string {
 				continue
 			}
 			if len(w) > 1 && w[0] == '-' {
-				var next, pass bool
-				words[i], next, pass = sshpassOpt(w)
+				out, next, pass := sshpassOpt(w)
+				if out != w { // пароль слитно: -pПАРОЛЬ, -p'начало пароля
+					quote = openQuote(w[len(out)-len("***"):])
+				}
+				words[i] = out
 				maskNext, sshArg = next && pass, next && !pass
 				continue
 			}
 			sshOpts = false
+		}
+		if !sshOpts && filepath.Base(w[strings.LastIndexAny(w, ";&|('\"")+1:]) == "sshpass" {
+			sshOpts, sshArg = true, false
+			continue
 		}
 		lw := strings.ToLower(w)
 		switch {
@@ -7777,6 +7795,14 @@ func scrubCmdline(cl string) string {
 		}
 	}
 	return scrubSecrets(strings.Join(words, " "))
+}
+
+// openQuote - значение начинается кавычкой и в этом слове не закрыто: вернуть кавычку
+func openQuote(v string) byte {
+	if v == "" || (v[0] != '\'' && v[0] != '"') || (len(v) > 1 && strings.IndexByte(v[1:], v[0]) >= 0) {
+		return 0
+	}
+	return v[0]
 }
 
 // sshpassOpt - слово опций sshpass как его разбирает getopt "+f:d:p:P:heVv": флаги можно
