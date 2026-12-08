@@ -36,12 +36,13 @@ export function NoteBar({
   // ушло бы мимо запроса и пропало с закрытием правки
   const locked = busy || draft.saving
 
+  // после успеха правку закрывает сам черновик карточки (noteDraft.ts), и только если за время
+  // запроса его не сменили: окно могли закрыть и открыть правку заново
   const save = async (value: string) => {
     setBusy(true)
     setErr('')
     try {
       await onSave(value.trim())
-      stop()
     } catch (e) {
       setErr(String((e as Error).message || e))
     } finally {

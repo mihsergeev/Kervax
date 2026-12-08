@@ -6932,13 +6932,16 @@ function ServerDetail({
   }
   const putNote = async (text: string) => {
     try {
-      await setServerNote(s.id, text)
+      const saved = await setServerNote(s.id, text)
       onChanged()
+      return saved
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
       throw e
     }
   }
+  // своя только что сохраненная заметка, пока список ее не перечитал
+  const noteShown = note.shown(s)
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
   const skipUpdatesAtOpen = useRef(false)
@@ -8113,9 +8116,9 @@ function ServerDetail({
         devHint={!!s.dev_hint}
         note={
           <NoteBar
-            note={s.note}
-            by={s.note_by}
-            at={s.note_at}
+            note={noteShown.note}
+            by={noteShown.note_by}
+            at={noteShown.note_at}
             canEdit={!isViewer}
             draft={note.draft}
             onDraft={note.set}

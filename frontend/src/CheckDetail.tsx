@@ -257,18 +257,20 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   const certOnly = check.type === 'cert'
   const putNote = async (text: string) => {
     try {
-      await setCheckNote(check.id, text)
+      const saved = await setCheckNote(check.id, text)
       onSaved?.()
+      return saved
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
       throw e
     }
   }
+  const noteShown = note.shown(check)
   const noteBar = (
     <NoteBar
-      note={check.note}
-      by={check.note_by}
-      at={check.note_at}
+      note={noteShown.note}
+      by={noteShown.note_by}
+      at={noteShown.note_at}
       canEdit={!isViewer}
       draft={note.draft}
       onDraft={note.set}

@@ -116,7 +116,7 @@ def test_note_draft_holds_escape():
 def test_note_draft_is_asked_on_any_close(result):
     n = result["note"]
     assert n == {"closed": False, "same": False, "changed": True, "emptyNew": False, "typedNew": True,
-                 "cleared": True, "opened": False}
+                 "cleared": True, "opened": False, "saving": False}
     # черновик живет в карточке: раздел "Заметка" окна правки при переходе в другой раздел пропадает
     bar = components("NoteBar.tsx")["NoteBar"]
     assert "const [draft" not in bar and "const [editing" not in bar
@@ -162,6 +162,34 @@ def test_note_saved_with_settings_once_and_fresh(result):
         assert "act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте" in save
         assert "await note.save(d.text.trim(), putNote)" in save
         assert "noteDraft.text" not in body
+
+
+def test_own_saved_note_is_not_someone_elses(result):
+    # заметку сохранили кнопкой, а список еще не перечитан (обзор большого парка - десятки секунд):
+    # карточка показывает и открывает на правку свою сохраненную заметку, и "Сохранить" окна не
+    # спрашивает "изменили в другом месте" про свою же заметку
+    assert result["shown"] == {"none": "old", "stale": "mine", "same": "mine", "newer": "colleague",
+                               "noTime": "mine", "noTimeSame": "x"}
+    assert result["ownSave"] == {"shown": "Mine 1", "onSave": "send"}
+    check = components("CheckDetail.tsx")["CheckDetail"]
+    server = components("ServersPage.tsx")["ServerDetail"]
+    assert "const saved = await setCheckNote(check.id, text)" in check and "return saved" in check
+    assert "const saved = await setServerNote(s.id, text)" in server and "return saved" in server
+    assert "const noteShown = note.shown(check)" in check and "note={noteShown.note}" in check
+    assert "const noteShown = note.shown(s)" in server and "note={noteShown.note}" in server
+    assert "note={check.note}" not in check and "note={s.note}" not in server
+
+
+def test_old_note_save_keeps_new_draft(result):
+    # окно закрыли, пока шло сохранение заметки (вопроса нет: текст уже ушел), и открыли правку
+    # снова: конец старого запроса не стирает новый черновик
+    assert result["reopened"] == {"editing": True, "text": "New draft", "base": "Old flight", "otherBase": "Colleague"}
+    save = components("noteDraft.ts")["noteDraftStore"]
+    assert "if (cur === mine) set(NO_NOTE_DRAFT)" in save
+    assert "if (cur === mine) set({ ...mine, saving: false })" in save
+    # сбрасывает черновик только хранилище, NoteBar после своего сохранения его не трогает
+    bar = components("NoteBar.tsx")["NoteBar"]
+    assert "await onSave(value.trim())\n    } catch" in bar
 
 
 def test_backup_mode_switch_keeps_own_paths():

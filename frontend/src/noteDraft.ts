@@ -12,8 +12,9 @@ export const openNoteDraft = (note?: string): NoteDraft => {
   const text = (note || '').trim()
   return { editing: true, text, base: text, saving: false }
 }
-// есть что терять: правка открыта и текст отличается от исходного
-export const noteUnsaved = (d: NoteDraft): boolean => d.editing && d.text.trim() !== d.base.trim()
+// есть что терять: правка открыта и текст отличается от исходного. Пока текст сохраняется, терять
+// нечего: он уже ушел на сервер, закрытие окна не спрашивает
+export const noteUnsaved = (d: NoteDraft): boolean => d.editing && !d.saving && d.text.trim() !== d.base.trim()
 
 // "Сохранить" окна правки записал настройки, что делать с черновиком заметки:
 // none - нечего сохранять, send - отправить, stale - заметку за это время изменили в другом месте
@@ -25,34 +26,57 @@ export function noteOnSave(d: NoteDraft, saved?: string): 'none' | 'send' | 'sta
   return now === d.base.trim() ? 'send' : 'stale'
 }
 
+// заметка, как ее отдает панель: в объекте сервера или монитора и в ответе на ее сохранение
+export type SavedNote = { note?: string; note_by?: string; note_at?: string | null }
+
+// Что показать в карточке: свою только что сохраненную заметку, пока опрос списка не принес ее же
+// или более новую (обзор большого парка перечитывается десятки секунд). Иначе карточка показывала бы
+// старый текст, правка открывалась бы с ним, и "Сохранить" окна принимал свою же заметку за чужую
+export function shownNote(listed: SavedNote, saved: SavedNote | null): SavedNote {
+  if (!saved) return listed
+  const a = Date.parse(listed.note_at || '')
+  const b = Date.parse(saved.note_at || '')
+  const fresh = Number.isFinite(a) && Number.isFinite(b) ? a >= b : (listed.note || '').trim() === (saved.note || '').trim()
+  return fresh ? listed : saved
+}
+
 export type NoteDraftStore = {
   set: (d: NoteDraft) => void
   // черновик сейчас, а не на момент отрисовки: сохранение настроек читает его после своего запроса
   latest: () => NoteDraft
   // одно сохранение заметки за раз, и кнопкой NoteBar, и вместе с настройками: пока идет, поле
-  // только для чтения (saving), после успеха правка закрыта, после ошибки черновик остается
-  save: (text: string, put: (text: string) => Promise<unknown>) => Promise<void>
+  // только для чтения (saving), после успеха правка закрыта, после ошибки черновик остается.
+  // put возвращает сохраненную заметку (ответ панели)
+  save: (text: string, put: (text: string) => Promise<SavedNote | void>) => Promise<void>
   // дождаться сохранения, которое уже идет (ошибку покажет тот, кто его начал)
   settle: () => Promise<void>
 }
 
-export function noteDraftStore(apply: (d: NoteDraft) => void): NoteDraftStore {
+export function noteDraftStore(apply: (d: NoteDraft) => void, onSaved: (n: SavedNote) => void = () => {}): NoteDraftStore {
   let cur = NO_NOTE_DRAFT
   let flight: Promise<void> | null = null
   const set = (d: NoteDraft) => {
     cur = d
     apply(d)
   }
-  const save = (text: string, put: (text: string) => Promise<unknown>) => {
+  const save = (text: string, put: (text: string) => Promise<SavedNote | void>) => {
     const run = async () => {
-      set({ ...cur, saving: true })
+      const mine = { ...cur, saving: true }
+      set(mine)
+      let res: SavedNote | void
       try {
-        await put(text)
+        res = await put(text)
       } catch (e) {
-        set({ ...cur, saving: false })
+        if (cur === mine) set({ ...mine, saving: false })
         throw e
       }
-      set(NO_NOTE_DRAFT)
+      const saved: SavedNote = res && typeof res === 'object' ? { note: res.note ?? text, note_by: res.note_by, note_at: res.note_at } : { note: text }
+      onSaved(saved)
+      // черновик сбрасываем, только если он все тот же: окно могли закрыть, пока шел запрос, и
+      // открыть правку заново - новый текст не пропадает. Открыли ее с того же текста, что и
+      // сохраняемый черновик: исходным для нее теперь стала сохраненная заметка, а не чужая правка
+      if (cur === mine) set(NO_NOTE_DRAFT)
+      else if (cur.editing && !cur.saving && cur.base.trim() === mine.base.trim()) set({ ...cur, base: (saved.note || '').trim() })
     }
     const p = run()
     flight = p
@@ -67,8 +91,9 @@ export function noteDraftStore(apply: (d: NoteDraft) => void): NoteDraftStore {
   return { set, latest: () => cur, save, settle }
 }
 
-export function useNoteDraft(): NoteDraftStore & { draft: NoteDraft } {
+export function useNoteDraft(): NoteDraftStore & { draft: NoteDraft; shown: (listed: SavedNote) => SavedNote } {
   const [draft, setDraft] = useState<NoteDraft>(NO_NOTE_DRAFT)
-  const [store] = useState(() => noteDraftStore(setDraft))
-  return { draft, ...store }
+  const [saved, setSaved] = useState<SavedNote | null>(null)
+  const [store] = useState(() => noteDraftStore(setDraft, setSaved))
+  return { draft, ...store, shown: (listed) => shownNote(listed, saved) }
 }

@@ -2,7 +2,9 @@
 // a section switch keeps the draft, Save takes the draft along. The draft is compared with the text
 // at edit start, so a note changed elsewhere is neither a false "unsaved" question nor silently
 // overwritten; a note save already in flight is not sent twice; text typed while the settings are
-// being saved is the text sent. Run against the local Vite dev server with PW_CHROME set to a Chrome
+// being saved is the text sent. A note just saved from the card is shown and edited as saved before
+// the list catches up, and is not taken for someone else's change; a finished old note save does not
+// wipe a draft opened after the window was closed. Run against the local Vite dev server with PW_CHROME set to a Chrome
 // executable. All API responses are synthetic.
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
@@ -40,7 +42,7 @@ const host = () => ({
 const wait = (ms) => new Promise((ok) => setTimeout(ok, ms))
 
 async function open(kind, opt = {}) {
-  const st = { accept: false, asked: [], notes: [], saves: [], errors: [], noteDelay: opt.noteDelay || 0, saveDelay: opt.saveDelay || 0 }
+  const st = { accept: false, asked: [], notes: [], saves: [], errors: [], noteDelay: opt.noteDelay || 0, saveDelay: opt.saveDelay || 0, listDelay: 0 }
   const check = monitor()
   const server = host()
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } })
@@ -60,6 +62,8 @@ async function open(kind, opt = {}) {
     if (method === 'PUT' && (pathname === '/api/checks/1/note' || pathname === '/api/servers/42/note')) {
       const { text } = req.postDataJSON()
       st.notes.push(text)
+      // the list (overview of a big fleet) catches up with the saved note slowly
+      if (opt.listSlowAfterPut) st.listDelay = opt.listSlowAfterPut
       if (st.noteDelay) await wait(st.noteDelay)
       const obj = pathname.startsWith('/api/checks') ? check : server
       Object.assign(obj, { note: text, note_by: 'fixture', note_at: new Date().toISOString() })
@@ -79,6 +83,7 @@ async function open(kind, opt = {}) {
       Object.assign(check, { name: body.name ?? check.name })
       return route.fulfill({ json: check })
     }
+    if (method === 'GET' && st.listDelay && (pathname === '/api/servers' || pathname === '/api/checks/overview')) await wait(st.listDelay)
     if (method !== 'GET') return route.fulfill({ status: 405, json: { detail: `unexpected ${method} ${pathname}` } })
     const d = {
       '/api/auth/me': { id: 1, username: 'fixture', role: 'admin' },
@@ -120,6 +125,7 @@ async function dirty(kind, o) {
   }
 }
 const footSave = (o) => o.edit.locator('.al-foot').getByRole('button', { name: 'Сохранить', exact: true })
+const barSave = (o) => o.edit.locator('.note-bar-actions').getByRole('button', { name: 'Сохранить', exact: true })
 
 for (const kind of ['check', 'server']) {
   await step(`${kind}: unchanged note, Close does not ask`, async () => {
@@ -235,6 +241,48 @@ for (const kind of ['check', 'server']) {
     await o.edit.waitFor({ state: 'detached', timeout: 10000 })
     assert.deepEqual(o.st.notes, ['Typed note'])
     assert.deepEqual(o.st.asked, [])
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
+  })
+
+  await step(`${kind}: own note saved, list slow: shown and edited as saved, Save does not call it changed elsewhere`, async () => {
+    const o = await open(kind, { listSlowAfterPut: 4000 })
+    await o.draft.fill('Mine 1')
+    await barSave(o).click()
+    await o.edit.locator('.note-bar-edit').waitFor({ state: 'detached' })
+    assert.equal(await o.edit.locator('.note-bar-text').innerText(), 'Mine 1')
+    await o.edit.getByTitle('Изменить заметку', { exact: true }).click()
+    assert.equal(await o.draft.inputValue(), 'Mine 1')
+    await o.draft.fill('Mine 2')
+    await dirty(kind, o)
+    await footSave(o).click()
+    await o.edit.waitFor({ state: 'detached', timeout: 10000 })
+    assert.deepEqual(o.st.asked, [], 'own note taken for a change made elsewhere')
+    assert.deepEqual(o.st.notes, ['Mine 1', 'Mine 2'])
+    assert.deepEqual(o.st.errors, [])
+    await o.page.close()
+  })
+
+  await step(`${kind}: window closed during a note save, edit reopened: the old save does not wipe the new draft`, async () => {
+    const o = await open(kind, { noteDelay: 2500 })
+    await o.draft.fill('Old flight')
+    await barSave(o).click()
+    // the text is already on its way: closing does not ask
+    await o.edit.locator('.al-head').getByRole('button', { name: 'Закрыть', exact: true }).click()
+    await o.edit.waitFor({ state: 'detached' })
+    assert.deepEqual(o.st.asked, [])
+    await o.card.getByTitle('Изменить', { exact: true }).first().click()
+    await o.nav(o.noteSec)
+    await o.edit.getByTitle('Изменить заметку', { exact: true }).click()
+    await o.draft.fill('New draft')
+    await o.page.waitForTimeout(3500)
+    assert.deepEqual(o.st.notes, ['Old flight'])
+    assert.equal(await o.draft.count(), 1, 'the finished old save wiped the new draft')
+    assert.equal(await o.draft.inputValue(), 'New draft')
+    // the new draft is still unsaved: Close asks
+    await o.edit.locator('.al-head').getByRole('button', { name: 'Закрыть', exact: true }).click()
+    await o.page.waitForTimeout(200)
+    assert.equal(o.st.asked.length, 1)
     assert.deepEqual(o.st.errors, [])
     await o.page.close()
   })
