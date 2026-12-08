@@ -24,7 +24,8 @@
 # webserver-setup's map says that field is last. In the standard combined format the last quoted
 # field is User-Agent, which a remote scanner controls and could use to ban somebody else's IP.
 # 0.3: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
-# every run and spool request stopped at flock. It is root's own now, 0600.
+# every run and spool request stopped at flock. It is root's own now, 0600; the umask of the
+# run stays as it was.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
@@ -532,7 +533,7 @@ process_spool() {
 }
 
 # root's own lock, 0600: a lock file others can open is a lock they can hold, and every run stops
-umask 077; exec 9>"$LOCK"; umask 022; chmod 0600 "$LOCK"
+um=$(umask); umask 077; exec 9>"$LOCK"; umask "$um"; chmod 0600 "$LOCK"
 case "${1:-run}" in
   run) flock -n 9 || exit 0; run ;;
   process-spool) flock -w 60 9 || exit 0; process_spool ;;

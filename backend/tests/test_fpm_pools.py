@@ -412,7 +412,7 @@ class _Node:
             os.chmod(stubs / n, 0o755)
         body = BODY.replace("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                             'export PATH="$KVX_STUBS:/usr/bin:/bin"')
-        lock = ("umask 077; exec 9>/run/kervax-fpm.lock; umask 022; chmod 0600 /run/kervax-fpm.lock\n"
+        lock = ('um=$(umask); umask 077; exec 9>/run/kervax-fpm.lock; umask "$um"; chmod 0600 /run/kervax-fpm.lock\n'
                 "flock -n 9 || exit 0\n")
         assert lock in body
         body = body.replace(lock, "")

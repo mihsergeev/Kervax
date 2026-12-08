@@ -45,7 +45,8 @@ fi
 # 0.2: keep repository files regardless of deletions at the source; accept only complete pulls
 # 0.3: weekly sandboxed restore from the destination, with an optional local recovery password
 # 0.6: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
-#      every pull, verify and spool request stopped at flock. It is root's own now, 0600.
+#      every pull, verify and spool request stopped at flock. It is root's own now, 0600; the
+#      umask of the run stays as it was.
 KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Only where the panel made this server a mirror (Backups -> Mirror servers). Being a mirror is a
 # decision of a person, not a property of the node: the playbook and the installer ask the panel.
@@ -360,7 +361,7 @@ hostkey_ok() {
 }
 # fd 9 on the lock, root's own (0600): a lock file others can open is a lock they can hold, and
 # every pull stops at flock. exec in a function opens it for the whole helper
-lock_fd() { umask 077; exec 9> "$LOCK"; umask 022; chmod 0600 "$LOCK"; }
+lock_fd() { local um; um=$(umask); umask 077; exec 9> "$LOCK"; umask "$um"; chmod 0600 "$LOCK"; }
 num() { [[ "${1:-}" =~ ^[0-9]+$ ]] && printf '%s' "$1" || printf 0; }
 json_escape() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # a key=value file: the value of a key (empty when missing)

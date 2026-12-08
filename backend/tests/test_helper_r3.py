@@ -60,16 +60,19 @@ def test_lock_file_of_fpm_autoban_and_mirror_is_root_only(tmp_path, name, lock):
     line = lines[0].strip()
     if line.startswith("lock_fd() {"):               # mirror: функция, ее зовут все команды
         line = line[len("lock_fd() {"):].rstrip("}").strip().rstrip(";")
+        assert line.startswith("local um; ")
+        line = line[len("local um; "):]
         assert body.count("\n  lock_fd\n") == 5 and "exec 9> \"$LOCK\"" not in body.replace(lines[0], "")
-    assert line in (f"umask 077; exec 9>{lock}; umask 022; chmod 0600 {lock}",
-                    f"umask 077; exec 9> {lock}; umask 022; chmod 0600 {lock}"), line
-    # и по-настоящему: файл после этой строки 0600, даже если был 0644, umask прежний
+    assert line in (f'um=$(umask); umask 077; exec 9>{lock}; umask "$um"; chmod 0600 {lock}',
+                    f'um=$(umask); umask 077; exec 9> {lock}; umask "$um"; chmod 0600 {lock}'), line
+    # и по-настоящему: файл после этой строки 0600, даже если был 0644; umask прогона прежний
+    # (ревью: после lock ставился жесткий 022 вместо того, что был)
     lf = tmp_path / "x.lock"
     lf.write_text("")
     lf.chmod(0o644)
-    r = _bash(f'LOCK="{lf}"\numask 022\n' + line.replace("/run/kervax-fpm.lock", str(lf))
+    r = _bash(f'LOCK="{lf}"\numask 027\n' + line.replace("/run/kervax-fpm.lock", str(lf))
               + f'\nstat -c %a "{lf}"; umask; [ -e /proc/self/fd/9 ] || [ -e /dev/fd/9 ] && echo fd9\n')
-    assert r.stdout.split() == ["600", "0022", "fd9"], r.stdout + r.stderr
+    assert r.stdout.split() == ["600", "0027", "fd9"], r.stdout + r.stderr
 
 
 def test_mirror_setup_takes_its_lock_root_only_and_keeps_its_umask(tmp_path):
