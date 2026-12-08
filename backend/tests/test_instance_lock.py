@@ -82,3 +82,29 @@ async def test_memory_database_needs_no_lock():
         assert not instance_lock.InstanceLock(factory).needed
     finally:
         await engine.dispose()
+
+
+async def test_stop_while_waiting_releases_the_lock_resources(tmp_path, monkeypatch):
+    # остановка, пока ждали блокировку: release все равно вызывается (соединение NullPool, дескриптор файла)
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'stop.db').as_posix()}"
+    (holder_engine, holder_factory), (engine, factory) = create_engine_and_factory(url), create_engine_and_factory(url)
+    monkeypatch.setattr(instance_lock, "RETRY_S", 0.05)
+    released = []
+    real_release = instance_lock.InstanceLock.release
+
+    async def release(self):
+        released.append(self._fd is not None)  # noqa: SLF001
+        await real_release(self)
+
+    monkeypatch.setattr(instance_lock.InstanceLock, "release", release)
+    holder = instance_lock.InstanceLock(holder_factory)
+    try:
+        assert await holder.acquire()
+        stop = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.3, stop.set)
+        await asyncio.wait_for(collector.collector_loop(factory, Settings(scheduler_tick=30), stop), 10)
+        assert released == [True]  # дескриптор ждавшего закрыт в release
+    finally:
+        await holder.release()
+        await holder_engine.dispose()
+        await engine.dispose()

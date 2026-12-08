@@ -124,9 +124,9 @@ class InstanceLock:
             log.info("планировщик остановлен по сигналу, не дождавшись блокировки экземпляра")
             return False
 
-    async def keep(self, stop: asyncio.Event | None = None) -> bool:
-        """Перед тиком: блокировка все еще наша. Соединение с ней оборвалось (рестарт базы) - блокировка
-        ушла вместе с сессией, ее мог взять другой экземпляр: ждем снова (acquire). False - остановка."""
+    async def held(self) -> bool:
+        """Блокировка все еще наша. Соединение с ней оборвалось (рестарт базы, сессию закрыли) - она ушла
+        вместе с сессией, ее мог взять другой экземпляр: False, соединение закрыто, ждать снова - acquire."""
         if not self.needed or self._kind != "postgresql":
             return True
         try:
@@ -134,10 +134,10 @@ class InstanceLock:
                 await self._conn.scalar(text("SELECT 1"))
                 return True
         except Exception as exc:  # noqa: BLE001
-            log.error("соединение с блокировкой экземпляра планировщика оборвалось (%s): жду блокировку снова",
-                      type(exc).__name__)
+            log.error("соединение с блокировкой экземпляра планировщика оборвалось (%s): останавливаю работу и "
+                      "жду блокировку снова", type(exc).__name__)
         await self._drop()
-        return await self.acquire(stop)
+        return False
 
     async def release(self) -> None:
         try:

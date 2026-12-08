@@ -11082,12 +11082,14 @@ async def collector_loop(
         log.info("планировщик мониторов выключен (scheduler_tick=0)")
         return
     # Один планировщик на базу (app/instance_lock.py): второй экземпляр ждет здесь, ничего не запуская -
-    # ни стадий, ни бота, ни пульса, - а не шлет те же алерты и сводки вторым
+    # ни стадий, ни бота, ни пульса, - а не шлет те же алерты и сводки вторым. Потерял блокировку (рестарт
+    # базы, сессию закрыли) - ее мог взять другой: работа останавливается целиком, с ботом, пульсом и
+    # фоновыми задачами, и экземпляр снова ждет ее здесь
     guard = instance_lock.InstanceLock(session_factory)
-    if not await guard.acquire(stop):
-        return
     try:
-        await _collector_loop(session_factory, settings, stop, guard)
+        while await guard.acquire(stop):
+            if not await _collector_loop(session_factory, settings, stop, guard):
+                return
     finally:
         await guard.release()
 
@@ -11095,7 +11097,8 @@ async def collector_loop(
 async def _collector_loop(
     session_factory: async_sessionmaker[AsyncSession], settings: Settings,
     stop: asyncio.Event | None, guard: "instance_lock.InstanceLock",
-) -> None:
+) -> bool:
+    """Работа под блокировкой экземпляра. True - блокировку потеряли (ждать ее снова), иначе остановка."""
     # «Пульс» для хостового watchdog — ОТДЕЛЬНОЙ задачей на фиксированной каденции
     # (60с), а НЕ в конце тика. Иначе длинный тик (много мониторов, медленные/
     # падающие проверки) или рестарт контейнера ложно «морили» пульс, и сторож
@@ -11125,9 +11128,20 @@ async def _collector_loop(
     err_handler = heartbeat.SchedulerErrors(session_factory)
     logging.getLogger("kervax").addHandler(err_handler)
     in_scheduler = heartbeat.IN_SCHEDULER.set(True)
+    lost = False
+
+    async def halted() -> bool:
+        """Дальше не идем: остановка или потеря блокировки экземпляра. Блокировка проверяется перед каждой
+        стадией: потерявший ее доделывает только идущую стадию, а не весь тик рядом с новым владельцем"""
+        nonlocal lost
+        if stop is not None and stop.is_set():
+            return True
+        if not lost and not await guard.held():
+            lost = True
+        return lost
 
     async def stage(name: str, coro) -> None:
-        if stop is not None and stop.is_set():
+        if await halted():
             # SIGTERM (выкладка): выходим после текущей стадии, а не всего тика - docker ждет
             # stop_grace_period, тик идет минуты. Стадии независимы, каждая пишет свое состояние
             # сама: пропущенная просто отработает после старта, как будто тик кончился здесь
@@ -11143,15 +11157,15 @@ async def _collector_loop(
 
     try:
         while True:
-            if not await guard.keep(stop):
-                return  # блокировку экземпляра потеряли и остановились, пока ждали ее снова
+            if await halted():
+                return lost
             heartbeat.tick_started()
             # Привязка локальных мониторов к нодам — ДО проверок, а не после: иначе
             # свежая галочка «проверять локально» встречает первый же цикл без ноды,
             # и монитор минуту горит «проверять некому» с открытым инцидентом.
             await stage("привязка локальных проверок", rebind_local_probes(session_factory))
             try:
-                if stop is None or not stop.is_set():  # остановка: как stage(), дальше не идем
+                if not await halted():  # остановка или потеря блокировки: как stage(), дальше не идем
                     n = await run_due_checks(session_factory, settings)
                     if n:
                         log.info("исполнено мониторов: %d", n)
@@ -11234,7 +11248,9 @@ async def _collector_loop(
                 # SIGTERM (выкладка): идущая стадия доделана и записала состояние, выходим. Убитый между
                 # отправкой алерта и записью состояния процесс слал после старта тот же алерт
                 log.info("планировщик остановлен по сигналу после тика")
-                return
+                return False
+            if lost:
+                return True  # бот, пульс и фоновые задачи останавливаются в finally, ждем блокировку снова
             pause = await _next_tick_in(session_factory, settings)
             if stop is None:
                 await asyncio.sleep(pause)
@@ -11245,7 +11261,7 @@ async def _collector_loop(
                     pass
                 if stop.is_set():
                     log.info("планировщик остановлен по сигналу")
-                    return
+                    return False
     finally:
         hb_task.cancel()
         tg_task.cancel()
