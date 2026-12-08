@@ -76,7 +76,7 @@ from app import dump_reason
 from app import fleet_rollout
 from app import oom as oom_mod
 from app import software as software_mod
-from app.collector import BACKUP_DEPLOY_TIMEOUT, CONTAINER_COMMAND_TIMEOUT, _ver_tuple, command_expired
+from app.collector import BACKUP_DEPLOY_TIMEOUT, CONTAINER_COMMAND_TIMEOUT, _muted, _ver_tuple, command_expired
 from app.disk_forecast import disk_inventory
 from app.collector import (
     _OFFLINE_ALERT_EXTRA, _backup_problem_repos, alert_since, awaiting_after_pause, backup_cadence, backup_rotation_items, backup_unmonitored,
@@ -344,18 +344,28 @@ def _logs_for(o: ServerOut, user) -> ServerOut:
     return o
 
 
+def _report_unmuted(server, problems: list[dict]) -> list[dict]:
+    """Без пунктов "отчет не разобрался" (app/report_data.py), заглушенных кнопкой "Не алертить" в
+    карточке: их добавляют после сборки пунктов, и общая проверка заглушек их не видит."""
+    mutes = set(getattr(server, "alert_mutes", None) or [])
+    return [p for p in problems if p.get("kind") != report_data.KIND or not _muted(p["mute"], p["level"], mutes)]
+
+
 def _out(
     server: Server, now: datetime, cur_versions: dict[str, int] | None = None,
     pod_names: dict[str, str] | None = None,
-    web_err: tuple[float, float, int, dict, float] | None = None,
+    web_err: tuple[float, float, int, dict, float] | None = None, report_mutes: bool = True,
 ) -> ServerOut:
     """Сервер для списка и карточки. Разбор кривого отчета упал - сервер без разборов, с пунктом
-    "данные отчета не разобрались" (app/report_data.py): из-за одной ноды список не падает."""
+    "данные отчета не разобрались" (app/report_data.py): из-за одной ноды список не падает.
+    report_mutes=False - заглушки этих пунктов применит вызывающий (список добавляет свой)."""
     try:
         o = _out_full(server, now, cur_versions, pod_names, web_err)
         bad = (server.last_report or {}).get(report_data.INGEST_KEY)
         if bad:
             o.problems = [*o.problems, report_data.ingest_problem(bad)]
+        if report_mutes:
+            o.problems = _report_unmuted(server, o.problems)
         return o
     except Exception as exc:  # noqa: BLE001
         o = ServerOut.model_validate(server)
@@ -367,6 +377,8 @@ def _out(
             o.target_agent_version = ""
         o.display_external_ip = server.external_ip
         o.problems = [report_data.problem(server, exc)]
+        if report_mutes:
+            o.problems = _report_unmuted(server, o.problems)
         return o
 
 
@@ -765,7 +777,7 @@ async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut
         cfg = await settings_store.get_alert_config(session, get_settings())
     outs = []
     for s in servers:
-        o = _out(s, now, cur, names, web_err.get(s.id))
+        o = _out(s, now, cur, names, web_err.get(s.id), report_mutes=False)
         if o.onboard is not None and cfg is not None:
             o.onboard |= onboard.destinations(cfg, s.group_name or "")
         if s.id in bogus:
@@ -790,6 +802,7 @@ async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut
             p = report_data.problem(s, exc)
             if not any(x.get("kind") == report_data.KIND for x in o.problems):
                 o.problems = [*o.problems, p]
+        o.problems = _report_unmuted(s, o.problems)
         outs.append(_logs_for(o, user))
     return outs
 

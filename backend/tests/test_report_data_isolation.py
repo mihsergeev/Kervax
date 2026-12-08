@@ -93,3 +93,38 @@ def test_fleet_skips_only_broken_servers():
         return {s.name for s in servers}
 
     assert report_data.fleet(pair, [S(1, "a"), S(2, "b")]) == set()
+
+
+async def test_report_problem_can_be_muted(client, auth_headers, monkeypatch):
+    """"Не алертить" у пункта про кривой отчет его прячет - и в списке, и в карточке."""
+    from app import autoban
+
+    monkeypatch.setattr(autoban, "_last_ts", {})
+    report_data._logged.clear()
+    now = int(time.time())
+    base = {"hostname": "h", "agent_version": "2.90", "uptime_seconds": 1000, "clock_unix": now}
+    view_id, view = await _enroll(client, auth_headers, "mute-view")
+    r = await client.post("/api/agent/report", json={**base, "backup_server": {"present": True, "repos": ["x"]}},
+                          headers=view)
+    assert r.status_code == 200
+    ing_id, ing = await _enroll(client, auth_headers, "mute-ingest")
+    bans = [{"ip": "198.51.100.9", "since": now - 60, "until": now + 600, "paths": 5}]
+    r = await client.post("/api/agent/report", headers=ing,
+                          json={**base, "extras": {"autoban": {"v": 1, "ts": now, "bans": bans}}})
+    assert r.status_code == 200
+
+    async def shown(sid):
+        lst = {s["id"]: s for s in (await client.get("/api/servers", headers=auth_headers)).json()}
+        card = (await client.get(f"/api/servers/{sid}", headers=auth_headers)).json()
+        return ([p for p in lst[sid]["problems"] if p["kind"] == report_data.KIND],
+                [p for p in card["problems"] if p["kind"] == report_data.KIND])
+
+    for sid in (view_id, ing_id):
+        in_list, in_card = await shown(sid)
+        assert in_list and in_card
+        # список и карточка разбирают разное, и место поломки у них может быть свое
+        keys = sorted({p["mute"] for p in in_list + in_card})
+        r = await client.post(f"/api/servers/{sid}/alert-mutes", json={"add": keys}, headers=auth_headers)
+        assert r.status_code == 200, r.text
+        assert not [p for p in r.json()["problems"] if p["kind"] == report_data.KIND]
+        assert await shown(sid) == ([], [])
