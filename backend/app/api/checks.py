@@ -697,19 +697,20 @@ async def _hosts_map(user, session) -> tuple[dict[str, int], list[str]]:
     return hosts, sorted(groups)
 
 
-async def _own_domains(user, session) -> set[str] | None:
+async def _own_domains(user, session, hosts: dict[str, int] | None = None) -> set[str] | None:
     """Домены учетки с группами: на ее серверах и в ее мониторах. None - учетка без групп, ей
     видно все. Список "не мониторить" общий на панель: чужие домены из него учетке с группами
     не называем, и править их она не может."""
     if not (user.server_groups or user.site_groups):
         return None
-    hosts, _ = await _hosts_map(user, session)
+    if hosts is None:
+        hosts, _ = await _hosts_map(user, session)
     servers = list(await session.scalars(scope_query(user, select(Server), Server)))
     return set(hosts) | set(_serving_servers(servers))
 
 
-async def _ignored(user, session) -> list[str]:
-    own = await _own_domains(user, session)
+async def _ignored(user, session, hosts: dict[str, int] | None = None) -> list[str]:
+    own = await _own_domains(user, session, hosts)
     return [d for d in sorted(await session.scalars(select(IgnoredDomain.domain))) if own is None or d in own]
 
 
@@ -717,7 +718,7 @@ async def _ignored(user, session) -> list[str]:
 async def known_hosts(user: CurrentUser, session: SessionDep) -> KnownHostsOut:
     """Домены, уже стоящие на мониторинге — «Сервисы» рисуют по ним галочки."""
     hosts, groups = await _hosts_map(user, session)
-    ignored = await _ignored(user, session)
+    ignored = await _ignored(user, session, hosts)
     return KnownHostsOut(hosts=hosts, groups=groups, ignored=ignored)
 
 
@@ -729,7 +730,7 @@ async def discovered(user: CurrentUser, session: SessionDep) -> DiscoveredOut:
 
     Ноды фильтруются группами учётки — чужую инфраструктуру не показываем."""
     hosts, groups = await _hosts_map(user, session)
-    ignored = await _ignored(user, session)
+    ignored = await _ignored(user, session, hosts)
     found: dict[str, set[str]] = {}
     for srv in await session.scalars(scope_query(user, select(Server), Server)):
         for _web, raw in probe_scope.report_sites(srv.last_report):
