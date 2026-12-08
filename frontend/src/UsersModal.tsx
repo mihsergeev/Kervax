@@ -21,7 +21,7 @@ import {
   type UserCard,
   type UsersOverview,
 } from './api'
-import { ROLE_LABEL, ROLE_SHORT, ROLE_WHAT, SECTION_LABEL, SECTIONS } from './access'
+import { knownSections, ROLE_LABEL, ROLE_SHORT, ROLE_WHAT, SECTION_LABEL, SECTIONS } from './access'
 import { actLabel } from './auditActs'
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
@@ -53,7 +53,7 @@ type Draft = { id: number; role: Role; sections: string[]; server_groups: string
 const draftOf = (u: UserCard): Draft => ({
   id: u.id,
   role: u.role,
-  sections: u.sections ?? [],
+  sections: knownSections(u.sections),
   server_groups: u.server_groups ?? [],
   site_groups: u.site_groups ?? [],
   can_read_logs: !!u.can_read_logs,

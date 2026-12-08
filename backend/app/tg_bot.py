@@ -441,14 +441,12 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
         # бот не читается (409, сеть): "взял" до нас не доходит, и повтор был бы враньем
         if (await settings_store.get_tg_poll(session)).get("status") != "ok":
             return 0
-        chats = [esc["chat"]] if esc["chat"] else []
+        base = [esc["chat"]] if esc["chat"] else []
+        users = []
         if esc["users"]:
             for u in (await session.scalars(select(User).where(User.username.in_(esc["users"])))).all():
                 if u.tg_chat_id and (not u.tg_token or u.tg_token == cfg.get("telegram_token")):
-                    chats.append(u.tg_chat_id)
-        chats = list(dict.fromkeys(c for c in chats if c))
-        if not chats:
-            return 0
+                    users.append(u)
         after = timedelta(minutes=esc["after_min"])
         rows = (await session.scalars(select(TgAlert).where(
             TgAlert.acked_by == "", TgAlert.resolved_at.is_(None),
@@ -474,10 +472,19 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
             text = f"⏰ Никто не взял за {mins} мин\n\n" + tg_buttons.row_text(row, tz, now)
             message = alerts.Msg(text, row.section, row.grp, row.kind, row.target,
                                  ref=row.ref, mutes=list((row.undo or {}).get("keys") or []))
-            pending.append((row.id, row.esc_level + 1, alerts.short_message(message, 'HTML')))
+            # учетке - только про ее разделы и группы, как и личные алерты (alerts.wants): повтор
+            # не повод показать ей сервер или монитор, которого она не видит в панели
+            chats = list(dict.fromkeys(c for c in base + [u.tg_chat_id for u in users if alerts.wants(u, message)]
+                                       if c))
+            if chats:
+                pending.append((row.id, row.esc_level + 1, chats, alerts.short_message(message, 'HTML')))
+            else:
+                # повторить некому - уровень все равно проходит: иначе строку разбирали бы каждый тик,
+                # а учетка, добавленная позже, получила бы первый повтор давнего алерта
+                row.esc_level, row.esc_at = row.esc_level + 1, now
         await session.commit()
     from app import alert_delivery, alert_delivery_actions
-    for row_id, level, message in pending:
+    for row_id, level, chats, message in pending:
         done += int(await alert_delivery_actions.enqueue(session_factory, cfg, row_id, "escalation", level,
                                                         chats, message, now))
     await alert_delivery.drain(session_factory, cfg, now)

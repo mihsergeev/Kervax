@@ -93,6 +93,37 @@ def due_verify(w, now: datetime, tz: str) -> tuple[datetime, datetime] | None:
     return last
 
 
+async def forget(session, *, servers=(), checks=()) -> dict[int, str]:
+    """Удаленные серверы и мониторы убрать из окон, а окно, где никого не осталось, удалить: такое
+    ничего не глушит, его никто не видит и не правит, а сохранить пустое окно API не дает. Иначе
+    id оставался в окне, и переиспользованный id (SQLite, восстановление бэкапа) молча попадал бы
+    под чужое окно. Возвращает удаленные окна: id -> название. Без commit."""
+    from sqlalchemy import select
+
+    from app.models import MaintenanceWindow
+
+    srv, chk = {int(x) for x in servers}, {int(x) for x in checks}
+    gone: dict[int, str] = {}
+    if not srv and not chk:
+        return gone
+    for w in list(await session.scalars(select(MaintenanceWindow))):
+        left_srv = [i for i in (w.server_ids or []) if int(i) not in srv]
+        left_chk = [i for i in (w.check_ids or []) if int(i) not in chk]
+        if not left_srv and not left_chk:
+            gone[w.id] = w.title
+            await session.delete(w)
+        elif left_srv != (w.server_ids or []) or left_chk != (w.check_ids or []):
+            w.server_ids, w.check_ids = left_srv or None, left_chk or None
+    return gone
+
+
+def forgotten(gone: dict[int, str]) -> str:
+    """Для журнала: какие окна обслуживания ушли вместе с удаленным сервером или монитором."""
+    if not gone:
+        return ""
+    return "удалены опустевшие окна обслуживания: " + ", ".join(f'#{i} "{t}"' for i, t in sorted(gone.items()))
+
+
 def verify_short(bad: list[str]) -> tuple[str, list[str]]:
     """Сверка после окна для чата (формат A): все вернулось или что так и не вернулось."""
     from app import tg_fmt

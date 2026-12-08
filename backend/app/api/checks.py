@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
 from sqlalchemy import case, delete as sa_delete, func, select, true, update as sa_update
 
-from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, manual_probe, net_guard, probe_scope, site_group, try_probe
+from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, maint, manual_probe, net_guard, probe_scope, site_group, try_probe
 from app import parents as parents_mod
 from app.checks import status_matches
 from app import checks as checks_exec
@@ -542,8 +542,10 @@ async def bulk_delete_checks(
                   AgentProbe, ProbeRequest):
         await session.execute(sa_delete(model).where(model.check_id.in_(ids)))
     await session.execute(sa_delete(Check).where(Check.id.in_(ids)))
+    windows_gone = await maint.forget(session, checks=ids)
     await session.commit()
-    await audit.record(session, user.username, "checks_bulk_delete", str(len(ids)), names)
+    await audit.record(session, user.username, "checks_bulk_delete", str(len(ids)),
+                       "; ".join(filter(None, [names, maint.forgotten(windows_gone)])))
     return BulkResult(updated=len(ids))
 
 
@@ -696,11 +698,28 @@ async def _hosts_map(user, session) -> tuple[dict[str, int], list[str]]:
     return hosts, sorted(groups)
 
 
+async def _own_domains(user, session, hosts: dict[str, int] | None = None) -> set[str] | None:
+    """Домены учетки с группами: на ее серверах и в ее мониторах. None - учетка без групп, ей
+    видно все. Список "не мониторить" общий на панель: чужие домены из него учетке с группами
+    не называем, и править их она не может."""
+    if not (user.server_groups or user.site_groups):
+        return None
+    if hosts is None:
+        hosts, _ = await _hosts_map(user, session)
+    servers = list(await session.scalars(scope_query(user, select(Server), Server)))
+    return set(hosts) | set(_serving_servers(servers))
+
+
+async def _ignored(user, session, hosts: dict[str, int] | None = None) -> list[str]:
+    own = await _own_domains(user, session, hosts)
+    return [d for d in sorted(await session.scalars(select(IgnoredDomain.domain))) if own is None or d in own]
+
+
 @router.get("/known-hosts", response_model=KnownHostsOut)
 async def known_hosts(user: CurrentUser, session: SessionDep) -> KnownHostsOut:
     """Домены, уже стоящие на мониторинге — «Сервисы» рисуют по ним галочки."""
     hosts, groups = await _hosts_map(user, session)
-    ignored = sorted(await session.scalars(select(IgnoredDomain.domain)))
+    ignored = await _ignored(user, session, hosts)
     return KnownHostsOut(hosts=hosts, groups=groups, ignored=ignored)
 
 
@@ -712,7 +731,7 @@ async def discovered(user: CurrentUser, session: SessionDep) -> DiscoveredOut:
 
     Ноды фильтруются группами учётки — чужую инфраструктуру не показываем."""
     hosts, groups = await _hosts_map(user, session)
-    ignored = sorted(await session.scalars(select(IgnoredDomain.domain)))
+    ignored = await _ignored(user, session, hosts)
     found: dict[str, set[str]] = {}
     for srv in await session.scalars(scope_query(user, select(Server), Server)):
         for _web, raw in probe_scope.report_sites(srv.last_report):
@@ -1074,6 +1093,9 @@ async def ignore_domains(
     же было бы издевательством."""
     names = {_norm_domain(d) for d in body.domains}
     names.discard("")
+    own = await _own_domains(user, session)
+    if own is not None:
+        names &= own
     if not names:
         return BulkResult(updated=0)
     if body.ignore:
@@ -1745,9 +1767,10 @@ async def delete_check(
     await session.execute(sa_delete(AgentProbe).where(AgentProbe.check_id == check_id))
     await session.execute(sa_delete(AgentPathProbe).where(AgentPathProbe.check_id == check_id))
     await session.execute(sa_delete(ProbeRequest).where(ProbeRequest.check_id == check_id))
+    windows_gone = await maint.forget(session, checks=(check_id,))
     await session.delete(check)
     await session.commit()
-    await audit.record(session, user.username, "check_delete", name)
+    await audit.record(session, user.username, "check_delete", name, maint.forgotten(windows_gone))
 
 
 @router.post("/{check_id}/run", response_model=CheckRunOut)

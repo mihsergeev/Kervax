@@ -122,6 +122,8 @@ export const ACT: Record<string, string> = {
   backup_config: 'изменил автобэкап',
   backup_run: 'создал бэкап панели',
   backup_restore: 'восстановил панель из бэкапа',
+  backup_export: 'выгрузил конфигурацию панели',
+  backup_download: 'скачал бэкап панели',
   backup_setup: 'настроил бэкап сервера',
   backup_set_paths: 'изменил пути бэкапа',
   backup_set_schedule: 'изменил расписание бэкапа',

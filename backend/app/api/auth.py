@@ -398,14 +398,16 @@ async def my_activity(user: CurrentUser, session: SessionDep) -> dict:
     """Окно "Моя учетка": последние входы под этой учеткой с адресами, неудачные попытки за
     сутки (не подбирают ли пароль) и когда менялся пароль - сам или сброс админом. Весь журнал
     видит только админ, здесь - только свое."""
+    # учетка, заново заведенная под именем удаленной, не видит ее входы и адреса
+    since = AuditLog.ts >= select(User.created_at).where(User.id == user.id).scalar_subquery()
     rows = (await session.execute(
         select(AuditLog.ts, AuditLog.action, AuditLog.target)
-        .where(AuditLog.username == user.username, AuditLog.action.in_(_MY_LOGINS))
+        .where(AuditLog.username == user.username, AuditLog.action.in_(_MY_LOGINS), since)
         .order_by(AuditLog.id.desc()).limit(_MY_SHOWN))).all()
     fails = await session.scalar(select(func.count()).select_from(AuditLog).where(
-        AuditLog.username == user.username, AuditLog.action.in_(_MY_FAILS),
+        AuditLog.username == user.username, AuditLog.action.in_(_MY_FAILS), since,
         AuditLog.ts >= datetime.now(timezone.utc) - timedelta(days=1))) or 0
-    pw = await session.scalar(select(func.max(AuditLog.ts)).where(or_(
+    pw = await session.scalar(select(func.max(AuditLog.ts)).where(since, or_(
         and_(AuditLog.username == user.username, AuditLog.action == "password_change"),
         and_(AuditLog.action == "user_reset_pw", AuditLog.target == user.username))))
     return {

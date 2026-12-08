@@ -24,6 +24,7 @@ from app import backup_verify
 from app.dump_lifecycle import dump_paused
 from app import gre as gre_mod, relay as relay_mod
 from app import disk_wear
+from app import maint
 from app import mute_watch
 from app import drive_mute
 from app import request_watch
@@ -2253,6 +2254,7 @@ async def delete_server(
         .values(parent_server_id=None, parent_mode="auto"))
     await timeline_mod.forget(session, server_id)
     await netlinks.forget(session, server_id)
+    windows_gone = await maint.forget(session, servers=(server_id,))
     await session.execute(sa_delete(ServerTraffic).where(ServerTraffic.server_id == server_id))
     await session.execute(sa_delete(ServerUsage).where(ServerUsage.server_id == server_id))
     await session.delete(server)
@@ -2260,7 +2262,8 @@ async def delete_server(
     await _write_agent_allowlist(session)
     if had_gre:  # хост панели снимает его туннель
         await gre_mod.write_tunnels(session)
-    detail = ", ".join(f"srv={backup_id}/{repo}" for backup_id, repo in sorted(requested))
+    detail = ", ".join([*(f"srv={backup_id}/{repo}" for backup_id, repo in sorted(requested)),
+                        *filter(None, [maint.forgotten(windows_gone)])])
     await audit.record(session, user.username, "server_delete", name, detail)
 
 
@@ -2852,8 +2855,11 @@ async def server_oom_events(
 def _cmd_visible(user, c) -> bool:
     """Результат команды (в нем бывает лог) учетке только для просмотра - только своей и только
     с галкой "может читать логи": иначе чужой лог, запрошенный админом, она прочитала бы по
-    номеру команды, а свой - уже после того, как галку сняли."""
-    return user.role in ("admin", "editor") or (user.can_read_logs and c.created_by == user.username)
+    номеру команды, а свой - уже после того, как галку сняли. Команды удаленной учетки с тем же
+    именем (до создания этой) - чужие."""
+    return user.role in ("admin", "editor") or (
+        user.can_read_logs and c.created_by == user.username
+        and _aware_dt(c.created_at) >= _aware_dt(user.created_at))
 
 
 async def _claim_commands(session, model, server_id: int) -> list:

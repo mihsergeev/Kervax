@@ -10281,7 +10281,15 @@ async def maintenance_tick(
         rules = await settings_store.get_server_alert_rules(session)
         can_send = not muted and alerts.alerts_enabled(cfg)
         tz = cfg.get("tz") or "Europe/Moscow"
+        # id серверов и мониторов, удаленных до того, как их стали убирать из окон, или
+        # пропавших при восстановлении старого бэкапа без окон
+        in_srv = {int(i) for w in windows for i in (w.server_ids or [])}
+        in_chk = {int(i) for w in windows for i in (w.check_ids or [])}
+        gone = await maint.forget(session, servers=in_srv - set(await session.scalars(select(Server.id))),
+                                  checks=in_chk - set(await session.scalars(select(Check.id))))
         for w in windows:
+            if w.id in gone:
+                continue
             if maint.finished(w, now) and (now - _aware(w.ends_at)).total_seconds() > maint.KEEP_DONE:
                 await session.delete(w)
                 continue

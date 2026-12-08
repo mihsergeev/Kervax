@@ -11,6 +11,10 @@ export const SECTIONS: { key: string; label: string }[] = [
   { key: 'backups', label: 'Бэкапы' },
 ]
 export const SECTION_LABEL: Record<string, string> = Object.fromEntries(SECTIONS.map((x) => [x.key, x.label]))
+// Разделы учетки, которые панель знает. Неизвестный ключ, сохраненный раньше, в окне не снять,
+// а бэкенд его больше не принимает (422): без него сохранение правки учетки не прошло бы
+export const knownSections = (v: string[] | null | undefined): string[] =>
+  (v ?? []).filter((x) => SECTIONS.some((s) => s.key === x))
 
 export const ROLE_LABEL: Record<string, string> = {
   admin: 'Админ',

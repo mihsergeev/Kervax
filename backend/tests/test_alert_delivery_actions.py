@@ -191,3 +191,49 @@ async def test_escalation_preserves_common_bot_only_personal_recipient_rule(data
         await session.commit()
     assert await tg_bot.escalate(factory, SETTINGS, NOW) == 1
     assert [job.target["chat"] for job in await values(factory, NotificationDelivery)] == ["775"]
+
+
+async def test_escalation_reaches_a_user_only_within_their_groups_and_sections(database, paused_worker):
+    """A personal escalation copy follows the same scope as personal alerts: an account limited to
+    other server groups or to sites does not receive a repeat about a server it cannot see."""
+    factory, _url = database
+    await setup(factory, users=["fixture-group", "other-group", "sites-only", "everything"])
+    async with factory() as session:
+        session.add_all([
+            User(username="fixture-group", password_hash="fixture", tg_chat_id="701", server_groups=["fixture"]),
+            User(username="other-group", password_hash="fixture", tg_chat_id="702", server_groups=["other"]),
+            User(username="sites-only", password_hash="fixture", tg_chat_id="703", sections=["sites"]),
+            User(username="everything", password_hash="fixture", tg_chat_id="704"),
+        ])
+        await session.commit()
+    assert await tg_bot.escalate(factory, SETTINGS, NOW) == 1
+    assert sorted(job.target["chat"] for job in await values(factory, NotificationDelivery)) == ["701", "704"]
+
+
+async def test_escalation_level_passes_when_no_chosen_user_may_see_the_alert(database, paused_worker):
+    """A repeat nobody may receive still uses up its level: the row is not examined again every tick,
+    and an account added later gets the next repeat on schedule, not a late first one."""
+    factory, _url = database
+    await setup(factory, users=["other-group", "later"])
+    async with factory() as session:
+        session.add(User(username="other-group", password_hash="fixture", tg_chat_id="702", server_groups=["other"]))
+        await session.commit()
+    assert await tg_bot.escalate(factory, SETTINGS, NOW) == 0
+    assert await values(factory, NotificationDelivery) == []
+    row = (await values(factory, TgAlert))[0]
+    assert row.esc_level == 1 and tg_bot._aware(row.esc_at) == NOW
+    async with factory() as session:
+        session.add(User(username="later", password_hash="fixture", tg_chat_id="705"))
+        await session.commit()
+    assert await tg_bot.escalate(factory, SETTINGS, NOW + timedelta(minutes=5)) == 0
+    assert await tg_bot.escalate(factory, SETTINGS, NOW + timedelta(minutes=15)) == 1
+    assert [job.target["chat"] for job in await values(factory, NotificationDelivery)] == ["705"]
+    assert (await values(factory, TgAlert))[0].esc_level == 2
+
+
+async def test_escalation_level_passes_without_any_recipient(database, paused_worker):
+    """Escalation turned on before anyone can receive it does not save old alerts for a first repeat."""
+    factory, _url = database
+    await setup(factory, users=["not-linked"])
+    assert await tg_bot.escalate(factory, SETTINGS, NOW) == 0
+    assert (await values(factory, TgAlert))[0].esc_level == 1
