@@ -663,7 +663,7 @@ async def test_muted_log_drops_out_of_the_5xx_alert(tmp_path, monkeypatch):
     assert len(sent) == 1, sent
     from app.alerts import full_text
 
-    assert "betsite-nginx: 502" in sent[0] and "books" not in full_text(sent[0])
+    assert "betsite-nginx (admin.partners.example): 502" in sent[0] and "books" not in full_text(sent[0])
     assert "(75 из 30000)" in full_text(sent[0])  # ошибки заглушенного лога вычтены
     await engine.dispose()
 
@@ -735,7 +735,7 @@ async def test_scanner_probes_do_not_raise_the_5xx_alert(tmp_path, monkeypatch):
     assert len(sent) == 1, sent
     from app.alerts import full_text
 
-    assert "betsite-nginx: 502" in sent[0] and "Чаще всего: /api/bets" in sent[0]
+    assert "betsite-nginx (admin.partners.example): 502" in sent[0] and "Чаще всего: /api/bets" in sent[0]
     assert "dreamsite" not in full_text(sent[0])
     assert "(75 из 30000)" in full_text(sent[0])  # ответы сканеру вычтены
     await engine.dispose()
