@@ -622,17 +622,75 @@ fi
 
 # ── 7. Start ─────────────────────────────────────────────────────────────────
 sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR" $FILES || die "proxy peer snapshot could not be prepared"
+# `up` also recreates db when its definition changed (image, command, stop_grace_period, the
+# .env values it reads): compose recreates a diverged dependency, and Postgres restarted under
+# the running backend and scheduler - an alert sent just before could not record its outcome
+# and went out again, stages failed. As in ops/deploy-remote.sh: with a changed db every image
+# is here first (pulled or built), then the backend and scheduler stop, then db and the release
+# start. An image that cannot be pulled stops the run with the panel still running.
+# Without `config --hash` (old compose) nothing changes.
+# shellcheck disable=SC2086  # $FILES and $svcs are lists of words
+db_changed() {
+    ct=$(db_container) && [ -n "$ct" ] || return 1
+    want=$(docker compose $FILES config --hash db </dev/null 2>/dev/null | awk '$1 == "db" { print $2 }')
+    have=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$ct" </dev/null 2>/dev/null)
+    [ -n "$want" ] && [ -n "$have" ] && [ "$want" != "$have" ]
+}
+# shellcheck disable=SC2086  # $FILES and $svcs are lists of words
+stop_db_clients() {
+    svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null | grep -x -e backend -e scheduler | tr '\n' ' ')
+    svcs=${svcs% }
+    if [ -z "$svcs" ]; then
+        say "The database definition changed: its container is recreated (compose did not list the services, nothing was stopped)"
+        return 0
+    fi
+    say "The database definition changed: its container is recreated, stopping $svcs first"
+    docker compose $FILES stop $svcs </dev/null || echo "  stop failed, compose recreates them anyway"
+    STOPPED=$svcs
+}
+# After the stop a failed start leaves the backend down: said so, with the way back. Nothing is
+# started here by hand - db may be half recreated, and a repeated run takes the same path again
+up_failed() {
+    [ -n "$STOPPED" ] || die "startup failed"
+    die "startup failed, and $STOPPED, stopped for the database recreation, stay stopped.
+  The cause: docker compose $FILES logs db --tail=50
+  Fix it and run this script again: it starts them"
+}
+STOPPED=""
+DB_CHANGED=0
+db_changed && DB_CHANGED=1
+EPOCH=$(date -u +%G-%V)
+# shellcheck disable=SC2086  # $FILES is a list of words
 if [ "$BUILD" = "1" ]; then
     say "Building images from source (a few minutes, needs about 2 GB of RAM)"
     # the week number, as ops/deploy.sh passes it: the layer of OS packages (apt in the backend,
     # apk in the frontend) is rebuilt once a week, the build cache keeps everything else
-    env KERVAX_DEPS_EPOCH="$(date -u +%G-%V)" docker compose $FILES up -d --build || die "the build failed"
+    if [ "$DB_CHANGED" = 1 ]; then
+        # the build and the db image before the stop: the panel keeps running meanwhile
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES build </dev/null || die "the build failed"
+        img=$(docker compose $FILES config --images db </dev/null 2>/dev/null | head -n 1)
+        if [ -z "$img" ] || [ -z "$(docker image inspect -f '{{.Id}}' "$img" </dev/null 2>/dev/null)" ]; then
+            docker compose $FILES pull db </dev/null \
+                || die "the database image could not be pulled - the running panel was not stopped"
+        fi
+        stop_db_clients
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || up_failed
+    else
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --build || die "the build failed"
+    fi
 else
     say "Pulling released images from GHCR"
     # --pull always is required: without it a repeated run starts the image already
     # on disk, and the "upgrade" only updates the repository files. The panel stays
     # on the old version — silently.
-    docker compose $FILES up -d --pull always || die "startup failed (the images of a release appear a few minutes after its tag)"
+    if [ "$DB_CHANGED" = 1 ]; then
+        docker compose $FILES pull </dev/null \
+            || die "the images could not be pulled - the running panel was not stopped (the images of a release appear a few minutes after its tag)"
+        stop_db_clients
+        docker compose $FILES up -d --pull missing || up_failed
+    else
+        docker compose $FILES up -d --pull always || die "startup failed (the images of a release appear a few minutes after its tag)"
+    fi
 fi
 
 sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR" $FILES || die "proxy peer snapshot could not be refreshed"

@@ -1,4 +1,5 @@
 import os
+import shutil
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 
@@ -109,6 +110,37 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.path.name.endswith("_pg.py"):
             item.add_marker(pytest.mark.pg)
+
+
+# Утилиты, без которых тесты helper'ов и скриптов уходят в skip (skipif по shutil.which). В CI
+# (job backend) KERVAX_REQUIRE_TOOLS=1: нет хотя бы одной - прогон не начинается. Иначе образ раннера
+# без gawk, restic или busybox тихо снимал бы их тесты (test_webserver_log_map_awk_has_no_unknown_regexp_escape).
+# Полноту списка проверяет test_build_config.py: каждое имя из which(...) в тестах здесь или в NOT_REQUIRED_TOOLS.
+REQUIRED_TOOLS = ("sh", "bash", "dash", "busybox", "awk", "mawk", "gawk", "sed", "grep", "cut", "tr", "head", "tail",
+                  "cat", "cp", "dd", "seq", "date", "timeout", "mktemp", "base64", "md5sum", "sha256sum", "gzip",
+                  "tar", "git", "curl", "openssl", "python3", "restic")
+# Нужны не везде, их пропуск законен: node - тесты фронта (за ними следит KERVAX_REQUIRE_FRONT),
+# systemd-run и setfacl - сценарии от root на хосте с systemd (в CI их нет)
+NOT_REQUIRED_TOOLS = ("node", "systemd-run", "setfacl")
+
+
+def _awk_is_mawk() -> bool:
+    """Тесты совместимости с mawk зовут просто awk: в CI это должен быть mawk, а не gawk."""
+    import subprocess
+
+    r = subprocess.run(["awk", "-W", "version"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return (r.stdout + r.stderr).lstrip().startswith("mawk")
+
+
+def pytest_sessionstart(session):
+    if os.environ.get("KERVAX_REQUIRE_TOOLS") != "1":
+        return
+    missing = [t for t in REQUIRED_TOOLS if shutil.which(t) is None]
+    if missing:
+        raise pytest.UsageError(f"KERVAX_REQUIRE_TOOLS=1, а утилит нет: {' '.join(missing)} - их тесты ушли бы в skip")
+    if not _awk_is_mawk():
+        raise pytest.UsageError(f"KERVAX_REQUIRE_TOOLS=1, а awk - не mawk ({os.path.realpath(shutil.which('awk'))}): "
+                                "тесты совместимости с mawk шли бы под другим awk (update-alternatives --set awk /usr/bin/mawk)")
 
 
 @pytest.hookimpl(wrapper=True)

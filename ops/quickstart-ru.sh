@@ -620,17 +620,75 @@ fi
 
 # ── 7. Запуск ────────────────────────────────────────────────────────────────
 sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR" $FILES || die "не удалось подготовить адреса прокси"
+# `up` пересоздает и db, если изменилось ее определение (образ, command, stop_grace_period,
+# значения из .env, которые она читает): compose пересоздает разошедшуюся зависимость, и Postgres
+# перезапускался под работающими backend и планировщиком - алерт, отправленный перед этим, не
+# мог записать результат и уходил повторно, стадии падали. Как в ops/deploy-remote.sh: при
+# измененной db сначала все образы на месте (скачаны или собраны), потом останавливаются backend
+# и планировщик, потом стартуют db и выпуск. Образ, который не скачать, останавливает запуск,
+# а панель продолжает работать. Без `config --hash` (старый compose) ничего не меняется.
+# shellcheck disable=SC2086  # $FILES и $svcs - списки слов
+db_changed() {
+    ct=$(db_container) && [ -n "$ct" ] || return 1
+    want=$(docker compose $FILES config --hash db </dev/null 2>/dev/null | awk '$1 == "db" { print $2 }')
+    have=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$ct" </dev/null 2>/dev/null)
+    [ -n "$want" ] && [ -n "$have" ] && [ "$want" != "$have" ]
+}
+# shellcheck disable=SC2086  # $FILES и $svcs - списки слов
+stop_db_clients() {
+    svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null | grep -x -e backend -e scheduler | tr '\n' ' ')
+    svcs=${svcs% }
+    if [ -z "$svcs" ]; then
+        say "Определение базы изменилось: ее контейнер пересоздается (compose не выдал список сервисов, ничего не остановлено)"
+        return 0
+    fi
+    say "Определение базы изменилось: ее контейнер пересоздается, сначала останавливаю $svcs"
+    docker compose $FILES stop $svcs </dev/null || echo "  остановка не удалась, compose все равно их пересоздаст"
+    STOPPED=$svcs
+}
+# Если после остановки запуск не удался, backend лежит: так и сказано, вместе с выходом. Руками здесь
+# ничего не запускается - db может быть пересоздана наполовину, а повторный запуск идет тем же путем
+up_failed() {
+    [ -n "$STOPPED" ] || die "запуск не удался"
+    die "запуск не удался, а $STOPPED, остановленные для пересоздания базы, остаются остановленными.
+  Причина: docker compose $FILES logs db --tail=50
+  Исправьте ее и запустите этот скрипт снова: он их поднимет"
+}
+STOPPED=""
+DB_CHANGED=0
+db_changed && DB_CHANGED=1
+EPOCH=$(date -u +%G-%V)
+# shellcheck disable=SC2086  # $FILES - список слов
 if [ "$BUILD" = "1" ]; then
     say "Собираю образы из исходников (несколько минут, нужно ~2 ГБ памяти)"
     # номер недели, как его передает ops/deploy.sh: слой пакетов ОС (apt в backend, apk во
     # frontend) пересобирается раз в неделю, остальное берется из кэша сборки
-    env KERVAX_DEPS_EPOCH="$(date -u +%G-%V)" docker compose $FILES up -d --build || die "сборка не удалась"
+    if [ "$DB_CHANGED" = 1 ]; then
+        # сборка и образ базы до остановки: панель пока работает
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES build </dev/null || die "сборка не удалась"
+        img=$(docker compose $FILES config --images db </dev/null 2>/dev/null | head -n 1)
+        if [ -z "$img" ] || [ -z "$(docker image inspect -f '{{.Id}}' "$img" </dev/null 2>/dev/null)" ]; then
+            docker compose $FILES pull db </dev/null \
+                || die "не удалось скачать образ базы - работающая панель не остановлена"
+        fi
+        stop_db_clients
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || up_failed
+    else
+        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --build || die "сборка не удалась"
+    fi
 else
     say "Тяну готовые образы из GHCR"
     # --pull always обязателен: без него повторный запуск поднимает образ,
     # который уже лежит локально, и «обновление» обновляет только файлы
     # репозитория. Панель при этом остаётся прежней версии — молча.
-    docker compose $FILES up -d --pull always || die "запуск не удался (образы выпуска появляются через несколько минут после его тега)"
+    if [ "$DB_CHANGED" = 1 ]; then
+        docker compose $FILES pull </dev/null \
+            || die "не удалось скачать образы - работающая панель не остановлена (образы выпуска появляются через несколько минут после его тега)"
+        stop_db_clients
+        docker compose $FILES up -d --pull missing || up_failed
+    else
+        docker compose $FILES up -d --pull always || die "запуск не удался (образы выпуска появляются через несколько минут после его тега)"
+    fi
 fi
 
 sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR" $FILES || die "не удалось обновить адреса прокси"

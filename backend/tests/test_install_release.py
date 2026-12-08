@@ -357,6 +357,9 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         (tpl / ".git").mkdir(parents=True)
         (tpl / "ops").mkdir()
         shutil.copy(ROOT / ".env.example", tpl / ".env.example")
+        # режим как в клоне git: копия дерева с другим режимом (0777 с файловой системы Windows)
+        # давала бы .env 0700 и ложное падение проверки режима ниже
+        (tpl / ".env.example").chmod(0o644)
         (tpl / "ops" / "agent-proxy-peers-setup.sh").write_text("exit 0\n")
         real_cp = shutil.which("cp")
         _stub(b, "id", 'echo 0\n')
@@ -375,7 +378,16 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  ps) [ -n "$NO_CADDY" ] || echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
                            # контейнер базы ($DB_ID, или поднятый отдельно при $DB_START); сбой ps
                            # при $DB_PS_FAIL; up, который падает в каталоге $UP_FAIL
-                           '  compose) case "$*" in *" ps -q db"*) [ -z "$DB_PS_FAIL" ] || exit 1\n'
+                           # метка config-hash запущенной db ($DB_HASH_RUN) и образ базы на диске ($DB_IMG_LOCAL)
+                           '  inspect) case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;; esac ;;\n'
+                           '  image) [ -z "$DB_IMG_LOCAL" ] || echo sha256:fixture ;;\n'
+                           # хеш определения db в файлах ($DB_HASH), pull, который падает при $PULL_FAIL
+                           '  compose) case "$*" in *" config --hash db"*) [ -z "$DB_HASH" ] || echo "db $DB_HASH" ;;\n'
+                           '    *" config --services"*) [ -z "$SERVICES_FAIL" ] || exit 1\n'
+                           '      printf "db\\nbackend\\nfrontend\\n" ;;\n'
+                           '    *" config --images db"*) echo postgres:fixture ;;\n'
+                           '    *" pull"*) [ -z "$PULL_FAIL" ] || exit 1 ;;\n'
+                           '    *" ps -q db"*) [ -z "$DB_PS_FAIL" ] || exit 1\n'
                            '      if [ -n "$DB_ID" ]; then echo "$DB_ID"; elif [ -f "$LOG.dbup" ]; then echo db-started; fi ;;\n'
                            '    *" up -d --no-deps db"*) [ -z "$DB_START" ] || : > "$LOG.dbup" ;;\n'
                            '    *" up -d"*) [ -n "$UP_FAIL" ] && [ "$PWD" = "$UP_FAIL" ] && exit 1 ;; esac ;;\n'
@@ -944,3 +956,119 @@ def test_quickstart_does_not_dump_through_a_link(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra=db)
     assert r.returncode == 1 and "pg_dump" not in log and " up -d" not in log
     assert not list(elsewhere.iterdir())
+
+
+# --- повторный quickstart с измененным определением db ---
+# Было: `up -d --pull always` пересоздавал db (новый образ, stop_grace_period, command), не
+# останавливая backend и планировщик: Postgres перезапускался под отправкой алерта. Стало, как в
+# ops/deploy-remote.sh: образы на месте до остановки, затем стоп backend/scheduler, затем up.
+CHANGED_DB = {"DB_ID": "db-ct-fixture", "DB_REV": "0001", "DB_HASH": "new-db-hash", "DB_HASH_RUN": "old-db-hash"}
+
+
+def _at(log: str, needle: str) -> int:
+    return next(i for i, x in enumerate(log.splitlines()) if needle in x)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("build", [False, True])
+def test_quickstart_stops_the_services_before_a_changed_db_is_recreated(name, build, tmp_path):
+    args = ["--build"] if build else []
+    r, d, _ = _quickstart(name, tmp_path, args, tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, args, env_extra=CHANGED_DB)
+    assert r.returncode == 0, r.stdout + r.stderr
+    stop, up = _at(log, " stop backend"), _at(log, " up -d")
+    assert log.splitlines()[stop].split(" stop ", 1)[1].split() == ["backend", "@" + d.as_posix()]
+    if build:
+        # сборка и образ базы - пока панель работает; up без --build: все уже собрано
+        assert _at(log, " build") < _at(log, " pull db") < stop < up
+        assert "--build" not in log.splitlines()[up] and "[epoch=" in log.splitlines()[up]
+    else:
+        assert _at(log, " pull") < stop < up and "--pull missing" in log.splitlines()[up]
+    said = "database definition changed" if name == "quickstart.sh" else "Определение базы изменилось"
+    assert said in r.stdout
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_pull_the_local_db_image_again(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, ["--build"], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, ["--build"], env_extra={**CHANGED_DB, "DB_IMG_LOCAL": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert " pull" not in log and _at(log, " build") < _at(log, " stop backend") < _at(log, " up -d")
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("build", [False, True])
+def test_quickstart_leaves_the_panel_running_when_the_images_are_not_pulled(name, build, tmp_path):
+    args = ["--build"] if build else []
+    r, d, _ = _quickstart(name, tmp_path, args, tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, args, env_extra={**CHANGED_DB, "PULL_FAIL": "1"})
+    assert r.returncode == 1 and " pull" in log
+    assert " stop " not in log and " up -d" not in log.replace("up -d --no-deps db", "")
+    said = "running panel was not stopped" if name == "quickstart.sh" else "работающая панель не остановлена"
+    assert said in r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("db", [
+    {"DB_ID": "db-ct-fixture", "DB_HASH": "db-hash", "DB_HASH_RUN": "db-hash"},   # то же определение
+    {"DB_ID": "db-ct-fixture", "DB_HASH_RUN": "db-hash"},                         # compose без config --hash
+    {"DB_HASH": "new-db-hash", "DB_HASH_RUN": "old-db-hash"},                     # db не запущена
+], ids=["same", "no-hash", "no-db"])
+def test_quickstart_keeps_the_usual_start_when_db_is_unchanged(name, db, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, ["--no-dump"], env_extra=db)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert " stop " not in log and "up -d --pull always" in log
+    assert " pull" not in log.replace("--pull always", "")
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("build", [False, True])
+def test_quickstart_says_the_services_stay_stopped_when_the_start_fails(name, build, tmp_path):
+    # Было: после остановки backend упавший up заканчивался "startup failed", и что backend лежит,
+    # видно не было
+    args = ["--build"] if build else []
+    r, d, _ = _quickstart(name, tmp_path, args, tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, args, env_extra={**CHANGED_DB, "UP_FAIL": d.as_posix()})
+    assert r.returncode == 1 and _at(log, " stop backend") < _at(log, " up -d")
+    said = ("backend, stopped for the database recreation, stay stopped" if name == "quickstart.sh"
+            else "backend, остановленные для пересоздания базы, остаются остановленными")
+    again = "run this script again" if name == "quickstart.sh" else "запустите этот скрипт снова"
+    assert said in r.stderr and again in r.stderr and "logs db" in r.stderr, r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_claim_a_stop_it_did_not_make(name, tmp_path):
+    # compose не выдал список сервисов: останавливать нечего, и сказано именно это
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**CHANGED_DB, "SERVICES_FAIL": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert " stop " not in log and "--pull missing" in log
+    said = "nothing was stopped" if name == "quickstart.sh" else "ничего не остановлено"
+    assert said in r.stdout and "stopping the services" not in r.stdout and "останавливаю сервисы" not in r.stdout
+
+
+def _start_code(name: str) -> str:
+    """Код запуска (шаг 7 до ожидания ответа) без комментариев и текстов сообщений."""
+    s = (ROOT / "ops" / name).read_text(encoding="utf-8")
+    s = s[s.index("db_changed() {"):s.index('\nsh "$DIR/ops/agent-proxy-peers-setup.sh"', s.index("db_changed() {"))]
+    s = "\n".join(x for x in s.splitlines() if not x.lstrip().startswith("#"))
+    s = re.sub(r'(die|say|echo) "[^"]*"', r'\1 MSG', s)
+    return re.sub(r"[ \t]+", " ", s)
+
+
+def test_both_quickstarts_start_the_panel_the_same_way():
+    assert _start_code("quickstart.sh") == _start_code("quickstart-ru.sh")
+    assert "stop_db_clients" in _start_code("quickstart.sh")

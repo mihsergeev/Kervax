@@ -54,11 +54,22 @@ jobs:
       - name: Install frontend
         working-directory: frontend
         run: npm ci
+      # gawk, restic и busybox не обязаны быть в образе раннера: без них их тесты уходили в skip
+      # молча (разбор логов webserver-setup под gawk, проверка и восстановление restic, установщик
+      # агента под busybox sh). gawk при установке забирает alternatives awk (приоритет 10 против 5
+      # у mawk): awk возвращается на mawk, иначе тесты совместимости с mawk молча шли бы под gawk.
+      # Зеркала apt иногда отвечают не сразу - update до трех раз
+      - name: Install test tools
+        run: |
+          for i in 1 2 3; do sudo apt-get update -q && break; sleep 5; done
+          sudo apt-get install -y -q --no-install-recommends gawk mawk restic busybox
+          sudo update-alternatives --set awk /usr/bin/mawk
       - name: Lint (ruff, pyflakes)
         run: ruff check --config pyproject.toml . ../ops # ruff из requirements-dev.txt
       - name: Tests
         env:
           KERVAX_REQUIRE_FRONT: "1" # пропуск теста фронта - падение, а не тихий skip
+          KERVAX_REQUIRE_TOOLS: "1" # нет утилиты из tests/conftest.py REQUIRED_TOOLS - падение, а не skip
         run: pytest -q -n auto
       - name: Agent source host security regression
         run: python -m pytest --noconftest -q ../ops/tests

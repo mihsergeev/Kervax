@@ -128,3 +128,54 @@ def test_checkout_does_not_keep_the_token(workflow):
     assert checkouts, workflow
     # ни один job не пушит через git: токен в .git/config не нужен никому после checkout
     assert all(step.get("with", {}).get("persist-credentials") is False for step in checkouts), workflow
+
+
+def test_backend_tests_in_ci_do_not_skip_for_a_missing_tool():
+    """Было: gawk, restic и busybox в CI не ставились, и если их нет в образе ubuntu-latest, тесты с
+    skipif(not shutil.which(...)) пропускались молча. Стало: job backend их ставит, а прогон с
+    KERVAX_REQUIRE_TOOLS=1 падает при отсутствии любой утилиты из conftest.REQUIRED_TOOLS."""
+    from tests.conftest import REQUIRED_TOOLS
+
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["backend"]
+    runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
+    tests = next(step for step in job["steps"] if str(step.get("run", "")).startswith("pytest "))
+    assert tests.get("env", {}).get("KERVAX_REQUIRE_TOOLS") == "1"
+    assert {"gawk", "restic", "busybox"} <= set(REQUIRED_TOOLS)
+    install = re.search(r"apt-get install [^\n]*", runs)
+    assert install and {"gawk", "mawk", "restic", "busybox"} <= set(install.group(0).split())
+    assert runs.index("apt-get install") < runs.index(tests["run"])
+    # gawk забирает alternatives awk у mawk: awk возвращается на mawk после установки, и прогон это проверяет
+    back = runs.index("update-alternatives --set awk /usr/bin/mawk")
+    assert runs.index("apt-get install") < back < runs.index(tests["run"])
+    # зеркало apt, не ответившее один раз, не роняет job: update повторяется
+    assert re.search(r"for i in 1 2 3; do sudo apt-get update[^\n]*&& break; sleep \d+; done", runs)
+
+
+def test_required_tools_cover_every_tool_the_tests_look_for():
+    """Список conftest.REQUIRED_TOOLS собран руками: новая утилита в which(...) теста без строки в нем
+    снова ушла бы в тихий skip. Имена берутся из кода тестов: which("x"), кортежи утилит рядом с which
+    (TOOLS, for tool in (...)) и оболочки SHELLS."""
+    from tests.conftest import NOT_REQUIRED_TOOLS, REQUIRED_TOOLS
+
+    found: dict[str, str] = {}
+    for path in sorted((ROOT / "backend/tests").glob("*.py")) + sorted((ROOT / "ops/tests").glob("*.py")):
+        if path.resolve() == Path(__file__).resolve():
+            continue  # здесь сами шаблоны поиска
+        src = path.read_text(encoding="utf-8")
+        names = re.findall(r"""which\(\s*["']([\w.+-]+)["']""", src)
+        # which(t) в цикле: перебираемый кортеж (for t in (...)) или TOOLS, по которому идет цикл
+        for var in set(re.findall(r"which\(\s*([a-z_]\w*)\s*\)", src)):
+            loops = re.findall(rf"for\s+{var}\s+in\s+(\w+|\([^()]*\))", src)
+            for loop in loops:
+                if not loop.startswith("("):
+                    tuple_ = re.search(rf"^{loop}\s*=\s*(\([^()]*\))", src, re.M)
+                    loop = tuple_.group(1) if tuple_ else ""
+                names += re.findall(r"""["']([\w.+-]+)["']""", loop)
+        if "which(shell[0])" in src:
+            m = re.search(r"SHELLS\s*=\s*\((.*?)\)\n", src)
+            names += re.findall(r"""\[\s*["']([\w.+-]+)["']""", m.group(1))
+        for name in names:
+            found.setdefault(name, path.name)
+    assert {"seq", "md5sum", "timeout", "dd", "cut", "tar", "busybox"} <= set(found)  # сам поиск работает
+    missing = {n: f for n, f in found.items() if n not in REQUIRED_TOOLS and n not in NOT_REQUIRED_TOOLS}
+    assert not missing, f"добавьте в REQUIRED_TOOLS или NOT_REQUIRED_TOOLS (tests/conftest.py): {missing}"
