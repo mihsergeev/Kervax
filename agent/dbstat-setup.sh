@@ -81,6 +81,10 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.27: whether an image has sh was kept per container name for the run: a container created again
+# under that name from another image meanwhile got the answer of the old one, and a command meant for
+# one container could go to the other. dxe asks for the container id first, keys the answer by it
+# and runs the question and the command in the container of that id.
 # 0.26: the room a container must have left under its memory limit before anything runs in it was a flat
 # 64 MiB: a container limited to 64-128 MiB (a socket proxy, nginx, redis) was never asked. It is a
 # quarter of the limit now, 8 MiB at least and 64 MiB at most, on every level; where the OOM killer takes
@@ -118,7 +122,7 @@
 # container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.26  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.27  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -385,7 +389,7 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
 # no answer in time) gets nothing: docker's error goes to stderr and its exit is returned.
 # seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
 dxe() { # seconds [options] container command...
-  local t=$1 o=() s e r=0
+  local t=$1 o=() s e r=0 c
   shift
   while :; do
     case "$1" in
@@ -394,23 +398,28 @@ dxe() { # seconds [options] container command...
       *) break ;;
     esac
   done
-  s=$(awk -F'\t' -v c="$1" '$1 == c { print $2; exit }' "${DXSH:-/dev/null}" 2>/dev/null)
+  # The container by its id: the answer about sh is of that container, and the command goes to it,
+  # not to one created under the same name meanwhile from another image. No id (an old runtime) -
+  # by the name, as it was given
+  c=$(timeout 10 docker inspect --type container -f '{{.Id}}' "$1" < /dev/null 2>/dev/null) || c=""
+  case $c in *[!0-9a-f]*|'') c=$1 ;; *) [ "${#c}" = 64 ] || c=$1 ;; esac
+  s=$(awk -F'\t' -v c="$c" '$1 == c { print $2; exit }' "${DXSH:-/dev/null}" 2>/dev/null)
   if [ -z "$s" ]; then
     # the question has its own time limit even when the command has none, and never reads stdin
-    e=$(timeout "$([ "$t" -gt 0 ] && [ "$t" -le 30 ] && echo "$t" || echo 30)" docker exec "$1" sh -c : < /dev/null 2>&1) || r=$?
+    e=$(timeout "$([ "$t" -gt 0 ] && [ "$t" -le 30 ] && echo "$t" || echo 30)" docker exec "$c" sh -c : < /dev/null 2>&1) || r=$?
     case $r in
       0) s="sh" ;;
       126|127) s=bare ;;
       *) [ -z "$e" ] || printf '%s\n' "$e" >&2
          return "$r" ;;
     esac
-    [ -z "${DXSH:-}" ] || printf '%s\t%s\n' "$1" "$s" >> "$DXSH"
+    [ -z "${DXSH:-}" ] || printf '%s\t%s\n' "$c" "$s" >> "$DXSH"
   fi
   if [ "$s" = sh ]; then
     # shellcheck disable=SC2016
-    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}"
+    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$c" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}"
   else
-    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@"
+    timeout "$t" docker exec ${o[@]+"${o[@]}"} "$c" "${@:2}"
   fi
 }
 # docker exec into a container only when dx_why lets it; once per container and run, the answer
