@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
   ApiError,
   getAnsibleAccess,
@@ -84,6 +84,7 @@ const SECS: SecDef[] = [
 // Окно Ansible как карточка сервера: что ansible получит от панели (группы инвентаря с нодами
 // и командами) и токен, по которому плагин инвентаря эти группы спрашивает
 export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [acc, setAcc] = useState<AnsibleAccess | null>(null)
@@ -257,9 +258,9 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>Ansible</h3>
+          <h3 id={titleId}>Ansible</h3>
           {state && <span className={`small ${enabled ? 'muted' : 't-degraded'}`}>{state}</span>}
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}

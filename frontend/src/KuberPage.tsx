@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
@@ -335,6 +335,7 @@ function CronRunModal({
   onClose: () => void
   onGone?: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const { canLogs } = useAuth()
   const last = cj.last
@@ -354,9 +355,9 @@ function CronRunModal({
   if (cj.ttl != null) keep.push(t('Job удаляется через {n} с после конца (ttlSecondsAfterFinished)', { n: cj.ttl }))
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3 className="mono">
+          <h3 id={titleId} className="mono">
             {cj.ns}/{cj.name} <span className="muted small">· <CountryFlag code={server.country} /> {server.name}</span>
           </h3>
           <button className="ghost" onClick={onClose}>
@@ -501,6 +502,7 @@ function PodLogsModal({
   onClose: () => void
   onGone?: () => void // пода уже нет (пересоздан): обновить список
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   // через ref: onChanged родителя меняется на каждом его обновлении и перезапускал бы логи
   const gone = useRef(onGone)
@@ -564,9 +566,9 @@ function PodLogsModal({
   const view = truncated ? logs!.slice(-VIEW_MAX) : logs
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3 className="mono">
+          <h3 id={titleId} className="mono">
             {pod.name} <span className="muted small">· {pod.ns}{prev ? ` · ${t('прошлый запуск')}` : ''} · <CountryFlag code={server.country} /> {server.name}</span>
           </h3>
           <button className="ghost" onClick={onClose}>
@@ -825,6 +827,7 @@ function KubeHostModal({
   onChanged: () => void
   onAddNode: (n: KubeNodeRef) => void // завести ноду кластера в панели (форма добавления сервера)
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   // логи - тоже команда агенту (POST): учетке только для просмотра - если админ разрешил галкой
   const { canLogs, isViewer } = useAuth()
@@ -1163,13 +1166,13 @@ function KubeHostModal({
   const empty = (text: string) => <div className="srv-empty">{text}</div>
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">

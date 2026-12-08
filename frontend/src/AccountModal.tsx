@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import {
   ApiError,
@@ -46,6 +46,7 @@ const SECS: SecDef[] = [
 const fmt = (iso: string) => new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 export function AccountModal({ onClose, onUnauthorized }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [sec, setSec] = useState('over')
@@ -177,9 +178,9 @@ export function AccountModal({ onClose, onUnauthorized }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Моя учетка')}</h3>
+          <h3 id={titleId}>{t('Моя учетка')}</h3>
           {user && <span className="muted small">{user.username}</span>}
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}

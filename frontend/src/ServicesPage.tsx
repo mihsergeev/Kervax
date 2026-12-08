@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { activateHomeRow } from './homeKeyboard'
 import { createPortal } from 'react-dom'
 import {
@@ -1874,6 +1874,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
   initialService?: string | null
   sites: SitesCtx // «какие домены уже мониторятся» + как завести новый
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const s = srv.server
@@ -2097,13 +2098,13 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card detail detail-server hs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card detail detail-server hs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">

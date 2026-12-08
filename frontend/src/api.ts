@@ -260,8 +260,8 @@ function invalidWhat(e: Invalid): string {
     case 'int_from_float':
       return tr('нужно целое число')
     case 'value_error':
-      // свои проверки бэкенда пишут текст сами
-      return (e.msg ?? '').replace(/^Value error, /, '')
+      // свои проверки бэкенда пишут текст сами, по-русски: английской панели - перевод
+      return errText((e.msg ?? '').replace(/^Value error, /, ''))
   }
   return e.msg ?? ''
 }

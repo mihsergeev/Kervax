@@ -2,7 +2,7 @@
 // режим (банит, только наблюдает, выключен), где бан на ноде не работает, активные баны (за что, где,
 // до когда, разбанить), кого бы забанило в наблюдении, свои адреса, стучавшие в ловушки, и история.
 // Белый список и сводка банов - общие для панели, правятся тут же, в окне "Белый список и сводка"
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import {
   ApiError, autobanCommand, autobanSettings, backupCommandStatus, saveAutobanSettings, serverAutoban,
   type AutobanBan, type AutobanData, type AutobanSettings, type Server,
@@ -204,6 +204,7 @@ function BanList({ t, title, rows, onUnban, busy }: {
 
 // Белый список автобана и сводка банов: общие для всех серверов панели
 function AutobanSettingsModal({ onClose }: { onClose: () => void }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [cfg, setCfg] = useState<AutobanSettings | null>(null)
   const [text, setText] = useState('')
@@ -246,9 +247,9 @@ function AutobanSettingsModal({ onClose }: { onClose: () => void }) {
   }
   return (
     <div className="modal-backdrop" onClick={close}>
-      <div className="card modal alerts-modal al-small" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal alerts-modal al-small" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Автобан: белый список и сводка')}</h3>
+          <h3 id={titleId}>{t('Автобан: белый список и сводка')}</h3>
           <button className="ghost" onClick={close}>{t('Закрыть')}</button>
         </div>
         {!cfg ? <div className="muted small">{t('Загрузка...')}</div> : (

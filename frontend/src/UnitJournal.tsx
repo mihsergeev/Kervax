@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { backupCommand, backupCommandStatus, type Server } from './api'
 import { useAuth } from './auth'
@@ -63,6 +63,7 @@ const ERR_RE = /\b(error|failed|failure|fatal|panic|critical|segfault|oom|killed
 const WARN_RE = /\b(warn|warning|deprecated|timeout|timed out|retry)\b/i
 
 export function JournalModal({ server: s, unit: unit0, onClose }: { server: Server; unit: string; onClose: () => void }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const known = useMemo(() => knownUnits(s), [s])
@@ -152,9 +153,9 @@ export function JournalModal({ server: s, unit: unit0, onClose }: { server: Serv
   const bySize = !cut && (text?.length ?? 0) >= 80_000
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal logs-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal logs-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3 className="mono">
+          <h3 id={titleId} className="mono">
             {title} <span className="muted small">· <CountryFlag code={s.country} /> {s.name}</span>
           </h3>
           <button className="ghost" onClick={onClose}>

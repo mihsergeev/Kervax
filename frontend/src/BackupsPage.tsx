@@ -80,17 +80,16 @@ function coverageLine(audit: BackupAudit[], selfDb: boolean, t: (k: string, p?: 
   return [okDb && t('бэкапится баз: {n}', { n: okDb }), ownDb && t('бэкапите сами: {n}', { n: ownDb })].filter(Boolean).join(', ')
 }
 
+// signal - закрытие карточки: команда уже у агента и доработает сама, а ждать ее итог
+// (до 24 с) некому, опрос статуса прекращается
 async function runAndWait(
   serverId: number,
   body: Parameters<typeof backupCommand>[1],
+  signal?: AbortSignal,
 ): Promise<BackupCommand> {
   const c = await backupCommand(serverId, body)
-  let last = c
-  for (let i = 0; i < 60 && last.status !== 'done' && last.status !== 'error'; i++) {
-    await new Promise((r) => setTimeout(r, 400))
-    last = await backupCommandStatus(serverId, c.id)
-  }
-  return last
+  signal?.throwIfAborted()
+  return waitCommand(c, () => backupCommandStatus(serverId, c.id), 60, signal, 400)
 }
 
 // Вкладка «Бэкапы» (Фаза 1 — статус, read-only): компактный список нод с restic-бэкапом;
@@ -347,6 +346,7 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
   const { t } = useI18n()
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const closed = useUnmountSignal()
   const [schedule, setSchedule] = useState(() => {
     const [h, m] = (b.schedule || '').split(':')
     return h && m ? `${h.padStart(2, '0')}:${m}` : ''
@@ -359,17 +359,19 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
   )
 
   const run = async (label: string, body: Parameters<typeof backupCommand>[1]) => {
+    const signal = closed()
     setBusy(label)
     setMsg(null)
     try {
-      const res = await runAndWait(s.id, body)
+      const res = await runAndWait(s.id, body, signal)
       const st = cmdState(res)
       setMsg({ ok: st === 'ok', text: st === 'wait' ? cmdWaitText() : helperText(res.result, t) || (st === 'ok' ? t('готово') : t('ошибка')) })
       onChanged()
     } catch (e) {
+      if (isAbort(e, signal)) return
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
-      setBusy(null)
+      if (!signal.aborted) setBusy(null)
     }
   }
 
@@ -404,23 +406,27 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
     }
     // смена путей может урезать бэкап — подтверждаем только если пути реально менялись
     if (pathsDirty && !window.confirm(t('Применить новый список путей ({mode}, {n} шт.)?', { mode, n: curList.length }))) return
+    const signal = closed()
     setBusy('save'); setMsg(null)
     try {
       if (winDirty) await updateServer(s.id, { backup_deadline_hour: deadline, backup_anytime: anytime })
       if (schedDirty) {
-        const r = await runAndWait(s.id, { action: 'set_schedule', schedule })
+        // пути уходят после ответа по расписанию: закрытие карточки не обрывает сохранение на середине
+        const r = await runAndWait(s.id, { action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
       }
       if (pathsDirty) {
-        const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList })
+        const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList }, signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
       }
+      if (signal.aborted) return
       setMsg({ ok: true, text: t('Сохранено') })
       onChanged()
     } catch (e) {
+      if (isAbort(e, signal)) return
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
-      setBusy(null)
+      if (!signal.aborted) setBusy(null)
     }
   }
   const runNow = () => {
@@ -963,10 +969,12 @@ function BackupModal({
   onReinstall?: () => void // "Настроить бэкап" поверх существующего (форма спросит согласие)
   onOpenDest?: (s: Server) => void // открыть сервер бэкапов из строки "куда"
 }) {
+  const titleId = useId()
   const { isAdmin } = useAuth()
   const { t } = useI18n()
   const [rbusy, setRbusy] = useState(false)
   const [rmsg, setRmsg] = useState<string | null>(null)
+  const closed = useUnmountSignal()
   const [growthAck, setGrowthAck] = useState<number | null>(null)
   const [growthBusy, setGrowthBusy] = useState(false)
   const [growthError, setGrowthError] = useState('')
@@ -991,17 +999,19 @@ function BackupModal({
   const resticUpdateBlocked = canManage && b.manageable && resticOld && !resticUpdateReady
   const updateRestic = async () => {
     if (!window.confirm(t('Обновить restic до {v}? Скачает с github, сверит sha256, заменит бинарь. Конфиг бэкапа не трогается.', { v: RESTIC_TARGET }))) return
+    const signal = closed()
     setRbusy(true); setRmsg(null)
     try {
-      const res = await runAndWait(s.id, { action: 'restic_update' })
+      const res = await runAndWait(s.id, { action: 'restic_update' }, signal)
       const ok = cmdState(res) === 'ok'
       setRmsg(cmdState(res) === 'wait' ? cmdWaitText() : ok ? (helperText(res.result, t) || t('готово')) : (helperText(res.result, t) || t('не удалось')))
       if (ok) setRdone(true)   // прячем кнопку до подтверждения отчётом
       onChanged()
     } catch (e) {
+      if (isAbort(e, signal)) return
       setRmsg(e instanceof Error ? e.message : t('ошибка'))
     } finally {
-      setRbusy(false)
+      if (!signal.aborted) setRbusy(false)
     }
   }
   const row = (k: string, v: ReactNode) => (
@@ -1160,13 +1170,13 @@ function BackupModal({
 
   return createPortal(
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
@@ -2388,6 +2398,7 @@ function RestServerUpdate({ server: s, info, onChanged }: {
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
   const [done, setDone] = useState(false)
+  const closed = useUnmountSignal()
   const ver = info.version || ''
   const old = !!ver && verLt(ver, RESTSRV_TARGET)
   if (!old || done) {
@@ -2397,17 +2408,19 @@ function RestServerUpdate({ server: s, info, onChanged }: {
   }
   const update = async () => {
     if (!window.confirm(t('Обновить образ rest-server до {v}? Перекачает образ и перезапустит контейнер (~30с недоступности). Репозитории лежат вне образа — не пострадают.', { v: RESTSRV_TARGET }))) return
+    const signal = closed()
     setBusy(true); setMsg(null)
     try {
-      const res = await runAndWait(s.id, { action: 'update_image' })
+      const res = await runAndWait(s.id, { action: 'update_image' }, signal)
       const ok = cmdState(res) === 'ok'
       setMsg(cmdState(res) === 'wait' ? cmdWaitText() : ok ? (helperText(res.result, t) || t('готово')) : (helperText(res.result, t) || t('не удалось')))
       if (ok) setDone(true)
       onChanged()
     } catch (e) {
+      if (isAbort(e, signal)) return
       setMsg(e instanceof Error ? e.message : t('ошибка'))
     } finally {
-      setBusy(false)
+      if (!signal.aborted) setBusy(false)
     }
   }
   return (
@@ -2486,6 +2499,7 @@ function BackupServerModal({ server: s, info, servers, canAct, initialSec, onCha
   initialSec?: string | null // из ссылки алерта или с главной: ?backupsrv=id&sec=cleanup
   onChanged: () => Promise<void>; onMoveStorage: () => void; onClose: () => void; underlay: boolean
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const { isAdmin } = useAuth()
   const [q, setQ] = useState('')
@@ -2714,13 +2728,13 @@ function BackupServerModal({ server: s, info, servers, canAct, initialSec, onCha
 
   return createPortal(
     <div className="modal-backdrop" inert={underlay}>
-      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
@@ -3173,6 +3187,7 @@ const NODE_COV_SECTIONS: SecDef[] = [
 function NodeCoverageModal({ server: s, canManage, initialSec, onChanged, onClose }: {
   server: Server; canManage: boolean; initialSec?: string | null; onChanged: () => void; onClose: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [active, setActive] = useState<string>(initialSec ?? '')
   const layoutRef = useRef<HTMLDivElement>(null)
@@ -3214,13 +3229,13 @@ function NodeCoverageModal({ server: s, canManage, initialSec, onChanged, onClos
   )
   return createPortal(
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card detail detail-server hs-modal" onClick={(e) => e.stopPropagation()}>
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
             {s.backup_not_required && <span className="type-chip">{t('бэкап не требуется')}</span>}
           </div>
@@ -3645,6 +3660,7 @@ function DeployServerModal({ server: s, move, onClose, onRefresh }: {
 function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   server: Server; backupServers: Server[]; onClose: () => void; onDone: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   // на ноде уже есть бэкап (то же правило, что у раздела): настройка только поверх, с согласия.
   // found: список устарел, а бэкап на сервере уже есть (ответ 409) - тоже только поверх
@@ -3735,9 +3751,9 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
 
   return createPortal(
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3>{t('Настроить бэкап')}: {s.name}</h3>
+          <h3 id={titleId}>{t('Настроить бэкап')}: {s.name}</h3>
           <button className="ghost" onClick={onClose}>{t('Закрыть')}</button>
         </div>
         {backupServers.length === 0 ? (

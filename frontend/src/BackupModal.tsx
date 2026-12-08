@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
   exportBackup,
@@ -94,6 +94,7 @@ function untilShort(iso: string, t: (k: string, p?: Record<string, string | numb
 }
 
 export function BackupModal({ onClose, onUnauthorized }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const [ov, setOv] = useState<BackupOverview | null>(null)
   const [want, setWant] = useState<Want>({ interval: 24, keep: 14 })
@@ -261,9 +262,9 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
   const cur = SECS.find((s) => s.id === sec) ?? SECS[0]
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Бэкап')}</h3>
+          <h3 id={titleId}>{t('Бэкап')}</h3>
           {ov && (
             <span className={`small ${off ? 't-degraded' : 'muted'}`}>
               {off ? t('автобэкап выключен') : last ? t('последний {a}', { a: ago(last.created_at) }) : t('бэкапов еще нет')}

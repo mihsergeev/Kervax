@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, getDepMap, type DepMap, type DepMapCheck, type DepMapServer } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { useI18n } from './i18n'
@@ -101,6 +101,7 @@ function shownTarget(c: DepMapCheck): string {
 }
 
 export function DepMapModal({ onClose, onUnauthorized, onOpen }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [data, setData] = useState<DepMap | null>(null)
@@ -542,9 +543,9 @@ export function DepMapModal({ onClose, onUnauthorized, onOpen }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Карта зависимостей')}</h3>
+          <h3 id={titleId}>{t('Карта зависимостей')}</h3>
           {data && (
             <span className="muted small">
               {t('серверов: {s}, мониторов: {c}', { s: data.servers.length, c: data.checks.length })}

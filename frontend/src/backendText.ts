@@ -531,6 +531,12 @@ const PHRASES: Rule[] = [
   // строки шума в истории алертов (alert_what.py)
   [/ выше порога/g, ' above threshold'],
   [/^до ([\d.]+%)/g, 'up to $1'],
+  // отказы проверок полей (app/schemas.py) и восстановления из файла бэкапа панели (app/backup.py)
+  [/^путь должен начинаться с \/: /g, 'the path must start with /: '],
+  [/^недопустимый путь: /g, 'invalid path: '],
+  [/^недопустимый каталог дампов: /g, 'invalid dump directory: '],
+  [/^неизвестные разделы: /g, 'unknown sections: '],
+  [/^Несовместимая версия бэкапа: /g, 'Incompatible backup version: '],
 ]
 
 // Общие куски, которые встречаются внутри фраз

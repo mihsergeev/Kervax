@@ -1,4 +1,4 @@
-import { useState, type ReactNode, type Ref } from 'react'
+import { useId, useState, type ReactNode, type Ref } from 'react'
 import { CardNav, type SecDef } from './cardLayout'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
@@ -13,6 +13,7 @@ export function CheckEditWindow({
   sec,
   side,
   dirty,
+  noteUnsaved,
   busy,
   err,
   canSave,
@@ -27,6 +28,8 @@ export function CheckEditWindow({
   sec: string
   side?: Record<string, string>
   dirty: boolean
+  // недописанная заметка: сохраняется отдельно от формы, но закрытие окна теряет и ее
+  noteUnsaved?: boolean
   busy: boolean
   err: string | null
   canSave: boolean
@@ -37,18 +40,19 @@ export function CheckEditWindow({
   onClose: () => void
   children: ReactNode
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const close = () => {
-    if (dirty && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    if ((dirty || noteUnsaved) && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
     onClose()
   }
   useEscape(close)
   const cur = secs.find((x) => x.id === sec) ?? secs[0]
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{title}</h3>
+          <h3 id={titleId}>{title}</h3>
           <span className="muted small">{t('настройки')}</span>
           <button className="ghost" onClick={close}>
             {t('Закрыть')}
@@ -125,6 +129,7 @@ const CERT_SECS: SecDef[] = [
 export function CertEdit({
   title,
   note,
+  noteUnsaved,
   initialSec,
   err,
   onDelete,
@@ -132,6 +137,7 @@ export function CertEdit({
 }: {
   title: string
   note: ReactNode
+  noteUnsaved?: boolean
   initialSec?: string
   err: string | null
   onDelete?: () => void
@@ -141,7 +147,7 @@ export function CertEdit({
   const secs = onDelete ? CERT_SECS : CERT_SECS.filter((x) => x.id !== 'del')
   const [sec, setSec] = useState(() => (secs.some((x) => x.id === initialSec) ? initialSec! : 'cert'))
   return (
-    <CheckEditWindow title={title} secs={secs} sec={sec} dirty={false} busy={false} err={err} canSave={false} onGo={setSec} onClose={onClose}>
+    <CheckEditWindow title={title} secs={secs} sec={sec} dirty={false} noteUnsaved={noteUnsaved} busy={false} err={err} canSave={false} onGo={setSec} onClose={onClose}>
       {sec === 'note' ? (
         note
       ) : sec === 'del' && onDelete ? (

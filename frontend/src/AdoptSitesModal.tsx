@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
@@ -315,6 +315,7 @@ export function AdoptSitesModal({
   onIgnored?: (domains: string[], ignore: boolean) => void
   onOpenCheck?: (id: number) => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [q, setQ] = useState('')
   const [group, setGroup] = useState('')
@@ -579,9 +580,9 @@ export function AdoptSitesModal({
 
   return createPortal(
     <div className="modal-backdrop">
-      <div className="card modal adopt-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal adopt-modal" role="dialog" aria-labelledby={titleId} aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3>{title}</h3>
+          <h3 id={titleId}>{title}</h3>
           <button className="ghost" onClick={close}>{t('Закрыть')}</button>
         </div>
 

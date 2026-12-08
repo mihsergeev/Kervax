@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, alertHistory, type AlertEventDto, type AlertHistory, type AlertHistoryQuery, type ReportNoise } from './api'
 import { CardNav, type SecDef } from './cardLayout'
 import { useI18n } from './i18n'
@@ -22,6 +22,7 @@ const errorMessage = (e: unknown) => e instanceof Error ? e.message : String(e)
 // сводке - что шумело: что именно и где, как в отчете; у самых шумных объектов свой раздел с
 // их сообщениями; "Все сообщения" - лента с поиском и отбором.
 export function AlertHistoryModal({ onClose, onUnauthorized, initialTarget, onOpen }: Props) {
+  const titleId = useId()
   const { t, lang } = useI18n()
   useEscape(onClose)
   const [days, setDays] = useState(7)
@@ -303,9 +304,9 @@ export function AlertHistoryModal({ onClose, onUnauthorized, initialTarget, onOp
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('История алертов')}</h3>
+          <h3 id={titleId}>{t('История алертов')}</h3>
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}
           </button>

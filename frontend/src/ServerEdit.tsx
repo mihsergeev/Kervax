@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { type GreView, type RelayView } from './api'
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
@@ -173,6 +173,7 @@ export function ServerEditModal({
   gre,
   host,
   note,
+  noteUnsaved,
   initialSec,
   devHint,
   agentSourceGuardEnabled,
@@ -191,6 +192,7 @@ export function ServerEditModal({
   gre?: GreView | null
   host: string // имя ноды для ansible -l (как в "Требует действий")
   note: ReactNode // заметка: сохраняется сразу, отдельно от формы
+  noteUnsaved?: boolean // в заметке недописанный текст: закрытие окна спрашивает и про него
   initialSec?: string
   devHint?: boolean // имя или группа похожи на разработку, а пометки нет (backend dev_mode.looks_dev)
   agentSourceGuardEnabled: boolean
@@ -198,6 +200,7 @@ export function ServerEditModal({
   onCancel: () => void
   onDelete: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const { isAdmin } = useAuth()
   const secs = windows ? SECS.filter((x) => WINDOWS_EDIT_SECTIONS.has(x.id)) : SECS
@@ -206,7 +209,7 @@ export function ServerEditModal({
   const [form0] = useState(() => JSON.stringify(form))
   const dirty = JSON.stringify(form) !== form0
   const close = () => {
-    if (dirty && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    if ((dirty || noteUnsaved) && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
     onCancel()
   }
   useEscape(close)
@@ -575,9 +578,9 @@ export function ServerEditModal({
   const cur = SECS.find((x) => x.id === sec)!
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{form.name.trim() || t('Сервер')}</h3>
+          <h3 id={titleId}>{form.name.trim() || t('Сервер')}</h3>
           <span className="muted small">{t('настройки')}</span>
           <button className="ghost" onClick={close}>
             {t('Закрыть')}

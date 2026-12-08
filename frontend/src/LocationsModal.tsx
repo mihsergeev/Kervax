@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
   createLocation,
@@ -52,6 +52,7 @@ const isDown = (c?: LocSiteCell) => c?.status === 'down'
 const isOk = (c?: LocSiteCell) => c?.status === 'up' || c?.status === 'degraded'
 
 export function LocationsModal({ onClose, onUnauthorized, onOpenCheck }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const [locs, setLocs] = useState<Location[] | null>(null)
   const [ov, setOv] = useState<LocationsOverview | null>(null)
@@ -233,9 +234,9 @@ export function LocationsModal({ onClose, onUnauthorized, onOpenCheck }: Props) 
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Локации')}</h3>
+          <h3 id={titleId}>{t('Локации')}</h3>
           <span className="muted small lc-sub">{t('Откуда панель проверяет сайты и порты нод')}</span>
           <button className="ghost" onClick={close}>
             {t('Закрыть')}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
   checksOverview,
@@ -165,6 +165,7 @@ const byWhen = (a: MaintWindow, b: MaintWindow) =>
   rank(a) - rank(b) || (a.next_start ?? a.starts_at).localeCompare(b.next_start ?? b.starts_at)
 
 export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const [items, setItems] = useState<MaintWindow[] | null>(null)
@@ -403,9 +404,9 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Окна обслуживания')}</h3>
+          <h3 id={titleId}>{t('Окна обслуживания')}</h3>
           {items && sorted.length > 0 && (
             <span className={`small ${live.length ? 't-degraded' : 'muted'}`}>
               {live.length

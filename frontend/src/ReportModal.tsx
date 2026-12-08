@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { ApiError, getReport, type Report, type ReportNoise } from './api'
 import { useAuth } from './auth'
 import { useBranding } from './BrandLogo'
@@ -106,6 +106,7 @@ function DayBars({ labels, series, fmt, t }: { labels: string[]; series: Series[
 }
 
 export function ReportModal({ onClose, onUnauthorized, onOpen }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const { sections } = useAuth()
@@ -215,9 +216,9 @@ export function ReportModal({ onClose, onUnauthorized, onOpen }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className={`card modal alerts-modal${inv ? ' al-wide' : ''}`} onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className={`card modal alerts-modal${inv ? ' al-wide' : ''}`} onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Отчет')}</h3>
+          <h3 id={titleId}>{t('Отчет')}</h3>
           {data && !inv && (
             <span className="muted small">
               {fmtDay(data.since)} - {fmtDay(data.until)}

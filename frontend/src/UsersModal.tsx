@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
   createUser,
@@ -129,6 +129,7 @@ function accessLines(u: UserCard, t: T): string[] {
 }
 
 export function UsersModal({ onClose, onUnauthorized }: Props) {
+  const titleId = useId()
   const { t } = useI18n()
   const { username: meName } = useAuth()
   const [ov, setOv] = useState<UsersOverview | null>(null)
@@ -361,9 +362,9 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('Пользователи')}</h3>
+          <h3 id={titleId}>{t('Пользователи')}</h3>
           {ov && <span className="muted small">{t('учеток: {n}', { n: users.length })}</span>}
           <button className="ghost" onClick={close}>
             {t('Закрыть')}

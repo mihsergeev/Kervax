@@ -4,6 +4,7 @@
 import type { KeyboardEvent } from 'react'
 import { badNum } from '../src/checkUtils'
 import { activateHomeRow } from '../src/homeKeyboard'
+import { NO_NOTE_DRAFT, noteUnsaved } from '../src/noteDraft'
 import { retentionCuts } from '../src/retentionCut'
 import { trafficLimitOk } from '../src/units'
 
@@ -30,4 +31,14 @@ const press = (key: string, target: object) => {
 }
 const keys = { rowEnter: press('Enter', row), rowSpace: press(' ', row), chipEnter: press('Enter', chip), chipSpace: press(' ', chip), rowTab: press('Tab', row) }
 
-console.log(JSON.stringify({ bulk, traffic, retention, keys }))
+// черновик заметки: окно правки спрашивает при закрытии, только если есть что терять
+const note = {
+  closed: noteUnsaved(NO_NOTE_DRAFT, 'old'),
+  same: noteUnsaved({ editing: true, text: ' old ' }, 'old'),
+  changed: noteUnsaved({ editing: true, text: 'new' }, 'old'),
+  emptyNew: noteUnsaved({ editing: true, text: '  ' }, undefined),
+  typedNew: noteUnsaved({ editing: true, text: 'new' }, ''),
+  cleared: noteUnsaved({ editing: true, text: '' }, 'old'),
+}
+
+console.log(JSON.stringify({ bulk, traffic, retention, keys, note }))

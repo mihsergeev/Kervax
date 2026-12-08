@@ -124,6 +124,7 @@ import { useAuth } from './auth'
 import { AlertHistoryModal } from './AlertHistoryModal'
 import type { Section } from './App'
 import { NoteBar } from './NoteBar'
+import { NO_NOTE_DRAFT, noteUnsaved, useNoteDraft } from './noteDraft'
 import { ServerDeps, useDependentChecks } from './ParentBar'
 import { TimelineCard, TL_ICON } from './TimelineCard'
 import { PackagesCard } from './PackagesCard'
@@ -6043,6 +6044,7 @@ export function EnrollModal({
   onUnauthorized: () => void
   allowWindows?: boolean
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [name, setName] = useState(initial?.name ?? '')
@@ -6083,9 +6085,9 @@ export function EnrollModal({
 
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal" onClick={(e) => e.stopPropagation()}>
         <div className="clients-head">
-          <h3>{t('Добавить сервер')}</h3>
+          <h3 id={titleId}>{t('Добавить сервер')}</h3>
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}
           </button>
@@ -6241,6 +6243,7 @@ export function InstallModal({
   mode?: InstallMode // с чего открыть выбор пути (подсказка "агент не достает до панели")
   platform?: AgentPlatform
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const [copied, setCopied] = useState('')
   const [selectedPlatform, setSelectedPlatform] = useState<AgentPlatform>(platform ?? enroll.server.last_report?.platform ?? 'linux')
@@ -6325,9 +6328,9 @@ export function InstallModal({
   }
   return (
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal ic-modal" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{title ?? t('Сервер создан')}</h3>
+          <h3 id={titleId}>{title ?? t('Сервер создан')}</h3>
           <span className="ic-name mono">{enroll.server.name}</span>
           <button className="ghost" onClick={close}>
             {t('Закрыть')}
@@ -6746,6 +6749,7 @@ function ServerChartModal({
   metricKey: MetricKey
   onClose: () => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const [hours, setHours] = useState(6)
@@ -6789,12 +6793,12 @@ function ServerChartModal({
 
   return (
     <div className="modal-backdrop chart-full-backdrop">
-      <div role="dialog" aria-modal="true" className="card chart-full">
+      <div role="dialog" aria-labelledby={`${titleId} ${titleId}-m`} aria-modal="true" className="card chart-full">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${server.online ? 'sdot-up' : 'sdot-down'}`} />
-            <h3>{server.name}</h3>
-            <span className="chart-full-metric">{mc.title}</span>
+            <h3 id={titleId}>{server.name}</h3>
+            <span id={`${titleId}-m`} className="chart-full-metric">{mc.title}</span>
           </div>
           <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
             ✕
@@ -6879,6 +6883,7 @@ function ServerDetail({
   // проблема разбирается в другом разделе панели (Бэкапы, Кубер): закрыть карточку и открыть там
   onOpenSection?: (section: Section, srv?: boolean, sec?: string) => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   const { isAdmin, isViewer } = useAuth()
   const canReissue = !isViewer && (isAdmin || (!s.first_report_at && !s.last_seen))
@@ -6919,6 +6924,12 @@ function ServerDetail({
   const [hours, setHours] = useState(6)
   const [zoomKey, setZoomKey] = useState<MetricKey | null>(null)
   const [editing, setEditing] = useState(false)
+  // черновик заметки - здесь, а не в разделе окна настроек: окно спрашивает про него при закрытии
+  const [noteDraft, setNoteDraft] = useNoteDraft()
+  const closeEdit = () => {
+    setEditing(false)
+    setNoteDraft(NO_NOTE_DRAFT)
+  }
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
   const skipUpdatesAtOpen = useRef(false)
@@ -7150,8 +7161,18 @@ function ServerDetail({
           setSaveErr(e instanceof Error ? t(e.message) : t('Ошибка'))
           return
         }
+      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
+      if (noteUnsaved(noteDraft, s.note))
+        try {
+          await setServerNote(s.id, noteDraft.text.trim())
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+          onChanged()
+          setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
+          return
+        }
       onChanged()
-      setEditing(false)
+      closeEdit()
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) return onUnauthorized()
       setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
@@ -7361,13 +7382,13 @@ function ServerDetail({
   return (
     <>
     <div className="modal-backdrop">
-      <div role="dialog" aria-modal="true" className="card detail detail-server">
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card detail detail-server">
         <div className="detail-head">
           <div className="detail-title">
             <span className={`sdot ${s.online ? 'sdot-up' : 'sdot-down'}`} />
             <OsIcon os={windows ? 'Windows' : s.os} size={18} />
             <CountryFlag code={s.country} />
-            <h3>{s.name}</h3>
+            <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
             {s.onboard && <span className="type-chip onb-chip">{t('подключается')}</span>}
             {s.is_dev && (
@@ -8077,6 +8098,8 @@ function ServerDetail({
             by={s.note_by}
             at={s.note_at}
             canEdit={!isViewer}
+            draft={noteDraft}
+            onDraft={setNoteDraft}
             onSave={async (text) => {
               try {
                 await setServerNote(s.id, text)
@@ -8088,8 +8111,9 @@ function ServerDetail({
             }}
           />
         }
+        noteUnsaved={noteUnsaved(noteDraft, s.note)}
         onSubmit={submitEdit}
-        onCancel={() => setEditing(false)}
+        onCancel={closeEdit}
         onDelete={() => setDeleteIds([s.id])}
       />
     )}

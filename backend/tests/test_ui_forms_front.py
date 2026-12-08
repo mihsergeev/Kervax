@@ -2,14 +2,16 @@
 
 - массовая правка мониторов не шлет нечисловое значение (NaN уходил в JSON как null, и панель
   пыталась записать пустое значение во все мониторы), лимит трафика не снимается мусором в поле;
-- поля и окна не теряют ввод молча: описание проблемы, недописанная заметка, свои пути бэкапа,
-  уменьшение срока хранения спрашивают;
+- поля и окна не теряют ввод молча: описание проблемы, недописанная заметка (и Esc, и кнопка
+  "Закрыть" или "Отмена" окна правки), свои пути бэкапа, уменьшение срока хранения спрашивают;
+- английская панель переводит отказ своей проверки поля (422 value_error), а не показывает его
+  по-русски;
 - не админ не получает 403 за свой каталог дампов после нажатия, "проверять изнутри" не молчит,
   когда панель пропустила мониторы;
 - опрос списка мониторов, карточки монитора, окна установки агента, проб доменов и окон
   обслуживания идет через poll.ts: без наложения, со сроком, старый ответ не ложится поверх нового;
-- кнопки-символы подписаны для скринридера, окна размечены как диалоги, раскрывашки и чипы
-  доступны с клавиатуры.
+- кнопки-символы подписаны для скринридера, окна размечены как диалоги и названы своим
+  заголовком, раскрывашки и чипы доступны с клавиатуры.
 
 Логику полей проверяет frontend/tests/formGuards.check.ts (rolldown из node_modules фронта),
 разводку по окнам - чтение исходников."""
@@ -36,6 +38,22 @@ def result(tmp_path_factory):
     subprocess.run(
         [node, str(CLI), "tests/formGuards.check.ts", "--format", "esm", "--platform", "node",
          "--banner", "globalThis.localStorage={getItem(){return null},setItem(){},removeItem(){}};",
+         "-o", str(out)],
+        cwd=FRONT, check=True, capture_output=True,
+    )
+    run = subprocess.run([node, str(out)], cwd=FRONT, check=True, capture_output=True, text=True)
+    return json.loads(run.stdout)
+
+
+@pytest.fixture(scope="module")
+def en_result(tmp_path_factory):
+    node = shutil.which("node")
+    if not node or not CLI.exists():
+        pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
+    out = tmp_path_factory.mktemp("ui-lang") / "check.mjs"
+    subprocess.run(
+        [node, str(CLI), "tests/langText.check.ts", "--format", "esm", "--platform", "node",
+         "--banner", "globalThis.localStorage={getItem(k){return k==='kervax_lang'?'en':null},setItem(){},removeItem(){}};",
          "-o", str(out)],
         cwd=FRONT, check=True, capture_output=True,
     )
@@ -88,7 +106,32 @@ def test_problem_report_asks_before_close():
 
 def test_note_draft_holds_escape():
     body = components("NoteBar.tsx")["NoteBar"]
-    assert "useEscapeHold(editing && draft.trim() !== text" in body
+    assert "useEscapeHold(noteUnsaved(draft, note)" in body
+
+
+def test_note_draft_is_asked_on_any_close(result):
+    n = result["note"]
+    assert n == {"closed": False, "same": False, "changed": True, "emptyNew": False, "typedNew": True, "cleared": True}
+    # черновик живет в карточке: раздел "Заметка" окна правки при переходе в другой раздел пропадает
+    bar = components("NoteBar.tsx")["NoteBar"]
+    assert "const [draft" not in bar and "const [editing" not in bar
+    # кнопки "Закрыть" и "Отмена" окна правки и Esc окна спрашивают и про заметку
+    assert "if ((dirty || noteUnsaved) && !window.confirm(" in components("CheckEdit.tsx")["CheckEditWindow"]
+    assert "if ((dirty || noteUnsaved) && !window.confirm(" in components("ServerEdit.tsx")["ServerEditModal"]
+    assert "noteUnsaved={noteUnsaved}" in components("CheckEdit.tsx")["CertEdit"]
+    assert "noteUnsaved={noteUnsaved}" in components("AddMonitor.tsx")["AddMonitor"]
+    check = components("CheckDetail.tsx")["CheckDetail"]
+    assert check.count("noteUnsaved={noteUnsaved(noteDraft, check.note)}") == 2
+    assert "onClose={closeEdit}" in check and "onCancel={closeEdit}" in check
+    server = components("ServersPage.tsx")["ServerDetail"]
+    assert "noteUnsaved={noteUnsaved(noteDraft, s.note)}" in server and "onCancel={closeEdit}" in server
+    for body in (check, server):
+        assert "draft={noteDraft}" in body and "onDraft={setNoteDraft}" in body
+        assert "setNoteDraft(NO_NOTE_DRAFT)" in body
+        assert "() => setEditing(false)" not in body
+    # "Сохранить" окна закрывает его: недописанная заметка уходит вместе с настройками
+    assert "await setCheckNote(check.id, noteDraft.text.trim())" in check
+    assert "await setServerNote(s.id, noteDraft.text.trim())" in server
 
 
 def test_backup_mode_switch_keeps_own_paths():
@@ -118,6 +161,27 @@ def test_retention_shrink_asks(result):
     assert "retentionCuts(want, (id) => group(id)?.days)" in body
     assert "текущий срок панель не сообщила" in body and "было {from} дн., станет {d} дн." in body
     assert "Math.min(...cut)" not in body
+
+
+# --- язык
+
+
+def test_field_check_refusal_is_translated(en_result):
+    # 422 value_error: текст своей проверки бэкенда, по-русски; английская панель показывала как есть
+    assert en_result["empty"] == 'Field "Retries on failure": cannot be empty'
+    assert en_result["path"] == 'Field "Additional paths": invalid path: /srv/a b'
+    assert en_result["agent"] == 'Field "agent_source_ips": Each agent source is a separate IPv4 or IPv6 address'
+    # перевода нет: строка как пришла, без полуанглийской смеси
+    assert en_result["unknown"] == 'Field "Name": синтетическая проверка без перевода'
+
+
+def test_field_check_texts_have_english():
+    # свои проверки полей пишут отказ по-русски: у каждого постоянного текста есть перевод
+    schemas = (FRONT.parent / "backend" / "app" / "schemas.py").read_text(encoding="utf-8")
+    texts = re.findall(r'raise ValueError\("([^"]*[а-яё][^"]*)"\)', schemas, re.I)
+    assert len(texts) >= 10
+    i18n = src("i18n.tsx")
+    assert [x for x in texts if f"\n  '{x}':" not in i18n] == []
 
 
 # --- права
@@ -230,6 +294,50 @@ def test_symbol_buttons_have_accessible_name():
     assert missing == []
 
 
+def _tag(text: str, start: int) -> str:
+    """Открывающий тег с атрибутами: '>' внутри {...} (стрелки обработчиков) тег не заканчивает."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        elif c == ">" and depth == 0:
+            break
+        i += 1
+    return text[start: i + 1]
+
+
+def test_dialogs_are_named_by_their_title():
+    # скринридер называет окно его заголовком, а не "диалог"
+    unnamed, dangling, found = [], [], 0
+    for path in sorted(SRC.glob("*.tsx")):
+        for comp, body in components(path.name).items():
+            for m in re.finditer(r"""(?<=\s)role=(?:"dialog"|\{[^{}]*'dialog'[^{}]*\})""", body):
+                found += 1
+                start = body.rindex("<", 0, m.start())
+                tag = _tag(body, start)
+                where = f"{path.name}:{comp}"
+                if "aria-label=" in tag:
+                    continue
+                ref = re.search(r"""aria-labelledby=(?:"([^"]+)"|\{(?:\w+ \? )?(\w+)(?: : undefined)?\}|\{`\$\{(\w+)\} \$\{\3\}-m`\})""", tag)
+                if not ref:
+                    unnamed.append(where)
+                    continue
+                if ref.group(1):
+                    ok = f'id="{ref.group(1)}"' in body
+                elif ref.group(2):
+                    ok = f"id={{{ref.group(2)}}}" in body
+                else:
+                    ok = f"id={{{ref.group(3)}}}" in body and f"id={{`${{{ref.group(3)}}}-m`}}" in body
+                if not ok:
+                    dangling.append(where)
+    assert found >= 40
+    assert unnamed == []
+    assert dangling == []
+
+
 def test_backdrop_windows_are_dialogs():
     missing = []
     for path in sorted(SRC.glob("*.tsx")):
@@ -278,6 +386,10 @@ def test_query_text_toggles_from_keyboard():
     ("ServersPage.tsx", "FailedUnits"),
     ("BackupsPage.tsx", "SetupProblemRow"),
     ("AutobanSection.tsx", "AutobanSection"),
+    ("BackupsPage.tsx", "ManageSection"),
+    ("BackupsPage.tsx", "BackupModal"),
+    ("BackupsPage.tsx", "RestServerUpdate"),
+    ("CoverageAudit.tsx", "CoverageAudit"),
 ])
 def test_command_wait_stops_when_card_closes(name, comp):
     body = components(name)[comp]
@@ -298,6 +410,25 @@ def test_batch_commands_finish_after_close():
     assert "signal: AbortSignal | null = closed()" in disk and "signal ?? undefined" in disk
     units = components("ServersPage.tsx")["FailedUnits"]
     assert "280, units.length > 1 ? undefined : signal, 1500)" in units
+
+
+@pytest.mark.parametrize(("name", "tries"), [("BackupsPage.tsx", 60), ("CoverageAudit.tsx", 240)])
+def test_backup_command_wait_takes_signal(name, tries):
+    # до 24 с (бэкап) и 96 с (пробный дамп): после закрытия карточки опрос статуса прекращается
+    run = components(name)["runAndWait"]
+    assert "signal?: AbortSignal," in run and "signal?.throwIfAborted()" in run
+    assert "setTimeout" not in run
+    assert re.search(rf"return waitCommand\(c, [\s\S]*?, {tries}, signal, 400\)", run)
+    calls = re.findall(r"await runAndWait\(([^\n]*)\)\n", src(name))
+    assert calls and all(c.rstrip(")").endswith("signal") or c.endswith("pathsDirty ? undefined : signal") for c in calls), calls
+
+
+def test_backup_save_finishes_after_close():
+    # расписание и пути - одно сохранение: пути уходят после ответа по расписанию, закрытие карточки
+    # не обрывает его на середине
+    save = components("BackupsPage.tsx")["ManageSection"]
+    assert "{ action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)" in save
+    assert "{ action: 'set_paths', mode, paths: curList }, signal)" in save
 
 
 def test_autoban_command_wait_takes_signal():

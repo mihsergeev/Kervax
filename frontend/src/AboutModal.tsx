@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useId, useState, type FormEvent } from 'react'
 import {
   ApiError,
   brandingLogoUrl,
@@ -25,6 +25,7 @@ export function AboutModal({ onClose, onBrandingChanged }: {
   onClose: () => void
   onBrandingChanged: (branding: Branding) => void
 }) {
+  const titleId = useId()
   const { t } = useI18n()
   useEscape(onClose)
   const { isAdmin } = useAuth()
@@ -44,9 +45,9 @@ export function AboutModal({ onClose, onBrandingChanged }: {
   const cur = SECS.find((s) => s.id === sec) ?? SECS[0]
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div role="dialog" aria-modal="true" className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-labelledby={titleId} aria-modal="true" className="card modal alerts-modal al-small" onClick={(e) => e.stopPropagation()}>
         <div className="al-head">
-          <h3>{t('О панели Kervax')}</h3>
+          <h3 id={titleId}>{t('О панели Kervax')}</h3>
           <button className="ghost" onClick={onClose}>{t('Закрыть')}</button>
         </div>
         <div className="al-body">
