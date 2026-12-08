@@ -391,7 +391,7 @@ dxe() { # seconds [options] container command...
   # nginx here" and lost its verdict). A 126/127 of the command itself is its answer, not run twice
   { e=$(timeout "$t" docker exec ${o[@]+"${o[@]}"} "$1" sh -c '{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null; exec "$@"' sh "${@:2}" 2>&1 1>&3 3>&-) || r=$?; } 3>&1
   case "$r:$i:$e" in
-    126::*'"sh": executable file not found'*|127::*'"sh": executable file not found'*|126::*'`sh` not found'*|127::*'`sh` not found'*)
+    126::*'"sh": executable file not found'*|127::*'"sh": executable file not found'*|126::*'executable file '?sh?' not found'*|127::*'executable file '?sh?' not found'*)
       timeout "$t" docker exec ${o[@]+"${o[@]}"} "$@" ;;
     *) [ -z "$e" ] || printf '%s\n' "$e" >&2
        return "$r" ;;
