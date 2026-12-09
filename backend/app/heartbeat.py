@@ -13,10 +13,11 @@ import os
 import re
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import alerts, panel_errors, settings_store
+from app import alerts, net_guard, panel_errors, settings_store
 from app.config import Settings
 
 log = logging.getLogger("kervax.heartbeat")
@@ -149,6 +150,21 @@ def _hb_value(value: object, url: bool = False) -> str:
     return value
 
 
+async def _hb_url(value: object) -> str:
+    """Адрес канала для сторожа. Вебхук и API Telegram из env панели в API не проверялись, а сторож
+    шлет туда curl'ом от root: адрес, который ведет на метаданные облака или link-local (как в
+    net_guard для отправки из панели), пишем пустым. Закрепить адрес за сторожа нельзя - он резолвит
+    имя сам, когда панель уже не отвечает."""
+    value = _hb_value(value, url=True)
+    try:
+        host = urlsplit(value).hostname or ""
+    except ValueError:
+        return ""
+    if host and await net_guard.host_class(host, 2.0) == net_guard.FORBIDDEN:
+        return ""
+    return value
+
+
 async def write_heartbeat(
     session_factory: async_sessionmaker[AsyncSession], settings: Settings,
     cfg: dict, alerts_ok: bool,
@@ -161,8 +177,8 @@ async def write_heartbeat(
             f"alerts_ok={1 if alerts_ok else 0}",
             f"tg_token={_hb_value(cfg.get('telegram_token'))}",
             f"tg_chat={_hb_value(cfg.get('telegram_chat'))}",
-            f"tg_api={_hb_value(cfg.get('telegram_api'), url=True)}",
-            f"webhook={_hb_value(cfg.get('webhook'), url=True)}",
+            f"tg_api={await _hb_url(cfg.get('telegram_api'))}",
+            f"webhook={await _hb_url(cfg.get('webhook'))}",
             f"version={settings.version}",
             f"panel={settings.panel_url}",  # чтобы watchdog назвал КОНКРЕТНУЮ панель
             # начало последнего тика (0 - планировщик выключен или еще не начал) и когда он повис
