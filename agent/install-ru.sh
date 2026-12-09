@@ -44,6 +44,31 @@
 {
 set -eu
 
+# Временные файлы установщика и helper'а, который он запускает. Одна уборка на любой выход:
+# обычный, ошибку под set -e и сигнал (timeout роли ansible, Ctrl-C, обрыв ssh, закрытый пайп).
+# dash не выполняет trap EXIT, когда его убивает сигнал, поэтому ловушки сигналов убирают и
+# выходят сами, с кодом 128 + номер сигнала: прерванная установка не должна выглядеть успешной.
+# helper идет под timeout, а GNU timeout уходит в свою группу процессов: сигнал нашей группе до
+# него не доходит, и он дорабатывал свои 3 минуты уже без установщика. Уборка передает ему TERM и
+# ждет его (timeout добьет через 10 с, если он не остановится).
+# Убранный файл забывается (переменная пустеет): его имя потом может принадлежать чужому файлу.
+CA_TMP=; CA_ERR=; vman=; DL=; KX_HELPER=; KX_HELPER_PID=
+kx_cleanup() {
+  if [ -n "$KX_HELPER_PID" ]; then
+    kill -TERM "$KX_HELPER_PID" 2>/dev/null || true
+    wait "$KX_HELPER_PID" 2>/dev/null || true
+    KX_HELPER_PID=
+  fi
+  rm -f ${CA_TMP:+"$CA_TMP"} ${CA_ERR:+"$CA_ERR"} ${vman:+"$vman"} ${KX_HELPER:+"$KX_HELPER"} 2>/dev/null || true
+  rm -rf ${DL:+"$DL"} 2>/dev/null || true
+  CA_TMP=; CA_ERR=; vman=; DL=; KX_HELPER=
+}
+trap 'kx_rc=$?; kx_cleanup; exit $kx_rc' EXIT
+trap 'kx_cleanup; exit 129' HUP
+trap 'kx_cleanup; exit 130' INT
+trap 'kx_cleanup; exit 141' PIPE
+trap 'kx_cleanup; exit 143' TERM
+
 # Разбор аргументов: позиционные <url> <токен> [инстанс] + флаги.
 # По умолчанию (авто-режим) install.sh включает ВСЁ применимое на ноде: bounded-доступ
 # к Docker (socket-proxy), read-only Kubernetes (узкий SA), статистику сервера бэкапов,
@@ -340,7 +365,7 @@ if [ -n "$CA_FILE" ]; then
     exit 1
   fi
   cp "$CA_TMP" "$CA_DST"
-  rm -f "$CA_TMP"
+  rm -f "$CA_TMP"; CA_TMP=
   chmod 0644 "$CA_DST"
   $CA_UPDATE >/dev/null 2>&1 || { echo "✗ $CA_UPDATE не отработал." >&2; exit 1; }
   # проверяем БЕЗ --cacert, через системное хранилище: ровно так ходит агент.
@@ -353,7 +378,7 @@ if [ -n "$CA_FILE" ]; then
     rm -f "$CA_ERR"
     exit 1
   fi
-  rm -f "$CA_ERR"
+  rm -f "$CA_ERR"; CA_ERR=
   echo "✓ CA панели в доверенных: $CA_DST"
 fi
 
@@ -387,9 +412,6 @@ chown 0:0 /opt/kervax-agent
 # остатки установки, убитой сигналом (старше суток: идущая установка моложе)
 find /opt/kervax-agent -maxdepth 1 -name '.install.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 DL=$(mktemp -d /opt/kervax-agent/.install.XXXXXX)
-# dash не выполняет trap EXIT, когда его убивает сигнал: ловушки сигналов убирают и выходят сами
-trap 'rm -rf "$DL"' EXIT
-trap 'rm -rf "$DL"; exit 1' INT TERM HUP
 NEW=$DL/kervax-agent
 # --connect-timeout: если панель закрыта фаерволом — быстрое понятное падение,
 # а не многоминутное зависание (проверьте «IP сервера» в панели и её фаервол)
@@ -424,16 +446,16 @@ verify_agent() {
   case "$vcode" in
     200) ;;
     404)
-      rm -f "$vman"
+      rm -f "$vman"; vman=
       echo "! У панели нет подписанного релиза агента (нет манифеста): бинарь не с чем сверить." >&2
       return 0 ;;
     *)
       echo "✗ Манифест агента на панели недоступен (HTTP ${vcode:-000}): $(head -c 300 "$vman" 2>/dev/null)" >&2
-      rm -f "$vman"
+      rm -f "$vman"; vman=
       return 1 ;;
   esac
   vwant=$(tr -d '[:space:]' < "$vman" | grep -o "\"$ARCH\":{[^}]*}" | grep -o '"sha256":"[0-9a-f]\{64\}"' | cut -d'"' -f4 || true)
-  rm -f "$vman"
+  rm -f "$vman"; vman=
   vgot=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || true)
   if [ -z "$vwant" ] || [ "$vgot" != "$vwant" ]; then
     echo "✗ Скачанный агент не совпадает с подписанным релизом панели ($ARCH):" >&2
@@ -461,8 +483,7 @@ fi || {
 verify_agent "$NEW" || exit 1
 chmod 0755 "$NEW"
 mv -fT "$NEW" "$BIN"
-rm -rf "$DL"
-trap - EXIT INT TERM HUP
+rm -rf "$DL"; DL=
 # ТОЛЬКО свой каталог: агенту нужно право заменить самого себя при обновлении,
 # и ничего больше. Рекурсивный chown по родительскому каталогу — как раз то, чем
 # он однажды забрал у панели её базу.
@@ -617,17 +638,22 @@ run_remote_setup() {
   # на свежей ноде молча получал 404 и не ставился.
   # сначала в файл, потом bash: helper, отданный прямо в bash, при обрыве передачи посреди
   # файла выполнялся первой половиной. </dev/null - как под плейбуком, вопросов никто не ждет
-  f=$(mktemp) || return 0
+  KX_HELPER=$(mktemp) || return 0
   if pcurl -fsSL --compressed --connect-timeout 15 --speed-limit 512 --speed-time 60 --retry 3 \
-       --retry-delay 5 $RETRY_ALL "${URL%/}/api/agent/setup/$1.sh" -o "$f"; then
+       --retry-delay 5 $RETRY_ALL "${URL%/}/api/agent/setup/$1.sh" -o "$KX_HELPER"; then
     # не больше 3 минут на один helper: остальные ждут за ним в очереди, а панель уже показывает
     # их "не стоит". Не успевший доставит плейбук позже.
+    # В фоне и через wait: пойманный сигнал прерывает wait сразу (команду на переднем плане он
+    # не прерывает), и уборка передает его helper'у.
     rc=0
     if timeout -k 10 1 true 2>/dev/null; then
-      timeout -k 10 180 bash "$f" </dev/null || rc=$?
+      timeout -k 10 180 bash "$KX_HELPER" </dev/null &
     else
-      bash "$f" </dev/null || rc=$?
+      bash "$KX_HELPER" </dev/null &
     fi
+    KX_HELPER_PID=$!
+    wait "$KX_HELPER_PID" || rc=$?
+    KX_HELPER_PID=
     case $rc in
       0) ;;
       124|137) echo "· $1: не уложился в 3 минуты (пропускаю, доставит плейбук)." >&2 ;;
@@ -636,7 +662,7 @@ run_remote_setup() {
   else
     echo "· $1: не удалось скачать (пропускаю)." >&2
   fi
-  rm -f "$f"
+  rm -f "$KX_HELPER"; KX_HELPER=
 }
 
 # Кому нужен хелпер, решают САМИ ХЕЛПЕРЫ, а каталог панели лишь передаёт их ответы:
@@ -654,9 +680,12 @@ install_applicable_setups() {
   # делим МЕЖДУ записями, а не по каждой '{': в условии бывают свои скобки, и
   # разбиение по ним рвало запись пополам — следующий за ней хелпер пропадал из
   # списка совсем.
-  # '%s\n', а не '%s': без завершающего перевода строки `read` не отдаёт последнюю
-  # запись, и последний helper каталога молча не ставился.
-  printf '%s\n' "$idx" | sed 's/},{/}\n{/g' | while IFS= read -r row; do
+  # Цикл читает here-document, а не пайп: последняя команда конвейера идет в подоболочке, где
+  # нет ловушек сверху, и сигнал там оставлял файл helper'а. here-document кончается переводом
+  # строки: без него `read` не отдаёт последнюю запись, и последний helper каталога молча не
+  # ставился.
+  rows=$(printf '%s\n' "$idx" | sed 's/},{/}\n{/g')
+  while IFS= read -r row; do
     n=$(printf '%s' "$row" | sed -n 's/.*"name": *"\([^"]*\)".*/\1/p')
     [ -n "$n" ] || continue
     if ! printf '%s' "$row" | grep -q '"always": *true'; then
@@ -666,7 +695,9 @@ install_applicable_setups() {
     fi
     echo "→ Хелпер $n..."
     run_remote_setup "$n"
-  done
+  done <<EOF
+$rows
+EOF
 }
 
 # ── авто-интеграции: включаем всё применимое, чтобы после добавления сервера

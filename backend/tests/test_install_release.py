@@ -283,8 +283,11 @@ def _download(name: str, tmp_path: Path, plant: str):
                      '  *manifest*) printf 404 ;;\n'
                      '  *) exit 22 ;;\n'
                      'esac\n')
+    # уборка временных файлов и ловушки - из начала установщика, как в нем самом
+    last = "trap 'kx_cleanup; exit 143' TERM\n"
+    cleanup = s[s.index("CA_TMP=; CA_ERR=;"):s.index(last) + len(last)]
     script = ('set -eu\nURL=https://panel.example.test; PROXY=""; INSECURE_HTTP=0; ARCH=amd64\n'
-              'chown() { :; }\n' + _pcurl(s) + step + 'echo INSTALLED\n')
+              'chown() { :; }\n' + cleanup + _pcurl(s) + step + 'echo INSTALLED\n')
     env = dict(os.environ, PATH=f"{b.as_posix()}{os.pathsep}{os.environ['PATH']}", LOG=(tmp_path / "log").as_posix(),
                PLANT=plant, OUT=outside.as_posix(), BINDIR=(opt / "bin").as_posix(), GZ=(tmp_path / "agent.gz").as_posix())
     r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)

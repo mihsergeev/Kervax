@@ -333,10 +333,12 @@ with `--ca-file`. Run it as is, see
 
 The command removes its own temporary files (the downloaded installer and the CA root)
 when it exits, also when it is stopped by a signal (`timeout`, Ctrl-C, a dropped SSH
-session), except SIGKILL (`kill -9`); a stopped install exits non-zero. This covers only
-the command's own two files: `install.sh` stopped by a signal midway can still leave its
-short-lived files in `/tmp` (a check of the CA, the agent manifest, a setup helper), and a
-setup helper already running under `timeout` finishes on its own, within 3 minutes.
+session), except SIGKILL (`kill -9`); a stopped install exits non-zero. `install.sh` does
+the same with its own short-lived files (a check of the CA, the agent manifest, the download
+directory, a setup helper): on HUP, INT, TERM or a closed pipe it removes them and exits
+with 128 + the signal number. A setup helper that is running at that moment gets TERM, and
+`install.sh` waits for it to stop: `timeout` kills a helper that keeps running 10 seconds
+later.
 
 If the server cannot reach the panel directly (for example, its address is blocked
 somewhere on the way to the panel), choose how the agent goes there in the same window:

@@ -60,7 +60,9 @@ def test_installer_caps_one_helper():
         s = _src(name)
         f = s[s.index("run_remote_setup() {"):]
         f = f[:f.index("\n}\n")]
-        assert 'timeout -k 10 180 bash "$f" </dev/null || rc=$?' in f, name
+        assert 'timeout -k 10 180 bash "$KX_HELPER" </dev/null &' in f, name
         # без timeout (старый busybox) helper все равно запускается
-        assert 'timeout -k 10 1 true 2>/dev/null' in f and '\n      bash "$f" </dev/null || rc=$?' in f, name
+        assert 'timeout -k 10 1 true 2>/dev/null' in f and '\n      bash "$KX_HELPER" </dev/null &' in f, name
+        # код helper'а доходит через wait (сигнал установщику прерывает wait, см. test_install_signals.py)
+        assert 'wait "$KX_HELPER_PID" || rc=$?' in f, name
         assert "124|137)" in f, name
