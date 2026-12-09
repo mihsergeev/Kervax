@@ -197,3 +197,37 @@ def test_host_breakdown_and_label_domains_go_before_routes():
 
 def test_a_log_that_is_not_a_pod_does_not_take_routes():
     assert _line("web", {"route_hosts": {"/web": {"h": ["x.example.test"], "n": 1}}}) == "web: 500"
+
+
+def test_catch_all_route_of_the_pod_names_no_neighbour():
+    # HTTPRoute without hostnames or an Ingress rule without host: the agent marks the service with
+    # an empty key, so api is not the only routed service of the namespace any more
+    routes = {"shop-prod/web": {"h": [], "n": 0}, "shop-prod/api": {"h": ["api.example.test"], "n": 1}}
+    assert _line("shop-prod/web-7d9f8b6c5d-x2kqz", {"route_hosts": routes}) == "shop-prod/web: 500"
+    assert _line("shop-prod/worker-7d9f8b6c5d-x2kqz", {"route_hosts": routes}) == "shop-prod/worker: 500"
+    # its own empty key is the only key of the namespace: still no sites
+    assert _line("shop-prod/web-7d9f8b6c5d-x2kqz", {"route_hosts": {"shop-prod/web": {"h": [], "n": 0}}}) == \
+        "shop-prod/web: 500"
+
+
+@pytest.mark.parametrize("pod", [
+    "istio-system/istio-ingressgateway-7d9f8b6c5d-x2kqz",
+    "istio-system/public-ingressgateway-7d9f8b6c5d-x2kqz",
+    "ingress/nginx-ingresscontroller-x2kqz",
+    "apisix/apisix-7d9f8b6c5d-x2kqz",
+    "ambassador/ambassador-7d9f8b6c5d-x2kqz",
+    "openshift-ingress/router-default-7d9f8b6c5d-x2kqz",
+    "edge/edge-router-7d9f8b6c5d-x2kqz",
+    "traefik/traefik-x2kqz",
+])
+def test_routing_controllers_by_name(pod):
+    ns, _, name = pod.partition("/")
+    routes = {f"{ns}/dashboard": {"h": ["dash.example.test"], "n": 1}}
+    line = _line(pod, {"route_hosts": routes})
+    assert line.startswith(f"{ns}/") and "dash.example.test" not in line
+
+
+def test_route_host_count_is_capped():
+    entry = {"h": ["a.example.test", "b.example.test", "c.example.test"], "n": 10 ** 12}
+    assert _line("shop-prod/web-7d9f8b6c5d-x2kqz", {"route_hosts": {"shop-prod/web": entry}}) == \
+        "web (a.example.test, b.example.test +9997): 500"

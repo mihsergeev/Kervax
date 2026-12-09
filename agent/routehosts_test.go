@@ -66,6 +66,8 @@ func TestHTTPRouteHostsByBackendService(t *testing.T) {
 		"shop-prod/web-canary": {H: []string{"shop.example.test", "www.shop.example.test"}, N: 2},
 		// backendRef namespace wins over the route namespace
 		"shop-api/api": {H: []string{"shop.example.test", "www.shop.example.test"}, N: 2},
+		// a route without hostnames catches every host of the gateway: the service is known, its sites are not
+		"shop-dash-prod/dash-web": {H: []string{}, N: 0},
 	}
 	if got := routeHostsFinal(routes); !reflect.DeepEqual(got, want) {
 		t.Fatalf("routes = %v, want %v", got, want)
@@ -89,6 +91,58 @@ func TestIngressHostsByBackendService(t *testing.T) {
 	}
 	if got := routeHostsFinal(routes); !reflect.DeepEqual(got, want) {
 		t.Fatalf("routes = %v, want %v", got, want)
+	}
+}
+
+// A catch-all route marks its service with an empty key: without it the only other service of
+// the namespace would look like the only routed one, and the panel would name its sites.
+func TestCatchAllRoutesMarkTheirService(t *testing.T) {
+	var ing kubeIngressList
+	if err := json.Unmarshal([]byte(`{"items": [
+	 {"metadata": {"namespace": "shop-prod"},
+	  "spec": {"rules": [{"http": {"paths": [{"path": "/", "backend": {"service": {"name": "web"}}}]}}]}},
+	 {"metadata": {"namespace": "shop-prod"},
+	  "spec": {"rules": [{"host": "api.example.test", "http": {"paths": [{"backend": {"service": {"name": "api"}}}]}}]}},
+	 {"metadata": {"namespace": "blog-prod"},
+	  "spec": {"defaultBackend": {"service": {"name": "blog"}}}}]}`), &ing); err != nil {
+		t.Fatal(err)
+	}
+	var hr kubeHTTPRouteList
+	if err := json.Unmarshal([]byte(`{"items": [
+	 {"metadata": {"namespace": "dash-prod"}, "spec": {"rules": [{"backendRefs": [{"name": "dash-web"}]}]}},
+	 {"metadata": {"namespace": "dash-prod"}, "spec": {"hostnames": [""], "rules": [{"backendRefs": [{"name": "dash-old"}]}]}}]}`), &hr); err != nil {
+		t.Fatal(err)
+	}
+	ingHosts, ingRoutes := parseIngressHosts(&ing)
+	gwHosts, gwRoutes := parseHTTPRouteHosts(&hr)
+	if !reflect.DeepEqual(ingHosts, []string{"api.example.test"}) || gwHosts != nil {
+		t.Fatalf("flat hosts changed: %v %v", ingHosts, gwHosts)
+	}
+	got := routeHostsFinal(ingRoutes, gwRoutes)
+	want := map[string]kubeRouteHosts{
+		"shop-prod/web":      {H: []string{}, N: 0},
+		"shop-prod/api":      {H: []string{"api.example.test"}, N: 1},
+		"blog-prod/blog":     {H: []string{}, N: 0},
+		"dash-prod/dash-web": {H: []string{}, N: 0},
+		"dash-prod/dash-old": {H: []string{}, N: 0},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("route_hosts = %v, want %v", got, want)
+	}
+	b, _ := json.Marshal(map[string]kubeRouteHosts{"shop-prod/web": got["shop-prod/web"]})
+	if string(b) != `{"shop-prod/web":{"h":[],"n":0}}` {
+		t.Fatalf("an empty key must stay a list: %s", b)
+	}
+	// empty keys count against the cap like any other
+	m := routeSet{}
+	for i := 0; i < routeHostsMaxKeys; i++ {
+		m.add("a-big", fmt.Sprintf("svc-%03d", i), "")
+	}
+	m.add("b-next", "web", "b.example.test")
+	if got := routeHostsFinal(m); len(got) != routeHostsMaxKeys || got["a-big/svc-000"].N != 0 {
+		t.Fatalf("empty keys over the cap: %d keys", len(got))
+	} else if _, ok := got["b-next/web"]; ok {
+		t.Fatal("a namespace past the cap is kept")
 	}
 }
 

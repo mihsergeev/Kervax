@@ -362,8 +362,10 @@ _WEB_POD = re.compile(r"([a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)/([^/\s]+)")
 
 # имя хоста из маршрута: в отчет попадает что угодно, в алерт - только похожее на домен
 _HOST = re.compile(r"(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I)
-# контроллер маршрутизации кластера: хосты маршрутов его namespace - не его сайты
-_ROUTER = re.compile(r"(?:^|-)(?:ingress|gateway|envoy|traefik|haproxy|contour|kong|istio)(?:-|$)")
+# контроллер маршрутизации кластера (istio-ingressgateway, rke2-ingress-nginx-controller, envoy-…):
+# хосты маршрутов его namespace - не его сайты. Лишнее совпадение безвредно: теряется только подбор
+_ROUTER = re.compile(r"(?:^|-)(?:ingress\w*|gateway|envoy|traefik|haproxy|contour|kong|istio|apisix|ambassador"
+                     r"|router)(?:-|$)")
 
 
 def _doms(names: list[str], total: int = 0) -> str:
@@ -382,7 +384,8 @@ def _route_entry(v) -> tuple[list[str], int] | None:
     if not names:
         return None
     n = v.get("n")
-    return names, (n if isinstance(n, int) and not isinstance(n, bool) and n >= len(names) else len(names))
+    return names, (min(n, 9999) if isinstance(n, int) and not isinstance(n, bool) and n >= len(names)
+                   else len(names))
 
 
 def _route_hosts(routes, ns: str, name: str) -> tuple[list[str], int] | None:
@@ -395,9 +398,10 @@ def _route_hosts(routes, ns: str, name: str) -> tuple[list[str], int] | None:
     не шлет - None."""
     if not isinstance(routes, dict):
         return None
-    own = _route_entry(routes.get(f"{ns}/{name}"))
-    if own or _ROUTER.search(name):
-        return own
+    key = f"{ns}/{name}"
+    if key in routes or _ROUTER.search(name):
+        # свой ключ без хостов (HTTPRoute без hostnames, catch-all Ingress): сайты неизвестны
+        return _route_entry(routes.get(key))
     mine = [k for k in routes if isinstance(k, str) and k.startswith(ns + "/")]
     return _route_entry(routes[mine[0]]) if len(mine) == 1 else None
 

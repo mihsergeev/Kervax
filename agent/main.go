@@ -7244,17 +7244,21 @@ type kubeRouteHosts struct {
 // routeSet — хосты маршрутов по backend-сервису: "ns/сервис" → множество хостов.
 type routeSet map[string]map[string]bool
 
-// add — хост маршрута к сервису ns/svc (без пустых, дублей и длиннее DNS-имени).
+// add — хост маршрута к сервису ns/svc (без пустых, дублей и длиннее DNS-имени). Маршрут без
+// хоста (HTTPRoute без hostnames, catch-all Ingress) тоже отмечает сервис - ключом без хостов:
+// иначе единственным сервисом namespace панель сочла бы соседний и назвала бы его сайты.
 func (m routeSet) add(ns, svc, host string) {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if ns == "" || svc == "" || host == "" || len(host) > routeHostsMaxHostL {
+	if ns == "" || svc == "" {
 		return
 	}
 	k := ns + "/" + svc
 	if m[k] == nil {
 		m[k] = map[string]bool{}
 	}
-	m[k][host] = true
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host != "" && len(host) <= routeHostsMaxHostL {
+		m[k][host] = true
+	}
 }
 
 // routeHostsFinal — route_hosts для отчета из маршрутов Ingress и Gateway API: детерминированно,
@@ -7264,6 +7268,7 @@ func routeHostsFinal(parts ...routeSet) map[string]kubeRouteHosts {
 	for _, p := range parts {
 		for k, hs := range p {
 			ns, svc, _ := strings.Cut(k, "/")
+			all.add(ns, svc, "") // сервис без хостов тоже ключ
 			for h := range hs {
 				all.add(ns, svc, h)
 			}
@@ -7347,6 +7352,7 @@ func parseHTTPRouteHosts(d *kubeHTTPRouteList) ([]string, routeSet) {
 				if b.Namespace != "" {
 					ns = b.Namespace
 				}
+				m.add(ns, b.Name, "") // без hostnames маршрут ловит все хосты шлюза
 				for _, h := range it.Spec.Hostnames {
 					m.add(ns, b.Name, h)
 				}
@@ -7411,6 +7417,9 @@ func parseIngressHosts(d *kubeIngressList) ([]string, routeSet) {
 	for _, it := range d.Items {
 		ns := it.Metadata.Namespace
 		def := it.Spec.DefaultBackend
+		if def != nil && def.Service != nil {
+			m.add(ns, def.Service.Name, "") // Ingress без правил - catch-all
+		}
 		for _, r := range it.Spec.Rules {
 			if r.Host != "" && !seen[r.Host] {
 				seen[r.Host] = true
