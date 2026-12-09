@@ -203,7 +203,7 @@ async def test_env_command_keeps_the_panel_root(client, auth_headers, monkeypatc
     assert r.status_code == 201, r.text
     body = r.json()
     env_cmd = body["install_cmd_env"]
-    assert '--ca-file "$KERVAX_CA"' in env_cmd and body["token"] not in env_cmd
+    assert '--ca-file "$c"' in env_cmd and body["token"] not in env_cmd
     assert env_cmd == ENV_GUARD + body["install_cmd"].replace(f"KERVAX_TOKEN={body['token']} ", "")
 
 

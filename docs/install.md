@@ -326,10 +326,14 @@ closed network without TLS) puts `--insecure-http` into its command and warns ab
 the window. When the panel has a signed agent release, the downloaded binary is checked
 against the SHA-256 in its manifest, the same way the agent checks its updates.
 
-A panel installed with `--local-ca` shows a longer command: it starts with the CA
-root (`echo ... | base64 -d > /tmp/kervax-panel-ca.crt`) and passes it to
-`install.sh` with `--ca-file`. Run it as is, see
+A panel installed with `--local-ca` shows a longer command: it carries the CA
+root (`echo ... | base64 -d` into a temporary file) and passes it to `install.sh`
+with `--ca-file`. Run it as is, see
 [In a local network](#in-a-local-network---local-ca).
+
+The command removes its temporary files (the downloaded installer and the CA root)
+when it exits, also when it is stopped by a signal (`timeout`, Ctrl-C, a dropped SSH
+session); a stopped install exits non-zero. Only `kill -9` can leave them in `/tmp`.
 
 If the server cannot reach the panel directly (for example, its address is blocked
 somewhere on the way to the panel), choose how the agent goes there in the same window:
