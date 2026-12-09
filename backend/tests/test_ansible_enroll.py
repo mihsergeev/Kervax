@@ -1,0 +1,247 @@
+"""Ansible заводит сервер сам (POST /api/ansible/servers).
+
+Владелец создает ВМ плейбуком и хочет сразу ставить на нее агент в выбранную панель. Тем же
+токеном ansible, что читает список нод, но только если админ при выпуске явно включил право
+"заводить серверы" (enroll). Старый токен без права остается только на чтение.
+"""
+
+import asyncio
+import os
+
+from sqlalchemy import select
+
+from app.config import get_settings
+from app.models import AuditLog, Server
+from tests.test_install_retry import TOKEN, _run, needs_sh
+from tests.test_install_retry import settings as install_settings  # noqa: F401 - фикстура
+
+
+async def _issue(client, auth_headers, **body) -> str:
+    r = await client.post("/api/settings/ansible", json=body or None, headers=auth_headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["enroll"] is bool(body.get("enroll"))
+    return r.json()["token"]
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _audit(client, action: str) -> list[AuditLog]:
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        return list(await session.scalars(select(AuditLog).where(AuditLog.action == action).order_by(AuditLog.id)))
+
+
+async def test_enroll_right_is_off_unless_asked(client, auth_headers):
+    # старый клиент шлет POST без тела - токен только на чтение
+    r = await client.post("/api/settings/ansible", headers=auth_headers)
+    assert r.status_code == 200 and r.json()["enroll"] is False
+    acc = (await client.get("/api/settings/ansible", headers=auth_headers)).json()
+    assert acc["enabled"] is True and acc["enroll"] is False
+
+    await _issue(client, auth_headers, enroll=False)
+    assert (await client.get("/api/settings/ansible", headers=auth_headers)).json()["enroll"] is False
+
+    await _issue(client, auth_headers, enroll=True)
+    acc = (await client.get("/api/settings/ansible", headers=auth_headers)).json()
+    assert acc["enabled"] is True and acc["enroll"] is True
+    issued = await _audit(client, "ansible_token_issue")
+    assert [a.detail for a in issued] == ["", "", "enroll"]
+
+    # отзыв гасит и право
+    assert (await client.delete("/api/settings/ansible", headers=auth_headers)).status_code == 204
+    acc = (await client.get("/api/settings/ansible", headers=auth_headers)).json()
+    assert acc["enabled"] is False and acc["enroll"] is False
+
+
+async def test_enroll_creates_server_like_the_add_window(client, auth_headers):
+    token = await _issue(client, auth_headers, enroll=True)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                          json={"name": " vm-01.example.test ", "group_name": "lab", "agent_ip": "192.0.2.10"})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["server"]["name"] == "vm-01.example.test" and body["server"]["id"]
+    assert body["server"]["group_name"] == "lab"
+    agent = body["token"]
+    assert len(agent) >= 40
+    # та же команда, что в окне "Сервер создан"
+    assert f"KERVAX_TOKEN={agent} sh -c '" in body["install_cmd"]
+    # вторая - без токена: он берется из окружения, в argv и логе задачи его нет
+    env_cmd = body["install_cmd_env"]
+    assert agent not in env_cmd and token not in env_cmd
+    assert env_cmd.startswith(': "${KERVAX_TOKEN:?')
+    assert env_cmd.split(" && ", 1)[1] == body["install_cmd"].replace(f"KERVAX_TOKEN={agent} ", "")
+    assert "KERVAX_TOKEN=" not in env_cmd
+
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        srv = await session.get(Server, body["server"]["id"])
+        # подключение открыто, как у сервера из окна
+        assert srv.onboard_done_at is None and srv.alert_state == {"onboard": 1}
+        # без учетки за токеном агент не получает проверки сайтов с секретами
+        assert srv.token_site_groups == []
+    with open(os.path.join(get_settings().data_dir, "agent_allow_ips"), encoding="utf-8") as f:
+        assert f.read().splitlines() == ["192.0.2.10"]
+
+    created, = await _audit(client, "server_create")
+    assert (created.username, created.target) == ("ansible-token", "vm-01.example.test")
+    # использование токена видно в настройках
+    acc = (await client.get("/api/settings/ansible", headers=auth_headers)).json()
+    assert acc["used_at"] and acc["enroll"] is True
+
+    # агент с выданным токеном принимается панелью
+    r = await client.post("/api/agent/report", headers=_bearer(agent),
+                          json={"hostname": "vm-01", "os": "Ubuntu", "agent_version": "2.10",
+                                "cpu_percent": 5, "mem_used": 1, "mem_total": 2})
+    assert r.status_code == 200, r.text
+
+
+async def test_enroll_takes_agent_addresses_like_server_create(client, auth_headers):
+    # нода за фаерволом панели: адрес из тела сразу идет в agent_allow_ips, фаервол открывается
+    # еще до первой попытки установки; дополнительные источники агента сохраняются как в окне
+    token = await _issue(client, auth_headers, enroll=True)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token), json={
+        "name": "vm-10.example.test", "agent_ip": "198.51.100.7",
+        "agent_source_ips": ["198.51.100.8", "2001:db8::8", "198.51.100.8"]})
+    assert r.status_code == 201, r.text
+    with open(os.path.join(get_settings().data_dir, "agent_allow_ips"), encoding="utf-8") as f:
+        assert f.read().splitlines() == ["198.51.100.7"]
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        srv = await session.get(Server, r.json()["server"]["id"])
+        assert srv.agent_ip == "198.51.100.7"
+        assert srv.agent_source_ips == ["198.51.100.8", "2001:db8::8"]
+    # та же проверка, что у ServerCreate: подсеть и имя не принимаются
+    for bad in ({"agent_ip": "198.51.100.0/24"}, {"agent_source_ips": ["198.51.100.0/24"]},
+                {"agent_source_ips": ["node.example.test"]}):
+        r = await client.post("/api/ansible/servers", headers=_bearer(token), json={"name": "vm-11.example.test", **bad})
+        assert r.status_code == 422, bad
+
+
+async def test_group_null_and_defaults(client, auth_headers):
+    token = await _issue(client, auth_headers, enroll=True)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                          json={"name": "vm-02.example.test", "group_name": None})
+    assert r.status_code == 201, r.text
+    srv = r.json()["server"]
+    assert srv["group_name"] == "" and srv["enabled"] is True
+    r = await client.get(f"/api/servers/{srv['id']}", headers=auth_headers)
+    assert r.json()["offline_after_seconds"] == 120
+
+
+async def test_read_only_token_cannot_enroll(client, auth_headers):
+    token = await _issue(client, auth_headers)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token), json={"name": "vm-03.example.test"})
+    assert r.status_code == 403
+    assert "только читает" in r.json()["detail"]
+    assert (await client.get("/api/servers", headers=auth_headers)).json() == []
+    assert await _audit(client, "server_create") == []
+    # чтение работает как раньше
+    r = await client.get("/api/ansible/servers", headers=_bearer(token))
+    assert r.status_code == 200 and r.json()["servers"] == []
+
+
+async def test_wrong_missing_or_revoked_token_is_401(client, auth_headers):
+    body = {"name": "vm-04.example.test"}
+    # доступ не включен
+    assert (await client.post("/api/ansible/servers", json=body)).status_code == 401
+    token = await _issue(client, auth_headers, enroll=True)
+    assert (await client.post("/api/ansible/servers", json=body, headers=_bearer("nope"))).status_code == 401
+    # JWT учетки сюда не пускает
+    assert (await client.post("/api/ansible/servers", json=body, headers=auth_headers)).status_code == 401
+    # чужой токен получает 401 и с кривым телом, а не подсказку по полям
+    assert (await client.post("/api/ansible/servers", json={}, headers=_bearer("nope"))).status_code == 401
+
+    # перевыпуск без права: старый токен больше не действует, новый только читает
+    newer = await _issue(client, auth_headers)
+    assert (await client.post("/api/ansible/servers", json=body, headers=_bearer(token))).status_code == 401
+    assert (await client.post("/api/ansible/servers", json=body, headers=_bearer(newer))).status_code == 403
+
+    again = await _issue(client, auth_headers, enroll=True)
+    assert (await client.post("/api/ansible/servers", json=body, headers=_bearer(again))).status_code == 201
+    assert (await client.delete("/api/settings/ansible", headers=auth_headers)).status_code == 204
+    r = await client.post("/api/ansible/servers", json={"name": "vm-05.example.test"}, headers=_bearer(again))
+    assert r.status_code == 401
+    assert (await client.get("/api/ansible/servers", headers=_bearer(again))).status_code == 401
+    assert [s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json()] == ["vm-04.example.test"]
+
+
+async def test_taken_name_is_409(client, auth_headers):
+    r = await client.post("/api/servers", json={"name": "vm-06.example.test"}, headers=auth_headers)
+    assert r.status_code == 201
+    token = await _issue(client, auth_headers, enroll=True)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token), json={"name": " VM-06.example.test"})
+    assert r.status_code == 409
+    assert "уже есть в панели" in r.json()["detail"]
+    assert len((await client.get("/api/servers", headers=auth_headers)).json()) == 1
+    # отказ не отмечает использование токена
+    assert (await client.get("/api/settings/ansible", headers=auth_headers)).json()["used_at"] is None
+
+
+async def test_bad_body_is_422(client, auth_headers):
+    token = await _issue(client, auth_headers, enroll=True)
+    for body in ({}, {"name": ""}, {"name": "vm-07.example.test", "agent_ip": "0.0.0.0/0"}):
+        r = await client.post("/api/ansible/servers", headers=_bearer(token), json=body)
+        assert r.status_code == 422, body
+    assert (await client.get("/api/servers", headers=auth_headers)).json() == []
+
+
+async def test_revoke_during_enroll_does_not_create_server(client, auth_headers, monkeypatch):
+    from app.api import ansible
+
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    token = await _issue(client, auth_headers, enroll=True)
+    # отзыв пришел, пока запрос проверял токен: пауза до отметки использования
+    original_mark = ansible.settings_store.mark_ansible_used
+
+    async def paused_mark(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original_mark(*args, **kwargs)
+
+    monkeypatch.setattr(ansible.settings_store, "mark_ansible_used", paused_mark)
+    pending = asyncio.create_task(client.post("/api/ansible/servers", headers=_bearer(token),
+                                              json={"name": "vm-08.example.test"}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert (await client.delete("/api/settings/ansible", headers=auth_headers)).status_code == 204
+    finally:
+        resume.set()
+        result = await asyncio.wait_for(pending, timeout=5)
+    assert result.status_code == 401
+    assert (await client.get("/api/servers", headers=auth_headers)).json() == []
+    assert await _audit(client, "server_create") == []
+
+
+async def test_env_command_keeps_the_panel_root(client, auth_headers, monkeypatch):
+    # панель с сертификатом внутреннего CA: корень едет в команде, токен - нет
+    pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+    monkeypatch.setattr("app.api.servers.panel_ca_pem", lambda: pem)
+    token = await _issue(client, auth_headers, enroll=True)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token), json={"name": "vm-09.example.test"})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    env_cmd = body["install_cmd_env"]
+    assert '--ca-file "$KERVAX_CA"' in env_cmd and body["token"] not in env_cmd
+    assert env_cmd.split(" && ", 1)[1] == body["install_cmd"].replace(f"KERVAX_TOKEN={body['token']} ", "")
+
+
+@needs_sh
+def test_env_command_takes_the_token_from_the_environment(install_settings, tmp_path, monkeypatch):
+    from app.api.servers import _install_cmd_env
+    cmd = _install_cmd_env()
+    assert TOKEN not in cmd
+    # ansible выставляет KERVAX_TOKEN в environment задачи: установщик получает его оттуда
+    r = _run(cmd + " main", tmp_path, fail_n=1, extra_env={"KERVAX_TOKEN": TOKEN})
+    assert r.returncode == 0, r.stderr
+    assert f"installer: https://panel.example.com main token={TOKEN}" in r.stdout
+    assert TOKEN not in (tmp_path / "n.args").read_text()
+    # переменную забыли: команда сразу падает и не ходит в панель
+    monkeypatch.delenv("KERVAX_TOKEN", raising=False)
+    forgot = tmp_path / "forgot"
+    forgot.mkdir()
+    r = _run(cmd, forgot, fail_n=0)
+    assert r.returncode != 0 and "KERVAX_TOKEN is not set" in r.stderr
+    assert not (forgot / "n").exists() and "installer:" not in r.stdout

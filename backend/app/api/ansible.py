@@ -5,23 +5,44 @@ Helper'ы на нодах выкатывает человек плейбуком
 плейбука брались копированием из "Требует действий" каждой панели. Теперь плагин
 инвентаря в репо ansible спрашивает их здесь, у всех панелей сразу.
 
-Доступ - отдельным токеном только на чтение (выпускает админ в настройках). Токен
-открывает ровно этот список: имена и адреса нод, без секретов и без управления.
+Доступ - отдельным токеном (выпускает админ в настройках). Токен открывает этот список:
+имена и адреса нод, без секретов и без управления. Если при выпуске админ включил право
+"заводить серверы" (enroll), тем же токеном плейбук создания ВМ заводит в панели сервер и
+получает команду установки агента (POST /servers).
 """
 
 from datetime import datetime, timezone
 import hmac
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 
 from app import docker_exposure, settings_store
-from app.api.servers import _helper_advice, _is_online, helper_rollout, playbook_advice
+from app.api.servers import (
+    _helper_advice,
+    _install_cmd,
+    _install_cmd_env,
+    _is_online,
+    _name_free,
+    _out,
+    _windows_monitor_sha256,
+    enroll_server,
+    helper_rollout,
+    playbook_advice,
+)
 from app.collector import bsrv_extra, bsrv_restic_old
 from app.config import get_settings
 from app.deps import SessionDep
 from app.models import Server
-from app.schemas import AnsibleNodeOut, AnsibleServerOut, AnsibleServersOut, safe_hostname
+from app.schemas import (
+    AnsibleEnrollIn,
+    AnsibleEnrollOut,
+    AnsibleNodeOut,
+    AnsibleServerOut,
+    AnsibleServersOut,
+    safe_hostname,
+)
 from app.security import hash_agent_token
 from app.setup_scripts import current_setup_versions
 
@@ -78,15 +99,34 @@ async def nodes(session, now: datetime) -> list[AnsibleNodeOut]:
     return out
 
 
-@router.get("/servers", response_model=AnsibleServersOut)
-async def ansible_servers(request: Request, session: SessionDep) -> AnsibleServersOut:
+# Актор в журнале действий для серверов, заведенных токеном ansible: учетки за ним нет
+ENROLL_ACTOR = "ansible-token"
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(401, "Токен ansible не подошел или доступ выключен")
+
+
+async def _access(request: Request, session: SessionDep) -> tuple[dict, str]:
+    """Доступ по Bearer-токену ansible: сохраненная запись и ее сырое значение для отметки
+    использования (сравнение-и-замена). Хеш сравнивается за постоянное время. Зависимостью, а
+    не в теле обработчика: чужой токен получает 401 раньше, чем проверка тела запроса."""
     auth = request.headers.get("authorization", "")
     token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
     acc, raw = await settings_store.get_ansible_access(session)
     want = acc.get("hash") or ""
-    unauthorized = HTTPException(401, "Токен ansible не подошел или доступ выключен")
     if not token or not raw or not want or not hmac.compare_digest(hash_agent_token(token), want):
-        raise unauthorized
+        raise _unauthorized()
+    return acc, raw
+
+
+AnsibleAccess = Annotated[tuple[dict, str], Depends(_access)]
+
+
+@router.get("/servers", response_model=AnsibleServersOut)
+async def ansible_servers(access: AnsibleAccess, session: SessionDep) -> AnsibleServersOut:
+    acc, raw = access
+    unauthorized = _unauthorized()
 
     now = datetime.now(timezone.utc)
     out = [AnsibleServerOut(name=n.name, hostname=n.hostname, ips=n.ips, online=n.online, enabled=n.enabled,
@@ -95,3 +135,39 @@ async def ansible_servers(request: Request, session: SessionDep) -> AnsibleServe
     if not await settings_store.mark_ansible_used(session, acc, raw, datetime.now(timezone.utc).isoformat()):
         raise unauthorized
     return AnsibleServersOut(version=get_settings().version, servers=out)
+
+
+@router.post("/servers", response_model=AnsibleEnrollOut, status_code=status.HTTP_201_CREATED)
+async def ansible_enroll(body: AnsibleEnrollIn, access: AnsibleAccess, session: SessionDep) -> AnsibleEnrollOut:
+    """Плейбук создания ВМ заводит сервер и сразу ставит на нее агент: то же, что окно "Добавить
+    сервер", но токеном ansible с правом enroll. install_cmd_env запускают с токеном агента в
+    переменной окружения KERVAX_TOKEN - так он не попадает в argv и лог задачи."""
+    acc, raw = access
+    if acc.get("enroll") is not True:
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "Этот токен ansible только читает список нод. Чтобы заводить серверы, "
+                            "выпустите в окне Ansible новый токен с правом заводить серверы")
+    body.group_name = body.group_name or ""
+    # Отметка использования - сравнение-и-замена записи токена в той же транзакции, что и новый
+    # сервер: токен отозвали или перевыпустили, пока шел запрос, - сервер не заводится. На
+    # PostgreSQL строка заперта до коммита: отзыв ждет его, а параллельные задачи ansible
+    # проверяют имя по очереди и не заводят один сервер дважды
+    used = datetime.now(timezone.utc).isoformat()
+    if not await settings_store.mark_ansible_used(session, acc, raw, used, commit=False):
+        await session.rollback()
+        raise _unauthorized()
+    try:
+        await _name_free(session, body.name)
+    except HTTPException:
+        await session.rollback()
+        raise
+    # токен агента без учетки за ним: проверки сайтов с секретами (заголовки, basic auth, query)
+    # этот агент не получит, пока админ не перевыпустит ему токен (как токен учетки без сайтов)
+    server, token = await enroll_server(session, body, ENROLL_ACTOR, [])
+    return AnsibleEnrollOut(
+        server=_out(server, datetime.now(timezone.utc)),
+        token=token,
+        install_cmd=_install_cmd(token),
+        install_cmd_env=_install_cmd_env(),
+        windows_sha256=_windows_monitor_sha256(),
+    )

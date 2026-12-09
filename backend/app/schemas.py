@@ -1057,8 +1057,16 @@ class AnsibleAccessOut(BaseModel):
     """Доступ ansible к списку нод: включен ли, когда выпущен токен и когда им пользовались."""
 
     enabled: bool
+    # токен может и заводить серверы (POST /api/ansible/servers), а не только читать список
+    enroll: bool = False
     created_at: str | None = None
     used_at: str | None = None
+
+
+class AnsibleTokenIn(BaseModel):
+    """Выпуск токена ansible. enroll - право заводить серверы, по умолчанию выключено."""
+
+    enroll: bool = False
 
 
 class AnsibleNodesOut(BaseModel):
@@ -1070,6 +1078,7 @@ class AnsibleTokenOut(BaseModel):
 
     token: str
     created_at: str
+    enroll: bool = False
 
 
 class AnsibleServerOut(BaseModel):
@@ -2009,6 +2018,19 @@ class ServerEnrollOut(BaseModel):
     token: str  # сырой токен — показывается ОДИН раз
     install_cmd: str  # one-liner установки агента
     windows_sha256: str | None = None
+
+
+class AnsibleEnrollIn(ServerCreate):
+    """Новый сервер от ansible (POST /api/ansible/servers): поля и умолчания те же, что в окне
+    "Добавить сервер". group_name null - без группы."""
+
+    group_name: str | None = Field(default="", max_length=64)
+
+
+class AnsibleEnrollOut(ServerEnrollOut):
+    # Та же команда установки, но токен не вписан: ее запускают с уже выставленной переменной
+    # окружения KERVAX_TOKEN (environment задачи ansible), и токен не попадает в argv и логи
+    install_cmd_env: str
 
 
 class ServerMetricOut(BaseModel):

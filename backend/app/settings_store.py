@@ -362,18 +362,35 @@ async def set_ansible_access(session: AsyncSession, data: dict | None) -> None:
     await _set_raw(session, ANSIBLE_KEY, json.dumps(data) if data else "")
 
 
-async def mark_ansible_used(session: AsyncSession, data: dict, raw: str, used_at: str) -> bool:
+async def mark_ansible_used(
+    session: AsyncSession, data: dict, raw: str, used_at: str, *, commit: bool = True
+) -> bool:
     # Keep a token revoked or rotated while the inventory request was in flight.
+    # commit=False leaves the row update to the caller's transaction (server enrollment):
+    # the row stays locked until the caller commits, so a revoke waits for it.
     result = await session.execute(
         update(AppSetting).where(AppSetting.key == ANSIBLE_KEY, AppSetting.value == raw)
         .values(value=json.dumps({**data, "used_at": used_at}))
     )
-    await session.commit()
+    if commit:
+        await session.commit()
     if result.rowcount == 1:
         return True
     # A concurrent request with the same token may have already updated used_at.
-    current, _ = await get_ansible_access(session)
-    return current.get("hash") == data["hash"]
+    for _ in range(3):
+        current, current_raw = await get_ansible_access(session)
+        if not current_raw or current.get("hash") != data["hash"]:
+            return False
+        if commit:
+            return True
+        # the caller still needs the row lock: update the value as it is now
+        result = await session.execute(
+            update(AppSetting).where(AppSetting.key == ANSIBLE_KEY, AppSetting.value == current_raw)
+            .values(value=json.dumps({**current, "used_at": used_at}))
+        )
+        if result.rowcount == 1:
+            return True
+    return False
 
 
 async def get_raw(session: AsyncSession, key: str) -> str | None:

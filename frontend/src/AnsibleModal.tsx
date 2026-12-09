@@ -90,6 +90,8 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
   const [acc, setAcc] = useState<AnsibleAccess | null>(null)
   const [nodes, setNodes] = useState<AnsibleNode[] | null>(null)
   const [token, setToken] = useState<string | null>(null)
+  // право заводить серверы для следующего токена: включают явно, по умолчанию только чтение
+  const [enroll, setEnroll] = useState(false)
   const [sec, setSec] = useState('over')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -125,8 +127,9 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
   const issue = () => {
     if (acc?.enabled && !window.confirm(t('Выпустить новый токен? Старый сразу перестанет работать.'))) return
     run(async () => {
-      const r = await issueAnsibleToken()
+      const r = await issueAnsibleToken(enroll)
       setToken(r.token)
+      setEnroll(false)
       setCopied('')
     })
   }
@@ -374,6 +377,8 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                   <div className="ans-kv small">
                     <span className="muted">{t('Токен выпущен')}</span>
                     <span>{fmt(acc.created_at)}</span>
+                    <span className="muted">{t('Права')}</span>
+                    <span>{acc.enroll ? t('список нод и заведение серверов') : t('только список нод')}</span>
                     <span className="muted">{t('Ansible спрашивал')}</span>
                     <span>
                       {acc.used_at ? (
@@ -394,6 +399,15 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                     {cmdBox('tok', snippet)}
                   </>
                 )}
+                <label className="check-toggle">
+                  <input type="checkbox" checked={enroll} disabled={busy} onChange={(e) => setEnroll(e.target.checked)} />
+                  <span>
+                    {enabled ? t('Новый токен может заводить серверы') : t('Токен может заводить серверы')}
+                    <span className="muted small">
+                      {t('Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Без галки токен только читает список нод.')}
+                    </span>
+                  </span>
+                </label>
                 <div className="ans-acts">
                   {enabled && (
                     <button className="ghost danger-btn" onClick={revoke} disabled={busy}>
@@ -405,7 +419,9 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                   </button>
                 </div>
                 <p className="muted small">
-                  {t('Токен открывает только список нод: имена, адреса и что на них обновить. Без секретов и без управления. Если плейбук запускали позже, чем здесь написано, у этой панели в kervax_panels.yml старый токен или неверный адрес.')}
+                  {enabled && acc.enroll
+                    ? t('Токен открывает список нод и заводит серверы: с ним можно добавить в панель сервер и получить токен его агента. Храните его как секрет плейбука. Если плейбук запускали позже, чем здесь написано, у этой панели в kervax_panels.yml старый токен или неверный адрес.')
+                    : t('Токен открывает только список нод: имена, адреса и что на них обновить. Без секретов и без управления. Если плейбук запускали позже, чем здесь написано, у этой панели в kervax_panels.yml старый токен или неверный адрес.')}
                 </p>
               </div>
             )}

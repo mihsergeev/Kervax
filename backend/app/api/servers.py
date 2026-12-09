@@ -620,6 +620,17 @@ INSTALL_GIVEUP_MSG = "Панель так и не ответила: провер
 
 
 def _install_cmd(token: str) -> str:
+    return _install_cmd_with(f"KERVAX_TOKEN={token} ")
+
+
+def _install_cmd_env() -> str:
+    """Та же команда установки, но без токена: KERVAX_TOKEN уже в окружении (ansible передает его
+    через environment задачи), так токена нет ни в argv, ни в логе задачи. Без переменной команда
+    сразу падает, а не ждет панель четыре минуты, чтобы установщик потом отказал без токена."""
+    return ': "${KERVAX_TOKEN:?KERVAX_TOKEN is not set}" && ' + _install_cmd_with("")
+
+
+def _install_cmd_with(token_env: str) -> str:
     """Команда установки агента: одна строка, ее копируют из окна "Сервер создан".
 
     Новая нода стучится в панель раньше, чем та откроет ей фаервол (ops/agent-firewall-sync.sh),
@@ -659,7 +670,7 @@ def _install_cmd(token: str) -> str:
     # панель, а окно установки об этом предупреждает
     insecure = "--insecure-http " if u.scheme == "http" else ""
     if not ca:
-        return f"KERVAX_TOKEN={token} sh -c '{script}' - {insecure}{base}"
+        return f"{token_env}sh -c '{script}' - {insecure}{base}"
     # Корень едет в самой команде: скачать его с панели нечем, https к ней без корня и не
     # проверить, а отключать проверку (-k) нельзя. curl проверяет панель этим корнем, install.sh
     # доверяет ему в ОС (агент и helper'ы ходят в панель системным хранилищем). --ca-file стоит
@@ -669,7 +680,7 @@ def _install_cmd(token: str) -> str:
     b64 = base64.b64encode(ca.encode("ascii")).decode("ascii")
     return (
         f'{PANEL_CA_VAR}=$(mktemp) && echo {b64} | base64 -d > "${PANEL_CA_VAR}" && '
-        f"KERVAX_TOKEN={token} sh -c '{script}' - --ca-file \"${PANEL_CA_VAR}\" {insecure}{base}"
+        f"{token_env}sh -c '{script}' - --ca-file \"${PANEL_CA_VAR}\" {insecure}{base}"
     )
 
 
@@ -829,23 +840,34 @@ async def create_server(
     if not group_allowed(user, body.group_name):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Группа недоступна для этой учётной записи")
     await _name_free(session, name, user=user)
-    token = generate_agent_token()
-    # подключение открыто (app/onboard.py): пока его не закроют, от сервера уходит алертом только
-    # офлайн и критичный диск. Метка в состоянии - чтобы сборщик знал, что было что закрывать
-    server = Server(**(body.model_dump() | {"name": name}), token_hash=hash_agent_token(token),
-                    token_site_groups=probe_scope.token_site_groups(user),
-                    onboard_done_at=None, alert_state={"onboard": 1})
-    session.add(server)
-    await session.commit()
-    await session.refresh(server)
-    await _write_agent_allowlist(session)
-    await audit.record(session, user.username, "server_create", server.name)
+    server, token = await enroll_server(session, body, user.username, probe_scope.token_site_groups(user))
     return ServerEnrollOut(
         server=_out(server, datetime.now(timezone.utc)),
         token=token,
         install_cmd=_install_cmd(token),
         windows_sha256=_windows_monitor_sha256(),
     )
+
+
+async def enroll_server(
+    session, body: ServerCreate, actor: str, site_groups: list[str] | None
+) -> tuple[Server, str]:
+    """Заводит сервер и выдает сырой токен агента: окно "Добавить сервер" и ansible
+    (POST /api/ansible/servers). Имя и права проверяет вызывающий; незакоммиченные изменения
+    сессии (отметка токена ansible) уходят одним коммитом с сервером."""
+    name = body.name.strip()
+    token = generate_agent_token()
+    # подключение открыто (app/onboard.py): пока его не закроют, от сервера уходит алертом только
+    # офлайн и критичный диск. Метка в состоянии - чтобы сборщик знал, что было что закрывать
+    server = Server(**(body.model_dump(include=set(ServerCreate.model_fields)) | {"name": name}),
+                    token_hash=hash_agent_token(token), token_site_groups=site_groups,
+                    onboard_done_at=None, alert_state={"onboard": 1})
+    session.add(server)
+    await session.commit()
+    await session.refresh(server)
+    await _write_agent_allowlist(session)
+    await audit.record(session, actor, "server_create", server.name)
+    return server, token
 
 
 async def _name_free(session, name: str, exclude_id: int | None = None, user=None) -> None:
