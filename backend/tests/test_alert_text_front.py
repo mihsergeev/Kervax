@@ -43,18 +43,22 @@ _TG_ANSWERS = {
 }
 
 
-def _translate(texts: list[str], tmp_path) -> dict[str, str]:
+def _run_check(check: str, texts: list[str], tmp_path) -> list:
     node = shutil.which("node")
     if not node or not CLI.exists():
         pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
     src = tmp_path / "texts.json"
     src.write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
     out = tmp_path / "check.mjs"
-    subprocess.run([node, str(CLI), "tests/backupText.check.ts", "--format", "esm", "--platform", "node",
+    subprocess.run([node, str(CLI), f"tests/{check}", "--format", "esm", "--platform", "node",
                     "-o", str(out)], cwd=FRONT, check=True, capture_output=True)
     run = subprocess.run([node, str(out), str(src)], cwd=FRONT, check=True, capture_output=True, text=True,
                          encoding="utf-8")
-    return dict(zip(texts, json.loads(run.stdout)))
+    return json.loads(run.stdout)
+
+
+def _translate(texts: list[str], tmp_path) -> dict[str, str]:
+    return dict(zip(texts, _run_check("backupText.check.ts", texts, tmp_path)))
 
 
 def _left(translated: dict[str, str]) -> dict[str, str]:
@@ -110,10 +114,21 @@ async def test_telegram_hints_are_translated_whole(monkeypatch, tmp_path):
         "group @ops_example became a supergroup with a new id -1009876543210: put it into the chats (")
 
 
-def test_route_failure_is_translated_in_the_alert_settings():
-    """Сбой чата по группам (routes_state.err) английская панель показывает через тот же перевод."""
+async def test_alert_settings_show_backend_errors_by_panel_language(monkeypatch, tmp_path):
+    """Ошибки "Теста" и сбой чата по группам (routes_state.err) настройки алертов показывают через
+    backendFor: английской панели - перевод целиком, русской - как пришло, непереводимое - как пришло."""
+    texts = await tg_texts(monkeypatch) + ["синтетический отказ без перевода"]
+    shown = dict(zip(texts, _run_check("alertText.check.ts", texts, tmp_path)))
+    for ru, both in shown.items():
+        assert both["ru"] == ru
+    assert shown["синтетический отказ без перевода"]["en"] == "синтетический отказ без перевода"
+    left = {ru: both["en"] for ru, both in shown.items() if CYR.search(both["en"]) and "синтетический" not in ru}
+    assert not left, left
+    assert shown["HTTP 502: без описания"]["en"] == "HTTP 502: no description"
+    # обе точки показа в AlertsModal идут через backendFor: и "Тест" с проверкой чата, и сбой чата
     src = (FRONT / "src" / "AlertsModal.tsx").read_text(encoding="utf-8")
-    assert "err: lang === 'en' ? trBackend(state[c.chat].err) : state[c.chat].err" in src
+    assert "err: backendFor(lang, state[c.chat].err)," in src
+    assert "errors.map((e) => backendFor(lang, e))" in src
     assert "err: state[c.chat].err," not in src
 
 

@@ -736,6 +736,12 @@ export function trBackend(s: string): string {
   return cut >= 0 ? out + s.slice(cut) : out
 }
 
+// Текст бэкенда, который панель показывает как пришел (ошибки "Теста" и проверки чата, сбой чата
+// по группам в настройках алертов): английской панели - перевод по фразам, русской - как есть
+export function backendFor(lang: string, s: string): string {
+  return lang === 'en' ? trBackend(s) : s
+}
+
 // Поля ответов API, где лежат такие тексты. Ключи и идентификаторы (mute, key, kind) не трогаем:
 // по ним панель шлет запросы обратно
 const FIELDS = new Set(['text', 'detail', 'what', 'hint', 'note', 'bsrv_rotation', 'reasons', 'reason', 'why', 'blockers',
