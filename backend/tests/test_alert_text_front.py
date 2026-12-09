@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from app import alert_what, alerts, collector, settings_store, web_upstream
+from app import alert_what, alerts, collector, net_guard, settings_store, web_upstream
 from app.models import Server
 from tests.test_backup_text_front import CLI, FRONT
 
@@ -72,6 +72,10 @@ async def _tg_errors(monkeypatch, code: int, body) -> list[str]:
             return httpx.Response(code, json=body, request=request)
         return httpx.Response(code, text=body, request=request)
 
+    async def resolve(host, timeout):
+        return ["192.0.2.10"]  # адрес API закрепляется по DNS панели на каждом запросе
+
+    monkeypatch.setattr(net_guard, "_resolve", resolve)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     out = list(await alerts.send_alert(TG, "диск заполнен"))
     try:
