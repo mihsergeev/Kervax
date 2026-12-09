@@ -59,14 +59,18 @@ async def test_webhook_state_after_redirect_has_no_url(monkeypatch, no_proxy):
 
 
 @pytest.mark.parametrize("code", [301, 302, 307])
-async def test_telegram_redirect_error_has_no_token(code):
+async def test_telegram_redirect_error_has_no_token(monkeypatch, no_proxy, code):
     token = f"123456:{SECRET}"
 
-    def handler(request):
+    async def resolve(host, timeout):
+        return ["192.0.2.10"]
+
+    async def send(self, request):
         return httpx.Response(code, headers={"location": "https://tg.example.test/"}, request=request)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(Exception) as exc:
-            await alerts.tg_send("http://tg.example.test", token, "-1001234567890", "текст", http=http)
+    monkeypatch.setattr(net_guard, "_resolve", resolve)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    with pytest.raises(Exception) as exc:
+        await alerts.tg_send("http://tg.example.test", token, "-1001234567890", "текст")
     assert str(exc.value) == f"HTTP {code}"
     assert SECRET not in repr(exc.value)

@@ -488,12 +488,9 @@ def _tg_error(r, code: int, chat: str) -> str:
     return f"{hint} ({raw})" if hint else raw
 
 
-async def _post(http, url: str, payload: dict):
-    """POST в Bot API: через связь пачки (_Link) или свою на один вызов (tg_request), готовый
-    httpx-клиент - как есть."""
-    if http is not None and not isinstance(http, _Link):
-        return await http.post(url, json=payload)
-    return await tg_request(url, json=payload, link=http)
+async def _post(link: "_Link | None", url: str, payload: dict):
+    """POST в Bot API: через связь пачки или свою на один вызов (tg_request)."""
+    return await tg_request(url, json=payload, link=link)
 
 
 async def tg_send(
