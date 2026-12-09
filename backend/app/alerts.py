@@ -363,6 +363,11 @@ TG_MAX = 4000
 # тик минутами; read длиннее - Telegram бывает медленным, но отвечает
 TG_TIMEOUT = httpx.Timeout(10, connect=4)
 TG_API = "https://api.telegram.org"
+# Соединение с одним из нескольких адресов Bot API или вебхука (AAAA и A): обычный httpx пробует
+# их параллельно (happy eyeballs), закрепленный транспорт - по очереди, и мертвый IPv6 ждал бы
+# весь connect. Последний адрес получает остаток времени, адрес, с которым вышло, - первым
+TG_ADDRESS_CONNECT = 1.0
+_GOOD_ADDRESS: dict = {}
 
 
 def tg_base(api: str | None) -> str:
@@ -605,20 +610,23 @@ class _Link:
         с транспортом net_guard.MonitorTransport: адрес проверяется и закрепляется на каждом
         запросе, а имя, сменившее посреди пачки внешний адрес на внутренний, дальше не идет. Через
         прокси из окружения (решение как у httpx, net_guard.env_proxied) - обычный клиент: адрес
-        резолвит прокси, а имя проверяет request() по DNS панели."""
+        резолвит прокси, а имя проверяет request() по DNS панели.
+        timeout - лимит чтения (long polling бота), соединение - всегда TG_TIMEOUT.connect, на один
+        адрес из нескольких - TG_ADDRESS_CONNECT: мертвый IPv6 при живом IPv4 не держит запрос."""
         proxied = net_guard.env_proxied(url)
         key = ("proxy" if proxied else _origin(url), timeout)
         if key not in self._clients:
             self._stack = self._stack or AsyncExitStack()
-            limit = TG_TIMEOUT if timeout is None else timeout
+            limit = TG_TIMEOUT if timeout is None else httpx.Timeout(timeout, connect=TG_TIMEOUT.connect)
             if proxied:
                 http = httpx.AsyncClient(timeout=limit)
             else:
                 # клиент на один адрес: соединение можно держать между сообщениями пачки, оно
                 # идет только на адрес, проверенный для этого же запроса
-                transport = net_guard.MonitorTransport(verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect,
-                                                       dns_timeout=TG_TIMEOUT.connect, failover_on_timeout=True,
-                                                       keepalive=True)
+                transport = net_guard.MonitorTransport(
+                    verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect, dns_timeout=TG_TIMEOUT.connect,
+                    failover_on_timeout=True, keepalive=True, address_connect=TG_ADDRESS_CONNECT,
+                    preferred=_GOOD_ADDRESS)
                 http = httpx.AsyncClient(timeout=limit, transport=transport, trust_env=False)
             self._clients[key] = await self._stack.enter_async_context(http)
         return self._clients[key]

@@ -298,6 +298,18 @@ def credential_origin_hook(custom_headers: Iterable[str]):
     return hook
 
 
+def _interleave(addresses: list[str]) -> list[str]:
+    """Адреса семейства первого ответа и второго через одно (RFC 8305, 4): при мертвом IPv6
+    второй попыткой идет IPv4, а не следующий IPv6."""
+    first = ":" in addresses[0]
+    same = [a for a in addresses if (":" in a) == first]
+    other = [a for a in addresses if (":" in a) != first]
+    out = []
+    for i in range(max(len(same), len(other))):
+        out += same[i:i + 1] + other[i:i + 1]
+    return out
+
+
 class MonitorTransport(httpx.AsyncBaseTransport):
     """Connect to the classified address while leaving redirects and auth to HTTPX."""
 
@@ -305,6 +317,7 @@ class MonitorTransport(httpx.AsyncBaseTransport):
         self, verify: bool, allow_internal: bool, timeout: float,
         address: str | None = None, dns_timeout: float | None = None,
         failover_on_timeout: bool = False, keepalive: bool = False,
+        address_connect: float | None = None, preferred: dict | None = None,
     ):
         # The pool sees numeric origins. Don't reuse TLS connections for another hostname.
         # keepalive only for a transport that serves one hostname (alerts._Link: one per origin)
@@ -319,6 +332,13 @@ class MonitorTransport(httpx.AsyncBaseTransport):
         # Только для вебхука: монитор после таймаута на адресе показывает сломанный адрес, а не
         # уходит на соседний (все адреса проверяет check_all_ips)
         self.failover_on_timeout = failover_on_timeout
+        # Только для алертов (alerts._Link, вместе с failover_on_timeout): вместо happy eyeballs
+        # обычного клиента адреса идут по очереди, семейства через одно (RFC 8305), каждому, кроме
+        # последнего, не больше address_connect, а адрес, с которым последний раз вышло, - первым
+        # (preferred: общий словарь (хост, порт) -> адрес). Порядок берется только из ответа DNS
+        # этого же запроса, так что закрепление не слабеет.
+        self.address_connect = address_connect
+        self.preferred = preferred
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
@@ -354,20 +374,33 @@ class MonitorTransport(httpx.AsyncBaseTransport):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 2 * connect if self.failover_on_timeout and connect is not None else None
         last_error: Exception | None = None
-        for address in addresses:
+        where = (host, request.url.port)
+        if self.address_connect is not None:
+            addresses = _interleave(addresses)
+            good = (self.preferred or {}).get(where)
+            if good in addresses:
+                addresses = [good, *(a for a in addresses if a != good)]
+        for i, address in enumerate(addresses):
             if deadline is not None:
                 left = deadline - loop.time()
                 if left <= 0 and last_error is not None:
                     break
-                extensions["timeout"] = {**timeouts, "connect": max(min(connect, left), 0.1)}
+                limit = min(connect, left)
+                if self.address_connect is not None and i < len(addresses) - 1:
+                    limit = min(limit, self.address_connect)
+                extensions["timeout"] = {**timeouts, "connect": max(limit, 0.1)}
             pinned = httpx.Request(
                 request.method, request.url.copy_with(host=address), headers=request.headers,
                 stream=request.stream, extensions=extensions,
             )
             try:
-                return await self.transport.handle_async_request(pinned)
+                response = await self.transport.handle_async_request(pinned)
             except retry as exc:
                 last_error = exc
+                continue
+            if self.preferred is not None:
+                self.preferred[where] = address
+            return response
         raise last_error
 
     async def aclose(self) -> None:
