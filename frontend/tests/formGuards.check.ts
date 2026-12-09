@@ -5,7 +5,7 @@ import type { KeyboardEvent } from 'react'
 import { badNum } from '../src/checkUtils'
 import { activateHomeRow } from '../src/homeKeyboard'
 import { ApiError } from '../src/api'
-import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteConflict, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, overwriteNoteDraft, shownNote, type NoteDraft, type SavedNote } from '../src/noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteConflict, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, overwriteNoteDraft, saveNoteWithSettings, shownNote, type NoteDraft, type SavedNote } from '../src/noteDraft'
 import { retentionCuts } from '../src/retentionCut'
 import { trafficLimitOk } from '../src/units'
 
@@ -247,8 +247,55 @@ const conflicts = async () => {
   }
 }
 
+// "Сохранить" окна правки: настройки записаны, черновик заметки уходит следом. Условие записи -
+// заметка из ответа настроек (fresh.note_at), так закрыто окно между PATCH и PUT; заметку изменили
+// и после него - 409, черновик остается с выбором и пометкой afterSettings (окно пишет об этом,
+// пока выбор не сделан)
+const withSettings = async () => {
+  const run = async (draft: NoteDraft, fresh: SavedNote, opts: { replace?: boolean; conflict?: boolean } = {}) => {
+    const s = noteDraftStore(() => {})
+    const sent: (string | null | undefined)[] = []
+    const asked: string[] = []
+    s.set(draft)
+    const put = async (text: string, expectedAt?: string | null) => {
+      sent.push(expectedAt)
+      if (opts.conflict) throw new NoteChanged(conflict409(theirs), theirs)
+      return { note: text, note_by: 'me', note_at: at(9) }
+    }
+    const res = await saveNoteWithSettings(s, fresh, put, (n) => { asked.push(n); return !!opts.replace })
+      .catch((e) => (e instanceof NoteChanged ? 'changed' : 'err'))
+    const d = s.latest()
+    return {
+      res, asked, sent: sent.map((x) => (x === undefined ? 'none' : x)),
+      draft: { editing: d.editing, text: d.text, conflict: d.conflict?.note ?? null, afterSettings: !!d.afterSettings },
+      store: s,
+    }
+  }
+  const typedAt = (base: string, text: string, baseAt: string | null) => ({ ...openNoteDraft(base, baseAt), text })
+  const plain = (r: Awaited<ReturnType<typeof run>>) => ({ res: r.res, asked: r.asked, sent: r.sent, draft: r.draft })
+  // ответ настроек несет ту же заметку, что при открытии, но время уже из ответа
+  const send = await run(typedAt('old', 'new', at(1)), { note: 'old', note_at: at(3) })
+  // без времени в ответе - время при открытии
+  const sendNoTime = await run(typedAt('old', 'new', at(1)), { note: 'old' })
+  const untouched = await run(openNoteDraft('old', at(1)), { note: 'colleague', note_at: at(4) })
+  const kept = await run(typedAt('old', 'new', at(1)), { note: 'colleague', note_at: at(4) })
+  const replaced = await run(typedAt('old', 'new', at(1)), { note: 'colleague', note_at: at(4) }, { replace: true })
+  const changed = await run(typedAt('old', 'new', at(1)), { note: 'old', note_at: at(3) }, { conflict: true })
+  // выбор сделан любым способом - пометки "настройки сохранены, выберите" больше нет
+  const over = overwriteNoteDraft(changed.store.latest())
+  changed.store.set(over)
+  const overSaving = changed.store.save(over.text, async (text) => ({ note: text, note_at: at(9) }))
+  const whileOverwriting = !!changed.store.latest().afterSettings
+  await overSaving
+  return {
+    send: plain(send), sendNoTime: plain(sendNoTime), untouched: plain(untouched), kept: plain(kept),
+    replaced: plain(replaced), changed: plain(changed),
+    afterOverwrite: { afterSettings: !!over.afterSettings, whileOverwriting, closed: changed.store.latest() === NO_NOTE_DRAFT },
+  }
+}
+
 console.log(JSON.stringify({
   bulk, traffic, retention, keys, note, onSave, store: await store(), shown, ownSave: await ownSave(), reopened: await reopened(),
   ownUntilRefresh: await ownUntilRefresh(), lostClosed: await lostSave(false), lostReopened: await lostSave(true),
-  conflicts: await conflicts(),
+  conflicts: await conflicts(), withSettings: await withSettings(),
 }))

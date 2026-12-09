@@ -157,11 +157,14 @@ def test_note_saved_with_settings_once_and_fresh(result):
     assert "const fresh = await updateServer(s.id, {" in server
     for body in (check, server):
         assert "onSave={(text) => note.save(text, putNote)}" in body
-        save = body[body.index("await note.settle()"):]
-        assert save.index("const d = note.latest()") < save.index("noteOnSave(d, fresh.note)")
-        assert "act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте" in save
-        assert "await note.save(d.text.trim(), putNote)" in save
+        # сама последовательность - в noteDraft.ts saveNoteWithSettings, ее поведение - result["withSettings"]
+        save = body[body.index("const fresh = await update"):]
+        assert ("noteDone = await saveNoteWithSettings(note, fresh, putNote, (text) => window.confirm("
+                "t('Заметку за это время изменили в другом месте") in save
         assert "noteDraft.text" not in body
+    flow = components("noteDraft.ts")["saveNoteWithSettings"]
+    assert flow.index("await s.settle()") < flow.index("const d = s.latest()") < flow.index("noteOnSave(d, fresh.note)")
+    assert "await s.save(d.text.trim(), put)" in flow
 
 
 def test_own_saved_note_is_not_someone_elses(result):
@@ -237,10 +240,12 @@ def test_note_conflict_keeps_draft_and_offers_choice(result):
     assert "throw noteChanged(e, () => onSaved?.())" in check
     assert "throw noteChanged(e, () => onChanged())" in server
     for body in (check, server):
-        save = body[body.index("await note.settle()"):]
-        # вместе с настройками: условие - заметка из ответа PATCH, это закрывает окно PATCH -> PUT
-        assert save.index("baseAt: fresh.note_at })") < save.index("await note.save(d.text.trim(), putNote)")
-        assert "e instanceof NoteChanged ? t('Настройки сохранены. Заметку за это время изменили" in save
+        # 409 при "Сохранить" окна: сообщение не в saveErr до следующего сохранения, а пока в заметке
+        # не выбрали (пометка afterSettings у черновика)
+        assert "if (!(e instanceof NoteChanged)) setSaveErr(" in body
+        assert "const noteErr = note.draft.conflict && note.draft.afterSettings ? t('Настройки сохранены." in body
+        assert "NoteChanged ? t('Настройки сохранены" not in body
+    assert check.count("noteErr ?? saveErr") == 2 and server.count("noteErr ?? saveErr") == 1
     api = src("api.ts")
     assert "JSON.stringify({ text, expected_note_at: expectedAt })" in api
     # тело ответа сохраняется только у 409: у 422 в нем присланные значения
@@ -258,6 +263,22 @@ def test_note_conflict_keeps_draft_and_offers_choice(result):
         assert f"'{text}':" in i18n and f"t('{text}')" in src("NoteBar.tsx")
     notes = (Path(__file__).resolve().parents[1] / "app" / "notes.py").read_text(encoding="utf-8")
     assert 'NOTE_CHANGED = "Заметку за это время изменили в другом месте"' in notes
+
+
+def test_note_saved_with_settings_behaviour(result):
+    """"Сохранить" окна правки вместе с черновиком заметки, поведенчески (noteDraft.ts saveNoteWithSettings):
+    условие записи - время заметки из ответа настроек, 409 оставляет выбор и пометку, выбор ее снимает."""
+    w = result["withSettings"]
+    open_ = {"editing": True, "text": "new", "conflict": None, "afterSettings": False}
+    closed = {"editing": False, "text": "", "conflict": None, "afterSettings": False}
+    assert w["send"] == {"res": "saved", "asked": [], "sent": ["2026-01-01T00:00:03.000Z"], "draft": closed}
+    assert w["sendNoTime"] == {"res": "saved", "asked": [], "sent": ["2026-01-01T00:00:01.000Z"], "draft": closed}
+    assert w["untouched"]["res"] == "none" and w["untouched"]["sent"] == []
+    assert w["kept"] == {"res": "kept", "asked": ["colleague"], "sent": [], "draft": open_}
+    assert w["replaced"] == {"res": "saved", "asked": ["colleague"], "sent": ["2026-01-01T00:00:04.000Z"], "draft": closed}
+    assert w["changed"] == {"res": "changed", "asked": [], "sent": ["2026-01-01T00:00:03.000Z"],
+                            "draft": {**open_, "conflict": "Colleague note", "afterSettings": True}}
+    assert w["afterOverwrite"] == {"afterSettings": False, "whileOverwriting": False, "closed": True}
 
 
 def test_backup_mode_switch_keeps_own_paths():

@@ -124,7 +124,7 @@ import { useAuth } from './auth'
 import { AlertHistoryModal } from './AlertHistoryModal'
 import type { Section } from './App'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteUnsaved, saveNoteWithSettings, useNoteDraft } from './noteDraft'
 import { ServerDeps, useDependentChecks } from './ParentBar'
 import { TimelineCard, TL_ICON } from './TimelineCard'
 import { PackagesCard } from './PackagesCard'
@@ -6943,6 +6943,8 @@ function ServerDetail({
   }
   // своя только что сохраненная заметка, пока список ее не перечитал
   const noteShown = note.shown(s)
+  // 409 заметки при "Сохранить" окна: сообщение живет, пока в заметке не выбрали, чью оставить
+  const noteErr = note.draft.conflict && note.draft.afterSettings ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.') : null
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
   const skipUpdatesAtOpen = useRef(false)
@@ -7174,29 +7176,24 @@ function ServerDetail({
           setSaveErr(e instanceof Error ? t(e.message) : t('Ошибка'))
           return
         }
-      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала.
-      // Черновик - нынешний (могли допечатать, пока шли запросы), сохранение кнопкой заметки -
-      // дожидаемся, а не шлем второй раз
-      await note.settle()
-      const d = note.latest()
-      const act = noteOnSave(d, fresh.note)
-      if (act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: fresh.note || '' }))) {
+      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
+      // (noteDraft.ts saveNoteWithSettings)
+      let noteDone: 'none' | 'kept' | 'saved'
+      try {
+        noteDone = await saveNoteWithSettings(note, fresh, putNote, (text) => window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: text })))
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) return
+        onChanged() // настройки уже сохранены
+        // заметку изменили уже после ответа настроек: об этом окно пишет, пока в заметке не выбрали
+        // (noteErr), а не до следующего сохранения
+        if (!(e instanceof NoteChanged)) setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
+        return
+      }
+      if (noteDone === 'kept') {
         onChanged() // настройки уже сохранены
         setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
         return
       }
-      if (act !== 'none')
-        try {
-          // заметку сверили с ответом на сохранение настроек: запись пройдет, только если ее с тех
-          // пор не меняли, иначе 409 и выбор в заметке
-          if (fresh.note_at !== undefined) note.set({ ...d, base: (fresh.note || '').trim(), baseAt: fresh.note_at })
-          await note.save(d.text.trim(), putNote)
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 401) return
-          onChanged()
-          setSaveErr(e instanceof NoteChanged ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.') : e instanceof Error ? e.message : t('Ошибка'))
-          return
-        }
       onChanged()
       closeEdit()
     } catch (e) {
@@ -8110,7 +8107,7 @@ function ServerDetail({
         form={form}
         set={(patch) => setForm({ ...form, ...patch })}
         busy={saving}
-        err={saveErr}
+        err={noteErr ?? saveErr}
         groups={groups}
         isVm={r.is_vm === true}
         relay={s.relay}

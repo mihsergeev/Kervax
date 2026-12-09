@@ -12,7 +12,9 @@ import { toastError } from './toast'
 // baseAt - note_at этой заметки (null - ее не было): уходит с записью, и панель не затирает заметку,
 // которую за это время изменили в другом месте, а отвечает 409 с нынешней. Она ложится в conflict,
 // черновик остается, NoteBar дает выбрать: взять ту заметку или перезаписать своей.
-// undefined - время неизвестно, запись без условия
+// undefined - время неизвестно, запись без условия.
+// afterSettings - 409 пришел при "Сохранить" окна правки: окно пишет, что настройки сохранены, а
+// заметку надо выбрать, пока выбор не сделан (любой новый черновик эту пометку не несет)
 export type NoteDraft = {
   editing: boolean
   text: string
@@ -20,6 +22,7 @@ export type NoteDraft = {
   baseAt?: string | null
   saving: boolean
   conflict?: SavedNote
+  afterSettings?: boolean
 }
 export const NO_NOTE_DRAFT: NoteDraft = { editing: false, text: '', base: '', saving: false }
 export const openNoteDraft = (note?: string, at?: string | null): NoteDraft => {
@@ -133,7 +136,7 @@ export function noteDraftStore(
   }
   const save = (text: string, put: NotePutFn) => {
     const run = async () => {
-      const mine: NoteDraft = { ...cur, saving: true, conflict: undefined }
+      const mine: NoteDraft = { ...cur, saving: true, conflict: undefined, afterSettings: undefined }
       set(mine)
       let res: NotePut | void
       try {
@@ -180,7 +183,36 @@ export function noteDraftStore(
 // повторяется с ее временем. Ее успели изменить еще раз - снова 409 с новой
 export function overwriteNoteDraft(d: NoteDraft): NoteDraft {
   if (!d.conflict) return d
-  return { ...d, base: (d.conflict.note || '').trim(), baseAt: d.conflict.note_at ?? null, conflict: undefined }
+  return { ...d, base: (d.conflict.note || '').trim(), baseAt: d.conflict.note_at ?? null, conflict: undefined, afterSettings: undefined }
+}
+
+// "Сохранить" окна правки записал настройки (fresh - их ответ, в нем заметка), что с черновиком:
+// none - сохранять нечего, kept - заметку за это время изменили в другом месте, а заменять ее не
+// стали (replace спрашивает), saved - черновик записан. Ошибку записи бросает дальше: при 409
+// черновик остается с выбором в заметке и пометкой afterSettings
+export async function saveNoteWithSettings(
+  s: NoteDraftStore,
+  fresh: SavedNote,
+  put: NotePutFn,
+  replace: (note: string) => boolean,
+): Promise<'none' | 'kept' | 'saved'> {
+  // черновик нынешний (могли допечатать, пока шел запрос настроек), сохранение кнопкой заметки -
+  // дожидаемся, а не шлем второй раз
+  await s.settle()
+  const d = s.latest()
+  const act = noteOnSave(d, fresh.note)
+  if (act === 'none') return 'none'
+  if (act === 'stale' && !replace(fresh.note || '')) return 'kept'
+  // условие записи - заметка из ответа настроек: изменили ее после него (окно PATCH -> PUT) - 409
+  if (fresh.note_at !== undefined) s.set({ ...d, base: (fresh.note || '').trim(), baseAt: fresh.note_at })
+  try {
+    await s.save(d.text.trim(), put)
+  } catch (e) {
+    const cur = s.latest()
+    if (e instanceof NoteChanged && cur.conflict) s.set({ ...cur, afterSettings: true })
+    throw e
+  }
+  return 'saved'
 }
 
 export function useNoteDraft(): NoteDraftStore & { draft: NoteDraft; shown: (listed: SavedNote) => SavedNote } {
