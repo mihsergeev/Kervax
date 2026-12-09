@@ -375,12 +375,16 @@ def _doms(names: list[str], total: int = 0) -> str:
     return ", ".join(shown) + (f" +{more}" if more > 0 else "")
 
 
+_ROUTE_HOSTS_MAX = 16
+
+
 def _route_entry(v) -> tuple[list[str], int] | None:
     """{"h": [первые хосты], "n": всего} из kube.route_hosts -> (хосты, всего); мусор - None"""
     hs = v.get("h") if isinstance(v, dict) else None
     if not isinstance(hs, list):
         return None
-    names = [h for h in hs if isinstance(h, str) and len(h) <= 253 and _HOST.fullmatch(h)]
+    # агент шлет до трех хостов, но отчет бывает до 8 МБ: регэксп - только по началу списка
+    names = [h for h in hs[:_ROUTE_HOSTS_MAX] if isinstance(h, str) and len(h) <= 253 and _HOST.fullmatch(h)]
     if not names:
         return None
     n = v.get("n")

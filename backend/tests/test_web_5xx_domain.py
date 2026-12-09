@@ -343,3 +343,24 @@ async def test_sent_alert_history_names_route_sites(tmp_path, monkeypatch):
     assert "web (shop.example.test, www.shop.example.test): 500" in str(msg[0]), msg[0]
     assert "Больше всего: shop-prod/web-7d9f8b6c5d-x2kqz (shop.example.test, www.shop.example.test) - 600." \
         in full_text(msg[0]), full_text(msg[0])
+
+
+def test_huge_route_host_list_is_read_from_its_head_only(monkeypatch):
+    # the agent sends at most three hosts, a report of up to 8 MB could send a million
+    calls = []
+    real = srv_short._HOST
+
+    class Counting:
+        def fullmatch(self, s):
+            calls.append(s)
+            return real.fullmatch(s)
+
+    monkeypatch.setattr(srv_short, "_HOST", Counting())
+    junk = {"shop-prod/web": {"h": ["not a host"] * 1_000_000 + ["shop.example.test"], "n": 2}}
+    assert _line("shop-prod/web-7d9f8b6c5d-x2kqz", {"route_hosts": junk}) == "shop-prod/web: 500"
+    assert len(calls) <= 16 * 2  # route_sites and _web_log both look at the entry
+    calls.clear()
+    head = {"shop-prod/web": {"h": ["shop.example.test"] + ["b.example.test"] * 1_000_000, "n": 1_000_001}}
+    assert _line("shop-prod/web-7d9f8b6c5d-x2kqz", {"route_hosts": head}) == \
+        "web (shop.example.test, b.example.test +9997): 500"
+    assert len(calls) <= 16 * 2
