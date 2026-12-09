@@ -220,7 +220,10 @@ def _web5xx(body: str, extra: list[str]) -> list[tuple[str, str]] | None:
     # Historical messages also used "Почему" for a single minority observation.
     # Recheck its count before treating it as the explanation of the whole window.
     journal = re.search(r"(?:Почему|В журнале nginx): (.+?)(?:\. (?=[А-ЯA-Z])|\.?$)", body)
-    first = _split(journal.group(1))[0] if journal else ""
+    # причина со счетчиком - до " - N": в старой истории в причине бывает запятая ("закрыл
+    # соединение, не ответив - 41"), и _split по ", " отрезал бы хвост вместе со счетчиком
+    head = re.match(r"(.+? - \d+)(?:, |$)", journal.group(1)) if journal else None
+    first = head.group(1) if head else _split(journal.group(1))[0] if journal else ""
     counted = re.fullmatch(r"(.+) - (\d+)", first)
     reason, count = (counted.group(1), int(counted.group(2))) if counted else (first, 0)
     total = re.search(r"ошибкой 5xx \((\d+) из \d+\)", body)

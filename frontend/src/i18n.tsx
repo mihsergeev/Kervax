@@ -3809,7 +3809,7 @@ const EN: Record<string, string> = {
   'не ответил вовремя': 'did not answer in time',
   'без живых серверов': 'has no live servers',
   'недоступен по сети': 'is unreachable over the network',
-  'закрыл соединение, не ответив': 'closed the connection without an answer',
+  'закрыл соединение без ответа': 'closed the connection without an answer',
   'сбросил соединение': 'reset the connection',
   'прислал заголовок больше буфера': 'sent a header bigger than the buffer',
   'не прошел TLS': 'failed TLS',

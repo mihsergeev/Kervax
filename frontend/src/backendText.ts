@@ -598,9 +598,8 @@ const PHRASES: Rule[] = [
   [/нет живых подов у сервиса (\S+)/g, 'no ready pods behind service $1'],
   [/ срезан лимитом запросов \(limit_req\)/g, ' is cut by the request limit (limit_req)'],
   [/ недоступен по сети/g, ' is unreachable'],
-  [/ закрыл соединение, не ответив/g, ' closed the connection without a response'],
-  // "что шумело" режет причину по запятой (alert_what._web5xx): остается "закрыл соединение"
-  [/ закрыл соединение(?=,|$)/g, ' closed the connection'],
+  // до 1.8.201 - с запятой: старая история алертов хранит прежний текст
+  [/ закрыл соединение(?:, не ответив| без ответа)/g, ' closed the connection without a response'],
   [/ сбросил соединение/g, ' reset the connection'],
   [/сертификат (\S+) истекает через /g, 'certificate $1 expires in '],
   // сервисы

@@ -364,3 +364,28 @@ def test_huge_route_host_list_is_read_from_its_head_only(monkeypatch):
     assert _line("shop-prod/web-7d9f8b6c5d-x2kqz", {"route_hosts": head}) == \
         "web (shop.example.test, b.example.test +9997): 500"
     assert len(calls) <= 16 * 2
+
+
+def _closed_body(n: int, old: bool = False) -> str:
+    from app import settings_store, web_upstream
+    acc: dict = {}
+    web_upstream.add(acc, [{"u": "192.0.2.10:8000", "k": "closed", "n": n, "c": "app-backend-1"}])
+    where = collector.web_where_text({"logs": [["app-frontend", 41]], "codes": {"502": 41}, "hosts": {},
+                                      "paths": {"/api/v1/form": 41}, "ups": acc})
+    if old:  # alert history before 1.8.201: the reason had a comma
+        where = where.replace("закрыл соединение без ответа", "закрыл соединение, не ответив")
+    return settings_store.SERVER_ALERT_KINDS["web_5xx"][1].format(value="5.10", errs=41, total=800, where=where)
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_noise_line_keeps_the_whole_closed_reason_and_its_count(old):
+    reason = "закрыл соединение, не ответив" if old else "закрыл соединение без ответа"
+    body = _closed_body(41, old)
+    assert f"Почему: app-backend-1:8000 {reason} - 41" in body, body
+    # 41 of 41 errors: the cause explains the window, the whole reason is kept
+    assert alert_what._web5xx(body, []) == [
+        ("ошибки 5xx на app-frontend", f"5.10% запросов, чаще /api/v1/form, app-backend-1:8000 {reason}")]
+    # a minority observation keeps its count
+    minor = _closed_body(2, old)
+    assert alert_what._web5xx(minor, [])[0][1] == \
+        f"5.10% запросов, чаще /api/v1/form, в журнале nginx: 2 - app-backend-1:8000 {reason}"
