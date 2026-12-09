@@ -5,7 +5,14 @@ from fastapi import APIRouter
 from app import audit, retention, settings_store
 from app.config import get_settings
 from app.deps import AdminUser, SessionDep
-from app.schemas import AnsibleAccessOut, AnsibleNodesOut, AnsibleTokenOut, RetentionConfig, RetentionOverview
+from app.schemas import (
+    AnsibleAccessOut,
+    AnsibleNodesOut,
+    AnsibleTokenIn,
+    AnsibleTokenOut,
+    RetentionConfig,
+    RetentionOverview,
+)
 from app.security import generate_agent_token, hash_agent_token
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -39,8 +46,9 @@ async def put_retention(
 @router.get("/ansible", response_model=AnsibleAccessOut)
 async def get_ansible_access(_: AdminUser, session: SessionDep) -> AnsibleAccessOut:
     acc, _ = await settings_store.get_ansible_access(session)
-    return AnsibleAccessOut(enabled=bool(acc.get("hash")), created_at=acc.get("created_at"),
-                            used_at=acc.get("used_at"))
+    enabled = bool(acc.get("hash"))
+    return AnsibleAccessOut(enabled=enabled, enroll=enabled and acc.get("enroll") is True,
+                            created_at=acc.get("created_at"), used_at=acc.get("used_at"))
 
 
 @router.get("/ansible/nodes", response_model=AnsibleNodesOut)
@@ -52,14 +60,20 @@ async def ansible_nodes(_: AdminUser, session: SessionDep) -> AnsibleNodesOut:
 
 
 @router.post("/ansible", response_model=AnsibleTokenOut)
-async def issue_ansible_token(user: AdminUser, session: SessionDep) -> AnsibleTokenOut:
-    """Новый токен. Старый при этом перестает работать."""
+async def issue_ansible_token(
+    user: AdminUser, session: SessionDep, body: AnsibleTokenIn | None = None
+) -> AnsibleTokenOut:
+    """Новый токен. Старый при этом перестает работать.
+
+    enroll - право заводить серверы (POST /api/ansible/servers): плейбук создания ВМ сразу
+    ставит на нее агент. Без явной галки токен только читает список нод, как раньше."""
+    enroll = bool(body and body.enroll)
     token = generate_agent_token()
     now = datetime.now(timezone.utc).isoformat()
     await settings_store.set_ansible_access(session, {"hash": hash_agent_token(token),
-                                                      "created_at": now})
-    await audit.record(session, user.username, "ansible_token_issue", "")
-    return AnsibleTokenOut(token=token, created_at=now)
+                                                      "created_at": now, "enroll": enroll})
+    await audit.record(session, user.username, "ansible_token_issue", "", "enroll" if enroll else "")
+    return AnsibleTokenOut(token=token, created_at=now, enroll=enroll)
 
 
 @router.delete("/ansible", status_code=204)

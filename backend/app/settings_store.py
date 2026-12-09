@@ -351,18 +351,26 @@ ANSIBLE_KEY = "ansible_access"
 
 async def get_ansible_access(session: AsyncSession) -> tuple[dict, str | None]:
     raw = await _get_raw(session, ANSIBLE_KEY)
+    return _ansible_data(raw), raw
+
+
+def _ansible_data(raw: str | None) -> dict:
     try:
         data = json.loads(raw) if raw else {}
     except ValueError:
         data = {}
-    return (data if isinstance(data, dict) else {}), raw
+    return data if isinstance(data, dict) else {}
 
 
 async def set_ansible_access(session: AsyncSession, data: dict | None) -> None:
     await _set_raw(session, ANSIBLE_KEY, json.dumps(data) if data else "")
 
 
-async def mark_ansible_used(session: AsyncSession, data: dict, raw: str, used_at: str) -> bool:
+async def mark_ansible_used(
+    session: AsyncSession, data: dict, raw: str, used_at: str, *, commit: bool = True
+) -> bool:
+    if not commit:
+        return await _lock_ansible_used(session, data, used_at)
     # Keep a token revoked or rotated while the inventory request was in flight.
     result = await session.execute(
         update(AppSetting).where(AppSetting.key == ANSIBLE_KEY, AppSetting.value == raw)
@@ -374,6 +382,34 @@ async def mark_ansible_used(session: AsyncSession, data: dict, raw: str, used_at
     # A concurrent request with the same token may have already updated used_at.
     current, _ = await get_ansible_access(session)
     return current.get("hash") == data["hash"]
+
+
+# попыток отметить токен при enroll, если запись успела смениться (параллельные задачи ansible)
+_LOCK_TRIES = 5
+
+
+async def _lock_ansible_used(session: AsyncSession, data: dict, used_at: str) -> bool:
+    """Server enrollment: lock the token row until the caller commits the new server, so a
+    revoke or rotation waits for it and parallel enrollments check the name one by one.
+    FOR UPDATE waits for a concurrent holder and then reads the committed value: a token
+    revoked or rotated meanwhile is refused. The UPDATE still compares the value read, for
+    SQLite, which drops FOR UPDATE."""
+    # SQLite FOR UPDATE не знает: между SELECT и UPDATE могли успеть отзыв, перевыпуск или
+    # параллельная задача ansible с тем же токеном (отметила used_at). Запись только поверх
+    # прочитанного значения, иначе отозванный токен вернулся бы, а новый затерся. Не совпало -
+    # перечитываем: токен тот же - пробуем снова, другой или доступ выключен - отказ
+    for _ in range(_LOCK_TRIES):
+        current_raw = await session.scalar(
+            select(AppSetting.value).where(AppSetting.key == ANSIBLE_KEY).with_for_update())
+        current = _ansible_data(current_raw)
+        if not current_raw or current.get("hash") != data["hash"]:
+            return False
+        result = await session.execute(
+            update(AppSetting).where(AppSetting.key == ANSIBLE_KEY, AppSetting.value == current_raw)
+            .values(value=json.dumps({**current, "used_at": used_at})))
+        if result.rowcount == 1:
+            return True
+    return False
 
 
 async def get_raw(session: AsyncSession, key: str) -> str | None:

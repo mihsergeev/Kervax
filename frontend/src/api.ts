@@ -1518,7 +1518,8 @@ export function alertHistory(p: AlertHistoryQuery, signal?: AbortSignal): Promis
   return api<AlertHistory>(`/api/alert-history?${qs}`, { signal })
 }
 
-export type AnsibleAccess = { enabled: boolean; created_at: string | null; used_at: string | null }
+// enroll - токен может и заводить серверы (POST /api/ansible/servers), а не только читать список
+export type AnsibleAccess = { enabled: boolean; enroll?: boolean; created_at: string | null; used_at: string | null }
 
 export function getAnsibleAccess(): Promise<AnsibleAccess> {
   return api<AnsibleAccess>('/api/settings/ansible')
@@ -1547,8 +1548,8 @@ export function getAnsibleNodes(): Promise<{ nodes: AnsibleNode[] }> {
   return api('/api/settings/ansible/nodes')
 }
 
-export function issueAnsibleToken(): Promise<{ token: string; created_at: string }> {
-  return api('/api/settings/ansible', { method: 'POST' })
+export function issueAnsibleToken(enroll: boolean): Promise<{ token: string; created_at: string; enroll: boolean }> {
+  return api('/api/settings/ansible', { method: 'POST', body: JSON.stringify({ enroll }) })
 }
 
 export function revokeAnsibleToken(): Promise<void> {

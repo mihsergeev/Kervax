@@ -460,6 +460,8 @@ const EN: Record<string, string> = {
   'дополнительных путей не больше 10': 'at most 10 extra paths',
   'IP сервера - один адрес IPv4 или IPv6, без подсети': 'Server IP - a single IPv4 or IPv6 address, without a subnet',
   'IP сервера - адрес конкретной машины': 'Server IP - the address of a specific machine',
+  'IP сервера - адрес, с которого агент ходит в панель: не loopback, не link-local и не широковещательный':
+    'Server IP - the address the agent uses to reach the panel: not loopback, not link-local and not broadcast',
   'Дополнительные источники агента - список не более 16 IP-адресов': 'Extra agent sources - a list of at most 16 IP addresses',
   'Каждый источник агента - отдельный IPv4 или IPv6': 'Each agent source is a separate IPv4 or IPv6 address',
   'Каждый источник агента - отдельный IPv4 или IPv6, без подсети и имени':
@@ -6318,6 +6320,22 @@ const EN: Record<string, string> = {
     'Token',
   'Токен выпущен':
     'Token issued',
+  'Права':
+    'Permissions',
+  'список нод и заведение серверов':
+    'node list and adding servers',
+  'только список нод':
+    'node list only',
+  'Новый токен может заводить серверы':
+    'The new token can add servers',
+  'Токен может заводить серверы':
+    'The token can add servers',
+  'Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Такой токен заводит серверы в любую группу и открывает фаервол панели адресу агента из запроса. Без галки токен только читает список нод.':
+    'The VM creation playbook adds the server to the panel itself (POST /api/ansible/servers) and installs the agent on it right away. Such a token adds servers to any group and opens the panel firewall to the agent address from the request. Without this box the token only reads the node list.',
+  'Выпустить новый токен? Старый сразу перестанет работать. Галка "может заводить серверы" не стоит: у нового токена этого права не будет.':
+    'Issue a new token? The old one stops working right away. The "can add servers" box is not ticked: the new token will not have this right.',
+  'Токен открывает список нод и заводит серверы: с ним можно добавить в панель сервер и получить токен его агента. Храните его как секрет плейбука. Если плейбук запускали позже, чем здесь написано, у этой панели в kervax_panels.yml старый токен или неверный адрес.':
+    'The token opens the node list and adds servers: with it one can add a server to the panel and get its agent token. Keep it as a playbook secret. If the playbook ran later than shown here, kervax_panels.yml has an old token or a wrong address for this panel.',
   'Токен открывает только список нод: имена, адреса и что на них обновить. Без секретов и без управления. Если плейбук запускали позже, чем здесь написано, у этой панели в kervax_panels.yml старый токен или неверный адрес.':
     'The token opens only the node list: names, addresses and what to update on them. No secrets and no control. If the playbook ran later than shown here, kervax_panels.yml has an old token or a wrong address for this panel.',
   'Что ansible получит от этой панели: группы нод для плейбуков. Helper-скрипты на нодах ставит человек плейбуком, панель сама root-скрипты не запускает.':
