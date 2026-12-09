@@ -271,7 +271,7 @@ def test_installers_survive_a_cut_transfer():
         assert src.index("download-gz/$ARCH") < src.index("/api/agent/download/$ARCH"), name
         assert 'gzip -dc "$NEW.gz" > "$NEW"' in src, name
         # helper'ы: сначала файл, потом bash
-        assert '/api/agent/setup/$1.sh" | bash' not in src and 'bash "$f" </dev/null' in src, name
+        assert '/api/agent/setup/$1.sh" | bash' not in src and 'bash "$KX_HELPER" </dev/null' in src, name
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="нет sh")

@@ -44,6 +44,31 @@
 {
 set -eu
 
+# Temporary files of this installer and the setup helper it runs. One cleanup for every way out: a
+# normal exit, an error under set -e and a signal (timeout of an ansible role, Ctrl-C, a dropped ssh
+# session, a closed pipe). dash runs no EXIT trap when a signal kills it, so the signal traps clean
+# up and exit themselves, with 128 + the signal: a stopped install must not look successful.
+# A helper runs under timeout, and GNU timeout moves to a process group of its own: a signal sent
+# to our group does not reach it, and it used to finish its 3 minutes after the installer was gone.
+# The cleanup passes TERM on and waits for it (timeout kills it 10 s later if it keeps running).
+# A file is forgotten (its variable emptied) once removed: the name may belong to someone else then.
+CA_TMP=; CA_ERR=; vman=; DL=; KX_HELPER=; KX_HELPER_PID=
+kx_cleanup() {
+  if [ -n "$KX_HELPER_PID" ]; then
+    kill -TERM "$KX_HELPER_PID" 2>/dev/null || true
+    wait "$KX_HELPER_PID" 2>/dev/null || true
+    KX_HELPER_PID=
+  fi
+  rm -f ${CA_TMP:+"$CA_TMP"} ${CA_ERR:+"$CA_ERR"} ${vman:+"$vman"} ${KX_HELPER:+"$KX_HELPER"} 2>/dev/null || true
+  rm -rf ${DL:+"$DL"} 2>/dev/null || true
+  CA_TMP=; CA_ERR=; vman=; DL=; KX_HELPER=
+}
+trap 'kx_rc=$?; kx_cleanup; exit $kx_rc' EXIT
+trap 'kx_cleanup; exit 129' HUP
+trap 'kx_cleanup; exit 130' INT
+trap 'kx_cleanup; exit 141' PIPE
+trap 'kx_cleanup; exit 143' TERM
+
 # Argument parsing: positional <url> <token> [instance] plus flags.
 # By default (auto mode) install.sh enables EVERYTHING applicable on the node: bounded
 # Docker access (socket-proxy), read-only Kubernetes (a narrow SA), backup server
@@ -344,7 +369,7 @@ if [ -n "$CA_FILE" ]; then
     exit 1
   fi
   cp "$CA_TMP" "$CA_DST"
-  rm -f "$CA_TMP"
+  rm -f "$CA_TMP"; CA_TMP=
   chmod 0644 "$CA_DST"
   $CA_UPDATE >/dev/null 2>&1 || { echo "✗ $CA_UPDATE failed." >&2; exit 1; }
   # checked WITHOUT --cacert, through the system store: exactly how the agent connects.
@@ -357,7 +382,7 @@ if [ -n "$CA_FILE" ]; then
     rm -f "$CA_ERR"
     exit 1
   fi
-  rm -f "$CA_ERR"
+  rm -f "$CA_ERR"; CA_ERR=
   echo "✓ The panel CA is trusted: $CA_DST"
 fi
 
@@ -391,9 +416,6 @@ chown 0:0 /opt/kervax-agent
 # leftovers of an install killed by a signal (older than a day: a running one is younger)
 find /opt/kervax-agent -maxdepth 1 -name '.install.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 DL=$(mktemp -d /opt/kervax-agent/.install.XXXXXX)
-# dash runs no EXIT trap when a signal kills it: the signal traps clean up and exit themselves
-trap 'rm -rf "$DL"' EXIT
-trap 'rm -rf "$DL"; exit 1' INT TERM HUP
 NEW=$DL/kervax-agent
 # --connect-timeout: if the panel is behind a firewall this fails fast and clearly
 # instead of hanging for minutes (check "server IP" in the panel and its firewall)
@@ -429,16 +451,16 @@ verify_agent() {
   case "$vcode" in
     200) ;;
     404)
-      rm -f "$vman"
+      rm -f "$vman"; vman=
       echo "! The panel has no signed agent release (no manifest): the binary is not checked against one." >&2
       return 0 ;;
     *)
       echo "✗ The panel's agent manifest is unavailable (HTTP ${vcode:-000}): $(head -c 300 "$vman" 2>/dev/null)" >&2
-      rm -f "$vman"
+      rm -f "$vman"; vman=
       return 1 ;;
   esac
   vwant=$(tr -d '[:space:]' < "$vman" | grep -o "\"$ARCH\":{[^}]*}" | grep -o '"sha256":"[0-9a-f]\{64\}"' | cut -d'"' -f4 || true)
-  rm -f "$vman"
+  rm -f "$vman"; vman=
   vgot=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || true)
   if [ -z "$vwant" ] || [ "$vgot" != "$vwant" ]; then
     echo "✗ The downloaded agent does not match the panel's signed release ($ARCH):" >&2
@@ -466,8 +488,7 @@ fi || {
 verify_agent "$NEW" || exit 1
 chmod 0755 "$NEW"
 mv -fT "$NEW" "$BIN"
-rm -rf "$DL"
-trap - EXIT INT TERM HUP
+rm -rf "$DL"; DL=
 # ONLY its own directory: the agent needs the right to replace itself on update and
 # nothing more. A recursive chown over the parent directory is exactly how it once
 # took the panel's database away.
@@ -623,17 +644,22 @@ run_remote_setup() {
   # node webserver-setup silently got a 404 and was never installed.
   # to a file first, then bash: a helper piped straight into bash ran its first half when the
   # transfer broke off midway. </dev/null - as under the playbook, nobody answers questions
-  f=$(mktemp) || return 0
+  KX_HELPER=$(mktemp) || return 0
   if pcurl -fsSL --compressed --connect-timeout 15 --speed-limit 512 --speed-time 60 --retry 3 \
-       --retry-delay 5 $RETRY_ALL "${URL%/}/api/agent/setup/$1.sh" -o "$f"; then
+       --retry-delay 5 $RETRY_ALL "${URL%/}/api/agent/setup/$1.sh" -o "$KX_HELPER"; then
     # at most 3 minutes for one helper: the rest wait behind it in a row, and the panel already
     # shows them as "not installed". One that did not make it is finished by the playbook later.
+    # In the background plus wait: a trapped signal interrupts wait at once (it does not interrupt
+    # a command in the foreground), and the cleanup passes it on to the helper.
     rc=0
     if timeout -k 10 1 true 2>/dev/null; then
-      timeout -k 10 180 bash "$f" </dev/null || rc=$?
+      timeout -k 10 180 bash "$KX_HELPER" </dev/null &
     else
-      bash "$f" </dev/null || rc=$?
+      bash "$KX_HELPER" </dev/null &
     fi
+    KX_HELPER_PID=$!
+    wait "$KX_HELPER_PID" || rc=$?
+    KX_HELPER_PID=
     case $rc in
       0) ;;
       124|137) echo "· $1: did not finish in 3 minutes (skipping, the playbook will finish it)." >&2 ;;
@@ -642,7 +668,7 @@ run_remote_setup() {
   else
     echo "· $1: could not download it (skipping)." >&2
   fi
-  rm -f "$f"
+  rm -f "$KX_HELPER"; KX_HELPER=
 }
 
 # Which helpers this node needs is decided BY THE HELPERS THEMSELVES, and the panel's
@@ -662,9 +688,12 @@ install_applicable_setups() {
   # split BETWEEN entries, not on every '{': a condition may contain braces of its
   # own, and splitting on them tore an entry in half - the helper after it vanished
   # from the list entirely.
-  # '%s\n', not '%s': without a trailing newline `read` never yields the last
-  # entry, so the last helper in the index was silently not installed.
-  printf '%s\n' "$idx" | sed 's/},{/}\n{/g' | while IFS= read -r row; do
+  # The loop reads a here-document and not a pipe: the last command of a pipeline runs in a
+  # subshell, which has none of the traps above, and a signal there left the helper's file behind.
+  # The here-document ends with a newline: without it `read` never yields the last entry, and the
+  # last helper in the index was silently not installed.
+  rows=$(printf '%s\n' "$idx" | sed 's/},{/}\n{/g')
+  while IFS= read -r row; do
     n=$(printf '%s' "$row" | sed -n 's/.*"name": *"\([^"]*\)".*/\1/p')
     [ -n "$n" ] || continue
     if ! printf '%s' "$row" | grep -q '"always": *true'; then
@@ -674,7 +703,9 @@ install_applicable_setups() {
     fi
     echo "→ Helper $n..."
     run_remote_setup "$n"
-  done
+  done <<EOF
+$rows
+EOF
 }
 
 # -- auto integrations: enable everything applicable so nothing has to be finished by
