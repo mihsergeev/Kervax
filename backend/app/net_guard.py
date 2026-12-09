@@ -13,13 +13,19 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
+import os
+import re
 import socket
-from collections.abc import Iterable
+from collections.abc import Iterable, MutableMapping
 from urllib.parse import urlsplit
 
 import httpx
-# приватные имена httpx (env_proxied): пропали при обновлении - падает импорт, старт и CI, а не отправка
-from httpx._utils import URLPattern, get_environment_proxies
+# приватные имена httpx (env_proxied, fix_no_proxy_env): пропали при обновлении - падает импорт,
+# старт и CI, а не отправка
+from httpx._utils import URLPattern, get_environment_proxies, is_ipv4_hostname, is_ipv6_hostname
+
+log = logging.getLogger("kervax.net_guard")
 
 FORBIDDEN = "forbidden"
 INTERNAL = "internal"
@@ -180,6 +186,61 @@ async def host_class(host: str, timeout: float = 3.0) -> str:
     return cls
 
 
+# IPv6 в квадратных скобках, как в URL, с портом или без: [2001:db8::1], [2001:db8::1]:8080
+_BRACKETED = re.compile(r"\[([0-9A-Fa-f:.%/]+)\](?::([0-9]{1,5}))?")
+_NO_PROXY_WARNED: set[tuple[str, str]] = set()
+
+
+def _no_proxy_key(entry: str) -> str:
+    """Ключ маршрута, который httpx (0.28: _utils.get_environment_proxies) делает из записи NO_PROXY."""
+    if "://" in entry:
+        return entry
+    if is_ipv4_hostname(entry) or entry.lower() == "localhost":
+        return f"all://{entry}"
+    if is_ipv6_hostname(entry):
+        return f"all://[{entry}]"
+    return f"all://*{entry}"
+
+
+def _no_proxy_entry(entry: str) -> str:
+    """Запись NO_PROXY в виде, который разберет httpx, пусто - запись выбросить.
+    [2001:db8::1] httpx превращает в all://*[2001:db8::1] и падает на этом в конструкторе
+    любого клиента с trust_env (InvalidURL: порт "db8::1]"): без скобок адрес он понимает сам,
+    а с портом - со схемой all://, так же, как запись "https://host" в NO_PROXY. Подсеть IPv6
+    (2001:db8::/32) httpx не разбирает ни в каком виде - такая запись выбрасывается."""
+    m = _BRACKETED.fullmatch(entry)
+    if m and is_ipv6_hostname(m.group(1)):
+        entry = f"all://[{m.group(1)}]:{m.group(2)}" if m.group(2) else m.group(1)
+    try:
+        URLPattern(_no_proxy_key(entry))
+    except Exception:  # noqa: BLE001 - httpx.InvalidURL, IDNA и то, что добавит новая версия
+        return ""
+    return entry
+
+
+def fix_no_proxy_env(environ: MutableMapping[str, str] | None = None) -> None:
+    """Привести NO_PROXY к виду, на котором не падает httpx: одна кривая запись роняла конструктор
+    каждого httpx-клиента, читающего окружение (а с ним - отправку алертов целиком). IPv6 в скобках
+    переписывается, неразборная запись выбрасывается; о каждой - одно предупреждение в лог.
+    Вызывается при старте панели и планировщика и перед каждым решением env_proxied."""
+    env = os.environ if environ is None else environ
+    for name in [n for n in env if n.lower() == "no_proxy"]:
+        raw = env[name]
+        parts = [p.strip() for p in raw.split(",")]
+        fixed = [p if not p or p == "*" else _no_proxy_entry(p) for p in parts]
+        if fixed == parts:
+            continue
+        for before, after in zip(parts, fixed):
+            if before != after and (name, before) not in _NO_PROXY_WARNED:
+                _NO_PROXY_WARNED.add((name, before))
+                if after:
+                    log.warning("%s: запись %r понимается как %r (httpx не разбирает IPv6 в скобках)",
+                                name, before, after)
+                else:
+                    log.warning("%s: запись %r не разбирается httpx и пропущена", name, before)
+        env[name] = ",".join(p for p in fixed if p)
+
+
 def env_proxied(url: str) -> bool:
     """Пойдет ли запрос обычного httpx-клиента (trust_env) на url через прокси из окружения.
     Решение то же, что у httpx (0.28: Client._get_proxy_map и _transport_for_url, NO_PROXY по
@@ -190,6 +251,7 @@ def env_proxied(url: str) -> bool:
         target = httpx.URL(url)
     except httpx.InvalidURL:
         return False
+    fix_no_proxy_env()
     mounts = sorted(((URLPattern(k), v) for k, v in get_environment_proxies().items()), key=lambda m: m[0])
     for pattern, proxy in mounts:
         if pattern.matches(target):
