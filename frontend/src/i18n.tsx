@@ -6565,6 +6565,8 @@ const EN: Record<string, string> = {
     'turned off 2FA',
   'выпустил токен ansible':
     'issued the ansible token',
+  'токен ansible: отказ завести сервер в группу вне разрешенных':
+    'ansible token: refused to add a server to a group outside the allowed ones',
   'добавил локацию':
     'added a location',
   'добавил монитор':

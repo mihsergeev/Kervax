@@ -14,12 +14,14 @@ Helper'ы на нодах выкатывает человек плейбуком
 
 from datetime import datetime, timezone
 import hmac
+import json
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 
-from app import docker_exposure, settings_store
+from app import audit, docker_exposure, settings_store
 from app.api.servers import (
     _client_ip,
     _helper_advice,
@@ -126,6 +128,25 @@ async def _access(request: Request, session: SessionDep) -> tuple[dict, str]:
 AnsibleAccess = Annotated[tuple[dict, str], Depends(_access)]
 
 
+# Отказ токену ansible по группе - событие безопасности: токен пробует завести сервер туда, куда
+# ему не разрешено. В журнал - не чаще раза в _REFUSED_EVERY с на адрес клиента и группу: плейбук
+# в цикле или подобранный токен не засыпают журнал одинаковыми строками
+_REFUSED_EVERY = 60.0
+_REFUSED_MAX = 1000
+_refused_at: dict[tuple[str, str], float] = {}
+
+
+def _refusal_is_new(ip: str, group: str, now: float) -> bool:
+    key = (ip, group)
+    if now - _refused_at.get(key, -_REFUSED_EVERY) < _REFUSED_EVERY:
+        return False
+    if len(_refused_at) >= _REFUSED_MAX:
+        for k in [k for k, t in _refused_at.items() if now - t >= _REFUSED_EVERY] or list(_refused_at):
+            del _refused_at[k]
+    _refused_at[key] = now
+    return True
+
+
 def _group_refused(allowed: list[str], group: str) -> str:
     if not allowed:
         return "Запись токена ansible испорчена: выпустите в окне Ansible новый токен"
@@ -171,6 +192,11 @@ async def ansible_enroll(
     # До отметки использования: отказ не запирает и не трогает запись токена
     allowed = settings_store.ansible_enroll_groups(acc)
     if allowed is None or (allowed and body.group_name not in allowed):
+        ip = _client_ip(request) or "-"
+        if _refusal_is_new(ip, body.group_name, time.monotonic()):
+            await audit.record(session, ENROLL_ACTOR, "ansible_enroll_refused", body.name.strip(),
+                               f"ip={ip} group={json.dumps(body.group_name, ensure_ascii=False)}"
+                               + (" broken_token_record" if allowed is None else ""))
         raise HTTPException(status.HTTP_403_FORBIDDEN, _group_refused(allowed or [], body.group_name))
     # Отметка использования запирает запись токена (SELECT FOR UPDATE) в той же транзакции, что и
     # новый сервер: токен отозвали или перевыпустили, пока шел запрос, - сервер не заводится. На

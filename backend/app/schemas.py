@@ -1061,6 +1061,8 @@ class AnsibleAccessOut(BaseModel):
     enroll: bool = False
     # в какие группы серверов токен заводит серверы; пусто - в любую
     enroll_groups: list[str] = Field(default_factory=list)
+    # список групп в записи токена испорчен: заводить серверы токен не может, его надо перевыпустить
+    enroll_broken: bool = False
     created_at: str | None = None
     used_at: str | None = None
 

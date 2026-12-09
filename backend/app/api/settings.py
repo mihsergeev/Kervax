@@ -49,8 +49,9 @@ async def get_ansible_access(_: AdminUser, session: SessionDep) -> AnsibleAccess
     acc, _ = await settings_store.get_ansible_access(session)
     enabled = bool(acc.get("hash"))
     enroll = enabled and acc.get("enroll") is True
-    return AnsibleAccessOut(enabled=enabled, enroll=enroll,
-                            enroll_groups=(settings_store.ansible_enroll_groups(acc) or []) if enroll else [],
+    groups = settings_store.ansible_enroll_groups(acc) if enroll else []
+    return AnsibleAccessOut(enabled=enabled, enroll=enroll, enroll_groups=groups or [],
+                            enroll_broken=groups is None,
                             created_at=acc.get("created_at"), used_at=acc.get("used_at"))
 
 
@@ -60,6 +61,10 @@ async def ansible_nodes(_: AdminUser, session: SessionDep) -> AnsibleNodesOut:
     Работает и без токена: админ смотрит, что будет в инвентаре, еще до того, как его включит."""
     from app.api.ansible import nodes
     return AnsibleNodesOut(nodes=await nodes(session, datetime.now(timezone.utc)))
+
+
+# сколько имен групп токена ansible писать в журнал при выпуске
+_AUDIT_GROUPS = 10
 
 
 @router.post("/ansible", response_model=AnsibleTokenOut)
@@ -80,8 +85,14 @@ async def issue_ansible_token(
     if groups:
         data["enroll_groups"] = groups
     await settings_store.set_ansible_access(session, data)
-    # в журнале видно, куда токен может заводить серверы
-    detail = ("enroll groups=" + json.dumps(groups, ensure_ascii=False) if groups else "enroll") if enroll else ""
+    # в журнале видно, куда токен может заводить серверы. Коротко - число и первые имена: detail
+    # журнала обрезается на 2000 символов, а 100 имен по 64 туда не влезли бы
+    detail = ""
+    if enroll:
+        detail = "enroll"
+        if groups:
+            more = " ..." if len(groups) > _AUDIT_GROUPS else ""
+            detail += f" groups={len(groups)} " + json.dumps(groups[:_AUDIT_GROUPS], ensure_ascii=False) + more
     await audit.record(session, user.username, "ansible_token_issue", "", detail)
     return AnsibleTokenOut(token=token, created_at=now, enroll=enroll, enroll_groups=groups)
 
