@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app.models import AuditLog, Server
+from app.models import AuditLog, PanelError, Server
 from tests.test_api_access import _user
 
 
@@ -151,3 +151,23 @@ async def test_parallel_saves_from_one_base_keep_one(client, auth_headers, kind)
     winner = next(r.json()["note"] for r in responses if r.status_code == 200)
     assert all(r.json()["note"] == winner for r in responses if r.status_code == 409)
     assert (await _get(client, auth_headers, url))["note"] == winner
+
+
+async def test_note_conflict_is_not_a_panel_error(client, auth_headers):
+    """409 заметки - ожидаемый отказ (panel_errors.EXPECTED): не попадает в "Ошибки панели", а
+    несохраненный черновик из тела запроса - в журнал. Проба ревью r201."""
+    from app import panel_errors as pe
+
+    url = await _target(client, auth_headers, "servers")
+    r = await client.put(url, json={"text": "colleague"}, headers=auth_headers)
+    assert r.status_code == 200
+    r = await client.put(url, json={"text": "my-unsaved-draft", "expected_note_at": None}, headers=auth_headers)
+    assert r.status_code == 409
+    # контроль: настоящий отказ того же запроса журнал пишет
+    r = await client.put("/api/servers/999999/note", json={"text": "x", "expected_note_at": None}, headers=auth_headers)
+    assert r.status_code == 404
+    await pe.drain()
+    async with _factory(client)() as s:
+        rows = list(await s.scalars(select(PanelError)))
+    assert [x.status for x in rows] == [404]
+    assert all("my-unsaved-draft" not in (x.detail or "") for x in rows)

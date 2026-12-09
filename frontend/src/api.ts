@@ -294,6 +294,9 @@ function errText(s: string): string {
   return t !== s ? t : trBackend(s)
 }
 
+// текст 409 записи заметки, как его шлет бэкенд (app/notes.py NOTE_CHANGED)
+export const NOTE_CHANGED = 'Заметку за это время изменили в другом месте'
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   // страница и раздел: если запрос не удастся, бэкенд запишет в журнал ошибок, где это было
   const headers: Record<string, string> = {
@@ -354,7 +357,10 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
             : tr('Ошибка HTTP {code}', { code: res.status }))
     // последние неудачные запросы уходят вместе с "Сообщить о проблеме". У 422 - поля и причины:
     // сырой detail повторяет присланные значения, а там бывают пароли и заголовки
-    noteApiFailure(method, path, res.status, typeof body?.detail === 'string' ? body.detail : invalid?.text || JSON.stringify(body?.detail ?? ''))
+    // 409 записи заметки (backend app/notes.py NOTE_CHANGED) - ожидаемый отказ, NoteBar дает выбор:
+    // в "последние неудачные запросы" для "Сообщить о проблеме" не идет
+    if (!(res.status === 409 && body?.detail === NOTE_CHANGED))
+      noteApiFailure(method, path, res.status, typeof body?.detail === 'string' ? body.detail : invalid?.text || JSON.stringify(body?.detail ?? ''))
     // тело - только у 409 (данные о конфликте): у 422 в нем присланные значения, вплоть до паролей
     throw new ApiError(detail, res.status, invalid?.fields, method, res.status === 409 ? body : null)
   }

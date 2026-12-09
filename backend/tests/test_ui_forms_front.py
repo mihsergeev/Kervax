@@ -245,6 +245,10 @@ def test_note_conflict_keeps_draft_and_offers_choice(result):
     assert "JSON.stringify({ text, expected_note_at: expectedAt })" in api
     # тело ответа сохраняется только у 409: у 422 в нем присланные значения
     assert "res.status === 409 ? body : null" in api
+    # 409 заметки - ожидаемый отказ: ни в журнал "Ошибки панели" (panel_errors.EXPECTED, тест в
+    # test_notes_pg.py), ни в последние неудачные запросы для "Сообщить о проблеме"
+    assert "if (!(res.status === 409 && body?.detail === NOTE_CHANGED))\n      noteApiFailure(" in api
+    assert "export const NOTE_CHANGED = 'Заметку за это время изменили в другом месте'" in api
     bar = components("NoteBar.tsx")["NoteBar"]
     assert "if (!(e instanceof NoteChanged)) setErr(" in bar
     assert "onClick={stop}" in bar and "onClick={overwrite}" in bar and "overwriteNoteDraft(draft)" in bar
