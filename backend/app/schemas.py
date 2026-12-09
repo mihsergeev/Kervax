@@ -1296,9 +1296,9 @@ class LocationOut(BaseModel):
 # --- серверы (агент-push) ---
 
 
-def _agent_ip_ok(v):
-    """IP сервера уходит в фаервол хоста панели (ops/agent-firewall-sync.sh): только одиночный
-    адрес. Подсеть 0.0.0.0/0 открывала 80/443 панели всем."""
+def _single_ip_ok(v):
+    """Одиночный адрес без подсети: адрес для доступа (access_ip) и то, что уже записано в базе
+    (agent_allow_ips пишется из сохраненных серверов, их не отбрасываем задним числом)."""
     if v is None:
         return v
     v = str(v).strip()
@@ -1314,9 +1314,45 @@ def _agent_ip_ok(v):
     return v
 
 
+def _agent_ip_ok(v):
+    """IP сервера уходит в фаервол хоста панели (ops/agent-firewall-sync.sh): только одиночный
+    адрес. Подсеть 0.0.0.0/0 открывала 80/443 панели всем.
+
+    Как у источников агента (_agent_source_ips_ok): без зоны (%), IPv4 в IPv6 (::ffff:a.b.c.d) -
+    обычный IPv4. Loopback, link-local и широковещательный адрес агентом в панель не ходят, а
+    в фаерволе панели открывали бы лишнее. Частные адреса законны: агент в одной сети с панелью."""
+    if v is None:
+        return v
+    v = str(v).strip()
+    if not v:
+        return v
+    import ipaddress
+    if "%" in v:
+        raise ValueError("IP сервера - один адрес IPv4 или IPv6, без подсети")
+    _single_ip_ok(v)
+    ip = ipaddress.ip_address(v)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified or ip.is_multicast:
+        raise ValueError("IP сервера - адрес конкретной машины")
+    if ip.is_loopback or ip.is_link_local or ip == ipaddress.IPv4Address("255.255.255.255"):
+        raise ValueError("IP сервера - адрес, с которого агент ходит в панель: не loopback, "
+                         "не link-local и не широковещательный")
+    return str(ip)
+
+
 def agent_ip_valid(v: str) -> bool:
+    """Проверка IP сервера на входе (окно, relay, ansible) - строгая, как _agent_ip_ok."""
     try:
         return bool(_agent_ip_ok(v))
+    except ValueError:
+        return False
+
+
+def agent_ip_listed(v: str) -> bool:
+    """Сохраненный IP сервера годится в agent_allow_ips: одиночный адрес (прежнее правило)."""
+    try:
+        return bool(_single_ip_ok(v))
     except ValueError:
         return False
 
@@ -1345,14 +1381,20 @@ def _agent_source_ips_ok(value):
     return addresses
 
 
+def _strip_name(v):
+    return v.strip() if isinstance(v, str) else v
+
+
 class ServerCreate(BaseModel):
+    # имя из одних пробелов - пустое: 422, а не сервер без имени
     name: str = Field(min_length=1, max_length=128)
+    _name = field_validator("name", mode="before")(_strip_name)
     group_name: str = Field(default="", max_length=64)
     # IP, с которого агент будет ходить в панель (опционально, для фаервола)
     agent_ip: str = Field(default="", max_length=64)
     _agent_ip = field_validator("agent_ip")(_agent_ip_ok)
     access_ip: str | None = Field(default=None, max_length=64)
-    _access_ip = field_validator("access_ip")(_agent_ip_ok)
+    _access_ip = field_validator("access_ip")(_single_ip_ok)
     agent_source_ips: list[str] = Field(default_factory=list, max_length=16)
     _agent_sources = field_validator("agent_source_ips", mode="before")(_agent_source_ips_ok)
     cpu_alert_percent: int = Field(default=90, ge=0, le=100)
@@ -1382,7 +1424,7 @@ class ServerUpdate(BaseModel):
     agent_ip: str | None = Field(default=None, max_length=64)
     _agent_ip = field_validator("agent_ip")(_agent_ip_ok)
     access_ip: str | None = Field(default=None, max_length=64)
-    _access_ip = field_validator("access_ip")(_agent_ip_ok)
+    _access_ip = field_validator("access_ip")(_single_ip_ok)
     agent_source_ips: list[str] = Field(default_factory=list, max_length=16)
     _agent_sources = field_validator("agent_source_ips", mode="before")(_agent_source_ips_ok)
     enabled: bool | None = None
@@ -2028,8 +2070,10 @@ class AnsibleEnrollIn(ServerCreate):
 
 
 class AnsibleEnrollOut(ServerEnrollOut):
-    # Та же команда установки, но токен не вписан: ее запускают с уже выставленной переменной
-    # окружения KERVAX_TOKEN (environment задачи ansible), и токен не попадает в argv и логи
+    # Та же команда установки, но токен не вписан: она берет его из переменной KERVAX_TOKEN
+    # оболочки. Задача ansible выставляет ее из stdin модуля (read -r KERVAX_TOKEN) или из файла
+    # 0600, а не через environment: - тот ansible вписывает префиксом в /bin/sh -c, и токен
+    # виден в ps, в логе sudo и в -vvv. Сам ответ содержит token и install_cmd: задаче uri - no_log
     install_cmd_env: str
 
 

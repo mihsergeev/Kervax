@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from app import docker_exposure, settings_store
 from app.api.servers import (
+    _client_ip,
     _helper_advice,
     _install_cmd,
     _install_cmd_env,
@@ -110,7 +111,8 @@ def _unauthorized() -> HTTPException:
 async def _access(request: Request, session: SessionDep) -> tuple[dict, str]:
     """Доступ по Bearer-токену ansible: сохраненная запись и ее сырое значение для отметки
     использования (сравнение-и-замена). Хеш сравнивается за постоянное время. Зависимостью, а
-    не в теле обработчика: чужой токен получает 401 раньше, чем проверка тела запроса."""
+    не в теле обработчика: чужой токен получает 401 раньше, чем проверка полей тела (422).
+    Тело, которое не разбирается как JSON, FastAPI отбивает еще до зависимостей - 422 и без токена."""
     auth = request.headers.get("authorization", "")
     token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
     acc, raw = await settings_store.get_ansible_access(session)
@@ -138,18 +140,25 @@ async def ansible_servers(access: AnsibleAccess, session: SessionDep) -> Ansible
 
 
 @router.post("/servers", response_model=AnsibleEnrollOut, status_code=status.HTTP_201_CREATED)
-async def ansible_enroll(body: AnsibleEnrollIn, access: AnsibleAccess, session: SessionDep) -> AnsibleEnrollOut:
+async def ansible_enroll(
+    body: AnsibleEnrollIn, access: AnsibleAccess, request: Request, session: SessionDep
+) -> AnsibleEnrollOut:
     """Плейбук создания ВМ заводит сервер и сразу ставит на нее агент: то же, что окно "Добавить
-    сервер", но токеном ansible с правом enroll. install_cmd_env запускают с токеном агента в
-    переменной окружения KERVAX_TOKEN - так он не попадает в argv и лог задачи."""
+    сервер", но токеном ansible с правом enroll.
+
+    install_cmd_env берет токен агента из переменной KERVAX_TOKEN оболочки. Роль ansible
+    выставляет ее из stdin модуля (read -r KERVAX_TOKEN) или из файла 0600, а не через
+    environment: - его ansible вписывает префиксом в /bin/sh -c, и токен виден в ps, в логе sudo
+    и в -vvv. Ответ содержит token и install_cmd с токеном: задаче uri, которая его получает, и
+    задаче установки нужен no_log."""
     acc, raw = access
     if acc.get("enroll") is not True:
         raise HTTPException(status.HTTP_403_FORBIDDEN,
                             "Этот токен ansible только читает список нод. Чтобы заводить серверы, "
                             "выпустите в окне Ansible новый токен с правом заводить серверы")
     body.group_name = body.group_name or ""
-    # Отметка использования - сравнение-и-замена записи токена в той же транзакции, что и новый
-    # сервер: токен отозвали или перевыпустили, пока шел запрос, - сервер не заводится. На
+    # Отметка использования запирает запись токена (SELECT FOR UPDATE) в той же транзакции, что и
+    # новый сервер: токен отозвали или перевыпустили, пока шел запрос, - сервер не заводится. На
     # PostgreSQL строка заперта до коммита: отзыв ждет его, а параллельные задачи ansible
     # проверяют имя по очереди и не заводят один сервер дважды
     used = datetime.now(timezone.utc).isoformat()
@@ -161,9 +170,12 @@ async def ansible_enroll(body: AnsibleEnrollIn, access: AnsibleAccess, session: 
     except HTTPException:
         await session.rollback()
         raise
-    # токен агента без учетки за ним: проверки сайтов с секретами (заголовки, basic auth, query)
-    # этот агент не получит, пока админ не перевыпустит ему токен (как токен учетки без сайтов)
-    server, token = await enroll_server(session, body, ENROLL_ACTOR, [])
+    # Токен агента без учетки за ним (token_site_groups=[]): проверки сайтов с секретами
+    # (заголовки, basic auth, query) и локальную привязку WordPress (webfiles._local_wp) этот
+    # агент не получит, пока админ не перевыпустит ему токен (как токен учетки без сайтов).
+    # В журнале - откуда пришел запрос и какой адрес открыт в фаерволе панели, без секретов
+    detail = f"ip={_client_ip(request) or '-'} agent_ip={body.agent_ip or '-'}"
+    server, token = await enroll_server(session, body, ENROLL_ACTOR, [], detail)
     return AnsibleEnrollOut(
         server=_out(server, datetime.now(timezone.utc)),
         token=token,

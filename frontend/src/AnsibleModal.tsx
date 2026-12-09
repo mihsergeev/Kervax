@@ -125,7 +125,11 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
     }
   }
   const issue = () => {
-    if (acc?.enabled && !window.confirm(t('Выпустить новый токен? Старый сразу перестанет работать.'))) return
+    // право enroll у нового токена только с галкой: перевыпуск без нее молча снял бы его
+    const ask = acc?.enroll && !enroll
+      ? t('Выпустить новый токен? Старый сразу перестанет работать. Галка "может заводить серверы" не стоит: у нового токена этого права не будет.')
+      : t('Выпустить новый токен? Старый сразу перестанет работать.')
+    if (acc?.enabled && !window.confirm(ask)) return
     run(async () => {
       const r = await issueAnsibleToken(enroll)
       setToken(r.token)
@@ -404,7 +408,7 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                   <span>
                     {enabled ? t('Новый токен может заводить серверы') : t('Токен может заводить серверы')}
                     <span className="muted small">
-                      {t('Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Без галки токен только читает список нод.')}
+                      {t('Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Такой токен заводит серверы в любую группу и открывает фаервол панели адресу агента из запроса. Без галки токен только читает список нод.')}
                     </span>
                   </span>
                 </label>

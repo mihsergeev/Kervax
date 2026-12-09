@@ -113,7 +113,7 @@ from app.models import (
     WebErrorSample,
 )
 from app.schemas import (
-    agent_ip_valid,
+    agent_ip_listed,
     dump_dir_default,
     safe_hostname,
     FixedIn,
@@ -567,7 +567,7 @@ async def _write_agent_allowlist(session) -> None:
         for ip in await session.scalars(
             select(Server.agent_ip).where(Server.agent_ip != "")
         )
-        if ip and agent_ip_valid(ip.strip())
+        if ip and agent_ip_listed(ip.strip())
     })
     data_dir = get_settings().data_dir
     tmp = ""
@@ -624,10 +624,15 @@ def _install_cmd(token: str) -> str:
 
 
 def _install_cmd_env() -> str:
-    """Та же команда установки, но без токена: KERVAX_TOKEN уже в окружении (ansible передает его
-    через environment задачи), так токена нет ни в argv, ни в логе задачи. Без переменной команда
+    """Та же команда установки, но без токена: он берется из переменной KERVAX_TOKEN оболочки.
+
+    Задача ansible выставляет ее из stdin модуля (read -r KERVAX_TOKEN) или читает из файла 0600.
+    Не через environment: - его ansible вписывает префиксом в /bin/sh -c 'KERVAX_TOKEN=... python3',
+    и токен виден в ps, в логе sudo и в выводе -vvv. export: прочитанная read переменная в
+    окружение sh -c сама не попадает, установщик получил бы пустой токен. Без переменной команда
     сразу падает, а не ждет панель четыре минуты, чтобы установщик потом отказал без токена."""
-    return ': "${KERVAX_TOKEN:?KERVAX_TOKEN is not set}" && ' + _install_cmd_with("")
+    return (': "${KERVAX_TOKEN:?KERVAX_TOKEN is not set}" && export KERVAX_TOKEN && '
+            + _install_cmd_with(""))
 
 
 def _install_cmd_with(token_env: str) -> str:
@@ -850,7 +855,7 @@ async def create_server(
 
 
 async def enroll_server(
-    session, body: ServerCreate, actor: str, site_groups: list[str] | None
+    session, body: ServerCreate, actor: str, site_groups: list[str] | None, detail: str = ""
 ) -> tuple[Server, str]:
     """Заводит сервер и выдает сырой токен агента: окно "Добавить сервер" и ansible
     (POST /api/ansible/servers). Имя и права проверяет вызывающий; незакоммиченные изменения
@@ -866,7 +871,7 @@ async def enroll_server(
     await session.commit()
     await session.refresh(server)
     await _write_agent_allowlist(session)
-    await audit.record(session, actor, "server_create", server.name)
+    await audit.record(session, actor, "server_create", server.name, detail)
     return server, token
 
 
