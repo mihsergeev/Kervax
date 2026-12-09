@@ -90,8 +90,9 @@ async def test_expected_null_and_clear(client, auth_headers, kind):
     at = r.json()["note_at"]
     r = await client.put(url, json={"text": "", "expected_note_at": at}, headers=auth_headers)
     assert r.status_code == 200 and r.json()["note"] == "" and r.json()["note_at"] is None
+    # вторая вкладка тоже убирает ее: заметки уже нет, терять нечего - 200 без записи
     r = await client.put(url, json={"text": "", "expected_note_at": at}, headers=auth_headers)
-    assert r.status_code == 409
+    assert r.status_code == 200
     assert r.json()["note"] == "" and r.json()["note_by"] == "" and r.json()["note_at"] is None
     r = await client.put(url, json={"text": "mine", "expected_note_at": None}, headers=auth_headers)
     assert r.status_code == 200 and r.json()["note"] == "mine"
@@ -171,3 +172,20 @@ async def test_note_conflict_is_not_a_panel_error(client, auth_headers):
         rows = list(await s.scalars(select(PanelError)))
     assert [x.status for x in rows] == [404]
     assert all("my-unsaved-draft" not in (x.detail or "") for x in rows)
+
+
+@pytest.mark.parametrize("kind", ["servers", "checks"])
+async def test_same_text_is_not_a_conflict(client, auth_headers, kind):
+    """Коллега успел сохранить тот же текст: время другое, но терять нечего - 200 без записи."""
+    url = await _target(client, auth_headers, kind)
+    r = await client.put(url, json={"text": "base"}, headers=auth_headers)
+    base_at = r.json()["note_at"]
+    r = await client.put(url, json={"text": "same text", "expected_note_at": base_at}, headers=auth_headers)
+    assert r.status_code == 200
+    theirs = r.json()["note_at"]
+    r = await client.put(url, json={"text": "  same text ", "expected_note_at": base_at}, headers=auth_headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["note"] == "same text" and r.json()["note_at"] == theirs
+    # записи не было: в журнале действий две правки, а не три
+    action = "server_note" if kind == "servers" else "check_note"
+    assert await _audit(client, action) == ["base", "same text"]

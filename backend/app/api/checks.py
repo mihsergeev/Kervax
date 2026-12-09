@@ -1319,9 +1319,8 @@ async def set_check_note(
     """Заметка о мониторе: видна в карточке и едет строкой в его алертах.
     Заметку изменили с открытия правки (expected_note_at) - 409 с нынешней (app/notes.py)."""
     check = await _get_or_404(check_id, session, user)
-    if conflict := await notes.write_note(session, check, body, user.username):
+    if conflict := await notes.write_note(session, check, body, user.username, "check_note"):
         return conflict
-    await audit.record(session, user.username, "check_note", check.name, check.note[:200])
     return _check_out(check, user)
 
 

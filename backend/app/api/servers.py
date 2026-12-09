@@ -1905,9 +1905,8 @@ async def set_server_note(
     """Заметка о сервере: видна всем, кто видит сервер, и едет строкой в его алертах.
     Заметку изменили с открытия правки (expected_note_at) - 409 с нынешней (app/notes.py)."""
     server = await _get_or_404(server_id, session, user)
-    if conflict := await notes.write_note(session, server, body, user.username):
+    if conflict := await notes.write_note(session, server, body, user.username, "server_note"):
         return conflict
-    await audit.record(session, user.username, "server_note", server.name, server.note[:200])
     return _out(server, datetime.now(timezone.utc))
 
 
