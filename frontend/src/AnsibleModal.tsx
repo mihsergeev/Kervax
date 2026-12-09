@@ -4,16 +4,19 @@ import {
   getAnsibleAccess,
   getAnsibleNodes,
   issueAnsibleToken,
+  listAccessGroups,
   revokeAnsibleToken,
   type AnsibleAccess,
   type AnsibleNode,
 } from './api'
+import { ansibleRights } from './ansibleRights'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { fmtSetupVersion, sinceShort } from './serverUtils'
 import { HELPER_UPDATE_CMD } from './shell'
+import { PickList } from './UsersModal'
 
 type Props = {
   onClose: () => void
@@ -92,6 +95,9 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
   const [token, setToken] = useState<string | null>(null)
   // право заводить серверы для следующего токена: включают явно, по умолчанию только чтение
   const [enroll, setEnroll] = useState(false)
+  // группы, куда новый токен заводит серверы (пусто - в любую), и группы серверов панели для выбора
+  const [enrollGroups, setEnrollGroups] = useState<string[]>([])
+  const [allGroups, setAllGroups] = useState<string[]>([])
   const [sec, setSec] = useState('over')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -110,6 +116,13 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
         else setErr(e instanceof Error ? e.message : String(e))
       })
   }, [tick, onUnauthorized])
+
+  // без списка групп окно работает: токен тогда выпускается без ограничения по группам
+  useEffect(() => {
+    listAccessGroups()
+      .then((g) => setAllGroups(g.servers))
+      .catch(() => setAllGroups([]))
+  }, [])
 
   async function run(fn: () => Promise<unknown>) {
     setBusy(true)
@@ -131,9 +144,10 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
       : t('Выпустить новый токен? Старый сразу перестанет работать.')
     if (acc?.enabled && !window.confirm(ask)) return
     run(async () => {
-      const r = await issueAnsibleToken(enroll)
+      const r = await issueAnsibleToken(enroll, enrollGroups)
       setToken(r.token)
       setEnroll(false)
+      setEnrollGroups([])
       setCopied('')
     })
   }
@@ -382,7 +396,7 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                     <span className="muted">{t('Токен выпущен')}</span>
                     <span>{fmt(acc.created_at)}</span>
                     <span className="muted">{t('Права')}</span>
-                    <span>{acc.enroll ? t('список нод и заведение серверов') : t('только список нод')}</span>
+                    <span>{ansibleRights(acc, t)}</span>
                     <span className="muted">{t('Ansible спрашивал')}</span>
                     <span>
                       {acc.used_at ? (
@@ -408,10 +422,27 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                   <span>
                     {enabled ? t('Новый токен может заводить серверы') : t('Токен может заводить серверы')}
                     <span className="muted small">
-                      {t('Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Такой токен заводит серверы в любую группу и открывает фаервол панели адресу агента из запроса. Без галки токен только читает список нод.')}
+                      {t('Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Такой токен заводит серверы в отмеченные ниже группы, а если не отмечено ни одной - в любую, и открывает фаервол панели адресу агента из запроса. Без галки токен только читает список нод.')}
                     </span>
                   </span>
                 </label>
+                {enroll && (
+                  <>
+                    <PickList
+                      title="Группы, куда токен заводит серверы"
+                      hint="не отмечено — в любую группу"
+                      all={allGroups.map((g) => ({ key: g, label: g }))}
+                      value={enrollGroups}
+                      onChange={setEnrollGroups}
+                      t={t}
+                    />
+                    {enrollGroups.length > 0 && (
+                      <p className="muted small">
+                        {t('Сервер без группы и в другую группу, в том числе новую, такой токен не заведет: панель ответит 403.')}
+                      </p>
+                    )}
+                  </>
+                )}
                 <div className="ans-acts">
                   {enabled && (
                     <button className="ghost danger-btn" onClick={revoke} disabled={busy}>

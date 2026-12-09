@@ -395,3 +395,114 @@ async def test_parallel_enroll_on_sqlite(client, auth_headers):
     names = sorted(s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json())
     assert names == sorted(["vm-race.example.test"] + [f"vm-d{n}.example.test" for n in range(5)])
     assert (await client.get("/api/settings/ansible", headers=auth_headers)).json()["used_at"]
+
+
+# --- токен с правом enroll только в выбранные группы (enroll_groups) ---
+
+
+async def _stored_access(client) -> dict:
+    from app import settings_store
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        acc, _ = await settings_store.get_ansible_access(session)
+    return acc
+
+
+async def _store_access(client, data: dict) -> None:
+    from app import settings_store
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        await settings_store.set_ansible_access(session, data)
+        await session.commit()
+
+
+async def test_enroll_groups_limit_where_the_token_adds_servers(client, auth_headers):
+    # группа "other" уже есть в панели: ее завел админ из окна
+    r = await client.post("/api/servers", json={"name": "vm-20.example.test", "group_name": "other"},
+                          headers=auth_headers)
+    assert r.status_code == 201
+    r = await client.post("/api/settings/ansible", headers=auth_headers,
+                          json={"enroll": True, "enroll_groups": ["lab", "prod", "lab"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["enroll"] is True and r.json()["enroll_groups"] == ["lab", "prod"]
+    token = r.json()["token"]
+    acc = (await client.get("/api/settings/ansible", headers=auth_headers)).json()
+    assert acc["enroll"] is True and acc["enroll_groups"] == ["lab", "prod"]
+    # журнал показывает ограничение
+    issued, = await _audit(client, "ansible_token_issue")
+    assert issued.detail == 'enroll groups=["lab", "prod"]'
+
+    for n, group in enumerate(["lab", "prod"]):
+        r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                              json={"name": f"vm-2{n + 1}.example.test", "group_name": group})
+        assert r.status_code == 201, r.text
+        assert r.json()["server"]["group_name"] == group
+    used = (await client.get("/api/settings/ansible", headers=auth_headers)).json()["used_at"]
+
+    # чужая группа, новая группа, без группы, имя не точь-в-точь - 403, сервер не заводится
+    for group in ("other", "stage", None, "", "Lab", "lab ", " prod"):
+        r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                              json={"name": "vm-29.example.test", "group_name": group})
+        assert r.status_code == 403, (group, r.text)
+        detail = r.json()["detail"]
+        assert "только в группы: lab, prod" in detail, detail
+        assert ("без группы" in detail) if not group else (f"«{group}»" in detail), detail
+    names = sorted(s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json())
+    assert names == ["vm-20.example.test", "vm-21.example.test", "vm-22.example.test"]
+    assert len(await _audit(client, "server_create")) == 3
+    # отказ не отмечает использование токена
+    assert (await client.get("/api/settings/ansible", headers=auth_headers)).json()["used_at"] == used
+    # список нод ограничение не трогает
+    r = await client.get("/api/ansible/servers", headers=_bearer(token))
+    assert r.status_code == 200
+
+
+async def test_enroll_groups_keep_old_tokens_and_check_the_input(client, auth_headers):
+    # токен без групп - как до ограничения: запись без поля, сервер в любую группу
+    token = await _issue(client, auth_headers, enroll=True)
+    assert "enroll_groups" not in await _stored_access(client)
+    assert (await client.get("/api/settings/ansible", headers=auth_headers)).json()["enroll_groups"] == []
+    for n, group in enumerate(["lab", "", "new-group"]):
+        r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                              json={"name": f"vm-3{n}.example.test", "group_name": group})
+        assert r.status_code == 201, r.text
+    # запись токена, выпущенного до 1.8.201 (без поля), работает так же
+    acc = await _stored_access(client)
+    await _store_access(client, {k: acc[k] for k in ("hash", "created_at", "enroll")})
+    r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                          json={"name": "vm-33.example.test", "group_name": "any"})
+    assert r.status_code == 201, r.text
+
+    # группы без права enroll не хранятся: такой токен только читает список
+    r = await client.post("/api/settings/ansible", headers=auth_headers, json={"enroll": False, "enroll_groups": ["lab"]})
+    assert r.status_code == 200 and r.json()["enroll"] is False and r.json()["enroll_groups"] == []
+    assert "enroll_groups" not in await _stored_access(client)
+    assert (await client.get("/api/settings/ansible", headers=auth_headers)).json()["enroll_groups"] == []
+    assert (await _audit(client, "ansible_token_issue"))[-1].detail == ""
+
+    # пустое, слишком длинное имя, больше 100 групп - 422, токен не меняется
+    before = await _stored_access(client)
+    for bad in ([""], ["x" * 65], [f"g{n}" for n in range(101)], "lab"):
+        r = await client.post("/api/settings/ansible", headers=auth_headers, json={"enroll": True, "enroll_groups": bad})
+        assert r.status_code == 422, bad
+    assert await _stored_access(client) == before
+
+    # испорченная запись группы не расширяет: отказ, а не "в любую"
+    token = await _issue(client, auth_headers, enroll=True, enroll_groups=["lab"])
+    acc = await _stored_access(client)
+    await _store_access(client, {**acc, "enroll_groups": "lab"})
+    r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                          json={"name": "vm-34.example.test", "group_name": "lab"})
+    assert r.status_code == 403 and "испорчена" in r.json()["detail"]
+
+
+async def test_enroll_groups_with_cyrillic_and_spaces_match_exactly(client, auth_headers):
+    token = await _issue(client, auth_headers, enroll=True, enroll_groups=["Прод площадка"])
+    r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                          json={"name": "vm-35.example.test", "group_name": "Прод площадка"})
+    assert r.status_code == 201, r.text
+    issued = (await _audit(client, "ansible_token_issue"))[-1]
+    assert issued.detail == 'enroll groups=["Прод площадка"]'
+    r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                          json={"name": "vm-36.example.test", "group_name": "прод площадка"})
+    assert r.status_code == 403

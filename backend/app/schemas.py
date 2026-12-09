@@ -1059,14 +1059,27 @@ class AnsibleAccessOut(BaseModel):
     enabled: bool
     # токен может и заводить серверы (POST /api/ansible/servers), а не только читать список
     enroll: bool = False
+    # в какие группы серверов токен заводит серверы; пусто - в любую
+    enroll_groups: list[str] = Field(default_factory=list)
     created_at: str | None = None
     used_at: str | None = None
 
 
+def _unique_groups(v: list[str]) -> list[str]:
+    return list(dict.fromkeys(v))
+
+
 class AnsibleTokenIn(BaseModel):
-    """Выпуск токена ansible. enroll - право заводить серверы, по умолчанию выключено."""
+    """Выпуск токена ansible. enroll - право заводить серверы, по умолчанию выключено.
+
+    enroll_groups - группы серверов, куда такой токен заводит серверы. Пусто - в любую группу,
+    как у токенов до этого поля. Имена сравниваются точно, как group_name у ServerCreate (его
+    тоже никто не обрезает); группа без серверов тоже годится - ее заведет первый сервер."""
 
     enroll: bool = False
+    enroll_groups: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=100)
+    _groups = field_validator("enroll_groups")(_unique_groups)
 
 
 class AnsibleNodesOut(BaseModel):
@@ -1079,6 +1092,7 @@ class AnsibleTokenOut(BaseModel):
     token: str
     created_at: str
     enroll: bool = False
+    enroll_groups: list[str] = Field(default_factory=list)
 
 
 class AnsibleServerOut(BaseModel):
@@ -2074,7 +2088,8 @@ class ServerEnrollOut(BaseModel):
 
 class AnsibleEnrollIn(ServerCreate):
     """Новый сервер от ansible (POST /api/ansible/servers): поля и умолчания те же, что в окне
-    "Добавить сервер". group_name null - без группы."""
+    "Добавить сервер". group_name null - без группы. Токену с группами (enroll_groups) - только
+    одна из них."""
 
     group_name: str | None = Field(default="", max_length=64)
 

@@ -93,3 +93,22 @@ async def test_revoke_waits_for_an_enroll_that_already_holds_the_token(client, a
     assert (await client.post("/api/ansible/servers", json={"name": "vm-16.example.test"},
                               headers=_bearer(token))).status_code == 401
     assert [s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json()] == ["vm-15.example.test"]
+
+
+async def test_parallel_enroll_outside_the_token_groups_locks_nothing(client, auth_headers):
+    """Отказ по группе приходит до отметки токена: строку токена он не запирает, параллельные
+    задачи в разрешенные группы заводят свои серверы, а отзыв не ждет отказанных."""
+    r = await client.post("/api/settings/ansible", headers=auth_headers, json={"enroll": True, "enroll_groups": ["lab"]})
+    assert r.status_code == 200, r.text
+    token = r.json()["token"]
+    bodies = [{"name": f"vm-g{n}.example.test", "group_name": "lab" if n % 2 == 0 else "prod"} for n in range(6)]
+    responses = await asyncio.gather(*[client.post("/api/ansible/servers", json=b, headers=_bearer(token))
+                                       for b in bodies])
+    assert [r.status_code for r in responses] == [201, 403] * 3
+    servers = (await client.get("/api/servers", headers=auth_headers)).json()
+    assert sorted(s["name"] for s in servers) == ["vm-g0.example.test", "vm-g2.example.test", "vm-g4.example.test"]
+    assert {s["group_name"] for s in servers} == {"lab"}
+    revoked = await asyncio.wait_for(client.delete("/api/settings/ansible", headers=auth_headers), timeout=10)
+    assert revoked.status_code == 204
+    assert (await client.post("/api/ansible/servers", json=bodies[0] | {"name": "vm-g9.example.test"},
+                              headers=_bearer(token))).status_code == 401

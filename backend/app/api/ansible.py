@@ -8,7 +8,8 @@ Helper'ы на нодах выкатывает человек плейбуком
 Доступ - отдельным токеном (выпускает админ в настройках). Токен открывает этот список:
 имена и адреса нод, без секретов и без управления. Если при выпуске админ включил право
 "заводить серверы" (enroll), тем же токеном плейбук создания ВМ заводит в панели сервер и
-получает команду установки агента (POST /servers).
+получает команду установки агента (POST /servers): в любую группу или только в отмеченные
+при выпуске (enroll_groups).
 """
 
 from datetime import datetime, timezone
@@ -125,6 +126,14 @@ async def _access(request: Request, session: SessionDep) -> tuple[dict, str]:
 AnsibleAccess = Annotated[tuple[dict, str], Depends(_access)]
 
 
+def _group_refused(allowed: list[str], group: str) -> str:
+    if not allowed:
+        return "Запись токена ansible испорчена: выпустите в окне Ansible новый токен"
+    which = "Сервер без группы он не заводит" if not group else f"Группы «{group}» среди них нет"
+    return (f"Этот токен ansible заводит серверы только в группы: {', '.join(allowed)}. {which}. "
+            "Укажите в group_name одну из них или выпустите в окне Ansible токен с нужными группами")
+
+
 @router.get("/servers", response_model=AnsibleServersOut)
 async def ansible_servers(access: AnsibleAccess, session: SessionDep) -> AnsibleServersOut:
     acc, raw = access
@@ -157,6 +166,12 @@ async def ansible_enroll(
                             "Этот токен ansible только читает список нод. Чтобы заводить серверы, "
                             "выпустите в окне Ansible новый токен с правом заводить серверы")
     body.group_name = body.group_name or ""
+    # Токен с группами заводит серверы только в них (и новую группу - только из списка). Имя
+    # сравнивается точно, как группа учетки в окне "Добавить сервер" (deps.group_allowed).
+    # До отметки использования: отказ не запирает и не трогает запись токена
+    allowed = settings_store.ansible_enroll_groups(acc)
+    if allowed is None or (allowed and body.group_name not in allowed):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _group_refused(allowed or [], body.group_name))
     # Отметка использования запирает запись токена (SELECT FOR UPDATE) в той же транзакции, что и
     # новый сервер: токен отозвали или перевыпустили, пока шел запрос, - сервер не заводится. На
     # PostgreSQL строка заперта до коммита: отзыв ждет его, а параллельные задачи ansible
