@@ -7,6 +7,8 @@ eyeballs): мертвый IPv6 при AAAA у api.telegram.org стоил каж
 адрес, с которым вышло, идет первым."""
 
 import asyncio
+import datetime
+import ssl
 import time
 
 import httpx
@@ -127,3 +129,155 @@ async def test_name_through_proxy_is_checked_once_per_batch(monkeypatch):
     assert sorted(asked) == ["chat.example.test", "tg.example.test"]
     assert await alerts.send_alert(cfg, "следующая пачка") == []
     assert len(asked) == 4
+
+
+# ---- настоящие сокеты --------------------------------------------------------------------------
+
+def _server(tag, seen):
+    async def serve(reader, writer):
+        seen.append((tag, "conn"))
+        while True:
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+            except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
+                break
+            lines = head.decode().split("\r\n")
+            headers = {k.lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:] if x)}
+            await reader.readexactly(int(headers.get("content-length", "0")))
+            seen.append((tag, "req", headers.get("host")))
+            body = b'{"ok": true, "result": {"message_id": 7, "username": "kxbot"}}'
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\n\r\n" + body)
+            await writer.drain()
+        writer.close()
+
+    return serve
+
+
+async def _two_servers(seen, ssl_a=None, ssl_b=None):
+    a = await asyncio.start_server(_server("A", seen), "127.0.0.1", 0, ssl=ssl_a)
+    port = a.sockets[0].getsockname()[1]
+    try:
+        b = await asyncio.start_server(_server("B", seen), "127.0.0.2", port, ssl=ssl_b)
+    except OSError:
+        a.close()
+        pytest.skip("127.0.0.2 недоступен на этой машине")
+    return a, b, port
+
+
+async def test_keepalive_follows_the_pinned_address(monkeypatch):
+    """Соединение держится только для адреса, проверенного для этого же запроса: имя сменило ответ
+    на другой разрешенный адрес - новое соединение туда, на метаданные - отказ без соединения."""
+    seen, answer = [], {"v": []}
+
+    async def resolve(host, timeout):
+        return list(answer["v"])
+
+    monkeypatch.setattr(net_guard, "_resolve", resolve)
+    a, b, port = await _two_servers(seen)
+    url = f"http://tg.example.test:{port}/bot{TOKEN}/sendMessage"
+    results = []
+    try:
+        async with alerts._link() as link:
+            for step in (["127.0.0.1"], ["127.0.0.1"], ["127.0.0.2"], ["169.254.169.254"], ["127.0.0.1"]):
+                answer["v"] = step
+                try:
+                    results.append((await alerts.tg_request(url, json={"a": 1}, link=link)).status_code)
+                except httpx.ConnectError as exc:
+                    assert TOKEN not in repr(exc)
+                    results.append(str(exc))
+    finally:
+        a.close()
+        b.close()
+    assert results == [200, 200, 200, alerts.TG_FORBIDDEN_TEXT, 200]
+    host = f"tg.example.test:{port}"
+    assert seen == [("A", "conn"), ("A", "req", host), ("A", "req", host),
+                    ("B", "conn"), ("B", "req", host), ("A", "req", host)]
+
+
+async def test_webhook_opens_a_connection_per_message(monkeypatch):
+    """У вебхука keepalive нет: закрытое сервером простаивающее соединение не потеряет сообщение."""
+    seen = []
+
+    async def resolve(host, timeout):
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(net_guard, "_resolve", resolve)
+    server = await asyncio.start_server(_server("A", seen), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with alerts._link():
+            for text in ("первое", "второе"):
+                cfg = {"telegram_token": "", "telegram_chat": "", "webhook": f"http://chat.example.test:{port}/hooks/x"}
+                assert await alerts.send_alert(cfg, text) == []
+    finally:
+        server.close()
+    assert [s for s in seen if s[1] == "conn"] == [("A", "conn")] * 2
+
+
+def _tls(tmp_path):
+    """Свой CA (в SSL_CERT_FILE) и серверные контексты для имени."""
+    x509 = pytest.importorskip("cryptography.x509")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def name(cn):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca = (x509.CertificateBuilder().subject_name(name("Kervax Test CA")).issuer_name(name("Kervax Test CA"))
+          .public_key(ca_key.public_key()).serial_number(1)
+          .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=2))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(ca_key, hashes.SHA256()))
+    (tmp_path / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+
+    def server(host):
+        key = ec.generate_private_key(ec.SECP256R1())
+        cert = (x509.CertificateBuilder().subject_name(name(host)).issuer_name(ca.subject)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=2))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False)
+                .sign(ca_key, hashes.SHA256()))
+        pem = tmp_path / f"{host}.pem"
+        pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(pem)
+        return ctx
+
+    return tmp_path / "ca.pem", server
+
+
+async def test_tls_to_a_pinned_address_checks_the_name(monkeypatch, tmp_path):
+    """Соединение идет на закрепленный IP, а сертификат проверяется по имени из адреса (SNI): сервер
+    с чужим сертификатом на этом IP - отказ."""
+    ca, server = _tls(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    seen, answer = [], {"v": []}
+
+    async def resolve(host, timeout):
+        return list(answer["v"])
+
+    monkeypatch.setattr(net_guard, "_resolve", resolve)
+    a, b, port = await _two_servers(seen, server("tg.example.test"), server("evil.example.test"))
+    results = []
+    try:
+        async with alerts._link() as link:
+            for host, step in (("tg", ["127.0.0.1"]), ("tg", ["127.0.0.2"]), ("other", ["127.0.0.1"]),
+                               ("tg", ["127.0.0.1"])):
+                answer["v"] = step
+                try:
+                    r = await alerts.tg_request(f"https://{host}.example.test:{port}/bot{TOKEN}/getMe", method="GET",
+                                                link=link)
+                    results.append(r.status_code)
+                except httpx.ConnectError as exc:
+                    assert TOKEN not in repr(exc)
+                    results.append("refused")
+    finally:
+        a.close()
+        b.close()
+    assert results == [200, "refused", "refused", 200]
+    assert [s for s in seen if s[1] == "req"] == [("A", "req", f"tg.example.test:{port}")] * 2

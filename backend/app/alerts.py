@@ -603,16 +603,17 @@ class _Link:
         self.hook_down = ""
         self.hook_err: str | None = None  # None - вебхук не звали, "" - принял, иначе ошибка
 
-    async def client(self, url: str, timeout=None):
+    async def client(self, url: str, timeout=None, keepalive: bool = True):
         """Клиент на всю пачку для адреса url. Без прокси - свой на каждый адрес (схема, хост, порт)
         с транспортом net_guard.MonitorTransport: адрес проверяется и закрепляется на каждом
         запросе, а имя, сменившее посреди пачки внешний адрес на внутренний, дальше не идет. Через
         прокси из окружения (решение как у httpx, net_guard.env_proxied) - обычный клиент: адрес
         резолвит прокси, а имя проверяет request() по DNS панели.
         timeout - лимит чтения (long polling бота), соединение - всегда TG_TIMEOUT.connect, на один
-        адрес из нескольких - TG_ADDRESS_CONNECT: мертвый IPv6 при живом IPv4 не держит запрос."""
+        адрес из нескольких - TG_ADDRESS_CONNECT: мертвый IPv6 при живом IPv4 не держит запрос.
+        keepalive - держать соединение между сообщениями пачки (Telegram), вебхук - без него."""
         proxied = net_guard.env_proxied(url)
-        key = ("proxy" if proxied else _origin(url), timeout)
+        key = ("proxy" if proxied else _origin(url), timeout, keepalive)
         if key not in self._clients:
             self._stack = self._stack or AsyncExitStack()
             limit = TG_TIMEOUT if timeout is None else httpx.Timeout(timeout, connect=TG_TIMEOUT.connect)
@@ -623,16 +624,16 @@ class _Link:
                 # идет только на адрес, проверенный для этого же запроса
                 transport = net_guard.MonitorTransport(
                     verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect, dns_timeout=TG_TIMEOUT.connect,
-                    failover_on_timeout=True, keepalive=True, address_connect=TG_ADDRESS_CONNECT,
+                    failover_on_timeout=True, keepalive=keepalive, address_connect=TG_ADDRESS_CONNECT,
                     preferred=_GOOD_ADDRESS)
                 http = httpx.AsyncClient(timeout=limit, transport=transport, trust_env=False)
             self._clients[key] = await self._stack.enter_async_context(http)
         return self._clients[key]
 
     async def request(self, url: str, *, json: dict | None = None, params: dict | None = None,
-                      method: str = "POST", timeout=None):
+                      method: str = "POST", timeout=None, keepalive: bool = True):
         """Запрос в Bot API или вебхук. timeout - свой лимит (long polling бота), иначе TG_TIMEOUT."""
-        http = await self.client(url, timeout)
+        http = await self.client(url, timeout, keepalive)
         if net_guard.env_proxied(url):
             # имя через прокси проверяет DNS панели - один раз на пачку: при DNS, который не
             # отвечает, пачка из N сообщений иначе ждала бы N таймаутов
@@ -671,7 +672,10 @@ class _Link:
         else:
             try:
                 text = notification_text.brief(text, (parse_mode or '').upper() == 'HTML')
-                r = await self.request(url, json={"text": webhook_text(text, parse_mode)})
+                # без keepalive: сервер мог закрыть простаивающее соединение ровно в момент
+                # повторного использования (RemoteProtocolError), и сообщение вебхука ушло бы
+                # в повтор вместе с остатком пачки
+                r = await self.request(url, json={"text": webhook_text(text, parse_mode)}, keepalive=False)
                 code = _status(r)
                 # без адреса: в адресе вебхука бывает секрет (у Discord токен прямо в пути),
                 # а raise_for_status кладет его в текст ошибки - и на 3xx тоже
