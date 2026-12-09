@@ -116,13 +116,13 @@ def test_panel_command_carries_the_flag_only_for_an_http_panel(http_panel, tmp_p
     assert cmd.endswith("' - --insecure-http http://panel.example.test:8080") and "--proto" not in cmd
     http_panel("HTTP://panel.example.test")
     assert " --insecure-http HTTP://panel.example.test" in _install_cmd(TOKEN)
-    # с корнем CA флаг стоит после "--ca-file <файл>": curl команды берет файл вторым аргументом
+    # с корнем CA установщик получает "--ca-file <файл>" первым, флаг и адрес идут за ним ("$@")
     http_panel("http://panel.example.test:8080")
     (tmp_path / "data" / "panel-ca.crt").write_text(
         "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", encoding="ascii")
     cmd = _install_cmd(TOKEN)
-    assert cmd.endswith("' - --ca-file \"$KERVAX_CA\" --insecure-http http://panel.example.test:8080")
-    assert ' --cacert "$2"' in cmd
+    assert cmd.endswith("' - --insecure-http http://panel.example.test:8080")
+    assert ' --cacert "$c"' in cmd and '{ sh "$f" --ca-file "$c" "$@"; exit; }' in cmd
 
 
 @posix

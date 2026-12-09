@@ -133,29 +133,33 @@ def test_proxy_reaches_curl_from_the_environment(settings, tmp_path):
     assert "fakepass" not in r.stdout + r.stderr
 
 
-# Оболочки, которые есть на ноде как /bin/sh: dash (Debian, Ubuntu), bash (RHEL), ash из busybox
-# (Alpine). Проверяем те, что есть в окружении теста
-SHELLS = [s for s in (["sh"], ["dash"], ["bash"], ["busybox", "sh"]) if shutil.which(s[0])]
+# Оболочки, которые бывают на ноде как /bin/sh: dash (Debian, Ubuntu), bash (RHEL), ash из busybox
+# (Alpine). Тест кладет sh -> эту оболочку первым в PATH: на ней идут и команда, и установщик
+SHELLS = (["dash"], ["bash"], ["busybox"])
 
 # Установщик пишет метку, что запущен, и ждет: команду прерывают посреди установки
 SLOW_CURL = """#!/bin/sh
 [ "${MODE:-ok}" = fail ] && exit 28
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
-printf '%s\\n' 'echo "installer: $*"; : > "$MARK"; "$REAL_SLEEP" "${INST_SLEEP:-0}"; echo done' > "$out"
+printf '%s\\n' 'echo "installer: $*"; : > "$MARK"; sleep "${INST_SLEEP:-0}"; echo done' > "$out"
 """
 
 
-def _cleanup_env(tmp_path: Path) -> tuple[dict, Path]:
+def _cleanup_env(tmp_path: Path, shell: list[str]) -> tuple[dict, Path, str]:
+    if not shutil.which(shell[0]):
+        pytest.skip(f"нет {shell[0]}")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
+    # bash под именем sh работает в режиме POSIX, busybox по имени sh запускает свой ash
+    (bin_dir / "sh").symlink_to(shutil.which(shell[0]))
     (bin_dir / "curl").write_bytes(SLOW_CURL.encode())
     (bin_dir / "curl").chmod(0o755)
     tmp = tmp_path / "t"  # сюда кладет файлы mktemp: остатки видно без чужих файлов /tmp
     tmp.mkdir(exist_ok=True)
     env = dict(os.environ, PATH=f"{bin_dir.as_posix()}{os.pathsep}{os.environ['PATH']}", TMPDIR=tmp.as_posix(),
-               MARK=(tmp_path / "started").as_posix(), REAL_SLEEP=shutil.which("sleep") or "sleep")
-    return env, tmp
+               MARK=(tmp_path / "started").as_posix())
+    return env, tmp, (bin_dir / "sh").as_posix()
 
 
 @pytest.fixture(params=[False, True], ids=["public", "panel-ca"])
@@ -172,8 +176,8 @@ def test_command_leaves_no_temp_files(with_ca, tmp_path, shell):
     """Было: установщик запускался через exec, и его файл (и файл корня панели) оставались в /tmp
     ноды после каждой установки. Теперь их удаляет сама команда."""
     from app.api.servers import _install_cmd
-    env, tmp = _cleanup_env(tmp_path)
-    r = subprocess.run([*shell, "-c", _install_cmd(TOKEN) + " main"], capture_output=True, text=True,
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
+    r = subprocess.run([sh, "-c", _install_cmd(TOKEN) + " main"], capture_output=True, text=True,
                        encoding="utf-8", timeout=60, env=env)
     assert r.returncode == 0, r.stderr
     assert "installer: " + ("--ca-file " if with_ca else "") in r.stdout and r.stdout.rstrip().endswith("done")
@@ -190,9 +194,9 @@ def test_killed_command_leaves_no_temp_files(with_ca, tmp_path, shell, sig, mode
     установщика, ни корня в /tmp не остается, а код выхода ненулевой - прерванная установка не
     выглядит успешной."""
     from app.api.servers import _install_cmd
-    env, tmp = _cleanup_env(tmp_path)
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
     env |= {"MODE": "ok" if mode == "installing" else "fail", "INST_SLEEP": "30"}
-    p = subprocess.Popen([*shell, "-c", _install_cmd(TOKEN)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    p = subprocess.Popen([sh, "-c", _install_cmd(TOKEN)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          env=env, start_new_session=True,
                          # как в терминале: сигналы не игнорируются (раннер тестов мог отключить SIGINT)
                          preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
@@ -213,6 +217,11 @@ def test_killed_command_leaves_no_temp_files(with_ca, tmp_path, shell, sig, mode
         if p.poll() is None:
             os.killpg(p.pid, signal.SIGKILL)
     assert rc != 0
+    # p - оболочка-обертка, как /bin/sh -c у ansible: dash и busybox ее не заменяют командой (exec),
+    # и сигнал убивает ее раньше, чем sh -c команды успеет убрать файлы. Ждем, пока закончит и он
+    deadline = time.monotonic() + 15
+    while any(tmp.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert list(tmp.iterdir()) == []
 
 
