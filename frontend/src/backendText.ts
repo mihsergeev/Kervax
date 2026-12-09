@@ -17,6 +17,24 @@ const PHRASES: Rule[] = [
   [/^Webhook: не отвечает \(([A-Za-z]+)\)/g, 'Webhook: not responding ($1)'],
   [/Telegram не отвечает \(([A-Za-z]+)\), остальное в этот раз не слали/g,
     'Telegram is not responding ($1), the rest was not sent this time'],
+  // отказы Telegram с подсказкой, что делать (alerts.py _TG_HINTS): "<подсказка> (HTTP 400: ...)" и
+  // в "Тесте", и в сбое чата по группам (routes_state). Чат - id или @имя, без пробелов
+  [/бот не состоит в чате (\S+): добавьте его в группу, а в личке откройте бота и нажмите Start/g,
+    'the bot is not in chat $1: add it to the group, or open the bot in a private chat and press Start'],
+  [/в чате (\S+) бота заблокировали: разблокируйте его и нажмите Start/g, 'the bot is blocked in chat $1: unblock it and press Start'],
+  [/бот не может писать первым в (\S+): откройте бота и нажмите Start/g,
+    'the bot cannot start a conversation in $1: open the bot and press Start'],
+  [/бота удалили из чата (\S+): добавьте его обратно/g, 'the bot was removed from chat $1: add it back'],
+  [/бот не участник чата (\S+): добавьте его туда/g, 'the bot is not a member of chat $1: add it there'],
+  [/в канале (\S+) бот должен быть админом с правом публиковать/g, 'in channel $1 the bot must be an admin allowed to post'],
+  [/в чате (\S+) боту запрещено писать: разрешите ему отправку сообщений/g,
+    'the bot may not write in chat $1: allow it to send messages'],
+  [/группа (\S+) стала супергруппой, у нее новый id( \S+)?: впишите его в чаты/g,
+    'group $1 became a supergroup with a new id$2: put it into the chats'],
+  [/токен бота неверный или отозван: возьмите текущий у @BotFather/g,
+    'the bot token is wrong or revoked: get the current one from @BotFather'],
+  [/Telegram не узнал бота: проверьте токен и адрес API/g, 'Telegram does not know the bot: check the token and the API address'],
+  [/(HTTP \d{3}: )без описания/g, '$1no description'],
   // аудит покрытия бэкапа: detail и note находок (api/servers.py _backup_coverage) и почему дамп
   // сломан (collector.DUMP_ERROR_WHY, _DUMP_REASON_*, хвост алерта backup_dump). Сначала целые
   // причины, потом "где" (контейнер, под, процесс) и общие хвосты
@@ -544,6 +562,33 @@ const PHRASES: Rule[] = [
   [/ заполнится через /g, ' will be full in '],
   [/(^|\s)диск /g, '$1disk '],
   // веб
+  // алерт 5xx: полный текст в истории (settings_store web_5xx, collector.web_where_text), его отбой,
+  // строка "что шумело" (alert_what._web5xx) и хвост "Что сломано" (collector._server_problems)
+  // "(41 из 800)" после него переводит общее правило " (N из M)" выше
+  [/([\d.]+)% запросов за 15 минут закончились ошибкой 5xx/g, '$1% of requests in 15 minutes ended with a 5xx error'],
+  [/\. Больше всего: /g, '. Most errors: '],
+  [/ и ещё (\d+) лог\(а\)/g, ' and $1 more log(s)'],
+  [/\. По доменам: /g, '. By domain: '],
+  [/\. Коды: /g, '. Codes: '],
+  [/\. Почему: /g, '. Why: '],
+  [/\. В журнале nginx: /g, '. In the nginx log: '],
+  [/\. Чаще всего падает: /g, '. Fails most often: '],
+  [/ошибок 5xx нет уже час, доля ниже порога/g, 'no 5xx errors for an hour, the share is below the threshold'],
+  [/^ошибки 5xx на /g, '5xx errors on '],
+  [/^ошибки 5xx$/g, '5xx errors'],
+  [/^([\d.]+)% запросов(?=,|$)/g, '$1% of requests'],
+  [/, nginx отвечает 503/g, ', nginx answers 503 itself'],
+  [/, в журнале nginx: /g, ', in the nginx log: '],
+  [/, чаще (?=\S)/g, ', most often '],
+  [/ - в последнем замере: /g, ' - in the last sample: '],
+  // почему nginx отвечал 502/504 (web_upstream.KINDS), "имя upstream" и вид отказа
+  [/ не запущен: сокета нет/g, ' is not running: no socket'],
+  [/ не пускает: нет прав на сокет/g, ' refuses access: no permission on the socket'],
+  [/ прислал заголовок больше буфера/g, ' sent a header larger than the buffer'],
+  [/ не резолвится/g, ' does not resolve'],
+  [/ не прошел TLS/g, ' failed TLS'],
+  [/ ответил не по протоколу/g, ' sent an invalid response'],
+  [/ ошибка связи/g, ' connection error'],
   [/ошибки 5xx: ([\d.]+)% запросов за 15 минут/g, '5xx errors: $1% of requests in 15 minutes'],
   [/ не успевает принимать соединения: очередь сокета полна/g, ' cannot accept connections fast enough: socket queue is full'],
   [/ не принимает соединения/g, ' refuses connections'],
@@ -554,6 +599,8 @@ const PHRASES: Rule[] = [
   [/ срезан лимитом запросов \(limit_req\)/g, ' is cut by the request limit (limit_req)'],
   [/ недоступен по сети/g, ' is unreachable'],
   [/ закрыл соединение, не ответив/g, ' closed the connection without a response'],
+  // "что шумело" режет причину по запятой (alert_what._web5xx): остается "закрыл соединение"
+  [/ закрыл соединение(?=,|$)/g, ' closed the connection'],
   [/ сбросил соединение/g, ' reset the connection'],
   [/сертификат (\S+) истекает через /g, 'certificate $1 expires in '],
   // сервисы

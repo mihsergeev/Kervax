@@ -816,7 +816,7 @@ function RoutesForm({
   onChange: (r: AlertRoutes) => void
   onTest: (chat: string) => Promise<string>
 }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [tested, setTested] = useState<Record<number, string>>({})
   const [busy, setBusy] = useState<number | null>(null)
   const setChat = (i: number, p: Partial<AlertRoute>) =>
@@ -889,7 +889,8 @@ function RoutesForm({
             <p className="form-error small">
               {t('Последнее сообщение чат не принял ({at}): {err}. Такие алерты уходят в основной чат.', {
                 at: new Date(state[c.chat].at).toLocaleString(),
-                err: state[c.chat].err,
+                // как и ошибки "Теста": бэкенд пишет отказ чата по-русски (alerts.py _TG_HINTS)
+                err: lang === 'en' ? trBackend(state[c.chat].err) : state[c.chat].err,
               })}
             </p>
           )}
