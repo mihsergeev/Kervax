@@ -456,6 +456,14 @@ const EN: Record<string, string> = {
     'Settings saved. The note was changed elsewhere meanwhile; your text was not saved.',
   'Файл не найден': 'File not found',
   'Заметка не сохранена: {error}': 'The note was not saved: {error}',
+  // 409 записи заметки (backend app/notes.py NOTE_CHANGED) и выбор в NoteBar
+  'Заметку за это время изменили в другом месте': 'The note was changed elsewhere meanwhile',
+  'заметку убрали': 'the note was removed',
+  'Оставить эту заметку': 'Keep this note',
+  'Оставить без заметки': 'Leave without a note',
+  'Перезаписать своим текстом': 'Overwrite with my text',
+  'Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.':
+    'Settings saved. The note was changed elsewhere meanwhile: choose in the note which one to keep.',
   // отказы проверок полей бэкенда (app/schemas.py), приходят как value_error
   'дополнительных путей не больше 10': 'at most 10 extra paths',
   'IP сервера - один адрес IPv4 или IPv6, без подсети': 'Server IP - a single IPv4 or IPv6 address, without a subnet',

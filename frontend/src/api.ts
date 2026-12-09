@@ -183,11 +183,15 @@ export class ApiError extends Error {
   // метод запроса: изменяющий запрос с отказом бэкенд сам пишет в журнал ошибок панели (errorLog.ts)
   method: string
 
-  constructor(message: string, status: number, fields: string[] = [], method = '') {
+  // тело ответа 409: кроме detail там данные о конфликте (у заметки - нынешняя заметка)
+  body: unknown
+
+  constructor(message: string, status: number, fields: string[] = [], method = '', body: unknown = null) {
     super(message)
     this.status = status
     this.fields = fields
     this.method = method
+    this.body = body
   }
 }
 
@@ -351,7 +355,8 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     // последние неудачные запросы уходят вместе с "Сообщить о проблеме". У 422 - поля и причины:
     // сырой detail повторяет присланные значения, а там бывают пароли и заголовки
     noteApiFailure(method, path, res.status, typeof body?.detail === 'string' ? body.detail : invalid?.text || JSON.stringify(body?.detail ?? ''))
-    throw new ApiError(detail, res.status, invalid?.fields, method)
+    // тело - только у 409 (данные о конфликте): у 422 в нем присланные значения, вплоть до паролей
+    throw new ApiError(detail, res.status, invalid?.fields, method, res.status === 409 ? body : null)
   }
   // тексты проблем бэкенд пишет по-русски: английской панели переводим то, что умеем
   return (currentLang() === 'en' ? trBody(body) : body) as T
@@ -4406,13 +4411,15 @@ export function rotatePushToken(id: number): Promise<Check> {
   return api<Check>(`/api/checks/${id}/push-token`, { method: 'POST' })
 }
 
-// Заметка к серверу или монитору; пустая строка убирает ее
-export function setServerNote(id: number, text: string): Promise<Server> {
-  return api<Server>(`/api/servers/${id}/note`, { method: 'PUT', body: JSON.stringify({ text }) })
+// Заметка к серверу или монитору; пустая строка убирает ее. expectedAt - note_at заметки, которую
+// видели при открытии правки (null - ее не было): ее за это время изменили - 409 с нынешней
+// (noteDraft.ts noteConflict). undefined - без условия, как раньше
+export function setServerNote(id: number, text: string, expectedAt?: string | null): Promise<Server> {
+  return api<Server>(`/api/servers/${id}/note`, { method: 'PUT', body: JSON.stringify({ text, expected_note_at: expectedAt }) })
 }
 
-export function setCheckNote(id: number, text: string): Promise<Check> {
-  return api<Check>(`/api/checks/${id}/note`, { method: 'PUT', body: JSON.stringify({ text }) })
+export function setCheckNote(id: number, text: string, expectedAt?: string | null): Promise<Check> {
+  return api<Check>(`/api/checks/${id}/note`, { method: 'PUT', body: JSON.stringify({ text, expected_note_at: expectedAt }) })
 }
 
 // Известная проблема (backend app/known.py): про беду знают, алерт молчит, пока не стало хуже;

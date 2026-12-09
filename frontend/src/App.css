@@ -7927,6 +7927,15 @@ button.type-chip { cursor: pointer; border: 1px solid transparent; font-family: 
   box-sizing: border-box;
   resize: vertical;
 }
+.note-bar-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--degraded) 50%, var(--border));
+  background: color-mix(in srgb, var(--degraded) 10%, transparent);
+}
 .note-bar-actions {
   display: flex;
   flex-wrap: wrap;

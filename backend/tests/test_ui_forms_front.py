@@ -110,7 +110,7 @@ def test_note_draft_holds_escape():
     # пока заметка сохраняется (кнопкой или вместе с настройками окна), текст не правится
     assert "const locked = busy || draft.saving" in body and "readOnly={locked}" in body
     assert "onDraft({ ...draft, text: e.target.value })" in body
-    assert "onDraft(openNoteDraft(text))" in body and "onDraft(openNoteDraft(''))" in body
+    assert "onDraft(openNoteDraft(text, at))" in body and "onDraft(openNoteDraft('', at))" in body
 
 
 def test_note_draft_is_asked_on_any_close(result):
@@ -134,7 +134,7 @@ def test_note_draft_is_asked_on_any_close(result):
         assert "draft={note.draft}" in body and "onDraft={note.set}" in body
         assert "note.set(NO_NOTE_DRAFT)" in body
         assert "() => setEditing(false)" not in body
-    assert "await setCheckNote(check.id, text)" in check and "await setServerNote(s.id, text)" in server
+    assert "await setCheckNote(check.id, text, expectedAt)" in check and "await setServerNote(s.id, text, expectedAt)" in server
 
 
 def test_note_saved_with_settings_once_and_fresh(result):
@@ -173,8 +173,8 @@ def test_own_saved_note_is_not_someone_elses(result):
     assert result["ownSave"] == {"shown": "Mine 1", "onSave": "send"}
     check = components("CheckDetail.tsx")["CheckDetail"]
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "const saved = await setCheckNote(check.id, text)" in check
-    assert "const saved = await setServerNote(s.id, text)" in server
+    assert "const saved = await setCheckNote(check.id, text, expectedAt)" in check
+    assert "const saved = await setServerNote(s.id, text, expectedAt)" in server
     # своя заметка - до первого перечитывания списка после записи (onSaved/onChanged - его load)
     assert "refreshed: Promise.resolve(onSaved?.()) }" in check
     assert "refreshed: Promise.resolve(onChanged()) }" in server
@@ -190,7 +190,7 @@ def test_old_note_save_keeps_new_draft(result):
     assert result["reopened"] == {"editing": True, "text": "New draft", "base": "Old flight", "otherBase": "Colleague"}
     save = components("noteDraft.ts")["noteDraftStore"]
     assert "if (cur === mine) set(NO_NOTE_DRAFT)" in save
-    assert "if (cur === mine) set({ ...mine, saving: false })" in save
+    assert "if (cur === mine) set(back)" in save
     # сбрасывает черновик только хранилище, NoteBar после своего сохранения его не трогает
     bar = components("NoteBar.tsx")["NoteBar"]
     assert "await onSave(value.trim())\n    } catch" in bar
@@ -207,6 +207,53 @@ def test_failed_note_save_after_close_is_not_lost(result):
     hook = components("noteDraft.ts")["useNoteDraft"]
     assert "toastError(tr('Заметка не сохранена: {error}'" in hook
     assert "if (e instanceof ApiError && e.status === 401) return" in hook
+
+
+def test_note_conflict_keeps_draft_and_offers_choice(result):
+    """Две вкладки или два админа правят одну заметку: запись идет с note_at заметки на момент открытия
+    правки (backend app/notes.py), 409 не теряет черновик, а показывает ту заметку и дает выбрать."""
+    c = result["conflicts"]
+    assert c["parsed"] == {
+        "note": {"note": "Colleague note", "note_by": "colleague", "note_at": "2026-01-01T00:00:07.000Z"},
+        "cleared": {"note": "", "note_by": "", "note_at": None},
+        "session": None, "other": None, "plain": None,
+    }
+    assert c["wrap"] == {"changed": True, "refreshes": 1, "other": True}
+    assert c["res"] == "changed"
+    assert c["after"] == {"editing": True, "text": "Mine", "saving": False, "unsaved": True,
+                          "conflict": "Colleague note", "baseAt": "2026-01-01T00:00:01.000Z"}
+    # та заметка видна в карточке до перечитывания списка, потом - список
+    assert c["shownBefore"] == ["Colleague note"] and c["shownAfter"] == ["Colleague note", None]
+    assert c["overwrite"] == {"base": "Colleague note", "baseAt": "2026-01-01T00:00:07.000Z", "conflict": None}
+    assert c["res2"] == "ok" and c["closedAfter"] is True
+    # с чем ушла каждая запись: время при открытии, время той заметки, без условия, "заметки не было"
+    assert c["sent"] == ["2026-01-01T00:00:01.000Z", "2026-01-01T00:00:07.000Z", "none", None,
+                         "2026-01-01T00:00:01.000Z"]
+    assert c["lost"] == ["changed"]
+    assert c["lostDraft"] == {"editing": True, "text": "Closed", "conflict": "Colleague note"}
+    # разводка: put шлет время, 409 превращается в NoteChanged с перечитыванием списка
+    check = components("CheckDetail.tsx")["CheckDetail"]
+    server = components("ServersPage.tsx")["ServerDetail"]
+    assert "throw noteChanged(e, () => onSaved?.())" in check
+    assert "throw noteChanged(e, () => onChanged())" in server
+    for body in (check, server):
+        save = body[body.index("await note.settle()"):]
+        # вместе с настройками: условие - заметка из ответа PATCH, это закрывает окно PATCH -> PUT
+        assert save.index("baseAt: fresh.note_at })") < save.index("await note.save(d.text.trim(), putNote)")
+        assert "e instanceof NoteChanged ? t('Настройки сохранены. Заметку за это время изменили" in save
+    api = src("api.ts")
+    assert "JSON.stringify({ text, expected_note_at: expectedAt })" in api
+    # тело ответа сохраняется только у 409: у 422 в нем присланные значения
+    assert "res.status === 409 ? body : null" in api
+    bar = components("NoteBar.tsx")["NoteBar"]
+    assert "if (!(e instanceof NoteChanged)) setErr(" in bar
+    assert "onClick={stop}" in bar and "onClick={overwrite}" in bar and "overwriteNoteDraft(draft)" in bar
+    i18n = src("i18n.tsx")
+    for text in ("Заметку за это время изменили в другом месте", "Оставить эту заметку", "Оставить без заметки",
+                 "Перезаписать своим текстом", "заметку убрали"):
+        assert f"'{text}':" in i18n and f"t('{text}')" in src("NoteBar.tsx")
+    notes = (Path(__file__).resolve().parents[1] / "app" / "notes.py").read_text(encoding="utf-8")
+    assert 'NOTE_CHANGED = "Заметку за это время изменили в другом месте"' in notes
 
 
 def test_backup_mode_switch_keeps_own_paths():

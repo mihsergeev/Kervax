@@ -4,7 +4,8 @@
 import type { KeyboardEvent } from 'react'
 import { badNum } from '../src/checkUtils'
 import { activateHomeRow } from '../src/homeKeyboard'
-import { NO_NOTE_DRAFT, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, shownNote, type NoteDraft, type SavedNote } from '../src/noteDraft'
+import { ApiError } from '../src/api'
+import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteConflict, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, overwriteNoteDraft, shownNote, type NoteDraft, type SavedNote } from '../src/noteDraft'
 import { retentionCuts } from '../src/retentionCut'
 import { trafficLimitOk } from '../src/units'
 
@@ -174,7 +175,80 @@ const lostSave = async (reopen: boolean) => {
   return { res, lost, draft: { editing: d.editing, text: d.text, saving: d.saving, unsaved: noteUnsaved(d) } }
 }
 
+// Две вкладки правят одну заметку: запись идет с временем заметки на момент открытия правки, панель
+// отвечает 409 с нынешней. Черновик остается, рядом та заметка; "Перезаписать своим текстом" -
+// повтор с ее временем, "Оставить эту" - правка закрывается, карточка показывает ту заметку
+const theirs: SavedNote = { note: 'Colleague note', note_by: 'colleague', note_at: at(7) }
+const conflict409 = (n: SavedNote) => new ApiError('Заметку за это время изменили в другом месте', 409, [], 'PUT', { detail: 'x', ...n })
+const conflicts = async () => {
+  const parsed = {
+    note: noteConflict(conflict409(theirs)),
+    cleared: noteConflict(conflict409({ note: '', note_by: '', note_at: null })),
+    // 409 "Сеанс изменился" и прочие отказы - не про заметку
+    session: noteConflict(new ApiError('Сеанс изменился. Повторите действие.', 409, [], 'PUT')),
+    other: noteConflict(new ApiError('Ошибка HTTP 500', 500, [], 'PUT', null)),
+    plain: noteConflict(new Error('x')),
+  }
+  let refreshes = 0
+  const wrapped = noteChanged(conflict409(theirs), () => { refreshes++ })
+  const passed = new ApiError('Ошибка HTTP 500', 500)
+  const wrap = {
+    changed: wrapped instanceof NoteChanged && wrapped instanceof ApiError && wrapped.status === 409,
+    refreshes,
+    other: noteChanged(passed, () => { refreshes++ }) === passed && refreshes === 1,
+  }
+
+  const seen: (SavedNote | null)[] = []
+  const s = noteDraftStore(() => {}, (n) => seen.push(n))
+  const sent: (string | null | undefined)[] = []
+  let refreshed = () => {}
+  const list = new Promise<void>((ok) => { refreshed = ok })
+  let fail = true
+  const put = async (text: string, expectedAt?: string | null) => {
+    sent.push(expectedAt)
+    if (fail) throw new NoteChanged(conflict409(theirs), theirs, list)
+    return { note: text, note_by: 'me', note_at: at(9) }
+  }
+  s.set({ ...openNoteDraft('Old note', at(1)), text: 'Mine' })
+  const res = await s.save('Mine', put).then(() => 'ok', (e) => (e instanceof NoteChanged ? 'changed' : 'err'))
+  const d = s.latest()
+  const after = { editing: d.editing, text: d.text, saving: d.saving, unsaved: noteUnsaved(d), conflict: d.conflict?.note ?? null, baseAt: d.baseAt }
+  // до перечитывания списка карточка показывает ту заметку, после - список
+  const shownBefore = seen.map((n) => n && n.note)
+  refreshed()
+  await new Promise((ok) => setTimeout(ok, 0))
+  const shownAfter = seen.map((n) => n && n.note)
+  // перезаписать своим текстом: исходная - та заметка, повтор с ее временем
+  const next = overwriteNoteDraft(s.latest())
+  s.set(next)
+  fail = false
+  const res2 = await s.save(next.text, put).then(() => 'ok', () => 'err')
+  // правка, открытая без известного времени (старые данные), пишет без условия
+  const t = noteDraftStore(() => {})
+  t.set({ ...openNoteDraft('x'), text: 'y' })
+  await t.save('y', put)
+  // открыли, когда заметки не было: условие "заметки нет" (null), а не "без условия"
+  t.set({ ...openNoteDraft('', null), text: 'z' })
+  await t.save('z', put)
+  // правку закрыли, пока шел запрос, а заметку изменили: черновик с выбором ждет следующего открытия
+  const lost: string[] = []
+  const u = noteDraftStore(() => {}, () => {}, (e) => lost.push(e instanceof NoteChanged ? 'changed' : 'err'))
+  fail = true
+  u.set({ ...openNoteDraft('Old note', at(1)), text: 'Closed' })
+  const p = u.save('Closed', put)
+  u.set(NO_NOTE_DRAFT)
+  await p.catch(() => {})
+  const ud = u.latest()
+  return {
+    parsed, wrap, res, after, shownBefore, shownAfter,
+    overwrite: { base: next.base, baseAt: next.baseAt ?? null, conflict: next.conflict ?? null },
+    res2, closedAfter: s.latest() === NO_NOTE_DRAFT, sent: sent.map((x) => (x === undefined ? 'none' : x)),
+    lost, lostDraft: { editing: ud.editing, text: ud.text, conflict: ud.conflict?.note ?? null },
+  }
+}
+
 console.log(JSON.stringify({
   bulk, traffic, retention, keys, note, onSave, store: await store(), shown, ownSave: await ownSave(), reopened: await reopened(),
   ownUntilRefresh: await ownUntilRefresh(), lostClosed: await lostSave(false), lostReopened: await lostSave(true),
+  conflicts: await conflicts(),
 }))

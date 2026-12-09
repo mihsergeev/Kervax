@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from sqlalchemy import delete as sa_delete, func, select, update as sa_update
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -27,6 +27,7 @@ from app.dump_lifecycle import dump_paused
 from app import gre as gre_mod, relay as relay_mod
 from app import disk_wear
 from app import maint
+from app import notes
 from app import mute_watch
 from app import drive_mute
 from app import report_data, request_watch
@@ -1900,18 +1901,14 @@ async def snooze_server(
 @router.put("/{server_id}/note", response_model=ServerOut)
 async def set_server_note(
     server_id: int, body: NoteIn, user: CurrentUser, session: SessionDep
-) -> ServerOut:
-    """Заметка о сервере: видна всем, кто видит сервер, и едет строкой в его алертах."""
+) -> ServerOut | JSONResponse:
+    """Заметка о сервере: видна всем, кто видит сервер, и едет строкой в его алертах.
+    Заметку изменили с открытия правки (expected_note_at) - 409 с нынешней (app/notes.py)."""
     server = await _get_or_404(server_id, session, user)
-    text = body.text.strip()
-    now = datetime.now(timezone.utc)
-    server.note = text
-    server.note_by = user.username if text else ""
-    server.note_at = now if text else None
-    await session.commit()
-    await session.refresh(server)
-    await audit.record(session, user.username, "server_note", server.name, text[:200])
-    return _out(server, now)
+    if conflict := await notes.write_note(session, server, body, user.username):
+        return conflict
+    await audit.record(session, user.username, "server_note", server.name, server.note[:200])
+    return _out(server, datetime.now(timezone.utc))
 
 
 @router.put("/{server_id}/known/{kind}", response_model=ServerOut)

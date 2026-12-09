@@ -40,7 +40,7 @@ import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
 import { toastError } from './toast'
 import { CheckParentBar } from './ParentBar'
 import { KnownCheckBar, KnownDialog } from './KnownDialog'
@@ -255,14 +255,15 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   }
   // старый монитор сертификата формы не имеет: его заводят и меняют только через API
   const certOnly = check.type === 'cert'
-  const putNote = async (text: string) => {
+  const putNote = async (text: string, expectedAt?: string | null) => {
     try {
-      const saved = await setCheckNote(check.id, text)
+      const saved = await setCheckNote(check.id, text, expectedAt)
       // свою заметку карточка показывает, пока не перечитан список (onSaved - его load)
       return { note: saved.note, note_by: saved.note_by, note_at: saved.note_at, refreshed: Promise.resolve(onSaved?.()) }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
-      throw e
+      // заметку изменили в другом месте (409): список перечитывается, карточка покажет нынешнюю
+      throw noteChanged(e, () => onSaved?.())
     }
   }
   const noteShown = note.shown(check)
@@ -303,11 +304,14 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
       }
       if (act !== 'none')
         try {
+          // заметку сверили с ответом на сохранение настроек: запись пройдет, только если ее с тех
+          // пор не меняли, иначе 409 и выбор в заметке
+          if (fresh.note_at !== undefined) note.set({ ...d, base: (fresh.note || '').trim(), baseAt: fresh.note_at })
           await note.save(d.text.trim(), putNote)
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return
           onSaved?.() // настройки уже сохранены
-          setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
+          setSaveErr(e instanceof NoteChanged ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.') : e instanceof Error ? e.message : t('Ошибка'))
           return
         }
       closeEdit()

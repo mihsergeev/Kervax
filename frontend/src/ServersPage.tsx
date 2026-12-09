@@ -124,7 +124,7 @@ import { useAuth } from './auth'
 import { AlertHistoryModal } from './AlertHistoryModal'
 import type { Section } from './App'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
 import { ServerDeps, useDependentChecks } from './ParentBar'
 import { TimelineCard, TL_ICON } from './TimelineCard'
 import { PackagesCard } from './PackagesCard'
@@ -6930,14 +6930,15 @@ function ServerDetail({
     setEditing(false)
     note.set(NO_NOTE_DRAFT)
   }
-  const putNote = async (text: string) => {
+  const putNote = async (text: string, expectedAt?: string | null) => {
     try {
-      const saved = await setServerNote(s.id, text)
+      const saved = await setServerNote(s.id, text, expectedAt)
       // свою заметку карточка показывает, пока не перечитан список (onChanged - его load)
       return { note: saved.note, note_by: saved.note_by, note_at: saved.note_at, refreshed: Promise.resolve(onChanged()) }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
-      throw e
+      // заметку изменили в другом месте (409): список перечитывается, карточка покажет нынешнюю
+      throw noteChanged(e, () => onChanged())
     }
   }
   // своя только что сохраненная заметка, пока список ее не перечитал
@@ -7186,11 +7187,14 @@ function ServerDetail({
       }
       if (act !== 'none')
         try {
+          // заметку сверили с ответом на сохранение настроек: запись пройдет, только если ее с тех
+          // пор не меняли, иначе 409 и выбор в заметке
+          if (fresh.note_at !== undefined) note.set({ ...d, base: (fresh.note || '').trim(), baseAt: fresh.note_at })
           await note.save(d.text.trim(), putNote)
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return
           onChanged()
-          setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
+          setSaveErr(e instanceof NoteChanged ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.') : e instanceof Error ? e.message : t('Ошибка'))
           return
         }
       onChanged()
