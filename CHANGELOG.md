@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.202] - 2026-12-10
+
+- Agent installer: `install.sh` stopped by a signal (the timeout of an ansible role, Ctrl-C, a dropped SSH session, a closed pipe) no longer leaves its temporary files in the node's `/tmp` (the CA check, the agent manifest, a setup helper) or the download directory, and exits with 128 + the signal. A setup helper running at that moment is stopped as well: it runs under `timeout` in a process group of its own, so the signal never reached it and it kept running for up to 3 minutes after the installer was gone. SIGKILL can still leave the files.
+
 ## [1.8.201] - 2026-12-09
 
 - Notes on servers and monitors: two admins or two tabs editing the same note no longer silently overwrite each other. `PUT /api/servers/{id}/note` and `PUT /api/checks/{id}/note` take an optional `expected_note_at`, the `note_at` the client saw when it opened the editor (`null`: there was no note); the panel writes only if the note is still the same (a single conditional UPDATE on PostgreSQL and SQLite) and otherwise answers 409 with the current note, its author and time, writing nothing. If the note already holds the text being saved, the answer is 200 without a write. Clients without the field save unconditionally as before.
