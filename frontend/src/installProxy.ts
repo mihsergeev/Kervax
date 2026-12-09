@@ -18,7 +18,7 @@ export function locationNeedsAdmin(maskedUrl: string): boolean {
   return u === '***' || /^(?:[^:/?#]*:)?(?:\/\/)?\*\*\*@/.test(u) || /[?&][^=&#]*=\*\*\*(?:[&#]|$)/.test(u)
 }
 
-// Команда из панели имеет вид "[echo <корень> | base64 -d > X && ]sh -c '<повторы>' - [--ca-file X] URL TOKEN".
+// Команда из панели имеет вид "KERVAX_TOKEN=<токен> sh -c '<корень во временный файл, повторы>' - URL".
 // Прокси встает переменной KERVAX_PROXY перед sh -c: ее берут curl в повторах и install.sh. Так
 // пароль прокси не попадает в аргументы процессов (их видит ps любого пользователя ноды).
 export function withProxy(cmd: string, proxy: string): string {

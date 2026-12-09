@@ -590,9 +590,6 @@ async def _write_agent_allowlist(session) -> None:
 
 _PEM_CERT = re.compile(
     r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
-# переменная оболочки с временным файлом корня на время установки (install.sh потом копирует
-# его в хранилище ОС)
-PANEL_CA_VAR = "KERVAX_CA"
 
 
 def panel_ca_pem() -> str:
@@ -651,24 +648,46 @@ def _install_cmd_with(token_env: str) -> str:
     (--no-auto, имя инстанса), попадает к нему. Токен - в KERVAX_TOKEN перед sh -c, а не
     аргументом: аргументы видит в ps любой пользователь ноды все минуты установки, а с токеном
     можно забирать команды вместо ноды. Присваивание перед командой в argv не попадает, а
-    окружение процесса читает только его владелец; exec sh передает его install.sh. Прокси окно
+    окружение процесса читает только его владелец; sh передает его install.sh. Прокси окно
     передает так же, переменной KERVAX_PROXY перед sh -c: ее берут и этот curl, и install.sh.
     Путь через GRE - переменной KERVAX_CONNECT (адрес панели в туннеле): curl идет на него с
     именем панели в TLS и SNI (--resolve), install.sh так же, и пишет агенту connect=."""
     base = get_settings().panel_url.rstrip("/") or "https://ПАНЕЛЬ"
     ca = panel_ca_pem()
-    # с корнем аргументы начинаются с "--ca-file <файл>": curl берет тот же файл вторым аргументом
-    cacert = ' --cacert "$2"' if ca else ""
     u = urlsplit(base)
     hostport = f"{u.hostname or 'ПАНЕЛЬ'}:{u.port or (80 if u.scheme == 'http' else 443)}"
     # к https-панели редирект не уводит установщик на http или другой протокол (curl 7.21.4+)
     proto = "" if u.scheme == "http" else " --proto =https --proto-redir =https"
+    # Временные файлы (установщик и корень) удаляет та же оболочка при любом выходе: установку
+    # прервали (timeout в роли ansible, Ctrl-C, обрыв ssh) - в /tmp ноды ничего не остается.
+    # Поэтому установщик идет дочерним sh, а не через exec: после exec убирать было бы некому.
+    # dash при смерти от сигнала ловушку EXIT не выполняет: ловушки сигналов чистят сами и выходят
+    # с 128+номер, чтобы прерванная установка не выглядела успешной (timeout вернет 124/137). PIPE -
+    # ssh без pty оборвался или вывод шел в head: иначе оболочка умирала на первом echo ожидания
     script = (
-        "f=$(mktemp) && for i in $(seq 24); do"
+        "f=; c=; kervax_rm() { rm -f ${f:+\"$f\"} ${c:+\"$c\"}; }; trap kervax_rm EXIT;"
+        ' trap "kervax_rm; exit 129" HUP; trap "kervax_rm; exit 130" INT; trap "kervax_rm; exit 141" PIPE;'
+        ' trap "kervax_rm; exit 143" TERM;'
+    )
+    args = '"$@"'
+    cacert = ""
+    if ca:
+        # Корень едет в самой команде: скачать его с панели нечем, https к ней без корня и не
+        # проверить, а отключать проверку (-k) нельзя. curl проверяет панель этим корнем, install.sh
+        # доверяет ему в ОС (агент и helper'ы ходят в панель системным хранилищем). --ca-file
+        # стоит ДО адреса: третий позиционный аргумент (имя инстанса) UI дописывает в самый конец.
+        # Файл - через mktemp: фиксированное имя в /tmp можно было подложить заранее своим и
+        # получить свой CA в доверенных ноды (install.sh еще и проверяет владельца файла)
+        b64 = base64.b64encode(ca.encode("ascii")).decode("ascii")
+        script += f' c=$(mktemp) && echo {b64} | base64 -d > "$c" &&'
+        cacert = ' --cacert "$c"'
+        args = '--ca-file "$c" "$@"'
+    script += (
+        " f=$(mktemp) && for i in $(seq 24); do"
         f" curl -fsL --compressed --connect-timeout 10 -m 120{cacert}{proto}"
         ' ${KERVAX_PROXY:+--proxy "$KERVAX_PROXY"}'
         f' ${{KERVAX_CONNECT:+--resolve "{hostport}:$KERVAX_CONNECT"}}'
-        f' -o "$f" {base}/api/agent/install.sh && exec sh "$f" "$@";'
+        f' -o "$f" {base}/api/agent/install.sh && {{ sh "$f" {args}; exit; }};'
         f' echo "{INSTALL_WAIT_MSG}" >&2; sleep 10; done;'
         f' echo "{INSTALL_GIVEUP_MSG}" >&2; exit 1'
     )
@@ -676,19 +695,7 @@ def _install_cmd_with(token_env: str) -> str:
     # принимает - бинарь, helper'ы от root и токен пошли бы открытым текстом. Флаг ставит сама
     # панель, а окно установки об этом предупреждает
     insecure = "--insecure-http " if u.scheme == "http" else ""
-    if not ca:
-        return f"{token_env}sh -c '{script}' - {insecure}{base}"
-    # Корень едет в самой команде: скачать его с панели нечем, https к ней без корня и не
-    # проверить, а отключать проверку (-k) нельзя. curl проверяет панель этим корнем, install.sh
-    # доверяет ему в ОС (агент и helper'ы ходят в панель системным хранилищем). --ca-file стоит
-    # ДО адреса: третий позиционный аргумент (имя инстанса) UI дописывает в самый конец.
-    # Файл - через mktemp: фиксированное имя в /tmp можно было подложить заранее своим и
-    # получить свой CA в доверенных ноды (install.sh еще и проверяет владельца файла)
-    b64 = base64.b64encode(ca.encode("ascii")).decode("ascii")
-    return (
-        f'{PANEL_CA_VAR}=$(mktemp) && echo {b64} | base64 -d > "${PANEL_CA_VAR}" && '
-        f"{token_env}sh -c '{script}' - --ca-file \"${PANEL_CA_VAR}\" {insecure}{base}"
-    )
+    return f"{token_env}sh -c '{script}' - {insecure}{base}"
 
 
 def _available_agent_version() -> str:

@@ -68,7 +68,7 @@ const sameDraft = (a: Draft, b: Draft) =>
 
 /** Выбор набора значений кнопками. Пусто = без ограничений, и это подписано:
  *  иначе "ничего не отмечено" читается как "ничего не доступно". */
-function PickList({
+export function PickList({
   title,
   hint,
   all,

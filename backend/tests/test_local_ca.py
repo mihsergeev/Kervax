@@ -56,16 +56,19 @@ def test_install_cmd_carries_the_root(settings):
     from app.api.servers import _install_cmd
     (settings / "panel-ca.crt").write_text("junk before\n" + PEM, encoding="ascii")
     cmd = _install_cmd("tok")
-    # корень - во временный файл mktemp, а не в фиксированный /tmp/kervax-panel-ca.crt
-    b64 = re.match(r'KERVAX_CA=\$\(mktemp\) && echo ([A-Za-z0-9+/=]+) \| base64 -d > "\$KERVAX_CA" && ', cmd)
+    # корень - во временный файл mktemp, а не в фиксированный /tmp/kervax-panel-ca.crt; файл
+    # заводит и удаляет та же оболочка sh -c, что качает установщик (ловушки EXIT и сигналов)
+    assert cmd.startswith("KERVAX_TOKEN=tok sh -c 'f=; c=; kervax_rm()")
+    b64 = re.search(r' c=\$\(mktemp\) && echo ([A-Za-z0-9+/=]+) \| base64 -d > "\$c" && f=\$\(mktemp\) && ', cmd)
     assert b64 and "/tmp/" not in cmd
+    assert cmd.index("trap kervax_rm EXIT;") < b64.start()
     assert base64.b64decode(b64.group(1)).decode() == PEM  # только сам сертификат, без мусора
-    # curl проверяет панель этим корнем (вторым аргументом после --ca-file), без -k / --insecure
-    assert '--cacert "$2"' in cmd and "https://192.168.1.10/api/agent/install.sh" in cmd
+    # curl проверяет панель этим корнем, без -k / --insecure
+    assert '--cacert "$c"' in cmd and "https://192.168.1.10/api/agent/install.sh" in cmd
     assert " -k " not in cmd and "--insecure" not in cmd
     # --ca-file до адреса: UI дописывает имя инстанса (" main") в самый конец команды
-    assert cmd.endswith('\' - --ca-file "$KERVAX_CA" https://192.168.1.10')
-    assert "KERVAX_TOKEN=tok sh -c '" in cmd
+    assert '&& { sh "$f" --ca-file "$c" "$@"; exit; };' in cmd
+    assert cmd.endswith("' - https://192.168.1.10")
 
 
 @pytest.mark.skipif(shutil.which("sh") is None or shutil.which("base64") is None, reason="нужен sh")

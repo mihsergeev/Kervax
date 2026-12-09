@@ -8,6 +8,7 @@
 уже скачала."""
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -51,7 +52,12 @@ def test_command_is_one_line_with_the_installer_args_last(settings):
     script = cmd[len(f"KERVAX_TOKEN={TOKEN} sh -c '"):cmd.rindex("' - ")]
     assert "'" not in script
     # сначала файл целиком, потом запуск; зависшая передача - тоже ошибка
-    assert '-o "$f" https://panel.example.com/api/agent/install.sh && exec sh "$f" "$@"' in script
+    assert '-o "$f" https://panel.example.com/api/agent/install.sh && { sh "$f" "$@"; exit; }' in script
+    # установщик - дочерний sh, а не exec: временные файлы убирает эта же оболочка при любом выходе
+    assert "exec " not in script
+    assert script.startswith('f=; c=; kervax_rm() { rm -f ${f:+"$f"} ${c:+"$c"}; }; trap kervax_rm EXIT;')
+    for sig, code in (("HUP", 129), ("INT", 130), ("PIPE", 141), ("TERM", 143)):
+        assert f'trap "kervax_rm; exit {code}" {sig};' in script
     assert " -m 120" in script and "--compressed" in script and "| sh" not in script
     assert "$(seq 24)" in script and "sleep 10" in script
     assert INSTALL_WAIT_MSG in script and INSTALL_GIVEUP_MSG in script
@@ -125,6 +131,133 @@ def test_proxy_reaches_curl_from_the_environment(settings, tmp_path):
     assert r.returncode == 0, r.stderr
     assert "--proxy http://u:fakepass@proxy.example.com:8790" in (tmp_path / "n.args").read_text()
     assert "fakepass" not in r.stdout + r.stderr
+
+
+# Оболочки, которые бывают на ноде как /bin/sh: dash (Debian, Ubuntu), bash (RHEL), ash из busybox
+# (Alpine). Тест кладет sh -> эту оболочку первым в PATH: на ней идут и команда, и установщик
+SHELLS = (["dash"], ["bash"], ["busybox"])
+
+# Установщик пишет метку, что запущен, и ждет: команду прерывают посреди установки
+SLOW_CURL = """#!/bin/sh
+[ "${MODE:-ok}" = fail ] && exit 28
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+printf '%s\\n' 'echo "installer: $*"; : > "$MARK"; sleep "${INST_SLEEP:-0}"; echo done; exit "${INST_RC:-0}"' > "$out"
+"""
+
+
+def _cleanup_env(tmp_path: Path, shell: list[str]) -> tuple[dict, Path, str]:
+    if not shutil.which(shell[0]):
+        pytest.skip(f"нет {shell[0]}")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    # bash под именем sh работает в режиме POSIX, busybox по имени sh запускает свой ash
+    (bin_dir / "sh").symlink_to(shutil.which(shell[0]))
+    (bin_dir / "curl").write_bytes(SLOW_CURL.encode())
+    (bin_dir / "curl").chmod(0o755)
+    tmp = tmp_path / "t"  # сюда кладет файлы mktemp: остатки видно без чужих файлов /tmp
+    tmp.mkdir(exist_ok=True)
+    env = dict(os.environ, PATH=f"{bin_dir.as_posix()}{os.pathsep}{os.environ['PATH']}", TMPDIR=tmp.as_posix(),
+               MARK=(tmp_path / "started").as_posix())
+    return env, tmp, (bin_dir / "sh").as_posix()
+
+
+@pytest.fixture(params=[False, True], ids=["public", "panel-ca"])
+def with_ca(request, settings):
+    if request.param:
+        (settings / "panel-ca.crt").write_text(
+            "-----BEGIN CERTIFICATE-----\nMIIBTestRootOnlyForTheTestSuite\n-----END CERTIFICATE-----\n", encoding="ascii")
+    return request.param
+
+
+@needs_sh
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: "-".join(s))
+def test_command_leaves_no_temp_files(with_ca, tmp_path, shell):
+    """Было: установщик запускался через exec, и его файл (и файл корня панели) оставались в /tmp
+    ноды после каждой установки. Теперь их удаляет сама команда."""
+    from app.api.servers import _install_cmd
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
+    r = subprocess.run([sh, "-c", _install_cmd(TOKEN) + " main"], capture_output=True, text=True,
+                       encoding="utf-8", timeout=60, env=env)
+    assert r.returncode == 0, r.stderr
+    assert "installer: " + ("--ca-file " if with_ca else "") in r.stdout and r.stdout.rstrip().endswith("done")
+    assert list(tmp.iterdir()) == []
+
+
+@needs_sh
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="нужны группы процессов POSIX")
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: "-".join(s))
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT", "SIGHUP"])
+@pytest.mark.parametrize("mode", ["installing", "waiting"])
+def test_killed_command_leaves_no_temp_files(with_ca, tmp_path, shell, sig, mode):
+    """Установку прервали сигналом всей группе (timeout в роли ansible, Ctrl-C, обрыв ssh): ни
+    установщика, ни корня в /tmp не остается, а код выхода ненулевой - прерванная установка не
+    выглядит успешной."""
+    from app.api.servers import _install_cmd
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
+    env |= {"MODE": "ok" if mode == "installing" else "fail", "INST_SLEEP": "30"}
+    p = subprocess.Popen([sh, "-c", _install_cmd(TOKEN)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env=env, start_new_session=True,
+                         # как в терминале: сигналы не игнорируются (раннер тестов мог отключить SIGINT)
+                         preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
+    try:
+        deadline = time.monotonic() + 20
+        if mode == "installing":
+            while not (tmp_path / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (tmp_path / "started").exists()
+        else:
+            while not any(tmp.iterdir()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)  # curl отказал, команда ждет панель в sleep 10
+        assert len(list(tmp.iterdir())) == (2 if with_ca else 1)
+        os.killpg(p.pid, getattr(signal, sig))
+        rc = p.wait(timeout=20)
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+    assert rc != 0
+    # p - оболочка-обертка, как /bin/sh -c у ansible: dash и busybox ее не заменяют командой (exec),
+    # и сигнал убивает ее раньше, чем sh -c команды успеет убрать файлы. Ждем, пока закончит и он
+    deadline = time.monotonic() + 15
+    while any(tmp.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert list(tmp.iterdir()) == []
+
+
+@needs_sh
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: "-".join(s))
+def test_installer_exit_code_reaches_the_caller(settings, tmp_path, shell):
+    """Установщик - дочерний sh, а не exec: его ненулевой код должен дойти до вызвавшего (плейбук
+    по нему понимает, что установка не удалась), а файлы при этом убраны."""
+    from app.api.servers import _install_cmd
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
+    r = subprocess.run([sh, "-c", _install_cmd(TOKEN)], capture_output=True, text=True, encoding="utf-8",
+                       timeout=60, env=env | {"INST_RC": "7"})
+    assert r.returncode == 7, r.stderr
+    assert r.stdout.rstrip().endswith("done") and list(tmp.iterdir()) == []
+
+
+@needs_sh
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: "-".join(s))
+def test_closed_reader_in_the_waiting_phase_leaves_no_temp_files(with_ca, tmp_path, shell):
+    """ssh host '<команда>' без pty оборвался или вывод ушел в head, пока команда ждет панель:
+    строка ожидания пишется в закрытый пайп. Без ловушки PIPE оболочка умирала на этом echo,
+    не убрав файлы; теперь убирает и выходит с 141."""
+    from app.api.servers import _install_cmd
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
+    # restore_signals (по умолчанию): SIGPIPE в потомке не игнорируется, как у ssh и head
+    p = subprocess.Popen([sh, "-c", _install_cmd(TOKEN)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env | {"MODE": "fail"})
+    p.stdout.close()
+    p.stderr.close()  # читатель ушел до первой строки ожидания
+    try:
+        rc = p.wait(timeout=30)  # без ловушки команда ждала бы панель 24 раза по 10 с
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert rc == 141
+    assert list(tmp.iterdir()) == []
 
 
 def test_installers_survive_a_cut_transfer():

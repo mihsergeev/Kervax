@@ -226,6 +226,16 @@ def _scheduler_memory_clean():
 
 
 @pytest.fixture(autouse=True)
+def _ansible_refusals_clean():
+    """Отказы токену ansible по группе пишутся в журнал не чаще раза в минуту: тесту - с чистого листа."""
+    from app.api import ansible
+
+    ansible._refused_at.clear()
+    yield
+    ansible._refused_at.clear()
+
+
+@pytest.fixture(autouse=True)
 def _job_logs_clean():
     """Запросы логов упавших Job живут в памяти планировщика: тесту - с чистого листа."""
     from app import job_logs

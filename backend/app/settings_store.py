@@ -362,6 +362,15 @@ def _ansible_data(raw: str | None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def ansible_enroll_groups(data: dict) -> list[str] | None:
+    """Группы серверов, куда токен ansible с правом enroll заводит серверы: [] - в любую (так и
+    у токенов, выпущенных до этого ограничения). None - запись испорчена: не заводить никуда."""
+    groups = data.get("enroll_groups", [])
+    if isinstance(groups, list) and all(isinstance(g, str) for g in groups):
+        return groups
+    return None
+
+
 async def set_ansible_access(session: AsyncSession, data: dict | None) -> None:
     await _set_raw(session, ANSIBLE_KEY, json.dumps(data) if data else "")
 

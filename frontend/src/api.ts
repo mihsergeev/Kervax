@@ -1529,8 +1529,17 @@ export function alertHistory(p: AlertHistoryQuery, signal?: AbortSignal): Promis
   return api<AlertHistory>(`/api/alert-history?${qs}`, { signal })
 }
 
-// enroll - токен может и заводить серверы (POST /api/ansible/servers), а не только читать список
-export type AnsibleAccess = { enabled: boolean; enroll?: boolean; created_at: string | null; used_at: string | null }
+// enroll - токен может и заводить серверы (POST /api/ansible/servers), а не только читать список;
+// enroll_groups - только в эти группы серверов, пусто - в любую; enroll_broken - список групп в записи
+// токена испорчен, заводить серверы токен не может
+export type AnsibleAccess = {
+  enabled: boolean
+  enroll?: boolean
+  enroll_groups?: string[]
+  enroll_broken?: boolean
+  created_at: string | null
+  used_at: string | null
+}
 
 export function getAnsibleAccess(): Promise<AnsibleAccess> {
   return api<AnsibleAccess>('/api/settings/ansible')
@@ -1559,8 +1568,11 @@ export function getAnsibleNodes(): Promise<{ nodes: AnsibleNode[] }> {
   return api('/api/settings/ansible/nodes')
 }
 
-export function issueAnsibleToken(enroll: boolean): Promise<{ token: string; created_at: string; enroll: boolean }> {
-  return api('/api/settings/ansible', { method: 'POST', body: JSON.stringify({ enroll }) })
+export function issueAnsibleToken(
+  enroll: boolean,
+  enrollGroups: string[] = [],
+): Promise<{ token: string; created_at: string; enroll: boolean; enroll_groups: string[] }> {
+  return api('/api/settings/ansible', { method: 'POST', body: JSON.stringify({ enroll, enroll_groups: enroll ? enrollGroups : [] }) })
 }
 
 export function revokeAnsibleToken(): Promise<void> {

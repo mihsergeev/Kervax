@@ -93,3 +93,69 @@ async def test_revoke_waits_for_an_enroll_that_already_holds_the_token(client, a
     assert (await client.post("/api/ansible/servers", json={"name": "vm-16.example.test"},
                               headers=_bearer(token))).status_code == 401
     assert [s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json()] == ["vm-15.example.test"]
+
+
+async def test_refusal_by_group_does_not_wait_for_the_locked_token(client, auth_headers, monkeypatch):
+    """Отказ по группе приходит до отметки токена и строку токена не запирает: пока другая задача
+    держит ее запертой (токен отмечен, имя проверяется), запрос в чужую группу сразу получает 403.
+    Проверка группы после отметки ждала бы коммита той задачи."""
+    from app.api import ansible
+
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    token = await _issue(client, auth_headers, enroll=True, enroll_groups=["lab"])
+    original = ansible._name_free
+
+    async def paused(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(ansible, "_name_free", paused)
+    holder = asyncio.create_task(client.post("/api/ansible/servers", headers=_bearer(token),
+                                             json={"name": "vm-g20.example.test", "group_name": "lab"}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        refused = await asyncio.wait_for(
+            client.post("/api/ansible/servers", headers=_bearer(token),
+                        json={"name": "vm-g21.example.test", "group_name": "prod"}), timeout=3)
+        assert refused.status_code == 403, refused.text
+        assert not holder.done()
+    finally:
+        resume.set()
+        held = await asyncio.wait_for(holder, timeout=10)
+    assert held.status_code == 201, held.text
+    assert [s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json()] == ["vm-g20.example.test"]
+
+
+async def test_parallel_enroll_into_allowed_and_other_groups(client, auth_headers, monkeypatch):
+    """Параллельные задачи в разрешенную и чужую группы: разрешенные заводят свои серверы, отказ
+    по группе до отметки токена (отметок ровно столько, сколько разрешенных), журнал отказов не
+    засыпается одинаковыми строками, отзыв потом проходит."""
+    from app.api import ansible
+
+    r = await client.post("/api/settings/ansible", headers=auth_headers, json={"enroll": True, "enroll_groups": ["lab"]})
+    assert r.status_code == 200, r.text
+    token = r.json()["token"]
+    original = ansible.settings_store.mark_ansible_used
+    marks = []
+
+    async def counted(*args, **kwargs):
+        marks.append(1)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(ansible.settings_store, "mark_ansible_used", counted)
+    bodies = [{"name": f"vm-g{n}.example.test", "group_name": "lab" if n % 2 == 0 else "prod"} for n in range(6)]
+    responses = await asyncio.gather(*[client.post("/api/ansible/servers", json=b, headers=_bearer(token))
+                                       for b in bodies])
+    assert [r.status_code for r in responses] == [201, 403] * 3
+    servers = (await client.get("/api/servers", headers=auth_headers)).json()
+    assert sorted(s["name"] for s in servers) == ["vm-g0.example.test", "vm-g2.example.test", "vm-g4.example.test"]
+    assert {s["group_name"] for s in servers} == {"lab"}
+    assert len(marks) == 3
+    refused, = await _audit(client, "ansible_enroll_refused")  # три отказа с одного адреса в "prod"
+    assert refused.username == "ansible-token" and 'group="prod"' in refused.detail
+    revoked = await asyncio.wait_for(client.delete("/api/settings/ansible", headers=auth_headers), timeout=10)
+    assert revoked.status_code == 204
+    assert (await client.post("/api/ansible/servers", json=bodies[0] | {"name": "vm-g9.example.test"},
+                              headers=_bearer(token))).status_code == 401

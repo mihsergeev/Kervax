@@ -6330,16 +6330,30 @@ const EN: Record<string, string> = {
     'Token issued',
   'Права':
     'Permissions',
-  'список нод и заведение серверов':
-    'node list and adding servers',
+  'список нод и заведение серверов в любую группу':
+    'node list and adding servers to any group',
+  'список нод и заведение серверов только в группы: {g}':
+    'node list and adding servers only to the groups: {g}',
+  'Группы, куда токен заводит серверы':
+    'Groups the token adds servers to',
+  'список нод; заводить серверы не может: запись токена повреждена, перевыпустите токен':
+    'node list; cannot add servers: the token record is damaged, issue a new token',
+  'Выпустить новый токен? Старый сразу перестанет работать. Группы не отмечены: новый токен будет заводить серверы в любую группу, ограничение текущего токена снимется.':
+    'Issue a new token? The old one stops working right away. No groups are selected: the new token will add servers to any group, and the group limit of the current token goes away.',
+  'Не удалось загрузить группы серверов: {e}':
+    'Could not load the server groups: {e}',
+  'не отмечено — в любую группу':
+    'none selected: any group',
+  'Сервер без группы и в другую группу, в том числе новую, такой токен не заведет: панель ответит 403.':
+    'Such a token will not add a server without a group or to another group, a new one included: the panel answers 403.',
   'только список нод':
     'node list only',
   'Новый токен может заводить серверы':
     'The new token can add servers',
   'Токен может заводить серверы':
     'The token can add servers',
-  'Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Такой токен заводит серверы в любую группу и открывает фаервол панели адресу агента из запроса. Без галки токен только читает список нод.':
-    'The VM creation playbook adds the server to the panel itself (POST /api/ansible/servers) and installs the agent on it right away. Such a token adds servers to any group and opens the panel firewall to the agent address from the request. Without this box the token only reads the node list.',
+  'Плейбук создания ВМ сам заводит сервер в панели (POST /api/ansible/servers) и сразу ставит на нее агент. Такой токен заводит серверы в отмеченные ниже группы, а если не отмечено ни одной - в любую, и открывает фаервол панели адресу агента из запроса. Без галки токен только читает список нод.':
+    'The VM creation playbook adds the server to the panel itself (POST /api/ansible/servers) and installs the agent on it right away. Such a token adds servers to the groups selected below, or to any group if none is selected, and opens the panel firewall to the agent address from the request. Without this box the token only reads the node list.',
   'Выпустить новый токен? Старый сразу перестанет работать. Галка "может заводить серверы" не стоит: у нового токена этого права не будет.':
     'Issue a new token? The old one stops working right away. The "can add servers" box is not ticked: the new token will not have this right.',
   'Токен открывает список нод и заводит серверы: с ним можно добавить в панель сервер и получить токен его агента. Храните его как секрет плейбука. Если плейбук запускали позже, чем здесь написано, у этой панели в kervax_panels.yml старый токен или неверный адрес.':
@@ -6565,6 +6579,8 @@ const EN: Record<string, string> = {
     'turned off 2FA',
   'выпустил токен ansible':
     'issued the ansible token',
+  'токен ansible: отказ завести сервер в группу вне разрешенных':
+    'ansible token: refused to add a server to a group outside the allowed ones',
   'добавил локацию':
     'added a location',
   'добавил монитор':
