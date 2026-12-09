@@ -356,27 +356,81 @@ _CRON_DAYS = re.compile(r"(\d+(?:\.\d+)?) дн(?!\w)")
 
 _WEB_LABEL = re.compile(r"([^()]*) \((.+)\)")
 _WEB_MORE = re.compile(r" \+\d+$")
+# подпись лога пода (helper: "<ns>/<под>"): namespace по правилам Kubernetes, без пути к файлу
+_WEB_POD = re.compile(r"([a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)/([^/\s]+)")
 
 
-def _web_log(raw: str, hosts) -> str:
+# имя хоста из маршрута: в отчет попадает что угодно, в алерт - только похожее на домен
+_HOST = re.compile(r"(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I)
+# контроллер маршрутизации кластера (istio-ingressgateway, rke2-ingress-nginx-controller, envoy-…):
+# хосты маршрутов его namespace - не его сайты. Лишнее совпадение безвредно: теряется только подбор
+_ROUTER = re.compile(r"(?:^|-)(?:ingress\w*|gateway|envoy|traefik|haproxy|contour|kong|istio|apisix|ambassador"
+                     r"|router)(?:-|$)")
+
+
+def _doms(names: list[str], total: int = 0) -> str:
+    """Не больше двух доменов и "+N": сколько еще не показано (total - всего, если известно больше)."""
+    shown = names[:2]
+    more = max(total, len(names)) - len(shown)
+    return ", ".join(shown) + (f" +{more}" if more > 0 else "")
+
+
+def _route_entry(v) -> tuple[list[str], int] | None:
+    """{"h": [первые хосты], "n": всего} из kube.route_hosts -> (хосты, всего); мусор - None"""
+    hs = v.get("h") if isinstance(v, dict) else None
+    if not isinstance(hs, list):
+        return None
+    names = [h for h in hs if isinstance(h, str) and len(h) <= 253 and _HOST.fullmatch(h)]
+    if not names:
+        return None
+    n = v.get("n")
+    return names, (min(n, 9999) if isinstance(n, int) and not isinstance(n, bool) and n >= len(names)
+                   else len(names))
+
+
+def _route_hosts(routes, ns: str, name: str) -> tuple[list[str], int] | None:
+    """Домены маршрутов кластера к поду (kube.route_hosts, агент 2.79): хосты Ingress и HTTPRoute,
+    ведущих на сервис с именем ворклоада (имя сервиса обычно совпадает с деплойментом). Иначе
+    хосты namespace, но только когда это однозначно: в нем ровно один сервис с маршрутами. При
+    двух сервисах, сервисе "frontend-svc" у пода "frontend", маршруте без hostnames или
+    catch-all Ingress соседний сервис назвал бы чужие сайты. Контроллеру маршрутизации хосты
+    namespace не приписываем: рядом с ним маршрут дашборда, а не его сайты. Старый агент поля
+    не шлет - None."""
+    if not isinstance(routes, dict):
+        return None
+    key = f"{ns}/{name}"
+    if key in routes or _ROUTER.search(name):
+        # свой ключ без хостов (HTTPRoute без hostnames, catch-all Ingress): сайты неизвестны
+        return _route_entry(routes.get(key))
+    mine = [k for k in routes if isinstance(k, str) and k.startswith(ns + "/")]
+    return _route_entry(routes[mine[0]]) if len(mine) == 1 else None
+
+
+def _web_log(raw: str, hosts, routes=None) -> str:
     """Лог в строке алерта 5xx: "web (ads.example.test)". По одному "web" непонятно, какой сайт
     падает. Сначала домены из разбивки ошибок по $host (helper 0.21) - сайты, где именно 5xx,
     самый частый первым. Иначе домены из подписи лога, кроме подписи пода с несколькими сайтами:
     у ingress-контроллера там все хосты его Ingress, а не упавшие (collector._where_label).
-    Не больше двух доменов и "+N", как в подписи."""
+    У пода без своих доменов - хосты маршрутов к его сервису или единственного сервиса его
+    namespace (routes - kube.route_hosts отчета). Не больше двух доменов и "+N", как в подписи.
+    Доменов нет - под называем с namespace ("shop-prod/web"): одно "web" в кластере ни о чем не говорит."""
     top = [str(h) for h, n in sorted((hosts if isinstance(hosts, dict) else {}).items(),
                                      key=lambda kv: -kv[1]) if n and n > 0]
-    doms = ", ".join(top[:2]) + (f" +{len(top) - 2}" if len(top) > 2 else "")
     m = _WEB_LABEL.fullmatch(raw)
     head = m.group(1) if m else raw
+    pod = _WEB_POD.fullmatch(head)
+    ns = pod.group(1) if pod else ""
     head = podnames.workload(head.rsplit("/", 1)[-1] if "/" in head else head)
     if top:
         if not m and (raw in top or ", " in raw or _WEB_MORE.search(raw)):
-            return doms  # подпись - сами домены общего лога: называем те, что падают
-        return f"{head} ({doms})"
-    if m and not ("/" in m.group(1) and ("," in m.group(2) or " +" in m.group(2))):
+            return _doms(top)  # подпись - сами домены общего лога: называем те, что падают
+        return f"{head} ({_doms(top)})"
+    many = bool(m and "/" in m.group(1) and ("," in m.group(2) or " +" in m.group(2)))
+    if m and not many:
         return f"{head} ({m.group(2)})"
-    return head
+    if ns and not many and (routed := _route_hosts(routes, ns, head)):
+        return f"{head} ({_doms(*routed)})"
+    return f"{ns}/{head}" if ns else head
 
 
 def _kube_cron(ctx: dict) -> tuple[str, list[str]]:
@@ -522,7 +576,8 @@ def _short(key: str, ctx: dict, s, level: int):
             by_log = w.get("hosts_by_log")
             hosts = by_log.get(logs[0][0]) if isinstance(by_log, dict) else (
                 w.get("hosts") if len(logs) == 1 else None)
-            label = _web_log(str(logs[0][0]), hosts)
+            kube = rep.get("kube") if isinstance(rep, dict) else None
+            label = _web_log(str(logs[0][0]), hosts, kube.get("route_hosts") if isinstance(kube, dict) else None)
             facts.append(label + (f": {codes[0][0]}" if codes else "") + (f", бэкенд {why}" if why else ""))
         elif codes:
             facts.append(f"код {codes[0][0]}")
