@@ -53,6 +53,8 @@ async def test_heartbeat_loop_writes_immediately(tmp_path, monkeypatch):
 
 
 async def test_heartbeat_probe_channel(monkeypatch):
+    import httpx
+
     from app import heartbeat
 
     # каналов нет → проверять нечего → ок
@@ -79,14 +81,14 @@ async def test_heartbeat_probe_channel(monkeypatch):
         async def get(self, url):
             return Resp()
 
-    monkeypatch.setattr("app.heartbeat.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
     assert await heartbeat.probe_alert_channel(cfg) is True
 
     class FailClient(FakeClient):
         async def get(self, url):
             raise RuntimeError("api.telegram.org заблокирован")
 
-    monkeypatch.setattr("app.heartbeat.httpx.AsyncClient", FailClient)
+    monkeypatch.setattr(httpx, "AsyncClient", FailClient)
     assert await heartbeat.probe_alert_channel(cfg) is False
 
 
@@ -112,3 +114,30 @@ async def test_heartbeat_drops_unsafe_channel_values(tmp_path):
     lines = (data / "heartbeat").read_text().splitlines()
     assert {"tg_chat=-1001234567890", "tg_api=http://192.0.2.10:8081",
             "webhook=https://hook.example.test/kervax"} <= set(lines)
+
+
+async def test_heartbeat_drops_channel_addresses_closed_for_the_panel(tmp_path, monkeypatch):
+    """Вебхук и API Telegram из env панели в API не проверялись, а сторож шлет туда curl'ом от root:
+    адрес, который ведет на метаданные облака или link-local, в пульс не попадает (net_guard)."""
+    from app import heartbeat, net_guard
+    from app.config import Settings
+
+    async def resolve(host, timeout):
+        return {"meta.example.test": ["169.254.169.254"], "hook.example.test": ["192.0.2.10"]}.get(host, [])
+
+    monkeypatch.setattr(net_guard, "_resolve", resolve)
+    data = tmp_path / "data"
+    settings = Settings(data_dir=str(data), panel_url="https://kervax.example.test")
+    for api, hook in [("http://169.254.169.254", "http://[fd00:ec2::254]/hook"),
+                      ("http://metadata.google.internal", "https://meta.example.test/hook")]:
+        cfg = {"telegram_token": "123456:TEST-token", "telegram_chat": "-1001234567890",
+               "telegram_api": api, "webhook": hook}
+        await heartbeat.write_heartbeat(None, settings, cfg, True)
+        lines = (data / "heartbeat").read_text().splitlines()
+        assert {"tg_api=", "webhook=", "tg_token=123456:TEST-token"} <= set(lines)
+
+    cfg = {"telegram_token": "123456:TEST-token", "telegram_chat": "-1001234567890",
+           "telegram_api": "http://tg-bot-api:8081", "webhook": "https://hook.example.test/kervax"}
+    await heartbeat.write_heartbeat(None, settings, cfg, True)
+    lines = (data / "heartbeat").read_text().splitlines()
+    assert {"tg_api=http://tg-bot-api:8081", "webhook=https://hook.example.test/kervax"} <= set(lines)

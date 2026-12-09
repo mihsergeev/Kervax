@@ -511,7 +511,7 @@ async def test_telegram_confirm_hides_shared_bot_token(client, auth_headers, mon
 
     async_client = httpx.AsyncClient
     transport = httpx.MockTransport(upstream_error)
-    monkeypatch.setattr("app.api.auth.httpx.AsyncClient", lambda **kwargs: async_client(transport=transport, **kwargs))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(**{**kwargs, "transport": transport}))
     response = await client.post("/api/auth/telegram/confirm", headers=auth_headers)
     assert response.status_code == 502
     assert response.json()["detail"] == "Не удалось опросить бота"

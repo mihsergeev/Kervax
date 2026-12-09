@@ -80,6 +80,15 @@ def _proxy_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _alert_addresses_fresh(monkeypatch):
+    """Адрес Bot API или вебхука, с которым последний раз вышло (alerts._GOOD_ADDRESS), идет
+    первым: тесты не наследуют этот порядок друг у друга."""
+    from app import alerts
+
+    monkeypatch.setattr(alerts, "_GOOD_ADDRESS", {})
+
+
+@pytest.fixture(autouse=True)
 def _servers_added_long_ago(monkeypatch):
     """Без тишины для только что добавленного сервера: в тестах сервер всегда создан "сейчас",
     и любой тест на алерт проверял бы пустоту. Саму тишину проверяет свой тест."""

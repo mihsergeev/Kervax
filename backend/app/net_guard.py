@@ -13,13 +13,19 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
+import os
+import re
 import socket
-from collections.abc import Iterable
+from collections.abc import Iterable, MutableMapping
 from urllib.parse import urlsplit
 
 import httpx
-# приватные имена httpx (env_proxied): пропали при обновлении - падает импорт, старт и CI, а не отправка
-from httpx._utils import URLPattern, get_environment_proxies
+# приватные имена httpx (env_proxied, fix_no_proxy_env): пропали при обновлении - падает импорт,
+# старт и CI, а не отправка
+from httpx._utils import URLPattern, get_environment_proxies, is_ipv4_hostname, is_ipv6_hostname
+
+log = logging.getLogger("kervax.net_guard")
 
 FORBIDDEN = "forbidden"
 INTERNAL = "internal"
@@ -180,6 +186,62 @@ async def host_class(host: str, timeout: float = 3.0) -> str:
     return cls
 
 
+# IPv6 в квадратных скобках, как в URL, с портом или без, с зоной link-local:
+# [2001:db8::1], [2001:db8::1]:8080, [fe80::1%eth0]
+_BRACKETED = re.compile(r"\[([0-9A-Fa-f:.]+(?:%[\w.~-]+)?(?:/[0-9]{1,3})?)\](?::([0-9]{1,5}))?")
+_NO_PROXY_WARNED: set[tuple[str, str]] = set()
+
+
+def _no_proxy_key(entry: str) -> str:
+    """Ключ маршрута, который httpx (0.28: _utils.get_environment_proxies) делает из записи NO_PROXY."""
+    if "://" in entry:
+        return entry
+    if is_ipv4_hostname(entry) or entry.lower() == "localhost":
+        return f"all://{entry}"
+    if is_ipv6_hostname(entry):
+        return f"all://[{entry}]"
+    return f"all://*{entry}"
+
+
+def _no_proxy_entry(entry: str) -> str:
+    """Запись NO_PROXY в виде, который разберет httpx, пусто - запись выбросить.
+    [2001:db8::1] httpx превращает в all://*[2001:db8::1] и падает на этом в конструкторе
+    любого клиента с trust_env (InvalidURL: порт "db8::1]"): без скобок адрес он понимает сам,
+    а с портом - со схемой all://, так же, как запись "https://host" в NO_PROXY. Подсеть IPv6
+    (2001:db8::/32) httpx не разбирает ни в каком виде - такая запись выбрасывается."""
+    m = _BRACKETED.fullmatch(entry)
+    if m and is_ipv6_hostname(m.group(1)):
+        entry = f"all://[{m.group(1)}]:{m.group(2)}" if m.group(2) else m.group(1)
+    try:
+        URLPattern(_no_proxy_key(entry))
+    except Exception:  # noqa: BLE001 - httpx.InvalidURL, IDNA и то, что добавит новая версия
+        return ""
+    return entry
+
+
+def fix_no_proxy_env(environ: MutableMapping[str, str] | None = None) -> None:
+    """Привести NO_PROXY к виду, на котором не падает httpx: одна кривая запись роняла конструктор
+    каждого httpx-клиента, читающего окружение (а с ним - отправку алертов целиком). IPv6 в скобках
+    переписывается, неразборная запись выбрасывается; о каждой - одно предупреждение в лог.
+    Вызывается при старте панели и планировщика и перед каждым решением env_proxied."""
+    env = os.environ if environ is None else environ
+    for name in [n for n in env if n.lower() == "no_proxy"]:
+        raw = env[name]
+        parts = [p.strip() for p in raw.split(",")]
+        fixed = [p if not p or p == "*" else _no_proxy_entry(p) for p in parts]
+        if fixed == parts:
+            continue
+        for before, after in zip(parts, fixed):
+            if before != after and (name, before) not in _NO_PROXY_WARNED:
+                _NO_PROXY_WARNED.add((name, before))
+                if after:
+                    log.warning("%s: запись %r понимается как %r (httpx не разбирает IPv6 в скобках)",
+                                name, before, after)
+                else:
+                    log.warning("%s: запись %r не разбирается httpx и пропущена", name, before)
+        env[name] = ",".join(p for p in fixed if p)
+
+
 def env_proxied(url: str) -> bool:
     """Пойдет ли запрос обычного httpx-клиента (trust_env) на url через прокси из окружения.
     Решение то же, что у httpx (0.28: Client._get_proxy_map и _transport_for_url, NO_PROXY по
@@ -190,6 +252,7 @@ def env_proxied(url: str) -> bool:
         target = httpx.URL(url)
     except httpx.InvalidURL:
         return False
+    fix_no_proxy_env()
     mounts = sorted(((URLPattern(k), v) for k, v in get_environment_proxies().items()), key=lambda m: m[0])
     for pattern, proxy in mounts:
         if pattern.matches(target):
@@ -236,18 +299,31 @@ def credential_origin_hook(custom_headers: Iterable[str]):
     return hook
 
 
+def _interleave(addresses: list[str]) -> list[str]:
+    """Адреса семейства первого ответа и второго через одно (RFC 8305, 4): при мертвом IPv6
+    второй попыткой идет IPv4, а не следующий IPv6."""
+    first = ":" in addresses[0]
+    same = [a for a in addresses if (":" in a) == first]
+    other = [a for a in addresses if (":" in a) != first]
+    out = []
+    for i in range(max(len(same), len(other))):
+        out += same[i:i + 1] + other[i:i + 1]
+    return out
+
+
 class MonitorTransport(httpx.AsyncBaseTransport):
     """Connect to the classified address while leaving redirects and auth to HTTPX."""
 
     def __init__(
         self, verify: bool, allow_internal: bool, timeout: float,
         address: str | None = None, dns_timeout: float | None = None,
-        failover_on_timeout: bool = False,
+        failover_on_timeout: bool = False, keepalive: bool = False,
+        address_connect: float | None = None, preferred: dict | None = None,
     ):
         # The pool sees numeric origins. Don't reuse TLS connections for another hostname.
-        self.transport = httpx.AsyncHTTPTransport(
-            verify=verify, limits=httpx.Limits(max_keepalive_connections=0),
-        )
+        # keepalive only for a transport that serves one hostname (alerts._Link: one per origin)
+        limits = {} if keepalive else {"limits": httpx.Limits(max_keepalive_connections=0)}
+        self.transport = httpx.AsyncHTTPTransport(verify=verify, **limits)
         self.allow_internal = allow_internal
         self.timeout = timeout
         self.first: str | None = None
@@ -257,6 +333,13 @@ class MonitorTransport(httpx.AsyncBaseTransport):
         # Только для вебхука: монитор после таймаута на адресе показывает сломанный адрес, а не
         # уходит на соседний (все адреса проверяет check_all_ips)
         self.failover_on_timeout = failover_on_timeout
+        # Только для алертов (alerts._Link, вместе с failover_on_timeout): вместо happy eyeballs
+        # обычного клиента адреса идут по очереди, семейства через одно (RFC 8305), каждому, кроме
+        # последнего, не больше address_connect, а адрес, с которым последний раз вышло, - первым
+        # (preferred: общий словарь (хост, порт) -> адрес). Порядок берется только из ответа DNS
+        # этого же запроса, так что закрепление не слабеет.
+        self.address_connect = address_connect
+        self.preferred = preferred
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
@@ -292,20 +375,33 @@ class MonitorTransport(httpx.AsyncBaseTransport):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 2 * connect if self.failover_on_timeout and connect is not None else None
         last_error: Exception | None = None
-        for address in addresses:
+        where = (host, request.url.port)
+        if self.address_connect is not None:
+            addresses = _interleave(addresses)
+            good = (self.preferred or {}).get(where)
+            if good in addresses:
+                addresses = [good, *(a for a in addresses if a != good)]
+        for i, address in enumerate(addresses):
             if deadline is not None:
                 left = deadline - loop.time()
                 if left <= 0 and last_error is not None:
                     break
-                extensions["timeout"] = {**timeouts, "connect": max(min(connect, left), 0.1)}
+                limit = min(connect, left)
+                if self.address_connect is not None and i < len(addresses) - 1:
+                    limit = min(limit, self.address_connect)
+                extensions["timeout"] = {**timeouts, "connect": max(limit, 0.1)}
             pinned = httpx.Request(
                 request.method, request.url.copy_with(host=address), headers=request.headers,
                 stream=request.stream, extensions=extensions,
             )
             try:
-                return await self.transport.handle_async_request(pinned)
+                response = await self.transport.handle_async_request(pinned)
             except retry as exc:
                 last_error = exc
+                continue
+            if self.preferred is not None:
+                self.preferred[where] = address
+            return response
         raise last_error
 
     async def aclose(self) -> None:

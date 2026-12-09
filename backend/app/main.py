@@ -39,7 +39,7 @@ from app.bootstrap import ensure_admin, ensure_default_location
 from app.collector import STOP_BUDGET, collector_loop, pause_watch
 from app.config import get_settings
 from app.db import create_engine_and_factory
-from app import client_ip, impersonate
+from app import client_ip, impersonate, net_guard
 from app.gzip_request import GzipRequestMiddleware
 from app.panel_errors import PanelErrorMiddleware
 from app.request_watch import RequestWatchMiddleware
@@ -73,6 +73,8 @@ def create_app() -> FastAPI:
     # В URL (/bot<token>/sendMessage) — иначе валидный секрет оседает в логах, куда
     # смотрит любой, у кого есть `docker logs`. Оставляем только warning+.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # IPv6 в скобках в NO_PROXY ронял бы каждый httpx-клиент с trust_env (алерты, бот, фиды)
+    net_guard.fix_no_proxy_env()
     settings = get_settings()
     engine, session_factory = create_engine_and_factory(settings.db_url)
 

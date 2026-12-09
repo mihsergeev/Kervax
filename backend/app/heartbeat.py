@@ -13,11 +13,11 @@ import os
 import re
 import tempfile
 import time
+from urllib.parse import urlsplit
 
-import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import alerts, panel_errors, settings_store
+from app import alerts, net_guard, panel_errors, settings_store
 from app.config import Settings
 
 log = logging.getLogger("kervax.heartbeat")
@@ -119,16 +119,16 @@ async def probe_alert_channel(cfg: dict) -> bool:
     token, chat = cfg.get("telegram_token"), cfg.get("telegram_chat")
     if not (token and chat):
         return True  # только вебхук — активно не проверяем
-    base = (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")
+    base = alerts.tg_base(cfg.get("telegram_api"))
     for attempt in range(2):  # 1 ретрайт, чтобы сгладить одиночный сетевой блип
         try:
-            async with httpx.AsyncClient(timeout=10) as http:
-                r = await http.get(f"{base}/bot{token}/getMe")
-                if r.status_code == 200 and r.json().get("ok") is True:
-                    return True
-                # 200-но-не-ok / 401 = невалидный токен → ретрай не поможет
-                if r.status_code in (401, 404):
-                    return False
+            # путь алертов: адрес API проверяется и закрепляется на каждом запросе
+            r = await alerts.tg_request(f"{base}/bot{token}/getMe", method="GET", timeout=10)
+            if r.status_code == 200 and r.json().get("ok") is True:
+                return True
+            # 200-но-не-ok / 401 = невалидный токен → ретрай не поможет
+            if r.status_code in (401, 404):
+                return False
         except Exception:  # noqa: BLE001 — таймаут/сеть: попробуем ещё раз
             pass
         if attempt == 0:
@@ -150,6 +150,21 @@ def _hb_value(value: object, url: bool = False) -> str:
     return value
 
 
+async def _hb_url(value: object) -> str:
+    """Адрес канала для сторожа. Вебхук и API Telegram из env панели в API не проверялись, а сторож
+    шлет туда curl'ом от root: адрес, который ведет на метаданные облака или link-local (как в
+    net_guard для отправки из панели), пишем пустым. Закрепить адрес за сторожа нельзя - он резолвит
+    имя сам, когда панель уже не отвечает."""
+    value = _hb_value(value, url=True)
+    try:
+        host = urlsplit(value).hostname or ""
+    except ValueError:
+        return ""
+    if host and await net_guard.host_class(host, 2.0) == net_guard.FORBIDDEN:
+        return ""
+    return value
+
+
 async def write_heartbeat(
     session_factory: async_sessionmaker[AsyncSession], settings: Settings,
     cfg: dict, alerts_ok: bool,
@@ -162,8 +177,8 @@ async def write_heartbeat(
             f"alerts_ok={1 if alerts_ok else 0}",
             f"tg_token={_hb_value(cfg.get('telegram_token'))}",
             f"tg_chat={_hb_value(cfg.get('telegram_chat'))}",
-            f"tg_api={_hb_value(cfg.get('telegram_api'), url=True)}",
-            f"webhook={_hb_value(cfg.get('webhook'), url=True)}",
+            f"tg_api={await _hb_url(cfg.get('telegram_api'))}",
+            f"webhook={await _hb_url(cfg.get('webhook'))}",
             f"version={settings.version}",
             f"panel={settings.panel_url}",  # чтобы watchdog назвал КОНКРЕТНУЮ панель
             # начало последнего тика (0 - планировщик выключен или еще не начал) и когда он повис

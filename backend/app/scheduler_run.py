@@ -13,6 +13,7 @@ import asyncio
 import logging
 import signal
 
+from app import net_guard
 from app.bootstrap import ensure_admin, ensure_default_location
 from app.collector import collector_loop
 from app.config import get_settings
@@ -29,6 +30,8 @@ log = logging.getLogger("kervax.scheduler")
 
 
 async def main() -> None:
+    # IPv6 в скобках в NO_PROXY ронял бы каждый httpx-клиент с trust_env (алерты, бот, фиды)
+    net_guard.fix_no_proxy_env()
     settings = get_settings()
     engine, factory = create_engine_and_factory(settings.db_url)
     # bootstrap идемпотентен (race-safe) — безопасно рядом с веб-воркерами

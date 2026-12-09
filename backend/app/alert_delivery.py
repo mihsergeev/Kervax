@@ -715,7 +715,7 @@ async def _edit_group(factory, configuration, allowed, message, aid=None):
                 row.text, row.ref = str(message), message.ref[:255]
                 text = tg_buttons.row_text(row, configuration.get("tz") or "UTC")
                 markup = tg_buttons.row_keyboard(row)
-    base = (configuration.get("telegram_api") or "https://api.telegram.org").rstrip("/")
+    base = alerts.tg_base(configuration.get("telegram_api"))
     async with alerts._link() as link:
         for receipt in receipts:
             payload = {
@@ -724,8 +724,8 @@ async def _edit_group(factory, configuration, allowed, message, aid=None):
                     "disable_web_page_preview": True}
             if markup is not None:
                 payload["reply_markup"] = markup
-            response = await (await link.client()).post(
-                f"{base}/bot{configuration['telegram_token']}/editMessageText", json=payload)
+            response = await alerts.tg_request(
+                f"{base}/bot{configuration['telegram_token']}/editMessageText", json=payload, link=link)
             code = alerts._status(response)
             unchanged = code == 400 and "message is not modified" in alerts._tg_why(response).lower()
             if code >= 400 and not unchanged:

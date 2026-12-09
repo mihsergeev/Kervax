@@ -60,8 +60,8 @@ def test_env_proxied_matches_httpx(monkeypatch, env):
 async def _hook_client(url: str):
     link = alerts._Link()
     try:
-        http = await link.hook_client(url)
-        return link.hook_proxied, isinstance(http._transport, net_guard.MonitorTransport)
+        http = await link.client(url)
+        return net_guard.env_proxied(url), isinstance(http._transport, net_guard.MonitorTransport)
     finally:
         await link.close()
 

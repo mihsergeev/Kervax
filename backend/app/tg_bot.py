@@ -17,7 +17,6 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from sqlalchemy import delete, select
 
 from app import alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
@@ -71,12 +70,12 @@ def _tok_hash(token: str) -> str:
 
 
 def _base(cfg: dict) -> str:
-    return (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")
+    return alerts.tg_base(cfg.get("telegram_api"))
 
 
 async def _call(cfg: dict, method: str, payload: dict, timeout: float = 15) -> dict:
-    async with httpx.AsyncClient(timeout=timeout) as http:
-        r = await http.post(f"{_base(cfg)}/bot{cfg['telegram_token']}/{method}", json=payload)
+    # путь алертов: адрес API проверяется и закрепляется на каждом запросе
+    r = await alerts.tg_request(f"{_base(cfg)}/bot{cfg['telegram_token']}/{method}", json=payload, timeout=timeout)
     try:
         return r.json()
     except ValueError:
