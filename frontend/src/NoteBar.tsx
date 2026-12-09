@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useI18n } from './i18n'
 import { useEscapeHold } from './useEscape'
-import { NO_NOTE_DRAFT, noteUnsaved, openNoteDraft, type NoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, noteUnsaved, openNoteDraft, overwriteNoteDraft, type NoteDraft } from './noteDraft'
 
 // Заметка в карточке сервера или монитора: что известно и кто в курсе ("диск под замену,
 // тикет у хостера"). Ее же видно в списке, в "Что сломано" и строкой в алертах.
@@ -44,15 +44,47 @@ export function NoteBar({
     try {
       await onSave(value.trim())
     } catch (e) {
-      setErr(String((e as Error).message || e))
+      // заметку изменили в другом месте: это не ошибка под полем, а выбор ниже (draft.conflict)
+      if (!(e instanceof NoteChanged)) setErr(String((e as Error).message || e))
     } finally {
       setBusy(false)
     }
   }
 
+  // после 409: взять ту заметку (правка закрывается, карточка показывает ее) или перезаписать своим
+  // текстом - повтор с временем той заметки
+  const conflict = draft.conflict
+  const overwrite = () => {
+    const next = overwriteNoteDraft(draft)
+    onDraft(next)
+    void save(next.text)
+  }
+
   if (draft.editing)
     return (
       <div className="note-bar note-bar-edit">
+        {conflict && (
+          <div className="note-bar-conflict" role="alert">
+            <div>
+              <b>{t('Заметку за это время изменили в другом месте')}</b>
+              {(conflict.note_by || conflict.note_at) && (
+                <span className="muted small">
+                  {' '}
+                  ({[conflict.note_by, conflict.note_at ? new Date(conflict.note_at).toLocaleString() : ''].filter(Boolean).join(', ')})
+                </span>
+              )}
+            </div>
+            <div className="note-bar-text">{(conflict.note || '').trim() || <span className="muted">{t('заметку убрали')}</span>}</div>
+            <div className="note-bar-actions">
+              <button disabled={locked} onClick={stop}>
+                {(conflict.note || '').trim() ? t('Оставить эту заметку') : t('Оставить без заметки')}
+              </button>
+              <button className="ghost" disabled={locked} onClick={overwrite}>
+                {t('Перезаписать своим текстом')}
+              </button>
+            </div>
+          </div>
+        )}
         <textarea
           rows={3}
           maxLength={2000}
@@ -63,13 +95,15 @@ export function NoteBar({
           onChange={(e) => onDraft({ ...draft, text: e.target.value })}
         />
         <div className="note-bar-actions">
-          <button disabled={locked} onClick={() => save(draft.text)}>
-            {t('Сохранить')}
-          </button>
+          {!conflict && (
+            <button disabled={locked} onClick={() => save(draft.text)}>
+              {t('Сохранить')}
+            </button>
+          )}
           <button className="ghost" disabled={locked} onClick={stop}>
             {t('Отмена')}
           </button>
-          {text && (
+          {text && !conflict && (
             <button className="ghost" disabled={locked} onClick={() => save('')}>
               {t('Убрать заметку')}
             </button>
@@ -85,7 +119,7 @@ export function NoteBar({
     return (
       <button
         className="ghost small note-add"
-        onClick={() => onDraft(openNoteDraft(''))}
+        onClick={() => onDraft(openNoteDraft('', at))}
       >
         📝 {t('добавить заметку')}
       </button>
@@ -107,7 +141,7 @@ export function NoteBar({
         <button
           className="ghost icon-btn"
           title={t('Изменить заметку')} aria-label={t('Изменить заметку')}
-          onClick={() => onDraft(openNoteDraft(text))}
+          onClick={() => onDraft(openNoteDraft(text, at))}
         >
           ✎
         </button>

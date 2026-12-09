@@ -2741,8 +2741,12 @@ class LocationResultOut(BaseModel):
 
 
 class NoteIn(BaseModel):
-    """Заметка к серверу или монитору; пустая строка - убрать."""
+    """Заметка к серверу или монитору; пустая строка - убрать.
+
+    expected_note_at - время заметки, которую клиент видел при открытии правки (null - ее не было):
+    изменили с тех пор - 409 с нынешней заметкой (app/notes.py). Без поля запись без условия."""
     text: str = Field(default="", max_length=2000)
+    expected_note_at: datetime | None = None
 
 
 class KnownIn(BaseModel):

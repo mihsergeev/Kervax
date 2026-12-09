@@ -54,6 +54,7 @@ from app.deps import LOGS_CLOSED, VIEWER_READ_ONLY
 from app.fixed import NOT_FIXED
 from app.impersonate import READ_ONLY, who_of
 from app.models import PanelError, Server
+from app.notes import NOTE_CHANGED
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +89,9 @@ EXPECTED: dict[int, tuple[bytes, ...]] = {
     403: (_head(READ_ONLY), _head(VIEWER_READ_ONLY), _head(LOGS_CLOSED)),
     # "настроить бэкап" поверх живого без согласия: форма спросит "переустановить поверх"
     # "починили", а беда еще видна (app/fixed.py): окно говорит, что видно, и предлагает известную
-    409: (_head(BACKUP_EXISTS), _head(NOT_FIXED)),
+    # заметку изменили с открытия правки (app/notes.py): NoteBar показывает ту и дает выбрать, а
+    # тело запроса - несохраненный черновик, ему не место в журнале
+    409: (_head(BACKUP_EXISTS), _head(NOT_FIXED), _head(NOTE_CHANGED)),
 }
 
 

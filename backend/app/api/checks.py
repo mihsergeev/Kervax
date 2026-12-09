@@ -7,9 +7,10 @@ import secrets
 from types import SimpleNamespace
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import case, delete as sa_delete, func, select, true, update as sa_update
 
-from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, maint, manual_probe, net_guard, probe_scope, site_group, try_probe
+from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, maint, manual_probe, net_guard, notes, probe_scope, site_group, try_probe
 from app import parents as parents_mod
 from app.checks import status_matches
 from app import checks as checks_exec
@@ -1312,16 +1313,14 @@ def _push_defaults(check: Check) -> None:
 
 
 @router.put("/{check_id}/note", response_model=CheckOut)
-async def set_check_note(check_id: int, body: NoteIn, user: CurrentUser, session: SessionDep) -> CheckOut:
-    """Заметка о мониторе: видна в карточке и едет строкой в его алертах."""
+async def set_check_note(
+    check_id: int, body: NoteIn, user: CurrentUser, session: SessionDep
+) -> CheckOut | JSONResponse:
+    """Заметка о мониторе: видна в карточке и едет строкой в его алертах.
+    Заметку изменили с открытия правки (expected_note_at) - 409 с нынешней (app/notes.py)."""
     check = await _get_or_404(check_id, session, user)
-    text = body.text.strip()
-    check.note = text
-    check.note_by = user.username if text else ""
-    check.note_at = datetime.now(timezone.utc) if text else None
-    await session.commit()
-    await session.refresh(check)
-    await audit.record(session, user.username, "check_note", check.name, text[:200])
+    if conflict := await notes.write_note(session, check, body, user.username, "check_note"):
+        return conflict
     return _check_out(check, user)
 
 

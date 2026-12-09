@@ -40,7 +40,7 @@ import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, noteOnSave, noteUnsaved, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteUnsaved, saveNoteWithSettings, useNoteDraft } from './noteDraft'
 import { toastError } from './toast'
 import { CheckParentBar } from './ParentBar'
 import { KnownCheckBar, KnownDialog } from './KnownDialog'
@@ -255,17 +255,20 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   }
   // старый монитор сертификата формы не имеет: его заводят и меняют только через API
   const certOnly = check.type === 'cert'
-  const putNote = async (text: string) => {
+  const putNote = async (text: string, expectedAt?: string | null) => {
     try {
-      const saved = await setCheckNote(check.id, text)
+      const saved = await setCheckNote(check.id, text, expectedAt)
       // свою заметку карточка показывает, пока не перечитан список (onSaved - его load)
       return { note: saved.note, note_by: saved.note_by, note_at: saved.note_at, refreshed: Promise.resolve(onSaved?.()) }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()
-      throw e
+      // заметку изменили в другом месте (409): список перечитывается, карточка покажет нынешнюю
+      throw noteChanged(e, () => onSaved?.())
     }
   }
   const noteShown = note.shown(check)
+  // 409 заметки при "Сохранить" окна: сообщение живет, пока в заметке не выбрали, чью оставить
+  const noteErr = note.draft.conflict && note.draft.afterSettings ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.') : null
   const noteBar = (
     <NoteBar
       note={noteShown.note}
@@ -290,26 +293,24 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     setSaveErrFields([])
     try {
       const fresh = await updateCheck(check.id, body)
-      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала.
-      // Черновик - нынешний (могли допечатать, пока шел запрос), сохранение кнопкой заметки -
-      // дожидаемся, а не шлем второй раз
-      await note.settle()
-      const d = note.latest()
-      const act = noteOnSave(d, fresh.note)
-      if (act === 'stale' && !window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: fresh.note || '' }))) {
+      // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
+      // (noteDraft.ts saveNoteWithSettings)
+      let noteDone: 'none' | 'kept' | 'saved'
+      try {
+        noteDone = await saveNoteWithSettings(note, fresh, putNote, (text) => window.confirm(t('Заметку за это время изменили в другом месте: "{note}". Заменить ее вашим текстом?', { note: text })))
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) return
+        onSaved?.() // настройки уже сохранены
+        // заметку изменили уже после ответа настроек: об этом окно пишет, пока в заметке не выбрали
+        // (noteErr), а не до следующего сохранения
+        if (!(e instanceof NoteChanged)) setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
+        return
+      }
+      if (noteDone === 'kept') {
         onSaved?.() // настройки уже сохранены
         setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
         return
       }
-      if (act !== 'none')
-        try {
-          await note.save(d.text.trim(), putNote)
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 401) return
-          onSaved?.() // настройки уже сохранены
-          setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
-          return
-        }
       closeEdit()
       onSaved?.()
     } catch (e) {
@@ -1241,7 +1242,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
           note={noteBar}
           noteUnsaved={noteUnsaved(note.draft)}
           initialSec={editSec}
-          err={saveErr}
+          err={noteErr ?? saveErr}
           onDelete={onDelete && removeCheck}
           onClose={closeEdit}
         />
@@ -1252,7 +1253,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
           base={form}
           groups={groups ?? []}
           busy={saving}
-          error={saveErr}
+          error={noteErr ?? saveErr}
           errorFields={saveErrFields}
           note={noteBar}
           noteUnsaved={noteUnsaved(note.draft)}
