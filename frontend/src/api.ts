@@ -1519,11 +1519,13 @@ export function alertHistory(p: AlertHistoryQuery, signal?: AbortSignal): Promis
 }
 
 // enroll - токен может и заводить серверы (POST /api/ansible/servers), а не только читать список;
-// enroll_groups - только в эти группы серверов, пусто - в любую
+// enroll_groups - только в эти группы серверов, пусто - в любую; enroll_broken - список групп в записи
+// токена испорчен, заводить серверы токен не может
 export type AnsibleAccess = {
   enabled: boolean
   enroll?: boolean
   enroll_groups?: string[]
+  enroll_broken?: boolean
   created_at: string | null
   used_at: string | null
 }

@@ -6328,6 +6328,12 @@ const EN: Record<string, string> = {
     'node list and adding servers only to the groups: {g}',
   'Группы, куда токен заводит серверы':
     'Groups the token adds servers to',
+  'список нод; заводить серверы не может: запись токена повреждена, перевыпустите токен':
+    'node list; cannot add servers: the token record is damaged, issue a new token',
+  'Выпустить новый токен? Старый сразу перестанет работать. Группы не отмечены: новый токен будет заводить серверы в любую группу, ограничение текущего токена снимется.':
+    'Issue a new token? The old one stops working right away. No groups are selected: the new token will add servers to any group, and the group limit of the current token goes away.',
+  'Не удалось загрузить группы серверов: {e}':
+    'Could not load the server groups: {e}',
   'не отмечено — в любую группу':
     'none selected: any group',
   'Сервер без группы и в другую группу, в том числе новую, такой токен не заведет: панель ответит 403.':

@@ -9,7 +9,7 @@ import {
   type AnsibleAccess,
   type AnsibleNode,
 } from './api'
-import { ansibleRights } from './ansibleRights'
+import { ansibleRights, groupsOnEnroll, reissueQuestion } from './ansibleRights'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
@@ -98,6 +98,7 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
   // группы, куда новый токен заводит серверы (пусто - в любую), и группы серверов панели для выбора
   const [enrollGroups, setEnrollGroups] = useState<string[]>([])
   const [allGroups, setAllGroups] = useState<string[]>([])
+  const [groupsErr, setGroupsErr] = useState<string | null>(null)
   const [sec, setSec] = useState('over')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -117,12 +118,18 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
       })
   }, [tick, onUnauthorized])
 
-  // без списка групп окно работает: токен тогда выпускается без ограничения по группам
+  // список групп не загрузился - окно говорит об этом, а не "Групп пока нет"
   useEffect(() => {
     listAccessGroups()
-      .then((g) => setAllGroups(g.servers))
-      .catch(() => setAllGroups([]))
-  }, [])
+      .then((g) => {
+        setAllGroups(g.servers)
+        setGroupsErr(null)
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) onUnauthorized()
+        else setGroupsErr(e instanceof Error ? e.message : String(e))
+      })
+  }, [onUnauthorized])
 
   async function run(fn: () => Promise<unknown>) {
     setBusy(true)
@@ -138,10 +145,9 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
     }
   }
   const issue = () => {
-    // право enroll у нового токена только с галкой: перевыпуск без нее молча снял бы его
-    const ask = acc?.enroll && !enroll
-      ? t('Выпустить новый токен? Старый сразу перестанет работать. Галка "может заводить серверы" не стоит: у нового токена этого права не будет.')
-      : t('Выпустить новый токен? Старый сразу перестанет работать.')
+    // право enroll у нового токена только с галкой, и группы: без отмеченных новый токен заводит
+    // серверы в любую. Перевыпуск не снимает ни то, ни другое молча
+    const ask = reissueQuestion(acc, enroll, enrollGroups, t)
     if (acc?.enabled && !window.confirm(ask)) return
     run(async () => {
       const r = await issueAnsibleToken(enroll, enrollGroups)
@@ -418,7 +424,15 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                   </>
                 )}
                 <label className="check-toggle">
-                  <input type="checkbox" checked={enroll} disabled={busy} onChange={(e) => setEnroll(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={enroll}
+                    disabled={busy}
+                    onChange={(e) => {
+                      setEnroll(e.target.checked)
+                      if (e.target.checked) setEnrollGroups(groupsOnEnroll(acc, enrollGroups))
+                    }}
+                  />
                   <span>
                     {enabled ? t('Новый токен может заводить серверы') : t('Токен может заводить серверы')}
                     <span className="muted small">
@@ -428,14 +442,20 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
                 </label>
                 {enroll && (
                   <>
-                    <PickList
-                      title="Группы, куда токен заводит серверы"
-                      hint="не отмечено — в любую группу"
-                      all={allGroups.map((g) => ({ key: g, label: g }))}
-                      value={enrollGroups}
-                      onChange={setEnrollGroups}
-                      t={t}
-                    />
+                    {groupsErr && (
+                      <p className="form-error">{t('Не удалось загрузить группы серверов: {e}', { e: groupsErr })}</p>
+                    )}
+                    {/* в выборе и группы текущего токена, у которых еще нет серверов */}
+                    {(!groupsErr || enrollGroups.length > 0) && (
+                      <PickList
+                        title="Группы, куда токен заводит серверы"
+                        hint="не отмечено — в любую группу"
+                        all={[...new Set([...allGroups, ...enrollGroups])].map((g) => ({ key: g, label: g }))}
+                        value={enrollGroups}
+                        onChange={setEnrollGroups}
+                        t={t}
+                      />
+                    )}
                     {enrollGroups.length > 0 && (
                       <p className="muted small">
                         {t('Сервер без группы и в другую группу, в том числе новую, такой токен не заведет: панель ответит 403.')}
