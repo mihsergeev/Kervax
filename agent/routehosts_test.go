@@ -40,24 +40,35 @@ const syntheticIngresses = `{"items": [
     {"path": "/", "backend": {"service": {"name": "web", "port": {"name": "http"}}}}]}}]}}
 ]}`
 
+func routeSetOf(kv map[string][]string) routeSet {
+	m := routeSet{}
+	for k, hs := range kv {
+		ns, svc, _ := strings.Cut(k, "/")
+		for _, h := range hs {
+			m.add(ns, svc, h)
+		}
+	}
+	return m
+}
+
 func TestHTTPRouteHostsByBackendService(t *testing.T) {
 	var d kubeHTTPRouteList
 	if err := json.Unmarshal([]byte(syntheticHTTPRoutes), &d); err != nil {
 		t.Fatal(err)
 	}
-	hosts, routes := httpRouteHosts(&d)
+	hosts, routes := parseHTTPRouteHosts(&d)
 	// the flat host list for web_services is unchanged: every hostname as before
 	if want := []string{"shop.example.test", "WWW.shop.example.test", "admin.example.test"}; !reflect.DeepEqual(hosts, want) {
 		t.Fatalf("hosts = %v, want %v", hosts, want)
 	}
-	want := map[string][]string{
-		"shop-prod/web":        {"admin.example.test", "shop.example.test", "www.shop.example.test"},
-		"shop-prod/web-canary": {"shop.example.test", "www.shop.example.test"},
+	want := map[string]kubeRouteHosts{
+		"shop-prod/web":        {H: []string{"admin.example.test", "shop.example.test", "www.shop.example.test"}, N: 3},
+		"shop-prod/web-canary": {H: []string{"shop.example.test", "www.shop.example.test"}, N: 2},
 		// backendRef namespace wins over the route namespace
-		"shop-api/api": {"shop.example.test", "www.shop.example.test"},
+		"shop-api/api": {H: []string{"shop.example.test", "www.shop.example.test"}, N: 2},
 	}
-	if !reflect.DeepEqual(routes, want) {
-		t.Fatalf("routes = %v, want %v", routes, want)
+	if got := routeHostsFinal(routes); !reflect.DeepEqual(got, want) {
+		t.Fatalf("routes = %v, want %v", got, want)
 	}
 }
 
@@ -66,50 +77,69 @@ func TestIngressHostsByBackendService(t *testing.T) {
 	if err := json.Unmarshal([]byte(syntheticIngresses), &d); err != nil {
 		t.Fatal(err)
 	}
-	hosts, routes := ingressHosts(&d)
+	hosts, routes := parseIngressHosts(&d)
 	if want := []string{"blog.example.test", "old-blog.example.test", "shop.example.test"}; !reflect.DeepEqual(hosts, want) {
 		t.Fatalf("hosts = %v, want %v", hosts, want)
 	}
-	want := map[string][]string{
-		"blog-prod/blog":         {"blog.example.test"},
-		"blog-prod/blog-default": {"old-blog.example.test"}, // a rule without http goes to the default backend
-		"shop-prod/web":          {"shop.example.test"},
+	want := map[string]kubeRouteHosts{
+		"blog-prod/blog": {H: []string{"blog.example.test"}, N: 1},
+		// the default backend takes every host of its Ingress: paths that match nothing go there
+		"blog-prod/blog-default": {H: []string{"blog.example.test", "old-blog.example.test"}, N: 2},
+		"shop-prod/web":          {H: []string{"shop.example.test"}, N: 1},
 	}
-	if !reflect.DeepEqual(routes, want) {
-		t.Fatalf("routes = %v, want %v", routes, want)
+	if got := routeHostsFinal(routes); !reflect.DeepEqual(got, want) {
+		t.Fatalf("routes = %v, want %v", got, want)
 	}
 }
 
-func TestRouteHostsCapAndOrder(t *testing.T) {
-	m := map[string]map[string]bool{}
-	// keys and hosts added in reverse order: the result is sorted and capped all the same
-	for i := routeHostsMaxKeys + 20; i > 0; i-- {
-		routeHostsAdd(m, fmt.Sprintf("ns-%03d", i), "web", fmt.Sprintf("s%d.example.test", i))
+func TestRouteHostsCountAndShownHosts(t *testing.T) {
+	m := routeSet{}
+	for i := 25; i > 0; i-- {
+		m.add("shop-prod", "web", fmt.Sprintf("h%02d.example.test", i))
 	}
-	for i := routeHostsMaxPerKey + 15; i > 0; i-- {
-		routeHostsAdd(m, "ns-001", "web", fmt.Sprintf("h%02d.example.test", i))
-	}
-	routeHostsAdd(m, "", "web", "x.example.test")
-	routeHostsAdd(m, "ns-001", "", "x.example.test")
-	routeHostsAdd(m, "ns-001", "web", " ")
+	m.add("", "web", "x.example.test")
+	m.add("shop-prod", "", "x.example.test")
+	m.add("shop-prod", "web", " ")
+	m.add("shop-prod", "web", strings.Repeat("a", 250)+".test")
 	got := routeHostsFinal(m)
-	if len(got) != routeHostsMaxKeys {
-		t.Fatalf("keys = %d, want %d", len(got), routeHostsMaxKeys)
+	want := map[string]kubeRouteHosts{
+		"shop-prod/web": {H: []string{"h01.example.test", "h02.example.test", "h03.example.test"}, N: 25},
 	}
-	if _, ok := got["ns-001/web"]; !ok {
-		t.Fatal("the first key in order is dropped")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("route_hosts = %v, want %v", got, want)
 	}
-	if _, ok := got[fmt.Sprintf("ns-%03d/web", routeHostsMaxKeys+1)]; ok {
-		t.Fatal("a key past the cap is kept")
+	b, _ := json.Marshal(got)
+	if string(b) != `{"shop-prod/web":{"h":["h01.example.test","h02.example.test","h03.example.test"],"n":25}}` {
+		t.Fatalf("JSON = %s", b)
 	}
-	first := got["ns-001/web"]
-	if len(first) != routeHostsMaxPerKey || first[0] != "h01.example.test" {
-		t.Fatalf("hosts of the first key = %v", first)
+	if routeHostsFinal(routeSet{}) != nil || routeHostsFinal(nil, nil) != nil {
+		t.Fatal("no routes must give nil (omitted from the report)")
 	}
-	for i := 1; i < len(first); i++ {
-		if first[i-1] >= first[i] {
-			t.Fatalf("hosts not sorted: %v", first)
+}
+
+func TestRouteHostsCapDropsWholeNamespaces(t *testing.T) {
+	m := routeSet{}
+	// "a-big" alone takes all but 5 keys; "b-split" with 10 keys does not fit and goes whole,
+	// "c-small" with 2 keys still fits after it
+	for i := 0; i < routeHostsMaxKeys-5; i++ {
+		m.add("a-big", fmt.Sprintf("svc-%03d", i), "a.example.test")
+	}
+	for i := 0; i < 10; i++ {
+		m.add("b-split", fmt.Sprintf("svc-%d", i), "b.example.test")
+	}
+	m.add("c-small", "one", "c.example.test")
+	m.add("c-small", "two", "c.example.test")
+	got := routeHostsFinal(m)
+	if len(got) != routeHostsMaxKeys-3 {
+		t.Fatalf("keys = %d, want %d", len(got), routeHostsMaxKeys-3)
+	}
+	for k := range got {
+		if strings.HasPrefix(k, "b-split/") {
+			t.Fatalf("a namespace over the cap is cut in the middle: %s", k)
 		}
+	}
+	if _, ok := got["c-small/two"]; !ok {
+		t.Fatal("a namespace that fits after a dropped one is lost")
 	}
 	// the same input gives the same JSON
 	a, _ := json.Marshal(routeHostsFinal(m))
@@ -117,25 +147,19 @@ func TestRouteHostsCapAndOrder(t *testing.T) {
 	if string(a) != string(b) {
 		t.Fatal("route_hosts JSON is not deterministic")
 	}
-	if routeHostsFinal(map[string]map[string]bool{}) != nil {
-		t.Fatal("empty route_hosts must be nil (omitted from the report)")
-	}
 }
 
-func TestMergeRouteHosts(t *testing.T) {
-	got := mergeRouteHosts(
-		map[string][]string{"shop-prod/web": {"shop.example.test"}},
-		map[string][]string{"shop-prod/web": {"Admin.example.test", "shop.example.test"}, "blog-prod/blog": {"blog.example.test"}},
+func TestRouteHostsMergeSources(t *testing.T) {
+	got := routeHostsFinal(
+		routeSetOf(map[string][]string{"shop-prod/web": {"shop.example.test"}}),
+		routeSetOf(map[string][]string{"shop-prod/web": {"Admin.example.test", "shop.example.test"}, "blog-prod/blog": {"blog.example.test"}}),
 		nil)
-	want := map[string][]string{
-		"blog-prod/blog": {"blog.example.test"},
-		"shop-prod/web":  {"admin.example.test", "shop.example.test"},
+	want := map[string]kubeRouteHosts{
+		"blog-prod/blog": {H: []string{"blog.example.test"}, N: 1},
+		"shop-prod/web":  {H: []string{"admin.example.test", "shop.example.test"}, N: 2},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("merged = %v, want %v", got, want)
-	}
-	if mergeRouteHosts(nil, nil) != nil {
-		t.Fatal("no routes must give nil")
 	}
 }
 
@@ -144,8 +168,9 @@ func TestKubeInfoRouteHostsJSON(t *testing.T) {
 	if strings.Contains(string(b), "route_hosts") {
 		t.Fatalf("empty route_hosts is in the report: %s", b)
 	}
-	b, _ = json.Marshal(&kubeInfo{Present: true, RouteHosts: map[string][]string{"shop-prod/web": {"shop.example.test"}}})
-	if !strings.Contains(string(b), `"route_hosts":{"shop-prod/web":["shop.example.test"]}`) {
+	b, _ = json.Marshal(&kubeInfo{Present: true, RouteHosts: map[string]kubeRouteHosts{
+		"shop-prod/web": {H: []string{"shop.example.test"}, N: 1}}})
+	if !strings.Contains(string(b), `"route_hosts":{"shop-prod/web":{"h":["shop.example.test"],"n":1}}`) {
 		t.Fatalf("route_hosts missing: %s", b)
 	}
 }
@@ -182,5 +207,8 @@ func TestKubeRouteReadersOverAPI(t *testing.T) {
 	}
 	if got := mergeSites(ingHosts, gwHosts); !reflect.DeepEqual(got, []string{"WWW.shop.example.test", "admin.example.test", "shop.example.test"}) {
 		t.Fatalf("ingressHosts for web_services = %v", got)
+	}
+	if got := routeHostsFinal(ingRoutes, gwRoutes); got["shop-prod/web"].N != 3 {
+		t.Fatalf("route_hosts over the API = %v", got)
 	}
 }

@@ -360,21 +360,46 @@ _WEB_MORE = re.compile(r" \+\d+$")
 _WEB_POD = re.compile(r"([a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)/([^/\s]+)")
 
 
-def _doms(names: list[str]) -> str:
-    return ", ".join(names[:2]) + (f" +{len(names) - 2}" if len(names) > 2 else "")
+# имя хоста из маршрута: в отчет попадает что угодно, в алерт - только похожее на домен
+_HOST = re.compile(r"(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I)
+# контроллер маршрутизации кластера: хосты маршрутов его namespace - не его сайты
+_ROUTER = re.compile(r"(?:^|-)(?:ingress|gateway|envoy|traefik|haproxy|contour|kong|istio)(?:-|$)")
 
 
-def _route_hosts(routes, ns: str, name: str) -> list[str]:
+def _doms(names: list[str], total: int = 0) -> str:
+    """Не больше двух доменов и "+N": сколько еще не показано (total - всего, если известно больше)."""
+    shown = names[:2]
+    more = max(total, len(names)) - len(shown)
+    return ", ".join(shown) + (f" +{more}" if more > 0 else "")
+
+
+def _route_entry(v) -> tuple[list[str], int] | None:
+    """{"h": [первые хосты], "n": всего} из kube.route_hosts -> (хосты, всего); мусор - None"""
+    hs = v.get("h") if isinstance(v, dict) else None
+    if not isinstance(hs, list):
+        return None
+    names = [h for h in hs if isinstance(h, str) and len(h) <= 253 and _HOST.fullmatch(h)]
+    if not names:
+        return None
+    n = v.get("n")
+    return names, (n if isinstance(n, int) and not isinstance(n, bool) and n >= len(names) else len(names))
+
+
+def _route_hosts(routes, ns: str, name: str) -> tuple[list[str], int] | None:
     """Домены маршрутов кластера к поду (kube.route_hosts, агент 2.79): хосты Ingress и HTTPRoute,
-    ведущих на сервис с именем ворклоада (имя сервиса обычно совпадает с деплойментом), иначе
-    все хосты маршрутов его namespace. Старый агент поля не шлет - пусто."""
+    ведущих на сервис с именем ворклоада (имя сервиса обычно совпадает с деплойментом). Иначе
+    хосты namespace, но только когда это однозначно: в нем ровно один сервис с маршрутами. При
+    двух сервисах, сервисе "frontend-svc" у пода "frontend", маршруте без hostnames или
+    catch-all Ingress соседний сервис назвал бы чужие сайты. Контроллеру маршрутизации хосты
+    namespace не приписываем: рядом с ним маршрут дашборда, а не его сайты. Старый агент поля
+    не шлет - None."""
     if not isinstance(routes, dict):
-        return []
-    own = routes.get(f"{ns}/{name}")
-    if isinstance(own, list) and (out := [str(h) for h in own if h]):
-        return out
-    return sorted({str(h) for k, v in routes.items() if isinstance(k, str) and k.startswith(ns + "/")
-                   and isinstance(v, list) for h in v if h})
+        return None
+    own = _route_entry(routes.get(f"{ns}/{name}"))
+    if own or _ROUTER.search(name):
+        return own
+    mine = [k for k in routes if isinstance(k, str) and k.startswith(ns + "/")]
+    return _route_entry(routes[mine[0]]) if len(mine) == 1 else None
 
 
 def _web_log(raw: str, hosts, routes=None) -> str:
@@ -382,9 +407,9 @@ def _web_log(raw: str, hosts, routes=None) -> str:
     падает. Сначала домены из разбивки ошибок по $host (helper 0.21) - сайты, где именно 5xx,
     самый частый первым. Иначе домены из подписи лога, кроме подписи пода с несколькими сайтами:
     у ingress-контроллера там все хосты его Ingress, а не упавшие (collector._where_label).
-    У пода без своих доменов - хосты маршрутов к его сервису или namespace (routes -
-    kube.route_hosts отчета). Не больше двух доменов и "+N", как в подписи. Доменов нет -
-    под называем с namespace ("shop-prod/web"): одно "web" в кластере ни о чем не говорит."""
+    У пода без своих доменов - хосты маршрутов к его сервису или единственного сервиса его
+    namespace (routes - kube.route_hosts отчета). Не больше двух доменов и "+N", как в подписи.
+    Доменов нет - под называем с namespace ("shop-prod/web"): одно "web" в кластере ни о чем не говорит."""
     top = [str(h) for h, n in sorted((hosts if isinstance(hosts, dict) else {}).items(),
                                      key=lambda kv: -kv[1]) if n and n > 0]
     m = _WEB_LABEL.fullmatch(raw)
@@ -400,7 +425,7 @@ def _web_log(raw: str, hosts, routes=None) -> str:
     if m and not many:
         return f"{head} ({m.group(2)})"
     if ns and not many and (routed := _route_hosts(routes, ns, head)):
-        return f"{head} ({_doms(routed)})"
+        return f"{head} ({_doms(*routed)})"
     return f"{ns}/{head}" if ns else head
 
 
