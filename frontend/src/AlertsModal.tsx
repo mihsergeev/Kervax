@@ -20,7 +20,7 @@ import {
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
 import { useI18n } from './i18n'
-import { trBackend } from './backendText'
+import { backendFor } from './backendText'
 import { useEscape } from './useEscape'
 import { untilText } from './dupPause'
 import { AlertDeliveryStatus } from './AlertDeliveryStatus'
@@ -91,7 +91,7 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
   const titleId = useId()
   const { t, lang } = useI18n()
   // ошибки отправки ("Webhook: ...", "Telegram: ...") бэкенд пишет по-русски, английская панель переводит по фразам
-  const sendErrors = (errors: string[]) => errors.map((e) => (lang === 'en' ? trBackend(e) : e)).join('; ')
+  const sendErrors = (errors: string[]) => errors.map((e) => backendFor(lang, e)).join('; ')
   // последний конфиг с сервера: то, что не правится (опрос бота, группы, сбои чатов)
   const [cfg, setCfg] = useState<AlertConfig | null>(null)
   const [f, setF] = useState<Form | null>(null)
@@ -816,7 +816,7 @@ function RoutesForm({
   onChange: (r: AlertRoutes) => void
   onTest: (chat: string) => Promise<string>
 }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [tested, setTested] = useState<Record<number, string>>({})
   const [busy, setBusy] = useState<number | null>(null)
   const setChat = (i: number, p: Partial<AlertRoute>) =>
@@ -889,7 +889,8 @@ function RoutesForm({
             <p className="form-error small">
               {t('Последнее сообщение чат не принял ({at}): {err}. Такие алерты уходят в основной чат.', {
                 at: new Date(state[c.chat].at).toLocaleString(),
-                err: state[c.chat].err,
+                // как и ошибки "Теста": бэкенд пишет отказ чата по-русски (alerts.py _TG_HINTS)
+                err: backendFor(lang, state[c.chat].err),
               })}
             </p>
           )}

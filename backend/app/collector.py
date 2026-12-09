@@ -6779,14 +6779,22 @@ def _where_label(label: str) -> str:
     return m.group(1) if m and ("," in m.group(2) or " +" in m.group(2)) else str(label or "")
 
 
-def web_where_text(where: dict) -> str:
+def _where_log(where: dict, label, routes) -> str:
+    """Лог в "больше всего": подпись, а у пода без своих доменов - сайты маршрутов кластера к его
+    сервису, те же, что в коротком алерте (srv_short.route_sites): "shop-prod/web-7d9f8b6c5d-x2kqz
+    (shop.example.test, www.shop.example.test)"."""
+    sites = srv_short.route_sites(str(label or ""), srv_short.log_hosts(where, label), routes)
+    return f"{_where_label(label)} ({sites})" if sites else _where_label(label)
+
+
+def web_where_text(where: dict, routes=None) -> str:
     """"Больше всего: nginx (form.shop.example, mobile.shop.example +2) - 41. Коды: 502 - 30, 504 - 11. Чаще всего
     падает: /api/v1/form - 38.» Каждый кусок - только если данные есть: коды и пути
-    шлёт helper с 0.12."""
+    шлёт helper с 0.12. routes - kube.route_hosts отчета (агент 2.79): домены пода без своих."""
     out = []
     logs = [x for x in where.get("logs") or [] if x[1] > 0]
     if logs:
-        top = ", ".join(f"{_where_label(label)} - {n}" for label, n in logs[:2])
+        top = ", ".join(f"{_where_log(where, label, routes)} - {n}" for label, n in logs[:2])
         more = f" и ещё {len(logs) - 2} лог(а)" if len(logs) > 2 else ""
         out.append(f"больше всего: {top}{more}")
     # общий лог нескольких сайтов, разложенный по доменам (helper 0.21): какой сайт падает
@@ -9312,7 +9320,7 @@ async def _evaluate_servers_serial(
                     try:
                         async with session_factory() as ses:
                             w_raw = await web_error_where(ses, s.id, now, web_muted_keys(s, now))
-                            ctx["where"] = web_where_text(w_raw)
+                            ctx["where"] = web_where_text(w_raw, srv_short.report_routes(s.last_report))
                             ctx["where_raw"] = w_raw
                     except Exception:
                         log.warning("не собрал, где ошибки 5xx на %s", s.name, exc_info=True)
