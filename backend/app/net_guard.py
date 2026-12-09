@@ -186,8 +186,9 @@ async def host_class(host: str, timeout: float = 3.0) -> str:
     return cls
 
 
-# IPv6 в квадратных скобках, как в URL, с портом или без: [2001:db8::1], [2001:db8::1]:8080
-_BRACKETED = re.compile(r"\[([0-9A-Fa-f:.%/]+)\](?::([0-9]{1,5}))?")
+# IPv6 в квадратных скобках, как в URL, с портом или без, с зоной link-local:
+# [2001:db8::1], [2001:db8::1]:8080, [fe80::1%eth0]
+_BRACKETED = re.compile(r"\[([0-9A-Fa-f:.]+(?:%[\w.~-]+)?(?:/[0-9]{1,3})?)\](?::([0-9]{1,5}))?")
 _NO_PROXY_WARNED: set[tuple[str, str]] = set()
 
 

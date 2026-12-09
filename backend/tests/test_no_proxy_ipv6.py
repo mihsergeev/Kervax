@@ -25,6 +25,9 @@ def clean_env(monkeypatch):
 @pytest.mark.parametrize("raw, fixed", [
     ("[2001:db8::1]", "2001:db8::1"),
     ("[2001:db8::1]:8080", "all://[2001:db8::1]:8080"),
+    # зона link-local: без скобок httpx ее принимает
+    ("[fe80::1%eth0]", "fe80::1%eth0"),
+    ("[fe80::1%eth0]:8080", "all://[fe80::1%eth0]:8080"),
     (".example.test, [2001:db8::2] ,192.0.2.10", ".example.test,2001:db8::2,192.0.2.10"),
     ("example.test,a:b:c,localhost", "example.test,localhost"),  # неразборная запись выброшена
     # подсеть IPv6 httpx не разбирает ни в скобках, ни без них (all://[2001:db8::/32]) - выброшена
@@ -36,7 +39,7 @@ def test_bad_entries_are_rewritten_or_dropped(raw, fixed):
     assert env == {"NO_PROXY": fixed}
 
 
-@pytest.mark.parametrize("raw", ["", "*", " example.test , .internal.example.test ", "2001:db8::1,::1",
+@pytest.mark.parametrize("raw", ["", "*", " example.test , .internal.example.test ", "2001:db8::1,::1,fe80::1%eth0",
                                  "https://chat.example.test,chat.example.test:8443,192.0.2.0/24"])
 def test_good_values_are_left_as_they_are(raw):
     env = {"no_proxy": raw}
