@@ -56,7 +56,7 @@ def test_command_is_one_line_with_the_installer_args_last(settings):
     # установщик - дочерний sh, а не exec: временные файлы убирает эта же оболочка при любом выходе
     assert "exec " not in script
     assert script.startswith('f=; c=; kervax_rm() { rm -f ${f:+"$f"} ${c:+"$c"}; }; trap kervax_rm EXIT;')
-    for sig, code in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+    for sig, code in (("HUP", 129), ("INT", 130), ("PIPE", 141), ("TERM", 143)):
         assert f'trap "kervax_rm; exit {code}" {sig};' in script
     assert " -m 120" in script and "--compressed" in script and "| sh" not in script
     assert "$(seq 24)" in script and "sleep 10" in script
@@ -142,7 +142,7 @@ SLOW_CURL = """#!/bin/sh
 [ "${MODE:-ok}" = fail ] && exit 28
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
-printf '%s\\n' 'echo "installer: $*"; : > "$MARK"; sleep "${INST_SLEEP:-0}"; echo done' > "$out"
+printf '%s\\n' 'echo "installer: $*"; : > "$MARK"; sleep "${INST_SLEEP:-0}"; echo done; exit "${INST_RC:-0}"' > "$out"
 """
 
 
@@ -222,6 +222,41 @@ def test_killed_command_leaves_no_temp_files(with_ca, tmp_path, shell, sig, mode
     deadline = time.monotonic() + 15
     while any(tmp.iterdir()) and time.monotonic() < deadline:
         time.sleep(0.05)
+    assert list(tmp.iterdir()) == []
+
+
+@needs_sh
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: "-".join(s))
+def test_installer_exit_code_reaches_the_caller(settings, tmp_path, shell):
+    """Установщик - дочерний sh, а не exec: его ненулевой код должен дойти до вызвавшего (плейбук
+    по нему понимает, что установка не удалась), а файлы при этом убраны."""
+    from app.api.servers import _install_cmd
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
+    r = subprocess.run([sh, "-c", _install_cmd(TOKEN)], capture_output=True, text=True, encoding="utf-8",
+                       timeout=60, env=env | {"INST_RC": "7"})
+    assert r.returncode == 7, r.stderr
+    assert r.stdout.rstrip().endswith("done") and list(tmp.iterdir()) == []
+
+
+@needs_sh
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: "-".join(s))
+def test_closed_reader_in_the_waiting_phase_leaves_no_temp_files(with_ca, tmp_path, shell):
+    """ssh host '<команда>' без pty оборвался или вывод ушел в head, пока команда ждет панель:
+    строка ожидания пишется в закрытый пайп. Без ловушки PIPE оболочка умирала на этом echo,
+    не убрав файлы; теперь убирает и выходит с 141."""
+    from app.api.servers import _install_cmd
+    env, tmp, sh = _cleanup_env(tmp_path, shell)
+    # restore_signals (по умолчанию): SIGPIPE в потомке не игнорируется, как у ssh и head
+    p = subprocess.Popen([sh, "-c", _install_cmd(TOKEN)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env | {"MODE": "fail"})
+    p.stdout.close()
+    p.stderr.close()  # читатель ушел до первой строки ожидания
+    try:
+        rc = p.wait(timeout=30)  # без ловушки команда ждала бы панель 24 раза по 10 с
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert rc == 141
     assert list(tmp.iterdir()) == []
 
 

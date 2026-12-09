@@ -331,9 +331,12 @@ root (`echo ... | base64 -d` into a temporary file) and passes it to `install.sh
 with `--ca-file`. Run it as is, see
 [In a local network](#in-a-local-network---local-ca).
 
-The command removes its temporary files (the downloaded installer and the CA root)
+The command removes its own temporary files (the downloaded installer and the CA root)
 when it exits, also when it is stopped by a signal (`timeout`, Ctrl-C, a dropped SSH
-session); a stopped install exits non-zero. Only `kill -9` can leave them in `/tmp`.
+session), except SIGKILL (`kill -9`); a stopped install exits non-zero. This covers only
+the command's own two files: `install.sh` stopped by a signal midway can still leave its
+short-lived files in `/tmp` (a check of the CA, the agent manifest, a setup helper), and a
+setup helper already running under `timeout` finishes on its own, within 3 minutes.
 
 If the server cannot reach the panel directly (for example, its address is blocked
 somewhere on the way to the panel), choose how the agent goes there in the same window:

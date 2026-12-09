@@ -661,10 +661,12 @@ def _install_cmd_with(token_env: str) -> str:
     # прервали (timeout в роли ansible, Ctrl-C, обрыв ssh) - в /tmp ноды ничего не остается.
     # Поэтому установщик идет дочерним sh, а не через exec: после exec убирать было бы некому.
     # dash при смерти от сигнала ловушку EXIT не выполняет: ловушки сигналов чистят сами и выходят
-    # с 128+номер, чтобы прерванная установка не выглядела успешной (timeout вернет 124/137)
+    # с 128+номер, чтобы прерванная установка не выглядела успешной (timeout вернет 124/137). PIPE -
+    # ssh без pty оборвался или вывод шел в head: иначе оболочка умирала на первом echo ожидания
     script = (
         "f=; c=; kervax_rm() { rm -f ${f:+\"$f\"} ${c:+\"$c\"}; }; trap kervax_rm EXIT;"
-        ' trap "kervax_rm; exit 129" HUP; trap "kervax_rm; exit 130" INT; trap "kervax_rm; exit 143" TERM;'
+        ' trap "kervax_rm; exit 129" HUP; trap "kervax_rm; exit 130" INT; trap "kervax_rm; exit 141" PIPE;'
+        ' trap "kervax_rm; exit 143" TERM;'
     )
     args = '"$@"'
     cacert = ""
