@@ -356,27 +356,52 @@ _CRON_DAYS = re.compile(r"(\d+(?:\.\d+)?) дн(?!\w)")
 
 _WEB_LABEL = re.compile(r"([^()]*) \((.+)\)")
 _WEB_MORE = re.compile(r" \+\d+$")
+# подпись лога пода (helper: "<ns>/<под>"): namespace по правилам Kubernetes, без пути к файлу
+_WEB_POD = re.compile(r"([a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)/([^/\s]+)")
 
 
-def _web_log(raw: str, hosts) -> str:
+def _doms(names: list[str]) -> str:
+    return ", ".join(names[:2]) + (f" +{len(names) - 2}" if len(names) > 2 else "")
+
+
+def _route_hosts(routes, ns: str, name: str) -> list[str]:
+    """Домены маршрутов кластера к поду (kube.route_hosts, агент 2.79): хосты Ingress и HTTPRoute,
+    ведущих на сервис с именем ворклоада (имя сервиса обычно совпадает с деплойментом), иначе
+    все хосты маршрутов его namespace. Старый агент поля не шлет - пусто."""
+    if not isinstance(routes, dict):
+        return []
+    own = routes.get(f"{ns}/{name}")
+    if isinstance(own, list) and (out := [str(h) for h in own if h]):
+        return out
+    return sorted({str(h) for k, v in routes.items() if isinstance(k, str) and k.startswith(ns + "/")
+                   and isinstance(v, list) for h in v if h})
+
+
+def _web_log(raw: str, hosts, routes=None) -> str:
     """Лог в строке алерта 5xx: "web (ads.example.test)". По одному "web" непонятно, какой сайт
     падает. Сначала домены из разбивки ошибок по $host (helper 0.21) - сайты, где именно 5xx,
     самый частый первым. Иначе домены из подписи лога, кроме подписи пода с несколькими сайтами:
     у ingress-контроллера там все хосты его Ingress, а не упавшие (collector._where_label).
-    Не больше двух доменов и "+N", как в подписи."""
+    У пода без своих доменов - хосты маршрутов к его сервису или namespace (routes -
+    kube.route_hosts отчета). Не больше двух доменов и "+N", как в подписи. Доменов нет -
+    под называем с namespace ("shop-prod/web"): одно "web" в кластере ни о чем не говорит."""
     top = [str(h) for h, n in sorted((hosts if isinstance(hosts, dict) else {}).items(),
                                      key=lambda kv: -kv[1]) if n and n > 0]
-    doms = ", ".join(top[:2]) + (f" +{len(top) - 2}" if len(top) > 2 else "")
     m = _WEB_LABEL.fullmatch(raw)
     head = m.group(1) if m else raw
+    pod = _WEB_POD.fullmatch(head)
+    ns = pod.group(1) if pod else ""
     head = podnames.workload(head.rsplit("/", 1)[-1] if "/" in head else head)
     if top:
         if not m and (raw in top or ", " in raw or _WEB_MORE.search(raw)):
-            return doms  # подпись - сами домены общего лога: называем те, что падают
-        return f"{head} ({doms})"
-    if m and not ("/" in m.group(1) and ("," in m.group(2) or " +" in m.group(2))):
+            return _doms(top)  # подпись - сами домены общего лога: называем те, что падают
+        return f"{head} ({_doms(top)})"
+    many = bool(m and "/" in m.group(1) and ("," in m.group(2) or " +" in m.group(2)))
+    if m and not many:
         return f"{head} ({m.group(2)})"
-    return head
+    if ns and not many and (routed := _route_hosts(routes, ns, head)):
+        return f"{head} ({_doms(routed)})"
+    return f"{ns}/{head}" if ns else head
 
 
 def _kube_cron(ctx: dict) -> tuple[str, list[str]]:
@@ -522,7 +547,8 @@ def _short(key: str, ctx: dict, s, level: int):
             by_log = w.get("hosts_by_log")
             hosts = by_log.get(logs[0][0]) if isinstance(by_log, dict) else (
                 w.get("hosts") if len(logs) == 1 else None)
-            label = _web_log(str(logs[0][0]), hosts)
+            kube = rep.get("kube") if isinstance(rep, dict) else None
+            label = _web_log(str(logs[0][0]), hosts, kube.get("route_hosts") if isinstance(kube, dict) else None)
             facts.append(label + (f": {codes[0][0]}" if codes else "") + (f", бэкенд {why}" if why else ""))
         elif codes:
             facts.append(f"код {codes[0][0]}")

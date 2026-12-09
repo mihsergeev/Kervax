@@ -45,7 +45,7 @@ import (
 	"time"
 )
 
-const version = "2.78"
+const version = "2.79"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -401,6 +401,9 @@ type kubeInfo struct {
 	// сервисы NodePort и LoadBalancer: порты, открытые на каждой ноде кластера
 	NodePorts    []kubeNodePort `json:"nodeports,omitempty"`
 	ingressHosts []string       `json:"-"` // хосты из Ingress → вешаем на web_services, в отчёт не дублируем
+	// хосты маршрутов (Ingress, HTTPRoute) по backend-сервису "ns/сервис", по алфавиту, с капом:
+	// в алерте 5xx пода панель называет его сайты, а не голое имя
+	RouteHosts map[string][]string `json:"route_hosts,omitempty"`
 }
 
 // kubeJob - упавший Job: когда и почему (BackoffLimitExceeded, DeadlineExceeded)
@@ -7213,72 +7216,214 @@ func collectKube() *kubeInfo {
 	ki.NodePorts = kubeNodePorts(cl, kc)
 	ki.Volumes = kubeVolumes(cl, kc)
 	// домены маршрутов кластера: стандартный Ingress + Gateway API HTTPRoute
-	ki.ingressHosts = mergeSites(kubeIngressHosts(cl, kc), kubeGatewayHosts(cl, kc))
+	ingHosts, ingRoutes := kubeIngressHosts(cl, kc)
+	gwHosts, gwRoutes := kubeGatewayHosts(cl, kc)
+	ki.ingressHosts = mergeSites(ingHosts, gwHosts)
+	// какие из них ведут на какой сервис: панель называет сайт в алерте 5xx пода
+	ki.RouteHosts = mergeRouteHosts(ingRoutes, gwRoutes)
 	// куда эти домены ведут — для проверки сайтов в обход шлюза (probeSiteCluster)
 	kubeRefreshRoutes(cl, kc)
 	return ki
 }
 
-// kubeGatewayHosts — домены из Gateway API (HTTPRoute.spec.hostnames): Envoy Gateway/Traefik/
-// прочие, где маршруты не в Ingress. Пробуем v1, затем v1beta1. Нет CRD/прав → 404 → пусто.
-// Только хосты маршрутов, без секретов. Требует gateway.networking.k8s.io/httproutes (0.14).
-func kubeGatewayHosts(cl *http.Client, kc *kubeConf) []string {
-	parse := func(path string) []string {
-		var d struct {
-			Items []struct {
-				Spec struct {
-					Hostnames []string `json:"hostnames"`
-				} `json:"spec"`
-			} `json:"items"`
+// Кап route_hosts: ключей "ns/сервис" и хостов на ключ. Панели хватает двух доменов и
+// счетчика "+N"; кап держит отчет кластера с сотнями маршрутов в разумном размере.
+const (
+	routeHostsMaxKeys   = 100
+	routeHostsMaxPerKey = 20
+)
+
+// routeHostsAdd — хост маршрута к backend-сервису "ns/сервис" (без пустых и дублей).
+func routeHostsAdd(m map[string]map[string]bool, ns, svc, host string) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if ns == "" || svc == "" || host == "" {
+		return
+	}
+	k := ns + "/" + svc
+	if m[k] == nil {
+		m[k] = map[string]bool{}
+	}
+	m[k][host] = true
+}
+
+// routeHostsFinal — детерминированный вид с капом: ключи и хосты по алфавиту, первые N.
+// Пусто → nil (в отчете поля нет, omitempty).
+func routeHostsFinal(m map[string]map[string]bool) map[string][]string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) > routeHostsMaxKeys {
+		keys = keys[:routeHostsMaxKeys]
+	}
+	out := make(map[string][]string, len(keys))
+	for _, k := range keys {
+		hs := make([]string, 0, len(m[k]))
+		for h := range m[k] {
+			hs = append(hs, h)
 		}
-		if kubeGet(cl, kc, path, &d) != nil {
-			return nil
+		sort.Strings(hs)
+		if len(hs) > routeHostsMaxPerKey {
+			hs = hs[:routeHostsMaxPerKey]
 		}
-		var out []string
-		for _, it := range d.Items {
-			for _, h := range it.Spec.Hostnames {
-				if h != "" {
-					out = append(out, h)
+		out[k] = hs
+	}
+	return out
+}
+
+// mergeRouteHosts — route_hosts из Ingress и Gateway API в одну карту (с тем же капом).
+func mergeRouteHosts(parts ...map[string][]string) map[string][]string {
+	m := map[string]map[string]bool{}
+	for _, p := range parts {
+		for k, hs := range p {
+			ns, svc, _ := strings.Cut(k, "/")
+			for _, h := range hs {
+				routeHostsAdd(m, ns, svc, h)
+			}
+		}
+	}
+	return routeHostsFinal(m)
+}
+
+// kubeHTTPRouteList — HTTPRoute (Gateway API): хосты и backend-сервисы, больше ничего.
+type kubeHTTPRouteList struct {
+	Items []struct {
+		Metadata struct {
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+		Spec struct {
+			Hostnames []string `json:"hostnames"`
+			Rules     []struct {
+				BackendRefs []struct {
+					Group     string `json:"group"`
+					Kind      string `json:"kind"`
+					Name      string `json:"name"`
+					Namespace string `json:"namespace"`
+				} `json:"backendRefs"`
+			} `json:"rules"`
+		} `json:"spec"`
+	} `json:"items"`
+}
+
+// httpRouteHosts — домены маршрутов и какие из них ведут на какой сервис ("ns/сервис").
+// backendRef без namespace - сервис в namespace маршрута; не Service (другой kind/group) - мимо.
+func httpRouteHosts(d *kubeHTTPRouteList) ([]string, map[string][]string) {
+	var hosts []string
+	m := map[string]map[string]bool{}
+	for _, it := range d.Items {
+		for _, h := range it.Spec.Hostnames {
+			if h != "" {
+				hosts = append(hosts, h)
+			}
+		}
+		for _, r := range it.Spec.Rules {
+			for _, b := range r.BackendRefs {
+				if (b.Kind != "" && b.Kind != "Service") || (b.Group != "" && b.Group != "core") {
+					continue
+				}
+				ns := it.Metadata.Namespace
+				if b.Namespace != "" {
+					ns = b.Namespace
+				}
+				for _, h := range it.Spec.Hostnames {
+					routeHostsAdd(m, ns, b.Name, h)
 				}
 			}
 		}
-		return out
 	}
-	if h := parse("/apis/gateway.networking.k8s.io/v1/httproutes"); len(h) > 0 {
-		return h
+	return hosts, routeHostsFinal(m)
+}
+
+// kubeGatewayHosts — домены из Gateway API (HTTPRoute.spec.hostnames): Envoy Gateway/Traefik/
+// прочие, где маршруты не в Ingress. Пробуем v1, затем v1beta1. Нет CRD/прав → 404 → пусто.
+// Только хосты маршрутов и имена backend-сервисов, без секретов. Требует
+// gateway.networking.k8s.io/httproutes (0.14). Второе значение - хосты по сервисам (route_hosts).
+func kubeGatewayHosts(cl *http.Client, kc *kubeConf) ([]string, map[string][]string) {
+	parse := func(path string) ([]string, map[string][]string) {
+		var d kubeHTTPRouteList
+		if kubeGet(cl, kc, path, &d) != nil {
+			return nil, nil
+		}
+		return httpRouteHosts(&d)
+	}
+	if h, r := parse("/apis/gateway.networking.k8s.io/v1/httproutes"); len(h) > 0 {
+		return h, r
 	}
 	return parse("/apis/gateway.networking.k8s.io/v1beta1/httproutes")
 }
 
-// kubeIngressHosts — домены из Ingress-ресурсов кластера (spec.rules[].host). Панель
-// вешает их на ingress-контроллер (web_services), чтобы видеть, какие сайты он обслуживает.
-// Требует networking.k8s.io/ingresses:list (kube-setup v0.13); на старом RBAC вернёт 403 —
-// просто отдаём пусто, не ломаемся. Только ХОСТЫ маршрутов, без секретов/TLS-содержимого.
-func kubeIngressHosts(cl *http.Client, kc *kubeConf) []string {
-	var d struct {
-		Items []struct {
-			Spec struct {
-				Rules []struct {
-					Host string `json:"host"`
-				} `json:"rules"`
-			} `json:"spec"`
-		} `json:"items"`
-	}
-	if kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &d) != nil {
-		return nil
-	}
+// kubeIngressList — Ingress: хосты правил и backend-сервисы, больше ничего.
+type kubeIngressList struct {
+	Items []struct {
+		Metadata struct {
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+		Spec struct {
+			DefaultBackend *kubeIngressBackend `json:"defaultBackend"`
+			Rules          []struct {
+				Host string `json:"host"`
+				HTTP *struct {
+					Paths []struct {
+						Backend kubeIngressBackend `json:"backend"`
+					} `json:"paths"`
+				} `json:"http"`
+			} `json:"rules"`
+		} `json:"spec"`
+	} `json:"items"`
+}
+
+type kubeIngressBackend struct {
+	Service *struct {
+		Name string `json:"name"`
+	} `json:"service"`
+}
+
+// ingressHosts — домены Ingress (по алфавиту, без дублей) и хосты по сервисам ("ns/сервис").
+// Сервис backend'а Ingress всегда в namespace самого Ingress. Правило без http уходит
+// в defaultBackend; backend.resource (не сервис) пропускаем.
+func ingressHosts(d *kubeIngressList) ([]string, map[string][]string) {
 	seen := map[string]bool{}
 	var out []string
+	m := map[string]map[string]bool{}
 	for _, it := range d.Items {
+		ns := it.Metadata.Namespace
 		for _, r := range it.Spec.Rules {
 			if r.Host != "" && !seen[r.Host] {
 				seen[r.Host] = true
 				out = append(out, r.Host)
 			}
+			if r.HTTP == nil {
+				if b := it.Spec.DefaultBackend; b != nil && b.Service != nil {
+					routeHostsAdd(m, ns, b.Service.Name, r.Host)
+				}
+				continue
+			}
+			for _, p := range r.HTTP.Paths {
+				if p.Backend.Service != nil {
+					routeHostsAdd(m, ns, p.Backend.Service.Name, r.Host)
+				}
+			}
 		}
 	}
 	sort.Strings(out)
-	return out
+	return out, routeHostsFinal(m)
+}
+
+// kubeIngressHosts — домены из Ingress-ресурсов кластера (spec.rules[].host). Панель
+// вешает их на ingress-контроллер (web_services), чтобы видеть, какие сайты он обслуживает.
+// Требует networking.k8s.io/ingresses:list (kube-setup v0.13); на старом RBAC вернёт 403 —
+// просто отдаём пусто, не ломаемся. Только ХОСТЫ маршрутов и имена сервисов, без
+// секретов/TLS-содержимого. Второе значение - хосты по сервисам (route_hosts).
+func kubeIngressHosts(cl *http.Client, kc *kubeConf) ([]string, map[string][]string) {
+	var d kubeIngressList
+	if kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &d) != nil {
+		return nil, nil
+	}
+	return ingressHosts(&d)
 }
 
 // kubeCronJobs — расписания заданий кластера (обычно единицы). Панель по ним понимает,
