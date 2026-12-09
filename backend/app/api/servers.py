@@ -589,6 +589,8 @@ async def _write_agent_allowlist(session) -> None:
 
 _PEM_CERT = re.compile(
     r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
+
+
 def panel_ca_pem() -> str:
     """Корень, которым подписан сертификат панели, если он не из публичного CA: data/panel-ca.crt.
 
