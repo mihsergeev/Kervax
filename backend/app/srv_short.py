@@ -406,6 +406,48 @@ def _route_hosts(routes, ns: str, name: str) -> tuple[list[str], int] | None:
     return _route_entry(routes[mine[0]]) if len(mine) == 1 else None
 
 
+def _log_head(raw: str) -> tuple[re.Match | None, str, str]:
+    """Подпись лога -> (подпись с доменами в скобках, namespace пода, имя ворклоада)."""
+    m = _WEB_LABEL.fullmatch(raw)
+    head = m.group(1) if m else raw
+    pod = _WEB_POD.fullmatch(head)
+    ns = pod.group(1) if pod else ""
+    return m, ns, podnames.workload(head.rsplit("/", 1)[-1] if "/" in head else head)
+
+
+def _top_hosts(hosts) -> list[str]:
+    """Домены разбивки 5xx по $host, где ошибок больше - первым."""
+    return [str(h) for h, n in sorted((hosts if isinstance(hosts, dict) else {}).items(),
+                                      key=lambda kv: -kv[1]) if n and n > 0]
+
+
+def log_hosts(where: dict, label):
+    """Разбивка 5xx по доменам именно этого лога. Без разбивки по логам (старая история) общий
+    список годится, только когда лог один: иначе к логу пристали бы сайты соседнего."""
+    by_log = where.get("hosts_by_log")
+    if isinstance(by_log, dict):
+        return by_log.get(label)
+    return where.get("hosts") if len([x for x in where.get("logs") or [] if x[1] > 0]) == 1 else None
+
+
+def report_routes(rep):
+    """kube.route_hosts отчета агента (2.79): домены маршрутов кластера по сервисам; иначе None."""
+    kube = rep.get("kube") if isinstance(rep, dict) else None
+    return kube.get("route_hosts") if isinstance(kube, dict) else None
+
+
+def route_sites(raw: str, hosts, routes) -> str:
+    """Домены маршрутов кластера, которые получает лог пода ("a.example.test, b.example.test +3"),
+    '' - не получает: у лога свои домены (разбивка по $host, подпись), это не под или маршрут
+    неоднозначен (_route_hosts). Один выбор для короткого алерта (_web_log) и полного текста
+    (collector.web_where_text)."""
+    m, ns, head = _log_head(raw)
+    if _top_hosts(hosts) or m or not ns:
+        return ""
+    routed = _route_hosts(routes, ns, head)
+    return _doms(*routed) if routed else ""
+
+
 def _web_log(raw: str, hosts, routes=None) -> str:
     """Лог в строке алерта 5xx: "web (ads.example.test)". По одному "web" непонятно, какой сайт
     падает. Сначала домены из разбивки ошибок по $host (helper 0.21) - сайты, где именно 5xx,
@@ -414,13 +456,8 @@ def _web_log(raw: str, hosts, routes=None) -> str:
     У пода без своих доменов - хосты маршрутов к его сервису или единственного сервиса его
     namespace (routes - kube.route_hosts отчета). Не больше двух доменов и "+N", как в подписи.
     Доменов нет - под называем с namespace ("shop-prod/web"): одно "web" в кластере ни о чем не говорит."""
-    top = [str(h) for h, n in sorted((hosts if isinstance(hosts, dict) else {}).items(),
-                                     key=lambda kv: -kv[1]) if n and n > 0]
-    m = _WEB_LABEL.fullmatch(raw)
-    head = m.group(1) if m else raw
-    pod = _WEB_POD.fullmatch(head)
-    ns = pod.group(1) if pod else ""
-    head = podnames.workload(head.rsplit("/", 1)[-1] if "/" in head else head)
+    top = _top_hosts(hosts)
+    m, ns, head = _log_head(raw)
     if top:
         if not m and (raw in top or ", " in raw or _WEB_MORE.search(raw)):
             return _doms(top)  # подпись - сами домены общего лога: называем те, что падают
@@ -428,8 +465,8 @@ def _web_log(raw: str, hosts, routes=None) -> str:
     many = bool(m and "/" in m.group(1) and ("," in m.group(2) or " +" in m.group(2)))
     if m and not many:
         return f"{head} ({m.group(2)})"
-    if ns and not many and (routed := _route_hosts(routes, ns, head)):
-        return f"{head} ({_doms(*routed)})"
+    if routed := route_sites(raw, hosts, routes):
+        return f"{head} ({routed})"
     return f"{ns}/{head}" if ns else head
 
 
@@ -573,11 +610,7 @@ def _short(key: str, ctx: dict, s, level: int):
             if cause:
                 why = web_upstream.KINDS.get(str(cause.get("k")), "")
         if logs:
-            by_log = w.get("hosts_by_log")
-            hosts = by_log.get(logs[0][0]) if isinstance(by_log, dict) else (
-                w.get("hosts") if len(logs) == 1 else None)
-            kube = rep.get("kube") if isinstance(rep, dict) else None
-            label = _web_log(str(logs[0][0]), hosts, kube.get("route_hosts") if isinstance(kube, dict) else None)
+            label = _web_log(str(logs[0][0]), log_hosts(w, logs[0][0]), report_routes(rep))
             facts.append(label + (f": {codes[0][0]}" if codes else "") + (f", бэкенд {why}" if why else ""))
         elif codes:
             facts.append(f"код {codes[0][0]}")

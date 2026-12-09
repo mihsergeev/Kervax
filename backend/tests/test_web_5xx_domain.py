@@ -231,3 +231,115 @@ def test_route_host_count_is_capped():
     entry = {"h": ["a.example.test", "b.example.test", "c.example.test"], "n": 10 ** 12}
     assert _line("shop-prod/web-7d9f8b6c5d-x2kqz", {"route_hosts": {"shop-prod/web": entry}}) == \
         "web (a.example.test, b.example.test +9997): 500"
+
+
+# The full text (alert history, "what was noisy") names the same sites as the short alert
+
+
+def _full(where, routes=ROUTES):
+    return collector.web_where_text(where, routes)
+
+
+def test_full_text_names_route_sites_of_the_pod():
+    txt = _full(_where("shop-prod/web-7d9f8b6c5d-x2kqz"))
+    assert txt.startswith(". Больше всего: shop-prod/web-7d9f8b6c5d-x2kqz (shop.example.test, www.shop.example.test) - 41."), txt
+    # "+N" and the only routed service of the namespace, as in the short alert
+    assert "blog-prod/blog-7d9f8b6c5d-x2kqz (blog.example.test, a.blog.example.test +39) - 41" in \
+        _full(_where("blog-prod/blog-7d9f8b6c5d-x2kqz"))
+    assert "shop-dash-prod/dash-web-g2 (dash-api.example.test, dash-old.example.test +5) - 41" in \
+        _full(_where("shop-dash-prod/dash-web-g2"))
+    # the history noise report keeps the sites with the pod
+    body = "5.10% запросов за 15 минут закончились ошибкой 5xx (41 из 800)" + txt
+    assert alert_what._web5xx(body, [])[0][0] == \
+        "ошибки 5xx на shop-prod/web-7d9f8b6c5d-x2kqz (shop.example.test, www.shop.example.test)"
+
+
+def test_full_text_takes_route_sites_for_each_log():
+    where = _where("shop-prod/web-7d9f8b6c5d-x2kqz")
+    where["logs"] = [["shop-prod/web-7d9f8b6c5d-x2kqz", 41], ["shop-prod/worker-7d9f8b6c5d-x2kqz", 3],
+                     ["blog-prod/blog-7d9f8b6c5d-x2kqz", 2]]
+    txt = _full(where)
+    assert ("Больше всего: shop-prod/web-7d9f8b6c5d-x2kqz (shop.example.test, www.shop.example.test) - 41, "
+            "shop-prod/worker-7d9f8b6c5d-x2kqz - 3 и ещё 1 лог(а).") in txt, txt
+
+
+@pytest.mark.parametrize("label", [
+    "shop-prod/worker-7d9f8b6c5d-x2kqz",  # two routed services in the namespace
+    "kube-system/rke2-ingress-nginx-controller-x2kqz",  # a routing controller
+    "ingress-nginx/ingress-nginx-controller (a.example.test, b.example.test +7)",
+    "shop-prod/web-7d9f8b6c5d-x2kqz (own.example.test)",  # its own nginx names its site
+    "web", "access.log", "/var/log/nginx/access.log", "nginx (form.shop.example, mobile.shop.example +2)",
+])
+def test_full_text_adds_no_route_sites_where_the_short_alert_does_not(label):
+    assert _full(_where(label)) == collector.web_where_text(_where(label))
+    assert f"Больше всего: {collector._where_label(label)} - 41." in _full(_where(label))
+
+
+def test_full_text_route_sites_come_after_the_host_breakdown():
+    label = "shop-prod/web-7d9f8b6c5d-x2kqz"
+    where = _where(label, {"pay.example.test": 41}, hosts_by_log={label: {"pay.example.test": 41}})
+    txt = _full(where)
+    # the failing site is named by the host split line, the routes of the service are not added
+    assert "Больше всего: shop-prod/web-7d9f8b6c5d-x2kqz - 41. По доменам: pay.example.test - 41." in txt, txt
+    assert "shop.example.test" not in txt
+
+
+@pytest.mark.parametrize("routes", [None, {}, "junk", {"shop-prod/web": {"h": [], "n": 0}},
+                                    {"shop-prod/web": ["shop.example.test"]}])
+def test_full_text_without_usable_routes_stays_as_before(routes):
+    where = _where("shop-prod/web-7d9f8b6c5d-x2kqz")
+    assert _full(where, routes) == collector.web_where_text(where)
+    assert "Больше всего: shop-prod/web-7d9f8b6c5d-x2kqz - 41." in _full(where, routes)
+
+
+@pytest.mark.parametrize("label", [
+    "shop-prod/web-7d9f8b6c5d-x2kqz", "blog-prod/blog-7d9f8b6c5d-x2kqz", "shop-dash-prod/dash-web-g2",
+    "shop-prod/worker-7d9f8b6c5d-x2kqz", "kube-system/rke2-ingress-nginx-controller-x2kqz", "web",
+    "shop-prod/web-7d9f8b6c5d-x2kqz (own.example.test)",
+])
+def test_short_and_full_text_name_the_same_route_sites(label):
+    where = _where(label)
+    sites = srv_short.route_sites(label, srv_short.log_hosts(where, label), ROUTES)
+    short = _line(label)
+    full = _full(where)
+    if sites:
+        assert f"({sites})" in short and f"({sites}) - 41" in full
+    else:
+        assert "shop.example.test" not in short + full and "dash-api" not in short + full
+
+
+async def test_sent_alert_history_names_route_sites(tmp_path, monkeypatch):
+    """The whole send path: the report of the node carries kube.route_hosts, the chat and the
+    history text name the same sites of the failing pod."""
+    from app.alerts import full_text
+    from app.config import Settings
+    from app.models import Server, ServerMetric
+
+    engine, factory = await _panel(tmp_path, "routes.db")
+    now = datetime.now(timezone.utc)
+    label = "shop-prod/web-7d9f8b6c5d-x2kqz"
+    async with factory() as s:
+        s.add(Server(name="k8s-a", token_hash="x", enabled=True, backup_not_required=True,
+                     last_seen=now, last_report={"cpu_percent": 20, "kube": {"route_hosts": ROUTES}},
+                     cpu_alert_percent=0, mem_alert_percent=0, disk_alert_percent=0, web_5xx_alert_percent=0.05))
+        await s.commit()
+        for m in range(15):
+            ts = now - timedelta(minutes=m)
+            s.add(ServerMetric(server_id=1, ts=ts, cpu_percent=20, web_rpm=1000, web_5xx=40))
+            s.add(WebErrorSample(server_id=1, ts=ts, src_ts=1000 + m, e5=40, rpm=1000, log="k8s:" + label,
+                                 label=label, codes={"500": 40}, paths=[{"p": "/api", "n": 40}]))
+        await s.commit()
+    sent: list = []
+
+    async def fake_send(cfg, text, parse_mode=None):
+        sent.append(text)
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", fake_send)
+    await collector.evaluate_servers(factory, Settings(alert_webhook="http://hook"), now)
+    await engine.dispose()
+    msg = [m for m in sent if "5xx" in str(m)]
+    assert len(msg) == 1, sent
+    assert "web (shop.example.test, www.shop.example.test): 500" in str(msg[0]), msg[0]
+    assert "Больше всего: shop-prod/web-7d9f8b6c5d-x2kqz (shop.example.test, www.shop.example.test) - 600." \
+        in full_text(msg[0]), full_text(msg[0])
