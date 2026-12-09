@@ -242,12 +242,12 @@ class MonitorTransport(httpx.AsyncBaseTransport):
     def __init__(
         self, verify: bool, allow_internal: bool, timeout: float,
         address: str | None = None, dns_timeout: float | None = None,
-        failover_on_timeout: bool = False,
+        failover_on_timeout: bool = False, keepalive: bool = False,
     ):
         # The pool sees numeric origins. Don't reuse TLS connections for another hostname.
-        self.transport = httpx.AsyncHTTPTransport(
-            verify=verify, limits=httpx.Limits(max_keepalive_connections=0),
-        )
+        # keepalive only for a transport that serves one hostname (alerts._Link: one per origin)
+        limits = {} if keepalive else {"limits": httpx.Limits(max_keepalive_connections=0)}
+        self.transport = httpx.AsyncHTTPTransport(verify=verify, **limits)
         self.allow_internal = allow_internal
         self.timeout = timeout
         self.first: str | None = None

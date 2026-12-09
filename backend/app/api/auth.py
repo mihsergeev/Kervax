@@ -11,7 +11,6 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from sqlalchemy import and_, func, or_, select, update
 
@@ -506,19 +505,18 @@ _TG_TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{30,}")
 async def _tg_api(session, user: User) -> tuple[str, str]:
     """(база api, токен) для этой учётки: свой бот либо общий бот панели."""
     cfg = await settings_store.get_alert_config(session, get_settings())
-    api = (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")
-    return api, (user.tg_token or cfg.get("telegram_token") or "")
+    return alerts.tg_base(cfg.get("telegram_api")), (user.tg_token or cfg.get("telegram_token") or "")
 
 
 async def _bot_name(api: str, token: str) -> str:
     if not token:
         return ""
     try:
-        async with httpx.AsyncClient(timeout=10) as http:
-            r = await http.get(f"{api}/bot{token}/getMe")
-            if r.status_code != 200:  # не raise_for_status: в его тексте адрес с токеном
-                return ""
-            return "@" + (r.json().get("result", {}).get("username") or "")
+        # тот же путь, что у алертов: адрес API проверяется и закрепляется на каждом запросе
+        r = await alerts.tg_request(f"{api}/bot{token}/getMe", method="GET", timeout=10)
+        if r.status_code != 200:  # не raise_for_status: в его тексте адрес с токеном
+            return ""
+        return "@" + (r.json().get("result", {}).get("username") or "")
     except Exception:  # noqa: BLE001 — имя бота не критично, покажем пустым
         return ""
 
@@ -580,11 +578,11 @@ async def telegram_confirm(user: CurrentUser, session: SessionDep) -> TelegramOu
             "Код еще не дошел до бота - отправьте его и нажмите еще раз через пару секунд",
         )
     try:
-        async with httpx.AsyncClient(timeout=15) as http:
-            r = await http.get(f"{api}/bot{token}/getUpdates", params={"limit": 100})
-            if r.status_code != 200:  # не raise_for_status: в его тексте адрес с токеном
-                raise RuntimeError(f"HTTP {r.status_code}")
-            updates = r.json().get("result", [])
+        r = await alerts.tg_request(f"{api}/bot{token}/getUpdates", params={"limit": 100}, method="GET",
+                                    timeout=15)
+        if r.status_code != 200:  # не raise_for_status: в его тексте адрес с токеном
+            raise RuntimeError(f"HTTP {r.status_code}")
+        updates = r.json().get("result", [])
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY, "Не удалось опросить бота"

@@ -14,7 +14,6 @@ import re
 import tempfile
 import time
 
-import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import alerts, panel_errors, settings_store
@@ -119,16 +118,16 @@ async def probe_alert_channel(cfg: dict) -> bool:
     token, chat = cfg.get("telegram_token"), cfg.get("telegram_chat")
     if not (token and chat):
         return True  # только вебхук — активно не проверяем
-    base = (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")
+    base = alerts.tg_base(cfg.get("telegram_api"))
     for attempt in range(2):  # 1 ретрайт, чтобы сгладить одиночный сетевой блип
         try:
-            async with httpx.AsyncClient(timeout=10) as http:
-                r = await http.get(f"{base}/bot{token}/getMe")
-                if r.status_code == 200 and r.json().get("ok") is True:
-                    return True
-                # 200-но-не-ok / 401 = невалидный токен → ретрай не поможет
-                if r.status_code in (401, 404):
-                    return False
+            # путь алертов: адрес API проверяется и закрепляется на каждом запросе
+            r = await alerts.tg_request(f"{base}/bot{token}/getMe", method="GET", timeout=10)
+            if r.status_code == 200 and r.json().get("ok") is True:
+                return True
+            # 200-но-не-ok / 401 = невалидный токен → ретрай не поможет
+            if r.status_code in (401, 404):
+                return False
         except Exception:  # noqa: BLE001 — таймаут/сеть: попробуем ещё раз
             pass
         if attempt == 0:

@@ -54,6 +54,14 @@ async def backend_errors(monkeypatch) -> list[str]:
     async with alerts._link():
         await alerts.send_alert(tg, "первое")
         out += await alerts.send_alert(tg, "второе")  # Telegram уже не ответил: остальное не шлем
+    # адрес Bot API проверяется так же, как вебхук: метаданные, нет имени в DNS (test_telegram_address.py)
+    for answers in (["169.254.169.254"], []):
+        async def resolve(host, timeout, answers=answers):
+            return list(answers)
+
+        monkeypatch.setattr(net_guard, "_resolve", resolve)
+        out += await alerts.send_alert(tg, "третье")
+    out.append(f"Telegram: {alerts.TG_INTERNAL_TEXT}")
     # смена имени на внутренний адрес посреди пачки (test_webhook_transport.py) - текст тот же
     out.append(f"Webhook: {alerts.HOOK_INTERNAL_TEXT}")
     return list(dict.fromkeys(out))
@@ -66,7 +74,8 @@ async def test_send_errors_are_translated_whole(monkeypatch, tmp_path):
     texts = await backend_errors(monkeypatch)
     for part in ("Webhook: " + alerts.HOOK_FORBIDDEN_TEXT, "Webhook: " + alerts.HOOK_DNS_TEXT,
                  "Webhook: не отвечает (ConnectError)", "Webhook: не отвечает (ConnectTimeout)",
-                 "Telegram не отвечает (ConnectTimeout)"):
+                 "Telegram не отвечает (ConnectTimeout)", "Telegram: " + alerts.TG_FORBIDDEN_TEXT,
+                 "Telegram: " + alerts.TG_DNS_TEXT):
         assert any(part in t for t in texts), (part, texts)
     src = tmp_path / "texts.json"
     src.write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")

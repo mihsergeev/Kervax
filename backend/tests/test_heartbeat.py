@@ -53,6 +53,8 @@ async def test_heartbeat_loop_writes_immediately(tmp_path, monkeypatch):
 
 
 async def test_heartbeat_probe_channel(monkeypatch):
+    import httpx
+
     from app import heartbeat
 
     # каналов нет → проверять нечего → ок
@@ -79,14 +81,14 @@ async def test_heartbeat_probe_channel(monkeypatch):
         async def get(self, url):
             return Resp()
 
-    monkeypatch.setattr("app.heartbeat.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
     assert await heartbeat.probe_alert_channel(cfg) is True
 
     class FailClient(FakeClient):
         async def get(self, url):
             raise RuntimeError("api.telegram.org заблокирован")
 
-    monkeypatch.setattr("app.heartbeat.httpx.AsyncClient", FailClient)
+    monkeypatch.setattr(httpx, "AsyncClient", FailClient)
     assert await heartbeat.probe_alert_channel(cfg) is False
 
 
@@ -112,3 +114,4 @@ async def test_heartbeat_drops_unsafe_channel_values(tmp_path):
     lines = (data / "heartbeat").read_text().splitlines()
     assert {"tg_chat=-1001234567890", "tg_api=http://192.0.2.10:8081",
             "webhook=https://hook.example.test/kervax"} <= set(lines)
+

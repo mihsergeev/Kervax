@@ -362,6 +362,12 @@ TG_MAX = 4000
 # connect короткий: недоступный api.telegram.org должен давать отказ за секунды, а не держать
 # тик минутами; read длиннее - Telegram бывает медленным, но отвечает
 TG_TIMEOUT = httpx.Timeout(10, connect=4)
+TG_API = "https://api.telegram.org"
+
+
+def tg_base(api: str | None) -> str:
+    """Адрес Bot API без слэша в конце: свой сервер из настроек или env, иначе api.telegram.org."""
+    return (api or TG_API).rstrip("/")
 
 _TAG = re.compile(r"<[^>]+>")
 _OPEN_CLOSE = re.compile(r"<(/?)([a-zA-Z][\w-]*)[^>]*>")
@@ -478,10 +484,11 @@ def _tg_error(r, code: int, chat: str) -> str:
 
 
 async def _post(http, url: str, payload: dict):
-    if http is not None:
+    """POST в Bot API: через связь пачки (_Link) или свою на один вызов (tg_request), готовый
+    httpx-клиент - как есть."""
+    if http is not None and not isinstance(http, _Link):
         return await http.post(url, json=payload)
-    async with httpx.AsyncClient(timeout=TG_TIMEOUT) as own:
-        return await own.post(url, json=payload)
+    return await tg_request(url, json=payload, link=http)
 
 
 async def tg_send(
@@ -495,9 +502,9 @@ async def tg_send(
     обычным текстом, кнопки те же. Снова 4xx (кроме 429) - TgRejected: повтор не поможет.
     Сеть, таймаут, 5xx и 429 - обычное исключение, повтор на следующем тике.
     В тексте ошибки нет адреса запроса: в нем токен бота, а ошибка видна в настройках и логах.
-    http - общий клиент на всю пачку (dispatch); без него - свой клиент на одно сообщение."""
-    base = (api or "https://api.telegram.org").rstrip("/")
-    url = f"{base}/bot{token}/sendMessage"
+    http - связь пачки (_Link, dispatch); без нее - своя на одно сообщение. Адрес API проверяется
+    и закрепляется на каждом запросе (_Link.request)."""
+    url = f"{tg_base(api)}/bot{token}/sendMessage"
     html_mode = (parse_mode or "").upper() == "HTML"
     payload = {"chat_id": chat, "text": _clip(text, html_mode), "disable_web_page_preview": True}
     if parse_mode:
@@ -558,42 +565,74 @@ _HOOK_TRANSPORT_TEXT = {
     net_guard.INTERNAL_TEXT: HOOK_INTERNAL_TEXT,
     net_guard.DNS_FAILED_TEXT: HOOK_DNS_TEXT,
 }
+# Свой адрес Bot API (tg_base) задает админ или env панели и проверяется так же, как вебхук
+TG_FORBIDDEN_TEXT = "адрес API Telegram закрыт (метаданные облака, link-local)"
+TG_INTERNAL_TEXT = "имя API Telegram стало указывать на внутренний адрес, отправка остановлена"
+TG_DNS_TEXT = "имя API Telegram не находится в DNS"
+_TG_TRANSPORT_TEXT = {
+    net_guard.FORBIDDEN_TEXT: TG_FORBIDDEN_TEXT,
+    net_guard.INTERNAL_TEXT: TG_INTERNAL_TEXT,
+    net_guard.DNS_FAILED_TEXT: TG_DNS_TEXT,
+}
+
+
+def _origin(url: str):
+    try:
+        parts = urlsplit(url)
+        return parts.scheme.lower(), (parts.hostname or "").rstrip("."), parts.port
+    except ValueError:
+        return url
 
 
 class _Link:
-    """Связь на одну отправку пачки (dispatch): один http-клиент на все сообщения и память о
-    том, что Telegram или вебхук не отвечают. Без нее при недоступном api.telegram.org каждое
-    сообщение ждало свой таймаут, и тик растягивался на минуты."""
+    """Связь на одну отправку пачки (dispatch): http-клиенты на все сообщения и память о том, что
+    Telegram или вебхук не отвечают. Без нее при недоступном api.telegram.org каждое сообщение
+    ждало свой таймаут, и тик растягивался на минуты.
+
+    Адреса Bot API и вебхука задает админ (или env панели): внутренний адрес законен, а метаданные
+    облака, link-local и мультикаст закрыты (app/net_guard.py). Все запросы в Telegram и вебхук
+    идут через request(), и адрес проверяется и закрепляется на каждом запросе."""
 
     def __init__(self) -> None:
         self._stack: AsyncExitStack | None = None
-        self.http = None
-        self.hook_http = None
-        self.hook_proxied = False
+        self._clients: dict = {}
         self.tg_down = ""
         self.hook_down = ""
         self.hook_err: str | None = None  # None - вебхук не звали, "" - принял, иначе ошибка
 
-    async def client(self):
-        if self.http is None:
+    async def client(self, url: str, timeout=None):
+        """Клиент на всю пачку для адреса url. Без прокси - свой на каждый адрес (схема, хост, порт)
+        с транспортом net_guard.MonitorTransport: адрес проверяется и закрепляется на каждом
+        запросе, а имя, сменившее посреди пачки внешний адрес на внутренний, дальше не идет. Через
+        прокси из окружения (решение как у httpx, net_guard.env_proxied) - обычный клиент: адрес
+        резолвит прокси, а имя проверяет request() по DNS панели."""
+        proxied = net_guard.env_proxied(url)
+        key = ("proxy" if proxied else _origin(url), timeout)
+        if key not in self._clients:
             self._stack = self._stack or AsyncExitStack()
-            self.http = await self._stack.enter_async_context(httpx.AsyncClient(timeout=TG_TIMEOUT))
-        return self.http
-
-    async def hook_client(self, url: str):
-        """Клиент вебхука на всю пачку. Без прокси - со своим транспортом (net_guard.MonitorTransport):
-        адрес проверяется и закрепляется на каждом запросе. С прокси из окружения - общий клиент."""
-        if self.hook_http is None:
-            if net_guard.env_proxied(url):
-                self.hook_proxied = True
-                self.hook_http = await self.client()
+            limit = TG_TIMEOUT if timeout is None else timeout
+            if proxied:
+                http = httpx.AsyncClient(timeout=limit)
             else:
-                self._stack = self._stack or AsyncExitStack()
+                # клиент на один адрес: соединение можно держать между сообщениями пачки, оно
+                # идет только на адрес, проверенный для этого же запроса
                 transport = net_guard.MonitorTransport(verify=True, allow_internal=True, timeout=TG_TIMEOUT.connect,
-                                                       dns_timeout=TG_TIMEOUT.connect, failover_on_timeout=True)
-                self.hook_http = await self._stack.enter_async_context(
-                    httpx.AsyncClient(timeout=TG_TIMEOUT, transport=transport, trust_env=False))
-        return self.hook_http
+                                                       dns_timeout=TG_TIMEOUT.connect, failover_on_timeout=True,
+                                                       keepalive=True)
+                http = httpx.AsyncClient(timeout=limit, transport=transport, trust_env=False)
+            self._clients[key] = await self._stack.enter_async_context(http)
+        return self._clients[key]
+
+    async def request(self, url: str, *, json: dict | None = None, params: dict | None = None,
+                      method: str = "POST", timeout=None):
+        """Запрос в Bot API или вебхук. timeout - свой лимит (long polling бота), иначе TG_TIMEOUT."""
+        http = await self.client(url, timeout)
+        if (net_guard.env_proxied(url)
+                and await net_guard.host_class(urlsplit(url).hostname or "", TG_TIMEOUT.connect) == net_guard.FORBIDDEN):
+            raise httpx.ConnectError(net_guard.FORBIDDEN_TEXT)
+        if method == "GET":
+            return await (http.get(url, params=params) if params else http.get(url))
+        return await http.post(url, json=json)
 
     async def close(self) -> None:
         if self._stack is not None:
@@ -601,7 +640,7 @@ class _Link:
                 await self._stack.aclose()
             except Exception:  # noqa: BLE001
                 log.warning("http-клиент алертов не закрыт", exc_info=True)
-        self._stack, self.http, self.hook_http = None, None, None
+        self._stack, self._clients = None, {}
 
     async def tg(self, api: str, token: str, chat: str, text: str, parse_mode: str | None = None,
                  reply_markup: dict | None = None) -> int | None:
@@ -609,9 +648,9 @@ class _Link:
             raise TgDown(self.tg_down)
         try:
             text = notification_text.brief(text, (parse_mode or '').upper() == 'HTML')
-            return await tg_send(api, token, chat, text, parse_mode, reply_markup, http=await self.client())
+            return await tg_send(api, token, chat, text, parse_mode, reply_markup, http=self)
         except httpx.TransportError as exc:  # таймаут, коннект: остальным сообщениям то же самое
-            self.tg_down = f"Telegram не отвечает ({type(exc).__name__}), остальное в этот раз не слали"
+            self.tg_down = _tg_down_text(exc)
             raise
 
     async def hook(self, url: str, text: str, parse_mode: str | None) -> str:
@@ -621,11 +660,7 @@ class _Link:
         else:
             try:
                 text = notification_text.brief(text, (parse_mode or '').upper() == 'HTML')
-                http = await self.hook_client(url)
-                if (self.hook_proxied
-                        and await net_guard.host_class(urlsplit(url).hostname or "", TG_TIMEOUT.connect) == net_guard.FORBIDDEN):
-                    raise httpx.ConnectError(net_guard.FORBIDDEN_TEXT)
-                r = await http.post(url, json={"text": webhook_text(text, parse_mode)})
+                r = await self.request(url, json={"text": webhook_text(text, parse_mode)})
                 code = _status(r)
                 # без адреса: в адресе вебхука бывает секрет (у Discord токен прямо в пути),
                 # а raise_for_status кладет его в текст ошибки - и на 3xx тоже
@@ -640,6 +675,14 @@ class _Link:
                 err = str(exc)[:300]
         self.hook_err = err
         return err
+
+
+def _tg_down_text(exc: Exception) -> str:
+    if str(exc) in _TG_TRANSPORT_TEXT.values():
+        return str(exc)  # закрытый адрес API: остальным сообщениям пачки то же самое
+    if str(exc) in _TG_TRANSPORT_TEXT:
+        return _TG_TRANSPORT_TEXT[str(exc)]
+    return f"Telegram не отвечает ({type(exc).__name__}), остальное в этот раз не слали"
 
 
 _LINK: contextvars.ContextVar[_Link | None] = contextvars.ContextVar("kervax_alert_link", default=None)
@@ -660,6 +703,24 @@ async def _link():
     finally:
         _LINK.reset(token)
         await own.close()
+
+
+async def tg_request(url: str, *, json: dict | None = None, params: dict | None = None,
+                     method: str = "POST", timeout=None, link: _Link | None = None):
+    """Единственный путь запросов в Bot API (алерты, правки, бот, привязка чата, само-проверка
+    канала): адрес проверяется и закрепляется на каждом запросе (_Link.request), как у вебхука.
+    link - связь пачки, без нее - текущая (dispatch) или своя на один вызов. Адрес строит
+    вызывающий: f"{tg_base(api)}/bot{token}/...". Закрытый адрес - ConnectError с текстом про API
+    Telegram (TG_*_TEXT), без адреса запроса: в нем токен бота."""
+    try:
+        if link is not None:
+            return await link.request(url, json=json, params=params, method=method, timeout=timeout)
+        async with _link() as own:
+            return await own.request(url, json=json, params=params, method=method, timeout=timeout)
+    except httpx.ConnectError as exc:
+        if str(exc) in _TG_TRANSPORT_TEXT:
+            raise httpx.ConnectError(_TG_TRANSPORT_TEXT[str(exc)]) from exc
+        raise
 
 
 class SendErrors(list):
@@ -759,7 +820,7 @@ def _digest(messages: list[str]) -> str:
 
 async def tg_edit(cfg: dict, chat: str, message_id: int, text: str, reply_markup: dict | None) -> None:
     """Поправить отправленное сообщение: дописать статус и сменить кнопки. Сбой не страшен."""
-    base = (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")
+    base = tg_base(cfg.get("telegram_api"))
     try:
         async with _link() as link:
             if link.tg_down:
@@ -770,9 +831,9 @@ async def tg_edit(cfg: dict, chat: str, message_id: int, text: str, reply_markup
             if reply_markup is not None:
                 body["reply_markup"] = reply_markup
             try:
-                await (await link.client()).post(f"{base}/bot{cfg['telegram_token']}/editMessageText", json=body)
+                await tg_request(f"{base}/bot{cfg['telegram_token']}/editMessageText", json=body, link=link)
             except httpx.TransportError as exc:
-                link.tg_down = f"Telegram не отвечает ({type(exc).__name__}), остальное в этот раз не слали"
+                link.tg_down = _tg_down_text(exc)
                 raise
     except Exception:  # noqa: BLE001
         log.warning("сообщение %s/%s не поправлено", chat, message_id, exc_info=True)

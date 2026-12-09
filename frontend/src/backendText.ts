@@ -10,6 +10,11 @@ type Rule = [RegExp, string]
 const PHRASES: Rule[] = [
   // ошибки отправки алерта ("Тест", проверка чата): "Webhook: ..." (alerts.py _Link.hook,
   // HOOK_*_TEXT) и "Telegram: ..." (_Link.tg), панель склеивает их через "; "
+  [/адрес API Telegram закрыт \(метаданные облака, link-local\)/g,
+    'the Telegram API address is closed (cloud metadata, link-local)'],
+  [/имя API Telegram стало указывать на внутренний адрес, отправка остановлена/g,
+    'the Telegram API name now points to an internal address, sending stopped'],
+  [/имя API Telegram не находится в DNS/g, 'the Telegram API name is not found in DNS'],
   [/адрес закрыт \(метаданные облака, link-local\)/g, 'the address is closed (cloud metadata, link-local)'],
   [/имя вебхука стало указывать на внутренний адрес, отправка остановлена/g,
     'the webhook name now points to an internal address, sending stopped'],
