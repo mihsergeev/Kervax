@@ -138,15 +138,38 @@ async def test_missing_target_is_404(client, auth_headers):
 
 
 @pytest.mark.parametrize("kind", ["servers", "checks"])
-async def test_parallel_saves_from_one_base_keep_one(client, auth_headers, kind):
+async def test_parallel_saves_from_one_base_keep_one(client, auth_headers, monkeypatch, kind):
     """Несколько вкладок сохраняют одновременно с одного исходного: пишет одна, остальные - 409
-    с ее заметкой. На PostgreSQL второй UPDATE ждет строку и перечитывает условие."""
+    с ее заметкой. На PostgreSQL второй UPDATE ждет строку и перечитывает условие.
+
+    Детерминированно: все запросы доходят до UPDATE заметки и только потом идут дальше (барьер на
+    AsyncSession.execute). Все, что запрос прочитал раньше, прочитано до чужих записей: проверка
+    "прочитать note_at, сравнить в Python, потом UPDATE без условия" здесь пускает все четыре."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.dml import Update
+
     url = await _target(client, auth_headers, kind)
+    table = "servers" if kind == "servers" else "checks"
     r = await client.put(url, json={"text": "base"}, headers=auth_headers)
     base_at = r.json()["note_at"]
     texts = [f"tab {n}" for n in range(4)]
+    arrived: list[int] = []
+    all_in = asyncio.Event()
+    original = AsyncSession.execute
+
+    async def gated(self, statement, *args, **kwargs):
+        if isinstance(statement, Update) and getattr(statement.table, "name", None) == table:
+            arrived.append(1)
+            if len(arrived) >= len(texts):
+                all_in.set()
+            await asyncio.wait_for(all_in.wait(), timeout=10)
+        return await original(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", gated)
     responses = await asyncio.gather(*[
         client.put(url, json={"text": t, "expected_note_at": base_at}, headers=auth_headers) for t in texts])
+    monkeypatch.setattr(AsyncSession, "execute", original)
+    assert len(arrived) == len(texts)
     codes = sorted(r.status_code for r in responses)
     assert codes == [200, 409, 409, 409], [r.text for r in responses]
     winner = next(r.json()["note"] for r in responses if r.status_code == 200)
