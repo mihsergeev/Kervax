@@ -14,7 +14,7 @@ from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
 from app.models import Location, Server
 from app.schemas import (GreInstallOut, InstallStatusOut, InstallViaIn, InstallViaOut, RelayUpdate, ServerOut,
-                         _agent_ip_ok, agent_ip_valid)
+                         agent_ip_update)
 from app.secret_masks import mask_target
 from app.security import hash_agent_token
 from app.agent_auth import require_agent_source
@@ -61,9 +61,12 @@ async def install_via(server_id: int, body: InstallViaIn, user: CurrentUser, ses
     поставив агента, а включенный раньше выключают только кнопкой."""
     server = await _get_or_404(server_id, session, user)
     ip = body.ip.strip()
-    if ip and not agent_ip_valid(ip):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "IP сервера указан неверно")
-    ip = _agent_ip_ok(ip) if ip else ip  # ::ffff:a.b.c.d - как обычный IPv4, как в окне сервера
+    # окно подставляет записанный адрес: прежний принимаем как есть, новый - строго, как в окне
+    # сервера (::ffff:a.b.c.d - обычный IPv4)
+    try:
+        ip = agent_ip_update(ip, server.agent_ip) if ip else ip
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "IP сервера указан неверно") from None
     if body.mode == "gre" and ip and not gre_mod.is_public(ip):
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "Для GRE нужен публичный IPv4 сервера: туннель ведется на этот адрес")

@@ -388,15 +388,19 @@ async def _lock_ansible_used(session: AsyncSession, data: dict, used_at: str) ->
     """Server enrollment: lock the token row until the caller commits the new server, so a
     revoke or rotation waits for it and parallel enrollments check the name one by one.
     FOR UPDATE waits for a concurrent holder and then reads the committed value: a token
-    revoked or rotated meanwhile is refused."""
+    revoked or rotated meanwhile is refused. The UPDATE still compares the value read, for
+    SQLite, which drops FOR UPDATE."""
     current_raw = await session.scalar(
         select(AppSetting.value).where(AppSetting.key == ANSIBLE_KEY).with_for_update())
     current = _ansible_data(current_raw)
     if not current_raw or current.get("hash") != data["hash"]:
         return False
-    await session.execute(update(AppSetting).where(AppSetting.key == ANSIBLE_KEY)
-                          .values(value=json.dumps({**current, "used_at": used_at})))
-    return True
+    # SQLite FOR UPDATE не знает: отзыв или перевыпуск мог успеть между SELECT и UPDATE. Запись
+    # только поверх прочитанного значения, иначе отозванный токен вернулся бы, а новый затерся
+    result = await session.execute(
+        update(AppSetting).where(AppSetting.key == ANSIBLE_KEY, AppSetting.value == current_raw)
+        .values(value=json.dumps({**current, "used_at": used_at})))
+    return result.rowcount == 1
 
 
 async def get_raw(session: AsyncSession, key: str) -> str | None:

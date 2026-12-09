@@ -5,9 +5,11 @@
 "заводить серверы" (enroll). Старый токен без права остается только на чтение.
 """
 
+import asyncio
 import os
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import select, update
 
 from app.config import get_settings
 from app.models import AuditLog, Server
@@ -260,3 +262,119 @@ async def test_agent_ip_is_a_real_machine_address(client, auth_headers):
                                headers=auth_headers)).status_code == 422
     with open(os.path.join(get_settings().data_dir, "agent_allow_ips"), encoding="utf-8") as f:
         assert f.read().splitlines() == ["10.20.0.5", "198.51.100.9"]
+
+
+async def test_revoke_before_the_token_is_marked_creates_nothing(client, auth_headers, monkeypatch):
+    from app.api import ansible
+
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    token = await _issue(client, auth_headers, enroll=True)
+    original = ansible.settings_store.mark_ansible_used
+
+    async def paused(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(ansible.settings_store, "mark_ansible_used", paused)
+    pending = asyncio.create_task(client.post("/api/ansible/servers", headers=_bearer(token),
+                                              json={"name": "vm-08.example.test"}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert (await client.delete("/api/settings/ansible", headers=auth_headers)).status_code == 204
+    finally:
+        resume.set()
+        result = await asyncio.wait_for(pending, timeout=5)
+    assert result.status_code == 401
+    assert (await client.get("/api/servers", headers=auth_headers)).json() == []
+    assert await _audit(client, "server_create") == []
+
+
+@pytest.mark.skipif(bool(os.getenv("KERVAX_TEST_PG")),
+                    reason="SQLite: on PostgreSQL FOR UPDATE holds the row, see test_ansible_enroll_pg.py")
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_token_change_between_read_and_mark_wins(client, auth_headers, monkeypatch, rotate):
+    """SQLite не знает FOR UPDATE: отзыв или перевыпуск успел между чтением записи токена и ее
+    отметкой. Отметка не должна вернуть отозванный токен или затереть новый."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.dml import Update
+
+    from app.models import AppSetting
+
+    armed, entered, resume = [False], asyncio.Event(), asyncio.Event()
+    original = AsyncSession.execute
+
+    async def execute(self, statement, *args, **kwargs):
+        # пауза перед UPDATE отметки: SELECT записи токена уже прошел
+        if armed[0] and isinstance(statement, Update) and statement.table.name == AppSetting.__tablename__:
+            armed[0] = False
+            entered.set()
+            await resume.wait()
+        return await original(self, statement, *args, **kwargs)
+
+    token = await _issue(client, auth_headers, enroll=True)
+    monkeypatch.setattr(AsyncSession, "execute", execute)
+    armed[0] = True
+    pending = asyncio.create_task(client.post("/api/ansible/servers", headers=_bearer(token),
+                                              json={"name": "vm-17.example.test"}))
+    newer = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        if rotate:
+            newer = await _issue(client, auth_headers, enroll=True)
+        else:
+            assert (await client.delete("/api/settings/ansible", headers=auth_headers)).status_code == 204
+    finally:
+        armed[0] = False
+        resume.set()
+        result = await asyncio.wait_for(pending, timeout=5)
+    assert result.status_code == 401
+    assert (await client.get("/api/servers", headers=auth_headers)).json() == []
+    acc = (await client.get("/api/settings/ansible", headers=auth_headers)).json()
+    assert acc["enabled"] is rotate and acc["used_at"] is None
+    assert (await client.get("/api/ansible/servers", headers=_bearer(token))).status_code == 401
+    if rotate:
+        r = await client.post("/api/ansible/servers", headers=_bearer(newer), json={"name": "vm-17.example.test"})
+        assert r.status_code == 201, r.text
+
+
+async def _set_agent_ip(client, sid: int, ip: str) -> None:
+    """Адрес, записанный до строгой проверки: в базу напрямую."""
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        await session.execute(update(Server).where(Server.id == sid).values(agent_ip=ip))
+        await session.commit()
+
+
+@pytest.mark.parametrize("legacy", ["127.0.0.1", "169.254.10.1", "fe80::1%eth0"])
+async def test_old_agent_ip_does_not_block_saving_the_server(client, auth_headers, legacy):
+    r = await client.post("/api/servers", json={"name": "vm-old.example.test"}, headers=auth_headers)
+    sid = r.json()["server"]["id"]
+    await _set_agent_ip(client, sid, legacy)
+    # форма шлет прежний адрес при каждом сохранении: порог сохраняется
+    r = await client.patch(f"/api/servers/{sid}", json={"agent_ip": legacy, "cpu_alert_percent": 80},
+                           headers=auth_headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["agent_ip"] == legacy and r.json()["cpu_alert_percent"] == 80
+    # окно установки с подставленным прежним адресом тоже работает
+    r = await client.post(f"/api/servers/{sid}/install-via", json={"mode": "direct", "ip": legacy},
+                          headers=auth_headers)
+    assert r.status_code == 200, r.text
+    # а сменить адрес на такой же неподходящий нельзя
+    r = await client.patch(f"/api/servers/{sid}", json={"agent_ip": "127.0.0.2"}, headers=auth_headers)
+    assert r.status_code == 422 and "loopback" in r.json()["detail"]
+    r = await client.post(f"/api/servers/{sid}/install-via", json={"mode": "direct", "ip": "169.254.0.9"},
+                          headers=auth_headers)
+    assert r.status_code == 400
+    # на нормальный адрес - можно, IPv4 в IPv6 сохраняется как IPv4
+    r = await client.patch(f"/api/servers/{sid}", json={"agent_ip": "::ffff:198.51.100.20"}, headers=auth_headers)
+    assert r.status_code == 200 and r.json()["agent_ip"] == "198.51.100.20"
+
+
+async def test_blank_name_in_patch_is_422(client, auth_headers):
+    r = await client.post("/api/servers", json={"name": "vm-18.example.test"}, headers=auth_headers)
+    sid = r.json()["server"]["id"]
+    assert (await client.patch(f"/api/servers/{sid}", json={"name": "   "}, headers=auth_headers)).status_code == 422
+    r = await client.patch(f"/api/servers/{sid}", json={"name": " vm-19.example.test "}, headers=auth_headers)
+    assert r.status_code == 200 and r.json()["name"] == "vm-19.example.test"

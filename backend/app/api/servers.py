@@ -114,6 +114,7 @@ from app.models import (
 )
 from app.schemas import (
     agent_ip_listed,
+    agent_ip_update,
     dump_dir_default,
     safe_hostname,
     FixedIn,
@@ -2204,6 +2205,11 @@ async def update_server(
     if fields.get("name") is not None:
         fields["name"] = fields["name"].strip()
         await _name_free(session, fields["name"], exclude_id=server.id, user=user)
+    if fields.get("agent_ip") is not None:
+        try:
+            fields["agent_ip"] = agent_ip_update(fields["agent_ip"], server.agent_ip)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
     parent_changed = "parent_id" in fields and fields["parent_id"] != server.parent_id
     if parent_changed and fields["parent_id"] is not None:
         pid = fields["parent_id"]

@@ -1341,12 +1341,18 @@ def _agent_ip_ok(v):
     return str(ip)
 
 
-def agent_ip_valid(v: str) -> bool:
-    """Проверка IP сервера на входе (окно, relay, ansible) - строгая, как _agent_ip_ok."""
+def agent_ip_update(new: str, old: str | None) -> str:
+    """IP сервера при правке (PATCH, окно установки): прежний адрес, записанный до строгой
+    проверки (127.0.0.1, 169.254.x, fe80::1%eth0), форма шлет при каждом сохранении - его
+    оставляем как есть, а новый проверяем строго. ValueError - текст для человека."""
+    value = _single_ip_ok(new) or ""
     try:
-        return bool(_agent_ip_ok(v))
+        before = _single_ip_ok(old) or ""
     except ValueError:
-        return False
+        before = (old or "").strip()
+    if value and value != before:
+        value = _agent_ip_ok(value)
+    return value
 
 
 def agent_ip_listed(v: str) -> bool:
@@ -1419,10 +1425,14 @@ class ServerUpdate(BaseModel):
             raise ValueError("Invalid Windows service name")
         return list({n.casefold(): n for n in value}.values())
 
+    # имя из одних пробелов - пустое: 422, как при создании
     name: str | None = Field(default=None, min_length=1, max_length=128)
+    _name = field_validator("name", mode="before")(_strip_name)
     group_name: str | None = Field(default=None, max_length=64)
+    # здесь только форма адреса: строгая проверка - в update_server, если адрес меняют
+    # (agent_ip_update), иначе сервер с прежним адресом нельзя было бы сохранить вовсе
     agent_ip: str | None = Field(default=None, max_length=64)
-    _agent_ip = field_validator("agent_ip")(_agent_ip_ok)
+    _agent_ip = field_validator("agent_ip")(_single_ip_ok)
     access_ip: str | None = Field(default=None, max_length=64)
     _access_ip = field_validator("access_ip")(_single_ip_ok)
     agent_source_ips: list[str] = Field(default_factory=list, max_length=16)
