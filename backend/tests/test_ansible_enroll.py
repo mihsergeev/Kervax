@@ -378,3 +378,20 @@ async def test_blank_name_in_patch_is_422(client, auth_headers):
     assert (await client.patch(f"/api/servers/{sid}", json={"name": "   "}, headers=auth_headers)).status_code == 422
     r = await client.patch(f"/api/servers/{sid}", json={"name": " vm-19.example.test "}, headers=auth_headers)
     assert r.status_code == 200 and r.json()["name"] == "vm-19.example.test"
+
+
+async def test_parallel_enroll_on_sqlite(client, auth_headers):
+    """ansible идет в 5 forks: параллельные задачи с одним токеном не получают ложный 401.
+    На SQLite FOR UPDATE нет, вторая задача видит запись, уже отмеченную первой, и перечитывает."""
+    token = await _issue(client, auth_headers, enroll=True)
+    same = [client.post("/api/ansible/servers", headers=_bearer(token), json={"name": "vm-race.example.test"})
+            for _ in range(5)]
+    distinct = [client.post("/api/ansible/servers", headers=_bearer(token), json={"name": f"vm-d{n}.example.test"})
+                for n in range(5)]
+    reads = [client.get("/api/ansible/servers", headers=_bearer(token)) for _ in range(3)]
+    codes = [r.status_code for r in await asyncio.gather(*same, *distinct, *reads)]
+    assert sorted(codes[:5]) == [201, 409, 409, 409, 409], codes
+    assert codes[5:10] == [201] * 5 and codes[10:] == [200] * 3, codes
+    names = sorted(s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json())
+    assert names == sorted(["vm-race.example.test"] + [f"vm-d{n}.example.test" for n in range(5)])
+    assert (await client.get("/api/settings/ansible", headers=auth_headers)).json()["used_at"]
