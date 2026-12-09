@@ -189,3 +189,30 @@ async def test_same_text_is_not_a_conflict(client, auth_headers, kind):
     # записи не было: в журнале действий две правки, а не три
     action = "server_note" if kind == "servers" else "check_note"
     assert await _audit(client, action) == ["base", "same text"]
+
+
+@pytest.mark.parametrize("kind", ["servers", "checks"])
+async def test_row_deleted_before_update_is_404(client, auth_headers, monkeypatch, kind):
+    """Сервер или монитор удалили между проверкой доступа и записью: 404, а не 409 и не 500."""
+    from sqlalchemy import delete
+
+    from app.api import checks as checks_api, servers as servers_api
+    from app.models import Check
+
+    mod, model = (servers_api, Server) if kind == "servers" else (checks_api, Check)
+    url = await _target(client, auth_headers, kind)
+    oid = int(url.split("/")[3])
+    original = mod._get_or_404
+
+    async def then_deleted(*args, **kwargs):
+        obj = await original(*args, **kwargs)
+        async with _factory(client)() as s:
+            await s.execute(delete(model).where(model.id == oid))
+            await s.commit()
+        return obj
+
+    monkeypatch.setattr(mod, "_get_or_404", then_deleted)
+    r = await client.put(url, json={"text": "late", "expected_note_at": None}, headers=auth_headers)
+    assert r.status_code == 404, r.text
+    assert r.json()["detail"] == ("Сервер не найден" if kind == "servers" else "Монитор не найден")
+    assert await _audit(client, "server_note" if kind == "servers" else "check_note") == []
