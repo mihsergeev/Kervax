@@ -601,6 +601,7 @@ class _Link:
     def __init__(self) -> None:
         self._stack: AsyncExitStack | None = None
         self._clients: dict = {}
+        self._proxied_class: dict[str, str] = {}  # имя -> класс по DNS панели, на пачку
         self.tg_down = ""
         self.hook_down = ""
         self.hook_err: str | None = None  # None - вебхук не звали, "" - принял, иначе ошибка
@@ -635,9 +636,14 @@ class _Link:
                       method: str = "POST", timeout=None):
         """Запрос в Bot API или вебхук. timeout - свой лимит (long polling бота), иначе TG_TIMEOUT."""
         http = await self.client(url, timeout)
-        if (net_guard.env_proxied(url)
-                and await net_guard.host_class(urlsplit(url).hostname or "", TG_TIMEOUT.connect) == net_guard.FORBIDDEN):
-            raise httpx.ConnectError(net_guard.FORBIDDEN_TEXT)
+        if net_guard.env_proxied(url):
+            # имя через прокси проверяет DNS панели - один раз на пачку: при DNS, который не
+            # отвечает, пачка из N сообщений иначе ждала бы N таймаутов
+            host = urlsplit(url).hostname or ""
+            if host not in self._proxied_class:
+                self._proxied_class[host] = await net_guard.host_class(host, TG_TIMEOUT.connect)
+            if self._proxied_class[host] == net_guard.FORBIDDEN:
+                raise httpx.ConnectError(net_guard.FORBIDDEN_TEXT)
         if method == "GET":
             return await (http.get(url, params=params) if params else http.get(url))
         return await http.post(url, json=json)
@@ -648,7 +654,7 @@ class _Link:
                 await self._stack.aclose()
             except Exception:  # noqa: BLE001
                 log.warning("http-клиент алертов не закрыт", exc_info=True)
-        self._stack, self._clients = None, {}
+        self._stack, self._clients, self._proxied_class = None, {}, {}
 
     async def tg(self, api: str, token: str, chat: str, text: str, parse_mode: str | None = None,
                  reply_markup: dict | None = None) -> int | None:

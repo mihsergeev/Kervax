@@ -103,3 +103,27 @@ async def test_monitor_transport_order_and_connect_are_unchanged(monkeypatch):
         async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(5, connect=2)) as http:
             assert (await http.get("https://chat.example.test/")).status_code == 200
     assert tried == [(_V6A, 2), (_V6B, 2), (_V4, 2)] * 2
+
+
+async def test_name_through_proxy_is_checked_once_per_batch(monkeypatch):
+    """Через прокси имя проверяет DNS панели один раз на пачку, а не на каждое сообщение."""
+    asked = []
+
+    async def resolve(host, timeout):
+        asked.append(host)
+        return ["192.0.2.10"]
+
+    async def send(self, request):
+        return _ok(request)
+
+    monkeypatch.setattr(net_guard, "_resolve", resolve)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.test:3128")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example.test:3128")
+    cfg = _cfg("https://tg.example.test", "https://chat.example.test/hooks/x")
+    async with alerts._link():
+        for text in ("первое", "второе", "третье"):
+            assert await alerts.send_alert(cfg, text) == []
+    assert sorted(asked) == ["chat.example.test", "tg.example.test"]
+    assert await alerts.send_alert(cfg, "следующая пачка") == []
+    assert len(asked) == 4
