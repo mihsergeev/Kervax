@@ -40,7 +40,7 @@ import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteUnsaved, saveNoteWithSettings, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, dropKept, noteChanged, noteUnsaved, saveNoteWithSettings, useNoteDraft } from './noteDraft'
 import { toastError } from './toast'
 import { CheckParentBar } from './ParentBar'
 import { KnownCheckBar, KnownDialog } from './KnownDialog'
@@ -292,6 +292,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     if (!body) return
     setSaving(true)
     setSaveErr(null)
+    dropKept(note)
     setSaveErrFields([])
     try {
       const fresh = await updateCheck(check.id, body)
@@ -1244,7 +1245,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
           note={noteBar}
           noteUnsaved={noteUnsaved(note.draft)}
           initialSec={editSec}
-          err={noteErr ?? saveErr}
+          err={saveErr ?? noteErr}
           onDelete={onDelete && removeCheck}
           onClose={closeEdit}
         />
@@ -1255,7 +1256,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
           base={form}
           groups={groups ?? []}
           busy={saving}
-          error={noteErr ?? saveErr}
+          error={saveErr ?? noteErr}
           errorFields={saveErrFields}
           note={noteBar}
           noteUnsaved={noteUnsaved(note.draft)}

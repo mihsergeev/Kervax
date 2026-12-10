@@ -243,14 +243,17 @@ def test_note_conflict_keeps_draft_and_offers_choice(result):
         # 409 при "Сохранить" окна: сообщение не в saveErr до следующего сохранения, а пока в заметке
         # не выбрали (пометка afterSettings у черновика)
         assert "if (!(e instanceof NoteChanged)) setSaveErr(" in body
-        assert "const noteErr = note.draft.conflict && note.draft.afterSettings
-    ? t('Настройки сохранены." in body
+        assert ("const noteErr = note.draft.conflict && note.draft.afterSettings\n"
+                "    ? t('Настройки сохранены.") in body
         assert "NoteChanged ? t('Настройки сохранены" not in body
         # заменять не стали (kept): сообщение тоже от черновика и гаснет с ним, а не живет в saveErr
-        # до закрытия окна
+        # до закрытия окна; новое "Сохранить" окна снимает пометку (dropKept)
         assert ": note.draft.kept ? t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.') : null" in body
         assert "setSaveErr(t('Настройки сохранены" not in body
-    assert check.count("noteErr ?? saveErr") == 2 and server.count("noteErr ?? saveErr") == 1
+        assert "    setSaveErr(null)\n    dropKept(note)\n" in body
+    # ошибка этого сохранения (настройки, ретранслятор, удаление) видна поверх сообщения о заметке
+    assert check.count("saveErr ?? noteErr") == 2 and server.count("saveErr ?? noteErr") == 1
+    assert "noteErr ?? saveErr" not in check and "noteErr ?? saveErr" not in server
     api = src("api.ts")
     assert "JSON.stringify({ text, expected_note_at: expectedAt })" in api
     # тело ответа сохраняется только у 409: у 422 в нем присланные значения
@@ -285,6 +288,7 @@ def test_note_saved_with_settings_behaviour(result):
                             "draft": {**open_, "conflict": "Colleague note", "afterSettings": True}}
     assert w["afterOverwrite"] == {"afterSettings": False, "whileOverwriting": False, "closed": True}
     assert w["keptThenSave"] == {"keptWhileSaving": False, "closed": True}
+    assert w["dropKept"] == {"before": True, "after": False, "text": "new", "editing": True, "untouched": True}
 
 
 def test_backup_mode_switch_keeps_own_paths():

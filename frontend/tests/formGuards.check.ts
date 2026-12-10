@@ -5,7 +5,7 @@ import type { KeyboardEvent } from 'react'
 import { badNum } from '../src/checkUtils'
 import { activateHomeRow } from '../src/homeKeyboard'
 import { ApiError } from '../src/api'
-import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteConflict, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, overwriteNoteDraft, saveNoteWithSettings, shownNote, type NoteDraft, type SavedNote } from '../src/noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, dropKept, noteChanged, noteConflict, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, overwriteNoteDraft, saveNoteWithSettings, shownNote, type NoteDraft, type SavedNote } from '../src/noteDraft'
 import { retentionCuts } from '../src/retentionCut'
 import { trafficLimitOk } from '../src/units'
 
@@ -292,11 +292,22 @@ const withSettings = async () => {
   const keptSaving = keptStore.save('new', async (text) => ({ note: text, note_at: at(9) }))
   const keptWhileSaving = !!keptStore.latest().kept
   await keptSaving
+  // новое "Сохранить" окна: пометка снята, текст черновика тот же; черновик без пометки не трогается
+  const again = await run(typedAt('old', 'new', at(1)), { note: 'colleague', note_at: at(4) })
+  const beforeDrop = again.store.latest()
+  dropKept(again.store)
+  const dropped = again.store.latest()
+  const plainDraft = openNoteDraft('x', at(1))
+  const plainStore = noteDraftStore(() => {})
+  plainStore.set(plainDraft)
+  dropKept(plainStore)
   return {
     send: plain(send), sendNoTime: plain(sendNoTime), untouched: plain(untouched), kept: plain(kept),
     replaced: plain(replaced), changed: plain(changed),
     afterOverwrite: { afterSettings: !!over.afterSettings, whileOverwriting, closed: changed.store.latest() === NO_NOTE_DRAFT },
     keptThenSave: { keptWhileSaving, closed: keptStore.latest() === NO_NOTE_DRAFT },
+    dropKept: { before: !!beforeDrop.kept, after: !!dropped.kept, text: dropped.text, editing: dropped.editing,
+                untouched: plainStore.latest() === plainDraft },
   }
 }
 

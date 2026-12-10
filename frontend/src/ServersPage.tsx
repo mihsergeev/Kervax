@@ -124,7 +124,7 @@ import { useAuth } from './auth'
 import { AlertHistoryModal } from './AlertHistoryModal'
 import type { Section } from './App'
 import { NoteBar } from './NoteBar'
-import { NO_NOTE_DRAFT, NoteChanged, noteChanged, noteUnsaved, saveNoteWithSettings, useNoteDraft } from './noteDraft'
+import { NO_NOTE_DRAFT, NoteChanged, dropKept, noteChanged, noteUnsaved, saveNoteWithSettings, useNoteDraft } from './noteDraft'
 import { ServerDeps, useDependentChecks } from './ParentBar'
 import { TimelineCard, TL_ICON } from './TimelineCard'
 import { PackagesCard } from './PackagesCard'
@@ -7126,6 +7126,7 @@ function ServerDetail({
     if (!form) return
     setSaving(true)
     setSaveErr(null)
+    dropKept(note)
     try {
       // пустое поле не отправляем (остается как было), дробь в целом пороге округляем
       const int = (x: number) => (Number.isFinite(x) ? Math.round(x) : undefined)
@@ -8109,7 +8110,7 @@ function ServerDetail({
         form={form}
         set={(patch) => setForm({ ...form, ...patch })}
         busy={saving}
-        err={noteErr ?? saveErr}
+        err={saveErr ?? noteErr}
         groups={groups}
         isVm={r.is_vm === true}
         relay={s.relay}

@@ -189,6 +189,13 @@ export function overwriteNoteDraft(d: NoteDraft): NoteDraft {
   return { ...d, base: (d.conflict.note || '').trim(), baseAt: d.conflict.note_at ?? null, conflict: undefined, afterSettings: undefined }
 }
 
+// "Сохранить" окна правки начинается заново: прежнее "ваш текст не сохранен" (kept) больше не про
+// этот запрос. Ошибку настроек окно покажет свою, отказ заменить заметку снова поставит пометку
+export function dropKept(s: NoteDraftStore): void {
+  const d = s.latest()
+  if (d.kept) s.set({ ...d, kept: undefined })
+}
+
 // "Сохранить" окна правки записал настройки (fresh - их ответ, в нем заметка), что с черновиком:
 // none - сохранять нечего, kept - заметку за это время изменили в другом месте, а заменять ее не
 // стали (replace спрашивает), saved - черновик записан. Ошибку записи бросает дальше: при 409
