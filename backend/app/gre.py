@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import relay as relay_mod
+from app import audit, relay as relay_mod
 from app.config import get_settings
 from app.models import Server
 
@@ -188,6 +188,33 @@ def enable_problem(server: Server) -> str:
     if not peer_of(server):
         return "Не известен публичный адрес сервера: укажите IP сервера в настройках"
     return ""
+
+
+async def switch_on(session: AsyncSession, server: Server, peer: str = "") -> None:
+    """Включает серверу GRE до панели, без коммита: окно установки (install-via, путь "Через GRE")
+    и ansible (POST /api/ansible/servers с gre). peer - публичный адрес ноды: главнее записанного
+    раньше (ставят заново, и человек или плейбук знает лучше). /30 выделяется, если ее еще нет;
+    ту же /30 мог успеть взять другой сервер - тогда коммит падает на уникальном индексе gre_net
+    (IntegrityError), повтор выделит следующую. ValueError - текст для человека."""
+    if peer:
+        server.gre_peer = peer
+    if not peer_of(server):
+        raise ValueError("Укажите внешний IP сервера: GRE-туннель ведется на его адрес")
+    await allocate(session, server)
+    if not server.gre_enabled:
+        # туннель после включения еще не работал: алерт gre_down ждет первого отчета через него
+        server.gre_agent_at = None
+    server.gre_enabled = True
+
+
+async def announce(session: AsyncSession, server: Server, actor: str, was: bool, peer_was: str) -> None:
+    """После коммита: список туннелей хосту панели, если GRE или адрес ноды сменились, и строка
+    журнала, если GRE включили или выключили. was и peer_was - как было до изменения."""
+    if was != server.gre_enabled or (server.gre_enabled and peer_of(server) != peer_was):
+        await write_tunnels(session)
+    if was != server.gre_enabled:
+        await audit.record(session, actor, "gre_on" if server.gre_enabled else "gre_off", server.name,
+                           server.gre_net or "")
 
 
 def _aware(dt: datetime | None) -> datetime | None:

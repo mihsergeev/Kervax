@@ -2094,6 +2094,13 @@ class AnsibleEnrollIn(ServerCreate):
     одна из них."""
 
     group_name: str | None = Field(default="", max_length=64)
+    # GRE до панели сразу при заведении, как кнопка "Включить GRE" в окне установки: туннель на
+    # agent_ip (нужен публичный IPv4), в ответе gre - готов ли хост панели и чем начать команду
+    gre: bool = False
+    # Установку оборвали (сервер заведен, агент так и не отчитался): то же имя не 409, а новый
+    # токен агента этому серверу. Только серверу той же группы, что group_name, и ни разу не
+    # отчитывавшемуся; подключенному агенту токен перевыпускает только админ в окне сервера
+    resume: bool = False
 
 
 class AnsibleEnrollOut(ServerEnrollOut):
@@ -2102,6 +2109,8 @@ class AnsibleEnrollOut(ServerEnrollOut):
     # 0600, а не через environment: - тот ansible вписывает префиксом в /bin/sh -c, и токен
     # виден в ps, в логе sudo и в -vvv. Сам ответ содержит token и install_cmd: задаче uri - no_log
     install_cmd_env: str
+    resumed: bool = False  # resume: токен перевыпущен уже заведенному серверу (HTTP 200, а не 201)
+    gre: GreInstallOut | None = None  # только если в запросе gre: true
 
 
 class ServerMetricOut(BaseModel):

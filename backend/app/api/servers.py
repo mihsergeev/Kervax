@@ -12,6 +12,7 @@ import re
 import secrets
 import string
 import tempfile
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -864,11 +865,13 @@ async def create_server(
 
 
 async def enroll_server(
-    session, body: ServerCreate, actor: str, site_groups: list[str] | None, detail: str = ""
+    session, body: ServerCreate, actor: str, site_groups: list[str] | None, detail: str = "",
+    before_commit: Callable[[Server], Awaitable[None]] | None = None,
 ) -> tuple[Server, str]:
     """Заводит сервер и выдает сырой токен агента: окно "Добавить сервер" и ansible
     (POST /api/ansible/servers). Имя и права проверяет вызывающий; незакоммиченные изменения
-    сессии (отметка токена ansible) уходят одним коммитом с сервером."""
+    сессии (отметка токена ansible) уходят одним коммитом с сервером. before_commit - что еще
+    сделать с новым сервером в той же транзакции (ansible: включить GRE)."""
     name = body.name.strip()
     token = generate_agent_token()
     # подключение открыто (app/onboard.py): пока его не закроют, от сервера уходит алертом только
@@ -877,6 +880,8 @@ async def enroll_server(
                     token_hash=hash_agent_token(token), token_site_groups=site_groups,
                     onboard_done_at=None, alert_state={"onboard": 1})
     session.add(server)
+    if before_commit is not None:
+        await before_commit(server)
     await session.commit()
     await session.refresh(server)
     await _write_agent_allowlist(session)
@@ -890,15 +895,26 @@ async def _name_free(session, name: str, exclude_id: int | None = None, user=Non
     Две записи с одним именем в списке не различить, их метрики и алерты идут вперемешку,
     а вторая обычно пустая: ту же ноду завели второй раз. Так в парке появился второй
     stats-a (18.09.2026) - панель молча создала его рядом с рабочим."""
-    dup = await session.scalar(
-        select(Server).where(func.lower(func.trim(Server.name)) == name.strip().lower())
-    )
+    dup = await _same_name(session, name)
     if dup is None or dup.id == exclude_id:
         return
     if user is not None and not group_allowed(user, dup.group_name):
         # сервер чужой группы не называем и не подтверждаем его имя дословно
         raise HTTPException(status.HTTP_409_CONFLICT, "Это имя уже занято, выберите другое.")
-    raise HTTPException(
+    raise _name_taken(dup)
+
+
+async def _same_name(session, name: str, *, lock: bool = False) -> Server | None:
+    """Сервер с этим именем без учета регистра и пробелов по краям (как _name_free). lock - запереть
+    строку до коммита и перечитать ее: продолжение оборванной установки ansible (resume)."""
+    q = select(Server).where(func.lower(func.trim(Server.name)) == name.strip().lower())
+    if lock:
+        q = q.with_for_update().execution_options(populate_existing=True)
+    return await session.scalar(q)
+
+
+def _name_taken(dup: Server) -> HTTPException:
+    return HTTPException(
         status.HTTP_409_CONFLICT,
         f"Сервер {dup.name} уже есть в панели. Другой ноде дайте другое имя, "
         "а ту же ноду второй раз заводить не нужно.",

@@ -159,3 +159,78 @@ async def test_parallel_enroll_into_allowed_and_other_groups(client, auth_header
     assert revoked.status_code == 204
     assert (await client.post("/api/ansible/servers", json=bodies[0] | {"name": "vm-g9.example.test"},
                               headers=_bearer(token))).status_code == 401
+
+
+async def test_parallel_enroll_with_gre_takes_distinct_networks(client, auth_headers):
+    token = await _issue(client, auth_headers, enroll=True)
+    responses = await asyncio.gather(*[
+        client.post("/api/ansible/servers", headers=_bearer(token),
+                    json={"name": f"dpi-{n}.example.test", "agent_ip": f"198.51.100.{n + 1}", "gre": True})
+        for n in range(4)])
+    assert [r.status_code for r in responses] == [201] * 4, [r.text for r in responses]
+    assert sorted(r.json()["gre"]["net"] for r in responses) == [f"10.254.0.{4 * n}/30" for n in range(4)]
+    assert len(await _audit(client, "gre_on")) == 4
+
+
+async def test_parallel_resume_issues_tokens_one_by_one(client, auth_headers):
+    from app.models import Server
+    from app.security import hash_agent_token
+
+    token = await _issue(client, auth_headers, enroll=True)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token),
+                          json={"name": "vm-res.example.test", "agent_ip": "198.51.100.50", "gre": True})
+    sid = r.json()["server"]["id"]
+    body = {"name": "vm-res.example.test", "agent_ip": "198.51.100.51", "gre": True, "resume": True}
+    responses = await asyncio.gather(*[client.post("/api/ansible/servers", json=body, headers=_bearer(token))
+                                       for _ in range(4)])
+    assert [r.status_code for r in responses] == [200] * 4, [r.text for r in responses]
+    tokens = {r.json()["token"] for r in responses}
+    assert len(tokens) == 4
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        srv = await session.get(Server, sid)
+        # действует ровно один из выданных токенов - последнего коммита
+        assert sum(srv.token_hash == hash_agent_token(t) for t in tokens) == 1
+        assert (srv.agent_ip, srv.gre_peer, srv.gre_net) == ("198.51.100.51", "198.51.100.51", "10.254.0.0/30")
+    assert len(await _audit(client, "server_rotate")) == 4
+    assert [s["name"] for s in (await client.get("/api/servers", headers=auth_headers)).json()] == ["vm-res.example.test"]
+
+
+async def test_resume_holds_the_server_row_until_commit(client, auth_headers, monkeypatch):
+    """resume запер строку сервера: перевыпуск токена админом в окне ждет коммита и выдает свой
+    токен после, а не между проверкой "агент не отчитывался" и записью."""
+    from app.api import ansible
+    from app.models import Server
+    from app.security import hash_agent_token
+
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    token = await _issue(client, auth_headers, enroll=True)
+    r = await client.post("/api/ansible/servers", headers=_bearer(token), json={"name": "vm-lock.example.test"})
+    sid = r.json()["server"]["id"]
+    original = ansible._resume
+
+    async def paused(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(ansible, "_resume", paused)
+    pending = asyncio.create_task(client.post("/api/ansible/servers", headers=_bearer(token),
+                                              json={"name": "vm-lock.example.test", "resume": True}))
+    rotate = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        rotate = asyncio.create_task(client.post(f"/api/servers/{sid}/rotate", headers=auth_headers))
+        await asyncio.sleep(0.5)
+        assert not rotate.done()  # строка сервера заперта resume
+    finally:
+        resume.set()
+        resumed = await asyncio.wait_for(pending, timeout=10)
+        rotated = await asyncio.wait_for(rotate, timeout=10) if rotate is not None else None
+    assert resumed.status_code == 200, resumed.text
+    assert rotated.status_code == 200, rotated.text
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        srv = await session.get(Server, sid)
+        assert srv.token_hash == hash_agent_token(rotated.json()["token"])

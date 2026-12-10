@@ -95,20 +95,10 @@ async def install_via(server_id: int, body: InstallViaIn, user: CurrentUser, ses
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Прокси локации с учетными данными может использовать только администратор")
     elif body.mode == "gre":
         # адрес из окна главнее названного helper'ом раньше: ставят заново, и человек знает лучше
-        if ip:
-            server.gre_peer = ip
-        if not gre_mod.peer_of(server):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                "Укажите внешний IP сервера: GRE-туннель ведется на его адрес")
         try:
-            await gre_mod.allocate(session, server)
+            await gre_mod.switch_on(session, server, ip)
         except ValueError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
-    if body.mode == "gre":
-        if not gre_was:
-            # туннель после включения еще не работал: алерт gre_down ждет первого отчета через него
-            server.gre_agent_at = None
-        server.gre_enabled = True
     changed = via != server.relay_via_id
     server.relay_via_id = via
     try:
@@ -117,11 +107,7 @@ async def install_via(server_id: int, body: InstallViaIn, user: CurrentUser, ses
         # ту же /30 только что взял другой сервер: повторный запрос выделит следующую
         await session.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "Сеть туннеля только что занял другой сервер, повторите") from e
-    if gre_was != server.gre_enabled or (server.gre_enabled and gre_mod.peer_of(server) != peer_was):
-        await gre_mod.write_tunnels(session)
-    if gre_was != server.gre_enabled:
-        await audit.record(session, user.username, "gre_on" if server.gre_enabled else "gre_off", server.name,
-                           server.gre_net or "")
+    await gre_mod.announce(session, server, user.username, gre_was, peer_was)
     if via is not None and (changed or ip):
         install_watch.via_relay(server.id)
     if ip:

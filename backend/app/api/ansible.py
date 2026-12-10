@@ -18,10 +18,11 @@ import json
 import time
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
-from app import audit, docker_exposure, settings_store
+from app import audit, docker_exposure, gre as gre_mod, probe_scope, settings_store
 from app.api.servers import (
     _client_ip,
     _helper_advice,
@@ -29,8 +30,11 @@ from app.api.servers import (
     _install_cmd_env,
     _is_online,
     _name_free,
+    _name_taken,
     _out,
+    _same_name,
     _windows_monitor_sha256,
+    _write_agent_allowlist,
     enroll_server,
     helper_rollout,
     playbook_advice,
@@ -38,16 +42,17 @@ from app.api.servers import (
 from app.collector import bsrv_extra, bsrv_restic_old
 from app.config import get_settings
 from app.deps import SessionDep
-from app.models import Server
+from app.models import Check, Server
 from app.schemas import (
     AnsibleEnrollIn,
     AnsibleEnrollOut,
     AnsibleNodeOut,
     AnsibleServerOut,
     AnsibleServersOut,
+    GreInstallOut,
     safe_hostname,
 )
-from app.security import hash_agent_token
+from app.security import generate_agent_token, hash_agent_token
 from app.setup_scripts import current_setup_versions
 
 router = APIRouter(prefix="/ansible", tags=["ansible"])
@@ -147,9 +152,31 @@ def _refusal_is_new(ip: str, group: str, now: float) -> bool:
     return True
 
 
-def _group_refused(allowed: list[str], group: str) -> str:
+_ENROLL_OFF = ("Этот токен ansible только читает список нод. Чтобы заводить серверы, "
+               "выпустите в окне Ansible новый токен с правом заводить серверы")
+
+GRE_NEEDS_IP = ("Для GRE нужен публичный IPv4 сервера в agent_ip: туннель до панели ведется на этот адрес, "
+                "а за частным адресом или CGNAT стоит NAT, и GRE его не проходит")
+
+RESUME_REPORTED = ("Сервер {name} уже есть в панели, и его агент уже выходил на связь: resume продолжает "
+                   "только установку, агент которой ни разу не отчитывался. Если агент на ноде уже стоит, "
+                   "ставить его заново не нужно; перевыпустить токен подключенного агента может только "
+                   "администратор в окне сервера")
+
+RESUME_SITE_SECRETS = ("К серверу {name} привязаны проверки сайтов с секретами через агент: токен этому "
+                       "серверу перевыпускает только администратор в окне сервера")
+
+# попыток завести или продолжить сервер с GRE, если ту же /30 только что взял другой сервер
+_GRE_TRIES = 5
+
+
+def _group_refused(allowed: list[str], group: str, own: bool = True) -> str:
+    """own=False - группа чужого сервера (GET /servers/{id}/gre): ее не называем."""
     if not allowed:
         return "Запись токена ansible испорчена: выпустите в окне Ansible новый токен"
+    if not own:
+        return (f"Этот токен ansible заводит серверы только в группы: {', '.join(allowed)}. "
+                "Этот сервер не в них")
     which = "Сервер без группы он не заводит" if not group else f"Группы «{group}» среди них нет"
     return (f"Этот токен ansible заводит серверы только в группы: {', '.join(allowed)}. {which}. "
             "Укажите в group_name одну из них или выпустите в окне Ansible токен с нужными группами")
@@ -171,7 +198,7 @@ async def ansible_servers(access: AnsibleAccess, session: SessionDep) -> Ansible
 
 @router.post("/servers", response_model=AnsibleEnrollOut, status_code=status.HTTP_201_CREATED)
 async def ansible_enroll(
-    body: AnsibleEnrollIn, access: AnsibleAccess, request: Request, session: SessionDep
+    body: AnsibleEnrollIn, access: AnsibleAccess, request: Request, response: Response, session: SessionDep
 ) -> AnsibleEnrollOut:
     """Плейбук создания ВМ заводит сервер и сразу ставит на нее агент: то же, что окно "Добавить
     сервер", но токеном ansible с правом enroll.
@@ -180,12 +207,18 @@ async def ansible_enroll(
     выставляет ее из stdin модуля (read -r KERVAX_TOKEN) или из файла 0600, а не через
     environment: - его ansible вписывает префиксом в /bin/sh -c, и токен виден в ps, в логе sudo
     и в -vvv. Ответ содержит token и install_cmd с токеном: задаче uri, которая его получает, и
-    задаче установки нужен no_log."""
+    задаче установки нужен no_log.
+
+    gre - сразу включить серверу GRE до панели на agent_ip, как кнопка "Включить GRE" в окне
+    установки (нода за DPI, который замораживает соединение с панелью). В ответе gre: пока хост
+    панели не поднял свою сторону туннеля (state не ready), роль спрашивает GET /servers/{id}/gre
+    и потом ставит агента командой gre.cmd && KERVAX_CONNECT=gre.connect install_cmd_env.
+
+    resume - установку оборвали (сервер заведен, агент ни разу не отчитался): серверу с этим именем
+    в той же группе новый токен агента (200, resumed), а не 409. Прежний токен перестает действовать."""
     acc, raw = access
     if acc.get("enroll") is not True:
-        raise HTTPException(status.HTTP_403_FORBIDDEN,
-                            "Этот токен ansible только читает список нод. Чтобы заводить серверы, "
-                            "выпустите в окне Ansible новый токен с правом заводить серверы")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _ENROLL_OFF)
     body.group_name = body.group_name or ""
     # Токен с группами заводит серверы только в них (и новую группу - только из списка). Имя
     # сравнивается точно, как группа учетки в окне "Добавить сервер" (deps.group_allowed).
@@ -198,29 +231,119 @@ async def ansible_enroll(
                                f"ip={ip} group={json.dumps(body.group_name, ensure_ascii=False)}"
                                + (" broken_token_record" if allowed is None else ""))
         raise HTTPException(status.HTTP_403_FORBIDDEN, _group_refused(allowed or [], body.group_name))
-    # Отметка использования запирает запись токена (SELECT FOR UPDATE) в той же транзакции, что и
-    # новый сервер: токен отозвали или перевыпустили, пока шел запрос, - сервер не заводится. На
-    # PostgreSQL строка заперта до коммита: отзыв ждет его, а параллельные задачи ansible
-    # проверяют имя по очереди и не заводят один сервер дважды
-    used = datetime.now(timezone.utc).isoformat()
-    if not await settings_store.mark_ansible_used(session, acc, raw, used, commit=False):
-        await session.rollback()
-        raise _unauthorized()
-    try:
-        await _name_free(session, body.name)
-    except HTTPException:
-        await session.rollback()
-        raise
-    # Токен агента без учетки за ним (token_site_groups=[]): проверки сайтов с секретами
-    # (заголовки, basic auth, query) и локальную привязку WordPress (webfiles._local_wp) этот
-    # агент не получит, пока админ не перевыпустит ему токен (как токен учетки без сайтов).
+    # GRE ведется на agent_ip: без публичного IPv4 - отказ до отметки токена, ничего не заведено
+    if body.gre and not gre_mod.is_public(body.agent_ip):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, GRE_NEEDS_IP)
     # В журнале - откуда пришел запрос и какой адрес открыт в фаерволе панели, без секретов
     detail = f"ip={_client_ip(request) or '-'} agent_ip={body.agent_ip or '-'}"
-    server, token = await enroll_server(session, body, ENROLL_ACTOR, [], detail)
+
+    async def gre_on(server: Server) -> None:
+        try:
+            await gre_mod.switch_on(session, server, body.agent_ip)
+        except ValueError as e:  # в пуле не осталось свободных /30
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+
+    for attempt in range(_GRE_TRIES):
+        # Отметка использования запирает запись токена (SELECT FOR UPDATE) в той же транзакции, что
+        # и новый сервер (или новый токен агента при resume): токен отозвали или перевыпустили, пока
+        # шел запрос, - сервер не заводится. На PostgreSQL строка заперта до коммита: отзыв ждет
+        # его, а параллельные задачи ansible проверяют имя по очереди и не заводят один сервер дважды
+        used = datetime.now(timezone.utc).isoformat()
+        if not await settings_store.mark_ansible_used(session, acc, raw, used, commit=False):
+            await session.rollback()
+            raise _unauthorized()
+        try:
+            # resume: строка сервера тоже заперта до коммита - параллельные запросы выдают токены по
+            # очереди, и каждый видит отчет агента, если тот успел прийти
+            dup = await _same_name(session, body.name, lock=True) if body.resume else None
+            if dup is not None:
+                gre_was, peer_was = dup.gre_enabled, gre_mod.peer_of(dup)
+                server, token = dup, await _resume(session, dup, body, gre_on)
+            else:
+                await _name_free(session, body.name)
+                gre_was, peer_was = False, ""
+                # Токен агента без учетки за ним (token_site_groups=[]): проверки сайтов с секретами
+                # (заголовки, basic auth, query) и локальную привязку WordPress (webfiles._local_wp)
+                # этот агент не получит, пока админ не перевыпустит ему токен (как токен учетки без
+                # сайтов). GRE включается в той же транзакции, что заводит сервер
+                server, token = await enroll_server(session, body, ENROLL_ACTOR, [], detail,
+                                                    before_commit=gre_on if body.gre else None)
+        except HTTPException:
+            await session.rollback()
+            raise
+        except IntegrityError as e:
+            # ту же /30 только что взял другой сервер: все заново, с отметки токена - выделится следующая
+            await session.rollback()
+            if not body.gre:
+                raise
+            if attempt + 1 < _GRE_TRIES:
+                continue
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "Сеть туннеля GRE раз за разом занимали другие серверы, повторите запрос") from e
+        break
+    if dup is not None:
+        await _write_agent_allowlist(session)
+        await audit.record(session, ENROLL_ACTOR, "server_rotate", server.name, detail + " resume")
+        response.status_code = status.HTTP_200_OK
+    await gre_mod.announce(session, server, ENROLL_ACTOR, gre_was, peer_was)
     return AnsibleEnrollOut(
         server=_out(server, datetime.now(timezone.utc)),
         token=token,
         install_cmd=_install_cmd(token),
         install_cmd_env=_install_cmd_env(),
         windows_sha256=_windows_monitor_sha256(),
+        resumed=dup is not None,
+        gre=GreInstallOut(**gre_mod.install_view(server)) if body.gre else None,
     )
+
+
+async def _resume(session, dup: Server, body: AnsibleEnrollIn, gre_on) -> str:
+    """resume: серверу, установку на который оборвали, новый токен агента (как rotate_token), адреса
+    и GRE из запроса. Коммитит и возвращает сырой токен. Отказ - HTTPException до изменений."""
+    # Группа - та, что в запросе (ее токену уже разрешили): сервер другой группы этот токен не
+    # продолжает и узнает о нем не больше, чем из обычного 409 на занятое имя
+    if (dup.group_name or "") != body.group_name:
+        raise _name_taken(dup)
+    # Как для не-админа в rotate_token: новый токен заменяет агента целиком и забирает его команды,
+    # поэтому подключенному агенту его выдает только админ в окне сервера
+    if dup.first_report_at is not None or dup.last_seen is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, RESUME_REPORTED.format(name=dup.name))
+    # Токен без учетки (token_site_groups=[]) не получает проверок сайтов с секретами: привязанные к
+    # серверу такие проверки rotate_token не дает отнять тому, у кого нет прав на их группы
+    checks = await session.scalars(select(Check).where(
+        Check.type == "http", Check.probe_local.is_(True), Check.parent_mode == "server",
+        Check.parent_server_id == dup.id))
+    if any(probe_scope.requires_trusted_server(c) for c in checks):
+        raise HTTPException(status.HTTP_409_CONFLICT, RESUME_SITE_SECRETS.format(name=dup.name))
+    token = generate_agent_token()
+    dup.token_hash = hash_agent_token(token)
+    dup.token_site_groups = []
+    dup.agent_ip = body.agent_ip
+    dup.agent_source_ips = body.agent_source_ips
+    if body.gre:
+        await gre_on(dup)
+    elif dup.gre_enabled:
+        dup.gre_enabled = False
+    await session.commit()
+    return token
+
+
+@router.get("/servers/{server_id}/gre", response_model=GreInstallOut)
+async def ansible_gre(server_id: int, access: AnsibleAccess, session: SessionDep) -> GreInstallOut:
+    """Роль ansible после POST /servers с gre: поднял ли хост панели свою сторону туннеля к ноде
+    (state ready - в ответе cmd и connect для команды установки). Спрашивает раз в несколько
+    секунд. Доступ как у POST: право enroll и группа сервера среди разрешенных токену."""
+    acc, raw = access
+    if acc.get("enroll") is not True:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _ENROLL_OFF)
+    server = await session.get(Server, server_id)
+    if server is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
+    allowed = settings_store.ansible_enroll_groups(acc)
+    group = server.group_name or ""
+    if allowed is None or (allowed and group not in allowed):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _group_refused(allowed or [], group, own=False))
+    out = GreInstallOut(**gre_mod.install_view(server))
+    if not await settings_store.mark_ansible_used(session, acc, raw, datetime.now(timezone.utc).isoformat()):
+        raise _unauthorized()
+    return out
