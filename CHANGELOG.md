@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.203] - 2026-12-10
+
+- Monitor and server edit windows: when Save wrote the settings but the note had been changed elsewhere and you kept it, "Settings saved. The note was changed elsewhere, your text was not saved." stayed in the window until it was closed, also after the note was then saved, kept or cancelled. It now goes away with the note draft, and the next Save shows its own error (settings refused, relay or GRE not switched, monitor not deleted) instead of the old message.
+- Monitor edit window: settings already written while the window stays open for the note no longer show as "Unsaved changes" with an active Save.
+
 ## [1.8.202] - 2026-12-10
 
 - Agent installer: `install.sh` stopped by a signal (the timeout of an ansible role, Ctrl-C, a dropped SSH session, a closed pipe) no longer leaves its temporary files in the node's `/tmp` (the CA check, the agent manifest, a setup helper) or the download directory, and exits with 128 + the signal. A setup helper running at that moment is stopped as well: it runs under `timeout` in a process group of its own, so the signal never reached it and it kept running for up to 3 minutes after the installer was gone. SIGKILL can still leave the files.
