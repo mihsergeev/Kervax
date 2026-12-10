@@ -28,10 +28,12 @@ pytestmark = pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None or
 
 
 class _Panel:
-    """Отдает BODY: не больше chunk байт за соединение, потом держит его открытым без данных."""
+    """Отдает BODY: не больше chunk байт за соединение, потом держит его открытым без данных.
+    longer - объявляет тело на байт длиннее настоящего: файл уже целый, а curl ждет и падает.
+    fail_first - столько первых запросов получают 503."""
 
-    def __init__(self, chunk: int):
-        self.chunk = chunk
+    def __init__(self, chunk: int, longer: bool = False, fail_first: int = 0):
+        self.chunk, self.longer, self.fail_first = chunk, longer, fail_first
         self.ranges: list[str] = []
         self.stop = threading.Event()
         panel = self
@@ -43,6 +45,11 @@ class _Panel:
             def do_GET(self):
                 rng = self.headers.get("Range") or ""
                 panel.ranges.append(rng)
+                if len(panel.ranges) <= panel.fail_first:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 m = re.fullmatch(r"bytes=(\d+)-", rng)
                 start = int(m.group(1)) if m else 0
                 if start >= len(BODY):
@@ -54,12 +61,12 @@ class _Panel:
                 self.send_response(206 if m else 200)
                 if m:
                     self.send_header("Content-Range", f"bytes {start}-{len(BODY) - 1}/{len(BODY)}")
-                self.send_header("Content-Length", str(len(BODY) - start))
+                self.send_header("Content-Length", str(len(BODY) - start + panel.longer))
                 self.end_headers()
                 part = BODY[start:start + panel.chunk]
                 self.wfile.write(part)
                 self.wfile.flush()
-                if start + len(part) < len(BODY):
+                if start + len(part) < len(BODY) + panel.longer:
                     panel.stop.wait(60)  # соединение замерзло: ни байта, но и не закрыто
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -76,7 +83,7 @@ class _Panel:
 
 @pytest.fixture
 def panel(request):
-    p = _Panel(request.param)
+    p = _Panel(**request.param) if isinstance(request.param, dict) else _Panel(request.param)
     yield p
     p.close()
 
@@ -133,3 +140,26 @@ def test_gives_up_after_attempts_without_growth(name, panel, tmp_path):
     r = _run(name, panel, out, tries=3)
     assert r.stdout.strip() == "rc=28", (r.stdout, r.stderr)  # CURLE_OPERATION_TIMEDOUT: --speed-limit
     assert len(panel.ranges) == 3
+
+
+@pytest.mark.parametrize("name", INSTALLERS)
+@pytest.mark.parametrize("panel", [{"chunk": len(BODY), "longer": True}], indirect=True)
+def test_whole_file_and_a_failed_curl_end_with_416_and_success(name, panel, tmp_path):
+    # файл пришел целиком, но curl упал (ждал обещанный байт); следующий просит с конца файла,
+    # панель отвечает 416, и curl считает файл скачанным
+    out = tmp_path / "kervax-agent.gz"
+    r = _run(name, panel, out, tries=2)
+    assert r.stdout.strip() == "rc=0", (r.stdout, r.stderr)
+    assert out.read_bytes() == BODY
+    assert panel.ranges == ["", f"bytes={len(BODY)}-"]
+
+
+@pytest.mark.parametrize("name", INSTALLERS)
+@pytest.mark.parametrize("panel", [{"chunk": len(BODY), "fail_first": 2}], indirect=True)
+def test_temporary_http_error_then_success(name, panel, tmp_path):
+    # 503 два раза подряд (файл не растет), попыток без роста - 3: третья скачивает
+    out = tmp_path / "kervax-agent.gz"
+    r = _run(name, panel, out, tries=3)
+    assert r.stdout.strip() == "rc=0", (r.stdout, r.stderr)
+    assert out.read_bytes() == BODY
+    assert panel.ranges == ["", "", ""]
