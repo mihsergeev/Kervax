@@ -266,8 +266,8 @@ def test_installers_survive_a_cut_transfer():
         # весь скрипт - один блок: обрезанный не выполнится вовсе
         assert "\n{\nset -eu\n" in src and src.endswith("\nfi\n}\n"), name
         assert 'PROXY="${KERVAX_PROXY:-}"' in src, name
-        # зависшая передача бинаря - ошибка и повтор с места обрыва; сначала сжатый
-        assert "--speed-limit 512 --speed-time 60 --retry 10" in src and "-C - \"$1\"" in src, name
+        # зависшая передача бинаря - ошибка и повтор с места обрыва (test_install_fetch.py); сначала сжатый
+        assert "--speed-limit 512 --speed-time 60 -C - \"$1\"" in src and "FETCH_TRIES=10" in src, name
         assert src.index("download-gz/$ARCH") < src.index("/api/agent/download/$ARCH"), name
         assert 'gzip -dc "$NEW.gz" > "$NEW"' in src, name
         # helper'ы: сначала файл, потом bash

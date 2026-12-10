@@ -419,9 +419,9 @@ DL=$(mktemp -d /opt/kervax-agent/.install.XXXXXX)
 NEW=$DL/kervax-agent
 # --connect-timeout: if the panel is behind a firewall this fails fast and clearly
 # instead of hanging for minutes (check "server IP" in the panel and its firewall)
-# -C - plus --retry: on a link that dies partway through a long transfer (a DPI in the
-# path, a flaky uplink) a single-shot download never finishes - it dies at the same
-# place every time and starts over. Resuming picks up where the previous attempt
+# -C - and repeated attempts: on a link that dies partway through a long transfer (a DPI
+# in the path, a flaky uplink) a single-shot download never finishes - it dies at the
+# same place every time and starts over. Resuming picks up where the previous attempt
 # stopped, so the binary arrives across several passes.
 # --retry-all-errors came in curl 7.71: on Ubuntu 20.04 (curl 7.68) the option was unknown, curl
 # refused to start, and the installer blamed the panel's firewall. Only where curl knows it.
@@ -432,9 +432,34 @@ RETRY_ALL=""
 # curl waited for it forever. The gzipped binary is 2.4 times smaller, which on a slow link
 # is 15 minutes instead of 40; gzip checks it while unpacking (CRC). A node without gzip gets
 # the plain binary.
+# One curl per attempt and no --retry inside it: curl works out the -C - offset once, when it
+# starts, and each of its own retries asked for that same Range again and threw away what the
+# previous one had added ("Throwing away N bytes"). Behind a DPI that freezes every connection
+# after ~17 KB the file stood at one size for all ten retries. A new curl resumes from the
+# current end of the file, so every frozen connection still adds its share. fetch gives up after
+# FETCH_TRIES attempts in a row that did not grow the file (growth resets the count), FETCH_DELAY
+# seconds apart, and returns the code of the last curl.
+FETCH_TRIES=10
+FETCH_DELAY=5
+fetch_size() {
+  if [ -f "$1" ]; then wc -c < "$1" | tr -d ' '; else echo 0; fi
+}
 fetch() {
-  pcurl -fsSL --connect-timeout 15 --speed-limit 512 --speed-time 60 --retry 10 --retry-delay 5 \
-       $RETRY_ALL -C - "$1" -o "$2"
+  f_fails=0
+  f_size=$(fetch_size "$2")
+  while :; do
+    f_rc=0
+    pcurl -fsSL --connect-timeout 15 --speed-limit 512 --speed-time 60 -C - "$1" -o "$2" || f_rc=$?
+    [ "$f_rc" -eq 0 ] && return 0
+    f_now=$(fetch_size "$2")
+    if [ "$f_now" -gt "$f_size" ]; then
+      f_fails=0; f_size=$f_now
+    else
+      f_fails=$((f_fails + 1))
+    fi
+    [ "$f_fails" -lt "$FETCH_TRIES" ] || return "$f_rc"
+    sleep "$FETCH_DELAY"
+  done
 }
 # The panel's signed release manifest lists the sha256 of the very binaries /api/agent/download
 # serves (the panel refuses to hand out a manifest that does not match them), and the agent checks
