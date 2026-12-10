@@ -24,7 +24,7 @@ RUN npm run build
 # Официальный nginx запускает мастер-процесс от root — только ради права занять
 # 80-й порт, который панели не нужен: наружу её всё равно публикует реверс-прокси.
 # Этот образ — тот же nginx, собранный под работу от uid 101 и порт 8080.
-FROM ghcr.io/nginx/nginx-unprivileged:1.31.9-alpine@sha256:60214a103e6f38e953ff957f34b1f2e97a9db801ab2df3821da955d0fe6cadd6
+FROM ghcr.io/nginx/nginx-unprivileged:1.31.10-alpine@sha256:0b6e0a5899ea3f5f9cb08ffa346501ffce05bc2e7b88f45e1289386667eaaf97
 
 # Тег nginx может отставать от исправлений Alpine: обновляем runtime-пакеты,
 # затем возвращаем штатного непривилегированного пользователя образа.
