@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Relay for agents: the relay node took the relay off itself while the panel was being updated. For up to half a minute after a deploy the panel answers agents 403 until it recognizes the new frontend address, and the relay sync read a 401 or 403 as "switched off in the panel": it stopped the proxy, removed its firewall rules, units and the helper, the relay port disappeared (a `listen_gone` alert) and the agents behind the relay lost the panel. Relay helper 0.5 keeps the relay through any failed request, a 401 or 403 included, never reads an error body as an answer and retries on the next minute; only an authorized answer with `enabled` set to false removes it, and an answer without a boolean `enabled` changes nothing. Roll out relay-setup 0.5 to the nodes with the relay (playbook `kervax_helpers.yml`): they show up in "Action needed" as outdated.
+
 ## [1.8.204] - 2026-12-10
 
 - Server edit window: when Save wrote the settings but the window stayed open (the note had been changed elsewhere and you kept it, the note could not be saved, or the relay or GRE switch was refused), a second Save compared the form with the server as it was when the window opened, or with the server list that is reloaded with a delay, and silently dropped an undo: unchecking "Skip Kervax updates" again, removing a mute added by the first Save, switching the relay or GRE off again. It now sends exactly the change from what was written. Settings already written no longer show as "Unsaved changes" with an active Save; after a refused relay or GRE switch only that switch (and GRE after a refused relay) stays unsaved, and undoing settings already written counts as a change.

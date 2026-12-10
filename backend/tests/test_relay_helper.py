@@ -165,9 +165,17 @@ def sync(tmp_path, monkeypatch):
     class Opener:
         def open(self, req, timeout=0):
             answer["sent"] = (req.full_url, req.headers.get("Authorization"), json.loads(req.data))
-            if isinstance(answer["reply"], int):
-                raise urllib.error.HTTPError(req.full_url, answer["reply"], "x", {}, None)
-            return io.BytesIO(json.dumps(answer["reply"]).encode())
+            answer.setdefault("log", []).append(answer["sent"][:2])
+            r = answer["reply"]
+            if isinstance(r, Exception):
+                raise r
+            if isinstance(r, tuple):   # (код, тело как есть)
+                if r[0] != 200:
+                    raise urllib.error.HTTPError(req.full_url, r[0], "x", {}, io.BytesIO(r[1]))
+                return io.BytesIO(r[1])
+            if isinstance(r, int):
+                raise urllib.error.HTTPError(req.full_url, r, "x", {}, None)
+            return io.BytesIO(json.dumps(r).encode())
 
     mod.urllib.request.build_opener = lambda *a: Opener()
     return mod, calls, answer, tmp_path
@@ -272,26 +280,93 @@ def test_sync_reads_the_listening_sockets_of_the_node(sync, tmp_path):
     assert listeners(8791, (str(tcp),)) == set()
 
 
-def test_sync_removes_the_relay_when_switched_off(sync):
+ENABLED = {"enabled": True, "port": 8790, "user": "kervax", "password": "pw-1", "clients": ["203.0.113.40"]}
+
+
+def _files(tmp):
+    return {path: path.read_bytes() for path in tmp.rglob("*") if path.is_file()}
+
+
+def _installed(mod, answer, tmp):
+    """Ретранслятор держит порт, helper и прокси лежат на месте."""
+    answer["reply"] = dict(ENABLED)
+    assert mod.main() == 0
+    for name in ("kervax-relay-sync.py", "kervax-relay.py"):
+        (tmp / name).write_text("installed helper", encoding="utf-8")
+    return _files(tmp)
+
+
+def test_sync_removes_the_relay_only_when_explicitly_switched_off(sync):
     mod, calls, answer, tmp = sync
-    answer["reply"] = {"enabled": True, "port": 8790, "user": "kervax", "password": "pw-1", "clients": ["203.0.113.40"]}
-    mod.main()
+    _installed(mod, answer, tmp)
     calls.clear()
     answer["reply"] = {"enabled": False}
     assert mod.main() == 0
     assert "ufw delete allow proto tcp from 203.0.113.40 to any port 8790" in calls
     assert "systemctl disable --now kervax-relay.service" in calls and "userdel kervax-relay" in calls
+    assert "systemctl disable --now kervax-relay-sync.timer" in calls
     assert not (tmp / "relay.json").exists() and not (tmp / "relay-setup.ver").exists()
+    assert not (tmp / "kervax-relay-sync.py").exists() and not (tmp / "kervax-relay.py").exists()
 
 
-def test_sync_keeps_the_relay_when_the_panel_is_unreachable_and_removes_it_for_a_deleted_server(sync):
+def test_sync_keeps_the_relay_when_the_panel_is_unreachable(sync):
     mod, calls, answer, tmp = sync
     answer["reply"] = {"enabled": True, "port": 8790, "user": "kervax", "password": "pw-1", "clients": []}
     mod.main()
+    answer["reply"] = OSError("timed out")
+    assert mod.main() == 1 and (tmp / "relay.json").exists()
     answer["reply"] = 502
     assert mod.main() == 1 and (tmp / "relay.json").exists()
-    answer["reply"] = 401
-    assert mod.main() == 0 and not (tmp / "relay.json").exists()
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_sync_keeps_the_relay_on_auth_denial_and_recovers_next_tick(sync, capsys, code):
+    # 0.4 по 401/403 снимал ретранслятор: панель так отвечает до полуминуты при каждом обновлении
+    # (новый адрес фронтенда еще не узнан проверкой источника агента), и порт пропадал с ноды
+    mod, calls, answer, tmp = sync
+    before = _installed(mod, answer, tmp)
+    calls.clear()
+    answer["log"].clear()
+    capsys.readouterr()
+    # тело ответа с ошибкой - никогда не команда выключить
+    answer["reply"] = (code, b'{"enabled":false}')
+    for _ in range(2):
+        assert mod.main() == 1
+        assert _files(tmp) == before
+        assert not calls  # ни фаервола, ни юнитов, ни userdel
+    assert "kervax-relay: panel answered %d" % code in capsys.readouterr().err
+    assert answer["log"] == [("https://panel.example/api/agent/relay", "Bearer tok-1")] * 2
+    answer["reply"] = dict(ENABLED)
+    assert mod.main() == 0
+    assert json.loads((tmp / "relay.json").read_text())["port"] == 8790
+    assert (tmp / "relay-setup.ver").exists() and (tmp / "kervax-relay-sync.py").exists()
+    assert not any("restart" in c or "disable" in c or "ufw" in c or "userdel" in c for c in calls), calls
+
+
+@pytest.mark.parametrize("reply", [
+    {}, {"enabled": None}, {"enabled": 0}, {"enabled": 1}, {"enabled": "false"},
+    {"enabled": "true"}, {"enabled": ""}, {"enabled": []}, {"enabled": {}},
+    None, False, 0, "false", [], [{"enabled": False}],
+])
+def test_sync_keeps_the_relay_on_missing_or_non_boolean_enabled(sync, reply):
+    mod, calls, answer, tmp = sync
+    before = _installed(mod, answer, tmp)
+    calls.clear()
+    answer["reply"] = (200, json.dumps(reply).encode())
+    assert mod.main() == 1
+    assert _files(tmp) == before
+    assert not calls
+
+
+@pytest.mark.parametrize("body", [b"", b"{", b'{"enabled":false', b"<html>unavailable</html>", b"\xff"])
+def test_sync_keeps_the_relay_on_a_malformed_answer(sync, body):
+    mod, calls, answer, tmp = sync
+    before = _installed(mod, answer, tmp)
+    calls.clear()
+    answer["reply"] = (200, body)
+    assert mod.main() == 1
+    assert _files(tmp) == before
+    assert not calls
 
 
 @pytest.mark.skipif(os.name == "nt", reason="права файлов POSIX")

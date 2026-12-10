@@ -15,8 +15,9 @@
 #     password, client addresses) with this node's agent token, and reports back how it is going.
 #     It opens the port for exactly those addresses in ufw or firewalld, when one of them is
 #     active, and closes it again for addresses that are gone.
-# The relay switched off in the panel (or the server deleted there) - the sync stops the proxy,
-# removes its firewall rules and the helper itself, version marker included.
+# The relay explicitly switched off in an authorized panel answer - the sync stops the proxy,
+# removes its firewall rules and the helper itself, version marker included. Failed requests
+# (including 401/403 during a panel restart) keep the relay and retry on the next tick.
 #
 # Why python3 and not a proxy package: tinyproxy or squid come from different repositories on
 # Debian, Ubuntu and RHEL (EPEL), in versions with different config syntax, and neither limits a
@@ -30,8 +31,11 @@
 # the relay is not restarted onto it, and the rules this helper added for it are removed.
 # 0.4: a new port another process holds no longer takes the rules of the old one away: the relay,
 # its config and its rules stay as they were, and the error says why.
+# 0.5: a 401 or 403 from the panel removed the relay: the panel answers so for up to half a minute
+# while it is being updated, and the relay took itself off the node, port and all. Only an
+# authorized answer with enabled=false removes it now; any failed request keeps it and is retried.
 
-KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
 # Only where the relay is switched on in the panel: asked with this node's agent token, which
 # goes as the request body straight from the agent config (no quotes, braces or backslashes here:
 # the condition travels through the playbook and the panel's helper index as is). Assigned before
@@ -257,8 +261,9 @@ cat > "$SYNC.new" <<'SYNC_EOF'
 
 Reads url and token from /etc/kervax-agent.conf, posts the relay's status to <url>/api/agent/relay
 and gets back {"enabled", "port", "user", "password", "clients"}. The destination is the agent's own
-panel URL, never something from the answer. Switched off or the server gone from the panel (401) -
-removes the relay completely. Panel unreachable - leaves everything as it is.
+panel URL, never something from the answer. Only an authorized JSON object with enabled=false
+removes the relay completely. Failed authentication, an invalid answer or an unreachable panel
+leaves everything as it is; the next timer tick retries with the same agent credentials.
 """
 import ipaddress
 import json
@@ -464,15 +469,17 @@ def main():
         with opener.open(req, timeout=20) as r:
             ans = json.load(r)
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):   # the server is gone from the panel: nothing to relay for
-            teardown()
-            return 0
+        # A 401/403 can be a temporary readiness/source-validation failure during a deployment.
+        # Keep local state, never use the error body as config, and retry on the next timer tick.
         print("kervax-relay: panel answered %d" % e.code, file=sys.stderr)
         return 1
     except (OSError, ValueError) as e:
         print("kervax-relay: panel unreachable: %s" % type(e).__name__, file=sys.stderr)
         return 1
-    if not ans.get("enabled"):
+    if not isinstance(ans, dict) or type(ans.get("enabled")) is not bool:
+        print("kervax-relay: panel answer has no boolean enabled flag", file=sys.stderr)
+        return 1
+    if ans["enabled"] is False:
         teardown()
         return 0
 

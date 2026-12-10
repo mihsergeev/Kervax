@@ -123,7 +123,7 @@ async def test_helper_reports_and_switching_off(client: httpx.AsyncClient, auth_
     assert (await client.post("/api/agent/relay-wanted", content=rtok)).text == "no"
     assert (await client.post("/api/agent/relay", json={}, headers=hdr)).json() == {"enabled": False}
     assert (await _get(client, auth_headers, rid))["relay"] is None
-    # чужой токен - 401: helper по нему снимает ретранслятор, условие установки ложно
+    # чужой токен - 401: конфиг не отдается, helper сохраняет ретранслятор, условие установки ложно
     assert (await client.post("/api/agent/relay", json={}, headers={"Authorization": "Bearer nope"})).status_code == 401
     assert (await client.post("/api/agent/relay-wanted", content="nope")).status_code == 401
 
