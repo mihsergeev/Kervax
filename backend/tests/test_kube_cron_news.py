@@ -18,6 +18,13 @@ T0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
 pytestmark = pytest.mark.calm  # настоящие выдержка отбоя и тихий повтор (collector._SETTLE_S, _AGAIN_S)
 
 
+
+@pytest.fixture(autouse=True)
+def _panel_up_before_t0(monkeypatch):
+    # панель поднялась задолго до T0: иначе в день T0 льгота после старта (conftest сдвигает его на час
+    # от реального времени) могла попасть внутрь тиков теста
+    monkeypatch.setattr(collector, "_PANEL_STARTED", T0 - timedelta(hours=1))
+
 def _cj(key: str, ts: float) -> dict:
     ns, name = key.split("/")
     last = {"job": f"{name}-29879100", "st": "failed", "reason": "BackoffLimitExceeded", "pr": "Error", "x": 1}
