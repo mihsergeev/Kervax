@@ -48,7 +48,8 @@ export function serverEditSend(form: ServerEditForm, base: ServerEditBase, liste
   const was = new Set(base.mutes)
   const keep = new Set(form.alert_mutes)
   const ip = form.access_ip.trim()
-  const relay = form.relay_enabled !== base.relay || (form.relay_enabled && form.relay_port !== base.relayPort)
+  // пустое поле порта (NaN) уходит как 0, с ним и сравнивается: иначе каждое "Сохранить" слало бы ретранслятор снова
+  const relay = form.relay_enabled !== base.relay || (form.relay_enabled && (form.relay_port || 0) !== base.relayPort)
   return {
     alert_mutes: [...new Set([...listedMutes.filter((k) => keep.has(k) || !was.has(k)), ...form.alert_mutes])],
     skip_kervax_updates: form.skip_kervax_updates === base.skip ? undefined : form.skip_kervax_updates,
@@ -71,4 +72,19 @@ export function savedBase(base: ServerEditBase, form: ServerEditForm, send: Serv
     }
   if (step === 'relay') return send.relay ? { ...base, relay: send.relay.enabled, relayPort: send.relay.port } : base
   return send.gre === null ? base : { ...base, gre: send.gre }
+}
+
+// записанная форма - снимок "сохранено" окна (ServerEditModal savedSnap). prev - записанная до этого
+// (на открытии - форма открытия). После PATCH ретранслятор и GRE, если их меняли, еще прежние: отказал
+// ретранслятор - его правка и все, что после, остаются несохраненными, а откат записанного PATCH
+// (снятый обратно "пропуск обновлений") виден как правка и уходит
+export function savedForm(prev: ServerEditForm, form: ServerEditForm, send: ServerEditSend, step: 'patch' | 'relay' | 'gre'): ServerEditForm {
+  if (step === 'patch')
+    return {
+      ...form,
+      ...(send.relay ? { relay_enabled: prev.relay_enabled, relay_port: prev.relay_port } : {}),
+      ...(send.gre !== null ? { gre_enabled: prev.gre_enabled } : {}),
+    }
+  if (step === 'relay') return { ...prev, relay_enabled: form.relay_enabled, relay_port: form.relay_port }
+  return { ...prev, gre_enabled: form.gre_enabled }
 }

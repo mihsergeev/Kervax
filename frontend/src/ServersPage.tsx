@@ -148,7 +148,7 @@ import { FixedDialog, FIX_KINDS } from './FixedDialog'
 import { AgentUpdRow, agentBehind, hostOf, useFleetRollout } from './FleetUpdate'
 import { MaintBanner, MaintChip } from './MaintModal'
 import { ServerEditModal, type ServerEditForm } from './ServerEdit'
-import { savedBase, serverEditBase, serverEditSend } from './serverEditBase'
+import { savedBase, savedForm, serverEditBase, serverEditSend } from './serverEditBase'
 import { AutobanSection } from './AutobanSection'
 
 type MetricKey =
@@ -6952,7 +6952,8 @@ function ServerDetail({
   const [form, setForm] = useState<ServerEditForm | null>(null)
   // с чем сравнивать форму при записи: на открытии - сервер из списка, после записи - записанное
   const editBase = useRef(serverEditBase({}))
-  const [savedSnap, setSavedSnap] = useState<{ json: string }>() // записанная форма, окно осталось открытым
+  const editSaved = useRef<ServerEditForm | null>(null) // записанная форма, на открытии - форма открытия
+  const [savedSnap, setSavedSnap] = useState<{ json: string }>() // она же для окна, оно осталось открытым
   const [editSec, setEditSec] = useState('srv') // раздел, с которого открыть окно настроек
   // Esc закрывает карточку, но не во время правки: там он стер бы набранное
   useEscape(onClose, !editing)
@@ -7091,7 +7092,7 @@ function ServerDetail({
 
   function startEdit(sec = 'srv') {
     setEditSec(sec)
-    setForm({
+    const opened: ServerEditForm = {
       name: s.name,
       group_name: s.group_name,
       agent_ip: s.agent_ip ?? '',
@@ -7117,15 +7118,16 @@ function ServerDetail({
       gre_enabled: !!s.gre_enabled,
       is_dev: !!s.is_dev,
       skip_kervax_updates: !!s.skip_kervax_updates,
-    })
+    }
+    setForm(opened)
     editBase.current = serverEditBase(s)
+    editSaved.current = opened
     setSaveErr(null)
     setEditing(true)
   }
 
   async function submitEdit() {
     if (!form) return
-    const sent = { json: JSON.stringify(form) }
     setSaving(true)
     setSaveErr(null)
     dropKept(note)
@@ -7135,6 +7137,13 @@ function ServerDetail({
       // мьюты, пропуск обновлений, адрес, ретранслятор и GRE - разница с эталоном (serverEditBase.ts):
       // мьюты поверх нынешних из списка - заглушенное за это время в другом месте не пропадет
       const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)
+      // запрос прошел: записанное - новый эталон и снимок "сохранено" окна. Окно может остаться
+      // открытым (отказ ретранслятора или GRE, заметка), а список перечитывается с задержкой
+      const wrote = (step: 'patch' | 'relay' | 'gre') => {
+        editBase.current = savedBase(editBase.current, form, send, step)
+        editSaved.current = savedForm(editSaved.current ?? form, form, send, step)
+        setSavedSnap({ json: JSON.stringify(editSaved.current) })
+      }
       const fresh = await updateServer(s.id, {
         name: form.name.trim(),
         skip_kervax_updates: send.skip_kervax_updates,
@@ -7159,14 +7168,12 @@ function ServerDetail({
         alert_sustain_seconds: Number.isFinite(form.alert_sustain_min) ? Math.max(0, Math.round(form.alert_sustain_min * 60)) : undefined,
         is_dev: form.is_dev,
       })
-      // записанное - новый эталон: окно может остаться открытым (отказ ретранслятора или GRE, заметка),
-      // а список перечитывается с задержкой
-      editBase.current = savedBase(editBase.current, form, send, 'patch')
+      wrote('patch')
       // ретранслятор отдельно: панель проверяет, что сервер сам достает до нее, и может отказать
       if (send.relay)
         try {
           await setRelay(s.id, send.relay)
-          editBase.current = savedBase(editBase.current, form, send, 'relay')
+          wrote('relay')
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged() // остальное уже сохранено
@@ -7177,15 +7184,13 @@ function ServerDetail({
       if (send.gre !== null)
         try {
           await setGre(s.id, send.gre)
-          editBase.current = savedBase(editBase.current, form, send, 'gre')
+          wrote('gre')
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged()
           setSaveErr(e instanceof Error ? t(e.message) : t('Ошибка'))
           return
         }
-      // все настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
-      setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
       // (noteDraft.ts saveNoteWithSettings)
       let noteDone: 'none' | 'kept' | 'saved'

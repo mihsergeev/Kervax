@@ -184,18 +184,20 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
     # они сдвигаются на записанное вместе со снимком, иначе откат правки молча не уходил бы
     # (поведение - test_server_edit_resave_sends_diff_from_saved)
     server = components("ServersPage.tsx")["ServerDetail"]
-    upd = "const fresh = await updateServer(s.id, {"
-    assert (server.index("const sent = { json: JSON.stringify(form) }") < server.index(upd)
-            < server.index("setSavedSnap(sent)") < server.index("noteDone = await saveNoteWithSettings("))
-    assert server.count("setSavedSnap(") == 1 and "savedSnap={savedSnap}" in server
-    assert "editBase.current = serverEditBase(s)" in server
+    assert "editBase.current = serverEditBase(s)" in server and "editSaved.current = opened" in server
     submit = server[server.index("async function submitEdit"):server.index("const M = metrics")]
     assert "const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)" in submit
-    for step in ("patch", "relay", "gre"):
-        assert submit.count(f"editBase.current = savedBase(editBase.current, form, send, '{step}')") == 1
-    assert submit.index(upd) < submit.index("'patch')") < submit.index("await setRelay(s.id, send.relay)") < submit.index("'relay')")
-    assert submit.index("await setGre(s.id, send.gre)") < submit.index("'gre')") < submit.index("setSavedSnap(sent)")
-    # сравнения со списком, который перечитывается с задержкой, и эталонами только на открытие - нет
+    wrote = submit[submit.index("const wrote = "):submit.index("const fresh = await updateServer(s.id, {")]
+    assert "editBase.current = savedBase(editBase.current, form, send, step)" in wrote
+    assert "editSaved.current = savedForm(editSaved.current ?? form, form, send, step)" in wrote
+    assert "setSavedSnap({ json: JSON.stringify(editSaved.current) })" in wrote
+    assert server.count("setSavedSnap(") == 1 and "savedSnap={savedSnap}" in server
+    # шаг сдвигается, только когда его запрос прошел, и до заметки
+    order = ["const fresh = await updateServer(s.id, {", "wrote('patch')", "await setRelay(s.id, send.relay)",
+             "wrote('relay')", "await setGre(s.id, send.gre)", "wrote('gre')", "noteDone = await saveNoteWithSettings("]
+    assert all(submit.count(x) == 1 for x in order)
+    assert [submit.index(x) for x in order] == sorted(submit.index(x) for x in order)
+    # сравнений со списком, который перечитывается с задержкой, и эталонов только на открытие - нет
     assert "mutes0" not in server and "skipUpdatesAtOpen" not in server
     for old in ("s.relay_enabled", "s.relay_port", "s.gre_enabled", "s.access_ip"):
         assert old not in submit
@@ -204,7 +206,7 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
 
 
 def test_server_edit_resave_sends_diff_from_saved(result):
-    """Окно сервера осталось открытым после записи (заметка, отказ ретранслятора), список еще не
+    """Окно сервера осталось открытым после записи (заметка, отказ ретранслятора или GRE), список еще не
     перечитан: повторное "Сохранить" шлет ровно разницу с записанным (serverEditBase.ts)."""
     r = result["serverEdit"]
     assert r["first"] == {"alert_mutes": ["x", "b"], "skip_kervax_updates": True, "access_ip": "203.0.113.5",
@@ -218,11 +220,20 @@ def test_server_edit_resave_sends_diff_from_saved(result):
     assert r["unshifted"] == {"alert_mutes": ["a", "x"], "relay": None, "gre": None}
     # повтор без правок: ничего сверх PATCH той же формы, мьют b не снимается старым списком
     assert r["same"] == {"alert_mutes": ["x", "b"], "relay": None, "gre": None}
-    # ретранслятор отказал: PATCH записан, ретранслятор и GRE (до него не дошло) уходят повтором
+    # ретранслятор отказал: PATCH записан, ретранслятор и GRE (до него не дошло) уходят повтором,
+    # а откат записанного PATCH уходит как правка
     assert r["failedBase"] == {"mutes": ["a", "b"], "skip": True, "accessIp": "203.0.113.5",
                                "relay": False, "relayPort": 0, "gre": False}
     assert r["retry"] == {"alert_mutes": ["x", "b"], "relay": {"enabled": True, "port": 0}, "gre": True}
+    assert r["failedRollback"] == {"alert_mutes": ["a", "x"], "skip_kervax_updates": False, "access_ip": None,
+                                   "relay": None, "gre": None}
+    assert r["greRetry"] == {"alert_mutes": ["x", "b"], "relay": None, "gre": True}
     assert r["portOnly"] == {"alert_mutes": ["b", "x"], "relay": {"enabled": True, "port": 9000}, "gre": None}
+    # стертый порт уходит нулем один раз
+    assert r["portCleared"] == {"enabled": True, "port": 0} and r["portClearedAgain"] is None
+    # "Есть несохраненные изменения" и активная "Сохранить": записанное - нет, незаписанное и откат записанного - да
+    assert r["dirty"] == {"saved": False, "rollback": True, "relayFailed": True, "relayFailedRollback": True,
+                          "relayFailedOff": False, "greFailed": True, "greFailedOff": False, "portCleared": False}
 
 
 def test_own_saved_note_is_not_someone_elses(result):
