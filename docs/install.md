@@ -391,6 +391,9 @@ inside it goes the same TLS connection to the panel, only to an inner address. S
   `curl --resolve`) and goes direct again by itself when the tunnel does not answer;
 * GRE does not pass NAT: a server without a public address on its interface says so in its
   card and brings nothing up;
+* the ansible token with the right to add servers switches GRE on as well
+  (`POST /api/ansible/servers` with `"gre": true`), but only while fewer than
+  `KERVAX_ANSIBLE_GRE_MAX` servers (100 by default) have it; beyond that, in the server settings;
 * reports through the tunnel come from the inner address, and the panel shows the server's
   real public address in the card instead;
 * switched off (or the server deleted) - the helper removes `connect=`, the tunnel, its

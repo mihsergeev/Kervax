@@ -864,21 +864,28 @@ async def create_server(
     )
 
 
+# Актор в журнале действий для серверов, заведенных токеном ansible: учетки за ним нет
+ENROLL_ACTOR = "ansible-token"
+
+
 async def enroll_server(
     session, body: ServerCreate, actor: str, site_groups: list[str] | None, detail: str = "",
-    before_commit: Callable[[Server], Awaitable[None]] | None = None,
+    before_commit: Callable[[Server], Awaitable[None]] | None = None, by_ansible: bool = False,
 ) -> tuple[Server, str]:
     """Заводит сервер и выдает сырой токен агента: окно "Добавить сервер" и ansible
     (POST /api/ansible/servers). Имя и права проверяет вызывающий; незакоммиченные изменения
     сессии (отметка токена ansible) уходят одним коммитом с сервером. before_commit - что еще
-    сделать с новым сервером в той же транзакции (ansible: включить GRE)."""
+    сделать с новым сервером в той же транзакции (ansible: включить GRE). by_ansible - сервер
+    заводит токен ansible (актор ENROLL_ACTOR): явным флагом, а не по имени актора - учетку могли
+    назвать так же."""
     name = body.name.strip()
     token = generate_agent_token()
     # подключение открыто (app/onboard.py): пока его не закроют, от сервера уходит алертом только
     # офлайн и критичный диск. Метка в состоянии - чтобы сборщик знал, что было что закрывать
     server = Server(**(body.model_dump(include=set(ServerCreate.model_fields)) | {"name": name}),
                     token_hash=hash_agent_token(token), token_site_groups=site_groups,
-                    onboard_done_at=None, alert_state={"onboard": 1})
+                    onboard_done_at=None, alert_state={"onboard": 1},
+                    ansible_enrolled=by_ansible)
     session.add(server)
     if before_commit is not None:
         await before_commit(server)

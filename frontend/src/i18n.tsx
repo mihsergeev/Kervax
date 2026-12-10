@@ -6581,6 +6581,8 @@ const EN: Record<string, string> = {
     'issued the ansible token',
   'токен ansible: отказ завести сервер в группу вне разрешенных':
     'ansible token: refused to add a server to a group outside the allowed ones',
+  'токен ansible: отказ продолжить установку сервера':
+    'ansible token: refused to resume a server install',
   'добавил локацию':
     'added a location',
   'добавил монитор':

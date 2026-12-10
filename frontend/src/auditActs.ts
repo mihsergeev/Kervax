@@ -167,6 +167,7 @@ export const ACT: Record<string, string> = {
   ansible_token_issue: 'выпустил токен ansible',
   ansible_token_revoke: 'отключил доступ ansible',
   ansible_enroll_refused: 'токен ansible: отказ завести сервер в группу вне разрешенных',
+  ansible_resume_refused: 'токен ansible: отказ продолжить установку сервера',
   panel_errors_resolve: 'отметил ошибки панели разобранными',
   panel_errors_reopen: 'вернул ошибки панели в неразобранные',
 }

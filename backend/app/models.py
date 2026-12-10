@@ -914,6 +914,10 @@ class Server(Base):
     gre_state: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     gre_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     gre_agent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # сервер завел токен ansible (POST /api/ansible/servers): только такому он же продолжает
+    # оборванную установку (resume) и показывает состояние GRE. Заведенный админом или
+    # редактором неподключенный сервер ansible не перехватит
+    ansible_enrolled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # Резервный сервер бэкапов (app/bsrv_mirror.py). На основном: {"<репо>": {"mirror": id резервного,
     # "src": имя основного у резервного, "ts", "by"}} - репозитории, копия которых должна быть на
     # резервном. На резервном - галочка роли: helper mirror-setup ставится только туда
