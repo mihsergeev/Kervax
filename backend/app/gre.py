@@ -93,14 +93,23 @@ async def allocate(session: AsyncSession, server: Server) -> str:
     получат одну сеть, вторая упадет на коммите)."""
     if addrs(server.gre_net or "")[0]:
         return server.gre_net
-    taken = []
+    # Один проход: занятые /30 - множество начальных адресов. Сеть уже /30 (/31, /32 из старых
+    # записей) занимает свою /30; шире /30 - отдельным списком, обычно пустым
+    taken: set[int] = set()
+    wide: list[tuple[int, int]] = []
     for v in await session.scalars(select(Server.gre_net).where(Server.gre_net.is_not(None))):
         with contextlib.suppress(ValueError):
-            taken.append(ipaddress.IPv4Network(v, strict=False))
-    for net in pool().subnets(new_prefix=30):
-        if not any(net.overlaps(t) for t in taken):
-            server.gre_net = str(net)
-            return server.gre_net
+            n = ipaddress.IPv4Network(v, strict=False)
+            if n.prefixlen >= 30:
+                taken.add(int(n.network_address) & ~3)
+            else:
+                wide.append((int(n.network_address), int(n.broadcast_address)))
+    p = pool()
+    for a in range(int(p.network_address), int(p.broadcast_address) + 1, 4):
+        if a in taken or any(lo <= a + 3 and a <= hi for lo, hi in wide):
+            continue
+        server.gre_net = f"{ipaddress.IPv4Address(a)}/30"
+        return server.gre_net
     raise ValueError("в пуле адресов GRE не осталось свободных /30")
 
 
