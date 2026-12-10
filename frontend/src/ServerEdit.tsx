@@ -174,6 +174,7 @@ export function ServerEditModal({
   host,
   note,
   noteUnsaved,
+  savedSnap,
   initialSec,
   devHint,
   agentSourceGuardEnabled,
@@ -193,6 +194,10 @@ export function ServerEditModal({
   host: string // имя ноды для ansible -l (как в "Требует действий")
   note: ReactNode // заметка: сохраняется сразу, отдельно от формы
   noteUnsaved?: boolean // в заметке недописанный текст: закрытие окна спрашивает и про него
+  // настройки уже записаны, а окно осталось открытым из-за заметки (noteDraft.ts saveNoteWithSettings):
+  // снимок "сохранено" - записанная форма, иначе окно пишет "Есть несохраненные изменения". Эталоны,
+  // с которыми карточка сравнивает форму при записи, сдвигаются вместе с ним (serverEditBase.ts)
+  savedSnap?: { json: string }
   initialSec?: string
   devHint?: boolean // имя или группа похожи на разработку, а пометки нет (backend dev_mode.looks_dev)
   agentSourceGuardEnabled: boolean
@@ -206,7 +211,12 @@ export function ServerEditModal({
   const secs = windows ? SECS.filter((x) => WINDOWS_EDIT_SECTIONS.has(x.id)) : SECS
   const [requestedSec, setSec] = useState(initialSec)
   const sec = secs.some((x) => x.id === requestedSec) ? requestedSec! : 'srv'
-  const [form0] = useState(() => JSON.stringify(form))
+  const [form0, setForm0] = useState(() => JSON.stringify(form))
+  const [seenSaved, setSeenSaved] = useState(savedSnap)
+  if (savedSnap !== seenSaved) {
+    setSeenSaved(savedSnap)
+    if (savedSnap) setForm0(savedSnap.json)
+  }
   const dirty = JSON.stringify(form) !== form0
   const close = () => {
     if ((dirty || noteUnsaved) && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return

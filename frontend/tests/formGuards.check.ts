@@ -7,6 +7,8 @@ import { activateHomeRow } from '../src/homeKeyboard'
 import { ApiError } from '../src/api'
 import { NO_NOTE_DRAFT, NoteChanged, dropKept, noteChanged, noteConflict, noteDraftStore, noteOnSave, noteUnsaved, openNoteDraft, overwriteNoteDraft, saveNoteWithSettings, shownNote, type NoteDraft, type SavedNote } from '../src/noteDraft'
 import { retentionCuts } from '../src/retentionCut'
+import type { ServerEditForm } from '../src/ServerEdit'
+import { savedBase, serverEditBase, serverEditSend, type ServerEditBase } from '../src/serverEditBase'
 import { trafficLimitOk } from '../src/units'
 
 const bulk = Object.fromEntries(['60', ' 120 ', '0', '', '60s', '1 мин', '1.5', '-5', '1e3'].map((v) => [v, badNum(v)]))
@@ -311,8 +313,49 @@ const withSettings = async () => {
   }
 }
 
+// Окно правки сервера осталось открытым после записи настроек (заметка, отказ ретранслятора): эталоны
+// сдвигаются на записанное, и повторное "Сохранить" шлет ровно разницу с ним. Список (listed)
+// перечитывается с задержкой: в нем может быть еще то, что было до записи
+const serverEdit = () => {
+  const listed0 = { alert_mutes: ['a'], skip_kervax_updates: false, access_ip: null, relay_enabled: false, relay_port: 0, gre_enabled: false }
+  const form0: ServerEditForm = {
+    name: 'srv', group_name: '', agent_ip: '', access_ip: '', agent_source_ips: '', cpu_alert_percent: 90,
+    mem_alert_percent: 90, disk_alert_percent: 90, disk_warn_percent: 80, disk_crit_percent: 95, disk_autofix: false,
+    temp_alert_c: 0, conntrack_alert_percent: 0, db_conn_alert_percent: 0, web_5xx_alert_percent: 0.05,
+    kube_expiry_warn_days: '', disk_temp_alert_c: 0, alert_mutes: ['a'], offline_after_seconds: 120, alert_sustain_min: 15,
+    relay_enabled: false, relay_port: 0, gre_enabled: false, skip_kervax_updates: false, is_dev: false,
+  }
+  // запись, как ее делает ServerDetail.submitEdit: PATCH, затем ретранслятор и GRE, каждый сдвигает эталон
+  const save = (base: ServerEditBase, form: ServerEditForm, listedMutes: string[], fail?: 'relay') => {
+    const send = serverEditSend(form, base, listedMutes, true)
+    let b = savedBase(base, form, send, 'patch')
+    if (send.relay && fail !== 'relay') b = savedBase(b, form, send, 'relay')
+    if (send.relay && fail === 'relay') return { send, base: b }
+    b = savedBase(b, form, send, 'gre')
+    return { send, base: b }
+  }
+  const open = serverEditBase(listed0)
+  // 1: включили "пропуск обновлений", ретранслятор, GRE, адрес, мьют b и сняли a - записано
+  const f1: ServerEditForm = { ...form0, skip_kervax_updates: true, relay_enabled: true, gre_enabled: true,
+    access_ip: ' 203.0.113.5 ', alert_mutes: ['b'] }
+  const first = save(open, f1, ['a', 'x'])
+  // 2: откатили все обратно, пока список еще прежний (a и x в нем, b нет)
+  const second = save(first.base, form0, ['a', 'x']).send
+  // то же, когда список уже перечитан
+  const secondFresh = save(first.base, form0, ['b', 'x']).send
+  // без сдвига эталона (как было): откат сравнивался с открытием и не уходил
+  const unshifted = serverEditSend(form0, open, ['a', 'x'], true)
+  // 3: повторное "Сохранить" без правок шлет только PATCH той же формы
+  const same = save(first.base, f1, ['a', 'x']).send
+  // 4: ретранслятор отказал: его эталон прежний, повтор шлет его снова, остальное уже записано
+  const failed = save(open, f1, ['a', 'x'], 'relay')
+  const retry = save(failed.base, f1, ['a', 'x']).send
+  const portOnly = save(first.base, { ...f1, relay_port: 9000 }, ['b', 'x']).send
+  return { first: first.send, second, secondFresh, unshifted, same, retry, portOnly, failedBase: failed.base }
+}
+
 console.log(JSON.stringify({
   bulk, traffic, retention, keys, note, onSave, store: await store(), shown, ownSave: await ownSave(), reopened: await reopened(),
   ownUntilRefresh: await ownUntilRefresh(), lostClosed: await lostSave(false), lostReopened: await lostSave(true),
-  conflicts: await conflicts(), withSettings: await withSettings(),
+  conflicts: await conflicts(), withSettings: await withSettings(), serverEdit: serverEdit(),
 }))

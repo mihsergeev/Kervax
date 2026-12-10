@@ -148,6 +148,7 @@ import { FixedDialog, FIX_KINDS } from './FixedDialog'
 import { AgentUpdRow, agentBehind, hostOf, useFleetRollout } from './FleetUpdate'
 import { MaintBanner, MaintChip } from './MaintModal'
 import { ServerEditModal, type ServerEditForm } from './ServerEdit'
+import { savedBase, serverEditBase, serverEditSend } from './serverEditBase'
 import { AutobanSection } from './AutobanSection'
 
 type MetricKey =
@@ -6949,13 +6950,14 @@ function ServerDetail({
     : note.draft.kept ? t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.') : null
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
-  const skipUpdatesAtOpen = useRef(false)
+  // с чем сравнивать форму при записи: на открытии - сервер из списка, после записи - записанное
+  const editBase = useRef(serverEditBase({}))
+  const [savedSnap, setSavedSnap] = useState<{ json: string }>() // записанная форма, окно осталось открытым
   const [editSec, setEditSec] = useState('srv') // раздел, с которого открыть окно настроек
   // Esc закрывает карточку, но не во время правки: там он стер бы набранное
   useEscape(onClose, !editing)
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState<string | null>(null)
-  const mutes0 = useRef<string[]>([]) // мьюты на момент открытия формы
   const r = s.last_report ?? {}
   const windows = r.platform === 'windows'
 
@@ -7116,31 +7118,29 @@ function ServerDetail({
       is_dev: !!s.is_dev,
       skip_kervax_updates: !!s.skip_kervax_updates,
     })
-    mutes0.current = s.alert_mutes ?? []
-    skipUpdatesAtOpen.current = !!s.skip_kervax_updates
+    editBase.current = serverEditBase(s)
     setSaveErr(null)
     setEditing(true)
   }
 
   async function submitEdit() {
     if (!form) return
+    const sent = { json: JSON.stringify(form) }
     setSaving(true)
     setSaveErr(null)
     dropKept(note)
     try {
       // пустое поле не отправляем (остается как было), дробь в целом пороге округляем
       const int = (x: number) => (Number.isFinite(x) ? Math.round(x) : undefined)
-      // мьюты: поверх текущих, а не снимка на момент открытия формы - заглушенное за это время
-      // в другом месте не должно пропасть
-      const was = new Set(mutes0.current)
-      const keep = new Set(form.alert_mutes)
-      const mutes = [...new Set([...(s.alert_mutes ?? []).filter((k) => keep.has(k) || !was.has(k)), ...form.alert_mutes])]
+      // мьюты, пропуск обновлений, адрес, ретранслятор и GRE - разница с эталоном (serverEditBase.ts):
+      // мьюты поверх нынешних из списка - заглушенное за это время в другом месте не пропадет
+      const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)
       const fresh = await updateServer(s.id, {
         name: form.name.trim(),
-        skip_kervax_updates: form.skip_kervax_updates === skipUpdatesAtOpen.current ? undefined : form.skip_kervax_updates,
+        skip_kervax_updates: send.skip_kervax_updates,
         group_name: form.group_name.trim(),
         agent_ip: form.agent_ip.trim(),
-        access_ip: windows && form.access_ip.trim() !== (s.access_ip ?? '') ? form.access_ip.trim() || null : undefined,
+        access_ip: send.access_ip,
         agent_source_ips: form.agent_source_ips.split(/\r?\n/).map((ip) => ip.trim()).filter(Boolean),
         cpu_alert_percent: int(form.cpu_alert_percent),
         mem_alert_percent: int(form.mem_alert_percent),
@@ -7154,15 +7154,19 @@ function ServerDetail({
         web_5xx_alert_percent: Number.isFinite(form.web_5xx_alert_percent) ? form.web_5xx_alert_percent : undefined,
         kube_expiry_warn_days: form.kube_expiry_warn_days.split(/[^0-9]+/).filter(Boolean).map(Number),
         disk_temp_alert_c: int(form.disk_temp_alert_c),
-        alert_mutes: mutes,
+        alert_mutes: send.alert_mutes,
         offline_after_seconds: int(form.offline_after_seconds),
         alert_sustain_seconds: Number.isFinite(form.alert_sustain_min) ? Math.max(0, Math.round(form.alert_sustain_min * 60)) : undefined,
         is_dev: form.is_dev,
       })
+      // записанное - новый эталон: окно может остаться открытым (отказ ретранслятора или GRE, заметка),
+      // а список перечитывается с задержкой
+      editBase.current = savedBase(editBase.current, form, send, 'patch')
       // ретранслятор отдельно: панель проверяет, что сервер сам достает до нее, и может отказать
-      if (form.relay_enabled !== !!s.relay_enabled || (form.relay_enabled && form.relay_port !== (s.relay_port ?? 0)))
+      if (send.relay)
         try {
-          await setRelay(s.id, { enabled: form.relay_enabled, port: form.relay_port || 0 })
+          await setRelay(s.id, send.relay)
+          editBase.current = savedBase(editBase.current, form, send, 'relay')
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged() // остальное уже сохранено
@@ -7170,15 +7174,18 @@ function ServerDetail({
           return
         }
       // GRE так же отдельно: панель проверяет, что адрес сервера известен, и выделяет сеть туннеля
-      if (form.gre_enabled !== !!s.gre_enabled)
+      if (send.gre !== null)
         try {
-          await setGre(s.id, form.gre_enabled)
+          await setGre(s.id, send.gre)
+          editBase.current = savedBase(editBase.current, form, send, 'gre')
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged()
           setSaveErr(e instanceof Error ? t(e.message) : t('Ошибка'))
           return
         }
+      // все настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
+      setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
       // (noteDraft.ts saveNoteWithSettings)
       let noteDone: 'none' | 'kept' | 'saved'
@@ -8130,6 +8137,7 @@ function ServerDetail({
           />
         }
         noteUnsaved={noteUnsaved(note.draft)}
+        savedSnap={savedSnap}
         onSubmit={submitEdit}
         onCancel={closeEdit}
         onDelete={() => setDeleteIds([s.id])}

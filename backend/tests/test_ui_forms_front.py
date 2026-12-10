@@ -180,10 +180,49 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
     assert "const submit = () => onSubmit(build())" in monitor
     assert "const now = editing ? JSON.stringify(build()) : ''" in monitor
     assert "if (savedSnap) setSnap(savedSnap.json)" in monitor and "const dirty = editing && now !== snap" in monitor
-    # окно сервера шлет разницу с эталонами на момент открытия (skipUpdatesAtOpen, mutes0, ретранслятор
-    # и GRE из списка): подмена снимка без них молча теряла бы откат правки, поэтому снимок там прежний
+    # окно сервера шлет разницу с эталонами (мьюты, пропуск обновлений, адрес, ретранслятор, GRE):
+    # они сдвигаются на записанное вместе со снимком, иначе откат правки молча не уходил бы
+    # (поведение - test_server_edit_resave_sends_diff_from_saved)
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "savedSnap" not in server and "savedSnap" not in src("ServerEdit.tsx")
+    upd = "const fresh = await updateServer(s.id, {"
+    assert (server.index("const sent = { json: JSON.stringify(form) }") < server.index(upd)
+            < server.index("setSavedSnap(sent)") < server.index("noteDone = await saveNoteWithSettings("))
+    assert server.count("setSavedSnap(") == 1 and "savedSnap={savedSnap}" in server
+    assert "editBase.current = serverEditBase(s)" in server
+    submit = server[server.index("async function submitEdit"):server.index("const M = metrics")]
+    assert "const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)" in submit
+    for step in ("patch", "relay", "gre"):
+        assert submit.count(f"editBase.current = savedBase(editBase.current, form, send, '{step}')") == 1
+    assert submit.index(upd) < submit.index("'patch')") < submit.index("await setRelay(s.id, send.relay)") < submit.index("'relay')")
+    assert submit.index("await setGre(s.id, send.gre)") < submit.index("'gre')") < submit.index("setSavedSnap(sent)")
+    # сравнения со списком, который перечитывается с задержкой, и эталонами только на открытие - нет
+    assert "mutes0" not in server and "skipUpdatesAtOpen" not in server
+    for old in ("s.relay_enabled", "s.relay_port", "s.gre_enabled", "s.access_ip"):
+        assert old not in submit
+    edit = components("ServerEdit.tsx")["ServerEditModal"]
+    assert "if (savedSnap) setForm0(savedSnap.json)" in edit and "const dirty = JSON.stringify(form) !== form0" in edit
+
+
+def test_server_edit_resave_sends_diff_from_saved(result):
+    """Окно сервера осталось открытым после записи (заметка, отказ ретранслятора), список еще не
+    перечитан: повторное "Сохранить" шлет ровно разницу с записанным (serverEditBase.ts)."""
+    r = result["serverEdit"]
+    assert r["first"] == {"alert_mutes": ["x", "b"], "skip_kervax_updates": True, "access_ip": "203.0.113.5",
+                          "relay": {"enabled": True, "port": 0}, "gre": True}
+    # откат всего: пропуск обновлений, мьют b снят, a вернулся, адрес очищен, ретранслятор и GRE выключены.
+    # Чужой мьют x остается, снятый первой записью a в старом списке не воскресает сам по себе
+    rollback = {"skip_kervax_updates": False, "access_ip": None, "relay": {"enabled": False, "port": 0}, "gre": False}
+    assert r["second"] == {"alert_mutes": ["a", "x"], **rollback}
+    assert r["secondFresh"] == {"alert_mutes": ["x", "a"], **rollback}
+    # так было без сдвига: откат сравнивался с открытием и не уходил
+    assert r["unshifted"] == {"alert_mutes": ["a", "x"], "relay": None, "gre": None}
+    # повтор без правок: ничего сверх PATCH той же формы, мьют b не снимается старым списком
+    assert r["same"] == {"alert_mutes": ["x", "b"], "relay": None, "gre": None}
+    # ретранслятор отказал: PATCH записан, ретранслятор и GRE (до него не дошло) уходят повтором
+    assert r["failedBase"] == {"mutes": ["a", "b"], "skip": True, "accessIp": "203.0.113.5",
+                               "relay": False, "relayPort": 0, "gre": False}
+    assert r["retry"] == {"alert_mutes": ["x", "b"], "relay": {"enabled": True, "port": 0}, "gre": True}
+    assert r["portOnly"] == {"alert_mutes": ["b", "x"], "relay": {"enabled": True, "port": 9000}, "gre": None}
 
 
 def test_own_saved_note_is_not_someone_elses(result):
