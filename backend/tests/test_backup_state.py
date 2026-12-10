@@ -267,7 +267,7 @@ def _run(tmp_path: Path, case: str) -> str:
 
 
 def test_helper_version_and_spool_know_deprovision():
-    assert re.search(r"^KERVAX_SETUP_VERSION=0\.59 ", SRC, re.M)
+    assert re.search(r"^KERVAX_SETUP_VERSION=0\.60 ", SRC, re.M)
     assert backup_state.FAIL_REASON_HELPER == "0.39"
     assert '      deprovision)  if out="$(cmd_deprovision 2>&1)"; then ok=true; fi ;;' in SRC
 
@@ -425,7 +425,7 @@ systemctl() {
   for a in "$@"; do case "$a" in --value|--timestamp=*) echo "systemctl: unrecognized option '$a'" >&2; return 1 ;; esac; done
   case "$*" in
     "show b.service -p Result") echo Result=success ;;
-    "show b.service -p EnvironmentFiles") printf 'EnvironmentFiles=/etc/a.env (ignore_errors=no)\nEnvironmentFiles=/etc/b.env (ignore_errors=yes)\n' ;;
+    "show b.service -p EnvironmentFiles") printf 'EnvironmentFile=/etc/a.env (ignore_errors=no)\nEnvironmentFile=/etc/b.env (ignore_errors=yes)\n' ;;
     "show b.timer -p TimersCalendar") echo 'TimersCalendar={ OnCalendar=*-*-* 03:00:00 ; next_elapse=Tue 2026-11-25 03:00:00 MSK }' ;;
   esac
 }
@@ -441,3 +441,71 @@ echo "missing=[$(sd_prop b.service InvocationID)]"
     assert "ts=[] still running" in out
     assert "cal=[{ OnCalendar=*-*-* 03:00:00 ; next_elapse=Tue 2026-11-25 03:00:00 MSK }]" in out
     assert "missing=[]" in out
+
+
+@pytest.mark.parametrize("key", ["EnvironmentFile", "EnvironmentFiles"])
+def test_helper_finds_the_unit_env_on_any_systemd(tmp_path, key):
+    """systemd до 237 включительно (Ubuntu 18.04, CentOS 7) печатает `show -p EnvironmentFiles` под ключом
+    EnvironmentFile=: env restic из юнита не находился, проверка восстановления брала /etc/systemd-resta.conf
+    (на нодах, бэкапившихся до панели, - скрипт уведомлений) и молча не запускалась, а проверка restic
+    после перевода на https шла не с тем файлом. Новый systemd - EnvironmentFiles=, оба ключа читаются"""
+    out = _run(tmp_path, r'''
+set -euo pipefail
+find_timer() { echo systemd-rest.timer; }
+PROV_ENV="$T/systemd-resta.conf"; CUSTOM_DIR="$T/report.d"; VERIFY_JSON="$CUSTOM_DIR/backup-verify.json"
+printf '#!/bin/sh\ncurl -s https://notify.example/ -d "backup failed"\n' > "$PROV_ENV"
+printf 'RESTIC_REPOSITORY=rest:https://backup.example/n1/\nRESTIC_PASSWORD=fixture\n' > "$T/systemd-rest.conf"
+systemctl() {
+  case "$*" in
+    "show systemd-rest.service -p EnvironmentFiles")
+      printf '@KEY@=%s (ignore_errors=no)\n@KEY@=%s (ignore_errors=yes)\n' "$T/systemd-rest.conf" "$T/extra.env" ;;
+    "show systemd-rest.service -p User") echo User= ;;
+    "show systemd-rest.service -p ActiveState") echo ActiveState=inactive ;;
+    "show systemd-rest.service -p Result") echo Result=success ;;
+    "show systemd-rest.service -p ExecMainExitTimestampMonotonic") echo ExecMainExitTimestampMonotonic=5000000 ;;
+  esac
+}
+if verify_ctx; then echo "ctx=[${VENV##*/}] user=[$VUSER]"; else echo "ctx=failed"; fi
+# запуск проверки начинается с каталога отчета; сама проверка ("$0" verify) не нужна
+install() { echo "launch $*" >> "$T/launch"; command install "$@"; }
+nice() { :; }
+verify_maybe || true
+wait || true
+echo "launched=[$(cat "$T/launch" 2>/dev/null)]"
+timeout() { shift; "$@"; }
+systemd-run() { echo "RUN $*" >&2; }
+unit_restic_check
+'''.replace("@KEY@", key))
+    assert "ctx=[systemd-rest.conf] user=[root]" in out, out
+    assert "launched=[launch -d -m 0755 " in out and "/report.d]" in out, out
+    runs = [x for x in out.splitlines() if x.startswith("RUN ")]
+    assert len(runs) == 1, out
+    assert "/systemd-rest.conf -p EnvironmentFile=" in runs[0] and "/extra.env --" in runs[0], runs[0]
+    assert "systemd-resta.conf" not in runs[0]
+
+
+def test_panel_asks_to_update_backup_setup_059(monkeypatch):
+    """0.59 ищет env юнита только по EnvironmentFiles=: панель зовет обновить его на 0.60 (kervax_helpers.yml)"""
+    from app.api.servers import _helper_advice
+    from app.config import get_settings
+    from app.setup_scripts import current_setup_versions
+
+    monkeypatch.setattr(get_settings(), "agent_dist_dir", str(ROOT / "agent"))
+    cur = {"backup-setup": current_setup_versions()["backup-setup"]}
+    assert cur == {"backup-setup": "0.60"}
+    s = Server(name="n1", token_hash="x", enabled=True,
+               first_report_at=datetime.now(timezone.utc) - timedelta(days=30),
+               last_report={"agent_version": "2.76", "setup_versions": {"backup-setup": "0.59"}})
+    assert [(a.name, a.installed, a.current) for a in _helper_advice(s, cur)] == [("backup-setup", "0.59", "0.60")]
+    s.last_report = {"agent_version": "2.76", "setup_versions": {"backup-setup": "0.60"}}
+    assert _helper_advice(s, cur) == []
+
+
+def test_refresh_goes_on_after_a_failed_custom_scan(tmp_path):
+    """refresh идет под set -e: упавший шаг без `|| true` обрывал все следующие, проверку восстановления тоже"""
+    body = re.search(r"^  refresh\)(.*?) ;;$", SRC, re.M | re.S).group(1)
+    steps = sorted({x.split()[0] for x in re.split(r"[;\n]", body) if x.strip()})
+    assert "custom_scan_maybe" in steps and "verify_maybe" in steps
+    stubs = "".join(f'{n}() {{ echo "ran {n}"; [ {n} != custom_scan_maybe ]; }}\n' for n in steps)
+    out = _run(tmp_path, "set -euo pipefail\n" + stubs + body + "\n")
+    assert all(f"ran {n}" in out for n in steps), out

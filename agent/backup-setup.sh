@@ -181,7 +181,13 @@ AGENT_USER=kervax
 #       scripts get the check on the refresh.
 #       The port-forward to a Qdrant pod used := (Python 3.8): Python 3.6 (CentOS 7) refused the
 #       whole snapshot script with a SyntaxError.
-KERVAX_SETUP_VERSION=0.59  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.60: systemd up to 237 (Ubuntu 18.04, CentOS 7) prints the unit's env files as EnvironmentFile=,
+#       not EnvironmentFiles=: since 0.53 the restic env of the backup unit was not found there, the
+#       weekly restore check fell back to /etc/systemd-resta.conf and on nodes backed up before the
+#       panel (a notification script there) never started; the https/restic check ran with the
+#       wrong file. Both keys are read now. A failed custom scan no longer ends the refresh before
+#       the steps after it (the restore check among them).
+KERVAX_SETUP_VERSION=0.60  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -2283,8 +2289,11 @@ env_cacert_set() {
 # one property of a unit, the value only. Not the value-only flag of `systemctl show`: systemd
 # older than 230 (219 on CentOS 7) rejects it and every such read came back empty. Options
 # after the property go to systemctl as they are (--timestamp=unix). Never fails: an unknown
-# option on old systemd gives an empty value, not a stop under set -e.
-sd_prop() { local u="$1" p="$2"; shift 2; { systemctl show "$u" "$@" -p "$p" 2>/dev/null || true; } | sed -n "s/^$p=//p"; }
+# option on old systemd gives an empty value, not a stop under set -e. systemd up to 237 (Ubuntu
+# 18.04, CentOS 7) prints EnvironmentFiles under the singular key, one line per file
+# (EnvironmentFile=/etc/x.conf (ignore_errors=no)): both keys are taken, or the env was not found.
+sd_prop() { local u="$1" p="$2" k="$2"; shift 2; [ "$p" != EnvironmentFiles ] || k='EnvironmentFiles\{0,1\}'
+  { systemctl show "$u" "$@" -p "$p" 2>/dev/null || true; } | sed -n "s/^$k=//p"; }
 
 # restic as the backup service runs it: a transient unit with the service's User and EnvironmentFile,
 # reading the repository config (no lock, no cache). 150 s at most: on a certificate error restic
@@ -4104,7 +4113,7 @@ case "${1:-}" in
   inspect)       cmd_inspect ;;
   get-config)    cmd_get_config ;;
   # the scan is throttled inside (every CUSTOM_EVERY seconds): the config refresh stays per-minute
-  refresh)       dumps_paths_maybe || true; dumps_mem_maybe || true; dumps_pg_maybe || true; dumps_cp_maybe || true; refresh_config || true; unit_report_maybe || true; custom_scan_maybe; kube_access_maybe || true; dumps_trigger_maybe || true
+  refresh)       dumps_paths_maybe || true; dumps_mem_maybe || true; dumps_pg_maybe || true; dumps_cp_maybe || true; refresh_config || true; unit_report_maybe || true; custom_scan_maybe || true; kube_access_maybe || true; dumps_trigger_maybe || true
                  dumps_rsyncable_maybe || true; vanished_ok_maybe || true; retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
                  backup_runs_maybe || true; backup_perms_maybe || true; allow_seed_maybe || true; res_cleanup
                  verify_maybe || true ;;
