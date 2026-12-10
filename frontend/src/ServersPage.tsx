@@ -6949,7 +6949,6 @@ function ServerDetail({
     : note.draft.kept ? t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.') : null
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
-  const [savedSnap, setSavedSnap] = useState<{ json: string }>()
   const skipUpdatesAtOpen = useRef(false)
   const [editSec, setEditSec] = useState('srv') // раздел, с которого открыть окно настроек
   // Esc закрывает карточку, но не во время правки: там он стер бы набранное
@@ -7125,7 +7124,6 @@ function ServerDetail({
 
   async function submitEdit() {
     if (!form) return
-    const sent = { json: JSON.stringify(form) }
     setSaving(true)
     setSaveErr(null)
     dropKept(note)
@@ -7181,9 +7179,6 @@ function ServerDetail({
           setSaveErr(e instanceof Error ? t(e.message) : t('Ошибка'))
           return
         }
-      // настройки (и ретранслятор, GRE) записаны: окно, если останется открытым из-за заметки, считает
-      // их сохраненными
-      setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
       // (noteDraft.ts saveNoteWithSettings)
       let noteDone: 'none' | 'kept' | 'saved'
@@ -8113,7 +8108,6 @@ function ServerDetail({
         windows={windows}
         agentSourceGuardEnabled={!!s.agent_source_guard_enabled}
         form={form}
-        savedSnap={savedSnap}
         set={(patch) => setForm({ ...form, ...patch })}
         busy={saving}
         err={saveErr ?? noteErr}

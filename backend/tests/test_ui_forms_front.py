@@ -168,22 +168,22 @@ def test_note_saved_with_settings_once_and_fresh(result):
 
 
 def test_window_left_open_for_the_note_counts_settings_as_saved():
-    # настройки записаны, а окно осталось открытым из-за заметки (не стали заменять чужую, 409, ошибка
-    # записи заметки): снимок "сохранено" - отправленная форма, иначе "Есть несохраненные изменения"
-    # и активная "Сохранить" про уже записанное
+    # окно монитора: настройки записаны (PATCH шлет всю форму), а окно осталось открытым из-за заметки
+    # (не стали заменять чужую, 409, ошибка записи заметки): снимок "сохранено" - отправленная форма,
+    # иначе "Есть несохраненные изменения" и активная "Сохранить" про уже записанное
     check = components("CheckDetail.tsx")["CheckDetail"]
-    server = components("ServersPage.tsx")["ServerDetail"]
-    for body, update in ((check, "const fresh = await updateCheck(check.id, body)"),
-                         (server, "await setGre(s.id, form.gre_enabled)")):
-        assert body.index(update) < body.index("setSavedSnap(sent)") < body.index("noteDone = await saveNoteWithSettings(")
-        assert body.count("setSavedSnap(") == 1
+    upd = "const fresh = await updateCheck(check.id, body)"
+    assert check.index(upd) < check.index("setSavedSnap(sent)") < check.index("noteDone = await saveNoteWithSettings(")
+    assert check.count("setSavedSnap(") == 1
     assert "const sent = { json: JSON.stringify(body) }" in check and "savedSnap={savedSnap}" in check
-    assert "const sent = { json: JSON.stringify(form) }" in server and "savedSnap={savedSnap}" in server
     monitor = components("AddMonitor.tsx")["AddMonitor"]
+    assert "const submit = () => onSubmit(build())" in monitor
     assert "const now = editing ? JSON.stringify(build()) : ''" in monitor
     assert "if (savedSnap) setSnap(savedSnap.json)" in monitor and "const dirty = editing && now !== snap" in monitor
-    edit = components("ServerEdit.tsx")["ServerEditModal"]
-    assert "if (savedSnap) setForm0(savedSnap.json)" in edit and "const dirty = JSON.stringify(form) !== form0" in edit
+    # окно сервера шлет разницу с эталонами на момент открытия (skipUpdatesAtOpen, mutes0, ретранслятор
+    # и GRE из списка): подмена снимка без них молча теряла бы откат правки, поэтому снимок там прежний
+    server = components("ServersPage.tsx")["ServerDetail"]
+    assert "savedSnap" not in server and "savedSnap" not in src("ServerEdit.tsx")
 
 
 def test_own_saved_note_is_not_someone_elses(result):
