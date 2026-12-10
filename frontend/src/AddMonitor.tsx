@@ -70,6 +70,9 @@ type Props = {
   noteUnsaved?: boolean // в заметке недописанный текст: закрытие окна спрашивает и про него
   onDelete?: () => void
   initialSec?: string
+  // настройки уже записаны, а окно осталось открытым из-за заметки (noteDraft.ts saveNoteWithSettings):
+  // снимок "сохранено" - отправленная форма, иначе окно пишет "Есть несохраненные изменения"
+  savedSnap?: { json: string }
 }
 
 const WAIT = { st: 'wait' } as const
@@ -183,6 +186,7 @@ const done = <T,>(s: Slot<T> | null | undefined): T | undefined => (s && s.st ==
 
 export function AddMonitor({
   base,
+  savedSnap,
   editing = false,
   checkId,
   groups,
@@ -636,8 +640,13 @@ export function AddMonitor({
   const submit = () => onSubmit(build())
   // снимок при открытии правки: настройки берутся из монитора, сами по итогам проверки не меняются
   const now = editing ? JSON.stringify(build()) : ''
-  const snapRef = useRef(now)
-  const dirty = editing && now !== snapRef.current
+  const [snap, setSnap] = useState(now)
+  const [seenSaved, setSeenSaved] = useState(savedSnap)
+  if (savedSnap !== seenSaved) {
+    setSeenSaved(savedSnap)
+    if (savedSnap) setSnap(savedSnap.json)
+  }
+  const dirty = editing && now !== snap
 
   // поле, которое бэкенд не принял: в правке открываем его раздел, у нового монитора раскрываем
   // свернутую тонкую настройку; потом показываем первое такое поле

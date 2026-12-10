@@ -241,6 +241,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   const [snoozing, setSnoozing] = useState(false)
   const [form, setForm] = useState<CheckForm | null>(null)
   const [saving, setSaving] = useState(false)
+  const [savedSnap, setSavedSnap] = useState<{ json: string }>() // отправленная форма, настройки записаны
   const [saveErr, setSaveErr] = useState<string | null>(null)
   const [saveErrFields, setSaveErrFields] = useState<string[]>([])
 
@@ -290,12 +291,15 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   const submitEdit = async (next?: CheckForm) => {
     const body = next ?? form
     if (!body) return
+    const sent = { json: JSON.stringify(body) }
     setSaving(true)
     setSaveErr(null)
     dropKept(note)
     setSaveErrFields([])
     try {
       const fresh = await updateCheck(check.id, body)
+      // настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
+      setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
       // (noteDraft.ts saveNoteWithSettings)
       let noteDone: 'none' | 'kept' | 'saved'
@@ -1254,6 +1258,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
           editing
           checkId={check.id}
           base={form}
+          savedSnap={savedSnap}
           groups={groups ?? []}
           busy={saving}
           error={saveErr ?? noteErr}
