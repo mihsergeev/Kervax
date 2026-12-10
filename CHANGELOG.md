@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.204] - 2026-12-10
+
+- Server edit window: when Save wrote the settings but the window stayed open (the note had been changed elsewhere and you kept it, the note could not be saved, or the relay or GRE switch was refused), a second Save compared the form with the server as it was when the window opened, or with the server list that is reloaded with a delay, and silently dropped an undo: unchecking "Skip Kervax updates" again, removing a mute added by the first Save, switching the relay or GRE off again. It now sends exactly the change from what was written. Settings already written no longer show as "Unsaved changes" with an active Save; after a refused relay or GRE switch only that switch (and GRE after a refused relay) stays unsaved, and undoing settings already written counts as a change.
+- Server edit window: settings not touched in the window (relay, GRE, the connection address of a Windows server) are no longer sent back with their old values when they were changed elsewhere while the window was open.
+- Server edit window: an emptied relay port is sent as the default port once, not again with every later Save.
+
 ## [1.8.203] - 2026-12-10
 
 - Monitor and server edit windows: when Save wrote the settings but the note had been changed elsewhere and you kept it, "Settings saved. The note was changed elsewhere, your text was not saved." stayed in the window until it was closed, also after the note was then saved, kept or cancelled. It now goes away with the note draft, and the next Save shows its own error (settings refused, relay or GRE not switched, monitor not deleted) instead of the old message.
