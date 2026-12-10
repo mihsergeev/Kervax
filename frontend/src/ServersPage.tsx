@@ -6944,7 +6944,9 @@ function ServerDetail({
   // своя только что сохраненная заметка, пока список ее не перечитал
   const noteShown = note.shown(s)
   // 409 заметки при "Сохранить" окна: сообщение живет, пока в заметке не выбрали, чью оставить
-  const noteErr = note.draft.conflict && note.draft.afterSettings ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.') : null
+  const noteErr = note.draft.conflict && note.draft.afterSettings
+    ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.')
+    : note.draft.kept ? t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.') : null
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
   const skipUpdatesAtOpen = useRef(false)
@@ -7191,7 +7193,7 @@ function ServerDetail({
       }
       if (noteDone === 'kept') {
         onChanged() // настройки уже сохранены
-        setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
+        // окно остается открытым, о несохраненном тексте пишет noteErr (пометка kept у черновика)
         return
       }
       onChanged()

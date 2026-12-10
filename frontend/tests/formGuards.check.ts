@@ -267,7 +267,7 @@ const withSettings = async () => {
     const d = s.latest()
     return {
       res, asked, sent: sent.map((x) => (x === undefined ? 'none' : x)),
-      draft: { editing: d.editing, text: d.text, conflict: d.conflict?.note ?? null, afterSettings: !!d.afterSettings },
+      draft: { editing: d.editing, text: d.text, conflict: d.conflict?.note ?? null, afterSettings: !!d.afterSettings, kept: !!d.kept },
       store: s,
     }
   }
@@ -287,10 +287,16 @@ const withSettings = async () => {
   const overSaving = changed.store.save(over.text, async (text) => ({ note: text, note_at: at(9) }))
   const whileOverwriting = !!changed.store.latest().afterSettings
   await overSaving
+  // заменять не стали (kept): пометка живет с черновиком и снимается, когда он ушел кнопкой заметки
+  const keptStore = kept.store
+  const keptSaving = keptStore.save('new', async (text) => ({ note: text, note_at: at(9) }))
+  const keptWhileSaving = !!keptStore.latest().kept
+  await keptSaving
   return {
     send: plain(send), sendNoTime: plain(sendNoTime), untouched: plain(untouched), kept: plain(kept),
     replaced: plain(replaced), changed: plain(changed),
     afterOverwrite: { afterSettings: !!over.afterSettings, whileOverwriting, closed: changed.store.latest() === NO_NOTE_DRAFT },
+    keptThenSave: { keptWhileSaving, closed: keptStore.latest() === NO_NOTE_DRAFT },
   }
 }
 

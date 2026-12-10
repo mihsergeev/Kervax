@@ -243,8 +243,13 @@ def test_note_conflict_keeps_draft_and_offers_choice(result):
         # 409 при "Сохранить" окна: сообщение не в saveErr до следующего сохранения, а пока в заметке
         # не выбрали (пометка afterSettings у черновика)
         assert "if (!(e instanceof NoteChanged)) setSaveErr(" in body
-        assert "const noteErr = note.draft.conflict && note.draft.afterSettings ? t('Настройки сохранены." in body
+        assert "const noteErr = note.draft.conflict && note.draft.afterSettings
+    ? t('Настройки сохранены." in body
         assert "NoteChanged ? t('Настройки сохранены" not in body
+        # заменять не стали (kept): сообщение тоже от черновика и гаснет с ним, а не живет в saveErr
+        # до закрытия окна
+        assert ": note.draft.kept ? t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.') : null" in body
+        assert "setSaveErr(t('Настройки сохранены" not in body
     assert check.count("noteErr ?? saveErr") == 2 and server.count("noteErr ?? saveErr") == 1
     api = src("api.ts")
     assert "JSON.stringify({ text, expected_note_at: expectedAt })" in api
@@ -269,16 +274,17 @@ def test_note_saved_with_settings_behaviour(result):
     """"Сохранить" окна правки вместе с черновиком заметки, поведенчески (noteDraft.ts saveNoteWithSettings):
     условие записи - время заметки из ответа настроек, 409 оставляет выбор и пометку, выбор ее снимает."""
     w = result["withSettings"]
-    open_ = {"editing": True, "text": "new", "conflict": None, "afterSettings": False}
-    closed = {"editing": False, "text": "", "conflict": None, "afterSettings": False}
+    open_ = {"editing": True, "text": "new", "conflict": None, "afterSettings": False, "kept": False}
+    closed = {"editing": False, "text": "", "conflict": None, "afterSettings": False, "kept": False}
     assert w["send"] == {"res": "saved", "asked": [], "sent": ["2026-01-01T00:00:03.000Z"], "draft": closed}
     assert w["sendNoTime"] == {"res": "saved", "asked": [], "sent": ["2026-01-01T00:00:01.000Z"], "draft": closed}
     assert w["untouched"]["res"] == "none" and w["untouched"]["sent"] == []
-    assert w["kept"] == {"res": "kept", "asked": ["colleague"], "sent": [], "draft": open_}
+    assert w["kept"] == {"res": "kept", "asked": ["colleague"], "sent": [], "draft": {**open_, "kept": True}}
     assert w["replaced"] == {"res": "saved", "asked": ["colleague"], "sent": ["2026-01-01T00:00:04.000Z"], "draft": closed}
     assert w["changed"] == {"res": "changed", "asked": [], "sent": ["2026-01-01T00:00:03.000Z"],
                             "draft": {**open_, "conflict": "Colleague note", "afterSettings": True}}
     assert w["afterOverwrite"] == {"afterSettings": False, "whileOverwriting": False, "closed": True}
+    assert w["keptThenSave"] == {"keptWhileSaving": False, "closed": True}
 
 
 def test_backup_mode_switch_keeps_own_paths():

@@ -15,6 +15,8 @@ import { toastError } from './toast'
 // undefined - время неизвестно, запись без условия.
 // afterSettings - 409 пришел при "Сохранить" окна правки: окно пишет, что настройки сохранены, а
 // заметку надо выбрать, пока выбор не сделан (любой новый черновик эту пометку не несет)
+// kept - "Сохранить" окна записал настройки, а заменять заметку, измененную в другом месте, не стали:
+// окно пишет, что текст не сохранен, пока черновик не закрыт или не ушел кнопкой заметки
 export type NoteDraft = {
   editing: boolean
   text: string
@@ -23,6 +25,7 @@ export type NoteDraft = {
   saving: boolean
   conflict?: SavedNote
   afterSettings?: boolean
+  kept?: boolean
 }
 export const NO_NOTE_DRAFT: NoteDraft = { editing: false, text: '', base: '', saving: false }
 export const openNoteDraft = (note?: string, at?: string | null): NoteDraft => {
@@ -136,7 +139,7 @@ export function noteDraftStore(
   }
   const save = (text: string, put: NotePutFn) => {
     const run = async () => {
-      const mine: NoteDraft = { ...cur, saving: true, conflict: undefined, afterSettings: undefined }
+      const mine: NoteDraft = { ...cur, saving: true, conflict: undefined, afterSettings: undefined, kept: undefined }
       set(mine)
       let res: NotePut | void
       try {
@@ -202,7 +205,10 @@ export async function saveNoteWithSettings(
   const d = s.latest()
   const act = noteOnSave(d, fresh.note)
   if (act === 'none') return 'none'
-  if (act === 'stale' && !replace(fresh.note || '')) return 'kept'
+  if (act === 'stale' && !replace(fresh.note || '')) {
+    s.set({ ...d, kept: true })
+    return 'kept'
+  }
   // условие записи - заметка из ответа настроек: изменили ее после него (окно PATCH -> PUT) - 409
   if (fresh.note_at !== undefined) s.set({ ...d, base: (fresh.note || '').trim(), baseAt: fresh.note_at })
   try {

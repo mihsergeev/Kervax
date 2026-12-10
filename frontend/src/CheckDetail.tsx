@@ -268,7 +268,9 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   }
   const noteShown = note.shown(check)
   // 409 заметки при "Сохранить" окна: сообщение живет, пока в заметке не выбрали, чью оставить
-  const noteErr = note.draft.conflict && note.draft.afterSettings ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.') : null
+  const noteErr = note.draft.conflict && note.draft.afterSettings
+    ? t('Настройки сохранены. Заметку за это время изменили в другом месте: выберите в заметке, какую оставить.')
+    : note.draft.kept ? t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.') : null
   const noteBar = (
     <NoteBar
       note={noteShown.note}
@@ -308,7 +310,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
       }
       if (noteDone === 'kept') {
         onSaved?.() // настройки уже сохранены
-        setSaveErr(t('Настройки сохранены. Заметку за это время изменили в другом месте, ваш текст не сохранен.'))
+        // окно остается открытым, о несохраненном тексте пишет noteErr (пометка kept у черновика)
         return
       }
       closeEdit()
