@@ -168,7 +168,7 @@ async def test_parallel_enroll_with_gre_takes_distinct_networks(client, auth_hea
                     json={"name": f"dpi-{n}.example.test", "agent_ip": f"198.51.100.{n + 1}", "gre": True})
         for n in range(4)])
     assert [r.status_code for r in responses] == [201] * 4, [r.text for r in responses]
-    assert sorted(r.json()["gre"]["net"] for r in responses) == [f"10.254.0.{4 * n}/30" for n in range(4)]
+    assert {r.json()["gre"]["net"] for r in responses} == {f"10.254.0.{4 * n}/30" for n in range(4)}
     assert len(await _audit(client, "gre_on")) == 4
 
 
