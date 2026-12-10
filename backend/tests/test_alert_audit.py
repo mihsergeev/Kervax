@@ -18,6 +18,9 @@ SOCK = ["/var/run/docker.sock"]
 
 
 async def _env(tmp_path, monkeypatch, **srv):
+    # панель поднялась задолго до T0: общая фикстура conftest сдвигает старт на час от реального
+    # времени, и в день T0 его льгота (не судить оффлайн 180 с) попадала внутрь тиков теста
+    monkeypatch.setattr(collector, "_PANEL_STARTED", T0 - timedelta(hours=1))
     engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 'd.db').as_posix()}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
