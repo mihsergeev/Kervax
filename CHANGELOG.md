@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.207] - 2026-12-13
+
+- Autoban: the Telegram digest of bans ("Autoban in the last day: N addresses on M servers") is now off by default. These are scanners and need no action; alerts that do need it (your own address banned, autoban on but unable to ban, a ban not taking effect, a ban avalanche) still come at once. Panels where the digest setting was never saved stop sending it; a mode chosen and saved in "Autoban: allow list and digest" (once a day at 9 or once an hour) is kept. Switching the digest on starts from new bans: the ones collected while it was off are not sent, so the first digest no longer reports two days of bans as "in the last hour". "Do not send" is now the first choice in the list. An API request to `PUT /api/autoban/settings` without `digest` now sets it to off instead of daily.
+
 ## [1.8.206] - 2026-12-10
 
 - Ansible enrollment (`POST /api/ansible/servers`) can put a new server behind GRE to the panel right away, for nodes whose provider's DPI freezes connections to the panel after ~16 KB: with `gre: true` and a public IPv4 in `agent_ip` the panel switches GRE on as the "Via GRE" path of the install window does, and the answer carries the GRE state. `GET /api/ansible/servers/{id}/gre` tells when the panel host has brought its side of the tunnel up and then returns the start of the install command and the panel's address inside the tunnel. The token switches GRE on only while fewer than `KERVAX_ANSIBLE_GRE_MAX` servers (100 by default) have it, and never to an address another server's tunnel already uses. A server the token did not enroll, or one outside its groups, is "not found" there.
