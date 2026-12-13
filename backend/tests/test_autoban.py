@@ -254,6 +254,13 @@ async def test_store_history_and_digest(tmp_path, monkeypatch):
         panel_url = "https://panel.example.com"
 
     morning = datetime(2026, 10, 27, 6, 30, tzinfo=timezone.utc)
+    # по умолчанию сводка выключена: ничего не шлет и бан не помечает
+    async with factory() as s:
+        assert (await autoban.load_settings(s))["digest"] == "off"
+    assert await autoban.send_digest(factory, St(), morning) is False and not sent
+    async with factory() as s:
+        assert not any(r.digested for r in await s.scalars(select(AutobanBan)))
+        await autoban.save_settings(s, {"allow": [], "digest": "day"})
     assert await autoban.send_digest(factory, St(), morning) is True
     assert sent[0].kind == "autoban_digest" and "Автобан за сутки: 1 адрес на 1 сервере" in sent[0]
     # в тот же день второй раз не шлет, а бан помечен отправленным
@@ -379,11 +386,29 @@ async def test_api_view_unban_and_settings(client, auth_headers):
     # при включении белый список уходит раньше режима
     assert [(c["mode"], c.get("name")) for c in bk] == [("unban", "203.0.113.10"), ("allow", None), ("on", None)]
 
+    r = await client.get("/api/autoban/settings", headers=auth_headers)
+    assert r.status_code == 200 and r.json()["digest"] == "off"  # сводка по умолчанию выключена
+    factory = client._transport.app.state.session_factory
+    nowdt = datetime.now(timezone.utc)
+    async with factory() as s:
+        s.add(AutobanBan(server_id=sid, ip="198.51.100.7", since=nowdt - timedelta(hours=5),
+                         until=nowdt + timedelta(days=1), watch=False, digested=False))
+        await s.commit()
     r = await client.put("/api/autoban/settings", json={"allow": [{"net": "192.0.2.50", "label": "Мой VPN"},
                                                                   {"net": "192.0.2.50/32"}], "digest": "hour"},
                          headers=auth_headers)
     assert r.status_code == 200 and r.json()["allow"] == [{"net": "192.0.2.50/32", "label": "Мой VPN"}]
     assert r.json()["digest"] == "hour"
+    # сводку включили: баны, накопленные при выключенной, в первую сводку не идут; новые - идут
+    async with factory() as s:
+        assert all(b.digested for b in await s.scalars(select(AutobanBan)))
+        s.add(AutobanBan(server_id=sid, ip="198.51.100.8", since=nowdt, until=nowdt + timedelta(days=1),
+                         watch=False, digested=False))
+        await s.commit()
+    r = await client.put("/api/autoban/settings", json={"allow": [], "digest": "day"}, headers=auth_headers)
+    assert r.status_code == 200 and r.json()["digest"] == "day"
+    async with factory() as s:
+        assert not (await s.scalar(select(AutobanBan).where(AutobanBan.ip == "198.51.100.8"))).digested
     r = await client.put("/api/autoban/settings", json={"allow": [{"net": "example.com"}]}, headers=auth_headers)
     assert r.status_code == 400
 

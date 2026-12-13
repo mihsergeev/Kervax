@@ -214,6 +214,7 @@ async def test_autoban_admission_records_period_and_ban_ids_without_confirmation
         session.add(ban)
         await session.commit()
         bid = ban.id
+        await autoban.save_settings(session, {"allow": [], "digest": "day"})  # по умолчанию сводка выключена
     assert not await autoban.send_digest(factory, SETTINGS, NOW)
     assert len(admission) == 1
     assert admission[0].notice["members"] == [f"ban:{bid}"]

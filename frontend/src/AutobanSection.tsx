@@ -209,7 +209,7 @@ function AutobanSettingsModal({ onClose }: { onClose: () => void }) {
   const [cfg, setCfg] = useState<AutobanSettings | null>(null)
   const [text, setText] = useState('')
   const [loaded, setLoaded] = useState('') // белый список, как пришел с сервера
-  const [digest, setDigest] = useState<'day' | 'hour' | 'off'>('day')
+  const [digest, setDigest] = useState<'day' | 'hour' | 'off'>('off')
   const [saving, setSaving] = useState(false)
   const [showAuto, setShowAuto] = useState(false)
   useEffect(() => {
@@ -275,9 +275,9 @@ function AutobanSettingsModal({ onClose }: { onClose: () => void }) {
             <label className="small">
               {t('Сводка банов в Telegram')}{' '}
               <select value={digest} onChange={(e) => setDigest(e.target.value as 'day' | 'hour' | 'off')}>
+                <option value="off">{t('не присылать')}</option>
                 <option value="day">{t('раз в сутки, в 9 утра')}</option>
                 <option value="hour">{t('раз в час, если были баны')}</option>
-                <option value="off">{t('не присылать')}</option>
               </select>
             </label>
             <div className="muted small">

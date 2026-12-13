@@ -2627,7 +2627,7 @@ class AutobanSettingsIn(BaseModel):
     """Белый список автобана (свои адреса: VPN, дом, офис, другие панели) и сводка банов."""
 
     allow: list[AutobanNetIn] = Field(default_factory=list, max_length=500)
-    digest: str = Field(default="day", pattern="^(day|hour|off)$")
+    digest: str = Field(default="off", pattern="^(day|hour|off)$")
 
 
 class BackupCommandOut(BaseModel):

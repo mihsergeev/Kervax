@@ -345,13 +345,13 @@ async def load_settings(session) -> dict:
             allow.append({"net": norm_net(x.get("net")), "label": str(x.get("label") or "")[:40]})
         except ValueError:
             continue
-    digest = d.get("digest") if d.get("digest") in DIGEST_MODES else "day"
+    digest = d.get("digest") if d.get("digest") in DIGEST_MODES else "off"
     return {"allow": allow, "digest": digest}
 
 
 async def save_settings(session, cfg: dict) -> None:
     await settings_store.set_raw(session, SETTINGS_KEY, json.dumps(
-        {"allow": cfg.get("allow") or [], "digest": cfg.get("digest") or "day"}, ensure_ascii=False))
+        {"allow": cfg.get("allow") or [], "digest": cfg.get("digest") or "off"}, ensure_ascii=False))
 
 
 # внутренние сети helper и так не банит (там же, что LOCAL_NETS в helper'е): в список их не кладем

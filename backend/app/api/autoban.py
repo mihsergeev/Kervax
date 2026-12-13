@@ -2,12 +2,12 @@
 - в карточке сервера (api/servers.py, /servers/{id}/autoban), логика - app/autoban.py."""
 
 from fastapi import APIRouter, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app import audit
 from app import autoban as autoban_mod
 from app.deps import AdminUser, SessionDep
-from app.models import Location, Server
+from app.models import AutobanBan, Location, Server
 from app.schemas import AutobanSettingsIn
 
 router = APIRouter(prefix="/autoban", tags=["autoban"])
@@ -37,6 +37,9 @@ async def autoban_settings_put(body: AutobanSettingsIn, user: AdminUser, session
             continue
         seen.add(net)
         allow.append({"net": net, "label": x.label.strip()})
+    if body.digest != "off" and (await autoban_mod.load_settings(session))["digest"] == "off":
+        # сводку включили: баны, накопленные пока она была выключена, в первую сводку не идут
+        await session.execute(update(AutobanBan).where(AutobanBan.digested.is_(False)).values(digested=True))
     await autoban_mod.save_settings(session, {"allow": allow, "digest": body.digest})
     await session.commit()
     await audit.record(session, user.username, "autoban_settings", f"{len(allow)}:{body.digest}", "")
