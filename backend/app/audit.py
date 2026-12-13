@@ -6,7 +6,7 @@ from datetime import timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import impersonate
+from app import api_token, impersonate
 from app.models import AuditLog, Server
 from app.schemas import AuditEntryOut
 
@@ -34,7 +34,11 @@ async def record(
     """Пишет запись в журнал и завершает текущую транзакцию.
 
     Во время входа админа под чужой учеткой (app/impersonate.py) запись от имени пользователя
-    уходит на самого админа с пометкой as_user. С required ошибка записи видна вызывающему коду."""
+    уходит на самого админа с пометкой as_user. Запись от имени учетки, пришедшей по API-токену
+    (app/api_token.py), помечается именем и номером токена (via_api, "имя#номер"). С required ошибка записи видна
+    вызывающему коду."""
+    tok = api_token.using()
+    via_api = tok.label if tok is not None and tok.username == username else ""
     username, as_user = actor(username)
     try:
         session.add(
@@ -44,6 +48,7 @@ async def record(
                 target=str(target)[:255],
                 detail=str(detail)[:2000],
                 as_user=as_user,
+                via_api=via_api[:64],
             )
         )
         await session.commit()

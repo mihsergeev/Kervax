@@ -5,7 +5,7 @@ from fastapi import APIRouter, Query
 from sqlalchemy import select
 
 from app import search as search_mod
-from app.deps import CurrentUser, SessionDep, scope_query, user_sections
+from app.deps import CurrentUser, SessionDep, scope_query, sees_secrets, user_sections
 from app.models import Check, Server
 from app.secret_masks import mask_target
 
@@ -27,7 +27,7 @@ async def search(user: CurrentUser, session: SessionDep, q: str = Query("", max_
             entries += await search_mod.package_entries(session, rows)
     if "sites" in sections:
         entries += [search_mod.check_entry(
-            c, target=c.target if user.role in ("admin", "editor") else mask_target(c.target),
+            c, target=c.target if sees_secrets(user) else mask_target(c.target),
         ) for c in (await session.execute(
             scope_query(user, select(Check.id, Check.name, Check.type, Check.target, Check.group_name, Check.note),
                         Check, "sites")

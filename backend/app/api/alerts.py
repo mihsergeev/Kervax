@@ -10,10 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select, update
 
 from app import (
-    alerts, audit, collector, heartbeat, net_guard, notification_store, panel_errors, settings_store, tg_bot,
+    alerts, api_token, audit, collector, heartbeat, net_guard, notification_store, panel_errors, settings_store, tg_bot,
 )
 from app.config import get_settings
-from app.deps import AdminUser, SessionDep
+from app.deps import AdminUser, SessionDep, sees_secrets
 from app.models import AuditLog, Check, NotificationDelivery, NotificationEvent, Server, User
 from app.schemas import (
     MuteWarning,
@@ -137,14 +137,24 @@ async def retry_deliveries(body: DeliveryRetryIn, user: AdminUser, session: Sess
             "delivery_confirmed": False}
 
 
-async def _current(session, settings) -> AlertConfigOut:
+# Токен бота и вебхук по API-токену не отдаются (deps.sees_secrets): вместо значения - KEPT. Тот же
+# KEPT в PUT оставляет сохраненное значение, поэтому скрипт может прочитать настройки, поменять
+# нужное и отправить их обратно, не зная секретов.
+KEPT = "***"
+
+
+def _kept(value: str, user) -> str:
+    return value if sees_secrets(user) or not value else KEPT
+
+
+async def _current(session, settings, user) -> AlertConfigOut:
     cfg = await settings_store.get_alert_config(session, settings)
     muted = await settings_store.get_muted(session)
     return AlertConfigOut(
-        telegram_token=cfg["telegram_token"],
+        telegram_token=_kept(cfg["telegram_token"], user),
         telegram_chat=cfg["telegram_chat"],
         telegram_api=cfg["telegram_api"],
-        webhook=cfg["webhook"],
+        webhook=_kept(cfg["webhook"], user),
         flood_threshold=cfg["flood_threshold"],
         enabled=alerts.alerts_enabled(cfg),
         muted=muted,
@@ -167,8 +177,8 @@ async def _current(session, settings) -> AlertConfigOut:
 
 
 @router.get("", response_model=AlertConfigOut)
-async def get_alerts(_: AdminUser, session: SessionDep) -> AlertConfigOut:
-    return await _current(session, get_settings())
+async def get_alerts(user: AdminUser, session: SessionDep) -> AlertConfigOut:
+    return await _current(session, get_settings(), user)
 
 
 # Креды каналов уходят в пульс, а его читает root-скрипт сторожа (ops/panel-watchdog.sh): перевод
@@ -222,6 +232,16 @@ async def put_alerts(
     body: AlertConfigIn, user: AdminUser, session: SessionDep
 ) -> AlertConfigOut:
     settings = get_settings()
+    if api_token.using() is not None:
+        cfg = await settings_store.get_alert_config(session, settings)
+        # адрес API Telegram: на него уходят токен общего бота и личные боты учеток (tg_base)
+        if body.telegram_api.strip() != (cfg.get("telegram_api") or "").strip():
+            raise HTTPException(status.HTTP_403_FORBIDDEN, api_token.NO_SECRETS)
+    if KEPT in (body.telegram_token, body.webhook):
+        cfg = await settings_store.get_alert_config(session, settings)
+        body = body.model_copy(update={
+            k: cfg[k] for k in ("telegram_token", "webhook") if getattr(body, k) == KEPT
+        })
     if err := _channel_error(body) or await _closed_address_error(body):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, err)
     if body.tz.strip():
@@ -246,7 +266,7 @@ async def put_alerts(
         await settings_store.set_routes(session, body.routes.model_dump())
     await settings_store.set_muted(session, body.muted)
     await audit.record(session, user.username, "alerts_config", "")
-    return await _current(session, settings)
+    return await _current(session, settings, user)
 
 
 @router.post("/dup-pause", response_model=AlertConfigOut)
@@ -257,7 +277,7 @@ async def dup_pause(body: DupPauseIn, user: AdminUser, session: SessionDep) -> A
     await settings_store.set_dup_pause(
         session, alerts.dup_pause_value(body.op, datetime.now(timezone.utc), cfg.get("tz") or "UTC", user.username))
     await audit.record(session, user.username, "alerts_dup_pause", "", body.op)
-    return await _current(session, settings)
+    return await _current(session, settings, user)
 
 
 @router.post("/routes/test", response_model=AlertTestResult)

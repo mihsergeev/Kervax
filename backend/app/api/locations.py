@@ -5,8 +5,8 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import case, delete as sa_delete, func, select
 
-from app import audit, checks, collector, open_ports, settings_store
-from app.deps import AdminUser, CurrentUser, SessionDep
+from app import api_token, audit, checks, collector, open_ports, settings_store
+from app.deps import AdminUser, CurrentUser, SessionDep, sees_secrets
 from app.models import Check, CheckSample, Location, LocationResult, LocationSample
 from app.secret_masks import mask_target
 from app.schemas import (
@@ -48,8 +48,8 @@ async def _get_or_404(location_id: int, session: SessionDep) -> Location:
 @router.get("", response_model=list[LocationOut])
 async def list_locations(user: CurrentUser, session: SessionDep) -> list[Location]:
     rows = list(await session.scalars(select(Location).order_by(Location.id)))
-    if user.role == "admin":
-        return rows  # админ правит локации — ему нужен адрес целиком
+    if user.role == "admin" and sees_secrets(user):
+        return rows  # админ правит локации - ему нужен адрес целиком (по API-токену - без пароля)
     session.expunge_all()  # иначе маскировка уедет в базу при flush
     for loc in rows:
         loc.url = mask_target(loc.url)
@@ -166,10 +166,20 @@ def _exit_fields(loc: Location, ip: str | None, cc: str | None) -> None:
     loc.exit_at = datetime.now(timezone.utc)
 
 
+def _loc_out(loc: Location, user) -> LocationOut:
+    out = LocationOut.model_validate(loc)
+    if not sees_secrets(user):
+        out.url = mask_target(out.url)
+    return out
+
+
 @router.post("", response_model=LocationOut, status_code=status.HTTP_201_CREATED)
 async def create_location(
     body: LocationCreate, user: AdminUser, session: SessionDep
-) -> Location:
+) -> LocationOut:
+    # адрес прокси локации - куда мониторы с локациями шлют свои запросы с паролями и заголовками
+    if api_token.using() is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, api_token.NO_SECRETS)
     data = body.model_dump()
     ip, cc = data.pop("exit_ip"), data.pop("exit_country")
     loc = Location(**data)
@@ -179,7 +189,7 @@ async def create_location(
     await session.commit()
     await session.refresh(loc)
     await audit.record(session, user.username, "location_create", loc.name)
-    return loc
+    return _loc_out(loc, user)
 
 
 @router.post("/{location_id}/test", response_model=ProxyTestResult)
@@ -197,9 +207,17 @@ async def test_saved_location(location_id: int, _: AdminUser, session: SessionDe
 @router.patch("/{location_id}", response_model=LocationOut)
 async def update_location(
     location_id: int, body: LocationUpdate, user: AdminUser, session: SessionDep
-) -> Location:
+) -> LocationOut:
     loc = await _get_or_404(location_id, session)
     data = body.model_dump(exclude_unset=True)
+    if "url" in data:
+        new, old = (data["url"] or "").strip(), (loc.url or "").strip()
+        # адрес в том виде, как его отдает маска (логин:пароль - ***), значит "не менять"
+        if new == old or (new != old and new == mask_target(old)):
+            del data["url"]
+        elif api_token.using() is not None:
+            # смена прокси увела бы запросы мониторов с паролями и заголовками
+            raise HTTPException(status.HTTP_403_FORBIDDEN, api_token.NO_SECRETS)
     ip, cc = data.pop("exit_ip", None), data.pop("exit_country", None)
     moved = "url" in data and (data["url"] or "").strip() != (loc.url or "").strip()
     for field, value in data.items():
@@ -211,7 +229,7 @@ async def update_location(
     await session.commit()
     await session.refresh(loc)
     await audit.record(session, user.username, "location_update", loc.name)
-    return loc
+    return _loc_out(loc, user)
 
 
 @router.delete("/{location_id}", status_code=status.HTTP_204_NO_CONTENT)

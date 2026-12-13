@@ -8041,6 +8041,88 @@ const EN: Record<string, string> = {
   '{g}: было {from} дн., станет {d} дн.': '{g}: was {from} days, will become {d} days',
   'example.com\nМой блог | blog.example.com\napi.service.com/health\nwikipedia.org\nПрод API | api.myapp.io/status\ngithub.com\nstatus.corp.ru': 'example.com\nMy blog | blog.example.com\napi.service.com/health\nwikipedia.org\nProd API | api.myapp.io/status\ngithub.com\nstatus.example.com',
   '8.8.8.8:53\nМоя БД | db.host:5432\nsmtp.mail.ru:587\nredis.internal:6379\ndns.google:853': '8.8.8.8:53\nMy DB | db.host:5432\nsmtp.example.com:587\nredis.internal:6379\ndns.google:853',
+  'выпустил API-токен':
+    'issued an API token',
+  'отозвал API-токен':
+    'revoked an API token',
+  'по API-токену «{name}»':
+    'via API token "{name}"',
+  'API-токены':
+    'API tokens',
+  'чтение и запись':
+    'read and write',
+  'действует':
+    'active',
+  'отозван':
+    'revoked',
+  'Отозвать токен «{name}» учетки {user}? Все, кто ходит с ним в API, сразу получат отказ.':
+    'Revoke token "{name}" of account {user}? Everyone using it with the API will be refused at once.',
+  'Токен «{name}» отозван.':
+    'Token "{name}" revoked.',
+  'Токен дает скрипту или ИИ-агенту доступ к API панели с правами выбранной учетки: ее роль, разделы и группы. Права "чтение" запрещают любые изменения. Учетки, токены, сейф, вход и пароли бэкапов по токену закрыты всегда, пароли мониторов и токены ботов в ответах скрыты. Срок - до года. Подробнее - docs/api.md.':
+    'A token gives a script or an AI agent access to the panel API with the rights of the chosen account: its role, sections and groups. The "read" permission forbids any changes. Accounts, tokens, the vault, sign-in and backup passwords are always closed to a token; monitor passwords and bot tokens are hidden in its responses. Lifetime is up to a year. More in docs/api.md.',
+  'Токен «{name}» для {user}. Скопируйте его сейчас: больше панель его не покажет, хранится только хеш.':
+    'Token "{name}" for {user}. Copy it now: the panel will not show it again, only its hash is stored.',
+  'Заголовок запроса: Authorization: Bearer <токен>':
+    'Request header: Authorization: Bearer <token>',
+  'Создан':
+    'Created',
+  'Истекает':
+    'Expires',
+  'Последнее использование':
+    'Last used',
+  'Статус':
+    'Status',
+  'Отозвать':
+    'Revoke',
+  'не использовался':
+    'never used',
+  'Токенов еще нет.':
+    'No tokens yet.',
+  'Новый токен':
+    'New token',
+  'выберите учетку':
+    'choose an account',
+  'Имя токена':
+    'Token name',
+  'Срок, дней (до {n})':
+    'Lifetime, days (up to {n})',
+  'Запись - в пределах роли учетки: у учетки только для просмотра токен все равно только читает.':
+    "Write stays within the account's role: for a view-only account the token still only reads.",
+  'Только чтение: любые изменения по этому токену получат отказ.':
+    'Read only: any change made with this token will be refused.',
+  'Срок - целое число дней от 1 до {n}':
+    'The lifetime is a whole number of days from 1 to {n}',
+  'Токен не найден':
+    'Token not found',
+  'имя токена: видимые символы, без переводов строк':
+    'token name: visible characters, no line breaks',
+  'укажите учетку: user_id или username':
+    'specify the account: user_id or username',
+  'получил отказ по API-токену':
+    'was refused with an API token',
+  'неверный пароль или код при выпуске API-токена':
+    'wrong password or code when issuing an API token',
+  'Пароль обновлен, прежние входы и API-токены этой учетки (и выпущенные ею) отозваны.':
+    'Password updated; earlier sign-ins and API tokens of this account (and those it issued) are revoked.',
+  'Не удалось скопировать, выделите токен вручную':
+    'Could not copy, select the token manually',
+  'активных токенов: {n}':
+    'active tokens: {n}',
+  'Код 2FA':
+    '2FA code',
+  'Токен на учетку другого администратора выпускает только он сам. Токены учетки и выпущенные ею отзываются, когда админ сбрасывает ей пароль.':
+    "A token for another administrator's account can only be issued by that administrator. An account's tokens and the ones it issued are revoked when an admin resets its password.",
+  'Активных API-токенов':
+    'Active API tokens',
+  'Токен на учетку другого администратора выпускает только он сам':
+    "A token for another administrator's account can only be issued by that administrator",
+  'Введите код 2FA':
+    'Enter the 2FA code',
+  'Неверный пароль или код 2FA':
+    'Wrong password or 2FA code',
+  'Недоступно по API-токену':
+    'Not available with an API token',
 }
 
 type Ctx = {

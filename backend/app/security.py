@@ -23,6 +23,19 @@ def hash_agent_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+# API-токен учетки (app/api_token.py): узнаваемый префикс отличает его от JWT входа в заголовке
+# Authorization и от токенов агента, а сканеры утечек в репозиториях находят его по префиксу
+API_TOKEN_PREFIX = "kvx_"
+# сколько знаков случайной части показывать в списке токенов, чтобы отличить один от другого
+API_TOKEN_SHOWN = 6
+
+
+def generate_api_token() -> str:
+    """Случайный API-токен (~256 бит) с префиксом. Показывается один раз при создании,
+    в БД - только hash_agent_token от него."""
+    return API_TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
 def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 

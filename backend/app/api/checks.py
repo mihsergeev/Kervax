@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import case, delete as sa_delete, func, select, true, update as sa_update
 
 from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, maint, manual_probe, net_guard, notes, probe_scope, site_group, try_probe
+from app import api_token
 from app import parents as parents_mod
 from app.checks import status_matches
 from app import checks as checks_exec
@@ -23,7 +24,7 @@ from app.collector import (
     send_alerts_soon,
 )
 from app.config import get_settings
-from app.deps import CurrentUser, SessionDep, group_allowed, scope_query
+from app.deps import CurrentUser, SessionDep, group_allowed, scope_query, sees_secrets
 from app.secret_masks import mask_target
 from app.models import (
     AgentPathProbe,
@@ -86,15 +87,62 @@ def _check_out(check: Check, user) -> CheckOut:
     auth_pass — пароль от закрытого раздела сайта, http_headers часто содержит
     «Authorization: Bearer …». Роль «только просмотр» заводят как раз для тех,
     кому доступ к таким вещам не выдавали. push_token - сам адрес push-монитора: кто его
-    знает, тот может стучаться за упавший крон и гасить алерт."""
+    знает, тот может стучаться за упавший крон и гасить алерт. По API-токену секреты не отдаются
+    никому, даже админу (deps.sees_secrets)."""
     out = CheckOut.model_validate(check)
-    if user.role not in ("admin", "editor"):
-        out.auth_pass = ""
-        out.http_headers = ""
-        out.push_token = ""
-        out.auth_user = ""
-        out.target = mask_target(out.target)
+    if not sees_secrets(user):
+        _hide(out)
     return out
+
+
+# Значение секрета, которое токену отдается вместо настоящего. В PATCH оно же значит "не менять":
+# скрипт читает монитор, правит нужное и шлет обратно, не затирая пароль звездочками
+KEPT = "***"
+_KEPT_FIELDS = ("auth_user", "auth_pass", "http_headers")
+
+
+def _hide(out) -> None:
+    """Маска секретов в ответе. По API-токену заданные поля - KEPT (их можно вернуть в PATCH),
+    учетке только для просмотра - пусто, как раньше."""
+    by_token = api_token.using() is not None
+    for f in _KEPT_FIELDS:
+        setattr(out, f, KEPT if by_token and getattr(out, f) else "")
+    out.push_token = ""
+    out.target = mask_target(out.target)
+
+
+def _keep_masked(check: Check, fields: dict) -> None:
+    """KEPT в auth_user, auth_pass, http_headers и адрес в том виде, как его отдает маска
+    (mask_target), значат "оставить сохраненное". Пустое значение по-прежнему очищает поле."""
+    for f in _KEPT_FIELDS:
+        if fields.get(f) == KEPT:
+            del fields[f]
+    t = fields.get("target")
+    if t is not None and t != check.target and t == mask_target(check.target):
+        del fields["target"]
+
+
+# куда и откуда монитор ходит: сменилось что-то из этого - пароль и заголовки уйдут другому адресату
+# (без проверки сертификата - любому, кто встанет на пути)
+_PLACE_FIELDS = ("target", "probe_local", "parent_mode", "parent_server_id", "check_locations", "location_ids",
+                 "ignore_tls")
+
+
+def _probe_place(check: Check) -> tuple:
+    return tuple(getattr(check, f) for f in _PLACE_FIELDS)
+
+
+def _drop_secrets_if_moved(check: Check, before: tuple, fields: dict) -> None:
+    """Правка по API-токену, после которой монитор пойдет на другой адрес или с другой точки
+    (адрес, проверка изнутри, родительский сервер, локации): пароль и заголовки сбрасываются,
+    если их не передали в том же запросе. Токен их не видит (sees_secrets), но иначе мог бы
+    перенаправить монитор на свой адрес и получить их там."""
+    if api_token.using() is None or _probe_place(check) == before:
+        return
+    if "auth_pass" not in fields:
+        check.auth_pass = ""
+    if "http_headers" not in fields:
+        check.http_headers = ""
 
 
 async def _get_or_404(
@@ -129,12 +177,8 @@ def _run_out(check: Check, user, **extra) -> CheckRunOut:
     """Ответ на ручную проверку. Секреты прячем на модели ответа, а не на объекте
     сессии: иначе «очистка» уехала бы в базу на ближайшем flush."""
     out = CheckRunOut.model_validate(check)
-    if user.role not in ("admin", "editor"):
-        out.auth_pass = ""
-        out.http_headers = ""
-        out.push_token = ""
-        out.auth_user = ""
-        out.target = mask_target(out.target)
+    if not sees_secrets(user):
+        _hide(out)
     for key, value in extra.items():
         setattr(out, key, value)
     return out
@@ -445,8 +489,10 @@ async def bulk_update(
         old_local = _local_state(check)
         old_request = _request_config(check)
         before = _request_edit_state(check, old_request)
+        moved_from = _probe_place(check)
         for name, value in fields.items():
             setattr(check, name, value)
+        _drop_secrets_if_moved(check, moved_from, fields)
         _local_probe_ok(check, user, old_local)
         if _request_config(check) != old_request:
             await _validate_request_edit(check, user)
@@ -1264,7 +1310,7 @@ async def create_check(
     session: SessionDep,
     request: Request,
     background: BackgroundTasks,
-) -> Check:
+) -> CheckOut:
     # создавать в чужую группу нельзя: иначе учётка с нарезкой заводит мониторы,
     # которых сама не увидит, зато увидят соседи
     if not group_allowed(user, body.group_name, "sites"):
@@ -1288,7 +1334,10 @@ async def create_check(
     # первую проверку — в фон, чтобы создание не висело на медленном/недоступном сайте
     background.add_task(_first_check, request.app.state.session_factory, check.id)
     await _with_parents(session, user, [check])
-    return check
+    out = _check_out(check, user)
+    # адрес push-монитора нужен тому, кто его только что завел, иначе сигналы слать некуда
+    out.push_token = check.push_token
+    return out
 
 
 def _push_defaults(check: Check) -> None:
@@ -1351,7 +1400,7 @@ async def drop_check_known(check_id: int, user: CurrentUser, session: SessionDep
 
 
 @router.post("/{check_id}/push-token", response_model=CheckOut)
-async def rotate_push_token(check_id: int, user: CurrentUser, session: SessionDep) -> Check:
+async def rotate_push_token(check_id: int, user: CurrentUser, session: SessionDep) -> CheckOut:
     """Новый адрес для push-монитора (старый утек или скрипт переносят): старый перестает
     приниматься сразу."""
     check = await _get_or_404(check_id, session, user)
@@ -1361,7 +1410,9 @@ async def rotate_push_token(check_id: int, user: CurrentUser, session: SessionDe
     await session.commit()
     await session.refresh(check)
     await audit.record(session, user.username, "push_token", check.name)
-    return check
+    out = _check_out(check, user)
+    out.push_token = check.push_token  # новый адрес - то, за чем сюда пришли; прочее маскируется
+    return out
 
 
 def _dns_defaults(check: Check) -> None:
@@ -1617,7 +1668,7 @@ async def get_check(check_id: int, user: CurrentUser, session: SessionDep) -> Ch
 @router.patch("/{check_id}", response_model=CheckOut)
 async def update_check(
     check_id: int, body: CheckUpdate, user: CurrentUser, session: SessionDep
-) -> Check:
+) -> CheckOut:
     check = await _get_or_404(check_id, session, user)
     old_type = check.type
     old_paths = list(check.extra_paths or [])
@@ -1628,12 +1679,15 @@ async def update_check(
     before = _request_edit_state(check, old_request)
     old_port = check.port
     fields = body.model_dump(exclude_unset=True)
+    _keep_masked(check, fields)
     # перенос монитора в чужую группу: алерты уходили бы ее получателям, а создавать там нельзя
     if "group_name" in fields and fields["group_name"] != check.group_name and (
             not group_allowed(user, fields["group_name"], "sites")):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Группа недоступна для этой учётной записи")
+    moved_from = _probe_place(check)
     for field, value in fields.items():
         setattr(check, field, value)
+    _drop_secrets_if_moved(check, moved_from, fields)
     _local_probe_ok(check, user, old_local)
     _push_defaults(check)
     _dns_defaults(check)
@@ -1683,13 +1737,13 @@ async def update_check(
     await session.refresh(check)
     await audit.record(session, user.username, "check_update", check.name)
     await _with_parents(session, user, [check])
-    return check
+    return _check_out(check, user)
 
 
 @router.post("/{check_id}/snooze", response_model=CheckOut)
 async def snooze_check(
     check_id: int, body: SnoozeIn, user: CurrentUser, session: SessionDep
-) -> Check:
+) -> CheckOut:
     """Быстро приглушить алерты монитора на N часов (0 = снять)."""
     check = await _get_or_404(check_id, session, user)
     check.snooze_until = (
@@ -1700,13 +1754,13 @@ async def snooze_check(
     await audit.record(
         session, user.username, "check_snooze", check.name, f"{body.hours}ч"
     )
-    return check
+    return _check_out(check, user)
 
 
 @router.post("/{check_id}/expiry-snooze", response_model=CheckOut)
 async def expiry_snooze_check(
     check_id: int, body: ExpirySnoozeIn, user: CurrentUser, session: SessionDep
-) -> Check:
+) -> CheckOut:
     """Срок сайта: "напомнить за 7/1 дней", "не следить" или вернуть (app/expiry_snooze.py).
 
     Срок домена один на весь домен, поэтому отметка ставится всем мониторам на нем: иначе
@@ -1739,7 +1793,7 @@ async def expiry_snooze_check(
         "expiry_watch" if body.mode is None else "expiry_snooze",
         what, f"{kind}: {expiry_snooze.label(body.mode)}" if body.mode is not None else kind,
     )
-    return check
+    return _check_out(check, user)
 
 
 @router.delete("/{check_id}", status_code=status.HTTP_204_NO_CONTENT)

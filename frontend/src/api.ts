@@ -437,8 +437,18 @@ export function listAccessGroups(): Promise<AccessGroups> {
   return api<AccessGroups>('/api/users/groups')
 }
 // Окно "Пользователи": учетки с последним входом и действиями из журнала, сам журнал
-// as_user - админ действовал, войдя под этой учеткой (пусто - от себя)
-export type AuditEntry = { id: number; ts: string; username: string; action: string; target: string; detail: string; as_user?: string }
+// as_user - админ действовал, войдя под этой учеткой (пусто - от себя); via_api - сделано по
+// API-токену учетки с этим именем (пусто - вход по паролю)
+export type AuditEntry = {
+  id: number
+  ts: string
+  username: string
+  action: string
+  target: string
+  detail: string
+  as_user?: string
+  via_api?: string
+}
 export type UserCard = PanelUser & {
   tg_linked: boolean
   last_login: string | null
@@ -559,6 +569,42 @@ export function resetUserPassword(id: number, new_password: string): Promise<voi
 
 export function deleteUser(id: number): Promise<void> {
   return api(`/api/users/${id}`, { method: 'DELETE' })
+}
+
+// --- API-токены учеток (backend/app/api_token.py, только админ и только по входу в панель) ---
+// scope: read - только чтение, write - права роли учетки. Сам токен приходит один раз, при создании
+export type ApiTokenScope = 'read' | 'write'
+export type ApiToken = {
+  id: number
+  name: string
+  user_id: number
+  username: string
+  prefix: string
+  scope: ApiTokenScope
+  created_at: string
+  created_by: string
+  expires_at: string | null
+  last_used_at: string | null
+  last_used_ip: string
+  revoked_at: string | null
+  status: 'active' | 'expired' | 'revoked'
+}
+export function listApiTokens(): Promise<ApiToken[]> {
+  return api<ApiToken[]>('/api/api-tokens')
+}
+// expires_days: 1-365; password - текущий пароль админа, otp - код 2FA, если она у него включена
+export function createApiToken(body: {
+  user_id: number
+  name: string
+  scope: ApiTokenScope
+  expires_days: number
+  password: string
+  otp?: string
+}): Promise<ApiToken & { token: string }> {
+  return api<ApiToken & { token: string }>('/api/api-tokens', { method: 'POST', body: JSON.stringify(body) })
+}
+export function revokeApiToken(id: number): Promise<void> {
+  return api(`/api/api-tokens/${id}`, { method: 'DELETE' })
 }
 
 // Смена пароля: возвращает новый токен (старые инвалидируются на бэкенде).

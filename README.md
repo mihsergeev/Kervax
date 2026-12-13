@@ -4,7 +4,7 @@ Self-hosted infrastructure monitoring with a built-in security audit. Sites, ser
 Kubernetes, databases, queues, GPUs and backups in one panel, ready after a single command.
 Open source under AGPL-3.0. Your data stays in your Postgres.
 
-[Русская версия](README.ru.md) · [kervax.ru](https://kervax.ru) · [Install guide](docs/install.md) · [Security model](docs/security.en.md) · [Changelog](CHANGELOG.md)
+[Русская версия](README.ru.md) · [kervax.ru](https://kervax.ru) · [Install guide](docs/install.md) · [Security model](docs/security.en.md) · [API](docs/api.md) · [Changelog](CHANGELOG.md)
 
 ```bash
 curl -fsSL https://github.com/mihsergeev/Kervax/releases/latest/download/quickstart.sh | sudo sh

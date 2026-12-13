@@ -16,10 +16,13 @@ from sqlalchemy import and_, func, or_, select, update
 
 from app import alerts, audit, client_ip, impersonate, ratelimit, settings_store, tg_bot, tg_fmt, totp
 from app.config import get_settings
+from app import api_token
+from app.api_token import api_token_ok
 from app.deps import CurrentUser, SessionDep
 from app.models import AuditLog, LoginBan, User
 from app.schemas import (
     LoginRequest,
+    MeApiTokenOut,
     MeOut,
     PasswordChangeRequest,
     TelegramLinkOut,
@@ -374,11 +377,18 @@ async def logout(user: CurrentUser, session: SessionDep) -> None:
 
 
 @router.get("/me", response_model=MeOut)
+@api_token_ok
 async def me(user: CurrentUser) -> MeOut:
     out = MeOut.model_validate(user)
     a = impersonate.acting()
     if a is not None:
         out = out.model_copy(update={"impersonator": a.admin, "imp_id": a.imp_id, "imp_expires": a.expires_at})
+    tok = api_token.using()
+    if tok is not None:
+        exp = tok.expires_at
+        out = out.model_copy(update={"api_token": MeApiTokenOut(
+            name=tok.name, scope=tok.scope, expires_at=exp if exp is None or exp.tzinfo else exp.replace(tzinfo=timezone.utc),
+        )})
     return out
 
 

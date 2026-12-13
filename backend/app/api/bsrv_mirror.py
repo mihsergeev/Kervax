@@ -16,6 +16,7 @@ from app import audit, panel_errors
 from app import bsrv_mirror as bm
 from app.api.relay import _by_token
 from app.api.servers import _bcmd_create, _bcmd_wait, _get_or_404, _out, _setup_tasks
+from app.api_token import no_api_token
 from app.deps import AdminUser, SessionDep
 from app.models import BackupCommand, Server
 from app.schemas import BackupCommandOut, BackupMirrorRoleIn, BackupRepoMirrorIn, BackupRepoMirrorsIn, ServerOut
@@ -101,12 +102,14 @@ def _repo_names(srv) -> set[str]:
 
 
 @router.post("/{server_id}/backup/repo-mirror", response_model=ServerOut)
+@no_api_token
 async def backup_repo_mirror(server_id: int, body: BackupRepoMirrorIn, request: Request, user: AdminUser,
                              session: SessionDep) -> ServerOut:
     return await _set_repo_mirrors(server_id, {body.repo}, body.mirror_id, request, user, session)
 
 
 @router.post("/{server_id}/backup/repo-mirrors", response_model=ServerOut)
+@no_api_token
 async def backup_repo_mirrors(server_id: int, body: BackupRepoMirrorsIn, request: Request, user: AdminUser,
                               session: SessionDep) -> ServerOut:
     """Изменить только выбранные репозитории. Остановка копирования сохраняет файлы на резервном."""
@@ -166,6 +169,7 @@ async def _set_repo_mirrors(server_id, repos, mirror_id, request, user, session)
 
 
 @router.post("/{server_id}/backup/mirror-role", response_model=ServerOut)
+@no_api_token
 async def backup_mirror_role(server_id: int, body: BackupMirrorRoleIn, user: AdminUser, session: SessionDep) -> ServerOut:
     """Сделать сервер резервным: панель попросит поставить на него helper mirror-setup (в "Требует
     действий", плейбук kervax_helpers). Снять роль можно, только когда на него ничего не копируется."""
@@ -184,6 +188,7 @@ async def backup_mirror_role(server_id: int, body: BackupMirrorRoleIn, user: Adm
 
 
 @router.post("/{server_id}/backup/mirror-sync", response_model=ServerOut)
+@no_api_token
 async def backup_mirror_sync(server_id: int, request: Request, user: AdminUser, session: SessionDep) -> ServerOut:
     """Отправить настройки копий заново: резервному и всем основным, с которых он копирует, или
     основному и его резервным. Для случая, когда настройка не дошла (агент был старый, helper
@@ -204,6 +209,7 @@ async def backup_mirror_sync(server_id: int, request: Request, user: AdminUser, 
 
 
 @router.post("/{server_id}/backup/mirror-pull", response_model=BackupCommandOut)
+@no_api_token
 async def backup_mirror_pull(server_id: int, user: AdminUser, session: SessionDep) -> BackupCommandOut:
     """Забрать копии на резервном сейчас, не дожидаясь ночи."""
     s = await _get_or_404(server_id, session, user)

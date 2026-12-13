@@ -13,13 +13,13 @@
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Request, status
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 
-from app import audit, auth_generations, impersonate
+from app import api_token, audit, auth_generations, impersonate
 from app.api.auth import _client_key
 from app.config import get_settings
 from app.deps import AdminUser, SessionDep
-from app.models import AuditLog, Check, Impersonation, Server, User
+from app.models import ApiToken, AuditLog, Check, Impersonation, Server, User
 from app.schemas import (
     ImpersonateAlive,
     ImpersonateAliveOut,
@@ -154,8 +154,11 @@ async def reset_password(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Учётка не найдена")
     user.password_hash = hash_password(body.new_password)
     user.token_version += 1  # старые токены сброшенной учётки становятся недействительны
+    # и ее API-токены, и выпущенные ею: пароль сбрасывают, когда доступ мог уйти чужому
+    revoked = await api_token.revoke_for(session, user)
     await session.commit()
-    await audit.record(session, admin.username, "user_reset_pw", user.username)
+    await audit.record(session, admin.username, "user_reset_pw", user.username,
+                       f"отозвано API-токенов: {revoked}" if revoked else "")
 
 
 async def _lock_admin_roles(session: SessionDep, admin: User) -> set[int]:
@@ -181,6 +184,7 @@ async def update_user(
 ) -> User:
     """Правка роли и границ доступа. Пароль меняется отдельным маршрутом."""
     admin_ids = await _lock_admin_roles(session, admin) if body.role is not None else set()
+    revoked = 0
     user = await session.get(User, user_id, populate_existing=body.role is not None)
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Учётка не найдена")
@@ -192,7 +196,10 @@ async def update_user(
                 status.HTTP_400_BAD_REQUEST,
                 "Нельзя снять роль с последнего администратора",
             )
+        promoted = body.role == "admin"
         user.role = body.role
+        if promoted:
+            revoked = await api_token.revoke_issued_by_others(session, user)
     if body.sections is not None:
         user.sections = body.sections
     if body.server_groups is not None:
@@ -208,7 +215,8 @@ async def update_user(
     user.can_read_logs = logs
     await session.commit()
     await session.refresh(user)
-    await audit.record(session, admin.username, "user_scope", user.username)
+    await audit.record(session, admin.username, "user_scope", user.username,
+                       f"отозвано API-токенов, выпущенных другими: {revoked}" if revoked else "")
     if logs_changed:
         await audit.record(session, admin.username, "user_logs_on" if logs else "user_logs_off", user.username)
     return user
@@ -248,6 +256,9 @@ async def delete_user(
         or_(Impersonation.admin == name, Impersonation.target == name),
         Impersonation.ended_at.is_(None),
     ).values(ended_at=datetime.now(timezone.utc)))
+    # API-токены учетки: на PostgreSQL их снимает и ON DELETE CASCADE, а SQLite внешние ключи не
+    # проверяет, и id удаленной учетки может достаться новой вместе с ее токенами
+    await session.execute(delete(ApiToken).where(ApiToken.user_id == user.id))
     await session.delete(user)
     await session.commit()
     await audit.record(session, admin.username, "user_delete", name)

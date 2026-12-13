@@ -5,6 +5,7 @@ from fastapi import APIRouter
 
 from app import audit, retention, settings_store
 from app.config import get_settings
+from app.api_token import no_api_token
 from app.deps import AdminUser, SessionDep
 from app.schemas import (
     AnsibleAccessOut,
@@ -45,6 +46,7 @@ async def put_retention(
 # собирает группы kervax / kervax_outdated. Так одна команда обновляет helper'ы на
 # нодах всех панелей сразу, без копирования списка хостов из каждой.
 @router.get("/ansible", response_model=AnsibleAccessOut)
+@no_api_token
 async def get_ansible_access(_: AdminUser, session: SessionDep) -> AnsibleAccessOut:
     acc, _ = await settings_store.get_ansible_access(session)
     enabled = bool(acc.get("hash"))
@@ -68,6 +70,7 @@ _AUDIT_GROUPS = 10
 
 
 @router.post("/ansible", response_model=AnsibleTokenOut)
+@no_api_token
 async def issue_ansible_token(
     user: AdminUser, session: SessionDep, body: AnsibleTokenIn | None = None
 ) -> AnsibleTokenOut:
@@ -98,6 +101,7 @@ async def issue_ansible_token(
 
 
 @router.delete("/ansible", status_code=204)
+@no_api_token
 async def revoke_ansible_token(user: AdminUser, session: SessionDep) -> None:
     await settings_store.set_ansible_access(session, None)
     await audit.record(session, user.username, "ansible_token_revoke", "")

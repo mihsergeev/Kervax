@@ -4,6 +4,7 @@ from fastapi import APIRouter, Body, HTTPException, status
 
 from app import audit, backup, settings_store
 from app.config import get_settings
+from app.api_token import no_api_token
 from app.deps import AdminUser, SessionDep
 from app.schemas import BackupConfig, BackupFileInfo, BackupOverview, BackupPart, RestoreResult
 
@@ -60,6 +61,7 @@ async def _logged(session, username: str, action: str, target: str) -> None:
 
 
 @router.get("/export")
+@no_api_token
 async def export_now(user: AdminUser, session: SessionDep) -> dict:
     """Свежий бэкап конфигурации (без метрик), зашифрованный, — фронт сохранит как файл.
     Выгрузка всей конфигурации с учетками и доступами - в журнал действий, как и восстановление;
@@ -75,6 +77,7 @@ async def list_backups(_: AdminUser) -> list[BackupFileInfo]:
 
 
 @router.get("/file/{name}")
+@no_api_token
 async def get_file(name: str, user: AdminUser, session: SessionDep) -> dict:
     try:
         data = backup.read_file(get_settings(), name)
@@ -98,6 +101,7 @@ async def run_now(user: AdminUser, session: SessionDep) -> BackupFileInfo:
 
 
 @router.post("/restore", response_model=RestoreResult)
+@no_api_token
 async def restore(
     user: AdminUser, session: SessionDep, data: dict = Body(...)
 ) -> RestoreResult:

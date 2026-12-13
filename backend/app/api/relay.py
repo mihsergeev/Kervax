@@ -8,7 +8,7 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app import audit, gre as gre_mod, install_watch, relay as relay_mod
+from app import api_token, audit, gre as gre_mod, install_watch, relay as relay_mod
 from app.api.servers import _get_or_404, _is_online, _out, _write_agent_allowlist
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
@@ -75,6 +75,9 @@ async def install_via(server_id: int, body: InstallViaIn, user: CurrentUser, ses
     peer_was, gre_was = gre_mod.peer_of(server), server.gre_enabled
     proxy = ""
     via: int | None = None
+    if body.mode == "relay" and api_token.using() is not None:
+        # в ответе прокси ретранслятора с логином и паролем
+        raise HTTPException(status.HTTP_403_FORBIDDEN, api_token.NO_SECRETS)
     if body.mode == "relay":
         if body.relay_id is None or body.relay_id == server.id:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Выберите ретранслятор")
@@ -91,6 +94,8 @@ async def install_via(server_id: int, body: InstallViaIn, user: CurrentUser, ses
         if loc is None or not loc.enabled or not loc.url.strip():
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Выберите локацию с адресом прокси")
         proxy = loc.url.strip()
+        if proxy != mask_target(proxy) and api_token.using() is not None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, api_token.NO_SECRETS)
         if user.role != "admin" and proxy != mask_target(proxy):
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Прокси локации с учетными данными может использовать только администратор")
     elif body.mode == "gre":

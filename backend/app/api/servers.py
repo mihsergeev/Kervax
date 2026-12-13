@@ -95,6 +95,7 @@ from app.setup_scripts import (
     setup_scripts as _setup_scripts,
 )
 from app.config import get_settings
+from app.api_token import no_api_token
 from app.deps import LOGS_CLOSED, AdminUser, CurrentUser, SessionDep, group_allowed, scope_query, user_sections, viewer_command_ok
 from app.models import (
     AgentPathProbe,
@@ -2375,6 +2376,7 @@ async def delete_server(
 
 
 @router.post("/{server_id}/rotate", response_model=ServerEnrollOut)
+@no_api_token
 async def rotate_token(
     server_id: int, user: CurrentUser, session: SessionDep
 ) -> ServerEnrollOut:
@@ -3750,6 +3752,7 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
 
 
 @router.post("/{server_id}/backup/setup", response_model=BackupSetupJobOut)
+@no_api_token
 async def backup_setup(
     server_id: int, body: BackupSetupIn, request: Request, user: CurrentUser, session: SessionDep
 ) -> BackupSetupJobOut:
@@ -3812,6 +3815,7 @@ async def backup_setup(
 
 
 @router.post("/{server_id}/backup-server/deploy", response_model=BackupSetupJobOut)
+@no_api_token
 async def backup_server_deploy(
     server_id: int, body: BackupServerDeployIn, request: Request, user: CurrentUser,
     session: SessionDep,
@@ -3864,6 +3868,7 @@ async def backup_server_deploy(
 
 
 @router.post("/{server_id}/backup-server/storage", response_model=BackupSetupJobOut)
+@no_api_token
 async def backup_server_move_storage(
     server_id: int, body: BackupServerStorageIn, request: Request, user: CurrentUser,
     session: SessionDep,
@@ -3903,6 +3908,7 @@ async def backup_server_move_storage(
 
 
 @router.post("/{server_id}/backup-server/enable-tls", response_model=BackupSetupJobOut)
+@no_api_token
 async def backup_server_enable_tls(
     server_id: int, request: Request, user: CurrentUser, session: SessionDep,
 ) -> BackupSetupJobOut:
@@ -3997,6 +4003,7 @@ async def _to_https_job(session, user, client: Server, bs: Server | None) -> tup
 
 
 @router.post("/{server_id}/backup/to-https", response_model=BackupSetupJobOut)
+@no_api_token
 async def backup_to_https(
     server_id: int, request: Request, user: CurrentUser, session: SessionDep,
 ) -> BackupSetupJobOut:
@@ -4012,6 +4019,7 @@ async def backup_to_https(
 
 
 @router.post("/{server_id}/backup-server/to-https", response_model=list[BackupToHttpsJobOut])
+@no_api_token
 async def backup_server_to_https(
     server_id: int, body: BackupToHttpsIn, request: Request, user: CurrentUser, session: SessionDep,
 ) -> list[BackupToHttpsJobOut]:
@@ -4108,6 +4116,7 @@ async def _fetch_cacert_pem(factory, bs: Server | None, repo_url: str) -> str:
 
 
 @router.post("/{server_id}/backup/credentials", response_model=BackupCredsOut)
+@no_api_token
 async def backup_credentials(
     server_id: int, request: Request, user: AdminUser, session: SessionDep
 ) -> BackupCredsOut:

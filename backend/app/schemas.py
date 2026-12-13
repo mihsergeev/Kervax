@@ -69,12 +69,20 @@ class UserOut(BaseModel):
     can_read_logs: bool = False
 
 
+class MeApiTokenOut(BaseModel):
+    name: str
+    scope: str
+    expires_at: datetime | None = None
+
+
 class MeOut(UserOut):
     """/auth/me: во время входа админа под этой учеткой - кто вошел и до какого времени
     (плашка "Вы вошли как ..." и кнопка "Вернуться к себе")."""
 
     impersonator: str | None = None
     imp_id: int | None = None
+    # запрос по API-токену: какой токен (имя, права, до какого времени действует)
+    api_token: MeApiTokenOut | None = None
     imp_expires: datetime | None = None
 
 
@@ -203,6 +211,65 @@ class AuditEntryOut(BaseModel):
     detail: str
     # админ действовал под этой учеткой (вход под чужой учеткой), пусто - от себя
     as_user: str = ""
+    # действие сделано по API-токену учетки: имя токена (app/api_token.py), пусто - вход по паролю
+    via_api: str = ""
+
+
+# --- API-токены учеток (app/api_token.py, api/api_tokens.py) ---
+
+
+class ApiTokenCreate(BaseModel):
+    """Новый токен: кому (user_id или username), имя, права и срок в днях (1-365, по умолчанию 90,
+    бессрочных нет). password - текущий пароль выпускающего админа, otp - код 2FA, если она у него
+    включена."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: int | None = None
+    username: str | None = Field(default=None, min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=64)
+    scope: Literal["read", "write"] = "read"
+    expires_days: int = Field(default=90, ge=1, le=365)
+    password: str = Field(default="", max_length=128)
+    otp: str = Field(default="", max_length=16)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        v = v.strip()
+        if not v or any(ord(c) < 32 for c in v):
+            raise ValueError("имя токена: видимые символы, без переводов строк")
+        return v
+
+    @model_validator(mode="after")
+    def _who(self) -> "ApiTokenCreate":
+        if (self.user_id is None) == (self.username is None):
+            raise ValueError("укажите учетку: user_id или username")
+        return self
+
+
+class ApiTokenOut(BaseModel):
+    """Токен в списке: без самого значения, только начало (prefix), чтобы его узнать."""
+
+    id: int
+    name: str
+    user_id: int
+    username: str
+    prefix: str
+    scope: str
+    created_at: datetime
+    created_by: str
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
+    last_used_ip: str = ""
+    revoked_at: datetime | None = None
+    # active | expired | revoked - чтобы клиенту не сравнивать время самому
+    status: str
+
+
+class ApiTokenCreatedOut(ApiTokenOut):
+    # сырой токен - показывается ОДИН раз, панель его не хранит
+    token: str
 
 
 # --- мониторы сайтов/сервисов ---

@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from app.api import (
     alert_rechecks,
+    api_tokens as api_tokens_api,
     alert_history,
     alerts,
     ansible as ansible_api,
@@ -38,8 +40,9 @@ from app.api import (
 from app.bootstrap import ensure_admin, ensure_default_location
 from app.collector import STOP_BUDGET, collector_loop, pause_watch
 from app.config import get_settings
+from app.deps import CurrentUser
 from app.db import create_engine_and_factory
-from app import client_ip, impersonate, net_guard
+from app import api_token, client_ip, impersonate, net_guard
 from app.gzip_request import GzipRequestMiddleware
 from app.panel_errors import PanelErrorMiddleware
 from app.request_watch import RequestWatchMiddleware
@@ -108,7 +111,9 @@ def create_app() -> FastAPI:
             logging.getLogger("kervax.main").warning("фоновая задача не завершилась за %s с", _CANCEL_WAIT)
         await engine.dispose()
 
-    # доки/схему API отдаём только в debug — в проде не раскрываем поверхность API
+    # Swagger UI тянет ассеты с CDN - только в debug. Схема API (openapi.json) в debug открыта, как
+    # раньше, а в проде ее отдает маршрут ниже и только после входа: JWT или API-токен любой роли.
+    # Без входа поверхность API не раскрываем
     docs_url = "/api/docs" if settings.debug else None
     openapi_url = "/api/openapi.json" if settings.debug else None
     app = FastAPI(
@@ -123,6 +128,8 @@ def create_app() -> FastAPI:
 
     # пометка "админ вошел под чужой учеткой" живет на запрос, сбрасываем ее в начале каждого
     app.add_middleware(impersonate.ResetMiddleware)
+    # и пометка "запрос по API-токену" (app/api_token.py)
+    app.add_middleware(api_token.ResetMiddleware)
     # агент 1.90+ шлёт отчёт сжатым — см. gzip_request (обход DPI по счётчику байт)
     app.add_middleware(GzipRequestMiddleware)
     # счетчик левых запросов к API: отказы и всплески по адресам (app/request_watch.py)
@@ -136,6 +143,8 @@ def create_app() -> FastAPI:
     app.include_router(alert_rechecks.agent_router, prefix="/api")
     app.include_router(auth.router, prefix="/api")
     app.include_router(users_api.router, prefix="/api")
+    # API-токены учеток для автоматизации: только админ и только по входу в панель
+    app.include_router(api_tokens_api.router, prefix="/api")
     app.include_router(login_guard.router, prefix="/api")
     app.include_router(panel_requests.router, prefix="/api")
     app.include_router(autoban_api.router, prefix="/api")
@@ -169,6 +178,13 @@ def create_app() -> FastAPI:
     # брендирование: GET публичный (экран входа рисуется до авторизации),
     # загрузка и удаление — админские (проверка внутри роутера)
     app.include_router(branding.router, prefix="/api")
+
+    if openapi_url is None:
+        @app.get("/api/openapi.json", include_in_schema=False)
+        async def openapi_schema(_: CurrentUser) -> JSONResponse:
+            """Схема API для клиентов с API-токеном (docs/api.md): только после входа."""
+            return JSONResponse(app.openapi())
+
     return app
 
 

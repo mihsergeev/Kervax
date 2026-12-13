@@ -164,7 +164,8 @@ def check_rbac() -> None:
     напрямую. Так /api/alerts отдавал telegram_token любому, кто вошёл."""
     # backup — это бэкап ПАНЕЛИ (экспорт app_settings с токеном бота + restore,
     # который переписывает конфигурацию), а не бэкапы нод
-    admin_only = {"alerts", "settings", "users", "vault", "audit", "backup"}
+    # api_tokens - выпуск и отзыв API-токенов учеток (app/api_token.py)
+    admin_only = {"alerts", "settings", "users", "vault", "audit", "backup", "api_tokens"}
     for name in sorted(admin_only):
         src = read(f"backend/app/api/{name}.py")
         if "CurrentUser" in src:

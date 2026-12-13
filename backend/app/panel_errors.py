@@ -48,6 +48,7 @@ from typing import Any
 
 from sqlalchemy import delete, func, select
 
+from app import api_token
 from app.backup_state import BACKUP_EXISTS
 from app.config import get_settings
 from app.deps import LOGS_CLOSED, VIEWER_READ_ONLY
@@ -86,7 +87,9 @@ def _head(text: str) -> bytes:
 EXPECTED: dict[int, tuple[bytes, ...]] = {
     # вход админа под чужой учеткой (app/impersonate.py) и учетка только для просмотра (deps.py),
     # ей же логи без галки "может читать логи" (кнопки приглушены, подсказка объясняет)
-    403: (_head(READ_ONLY), _head(VIEWER_READ_ONLY), _head(LOGS_CLOSED)),
+    403: (_head(READ_ONLY), _head(VIEWER_READ_ONLY), _head(LOGS_CLOSED),
+          # API-токену закрытый маршрут или изменение по токену только для чтения (app/api_token.py)
+          _head(api_token.FORBIDDEN), _head(api_token.READ_ONLY), _head(api_token.NO_SECRETS)),
     # "настроить бэкап" поверх живого без согласия: форма спросит "переустановить поверх"
     # "починили", а беда еще видна (app/fixed.py): окно говорит, что видно, и предлагает известную
     # заметку изменили с открытия правки (app/notes.py): NoteBar показывает ту и дает выбрать, а
@@ -123,6 +126,9 @@ _MASK_RES = (
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 ***"),
     # пароль в адресе: scheme://user:pass@host
     (re.compile(r"([a-z][a-z0-9+.-]*://[^/\s:@]+):[^@\s/]+@", re.I), r"\1:***@"),
+    # API-токен учетки (app/api_token.py), если его вставили в текст или тело запроса. Без границы
+    # слова перед kvx_: в адресе он идет после "token%3D" (буква D), и \b его пропускал
+    (re.compile(r"kvx_[A-Za-z0-9_-]{16,}"), "kvx_***"),
     # токен Telegram-бота
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"), "***"),
     # key=value и "key": "value", где имя похоже на секрет (REPOPASS_B64=..., "password": "...")
@@ -385,6 +391,9 @@ def who_from_scope(scope) -> str:
     auth = _header(scope, b"authorization")
     if not auth.lower().startswith("bearer "):
         return ""
+    if api_token.looks_like(auth[7:].strip()):
+        # учетку и имя токена кладет deps.get_current_user; токен не подошел - пусто, как у JWT
+        return str((scope.get("state") or {}).get("api_token_who") or "")[:64]
     from app.security import decode_access_token
 
     try:

@@ -144,6 +144,31 @@ class AuditLog(Base):
     # от чьего имени: админ вошел под учеткой as_user (app/impersonate.py) - username тогда сам
     # админ, а здесь учетка, глазами которой он смотрел. Пусто = действовал от себя
     as_user: Mapped[str] = mapped_column(String(64), default="")
+    # действие сделано по API-токену учетки username (app/api_token.py): имя токена. Пусто - вход
+    # в панель по паролю
+    via_api: Mapped[str] = mapped_column(String(64), default="")
+
+
+class ApiToken(Base):
+    """Долгоживущий API-токен учетки для автоматизации (app/api_token.py). Права - те же, что у
+    учетки (роль, разделы, группы), scope read сужает их до чтения. Сырое значение показывается
+    один раз при создании, здесь только хеш. Отзыв ставит revoked_at, строка остается для журнала."""
+
+    __tablename__ = "api_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    # начало токена (kvx_ и несколько знаков), чтобы узнать его в списке
+    prefix: Mapped[str] = mapped_column(String(16))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    scope: Mapped[str] = mapped_column(String(8))  # read | write
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_ip: Mapped[str] = mapped_column(String(64), default="")
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Impersonation(Base):

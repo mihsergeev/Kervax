@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   ApiError,
+  createApiToken,
   createUser,
   deleteUser,
   getLoginGuard,
   getPanelRequests,
   getUsersOverview,
   listAccessGroups,
+  listApiTokens,
   resetUserPassword,
+  revokeApiToken,
   saveLoginGuard,
   startImpersonation,
   unbanLogin,
   updateUser,
   MIN_PASSWORD_LEN,
   type AccessGroups,
+  type ApiToken,
+  type ApiTokenScope,
   type AuditEntry,
   type LoginGuard,
   type PanelRequests,
@@ -115,6 +120,12 @@ export function PickList({
 // Сервер проверяет то же самое, здесь - чтобы не показывать кнопку, которая даст отказ
 const canImpersonate = (u: UserCard, me: string) => u.username !== me && u.role !== 'admin'
 
+// API-токены (backend/app/api_token.py): срок по умолчанию и предел, как на бэкенде
+const TOKEN_DAYS = 90
+const TOKEN_DAYS_MAX = 365
+const SCOPE_LABEL: Record<ApiTokenScope, string> = { read: 'чтение', write: 'чтение и запись' }
+const TOKEN_STATUS: Record<ApiToken['status'], string> = { active: 'действует', expired: 'истек', revoked: 'отозван' }
+
 // Доступ учетки двумя короткими строками: какие разделы и какие группы ("все" - без ограничений).
 // Одной строкой через точки длинный доступ читался как каша
 function accessLines(u: UserCard, t: T): string[] {
@@ -151,6 +162,16 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   // журнал: чей и какие записи
   const [logWho, setLogWho] = useState('')
   const [logKind, setLogKind] = useState<'all' | 'changes' | 'logins'>('all')
+  // API-токены: список, форма нового и только что выпущенный (его значение показываем один раз)
+  const [tokens, setTokens] = useState<ApiToken[] | null>(null)
+  const [tkUser, setTkUser] = useState('')
+  const [tkName, setTkName] = useState('')
+  const [tkScope, setTkScope] = useState<ApiTokenScope>('read')
+  const [tkDays, setTkDays] = useState(String(TOKEN_DAYS))
+  const [tkPass, setTkPass] = useState('')
+  const [tkOtp, setTkOtp] = useState('')
+  const [issued, setIssued] = useState<(ApiToken & { token: string }) | null>(null)
+  const [copied, setCopied] = useState<'' | 'ok' | 'fail'>('')
   const mainRef = useRef<HTMLDivElement>(null)
 
   const fail = useCallback(
@@ -162,16 +183,18 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   )
   const load = useCallback(() => getUsersOverview().then(setOv).catch(fail), [fail])
   const loadGuard = useCallback(() => getLoginGuard().then(setGuard).catch(fail), [fail])
+  const loadTokens = useCallback(() => listApiTokens().then(setTokens).catch(fail), [fail])
   useEffect(() => {
     load()
     loadGuard()
+    loadTokens()
     getPanelRequests()
       .then(setPreq)
       .catch(() => setPreq(null))
     listAccessGroups()
       .then(setGroups)
       .catch(() => setGroups({ servers: [], sites: [] }))
-  }, [load, loadGuard])
+  }, [load, loadGuard, loadTokens])
 
   const users = ov?.users ?? []
   const curUser = sec.startsWith('u') ? users.find((u) => `u${u.id}` === sec) : undefined
@@ -185,6 +208,8 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
     setDraft(null)
     setGDraft(null)
     setPw('')
+    setIssued(null)
+    setCopied('')
     setErr(null)
     setMsg(null)
     setSec(id)
@@ -258,7 +283,8 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
     act(async () => {
       await resetUserPassword(u.id, pw)
       setPw('')
-      return t('Пароль обновлен, прежние входы этой учетки сброшены.')
+      await loadTokens()
+      return t('Пароль обновлен, прежние входы и API-токены этой учетки (и выпущенные ею) отозваны.')
     })
   // войти под учеткой сразу, без пароля и подтверждения: только просмотр на час, вернуться можно
   // кнопкой на плашке. Страница заново - все загруженное с правами админа должно уйти из памяти
@@ -277,6 +303,49 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
       {t('войти как')}
     </button>
   )
+  const tkDaysN = Number(tkDays)
+  const tkDaysOk = Number.isInteger(tkDaysN) && tkDaysN >= 1 && tkDaysN <= TOKEN_DAYS_MAX
+  const me2fa = !!users.find((u) => u.username === meName)?.totp_enabled
+  // действующие токены по учеткам: в карточке учетки и в выборе учетки для нового токена
+  const activeTokens = (uid: number) => (tokens ?? []).filter((x) => x.user_id === uid && x.status === 'active').length
+  const issueToken = () =>
+    act(async () => {
+      const r = await createApiToken({
+        user_id: Number(tkUser),
+        name: tkName.trim(),
+        scope: tkScope,
+        expires_days: tkDaysN,
+        password: tkPass,
+        ...(me2fa ? { otp: tkOtp.trim() } : {}),
+      })
+      setIssued(r)
+      setCopied('')
+      setTkName('')
+      setTkPass('')
+      setTkOtp('')
+      await loadTokens()
+    })
+  // navigator.clipboard есть только в защищенном контексте: на http по IP его нет, и запись
+  // может отказать. Тогда говорим об этом, а токен остается на экране - выделить вручную
+  const copyToken = async (v: string) => {
+    try {
+      if (!navigator.clipboard) throw new Error('no clipboard')
+      await navigator.clipboard.writeText(v)
+      setCopied('ok')
+    } catch {
+      setCopied('fail')
+    }
+  }
+  const revokeToken = (x: ApiToken) => {
+    if (!window.confirm(t('Отозвать токен «{name}» учетки {user}? Все, кто ходит с ним в API, сразу получат отказ.', { name: x.name, user: x.username })))
+      return
+    act(async () => {
+      await revokeApiToken(x.id)
+      if (issued?.id === x.id) setIssued(null)
+      await loadTokens()
+      return t('Токен «{name}» отозван.', { name: x.name })
+    })
+  }
   const remove = (u: UserCard) => {
     if (!window.confirm(t('Удалить учётку «{name}»?', { name: u.username }))) return
     act(async () => {
@@ -324,10 +393,12 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
               <td className="nowrap">
                 {a.username || '-'}
                 {a.as_user && <span className="muted small"> {t('от имени {user}', { user: a.as_user })}</span>}
+                {a.via_api && <span className="muted small"> {t('по API-токену «{name}»', { name: a.via_api })}</span>}
               </td>
             )}
             <td className={FAIL_ACTS.has(a.action) ? 't-degraded' : ''}>
               {!who && a.as_user && <span className="muted small">{t('от имени {user}', { user: a.as_user })}: </span>}
+              {!who && a.via_api && <span className="muted small">{t('по API-токену «{name}»', { name: a.via_api })}: </span>}
               {actText(a)}
               {a.detail && <span className="muted small"> · {a.detail}</span>}
             </td>
@@ -344,12 +415,15 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
     { id: 'new', label: 'Новая учетка', group: 'Добавить' },
     { id: 'guard', label: 'Защита входа', group: 'Защита' },
     { id: 'reqs', label: 'Запросы к панели', group: 'Защита' },
+    { id: 'tokens', label: 'API-токены', group: 'Защита' },
     { id: 'log', label: 'Журнал действий', group: 'Журнал' },
   ]
   const side: Record<string, string> = {}
   for (const u of users) side[`u${u.id}`] = t(ROLE_SHORT[u.role] ?? u.role)
   if (guard?.bans.length) side.guard = t('блок {n}', { n: guard.bans.length })
   if (preq?.active.length) side.reqs = t('сейчас {n}', { n: preq.active.length })
+  const liveTokens = (tokens ?? []).filter((x) => x.status === 'active').length
+  if (liveTokens) side.tokens = String(liveTokens)
   const cur = SECS.find((s) => s.id === sec) ?? SECS[0]
 
   const audit = ov?.audit ?? []
@@ -486,6 +560,10 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
                       <span>{curUser.tg_linked ? t('привязаны') : <span className="muted">{t('не привязаны')}</span>}</span>
                       <span className="muted">{t('Действий за 30 дней')}</span>
                       <span>{curUser.actions_30d}</span>
+                      <span className="muted">{t('Активных API-токенов')}</span>
+                      <span>
+                        {tokens === null ? '…' : activeTokens(curUser.id)}
+                      </span>
                       <span className="muted">{t('Создана')}</span>
                       <span>{when(curUser.created_at)}</span>
                     </div>
@@ -635,6 +713,148 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
 
                 {cur.id === 'reqs' &&
                   (preq ? <PanelRequestsSec data={preq} t={t} /> : <p className="muted small">{t('загрузка…')}</p>)}
+
+                {cur.id === 'tokens' && (
+                  <>
+                    <p className="muted small al-lead">
+                      {t('Токен дает скрипту или ИИ-агенту доступ к API панели с правами выбранной учетки: ее роль, разделы и группы. Права "чтение" запрещают любые изменения. Учетки, токены, сейф, вход и пароли бэкапов по токену закрыты всегда, пароли мониторов и токены ботов в ответах скрыты. Срок - до года. Подробнее - docs/api.md.')}
+                    </p>
+                    {issued && (
+                      <div className="api-token-new">
+                        <p className="t-degraded small">
+                          {t('Токен «{name}» для {user}. Скопируйте его сейчас: больше панель его не покажет, хранится только хеш.', {
+                            name: issued.name,
+                            user: issued.username,
+                          })}
+                        </p>
+                        <div className="agent-advice-cmd">
+                          <pre>{issued.token}</pre>
+                          <button className="ghost" onClick={() => copyToken(issued.token)}>
+                            {copied === 'ok' ? t('Скопировано') : t('Копировать')}
+                          </button>
+                        </div>
+                        {copied === 'fail' && (
+                          <p className="form-error small">{t('Не удалось скопировать, выделите токен вручную')}</p>
+                        )}
+                        <p className="muted small">{t('Заголовок запроса: Authorization: Bearer <токен>')}</p>
+                      </div>
+                    )}
+                    {tokens === null ? (
+                      <p className="muted small">{t('загрузка…')}</p>
+                    ) : tokens.length ? (
+                      <table className="sec-tbl">
+                        <thead>
+                          <tr>
+                            <th>{t('Имя')}</th>
+                            <th>{t('Учетка')}</th>
+                            <th>{t('Права')}</th>
+                            <th className="hide-m">{t('Создан')}</th>
+                            <th className="hide-m">{t('Истекает')}</th>
+                            <th>{t('Последнее использование')}</th>
+                            <th>{t('Статус')}</th>
+                            <th />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {tokens.map((x) => (
+                            <tr key={x.id} className={x.status === 'active' ? '' : 'muted'}>
+                              <td>
+                                {x.name}
+                                <div className="mono muted small">{x.prefix}…</div>
+                              </td>
+                              <td className="nowrap">{x.username}</td>
+                              <td>{t(SCOPE_LABEL[x.scope] ?? x.scope)}</td>
+                              <td className="hide-m nowrap">
+                                {whenShort(x.created_at)}
+                                {x.created_by && <div className="muted small">{x.created_by}</div>}
+                              </td>
+                              <td className="hide-m nowrap">{x.expires_at ? whenShort(x.expires_at) : '-'}</td>
+                              <td className="nowrap">
+                                {x.last_used_at ? ago(x.last_used_at) : <span className="muted">{t('не использовался')}</span>}
+                                {x.last_used_ip && <div className="mono muted small">{x.last_used_ip}</div>}
+                              </td>
+                              <td className={x.status === 'active' ? '' : 't-degraded'}>{t(TOKEN_STATUS[x.status] ?? x.status)}</td>
+                              <td>
+                                {x.status !== 'revoked' && (
+                                  <button className="ghost small danger-btn" disabled={busy} onClick={() => revokeToken(x)}>
+                                    {t('Отозвать')}
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <p className="muted small">{t('Токенов еще нет.')}</p>
+                    )}
+
+                    <div className="srv-nav-grp rt-cap">{t('Новый токен')}</div>
+                    <div className="form-row us-form">
+                      <label className="field">
+                        <span>{t('Учетка')}</span>
+                        <select value={tkUser} onChange={(e) => setTkUser(e.target.value)}>
+                          <option value="">{t('выберите учетку')}</option>
+                          {users.map((u) => (
+                            <option key={u.id} value={String(u.id)} disabled={u.role === 'admin' && u.username !== meName}>
+                              {u.username} ({t(ROLE_SHORT[u.role] ?? u.role)})
+                              {activeTokens(u.id) ? ' - ' + t('активных токенов: {n}', { n: activeTokens(u.id) }) : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>{t('Имя токена')}</span>
+                        <input value={tkName} maxLength={64} onChange={(e) => setTkName(e.target.value)} placeholder="ai-bot" autoComplete="off" />
+                      </label>
+                    </div>
+                    <div className="form-row us-form">
+                      <label className="field">
+                        <span>{t('Права')}</span>
+                        <select value={tkScope} onChange={(e) => setTkScope(e.target.value as ApiTokenScope)}>
+                          <option value="read">{t('чтение')}</option>
+                          <option value="write">{t('чтение и запись')}</option>
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>{t('Срок, дней (до {n})', { n: TOKEN_DAYS_MAX })}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={TOKEN_DAYS_MAX}
+                          value={tkDays}
+                          onChange={(e) => setTkDays(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="form-row us-form">
+                      <label className="field">
+                        <span>{t('Текущий пароль')}</span>
+                        <input type="password" value={tkPass} onChange={(e) => setTkPass(e.target.value)} autoComplete="current-password" />
+                      </label>
+                      {me2fa && (
+                        <label className="field">
+                          <span>{t('Код 2FA')}</span>
+                          <input value={tkOtp} inputMode="numeric" maxLength={8} onChange={(e) => setTkOtp(e.target.value)} autoComplete="one-time-code" />
+                        </label>
+                      )}
+                    </div>
+                    <p className="muted small">
+                      {t('Токен на учетку другого администратора выпускает только он сам. Токены учетки и выпущенные ею отзываются, когда админ сбрасывает ей пароль.')}
+                    </p>
+                    <p className="muted small">
+                      {tkScope === 'write'
+                        ? t('Запись - в пределах роли учетки: у учетки только для просмотра токен все равно только читает.')
+                        : t('Только чтение: любые изменения по этому токену получат отказ.')}
+                    </p>
+                    <div className="ans-acts">
+                      <button onClick={issueToken} disabled={busy || !tkUser || !tkName.trim() || !tkDaysOk || !tkPass || (me2fa && !tkOtp.trim())}>
+                        {busy ? t('…') : t('Выпустить токен')}
+                      </button>
+                      {!tkDaysOk && <span className="form-error small">{t('Срок - целое число дней от 1 до {n}', { n: TOKEN_DAYS_MAX })}</span>}
+                    </div>
+                  </>
+                )}
 
                 {cur.id === 'log' && (
                   <>

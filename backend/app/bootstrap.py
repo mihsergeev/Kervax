@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.models import AppSetting, Location, User
-from app import auth_generations
+from app import api_token, auth_generations
 from app.security import MIN_PASSWORD_LEN, hash_password
 
 log = logging.getLogger("kervax.bootstrap")
@@ -94,6 +94,7 @@ async def ensure_admin(
             user.totp_enabled = False
             user.totp_secret = ""
             user.token_version += 1  # инвалидируем все старые токены
+            await api_token.revoke_for(session, user)  # и API-токены учетки и выпущенные ею
             await session.commit()
             log.warning(
                 "АВАРИЙНЫЙ СБРОС пароля админа выполнен — удалите "

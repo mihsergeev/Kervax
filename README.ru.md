@@ -4,7 +4,7 @@ Self-hosted мониторинг инфраструктуры со встрое�
 Kubernetes, базы, очереди, GPU и бэкапы в одной панели, готовой после одной команды.
 Open source, AGPL-3.0. Данные остаются в вашем PostgreSQL.
 
-[English](README.md) · [kervax.ru](https://kervax.ru) · [Установка](docs/install.ru.md) · [Модель безопасности](docs/security.md) · [Изменения](CHANGELOG.md)
+[English](README.md) · [kervax.ru](https://kervax.ru) · [Установка](docs/install.ru.md) · [Модель безопасности](docs/security.md) · [API](docs/api.ru.md) · [Изменения](CHANGELOG.md)
 
 ```bash
 curl -fsSL https://github.com/mihsergeev/Kervax/releases/latest/download/quickstart.sh | sudo sh
