@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import socket
 import time
 from datetime import datetime
@@ -33,6 +34,8 @@ from urllib.parse import urlparse
 from sqlalchemy import select
 
 from app import net_guard
+
+log = logging.getLogger("kervax.parents")
 
 # откуда взялся родитель - для подписи в карточке монитора
 WHY_LOCAL = "local"    # проверяется изнутри этого сервера
@@ -49,11 +52,19 @@ LIST_MAX = 5
 LATE_S = 60
 
 # адреса доменов мониторов: ответ живет полчаса, неудачу повторяем через пять минут, ждем
-# резолвер не дольше трех секунд - на тике сборщика и в запросе карточки
+# резолвер не дольше трех секунд. Ждет только тик сборщика; запрос страницы берет кеш как
+# есть, а устаревшее обновляет в фоне - иначе не отвечающий домен тормозил бы карточку.
+# Домена в кеше нет совсем (старт воркера, новый монитор) - страница ждет фон полсекунды:
+# без адреса родитель нашелся бы по конфигу веб-сервера и мог оказаться не тем
 DNS_TTL = 1800
 DNS_RETRY = 300
 DNS_WAIT = 3.0
+DNS_COLD_WAIT = 0.5
 _dns: dict[str, tuple[frozenset[str], float]] = {}
+# фоновые обновления: хосты в работе (второй раз не спрашиваем) и сами задачи - ссылка
+# нужна, иначе недоделанную задачу соберет GC
+_dns_busy: set[str] = set()
+_dns_bg: set[asyncio.Task] = set()
 
 
 def target_host(check) -> str:
@@ -195,24 +206,69 @@ async def _lookup(host: str) -> frozenset[str]:
     return frozenset(out)
 
 
-async def resolve_for(idx: Index, checks) -> Index:
+async def _refresh(hosts) -> None:
+    """Спрашивает резолвер про hosts разом, ждет не дольше DNS_WAIT и пишет ответы в кеш.
+    Ответ кладем сразу, как пришел, - его видит и запрос, ждущий холодный домен. Не ответил -
+    остается прошлый адрес, повтор через DNS_RETRY."""
+    mono = time.monotonic()
+
+    async def one(h: str) -> frozenset[str]:
+        got = await _lookup(h)
+        if got:
+            _dns[h] = (got, mono + DNS_TTL)
+        return got
+
+    tasks = {asyncio.ensure_future(one(h)): h for h in hosts}
+    done, pending = await asyncio.wait(tasks, timeout=DNS_WAIT)
+    for t in pending:
+        t.cancel()
+    for t, h in tasks.items():
+        got = t.result() if t in done and not t.cancelled() and t.exception() is None else None
+        if not got:
+            _dns[h] = (_dns[h][0] if h in _dns else frozenset(), mono + DNS_RETRY)
+
+
+def _refresh_later(hosts) -> None:
+    """Обновляет hosts в фоне. Хост, который уже спрашиваем, второй раз не запускаем."""
+    new = [h for h in hosts if h not in _dns_busy]
+    if not new:
+        return
+    _dns_busy.update(new)
+    task = asyncio.ensure_future(_refresh(new))
+    _dns_bg.add(task)
+
+    def done(t: asyncio.Task) -> None:
+        _dns_bg.discard(t)
+        _dns_busy.difference_update(new)
+        # исключение забираем, чтобы не было "Task exception was never retrieved"
+        if t.cancelled() or (err := t.exception()) is None:
+            return
+        log.warning("фоновое обновление адресов доменов (%s) не удалось: %r", ", ".join(new), err)
+        # повтор через DNS_RETRY, а не на каждой загрузке страницы; прошлый адрес остается
+        mono = time.monotonic()
+        for h in new:
+            if h not in _dns or _dns[h][1] <= mono:
+                _dns[h] = (_dns[h][0] if h in _dns else frozenset(), mono + DNS_RETRY)
+
+    task.add_done_callback(done)
+
+
+async def resolve_for(idx: Index, checks, *, wait: bool = True) -> Index:
     """Подставляет в индекс адреса доменов мониторов. Из кеша сразу; устаревшие спрашиваем
     разом, ждем не дольше DNS_WAIT. Не ответил резолвер - остается прошлый адрес: сбой DNS у
-    панели не повод отвязать сайты от их серверов."""
+    панели не повод отвязать сайты от их серверов. wait=False - резолвер не ждем: отдаем кеш,
+    даже устаревший, а устаревшее обновляем в фоне к следующему запросу; домена, которого в
+    кеше нет совсем, ждем не дольше DNS_COLD_WAIT. Веб-запросы страниц передают wait=False."""
     hosts = {h for c in checks if (h := _dns_host(c, idx))}
     mono = time.monotonic()
     stale = [h for h in hosts if h not in _dns or _dns[h][1] <= mono]
     if stale:
-        tasks = {asyncio.ensure_future(_lookup(h)): h for h in stale}
-        done, pending = await asyncio.wait(tasks, timeout=DNS_WAIT)
-        for t in pending:
-            t.cancel()
-        for t, h in tasks.items():
-            got = t.result() if t in done and not t.cancelled() and t.exception() is None else None
-            if got:
-                _dns[h] = (got, mono + DNS_TTL)
-            else:
-                _dns[h] = (_dns[h][0] if h in _dns else frozenset(), mono + DNS_RETRY)
+        if wait:
+            await _refresh(stale)
+        else:
+            _refresh_later(stale)
+            if _dns_bg and any(h not in _dns for h in stale):
+                await asyncio.wait(set(_dns_bg), timeout=DNS_COLD_WAIT)
     for h in hosts:
         if h in _dns and _dns[h][0]:
             idx.resolved[h] = _dns[h][0]

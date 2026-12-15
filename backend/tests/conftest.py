@@ -196,6 +196,8 @@ def _no_dns_lookups(monkeypatch):
 
     monkeypatch.setattr(parents, "_lookup", no_addrs)
     monkeypatch.setattr(parents, "_dns", {})
+    monkeypatch.setattr(parents, "_dns_busy", set())
+    monkeypatch.setattr(parents, "_dns_bg", set())
 
     # обратное имя адреса для подписи группы мониторов (app/site_group.py)
     from app import site_group

@@ -197,13 +197,16 @@ async def list_checks(user: CurrentUser, session: SessionDep) -> list[CheckOut]:
     return [_check_out(c, user) for c in rows]
 
 
-async def _parents_index(session, checks) -> tuple[parents_mod.Index, dict[int, str], set[int]]:
+async def _parents_index(
+    session, checks, *, wait: bool = False,
+) -> tuple[parents_mod.Index, dict[int, str], set[int]]:
     """Серверы для подписи родителей: индекс (с адресами доменов мониторов, как у алертов),
-    группы (чужую не называем) и кто молчит."""
+    группы (чужую не называем) и кто молчит. Подписи на страницах резолвер не ждут
+    (parents.resolve_for); wait=True - где от адресов зависит решение, как у вывода из работы."""
     servers = await parents_mod.load_servers(session)
     now = datetime.now(timezone.utc)
     silent = parents_mod.silent_ids(servers, now, seen_online, panel_just_started(now))
-    idx = await parents_mod.resolve_for(parents_mod.Index(servers), checks)
+    idx = await parents_mod.resolve_for(parents_mod.Index(servers), checks, wait=wait)
     return idx, {x.id: x.group_name for x in servers}, silent
 
 
@@ -525,7 +528,8 @@ async def _retirement_candidates(session, user, anchor: Check) -> list[Check]:
     ))
     if anchor not in checks:
         checks.append(anchor)
-    idx, _groups, _silent = await _parents_index(session, checks)
+    # превью и POST /retire должны сойтись: группировка зависит от DNS, ждем резолвер
+    idx, _groups, _silent = await _parents_index(session, checks, wait=True)
     source = site_group.place(anchor, idx)
     if source is None:
         return [anchor]

@@ -1,5 +1,8 @@
 """Сервер лег вместе со своими сайтами: одно сообщение "не на связи" с сайтами строкой, а не
 по сообщению на сайт раньше него. Отбой - тоже одно: сервер вернулся, какие сайты поднялись."""
+import asyncio
+import logging
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -69,6 +72,150 @@ async def test_resolver_answers_are_cached_and_survive_a_failure(monkeypatch):
     monkeypatch.setattr(parents, "_dns", {"a.example": (frozenset({SRV_IP}), 0.0)})
     idx = await parents.resolve_for(parents.Index([]), checks)
     assert idx.resolved == {"a.example": frozenset({SRV_IP})}
+
+
+def _fresh_dns(monkeypatch, cache=None):
+    monkeypatch.setattr(parents, "_dns", dict(cache or {}))
+    monkeypatch.setattr(parents, "_dns_busy", set())
+    monkeypatch.setattr(parents, "_dns_bg", set())
+
+
+async def test_stale_address_is_given_without_waiting(monkeypatch):
+    calls: list[str] = []
+    release = asyncio.Event()
+
+    async def lookup(host):
+        calls.append(host)
+        await release.wait()  # резолвер думает, пока тест не отпустит
+        return frozenset({SRV_IP})
+
+    _fresh_dns(monkeypatch, {"a.example": (frozenset({OUT_IP}), 0.0)})
+    monkeypatch.setattr(parents, "_lookup", lookup)
+    checks = [_chk("https://a.example")]
+    # адрес устарел: отдается сразу, резолвер спрашивается в фоне
+    idx = await asyncio.wait_for(parents.resolve_for(parents.Index([]), checks, wait=False), 0.1)
+    assert idx.resolved == {"a.example": frozenset({OUT_IP})} and len(parents._dns_bg) == 1
+    release.set()
+    await asyncio.gather(*list(parents._dns_bg))
+    assert not parents._dns_busy and not parents._dns_bg
+    idx = await parents.resolve_for(parents.Index([]), checks, wait=False)
+    assert idx.resolved == {"a.example": frozenset({SRV_IP})}
+    assert calls == ["a.example"]  # из кеша
+
+
+async def test_cold_host_waits_briefly_for_its_first_answer(monkeypatch):
+    release = asyncio.Event()
+
+    async def lookup(host):
+        if host == "slow.example":
+            await release.wait()
+        return frozenset({SRV_IP})
+
+    _fresh_dns(monkeypatch)
+    monkeypatch.setattr(parents, "_lookup", lookup)
+    monkeypatch.setattr(parents, "DNS_COLD_WAIT", 2.0)  # быстрый ответ успевает с запасом и под нагрузкой
+    # домена в кеше нет, резолвер быстрый: адрес уже в первом ответе
+    idx = await parents.resolve_for(parents.Index([]), [_chk("https://a.example")], wait=False)
+    assert idx.resolved == {"a.example": frozenset({SRV_IP})}
+    # резолвер медленный: ответ через DNS_COLD_WAIT без адреса, а не через DNS_WAIT
+    monkeypatch.setattr(parents, "DNS_COLD_WAIT", 0.2)
+    started = time.monotonic()
+    idx = await parents.resolve_for(parents.Index([]), [_chk("https://slow.example")], wait=False)
+    assert idx.resolved == {} and time.monotonic() - started < 1.0
+    release.set()
+    await asyncio.gather(*list(parents._dns_bg))
+    assert parents._dns["slow.example"][0] == frozenset({SRV_IP})
+
+
+async def test_host_in_refresh_is_not_asked_twice(monkeypatch):
+    calls: list[str] = []
+    release = asyncio.Event()
+
+    async def lookup(host):
+        calls.append(host)
+        await release.wait()
+        return frozenset({SRV_IP})
+
+    _fresh_dns(monkeypatch, {"a.example": (frozenset({SRV_IP}), 0.0)})
+    monkeypatch.setattr(parents, "_lookup", lookup)
+    checks = [_chk("https://a.example")]
+    await parents.resolve_for(parents.Index([]), checks, wait=False)
+    await asyncio.sleep(0)
+    await parents.resolve_for(parents.Index([]), checks, wait=False)
+    await asyncio.sleep(0)
+    assert len(parents._dns_bg) == 1
+    release.set()
+    await asyncio.gather(*list(parents._dns_bg))
+    assert calls == ["a.example"]
+
+
+async def test_background_refresh_failure_keeps_the_old_address(monkeypatch):
+    calls: list[str] = []
+
+    async def lookup(host):
+        calls.append(host)
+        raise OSError("нет ответа")
+
+    _fresh_dns(monkeypatch, {"a.example": (frozenset({SRV_IP}), 0.0)})
+    monkeypatch.setattr(parents, "_lookup", lookup)
+    checks = [_chk("https://a.example")]
+    # устаревший адрес отдается сразу
+    idx = await parents.resolve_for(parents.Index([]), checks, wait=False)
+    assert idx.resolved == {"a.example": frozenset({SRV_IP})}
+    await asyncio.gather(*list(parents._dns_bg))
+    got, expires = parents._dns["a.example"]
+    assert got == frozenset({SRV_IP}) and expires > time.monotonic()  # повтор отложен
+    idx = await parents.resolve_for(parents.Index([]), checks, wait=False)
+    assert idx.resolved == {"a.example": frozenset({SRV_IP})}
+    assert calls == ["a.example"] and not parents._dns_bg
+
+
+async def test_broken_background_refresh_is_logged_and_retried_later(monkeypatch, caplog):
+    calls: list[list[str]] = []
+
+    async def broken(hosts):
+        calls.append(list(hosts))
+        raise RuntimeError("сломалось")
+
+    _fresh_dns(monkeypatch, {"a.example": (frozenset({SRV_IP}), 0.0)})
+    monkeypatch.setattr(parents, "_refresh", broken)
+    checks = [_chk("https://a.example")]
+    with caplog.at_level(logging.WARNING, logger="kervax.parents"):
+        await parents.resolve_for(parents.Index([]), checks, wait=False)
+        await asyncio.gather(*list(parents._dns_bg), return_exceptions=True)
+    assert "сломалось" in caplog.text
+    # прошлый адрес остается, следующая загрузка страницы не повторяет провальный запрос
+    got, expires = parents._dns["a.example"]
+    assert got == frozenset({SRV_IP}) and expires > time.monotonic()
+    await parents.resolve_for(parents.Index([]), checks, wait=False)
+    assert calls == [["a.example"]] and not parents._dns_bg
+
+
+async def test_pages_do_not_wait_for_a_hung_resolver(client, auth_headers, monkeypatch):
+    calls: list[str] = []
+    release = asyncio.Event()
+
+    async def lookup(host):
+        calls.append(host)
+        await release.wait()
+        return frozenset({SRV_IP})
+
+    monkeypatch.setattr(parents, "_lookup", lookup)
+    # адрес устарел, но есть: короткое ожидание холодного домена сюда не относится
+    _fresh_dns(monkeypatch, {"a.example": (frozenset({SRV_IP}), 0.0)})
+    f = client._transport.app.state.session_factory  # noqa: SLF001
+    async with f() as s:
+        s.add(Server(name="web-a", token_hash="t-web-a", external_ip=SRV_IP))
+        s.add(Check(name="site-a", type="http", target="https://a.example/"))
+        await s.commit()
+    try:
+        for url in ("/api/checks/overview", "/api/depmap"):
+            r = await asyncio.wait_for(client.get(url, headers=auth_headers), 2)  # < DNS_WAIT
+            assert r.status_code == 200, r.text
+        assert calls == ["a.example"]  # пока идет обновление, хост второй раз не спрашиваем
+    finally:
+        release.set()
+        await asyncio.gather(*list(parents._dns_bg))
 
 
 def test_late_server_is_a_reason_to_wait():

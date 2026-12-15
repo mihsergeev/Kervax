@@ -50,7 +50,7 @@ async def depmap(user: CurrentUser, session: SessionDep) -> dict:
         cs = [SimpleNamespace(id=r.id, target=r.target, type=r.type, probe_local=r.probe_local,
                               probe_server_id=r.probe_server_id, parent_mode=r.parent_mode,
                               parent_server_id=r.parent_server_id) for r in rows]
-        await parents_mod.resolve_for(idx, cs)
+        await parents_mod.resolve_for(idx, cs, wait=False)
         for r, c in zip(rows, cs):
             # mode: off - отвязан руками (ни от какого сервера не зависит), иначе auto или server
             out_c.append({
