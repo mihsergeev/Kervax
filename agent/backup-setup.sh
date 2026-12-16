@@ -187,7 +187,15 @@ AGENT_USER=kervax
 #       panel (a notification script there) never started; the https/restic check ran with the
 #       wrong file. Both keys are read now. A failed custom scan no longer ends the refresh before
 #       the steps after it (the restore check among them).
-KERVAX_SETUP_VERSION=0.60  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.61: database passwords from *_FILE (bitnami charts give MariaDB only MARIADB_ROOT_PASSWORD_FILE)
+#       and the root user the image sets; Grafana dumps per container or Kubernetes workload instead
+#       of the first grafana.db found (in a pod: the data volume of its Grafana container, only on the
+#       node the pod runs on), the database looked up on every run (not found - "nodb" in
+#       <slot>.error) and read read-only by its resolved path; own backups: HashiCorp Vault raft
+#       snapshots are recognised, a job reports the directory it runs in and the compose projects it
+#       points at, and "# kervax-backup-of: <container>" in a script names the containers it backs up
+#       when their names are built at run time.
+KERVAX_SETUP_VERSION=0.61  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -365,6 +373,21 @@ RUN_DUMPS=/lib65/kervax/run-dumps.sh
 DUMP_KEEP=2  # keep the last 2: restic holds the history, there is no point duplicating it on disk
 DUMP_HOUR=3  # the hour of the dumps' own timer (when the node has no file backup)
 
+# Where an image asks for a password, it is the container's own: read INSIDE the container (sh -c),
+# never put into the arguments of docker/kubectl exec, where ps on the host would show it. The value
+# from the environment first, then the *_FILE the official and bitnami images take a secret from.
+# Bitnami MariaDB charts (20.x) set only MARIADB_ROOT_PASSWORD_FILE: up to 0.60 the probe logged in
+# with an empty password there and the dump could not be enabled. No single quotes in these: they
+# go inside sh -c '...' of the generated scripts as they are.
+MY_PW_SH='MYU="${MARIADB_ROOT_USER:-${MYSQL_ROOT_USER:-root}}"; MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-${MARIADB_ROOT_PASSWORD:-}}"; F="${MARIADB_ROOT_PASSWORD_FILE:-${MYSQL_ROOT_PASSWORD_FILE:-}}"; if [ -z "$MYSQL_PWD" ] && [ -n "$F" ]; then MYSQL_PWD=$(cat "$F" 2>/dev/null); fi; export MYSQL_PWD;'
+PG_PW_SH='PGPASSWORD="${POSTGRES_PASSWORD:-${POSTGRESQL_POSTGRES_PASSWORD:-${POSTGRESQL_PASSWORD:-${PGPASSWORD:-}}}}"; F="${POSTGRES_PASSWORD_FILE:-${POSTGRESQL_POSTGRES_PASSWORD_FILE:-${POSTGRESQL_PASSWORD_FILE:-}}}"; if [ -z "$PGPASSWORD" ] && [ -n "$F" ]; then PGPASSWORD=$(cat "$F" 2>/dev/null); fi; export PGPASSWORD;'
+# the body of `sh -c` that dumps MySQL/MariaDB inside its container; $1 - extra mysqldump flags
+# (fixed words from this file only: they go into the body as they are)
+my_dump_sh() {
+  printf '%s if command -v mariadb-dump >/dev/null 2>&1; then exec mariadb-dump -u "$MYU" --all-databases %s; else exec mysqldump -u "$MYU" --all-databases %s; fi' \
+    "$MY_PW_SH" "$1" "$1"
+}
+
 # The dump directory comes from the panel, and root creates directories under it, rotates the
 # dumps and removes them. A system directory is refused outright (/var/lib as the directory made
 # root chmod /var/lib 0700 and later rm -rf /var/lib/mysql).
@@ -541,16 +564,16 @@ dump_path_guard() {
     '  exit 1' 'fi'
 }
 dumps_pg_body() {
+  # the password snippet goes in as a literal: the generated script has no helper functions
+  printf '%s\n' 'MULTI=1' '# kervax-pg-dump: 3' "PGPW='$PG_PW_SH'"
   cat <<'PG_DUMP_BODY'
-MULTI=1
-# kervax-pg-dump: 2
 if [ -n "$KT" ]; then
   PGU=$(KEX sh -c "printf %s \"\${POSTGRES_USER:-postgres}\"" 2>/dev/null); [ -n "$PGU" ] || PGU=postgres
-  DEX() { KEX sh -c "PGPASSWORD=\"\${POSTGRES_PASSWORD:-\${PGPASSWORD:-}}\"; export PGPASSWORD; exec \"\$@\"" sh "$@"; }
+  DEX() { KEX sh -c "$PGPW"' exec "$@"' sh "$@"; }
 elif [ -n "$CONT" ]; then
   PGU=$(docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" "$CONT" 2>/dev/null | sed -n "s/^POSTGRES_USER=//p" | head -1)
   [ -n "$PGU" ] || PGU=postgres
-  DEX() { docker exec -u postgres "$CONT" "$@" 2>/dev/null || docker exec "$CONT" "$@"; }
+  DEX() { docker exec -u postgres "$CONT" "$@" 2>/dev/null || docker exec "$CONT" sh -c "$PGPW"' exec "$@"' sh "$@"; }
 else PGU=""; DEX() { sudo -u postgres "$@"; }; fi
 RUN="$FINAL/.partial-$TS"
 pg_dump_fail() { rm -rf "$OUT" "$RUN"; echo "pg dump failed: $*" >&2; exit 1; }
@@ -786,27 +809,208 @@ dumps_trigger_maybe() {
 # Grafana: its state is the SQLite file grafana.db. We look both on the host and in volumes:
 # under kubernetes the database lives in a PVC (local-path puts it straight onto the node's
 # disk), so "a process on the host" does not mean "installed from a package".
-grafana_db_path() {
-  local p
-  for p in /var/lib/grafana/grafana.db /var/lib/grafana/data/grafana.db; do
-    [ -f "$p" ] && { echo "$p"; return 0; }
+# A node may carry several Grafanas (one per namespace, a container per project). Up to 0.60 every
+# Grafana dump took the first grafana.db found, so a second instance was never dumped while its
+# dump looked enabled. Since 0.61 the database belongs to the target: a container's mounts, the
+# data volume of a workload's Grafana container on THIS node; without a target only a single one on
+# the node counts. Both lists are constants (tests point them at a scratch directory).
+GRAFANA_HOST_DBS=(/var/lib/grafana/grafana.db /var/lib/grafana/data/grafana.db)
+GRAFANA_ROOTS=(/data /var/lib/k0s /var/lib/rancher /opt/local-path-provisioner /var/openebs /var/lib/docker/volumes)
+# A grafana.db fit to be read by root: a regular file, not a symlink, and no symlink in place of its
+# -wal/-shm/-journal (SQLite opens those next to the database, even read-only). Prints the resolved
+# path: the dump reads exactly that file, not a name that could be swapped afterwards. 2 - refused.
+# $2 "host": a native Grafana on the host may keep grafana.db as a symlink (found up to 0.60) - taken
+# when it resolves to a regular file root owns. In a container's volume a symlink is never taken
+grafana_db_ok() {
+  local p="$1" r x
+  [ -f "$p" ] || return 1
+  r="$(realpath -e -- "$p" 2>/dev/null)" || return 1
+  if [ -L "$p" ]; then
+    [ "${2:-}" = host ] || return 1
+    [ -f "$r" ] && [ ! -L "$r" ] && [ "$(stat -c %u -- "$r" 2>/dev/null)" = 0 ] || return 1
+  fi
+  for x in "$r-wal" "$r-shm" "$r-journal"; do
+    [ -L "$x" ] && { echo "a symlink next to grafana.db ($x): the database is not dumped" >&2; return 2; }
+  done
+  printf '%s\n' "$r"
+}
+# grafana.db under one directory: the volume itself or its data/ (grafana/) subdirectory, nothing
+# deeper. The volume's content is the container's: a symlink planted there (data -> /etc) must not
+# lead root anywhere outside the volume, so the file has to resolve inside it. $2 - the subPath the
+# Grafana container mounts: the boundary is the root of the volume, and the subPath has to be that
+# very directory under it - another pod on the same claim could swap it for a symlink out of it
+grafana_db_in() {  # $1 the volume, $2 a subPath in it ("" - the volume itself)
+  local d="$1" sub="${2:-}" p r b rc
+  b="$(realpath -e -- "$d" 2>/dev/null)" || return 1
+  b="${b%/}"
+  if [ -n "$sub" ]; then
+    r="$(realpath -e -- "$d/$sub" 2>/dev/null)" || return 1
+    [ "$r" = "$b/$sub" ] || { echo "the subPath of the Grafana volume leads out of it ($d/$sub): the database is not dumped" >&2; return 2; }
+    b="$r"
+  fi
+  for p in "$b/grafana.db" "$b/data/grafana.db" "$b/grafana/grafana.db"; do
+    rc=0; r="$(grafana_db_ok "$p")" || rc=$?
+    [ "$rc" = 2 ] && return 2
+    [ "$rc" = 0 ] || continue
+    case "$r" in "$b"/*) printf '%s\n' "$r"; return 0 ;; esac
+  done
+  return 1
+}
+# the Grafana images whose data volume is dumped: grafana/grafana, grafana-oss, grafana-enterprise,
+# bitnami/grafana. Not grafana/loki, promtail, alloy or tempo: they only share the vendor's name
+grafana_image_ok() {
+  local i="${1%%@*}"
+  i="${i##*/}"; i="${i%%:*}"
+  case "$i" in grafana|grafana-oss|grafana-enterprise) return 0 ;; esac
+  return 1
+}
+# Whether a Kubernetes node is this host: kubelet registers the hostname (lowercase) unless it was
+# overridden, otherwise the node's InternalIP is one of the addresses of this host
+kube_node_is_me() {  # $1 kubectl command, $2 node name
+  local h a mine
+  [ -n "$2" ] || return 1
+  h="$(uname -n 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+  if [ -n "$h" ] && { [ "$2" = "$h" ] || [ "$2" = "${h%%.*}" ]; }; then return 0; fi
+  # the host's addresses read once: a grep -q at the end of a pipe would break it under pipefail
+  mine="$(ip -o addr show 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }')"
+  for a in $($1 get node "$2" -o jsonpath='{range .status.addresses[?(@.type=="InternalIP")]}{.address}{" "}{end}' 2>/dev/null); do
+    grep -qxF -- "$a" <<<"$mine" && return 0
+  done
+  return 1
+}
+# The data volumes of a workload's Grafana on THIS node, "<dir><TAB><subPath>" per line: only a running pod
+# scheduled here, only a container with a Grafana image, only the volume it mounts at Grafana's data
+# path (/var/lib/grafana, bitnami /opt/bitnami/grafana/data) - a hostPath, or the PV bound to the
+# claim (local-path and openebs keep it straight on the disk). Fails with the reason on stderr.
+grafana_kube_dirs() {  # $1 k8s.<ns>.<kind>.<name>
+  local t="$1" rest ns kind name kc sel pod node p mine="" away="" line img m="" vn mp sub want="" vol hp claim pv r
+  local -a vols
+  rest="${t#k8s.}"; ns="${rest%%.*}"; rest="${rest#*.}"; kind="${rest%%.*}"; name="${rest#*.}"
+  kc="$(kube_ctl)" || { echo "no access to the Kubernetes cluster from this node" >&2; return 1; }
+  case "$kind" in sts) kind=statefulset ;; deploy) kind=deployment ;; ds) kind=daemonset ;; esac
+  sel="$($kc get "$kind" -n "$ns" "$name" -o jsonpath='{.spec.selector.matchLabels}' 2>/dev/null \
+    | sed -E 's/[{}" ]//g; s/:/=/g')"
+  [ -n "$sel" ] || { echo "no $kind $name in namespace $ns" >&2; return 1; }
+  while IFS=$'\t' read -r p node; do
+    [ -n "$p" ] || continue
+    if kube_node_is_me "$kc" "$node"; then [ -n "$mine" ] || mine="$p"
+    else away="${away:+$away, }${node:-?}"; fi
+  done < <($kc get pods -n "$ns" -l "$sel" --field-selector=status.phase=Running \
+             -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}' 2>/dev/null)
+  pod="$mine"
+  if [ -z "$pod" ]; then
+    if [ -n "$away" ]; then echo "pod not found for $t on this node: its pods run on $away, enable the dump there" >&2
+    else echo "pod not found for $t: no running pod of $kind $name in namespace $ns" >&2; fi
+    return 1
+  fi
+  # "image<TAB>volume|mountPath|subPath volume|mountPath|subPath ..." per container
+  while IFS=$'\t' read -r img line; do
+    grafana_image_ok "$img" || continue
+    m=1
+    read -ra vols <<<"$line"
+    for vol in ${vols[@]+"${vols[@]}"}; do
+      IFS='|' read -r vn mp sub <<<"$vol"
+      case "${mp%/}" in /var/lib/grafana|/opt/bitnami/grafana/data) ;; *) continue ;; esac
+      [ -z "$sub" ] || { [[ "$sub" =~ ^[A-Za-z0-9._-][A-Za-z0-9._/-]*$ ]] && [[ "$sub" != *..* && "$sub" != *//* \
+                           && "$sub" != */ && "/$sub/" != */./* ]]; } || continue
+      want="$want $vn|$sub"
+    done
+  done < <($kc get pod -n "$ns" "$pod" -o jsonpath='{range .spec.containers[*]}{.image}{"\t"}{range .volumeMounts[*]}{.name}{"|"}{.mountPath}{"|"}{.subPath}{" "}{end}{"\n"}{end}' 2>/dev/null)
+  [ -n "$m" ] || { echo "no Grafana container in the pod of $t ($ns/$pod): the dump is taken only from grafana/grafana, grafana-oss, grafana-enterprise or bitnami/grafana" >&2; return 1; }
+  for vol in $want; do
+    vn="${vol%%|*}"; sub="${vol#*|}"
+    hp=""; claim=""
+    # "|" between the two: tabs are IFS whitespace, an empty hostPath would shift the claim into it
+    IFS='|' read -r hp claim < <($kc get pod -n "$ns" "$pod" \
+      -o jsonpath='{range .spec.volumes[*]}{.name}{"\t"}{.hostPath.path}{"\t"}{.persistentVolumeClaim.claimName}{"\n"}{end}' 2>/dev/null \
+      | awk -F'\t' -v n="$vn" '$1 == n { print $2 "|" $3; exit }') || true
+    r=""
+    if [ -n "$hp" ]; then r="$hp"
+    elif [[ "$claim" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]; then
+      pv="$($kc get pvc -n "$ns" "$claim" -o jsonpath='{.spec.volumeName}' 2>/dev/null)"
+      [[ "$pv" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || continue
+      r="$($kc get pv "$pv" -o jsonpath='{.spec.local.path}{.spec.hostPath.path}' 2>/dev/null)"
+      [ -n "$r" ] || r="$(grafana_csi_dir "$pv")"
+    fi
+    # "<volume><TAB><subPath>": the subPath is checked against the volume (grafana_db_in)
+    case "$r" in /*) printf '%s\t%s\n' "${r%/}" "$sub" ;; esac
+  done
+  return 0
+}
+# A CSI volume has no path in its PV: the provisioners keep it in a directory named after the PV
+# (openebs: <root>/pvc-<uid>, local-path: <root>/pvc-<uid>_<ns>_<claim>). Exactly that name, only a
+# directory root owns and nobody else may write to, never under docker's volumes, and only when
+# there is just one such directory
+grafana_csi_dir() {  # $1 PV name
+  local r d n=0 hit=""
+  for r in "${GRAFANA_ROOTS[@]}"; do
+    [ "$r" = /var/lib/docker/volumes ] && continue
+    while IFS= read -r -d '' d; do
+      case "$d" in *$'\n'*) continue ;; esac
+      n=$((n + 1)); hit="$d"
+    done < <(find "$r" -maxdepth 4 -type d \( -name "$1" -o -name "${1}_*" \) -user root ! -perm /022 -print0 2>/dev/null)
+  done
+  [ "$n" = 1 ] && printf '%s' "$hit"
+}
+grafana_db_path() {  # $1 "" (the host), a docker container or k8s.<ns>.<kind>.<name>
+  local t="${1:-}" p d all n rc dirs
+  if [ -n "$t" ] && kube_target_ok "$t"; then
+    # the pod not found here is its own reason, not "no grafana.db"
+    dirs="$(grafana_kube_dirs "$t")" || return 1
+    while IFS=$'\t' read -r d p; do
+      [ -n "$d" ] || continue
+      rc=0; grafana_db_in "$d" "$p" || rc=$?
+      [ "$rc" = 0 ] && return 0
+      [ "$rc" = 2 ] && return 1
+    done <<<"$dirs"
+    echo "no grafana.db in the persistent volumes of $t on this node (Grafana with an external database or an emptyDir volume)" >&2
+    return 1
+  fi
+  if [ -n "$t" ]; then
+    all="$(docker inspect --type container -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$t" 2>/dev/null)" \
+      || { echo "docker does not know the container $t" >&2; return 1; }
+    while IFS= read -r d; do
+      [ -n "$d" ] && [ -d "$d" ] || continue
+      rc=0; grafana_db_in "$d" || rc=$?
+      [ "$rc" = 0 ] && return 0
+      [ "$rc" = 2 ] && return 1
+    done <<<"$all"
+    echo "no grafana.db in the volumes of the container $t (Grafana with an external database?)" >&2
+    return 1
+  fi
+  for p in "${GRAFANA_HOST_DBS[@]}"; do
+    rc=0; grafana_db_ok "$p" host || rc=$?
+    [ "$rc" = 0 ] && return 0
+    [ "$rc" = 2 ] && return 1
   done
   # PVCs and volumes: the depth and the usual roots are limited so as not to scan the whole disk
-  p=$(find /data /var/lib/k0s /var/lib/rancher /opt/local-path-provisioner /var/lib/docker/volumes \
-        -maxdepth 4 -name grafana.db -type f 2>/dev/null | head -1)
-  [ -n "$p" ] && { echo "$p"; return 0; }
+  all="$(find "${GRAFANA_ROOTS[@]}" -maxdepth 4 -name grafana.db -type f 2>/dev/null | sort)"
+  n="$(printf '%s' "$all" | grep -c .)"
+  if [ "$n" = 1 ]; then
+    rc=0; grafana_db_ok "$all" || rc=$?
+    [ "$rc" = 0 ] && return 0
+    [ "$rc" = 2 ] && return 1
+  fi
+  if [ "$n" -gt 1 ]; then
+    echo "several grafana.db on this node ($(printf '%s' "$all" | tr '\n' ' ' | sed 's/ $//')): enable the dump for each Grafana container or workload" >&2
+    return 1
+  fi
+  echo "grafana.db not found on the host or in volumes" >&2
   return 1
 }
 
 # How to take a CONSISTENT copy of a live SQLite database. A plain cp will not do: the database
 # is being written and the file may come out torn. sqlite3 is usually absent from the system (it
 # was on the Grafana node), while python3 is almost always there and its sqlite3 module can do
-# an online backup.
+# an online backup. The source is opened read-only (sqlite3 -readonly, a mode=ro URI in python):
+# the dump never writes into the database or makes files next to it. An old sqlite3 without
+# -readonly (3.7 on CentOS 7) is skipped for python3.
 grafana_dumper() {
-  if command -v sqlite3 >/dev/null 2>&1; then echo sqlite3; return 0; fi
+  if command -v sqlite3 >/dev/null 2>&1 && sqlite3 -readonly :memory: 'select 1;' >/dev/null 2>&1; then echo sqlite3; return 0; fi
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import sqlite3' 2>/dev/null; then echo python3; return 0; fi
   return 1
 }
+GRAFANA_PY_BACKUP='import sqlite3,sys,urllib.parse; s=sqlite3.connect("file:"+urllib.parse.quote(sys.argv[1])+"?mode=ro", uri=True); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()'
 
 # ------- databases in Kubernetes pods -------
 # A database in a pod is dumped the same way as one in a docker container; only the way in is
@@ -1486,11 +1690,17 @@ dump_probe() {
     qdrant_run probe "$container"
     return
   fi
+  if [ "$engine" = grafana ]; then
+    # the file is read on the node itself, in a pod too (its volume): no exec, no login
+    grafana_db_path "$container" >/dev/null || return 1
+    grafana_dumper >/dev/null || { echo "neither sqlite3 nor python3 with sqlite3 on the host" >&2; return 1; }
+    return 0
+  fi
   if kube_target_ok "$container"; then
     kube_enter "$container" "$engine" || return 1
     case "$engine" in
-      pg) KEX sh -c 'PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}"; export PGPASSWORD; pg_dumpall -U "${POSTGRES_USER:-postgres}" --schema-only' >/dev/null ;;
-      mysql) KEX sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-${MARIADB_ROOT_PASSWORD:-}}"; export MYSQL_PWD; if command -v mariadb-dump >/dev/null 2>&1; then mariadb-dump -u root --no-data --all-databases; else mysqldump -u root --no-data --all-databases; fi' >/dev/null ;;
+      pg) KEX sh -c "$PG_PW_SH"' exec pg_dumpall -U "${POSTGRES_USER:-postgres}" --schema-only' >/dev/null ;;
+      mysql) KEX sh -c "$(my_dump_sh --no-data)" >/dev/null ;;
       ch) ch_schema KEX >/dev/null ;;
       redis) [ "$(KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; redis-cli ping' 2>&1)" = PONG ] \
                || { echo "redis did not answer PONG (a password it does not have in its environment?)" >&2; return 1; } ;;
@@ -1518,13 +1728,13 @@ dump_probe() {
         [ -n "$pgu" ] || pgu=postgres
         # the first try is quiet: an image without the postgres user (bitnami) is not an error
         docker exec -u postgres "$container" pg_dumpall -U "$pgu" --schema-only >/dev/null 2>&1 \
-          || docker exec "$container" pg_dumpall -U "$pgu" --schema-only >/dev/null
+          || docker exec "$container" sh -c "$PG_PW_SH"' exec pg_dumpall -U "$1" --schema-only' sh "$pgu" >/dev/null
       else sudo -u postgres pg_dumpall --schema-only >/dev/null; fi ;;
     mongo) mongo_run probe "$container" >/dev/null ;;
     mysql)
       # mariadb:11 has no mysqldump name, the generated script already prefers mariadb-dump
       if [ -n "$container" ]; then
-        docker exec "$container" sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-${MARIADB_ROOT_PASSWORD:-}}"; export MYSQL_PWD; if command -v mariadb-dump >/dev/null 2>&1; then mariadb-dump -u root --no-data --all-databases; else mysqldump -u root --no-data --all-databases; fi' >/dev/null
+        docker exec "$container" sh -c "$(my_dump_sh --no-data)" >/dev/null
       else my_host_probe; fi ;;
     ch)
       if [ -n "$container" ]; then ch_schema docker exec "$container" >/dev/null
@@ -1546,9 +1756,6 @@ dump_probe() {
         [ -n "$img" ] || { echo "docker does not know the container $container" >&2; return 1; }
         docker run --rm --entrypoint neo4j-admin "$img" --version >/dev/null
       else command -v neo4j-admin >/dev/null 2>&1 || { echo "no neo4j-admin on the host" >&2; return 1; }; fi ;;
-    grafana)
-      [ -n "$(grafana_db_path)" ] || { echo "grafana.db not found on the host or in volumes" >&2; return 1; }
-      grafana_dumper >/dev/null || { echo "neither sqlite3 nor python3 with sqlite3 on the host" >&2; return 1; } ;;
   esac
 }
 
@@ -1751,7 +1958,7 @@ cmd_dump_setup() {
     k8s.*)
       kube_target_ok "$container" || { echo "invalid Kubernetes workload: $container" >&2; return 2; }
       case "$engine" in
-        pg|mysql|ch|redis|rabbitmq|qdrant) ;;
+        pg|mysql|ch|redis|rabbitmq|qdrant|grafana) ;;
         *) echo "dumps from pods are not supported for $engine" >&2; return 2 ;;
       esac
       kube_ctl >/dev/null || { echo "no access to the Kubernetes cluster from this node" >&2; return 2; }
@@ -1862,7 +2069,8 @@ DUMP_ERROR_TRAP
     printf '    exit 0\n  fi\nfi\n'
     printf 'rm -f "$SKIPF"\n'   # there was enough space - clear the previous skip marker
     # a pod is found anew on every run (its name changes with every restart and rollout)
-    if [ -n "$kt" ] && [ "$engine" != qdrant ]; then
+    # (Grafana in a pod is read from its volume on this node, Qdrant goes through its API)
+    if [ -n "$kt" ] && [ "$engine" != qdrant ] && [ "$engine" != grafana ]; then
       declare -f kube_ctl kube_pod kube_container kube_enter KEX
       printf 'kube_enter "$KT" %q || { echo "kervax-dump: %s - the pod was not found" >&2; exit 1; }\n' "$engine" "$slot"
     fi
@@ -1888,8 +2096,9 @@ DUMP_ERROR_TRAP
            # The root password is expanded INSIDE the container (sh -c) rather than passed in
            # the docker exec arguments - otherwise it would show up in ps on the host. MYSQL_PWD
            # rather than -p: a password in argv is visible even inside the container.
-           # mariadb:11 no longer ships the mysqldump symlink - mariadb-dump first
-           my_sh="'MYSQL_PWD=\"\${MYSQL_ROOT_PASSWORD:-\${MARIADB_ROOT_PASSWORD:-}}\"; export MYSQL_PWD; if command -v mariadb-dump >/dev/null 2>&1; then exec mariadb-dump -u root --all-databases --single-transaction --quick; else exec mysqldump -u root --all-databases --single-transaction --quick; fi'"
+           # mariadb:11 no longer ships the mysqldump symlink - mariadb-dump first.
+           # The user and the password (or its *_FILE) as the image sets them (MY_PW_SH).
+           my_sh="'$(my_dump_sh '--single-transaction --quick')'"
            printf 'if [ -n "$KT" ]; then KEX sh -c %s | $GZ > "$F"\n' "$my_sh"
            printf 'elif [ -n "$CONT" ]; then docker exec "$CONT" sh -c %s | $GZ > "$F"\n' "$my_sh"
            # on the host: the client and the options file the probe got in with (my_host_probe)
@@ -1932,10 +2141,22 @@ DUMP_ERROR_TRAP
            # the standard ONLINE SQLite backup (.backup / Connection.backup): the snapshot is
            # taken under the engine's own lock, so Grafana does not have to be stopped. A plain
            # cp will not do - a live database is being written and the file may come out torn.
-           printf 'DB=%q\n' "$(grafana_db_path)"
-           printf 'if command -v sqlite3 >/dev/null 2>&1; then sqlite3 "$DB" ".backup $F" >/dev/null 2>&1\n'
-           printf 'else python3 -c %s "$DB" "$F" >/dev/null 2>&1; fi\n' \
-                  "'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()'"
+           # The database of THIS target, found anew on every run (a pod's volume can move to a
+           # new PV). Not found - no dump: the run fails with the reason in the journal and
+           # "<ts>\tnodb" in <slot>.error for the panel, never a copy of a database left behind.
+           # The path is the resolved one (grafana_db_ok), the source opened read-only.
+           declare -f grafana_db_ok grafana_db_in grafana_image_ok kube_node_is_me grafana_kube_dirs \
+             grafana_csi_dir grafana_db_path kube_target_ok kube_ctl
+           printf 'GRAFANA_HOST_DBS=(%s)\n' "$(printf '%q ' "${GRAFANA_HOST_DBS[@]}")"
+           printf 'GRAFANA_ROOTS=(%s)\n' "$(printf '%q ' "${GRAFANA_ROOTS[@]}")"
+           printf 'GERR=%q\n' "$DUMPS_D/$slot.error"
+           printf 'if ! DB="$(grafana_db_path %q)"; then\n' "${kt:-$dcont}"
+           printf '%s\n' '  printf "%s\tnodb\n" "$(date +%s)" > "$GERR"' \
+             "  echo \"kervax-dump: $slot NOT taken - the Grafana database of this target was not found\" >&2" \
+             '  rm -rf "$OUT"; exit 1' 'fi' \
+             'case "$(cut -f2 "$GERR" 2>/dev/null)" in nodb) rm -f "$GERR" ;; esac'
+           printf 'if sqlite3 -readonly :memory: %s >/dev/null 2>&1; then sqlite3 -readonly "$DB" ".backup $F" >/dev/null 2>&1\n' "'select 1;'"
+           printf 'else python3 -c %s "$DB" "$F" >/dev/null 2>&1; fi\n' "'$GRAFANA_PY_BACKUP'"
            printf '$GZF "$F" 2>/dev/null; F="$F.gz"\n' ;;
       qdrant) printf 'F="$OUT/qdrant-$TS.snapshot.gz"\n'
               declare -f qdrant_run kube_target_ok kube_ctl
@@ -2179,11 +2400,12 @@ cmd_get_config() {
       skip_ts="$(cut -d'|' -f1 "$DUMPS_D/$slot.skip")"; [ -z "$skip_ts" ] && skip_ts=0
       skip_free="$(cut -d'|' -f2 "$DUMPS_D/$slot.skip")"; [ -z "$skip_free" ] && skip_free=0
     fi
-    # "<ts>", or "<ts>\t<why>" from the memory guard of the dump script
+    # "<ts>", or "<ts>\t<why>" from the memory guard of the dump script (memory, frozen) or from a
+    # Grafana dump that did not find the database of its target (nodb, 0.61)
     error_ts="$(head -c 64 "$DUMPS_D/$slot.error" 2>/dev/null | head -1 || true)"
     error_why="${error_ts#*$'\t'}"; error_ts="${error_ts%%$'\t'*}"
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
-    case "$error_why" in memory|frozen) ;; *) error_why="" ;; esac
+    case "$error_why" in memory|frozen|nodb) ;; *) error_why="" ;; esac
     dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$dn,\"size_bytes\":$dsz,\"last_ts\":$dts,\"keep\":${dkeep:-2},\"min_free_pct\":${dminfree:-10},\"dir\":\"$(json_escape "$ddir")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts,\"error_why\":\"$error_why\"}"
   done
   # helper_version tells the panel that the helper on the node is outdated (it needs reinstalling)
@@ -3041,7 +3263,8 @@ CB_NAME_RE='backup|dump|bkp|snapshot|restic|borg|rsync|rclone|duplicity|kopia|pg
 # ...or by what its script actually runs, whatever the script is called
 # "restic ... backup" only as the SUBCOMMAND: a prune script mentions .../backup in its repository path
 CB_FILE_TOOL_RE='restic[[:space:]]+([^|;&]*[[:space:]])?backup([[:space:]]|$)|borg[[:space:]]+([^|;&]*[[:space:]])?create([[:space:]]|$)|borgmatic|rsync[[:space:]]|rclone[[:space:]]+([^|;&]*[[:space:]])?(copy|sync)([[:space:]]|$)|duplicity[[:space:]]|kopia[[:space:]]+([^|;&]*[[:space:]])?snapshot'
-CB_TOOL_RE='pg_dump|pg_basebackup|pgbackrest|barman|wal-g|mysqldump|mariadb-dump|mariabackup|xtrabackup|mongodump|neo4j-admin|clickhouse-backup|etcdctl.*snapshot|redis-cli.*(--rdb|bgsave)|gitlab-backup[[:space:]]+create|gitlab:backup:create|'"$CB_FILE_TOOL_RE"
+CB_VAULT_RE='vault[[:space:]]+operator[[:space:]]+raft[[:space:]]+snapshot[[:space:]]+save|/v1/sys/storage/raft/snapshot'
+CB_TOOL_RE='pg_dump|pg_basebackup|pgbackrest|barman|wal-g|mysqldump|mariadb-dump|mariabackup|xtrabackup|mongodump|neo4j-admin|clickhouse-backup|etcdctl.*snapshot|redis-cli.*(--rdb|bgsave)|gitlab-backup[[:space:]]+create|gitlab:backup:create|'"$CB_VAULT_RE|$CB_FILE_TOOL_RE"
 # Repository upkeep (prune, forget, rotation, checks) is not a backup: nothing is saved, and on a
 # backup server the panel already watches rotation itself. Skipped unless the same job also backs up.
 CB_MAINT_RE='prune|forget|cleanup|clean-up|rotate|rotation|purge|verify|check'
@@ -3070,8 +3293,12 @@ cb_boot_ts() { awk '/^btime/{print $2; exit}' /proc/stat; }
 # JSON array of engines. $1 - names, command lines, unit descriptions, metric names and labels:
 # any mention counts. $2 - a script body: only a real invocation of a dump tool counts, because
 # a file-backup script easily MENTIONS mysql in its excludes without dumping anything.
+# $3 - only the names of the timer, the unit and the script file (HashiCorp Vault, see below).
 cb_engines() {
-  local s="${1,,}" b="${2,,}" out="" p rest re eng bre
+  # $3 is optional (the metrics jobs have no unit or script): read with a default, the probe and
+  # the tests run the helper's functions under set -u
+  local s="${1,,}" b="${2,,}" n="${3:-}" out="" p rest re eng bre
+  n="${n,,}"
   local -a rules=(
     'pg_dump|pg_basebackup|pgbackrest|barman|wal-g|postgres|psql|pg_backup|pgbackup|pgdump=PostgreSQL=pg_dump|pg_basebackup|pgbackrest|wal-g '
     'mysqldump|mariadb-dump|mariabackup|xtrabackup|mysql|mariadb=MySQL/MariaDB=mysqldump|mariadb-dump|mariabackup|xtrabackup'
@@ -3090,11 +3317,23 @@ cb_engines() {
       out="${out:+$out,}\"$eng\""
     fi
   done
+  # HashiCorp Vault: by a raft snapshot in the command or the script, or by "vault" as a word in the
+  # name of the timer, the unit or the script file - never in the arguments: "restic backup /etc
+  # /opt/vault" is a file backup, and the word turned it into a Vault dump that lost "files".
+  # A file tool in the job keeps the name alone from counting. Vaultwarden is another thing.
+  if [[ "$s"$'\n'"$b" =~ $CB_VAULT_RE ]] \
+     || { [[ "$n" =~ (^|[^a-z0-9])vault([^a-z0-9]|$) ]] && ! cb_is_files "$s" && ! grep -qiE "$CB_FILE_TOOL_RE" <<<"$b"; }; then
+    out="${out:+$out,}\"HashiCorp Vault\""
+  fi
   printf '[%s]' "$out"
 }
 
 # File-level backup tools: such a job backs up the node itself, not just a database.
 cb_is_files() { [[ "${1,,}" =~ restic|borg|rsync|rclone|duplicity|kopia|bacula|bareos|urbackup ]]; }
+# a job is a file backup when it dumps no database (engines "[]") and runs a file tool
+cb_files() {  # $1 names and commands, $2 script body, $3 its engines (JSON)
+  [ "$3" = "[]" ] && { cb_is_files "$1" || grep -qiE "$CB_FILE_TOOL_RE" <<<"$2"; }
+}
 
 # upkeep only: the name says prune/rotate/check and nothing in it actually backs up
 cb_maintenance_only() {  # $1 names and command, $2 script body
@@ -3113,13 +3352,15 @@ cb_own_copy_only() {  # $1 names, command and unit description; $2 timer, unit a
 
 # JSON array of running containers a job refers to. Explicit references first (docker exec
 # NAME, CONTAINER=NAME, ="NAME"); a bare word only for names long enough not to be an
-# ordinary word in a script ("db", "app" are everywhere).
+# ordinary word in a script ("db", "app" are everywhere). A script whose container name is put
+# together at run time (docker exec "$DB", DB=${COMPOSE_PROJECT_NAME}-db-1) can say it outright:
+# "# kervax-backup-of: app-db-1 app-redis-1" (names separated by spaces or commas).
 cb_containers() {
   local text="$1" out="" n q
   for n in "${CB_CONTAINERS[@]}"; do
     [ -n "$n" ] || continue
     q="$(printf '%s' "$n" | sed 's/[][\.*^$/]/\\&/g')"
-    if grep -qE "(docker|podman)[^;|&]*(exec|cp)[^;|&]*[[:space:]]$q([[:space:]:]|$)|CONTAINER[A-Z_]*=[\"']?(\\\$\{[A-Za-z0-9_]+:-)?$q([\"'}[:space:]]|$)|=\"$q\"" <<<"$text" \
+    if grep -qE "(docker|podman)[^;|&]*(exec|cp)[^;|&]*[[:space:]]$q([[:space:]:]|$)|CONTAINER[A-Z_]*=[\"']?(\\\$\{[A-Za-z0-9_]+:-)?$q([\"'}[:space:]]|$)|=\"$q\"|kervax-backup-of:([^#]*[[:space:],])?$q([[:space:],]|$)" <<<"$text" \
        || { [ "${#n}" -ge 5 ] && grep -qE "(^|[^A-Za-z0-9_.-])$q([^A-Za-z0-9_.-]|$)" <<<"$text"; }; then
       out="${out:+$out,}\"$(json_escape "$n")\""
     fi
@@ -3142,7 +3383,9 @@ cb_newest() {
     | sort -rn | head -1 | awk '{printf "%d %d", $1, $2}'
 }
 
-# the first absolute path in a command that is a regular file - the job's script
+# the first absolute path in a command that is a regular file - the job's script. $2 - the
+# directory the command starts in (cron: "cd /app/x && ops/backup.sh"): a relative path with a
+# slash in it is taken from there
 cb_script_of() {
   local -a toks; local tok
   read -ra toks <<<"$1"
@@ -3151,8 +3394,39 @@ cb_script_of() {
     case "$tok" in
       */sh|*/bash|*/env|*/flock|*/nice|*/ionice|*/timeout|*/chronic|*/run-one) continue ;;
       /*) [ -f "$tok" ] && { printf '%s' "$tok"; return; } ;;
+      */*) [ -n "${2:-}" ] && [[ "$tok" != *..* ]] && [ -f "$2/${tok#./}" ] && { printf '%s' "$2/${tok#./}"; return; } ;;
     esac
   done
+}
+
+# the directory a cron command starts in: "cd /app/x && ..." or "cd /app/x; ..."
+CB_PATH_CH='/[A-Za-z0-9._/@+-]+'
+cb_cmd_cwd() {
+  local re="^[[:space:]]*cd[[:space:]]+[\"']?($CB_PATH_CH)[\"']?[[:space:]]*(&&|;)"
+  [[ "$1" =~ $re ]] && printf '%s' "${BASH_REMATCH[1]%/}"
+}
+
+# JSON array of the directories a job runs in or points docker compose at: $1 its working directory
+# (systemd WorkingDirectory, a cron "cd"), $2 the command and the script body ("cd /app/x",
+# --project-directory, -f/--file of docker compose and COMPOSE_FILE with a compose file). Only paths, existing
+# directories, at most 6. The panel ties a job that names no container to the compose project
+# living in one of them (custom_backups.db_cover), when that project has the only such database.
+cb_workdirs() {
+  local q="[\"']?" out="" d
+  while IFS= read -r d; do
+    d="${d%/}"
+    [ -n "$d" ] && [ -d "$d" ] && out="${out:+$out,}\"$(json_escape "$d")\""
+  done < <({
+      [ -n "$1" ] && printf '%s\n' "$1"
+      grep -oE "(^|[;&|({[:space:]])cd[[:space:]]+$q$CB_PATH_CH" <<<"$2" | grep -oE "$CB_PATH_CH\$"
+      grep -oE -- "--project-directory[=[:space:]]+$q$CB_PATH_CH" <<<"$2" | grep -oE "$CB_PATH_CH\$"
+      # a compose file only where docker compose takes it: not "rm -f x.yml" or "kubectl apply -f"
+      { grep -oE -- "COMPOSE_FILE=$q$CB_PATH_CH\.ya?ml" <<<"$2"
+        grep -oE "(docker[[:space:]]+compose|docker-compose)[^;&|]*" <<<"$2" \
+          | grep -oE -- "(^|[[:space:]])(-f|--file)[=[:space:]]*$q$CB_PATH_CH\.ya?ml"
+      } | grep -oE "$CB_PATH_CH\.ya?ml\$" | while IFS= read -r d; do dirname "$d"; done
+    } | grep -vE '^/+$' | awk '!seen[$0]++' | head -6)
+  printf '[%s]' "$out"
 }
 
 # a script body for classification only: text files, the first 64 KB
@@ -3530,9 +3804,10 @@ cmd_custom_scan() {
   }
 
   # $1 id, $2 kind, $3 name, $4 description, $5 schedule, $6 names and commands, $7 script body,
-  # $8 the job's own status fields
+  # $8 the job's own status fields, $9 the directory it runs in, $10 the names of its timer, unit
+  # and script file (cb_engines: HashiCorp Vault by name only from these)
   cb_emit() {
-    local id="$1" kind="$2" name="$3" desc="$4" sched="$5" strong="$6" body="$7" status="$8" m engines files=false
+    local id="$1" kind="$2" name="$3" desc="$4" sched="$5" strong="$6" body="$7" status="$8" cwd="${9:-}" own="${10:-}" m engines files=false
     m="$(cb_linked_metrics "$strong"$'\n'"$body")"
     if [ -n "$m" ]; then
       mj_used[$m]=1
@@ -3540,28 +3815,28 @@ cmd_custom_scan() {
       status="$status,${mj_json[$m]}"
       strong="$strong ${mj_names[$m]} ${mj_lab[$m]}"
     fi
-    engines="$(cb_engines "$strong" "$body")"
-    if [ "$engines" = "[]" ] && { cb_is_files "$strong" || grep -qiE "$CB_FILE_TOOL_RE" <<<"$body"; }; then
-      files=true
-    fi
-    jobs+=("{\"id\":\"$(json_escape "$id")\",\"kind\":\"$kind\",\"name\":\"$(json_escape "$(cb_clean "$name")")\",\"desc\":\"$(json_escape "$(cb_clean "$desc")")\",\"schedule\":\"$(json_escape "$(cb_clean "$sched")")\",\"engines\":$engines,\"files\":$files,\"containers\":$(cb_containers "$strong"$'\n'"$body"),$status}")
+    engines="$(cb_engines "$strong" "$body" "$own")"
+    cb_files "$strong" "$body" "$engines" && files=true
+    jobs+=("{\"id\":\"$(json_escape "$id")\",\"kind\":\"$kind\",\"name\":\"$(json_escape "$(cb_clean "$name")")\",\"desc\":\"$(json_escape "$(cb_clean "$desc")")\",\"schedule\":\"$(json_escape "$(cb_clean "$sched")")\",\"engines\":$engines,\"files\":$files,\"containers\":$(cb_containers "$strong"$'\n'"$body"),\"workdirs\":$(cb_workdirs "$cwd" "$strong"$'\n'"$body"),$status}")
   }
 
   # 2. systemd timers
-  local t svc props k v result estatus exit_ts active execs script body desc cal next last_mono last_ts err ok ok_ts
+  local t svc props k v result estatus exit_ts active execs script body desc cal next last_mono last_ts err ok ok_ts wdir
   while IFS= read -r t; do
     [ -n "$t" ] || continue
     [[ "${t,,}" =~ $CB_SKIP_RE ]] && continue
     svc="$(sd_prop "$t" Unit)"; [ -n "$svc" ] || continue
-    props="$(systemctl show "$svc" --timestamp=unix -p Result -p ExecMainStatus -p ExecMainExitTimestamp -p ActiveState -p ExecStart -p Description 2>/dev/null)"
+    props="$(systemctl show "$svc" --timestamp=unix -p Result -p ExecMainStatus -p ExecMainExitTimestamp -p ActiveState -p ExecStart -p Description -p WorkingDirectory 2>/dev/null)"
     err=$?
     # systemd older than 247 has no --timestamp=unix: monotonic time plus boot time instead
-    [ "$err" -eq 0 ] || props="$(systemctl show "$svc" -p Result -p ExecMainStatus -p ExecMainExitTimestampMonotonic -p ActiveState -p ExecStart -p Description 2>/dev/null)"
-    result=""; estatus=""; exit_ts=0; active=""; execs=""; desc=""
+    [ "$err" -eq 0 ] || props="$(systemctl show "$svc" -p Result -p ExecMainStatus -p ExecMainExitTimestampMonotonic -p ActiveState -p ExecStart -p Description -p WorkingDirectory 2>/dev/null)"
+    result=""; estatus=""; exit_ts=0; active=""; execs=""; desc=""; wdir=""
     while IFS='=' read -r k v; do
       case "$k" in
         Result) result="$v" ;; ExecMainStatus) estatus="$v" ;; ActiveState) active="$v" ;;
         ExecStart) execs="$v" ;; Description) desc="$v" ;;
+        # "-/x" - the directory may be missing; "~" - the user's home, nothing to tie to
+        WorkingDirectory) v="${v#[-!]}"; [[ "$v" == /* ]] && wdir="$v" ;;
         ExecMainExitTimestamp) [[ "$v" =~ ^@([0-9]+)$ ]] && exit_ts="${BASH_REMATCH[1]}" ;;
         ExecMainExitTimestampMonotonic) [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ] && exit_ts=$(( $(cb_boot_ts) + v / 1000000 )) ;;
       esac
@@ -3583,7 +3858,8 @@ cmd_custom_scan() {
       if [ "$result" = success ] && [ "${estatus:-0}" = 0 ]; then ok=1; ok_ts=$exit_ts; else ok=0; fi
     fi
     cb_emit "systemd:$t" systemd "${t%.timer}" "$desc" "$cal" "$t $svc $script $desc" "$body" \
-      "\"unit\":\"$(json_escape "$svc")\",\"script\":\"$(json_escape "$script")\",\"ok\":$ok,\"ok_ts\":$ok_ts,\"run_ts\":$exit_ts,\"result\":\"$(json_escape "$result")\",\"running\":$([ "$active" = activating ] && echo true || echo false),\"next_ts\":${next:-0},\"prev_ts\":$last_ts,\"enabled\":$(systemctl is-enabled "$t" >/dev/null 2>&1 && echo true || echo false)"
+      "\"unit\":\"$(json_escape "$svc")\",\"script\":\"$(json_escape "$script")\",\"ok\":$ok,\"ok_ts\":$ok_ts,\"run_ts\":$exit_ts,\"result\":\"$(json_escape "$result")\",\"running\":$([ "$active" = activating ] && echo true || echo false),\"next_ts\":${next:-0},\"prev_ts\":$last_ts,\"enabled\":$(systemctl is-enabled "$t" >/dev/null 2>&1 && echo true || echo false)" \
+      "$wdir" "$t $svc ${script##*/}"
   done < <(systemctl list-unit-files --type=timer --no-legend 2>/dev/null | awk '{print $1}')
 
   # 3. cron: user crontabs, system crontabs, cron.{hourly,daily,weekly,monthly}
@@ -3595,7 +3871,7 @@ cmd_custom_scan() {
   while IFS=$'\t' read -r src user sched cmd; do
     [ -n "$cmd" ] || continue
     [[ "${cmd,,}" =~ $CB_SKIP_RE ]] && continue
-    script="$(cb_script_of "$cmd")"
+    script="$(cb_script_of "$cmd" "$(cb_cmd_cwd "$cmd")")"
     body="$(cb_body "$script")"
     if ! [[ "${cmd,,}" =~ $CB_NAME_RE ]] && ! grep -qiE "$CB_TOOL_RE" <<<"$cmd"$'\n'"$body" \
        && ! cb_writes_metrics "$cmd"$'\n'"$body"; then continue; fi
@@ -3634,7 +3910,7 @@ cmd_custom_scan() {
   local row home pvars st run_ts run_src ok ok_ts size evidence fail dur statef running rcache learned hit rts rdir rnd sok sat ssz
   for row in "${cron_rows[@]}"; do
     IFS=$'\t' read -r src user sched id cmd <<<"$row"
-    script="$(cb_script_of "$cmd")"
+    script="$(cb_script_of "$cmd" "$(cb_cmd_cwd "$cmd")")"
     body="$(cb_body "$script")"
     if [ -n "$script" ]; then
       name="$(basename "$script")"
@@ -3701,7 +3977,8 @@ cmd_custom_scan() {
     fi
 
     cb_emit "$id" cron "$name" "" "$sched" "$name $cmd" "$body" \
-      "\"user\":\"$(json_escape "$user")\",\"source\":\"$(json_escape "$src")\",\"script\":\"$(json_escape "$script")\",\"ok\":$ok,\"ok_ts\":${ok_ts:-0},\"size_bytes\":${size:-0},\"dir\":\"$(json_escape "$d")\",\"log\":\"$(json_escape "$logf")\",\"run_ts\":${run_ts:-0},\"run_src\":\"$run_src\",\"state\":\"$(json_escape "$statef")\",\"evidence\":\"$evidence\",\"fail\":\"$fail\",\"duration_sec\":${dur:-0},\"running\":$running"
+      "\"user\":\"$(json_escape "$user")\",\"source\":\"$(json_escape "$src")\",\"script\":\"$(json_escape "$script")\",\"ok\":$ok,\"ok_ts\":${ok_ts:-0},\"size_bytes\":${size:-0},\"dir\":\"$(json_escape "$d")\",\"log\":\"$(json_escape "$logf")\",\"run_ts\":${run_ts:-0},\"run_src\":\"$run_src\",\"state\":\"$(json_escape "$statef")\",\"evidence\":\"$evidence\",\"fail\":\"$fail\",\"duration_sec\":${dur:-0},\"running\":$running" \
+      "$(cb_cmd_cwd "$cmd")" "${script##*/}"
   done
 
   # the starts and learned repositories survive to the next scan; the journal position moves on

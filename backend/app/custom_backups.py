@@ -446,18 +446,98 @@ def label(v: CustomBackupOut) -> str:
     return f"{v.name} ({where}{f' {v.schedule}' if v.schedule else ''})"
 
 
-def db_cover(server, now: datetime, engine: str, instance: str, instances: int):
+# Каталоги, по которым задание к compose-проекту не привязываем: в них живет что угодно, и скрипт
+# из /root/bin оказался бы "внутри" проекта, развернутого прямо в /root
+_GENERIC_DIRS = {"/", "/root", "/home", "/opt", "/srv", "/app", "/apps", "/data", "/var", "/var/lib",
+                 "/var/www", "/usr", "/usr/local", "/etc", "/tmp", "/mnt", "/media", "/docker"}
+_HOME_RE = re.compile(r"^/home/[^/]+$")
+
+
+def _norm_dir(path) -> str:
+    p = str(path or "").strip()
+    return p.rstrip("/") or ("/" if p.startswith("/") else "")
+
+
+def _compose_dirs(server) -> dict[str, str]:
+    """Контейнер -> каталог его compose-проекта (метка com.docker.compose.project.working_dir)."""
+    out: dict[str, str] = {}
+    for c in (((getattr(server, "last_report", None) or {}).get("docker") or {}).get("containers") or []):
+        comp = c.get("compose") if isinstance(c, dict) else None
+        d = _norm_dir((comp or {}).get("dir") if isinstance(comp, dict) else "")
+        if d.startswith("/") and c.get("name"):
+            out[str(c["name"])] = d
+    return out
+
+
+def _under(path: str, base: str) -> bool:
+    return path == base or path.startswith(base + "/")
+
+
+def _job_projects(job: dict, projects) -> set[str]:
+    """Каталоги compose-проектов, на которые указывают пути задания: его скрипт, рабочий каталог,
+    cd и compose -f (helper backup-setup 0.61, поле workdirs). Каждый путь относим к самому
+    глубокому каталогу проекта: у вложенных /srv/app и /srv/app/crm скрипт из /srv/app/crm/ops -
+    это crm, а не app. Пути вне проектов не считаются."""
+    paths = [str(job.get("script") or "")]
+    paths += [w for w in (job.get("workdirs") or []) if isinstance(w, str)]
+    hit: set[str] = set()
+    for raw in paths:
+        p = _norm_dir(raw)
+        if not p.startswith("/"):
+            continue
+        best = max((d for d in projects if _under(p, d)), key=len, default="")
+        if best:
+            hit.add(best)
+    return hit
+
+
+def db_cover(server, now: datetime, engine: str, instance: str, instances: int,
+             peers: list[str] | tuple[str, ...] = ()):
     """Задание, которое бэкапит этот экземпляр СУБД, или None.
 
     Экземпляр — имя контейнера (пусто — нативная установка или под). Засчитываем, если
-    задание явно ссылается на этот контейнер; без ссылок — только когда такой базы на
-    ноде ровно одна. Иначе дамп одной postgres закрывал бы находку по второй — ровно та
-    ошибка, из-за которой раньше молча пропадали из аудита непокрытые базы."""
+    задание явно ссылается на этот контейнер (по имени или меткой "# kervax-backup-of:");
+    без ссылок — когда такой базы на ноде ровно одна. Иначе дамп одной postgres закрывал бы
+    находку по второй — ровно та ошибка, из-за которой раньше молча пропадали из аудита
+    непокрытые базы.
+
+    Задание без ссылок, а баз несколько: имя контейнера скрипт часто собирает на ходу
+    (docker exec "$DB", DB=${COMPOSE_PROJECT_NAME}-db-1). Тогда привязываем по compose-проекту,
+    и только однозначно: все пути задания, что попадают в проекты этого движка (каждый - в самый
+    глубокий), указывают ровно на один проект, в нем эта база одна среди peers — всех экземпляров
+    движка на ноде, — и его каталог не общий вроде /root, /opt. Задание, которое указывает на
+    compose-проект этого движка, нативную установку (экземпляр "") не закрывает. Ложное
+    «закрыто» хуже лишней находки."""
+    dirs = _compose_dirs(server)
+    projects: dict[str, list[str]] = {}
+    for p in dict.fromkeys([*peers, instance]):
+        if p and dirs.get(p):
+            projects.setdefault(dirs[p], []).append(p)
+
+    def own_dir(d: str) -> bool:  # каталог проекта, а не общий вроде /root, /opt, /home/<user>
+        return d not in _GENERIC_DIRS and not _HOME_RE.match(d)
+
+    mine = dirs.get(instance, "") if instance else ""
+    tied = bool(mine and instances > 1 and own_dir(mine) and projects.get(mine) == [instance])
+    # для нативной базы проекты в общих каталогах не в счет: compose-проект прямо в /root не
+    # мешает /root/pg-backup.sh закрывать нативную postgres, как было до привязки по каталогам
+    own_projects = {d: v for d, v in projects.items() if own_dir(d)}
+    raw = {str(j.get("id"))[:120]: j for j in jobs_of(server)}  # id вида как в views()
     for v in views(server, now):
         if v.status == "ignored" or engine not in v.engines:
             continue
         if instance and instance in v.containers:
             return v
-        if not v.containers and (not instance or instances == 1):
+        if v.containers:
+            continue
+        job = raw.get(v.id) or {}
+        if not instance:
+            if not _job_projects(job, own_projects):  # указывает на compose-проект - не нативная база
+                return v
+            continue
+        hit = _job_projects(job, projects)
+        if instances == 1:
+            return v
+        if tied and hit == {mine}:
             return v
     return None

@@ -400,3 +400,162 @@ async def test_report_extras_and_ignore_api(client: httpx.AsyncClient, auth_head
                           json={"id": "systemd:n8n-sqlite-backup.timer", "ignored": False})
     names = {j["name"]: j for j in r.json()["custom_backups"]}
     assert names["n8n-sqlite-backup"]["status"] == "failed"
+
+
+def test_job_without_container_name_is_tied_by_compose_project():
+    """Скрипт собирает имя контейнера на ходу (docker exec "$DB", DB=${COMPOSE_PROJECT_NAME}-db-1),
+    а postgres на ноде три. helper 0.61 сообщает, где задание живет (скрипт, WorkingDirectory, cd,
+    compose -f), агент - каталог compose-проекта каждого контейнера. Привязка - только когда в
+    проекте одна такая база и каталог не общий вроде /root."""
+    from app.api.servers import _backup_coverage
+
+    def pg(name, d=None):
+        c = {"name": name, "image": "postgres:17", "state": "running"}
+        if d:
+            c["compose"] = {"project": name.split("-")[0], "service": "db", "dir": d}
+        return c
+
+    base = [pg("app-db-1", "/srv/app"), pg("crm-db-1", "/srv/crm/"), pg("lone-pg")]
+    job = {"id": "systemd:app-backup.timer", "kind": "systemd", "name": "app-backup",
+           "schedule": "*-*-* 03:17:00", "engines": ["PostgreSQL"], "files": False, "containers": [],
+           "unit": "app-backup.service", "script": "/srv/app/ops/backup.sh", "workdirs": ["/srv/app"],
+           "ok": 1, "ok_ts": T - 3600, "run_ts": T - 3600, "result": "success", "running": False,
+           "next_ts": T + 20 * 3600, "prev_ts": T - 3600, "enabled": True}
+
+    def kinds(jobs, containers=base):
+        s = _server(jobs, report={"docker": {"present": True, "access": True, "containers": containers},
+                                  "db_engines": ["PostgreSQL"]})
+        return {a.instance: a.kind for a in _backup_coverage(s) if a.subject == "PostgreSQL"}
+
+    assert kinds([job]) == {"app-db-1": "db_ok", "crm-db-1": "db", "lone-pg": "db"}
+    # старый helper: ни workdirs, ни скрипта в проекте - как раньше, ничего не закрыто
+    old = job | {"script": "/usr/local/bin/pg-backup.sh"}
+    old.pop("workdirs")
+    assert set(kinds([old]).values()) == {"db"}
+    # cron "cd /srv/crm/ops && ./backup.sh": только рабочий каталог
+    cron = {"id": "cron:1a2b3c4d5e6f", "kind": "cron", "name": "backup.sh", "schedule": "17 3 * * *",
+            "engines": ["PostgreSQL"], "files": False, "containers": [], "script": "",
+            "workdirs": ["/srv/crm/ops"], "ok": 1, "ok_ts": T - 3600}
+    assert kinds([cron])["crm-db-1"] == "db_ok" and kinds([cron])["app-db-1"] == "db"
+    # каталог-префикс по границе сегмента: /srv/app-old - не /srv/app
+    assert set(kinds([job | {"script": "/srv/app-old/backup.sh", "workdirs": ["/srv/app-old"]}]).values()) == {"db"}
+    # вторая postgres в том же проекте: какую из них бэкапит скрипт, не сказать
+    two = base + [pg("app-replica-1", "/srv/app")]
+    assert kinds([job], two)["app-db-1"] == "db" and kinds([job], two)["app-replica-1"] == "db"
+    # проект прямо в /root: скрипт из /root/bin "внутри" него ничего не доказывает
+    rooted = [pg("app-db-1", "/root"), pg("crm-db-1", "/srv/crm")]
+    assert kinds([job | {"script": "/root/bin/backup.sh", "workdirs": ["/root"]}], rooted)["app-db-1"] == "db"
+    # задание явно называет другой контейнер - по каталогу его не перепривязываем
+    named = job | {"containers": ["lone-pg"]}
+    assert kinds([named]) == {"app-db-1": "db", "crm-db-1": "db", "lone-pg": "db_ok"}
+    # дамп другого движка из того же каталога базу postgres не закрывает
+    assert set(kinds([job | {"engines": ["MySQL/MariaDB"]}]).values()) == {"db"}
+    # «не отслеживать» - и привязка не закрывает
+    s = _server([job], report={"docker": {"present": True, "access": True, "containers": base},
+                               "db_engines": ["PostgreSQL"]})
+    s.custom_backup_ignored = ["systemd:app-backup.timer"]
+    assert {a.instance: a.kind for a in _backup_coverage(s) if a.subject == "PostgreSQL"}["app-db-1"] == "db"
+
+
+def test_own_vault_snapshot_closes_vault():
+    """свой таймер vault operator raft snapshot (helper 0.61 узнает в нем HashiCorp Vault)"""
+    from app.api.servers import _backup_coverage
+
+    vault = {"id": "systemd:vault-snapshot.timer", "kind": "systemd", "name": "vault-snapshot",
+             "schedule": "*-*-* 02:00:00", "engines": ["HashiCorp Vault"], "files": False,
+             "containers": ["vault"], "ok": 1, "ok_ts": T - 3600, "run_ts": T - 3600, "result": "success",
+             "next_ts": T + 20 * 3600, "prev_ts": T - 3600, "enabled": True}
+    s = _server([vault], report={"docker": {"present": True, "access": True, "containers": [
+        {"name": "vault", "image": "hashicorp/vault:1.18", "state": "running"}]}, "db_engines": []})
+    audit = {a.subject: a for a in _backup_coverage(s)}
+    assert audit["HashiCorp Vault"].kind == "db_ok" and "vault-snapshot" in audit["HashiCorp Vault"].detail
+
+
+def test_compose_binding_is_unambiguous():
+    """Привязка по каталогу: каждый путь задания - к самому глубокому проекту среди баз движка,
+    закрывает только когда все такие пути ведут в один проект. Задание, указывающее на
+    compose-проект postgres, нативную postgres не закрывает. Ложное "закрыто" хуже находки."""
+    from app.api.servers import _backup_coverage
+
+    def pg(name, d):
+        return {"name": name, "image": "postgres:17", "state": "running",
+                "compose": {"project": name.split("-")[0], "service": "db", "dir": d}}
+
+    def job(**kw):
+        return {"id": "systemd:pg-backup.timer", "kind": "systemd", "name": "pg-backup",
+                "schedule": "*-*-* 03:17:00", "engines": ["PostgreSQL"], "files": False, "containers": [],
+                "unit": "pg-backup.service", "script": "", "workdirs": [], "ok": 1, "ok_ts": T - 3600,
+                "run_ts": T - 3600, "result": "success", "running": False, "next_ts": T + 20 * 3600,
+                "prev_ts": T - 3600, "enabled": True, **kw}
+
+    def server(jobs, containers):
+        return _server(jobs, report={"docker": {"present": True, "access": True, "containers": containers},
+                                     "db_engines": ["PostgreSQL"]})
+
+    def kinds(jobs, containers):
+        return {a.instance: a.kind for a in _backup_coverage(server(jobs, containers)) if a.subject == "PostgreSQL"}
+
+    # 1. вложенные проекты: /srv/app/crm внутри /srv/app - каждый путь к самому глубокому
+    nested = [pg("app-db-1", "/srv/app"), pg("crm-db-1", "/srv/app/crm")]
+    crm_job = job(script="/srv/app/crm/ops/backup.sh", workdirs=["/srv/app/crm"])
+    assert kinds([crm_job], nested) == {"app-db-1": "db", "crm-db-1": "db_ok"}
+    app_job = job(script="/srv/app/ops/backup.sh", workdirs=["/srv/app"])
+    assert kinds([app_job], nested) == {"app-db-1": "db_ok", "crm-db-1": "db"}
+    # 2. скрипт из app, а cd в crm: два проекта - не привязываем ни к одному
+    both = job(script="/srv/app/ops/backup.sh", workdirs=["/srv/app/crm"])
+    assert set(kinds([both], nested).values()) == {"db"}
+    flat = [pg("app-db-1", "/srv/app"), pg("crm-db-1", "/srv/crm")]
+    assert set(kinds([job(script="/srv/app/ops/backup.sh", workdirs=["/srv/app", "/srv/crm"])], flat).values()) == {"db"}
+    # путь вне проектов привязку не ломает и не создает
+    assert kinds([job(script="/usr/local/bin/pg-backup.sh", workdirs=["/srv/crm"])], flat) == {
+        "app-db-1": "db", "crm-db-1": "db_ok"}
+    assert set(kinds([job(script="/usr/local/bin/pg-backup.sh", workdirs=["/var/backups"])], flat).values()) == {"db"}
+    # ссылка по имени контейнера (и метка kervax-backup-of) работает, как раньше
+    named = job(script="/srv/app/ops/backup.sh", workdirs=["/srv/crm"], containers=["crm-db-1"])
+    assert kinds([named], flat) == {"app-db-1": "db", "crm-db-1": "db_ok"}
+
+    # 3. нативная postgres рядом с compose-проектами
+    peers = ["app-db-1", "crm-db-1", ""]
+    s = server([app_job], flat)
+    assert custom_backups.db_cover(s, NOW, "PostgreSQL", "", 3, peers) is None
+    assert custom_backups.db_cover(s, NOW, "PostgreSQL", "app-db-1", 3, peers) is not None
+    assert custom_backups.db_cover(server([both], nested), NOW, "PostgreSQL", "", 3,
+                                   ["app-db-1", "crm-db-1", ""]) is None
+    # задание без путей в проекты закрывает нативную, как раньше
+    host = server([job(script="/usr/local/bin/pg-backup.sh", workdirs=["/var/backups"])], flat)
+    assert custom_backups.db_cover(host, NOW, "PostgreSQL", "", 3, peers) is not None
+    assert custom_backups.db_cover(host, NOW, "PostgreSQL", "app-db-1", 3, peers) is None
+
+
+def test_file_backup_of_a_vault_directory_does_not_close_vault():
+    """restic backup /etc /opt/vault - файловый бэкап (helper 0.61 не делает из слова vault в
+    аргументах дамп Vault): files остается, находка по Vault не закрывается"""
+    from app.api.servers import _backup_coverage
+
+    files_job = {"id": "cron:0a1b2c3d4e5f", "kind": "cron", "name": "backup.sh", "schedule": "17 3 * * *",
+                 "engines": [], "files": True, "containers": [], "script": "", "workdirs": [],
+                 "ok": 1, "ok_ts": T - 3600}
+    s = _server([files_job], report={"docker": {"present": True, "access": True, "containers": [
+        {"name": "vault", "image": "hashicorp/vault:1.18", "state": "running"}]}, "db_engines": []})
+    audit = {a.subject: a for a in _backup_coverage(s)}
+    assert audit["HashiCorp Vault"].kind != "db_ok", audit["HashiCorp Vault"]
+
+
+def test_project_in_a_shared_directory_does_not_hide_the_native_database():
+    """compose-проект postgres прямо в /root и нативная postgres: /root/pg-backup.sh закрывает
+    нативную, как до привязки по каталогам; сам контейнер из /root по каталогу не закрывается"""
+    job = {"id": "cron:5e6f7a8b9c0d", "kind": "cron", "name": "pg-backup.sh", "schedule": "17 3 * * *",
+           "engines": ["PostgreSQL"], "files": False, "containers": [], "script": "/root/pg-backup.sh",
+           "workdirs": ["/root"], "ok": 1, "ok_ts": T - 3600}
+    s = _server([job], report={"docker": {"present": True, "access": True, "containers": [
+        {"name": "root-db-1", "image": "postgres:17", "state": "running",
+         "compose": {"project": "root", "service": "db", "dir": "/root"}}]}, "db_engines": ["PostgreSQL"]})
+    peers = ["root-db-1", ""]
+    assert custom_backups.db_cover(s, NOW, "PostgreSQL", "", 2, peers) is not None
+    assert custom_backups.db_cover(s, NOW, "PostgreSQL", "root-db-1", 2, peers) is None
+    # тот же скрипт, но проект в своем каталоге /srv/app, а скрипт в нем - нативную не закрывает
+    s2 = _server([job | {"script": "/srv/app/pg-backup.sh", "workdirs": ["/srv/app"]}], report={
+        "docker": {"present": True, "access": True, "containers": [
+            {"name": "app-db-1", "image": "postgres:17", "state": "running",
+             "compose": {"project": "app", "service": "db", "dir": "/srv/app"}}]}, "db_engines": ["PostgreSQL"]})
+    assert custom_backups.db_cover(s2, NOW, "PostgreSQL", "", 2, ["app-db-1", ""]) is None

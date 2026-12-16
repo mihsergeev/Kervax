@@ -7192,6 +7192,22 @@ const EN: Record<string, string> = {
     'There is no neo4j-admin on the server.',
   'grafana.db не найден ни на хосте, ни в томах.':
     'grafana.db was not found on the host or in volumes.',
+  'На сервере несколько grafana.db ({paths}): включите дамп для каждого контейнера или контроллера Grafana отдельно.':
+    'The server has several grafana.db files ({paths}): enable the dump for each Grafana container or workload separately.',
+  'В томах контейнера {name} нет grafana.db: похоже, Grafana хранит данные во внешней базе.':
+    'The volumes of the container {name} hold no grafana.db: Grafana probably keeps its data in an external database.',
+  'В постоянных томах {engine} на этой ноде нет grafana.db: внешняя база или том emptyDir.':
+    'The persistent volumes of {engine} on this node hold no grafana.db: an external database or an emptyDir volume.',
+  'Под {engine} на этой ноде не найден: он работает на {nodes}. Включите дамп на той ноде.':
+    'The pod of {engine} was not found on this node: it runs on {nodes}. Enable the dump on that node.',
+  'Под {engine} не найден: у {kind} нет запущенного пода.':
+    'The pod of {engine} was not found: the {kind} has no running pod.',
+  'В поде {engine} нет контейнера с образом Grafana (grafana/grafana, grafana-oss, grafana-enterprise, bitnami/grafana): дамп снимается только с него.':
+    'The pod of {engine} has no container with a Grafana image (grafana/grafana, grafana-oss, grafana-enterprise, bitnami/grafana): the dump is taken only from it.',
+  'subPath тома Grafana ведет за пределы тома ({path}): такую базу helper не дампит.':
+    'The subPath of the Grafana volume leads out of the volume ({path}): the helper does not dump such a database.',
+  'Рядом с grafana.db лежит символьная ссылка ({path}): такую базу helper не дампит.':
+    'There is a symbolic link next to grafana.db ({path}): the helper does not dump such a database.',
   'На сервере нет ни sqlite3, ни python3 с модулем sqlite3. Поставьте sqlite3 и нажмите еще раз: {cmd}':
     'There is neither sqlite3 nor python3 with the sqlite3 module on the server. Install sqlite3 and try again: {cmd}',
   'Сервер ответил отказом без текста. Обновите helper backup-setup и нажмите еще раз: {cmd}':

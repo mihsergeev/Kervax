@@ -1177,11 +1177,13 @@ _DB_HOWTO = {
 # потому что поды пересоздаются под новыми именами (у Deployment хеш меняется при каждом
 # выкате). Раньше панель печатала CronJob с именами, выведенными из имени пода, — его
 # приходилось править руками, и после передеплоя он переставал попадать в базу.
-_KUBE_DUMP_ENGINES = {"pg", "mysql", "ch", "redis", "rabbitmq", "qdrant"}
+_KUBE_DUMP_ENGINES = {"pg", "mysql", "ch", "redis", "rabbitmq", "qdrant", "grafana"}
 _KUBE_DUMP_HELPER = "0.27"
 # ClickHouse helper 0.27 дампил, входя пользователем default, и на k8s-c упёрся в
 # пароль, которого нет в окружении пода. С 0.28 схему читает из файлов metadata — без входа.
-_KUBE_DUMP_HELPER_FOR = {"ch": "0.28", "qdrant": "0.52"}
+# Grafana в поде с 0.61: helper берет grafana.db из томов именно этого контроллера (PV на диске
+# ноды). До того дамп Grafana брал первую найденную базу, и второй экземпляр не дампился вовсе.
+_KUBE_DUMP_HELPER_FOR = {"ch": "0.28", "qdrant": "0.52", "grafana": "0.61"}
 _KUBE_KIND = {"sts": "StatefulSet", "deploy": "Deployment", "ds": "DaemonSet"}
 
 
@@ -1237,6 +1239,23 @@ def _qdrant_dump_block(agent_version: str, rep: dict, container: str) -> str:
     return ""
 
 
+# Образы, с которых снимается дамп Grafana в kubernetes: grafana/grafana, grafana-oss,
+# grafana-enterprise, bitnami/grafana. _db_engine_of узнает Grafana по подстроке и ловит
+# grafana/loki, promtail, alloy, tempo - у них нет grafana.db, кнопка дампа там ни к чему.
+# Docker-слоты не трогаем: там дамп уже включали по прежнему правилу.
+_GRAFANA_IMAGE = re.compile(r"(?:^|/)(?:grafana|grafana-oss|grafana-enterprise)(?::[^/]*)?(?:@.*)?$")
+
+
+def _kube_grafana_block(rep: dict, target: str) -> str:
+    """Почему дамп Grafana из этого контроллера не включить ("" - можно)."""
+    images = {str(p.get("image") or "").lower() for p in podnames.inventory(rep)
+              if _kube_workload(p) == target and p.get("image")}
+    if not images or not all(_GRAFANA_IMAGE.search(i) for i in images):
+        return ("дамп Grafana снимается только с пода с образом Grafana "
+                "(grafana/grafana, grafana-oss, grafana-enterprise, bitnami/grafana)")
+    return ""
+
+
 def _kube_dump_block(rep: dict, code: str) -> str:
     """Почему дамп из пода на этой ноде не включить ("" — можно)."""
     if code not in _KUBE_DUMP_ENGINES:
@@ -1247,7 +1266,9 @@ def _kube_dump_block(rep: dict, code: str) -> str:
         return (f"дамп из пода снимает helper backup-setup {need} и новее — "
                 "обновите его на ноде")
     access = (rep.get("extras") or {}).get("kube-dumps") or {}
-    if not access.get("exec"):
+    # Grafana в под не входит: helper читает grafana.db с диска ноды, ему хватает чтения
+    # кластера (под, его тома, PV). Файл kube-dumps есть, только когда kubectl у helper'а есть.
+    if not (access.get("ctl") if code == "grafana" else access.get("exec")):
         return ("у helper на этой ноде нет доступа к кластеру: дамп из пода включается на "
                 "управляющей ноде (k0s, k3s, microk8s или kubeadm с admin.conf)")
     if code == "qdrant" and not access.get("portforward"):
@@ -1498,6 +1519,18 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
         if not insts or bare:
             insts.append("")
         now_c = datetime.now(timezone.utc)
+        # кому достается старый слот дампа без цели (helper < v8): первому экземпляру. У Grafana -
+        # единственному экземпляру с образом Grafana: в docker она узнается по подстроке, и loki
+        # с promtail тоже "Grafana"; при двух настоящих Grafana слот не засчитываем никому
+        legacy_inst = insts[0] if insts else ""
+        if code == "grafana":
+            images = {str(c.get("name") or ""): str(c.get("image") or "").lower()
+                      for c in (rep.get("docker") or {}).get("containers") or []}
+            real = [i for i in insts if not i
+                    or (_kube_grafana_block(rep, i) == "" if i.startswith("k8s.")
+                        else bool(_GRAFANA_IMAGE.search(images.get(i, ""))))]
+            # своя сборка Grafana с другим именем образа, и она одна - как раньше, первому
+            legacy_inst = real[0] if len(real) == 1 else (insts[0] if not real and len(insts) == 1 else "")
         for inst in insts:
             kube = inst.startswith("k8s.")
             inst_pods = sorted(set(wls.get(inst, []))) if kube else ([] if inst else bare)
@@ -1539,7 +1572,7 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
                     container=inst, pods=inst_pods[:4],
                 ))
                 continue
-            own = custom_backups.db_cover(server, now_c, eng, inst, len(insts))
+            own = custom_backups.db_cover(server, now_c, eng, inst, len(insts), insts)
             if own is not None:
                 out.append(BackupAudit(
                     kind="db_ok", subject=eng, gap=False, instance=inst,
@@ -1552,7 +1585,9 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
             # старый helper (< v8) не различал контейнеры и слал дамп без имени —
             # засчитываем его первому экземпляру, иначе после обновления панели
             # уже работающий дамп показался бы выключенным
-            if dump is None and code and inst and inst == insts[0]:
+            # У Grafana слот без цели дампил первую найденную grafana.db: при нескольких
+            # настоящих Grafana чью именно - неизвестно, засчитывать его нельзя (legacy_inst).
+            if dump is None and code and inst and inst == legacy_inst:
                 dump = panel_dumps.get((code, ""))
             # Перед бэкапом дамп идёт, только если бэкап на ноде есть: helper цепляет дамп к
             # его сервису. Без бэкапа helper ставит свой суточный таймер, и копия остаётся на
@@ -1627,6 +1662,8 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
                 can_dump = not block
             elif kube:
                 block = _kube_dump_block(rep, code) if code else ""
+                if code == "grafana" and not block:
+                    block = _kube_grafana_block(rep, inst)
                 can_dump = bool(code) and not block
             else:
                 block = ("не удалось определить StatefulSet или Deployment пода — дамп из него панель "

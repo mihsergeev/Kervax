@@ -559,6 +559,7 @@ NON_EMPTY = {
     "backup-setup.sh": {
         "SCRIPT_CANDS": "константа", "TIMER_CANDS": "константа", "MY_CNFS": "константа",
         "UNIT_SVCS": "константа", "CB_PROM_DIRS": "константа", "rules": "константа",
+        "GRAFANA_ROOTS": "константа, всегда непуст", "GRAFANA_HOST_DBS": "константа, всегда непуст",
         "props": "перед systemd-run в нем всегда есть EnvironmentFile",
         "paths": "проверка длины в cmd_set_paths/cmd_provision, у adopt запасной список",
         "targets": "проверка длины", "inc": "проверка длины", "dirs": "проверка длины",
