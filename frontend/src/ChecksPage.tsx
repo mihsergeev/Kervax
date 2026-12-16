@@ -232,8 +232,12 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
     setLinkSec({ id, sec: sec ?? null })
     setDetailId(id)
   })
-  const knownN = (ov?.checks ?? []).filter((c) => c.enabled && knownActive(c.known_issue) &&
-    (c.last_status === 'down' || c.last_status === 'degraded' || !!c.flaky_since)).length
+  // известные (помеченные) беды в плитку не идут, но фильтр "с проблемами" показывает и их:
+  // иначе, когда все лежащие помечены, найти их можно было только глазами в списке
+  const knownProb = (c: (typeof checks)[number]) => c.enabled && knownActive(c.known_issue) &&
+    (c.last_status === 'down' || c.last_status === 'degraded' || !!c.flaky_since)
+  const knownN = (ov?.checks ?? []).filter(knownProb).length
+  const anyProb = probIss.length > 0 || knownN > 0
   const siteFoot = [
     knownN > 0 && t('известных: {n}', { n: knownN }),
     ov && ov.open_incidents > 0 && t('открытых инцидентов: {n}', { n: ov.open_incidents }),
@@ -249,7 +253,7 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
     statusFilter === 'all'
       ? checks
       : statusFilter === 'problem'
-        ? checks.filter((c) => probIds.has(c.id))
+        ? checks.filter((c) => probIds.has(c.id) || knownProb(c))
       : statusFilter === 'partial'
         ? checks.filter(
             (c) => c.enabled && c.last_status !== 'down' && (c.loc_down?.length ?? 0) > 0,
@@ -491,9 +495,9 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
             total={subOf(t('работают {n} из {total}', { n: ov.up, total: ov.total }), siteFoot)}
             issues={probIss}
             wide
-            active={probIss.length ? statusFilter === 'problem' : statusFilter === 'all'}
-            title={probIss.length ? t('показать мониторы с проблемами') : t('показать все')}
-            onOpen={() => setStatusFilter((f) => (probIss.length && f !== 'problem' ? 'problem' : 'all'))}
+            active={anyProb ? statusFilter === 'problem' : statusFilter === 'all'}
+            title={anyProb ? t('показать мониторы с проблемами') : t('показать все')}
+            onOpen={() => setStatusFilter((f) => (anyProb && f !== 'problem' ? 'problem' : 'all'))}
           />
           {/* Сайт может отвечать с основной проверки и НЕ отвечать из локации - по статусу он
               "работает" и в беды не идет, но видно его здесь */}
