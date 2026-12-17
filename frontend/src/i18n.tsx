@@ -2086,6 +2086,11 @@ const EN: Record<string, string> = {
     'SSH keys: {k}, users with a shell: {u}. A snapshot every 10 minutes, without key or crontab contents.',
   'Изменился доступ: проверьте, что это свои.': 'Access changed: check that it was your people.',
   'это мы, все в порядке': 'that was us, all good',
+  'Это мы': 'That was us',
+  'Починили: алерт закроется сейчас, счет начнется заново. Повторится - алерт придет как обычно.':
+    'Fixed: the alert closes now and counting starts over. If it happens again, it alerts as usual.',
+  'Это мы, все в порядке: строка уйдет, новое изменение доступа снова придет алертом':
+    'That was us, all good: the row goes away, a new access change alerts again',
   'Изменений пока не было.': 'No changes yet.',
   'все изменения: {n}': 'all changes: {n}',
   'Сервер: изменился доступ': 'Server: access changed',

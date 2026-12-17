@@ -71,6 +71,8 @@ export type QueueRow = QueueIssue & {
   muteBusy?: boolean
   // 📌 и клавиша e: отметить известной (окно с текстом и сроком)
   markKnown?: () => void
+  // ✅ у строки: "Починили" или "это мы" (изменения доступа) одним кликом, без захода в карточку
+  fix?: { label: string; tip: string; busy: boolean; run: () => void }
 }
 
 export type BulkMute = 'hour' | 'day' | 'week' | 'forever' | 'new'

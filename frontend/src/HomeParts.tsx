@@ -40,9 +40,15 @@ export function RowQuick({ row, model, onMute }: { row: QueueRow; model: HomeMod
   if (!model.canAct) return null
   const busy = model.recheckBusy(row.recheck)
   const recheck = row.recheck.length > 0
-  if (!recheck && !row.muteKey && !row.markKnown) return null
+  if (!recheck && !row.muteKey && !row.markKnown && !row.fix) return null
   return (
     <span className="home-line-quick">
+      {row.fix && (
+        <button type="button" className="home-quick" disabled={row.fix.busy} onClick={row.fix.run}
+          title={row.fix.tip} aria-label={row.fix.label}>
+          <span aria-hidden="true">{row.fix.busy ? '◌' : '✅'}</span>
+        </button>
+      )}
       {recheck && (
         <button type="button" className="home-quick" disabled={busy} onClick={() => void model.recheck(row.recheck)}
           title={t('Исправил: запросить свежую проверку. Алерт исчезнет только после подтверждения.')}

@@ -19,12 +19,15 @@ import {
   dropCheckKnown,
   dropServerKnown,
   setServerKnown,
+  ackChanges,
+  setServerFixed,
   type KnownIssue,
 } from './api'
 import type { Section } from './App'
 import { backupAlive, backupDest, backupDestWhere, backupWindowNote, dbAuditNames, knownText, dockRiskText, knownActive, proxyBuilt, shortList, sinceShort, srvIssues, srvKnown, knownMeta, tallyTile, type TallyTile } from './serverUtils'
 import { RecheckButton, RecheckSummary, recheckKey, recheckUnavailable, useAlertRechecks, type RecheckRef } from './AlertRecheck'
 import { KnownDialog } from './KnownDialog'
+import { FIX_KINDS } from './FixedDialog'
 import { LEAK_MUTE, LISTEN_MUTE, RESTARTS_MUTE, OOM_MUTE, collectMutes, isDecision, kindLabel, liftMute, muteDate, muteLiveText, muteQuiet, oomCulpritLabel, withLive, type MuteItem } from './mutes'
 import { useI18n } from './i18n'
 import { toastError } from './toast'
@@ -774,6 +777,8 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   // 🔕 с выбором срока: на час, день, неделю (снуз) или постоянно. Ключи без снуза (рост памяти,
   // перезапуски, пропавший порт - их бэкенд читает только из alert_mutes) глушатся сразу постоянно
   const [mutePick, setMutePick] = useState<string | null>(null)
+  // "Починили" / "это мы" прямо с главной: строка, по которой ждем ответа
+  const [fixBusy, setFixBusy] = useState<string | null>(null)
   // сроки сайтов: у какой строки открыт выбор "напомнить за"
   const [warnPick, setWarnPick] = useState<string | null>(null)
   // какой ключ блока "заглушено на время" сейчас снимается ('*' - все, где тихо); то же у блока "заглушка кончилась"
@@ -962,10 +967,34 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   const brokenRef = (it: Broken): RecheckRef =>
     ({ object_type: it.section === 'sites' ? 'check' : 'server', object_id: it.id, kind: it.kind })
   const pickerKey = (it: Broken) => JSON.stringify([it.key, it.mute])
+  // Закрыть одним кликом, не заходя в карточку: изменения доступа - "это мы" (лента остается, новое
+  // изменение снова придет алертом), остальное с кнопкой "Починили" (app/fixed.py) - алерт закрывается
+  // сейчас, счет по окну заново; беда еще видна - бэкенд отказывает 409, текст отказа в тосте.
+  // "Что сделали" можно написать в карточке сервера, здесь - без текста
+  const fixOf = (it: Broken) => {
+    if (isViewer || it.section === 'sites' || (it.kind !== 'access_change' && !FIX_KINDS.has(it.kind))) return null
+    const row = `broken-${it.key}`
+    const ack = it.kind === 'access_change'
+    return {
+      row, ack, busy: fixBusy === row,
+      label: ack ? t('Это мы') : t('Починили'),
+      tip: ack
+        ? t('Это мы, все в порядке: строка уйдет, новое изменение доступа снова придет алертом')
+        : t('Починили: алерт закроется сейчас, счет начнется заново. Повторится - алерт придет как обычно.'),
+      run: () => {
+        setFixBusy(row)
+        ;(ack ? ackChanges(it.id) : setServerFixed(it.id, it.kind, ''))
+          .then(() => { markDone([row]); load() })
+          .catch(toastError)
+          .finally(() => setFixBusy((cur) => (cur === row ? null : cur)))
+      },
+    }
+  }
   const brokenActions = (it: Broken) => {
     if (isViewer) return null
     const recheck = recheckAction([brokenRef(it)])
-    if (!recheck && !it.markable && !it.mute && !(it.listenPort && it.since)) return null
+    const fix = fixOf(it)
+    if (!recheck && !fix && !it.markable && !it.mute && !(it.listenPort && it.since)) return null
     const pinLabel = t('Известная проблема: алерт молчит, пока не станет хуже')
     const muteLabel = it.mute ? oomMuteText(it.mute) ?? t('Не алертить') : ''
     const picker = pickerKey(it)
@@ -978,6 +1007,11 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
               ...s, problems: s.problems?.filter((p) => !(p.kind === 'listen_gone' && p.listen_port === port && p.since === since)),
             } : s))
           }} />
+      )}
+      {fix && (
+        <button type="button" className="ghost small" title={fix.tip} disabled={fix.busy} onClick={fix.run}>
+          <span aria-hidden="true">{fix.busy ? '◌ ' : '✅ '}</span>{fix.label}
+        </button>
       )}
       {recheck}
       {it.markable && (
@@ -1180,7 +1214,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     docker: 'Docker', kuber: 'Kubernetes', backups: t('Бэкапы'),
   }
   type RowExtra = Pick<QueueRow, 'objects' | 'recheck' | 'mutes'>
-    & Partial<Pick<QueueRow, 'members' | 'ids' | 'muteKey' | 'mutePicker' | 'muteBusy' | 'markKnown'>>
+    & Partial<Pick<QueueRow, 'members' | 'ids' | 'muteKey' | 'mutePicker' | 'muteBusy' | 'markKnown' | 'fix'>>
   const queueRow = (key: string, section: Section, critical: boolean, issue: QueueIssue, extra: RowExtra): QueueRow =>
     ({ ...issue, key, area: tallyTile(section), critical, sectionLabel: sectionLabels[section] ?? section, ...extra })
   // ключи заглушки строк для массовых действий; учетка только для просмотра не глушит ничего
@@ -1196,6 +1230,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
         return queueRow(`broken-${it.key}`, it.section, it.tone === 't-down', brokenIssue(it), {
           objects: objs([it.obj]), recheck: eligible([brokenRef(it)]), mutes: brokenMute(it),
           muteKey: !isViewer && it.mute ? () => setMutePick(pickerKey(it)) : undefined, mutePicker: true,
+          fix: fixOf(it) ?? undefined,
           markKnown: !isViewer && it.markable
             ? () => setKnownFor({ id: it.id, kind: it.kind, title: `${it.name} - ${it.text}`, row: `broken-${it.key}` })
             : undefined,
