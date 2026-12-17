@@ -150,3 +150,13 @@ def test_map_respects_section_rights(result):
     assert r["all"] == 2
     # у srv:3 первая строка - группа ПО в "Серверах"
     assert r["area"] == ["docker", "servers", None]
+
+
+def test_sites_of_silent_server_fold_into_its_row(result):
+    f = result["fold"]
+    # сворачиваются, только если красная строка есть у каждого молчащего родителя: 14 ждет и srv 3, у
+    # которого строки нет, 15 - родитель не молчит, 16 - строки нет, 17 - без родителей
+    assert f["folded"] == [11, 12, 13]
+    # сайт двух молчащих серверов виден в строке каждого
+    assert f["byServer"] == [[1, ["shop.example.com", "blog.example.com", "api.example.net"]], [2, ["api.example.net"]]]
+    assert f["none"] == 0

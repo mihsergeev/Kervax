@@ -127,6 +127,25 @@ export const snapshotOf = (row: QueueRow): Snapshot => ({
 export const sameSnapshot = (a: Snapshot | null | undefined, b: Snapshot): boolean => !!a &&
   (Object.keys(b) as (keyof Snapshot)[]).every((k) => k === 'ids' ? a.ids.join('\n') === b.ids.join('\n') : a[k] === b[k])
 
+// Сайт-монитор на молчащем сервере не отдельной строкой, а внутри красной строки этого сервера: раз
+// сервер не на связи, сайты на нем тоже. Сворачиваем, только если красная строка в очереди есть у КАЖДОГО
+// молчащего родителя; иначе (строку заглушили, раздел серверов не виден, родитель не молчит) сайт
+// остается своей строкой. byServer - сайты в строку каждого такого сервера, folded - id свернутых
+type FoldCheck = { id: number; parents?: { id: number; silent?: boolean }[] }
+export function foldedSites<C extends FoldCheck>(
+  checks: C[], serverRows: ReadonlySet<number>,
+): { byServer: Map<number, C[]>; folded: Set<number> } {
+  const byServer = new Map<number, C[]>()
+  const folded = new Set<number>()
+  for (const c of checks) {
+    const silent = [...new Set((c.parents ?? []).filter((p) => p.silent).map((p) => p.id))]
+    if (!silent.length || !silent.every((id) => serverRows.has(id))) continue
+    folded.add(c.id)
+    for (const id of silent) byServer.set(id, [...(byServer.get(id) ?? []), c])
+  }
+  return { byServer, folded }
+}
+
 // счетчик: пока данные не пришли или источник недоступен, ноль не показываем
 export const shownCount = (n: number, incomplete: boolean): number | string => n || (incomplete ? '—' : 0)
 

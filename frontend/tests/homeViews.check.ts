@@ -1,7 +1,7 @@
 // Главная в трех видах: выбор и хранение вида, раскраска карты парка, фильтры, массовые действия и
 // клавиши инбокса. Гоняет backend/tests/test_home_views_front.py (сборка rolldown + node), печатает JSON
 import {
-  barParts, bulkPlan, byServer, countBySeverity, followFocus, inboxAction, inboxRows, isTextEntry, mapTiles, moveIndex,
+  barParts, bulkPlan, byServer, countBySeverity, foldedSites, followFocus, inboxAction, inboxRows, isTextEntry, mapTiles, moveIndex,
   objectArea, orderRows, parseHomeView, pruneSelection, readHomeView, rowsInArea, rowsOfObject, sameSnapshot, saveHomeView,
   shownCount, snapshotOf, toggleFilter, visibleObjects, type MuteTarget, type QueueRow,
 } from '../src/homeView'
@@ -39,6 +39,18 @@ const tiles = mapTiles([
   { key: 'site:5', name: 'shop.example.com' }, { key: 'site:6', name: 'blog.example.net' },
 ], rows)
 const plan = bulkPlan([rows[0], rows[1], rows[3], rows[4]])
+
+// сайты молчащих серверов: красные строки в очереди есть у srv 1 и 2, у srv 3 нет (заглушили)
+const site = (id: number, name: string, parents: { id: number; silent?: boolean }[] = []) => ({ id, name, parents })
+const fold = foldedSites([
+  site(11, 'shop.example.com', [{ id: 1, silent: true }]),
+  site(12, 'blog.example.com', [{ id: 1, silent: true }]),
+  site(13, 'api.example.net', [{ id: 1, silent: true }, { id: 2, silent: true }]),
+  site(14, 'docs.example.org', [{ id: 1, silent: true }, { id: 3, silent: true }]),
+  site(15, 'cdn.example.org', [{ id: 1, silent: false }]),
+  site(16, 'mail.example.org', [{ id: 3, silent: true }]),
+  site(17, 'own.example.org'),
+], new Set([1, 2]))
 
 const press = (key: string, target: Record<string, unknown> | null = null, modal = false, mods = {}, onRow = false, inList = false) =>
   inboxAction({ key, ...mods }, { target, modal, onRow, inList })
@@ -130,6 +142,11 @@ console.log(JSON.stringify({
     age: sameSnapshot(snapshotOf(full('a', 'Disk 90%', '5 min')), snapshotOf(full('a', 'Disk 90%', '6 min'))),
     ids: sameSnapshot(snapshotOf(full('g', 'Group', '1 h', ['x', 'y'])), snapshotOf(full('g', 'Group', '1 h', ['x']))),
     none: sameSnapshot(null, snapshotOf(full('a', 'A', '1'))),
+  },
+  fold: {
+    folded: [...fold.folded].sort(),
+    byServer: [...fold.byServer.entries()].sort(([a], [b]) => a - b).map(([id, list]) => [id, list.map((c) => c.name)]),
+    none: foldedSites([site(11, 'shop.example.com', [{ id: 1, silent: true }])], new Set()).folded.size,
   },
   rights: {
     // без раздела "Серверы": только серверы из строк доступных разделов и известных

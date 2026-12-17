@@ -41,7 +41,7 @@ import { HomeIssueMember } from './HomeIssueMember'
 import { grpLabel, grpMuteTip } from './homeGroups'
 import { HomeDomainSuggestions, useDomainSuggestions } from './HomeDomainSuggestions'
 import type { BulkMute, HomeArea, HomeBlock, HomeFailure, HomeModel, HomeView, MapObject, MuteTarget, QueueIssue, QueueRow } from './homeView'
-import { bulkPlan, byServer, objectArea, visibleObjects } from './homeView'
+import { bulkPlan, byServer, foldedSites, objectArea, visibleObjects } from './homeView'
 import { HomeCommand } from './HomeCommand'
 import { HomeMap } from './HomeMap'
 import { HomeInbox } from './HomeInbox'
@@ -990,9 +990,10 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
       },
     }
   }
-  const brokenActions = (it: Broken) => {
+  // extra - проверки свернутых в строку сервера сайтов (foldedSites)
+  const brokenActions = (it: Broken, extra: RecheckRef[] = []) => {
     if (isViewer) return null
-    const recheck = recheckAction([brokenRef(it)])
+    const recheck = recheckAction([brokenRef(it), ...extra])
     const fix = fixOf(it)
     if (!recheck && !fix && !it.markable && !it.mute && !(it.listenPort && it.since)) return null
     const pinLabel = t('Известная проблема: алерт молчит, пока не станет хуже')
@@ -1048,11 +1049,24 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
       )}
     </>
   }
-  const brokenIssue = (it: Broken): QueueIssue => {
+  const siteRefs = (sites: Check[]): RecheckRef[] =>
+    sites.map((c) => ({ object_type: 'check', object_id: c.id, kind: 'status' }))
+  // sites - сайты молчащего сервера, свернутые в его красную строку (foldedSites): чип и строка в подробностях
+  const brokenIssue = (it: Broken, sites: Check[] = []): QueueIssue => {
     const title = queueSignalPreview(it.text, it.kind, t)
+    const names = sites.map((c) => c.name)
+    const details = [
+      title !== it.text && it.text,
+      names.length > 0 && t('сайты на нем ждут его: {list}', { list: shortList(names, t) }),
+    ].filter(Boolean).join('\n')
     return {
       icon: ISSUE_ICON[it.kind] ?? '⚠️', title, name: it.name, country: it.cc, age: sinceShort(it.since, t),
-      details: title !== it.text ? it.text : undefined, note: it.note, actions: () => brokenActions(it),
+      details: details || undefined, note: it.note, actions: () => brokenActions(it, siteRefs(sites)),
+      context: names.length > 0 ? (
+        <span className="type-chip parent-chip" title={t('сайты на нем ждут его: {list}', { list: names.join(', ') })}>
+          🌐 {t('сайтов: {n}', { n: names.length })}
+        </span>
+      ) : undefined,
       onOpen: () => onOpen(it.section, it.id, it.srv, it.sec),
     }
   }
@@ -1223,12 +1237,23 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   const actMute = (it: ActItem): MuteTarget[] =>
     !isViewer && it.id != null && it.mute && it.grp ? [{ server: it.id, key: it.mute, mode: 'new', snooze: false }] : []
   const objs = (list: (string | undefined)[]) => [...new Set(list.filter((x): x is string => !!x))]
+  // красная строка сервера в очереди: первая на сервер принимает сайты, которые ждут его (foldedSites)
+  const srvDownRow = new Map<number, string>()
+  for (const row of brokenRows) {
+    const it = 'one' in row ? row.one : null
+    if (it?.srv && it.section === 'servers' && it.tone === 't-down' && !srvDownRow.has(it.id)) srvDownRow.set(it.id, it.key)
+  }
+  const fold = canSee('sites')
+    ? foldedSites(downChecks, new Set(srvDownRow.keys()))
+    : { byServer: new Map<number, Check[]>(), folded: new Set<number>() }
   const queueRows: QueueRow[] = [
     ...brokenRows.map((row) => {
       if ('one' in row) {
         const it = row.one
-        return queueRow(`broken-${it.key}`, it.section, it.tone === 't-down', brokenIssue(it), {
-          objects: objs([it.obj]), recheck: eligible([brokenRef(it)]), mutes: brokenMute(it),
+        const sites = srvDownRow.get(it.id) === it.key ? fold.byServer.get(it.id) ?? [] : []
+        return queueRow(`broken-${it.key}`, it.section, it.tone === 't-down', brokenIssue(it, sites), {
+          objects: objs([it.obj, ...sites.map((c) => `site:${c.id}`)]),
+          recheck: eligible([brokenRef(it), ...siteRefs(sites)]), mutes: brokenMute(it),
           muteKey: !isViewer && it.mute ? () => setMutePick(pickerKey(it)) : undefined, mutePicker: true,
           fix: fixOf(it) ?? undefined,
           markKnown: !isViewer && it.markable
@@ -1254,7 +1279,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
       }
     }),
     ...(canSee('sites') ? [
-      ...downChecks.map((c) => queueRow(`check-${c.id}`, 'sites', c.last_status === 'down', siteStatusIssue(c), {
+      ...downChecks.filter((c) => !fold.folded.has(c.id)).map((c) => queueRow(`check-${c.id}`, 'sites', c.last_status === 'down', siteStatusIssue(c), {
         objects: [`site:${c.id}`], recheck: eligible([{ object_type: 'check', object_id: c.id, kind: 'status' }]), mutes: [],
       })),
       ...warns.map((w) => queueRow(`${w.kind}-${w.id}`, 'sites', w.days <= 3, expiryIssue(w), {

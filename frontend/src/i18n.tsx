@@ -4609,6 +4609,7 @@ const EN: Record<string, string> = {
   'ни от какого': 'none',
   'ни от какого сервера не зависит': 'does not depend on any server',
   'сервер не на связи, алерты монитора ждут его': 'the server is not reporting, monitor alerts wait for it',
+  'сайты на нем ждут его: {list}': 'sites on it wait for it: {list}',
   'стоит за': 'sits behind',
   'указать сервер, от которого зависит': 'set the server it depends on',
   'указать, за каким сервером стоит': 'set the server it sits behind',
