@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.213] - 2026-12-18
+
+- Home: when a server is not reporting, the site monitors that wait for it are folded into the server's critical card instead of a card each. The card shows how many sites wait for the server and lists them in the details, its recheck covers them too, and the sites stay on the fleet map. A site is folded only when every silent server it depends on has its own critical card; if that card is muted or not visible, the site keeps its own card.
+
+The agent, helpers and database migrations are unchanged.
+
 ## [1.8.212] - 2026-12-17
 
 - Backups: Grafana running in Kubernetes is now found per workload. The agent 2.81 reports the image of Grafana pods, so two Grafana deployments on a node show up as two backup coverage findings, each with its own dump, instead of one "process on the host" finding that could not be dumped.
