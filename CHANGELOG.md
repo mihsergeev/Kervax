@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.212] - 2026-12-17
+
+- Backups: Grafana running in Kubernetes is now found per workload. The agent 2.81 reports the image of Grafana pods, so two Grafana deployments on a node show up as two backup coverage findings, each with its own dump, instead of one "process on the host" finding that could not be dumped.
+- Backups: only Grafana server images (`grafana`, `grafana-oss`, `grafana-enterprise`, including `bitnami/grafana`) count as a Grafana database. Loki, Promtail, Alloy, Tempo and other `grafana/*` images no longer produce a Grafana finding in Docker or Kubernetes, and a CronJob with such an image is no longer treated as a configured Grafana dump. Grafana pods are no longer tracked for memory leaks, like other database pods.
+
+Signed agent 2.81. Helpers and database migrations are unchanged.
+
 ## [1.8.211] - 2026-12-17
 
 - Security: quickstart and the install guide build the caddy proxy with Go 1.27.5 (CVE-2026-97044 and related issues in the Go standard library), `golang.org/x/net` 0.64.0 and `github.com/klauspost/compress` 1.20.2 (CVE-2026-116591). Existing installations pick this up by downloading the new quickstart and running it again, or by updating the caddy build in their compose file the same way.
