@@ -5,7 +5,7 @@
 # панель раздает бинарь этой сборки, а подписан бинарь сборки release.py, и sha256
 # совпадают, только пока их собирает один Go. Менять оба места вместе и выпускать новый
 # релиз агента (ops/selfcheck.py это проверяет). Digest - multi-arch индекс этого тега.
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS agent
+FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS agent
 ARG AGENT_PUBKEY=
 WORKDIR /agent
 COPY agent/go.mod ./
@@ -49,10 +49,11 @@ ARG DEPS_EPOCH=
 RUN set -eu; \
     echo "runtime packages, week ${DEPS_EPOCH:-none}"; \
     apt-get update; \
-    apt-get install -y --no-install-recommends apt libapt-pkg7.0 gosu zlib1g libssl3t64 openssl libzstd1 libc6 libc-bin; \
+    apt-get install -y --no-install-recommends apt libapt-pkg7.0 gosu zlib1g libssl3t64 openssl libzstd1 libc6 libc-bin login.defs passwd; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge '3.5.7-1~deb13u3'; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1'; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge '2.41-12+deb13u6'; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge '1:4.17.5-0+deb13u1'; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -r -g 10001 kervax; \
     useradd -r -u 10001 -g kervax -d /srv -s /usr/sbin/nologin kervax; \

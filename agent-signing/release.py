@@ -35,7 +35,7 @@ from _signing import (  # noqa: E402
 
 # тот же образ, что в backend/Dockerfile (стадия agent), с точным патчем и digest - иначе бинарь
 # панели разойдется с подписанным по sha256; сверяет ops/selfcheck.py
-GO_IMAGE = "golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280"
+GO_IMAGE = "golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d"
 ARCHES = ("amd64", "arm64")
 BUILD_HOST_FILE = os.path.join(HERE, "build-host.txt")
 # Агент сравнивает версии по числам через точку (versionNewer: Atoi каждой части), панель тоже делит
