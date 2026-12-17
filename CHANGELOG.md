@@ -11,8 +11,10 @@ All notable changes to this project are documented here. The format is based on
 - Own backup jobs that take HashiCorp Vault raft snapshots now cover the Vault finding. A file backup of a directory named vault (for example `restic backup /opt/vault`) stays a file backup and does not.
 - An own backup job that does not name its database container now covers it when all the paths of the job (its script, working directory, `cd`, compose `-f`) lead into that container's Docker Compose project and the project has only one database of that engine; nested projects count for the innermost one. A script can also list its containers with `# kervax-backup-of: <container>`. Shared directories such as `/root` and jobs touching several projects are never matched, and a job bound to a compose project no longer covers the native database of the same engine.
 - Sites: the "Sites" tile filters the list to monitors with problems also when all of them are marked as known; known problems are shown in that filter too, so the sites that are down can be found without scrolling the list.
+- Home: problems can be closed right from the home page without opening the server. An access change has a "That was us" button, and problems that support "Fixed" (OOM, restarts, failed jobs, disk and the others the server card offers it for) have a "Fixed" button in the critical cards, in the details and as a quick button in the warnings list. "Fixed" closes the alert now and starts the count over; if the problem is still visible, the panel says so and keeps it.
+- Security: the agent 2.80 is built with Go 1.27.5 (CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049, CVE-2026-97053 in the Go standard library), and the backend image installs the Debian shadow update (`login.defs`, `passwd` 1:4.17.5-0+deb13u1, CVE-2026-150246).
 
-Agent helper backup-setup 0.61: roll it out to the nodes with the helpers playbook (`kervax_helpers.yml`); the panel lists nodes with 0.60 and older as outdated. The Go agent and database migrations are unchanged.
+Agent helper backup-setup 0.61: roll it out to the nodes with the helpers playbook (`kervax_helpers.yml`); the panel lists nodes with 0.60 and older as outdated. Signed agent 2.80; database migrations are unchanged.
 
 ## [1.8.209] - 2026-12-15
 
