@@ -434,8 +434,7 @@ def test_kube_grafana_dump_needs_new_helper():
 
 
 def test_kube_grafana_button_only_for_grafana_images():
-    """_db_engine_of узнает Grafana по подстроке: grafana/loki, promtail, alloy - тоже "Grafana".
-    Кнопку дампа из пода даем только образу Grafana."""
+    """Кнопку дампа из пода даем только образу Grafana, а не grafana/loki, promtail, alloy."""
     from app.api.servers import _kube_grafana_block
 
     def rep(image):
@@ -469,7 +468,7 @@ def test_legacy_grafana_slot_is_not_given_to_the_first_of_several():
     assert kinds(["graf-a"]) == {"graf-a": "db_ok"}
     assert kinds(["graf-a", "graf-b"]) == {"graf-a": "db", "graf-b": "db"}
 
-    # стек grafana + loki + promtail: loki и promtail тоже "Grafana" по подстроке образа, но слот
+    # стек grafana + loki + promtail: loki и promtail - не Grafana (своей grafana.db нет), слот
     # достается настоящей Grafana, даже когда она в списке не первая
     def stack(containers):
         s = _server([], report={"docker": {"present": True, "access": True, "containers": [
@@ -479,7 +478,7 @@ def test_legacy_grafana_slot_is_not_given_to_the_first_of_several():
 
     got = stack([("logs-loki", "grafana/loki:3.2"), ("logs-promtail", "grafana/promtail:3.2"),
                  ("mon-grafana", "grafana/grafana:11.3.0")])
-    assert got["mon-grafana"] == "db_ok" and got["logs-loki"] != "db_ok" and got["logs-promtail"] != "db_ok", got
+    assert got == {"mon-grafana": "db_ok"}, got
     # две настоящие Grafana рядом с loki - слот никому
     got = stack([("logs-loki", "grafana/loki:3.2"), ("mon-a", "grafana/grafana:11"), ("mon-b", "grafana/grafana-oss:11")])
     assert "db_ok" not in got.values(), got

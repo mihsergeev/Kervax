@@ -3175,12 +3175,23 @@ _DUMP_CRON_DB_KEYS = (
     "neo4j", "rabbitmq", "couchdb", "mssql", "sqlserver", "prometheus", "minio",
     "vault", "consul", "grafana",
 )
+# Сама Grafana: grafana/grafana, grafana-oss, grafana-enterprise, bitnami/grafana. По подстроке
+# "grafana" базой Grafana считались grafana/loki, promtail, alloy, tempo, mimir, k6 - у них нет
+# grafana.db, находка и кнопка дампа там ни к чему (то же правило у агента: grafanaImage).
+GRAFANA_IMAGE = re.compile(r"(?:^|/)(?:grafana|grafana-oss|grafana-enterprise)(?::[^/]*)?(?:@.*)?$")
+
+
+def db_image_is(key: str, img: str) -> bool:
+    """Образ img (в нижнем регистре) - СУБД с ключом key из _DB_IMAGES / _DUMP_CRON_DB_KEYS."""
+    return bool(GRAFANA_IMAGE.search(img)) if key == "grafana" else key in img
+
+
 def _looks_dump_cron(cj: dict) -> bool:
     """Тот же матч, что _backup_coverage.existing: образ СУБД + намёк на дамп в имени/образе."""
     nm = (cj.get("name") or "").lower()
     img = (cj.get("image") or "").lower()
     looks_backup = any(w in nm for w in ("backup", "dump", "pgdump", "mysqldump"))
-    return any(k in img and (looks_backup or k in nm) for k in _DUMP_CRON_DB_KEYS)
+    return any(db_image_is(k, img) and (looks_backup or k in nm) for k in _DUMP_CRON_DB_KEYS)
 
 
 def cron_job_items(rep: dict, now: datetime, dumps: bool, state: dict | None = None) -> dict[str, dict]:

@@ -45,7 +45,7 @@ import (
 	"time"
 )
 
-const version = "2.80"
+const version = "2.81"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -730,7 +730,7 @@ func dbImageLike(image string) bool {
 	if strings.Contains(l, "exporter") || strings.Contains(l, "postgrest") {
 		return false
 	}
-	if vectorDBImage(l) != "" {
+	if vectorDBImage(l) != "" || grafanaImage(l) {
 		return true
 	}
 	for _, k := range []string{
@@ -743,6 +743,24 @@ func dbImageLike(image string) bool {
 		if strings.Contains(l, k) {
 			return true
 		}
+	}
+	return false
+}
+
+// grafanaImage — сама Grafana (grafana.db на томе пода), а не любой образ org grafana/:
+// у loki, promtail, alloy, tempo, mimir, k6 своей grafana.db нет. Правило то же, что
+// _GRAFANA_IMAGE у панели: последний сегмент пути grafana, grafana-oss или grafana-enterprise.
+func grafanaImage(image string) bool {
+	path := strings.ToLower(image)
+	if i := strings.IndexByte(path, '@'); i >= 0 {
+		path = path[:i]
+	}
+	if i := strings.LastIndexByte(path, ':'); i > strings.LastIndexByte(path, '/') {
+		path = path[:i]
+	}
+	switch path[strings.LastIndexByte(path, '/')+1:] {
+	case "grafana", "grafana-oss", "grafana-enterprise":
+		return true
 	}
 	return false
 }

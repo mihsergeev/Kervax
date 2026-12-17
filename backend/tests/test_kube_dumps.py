@@ -164,3 +164,53 @@ def test_dump_cronjob_does_not_hide_a_dead_database():
     s = _server(pods=pods)
     s.last_report["kube"]["cronjobs"] = cj
     assert _audit(s)[("PostgreSQL", "")].kind == "db_ok"
+
+
+def test_two_grafana_deployments_are_two_instances():
+    """Две Grafana на ноде k3s - Deployment'ы в разных namespace, у каждой своя grafana.db.
+    Агент до 2.81 не слал образ Grafana-пода, и панель видела одну находку «процесс на хосте»."""
+    pods = [
+        {"ns": "default", "name": "grafana-7c9d8f6b5d-x2k7m", "phase": "Running", "ready": True,
+         "owner": "ReplicaSet", "image": "grafana/grafana:11.3.0"},
+        {"ns": "team-dev", "name": "grafana-5f4c7b9d8c-q8w4z", "phase": "Running", "ready": True,
+         "owner": "ReplicaSet", "image": "docker.io/grafana/grafana-oss:10.4.1"},
+    ]
+    s = _server(pods=pods, db_engines=["Grafana"], setup_versions={"backup-setup": "0.61"})
+    got = {k: a for k, a in _audit(s).items() if k[0] == "Grafana"}
+    assert set(got) == {("Grafana", "k8s.default.deploy.grafana"), ("Grafana", "k8s.team-dev.deploy.grafana")}
+    for (_, inst), a in got.items():
+        assert a.can_dump and a.dump_engine == "grafana" and a.container == inst, a.detail
+        assert "процесс на хосте" not in a.detail
+    assert got[("Grafana", "k8s.team-dev.deploy.grafana")].pods == ["team-dev/grafana-5f4c7b9d8c-q8w4z"]
+
+
+def test_loki_and_promtail_are_not_grafana():
+    """grafana/loki, promtail, alloy - образы org grafana/, но своей grafana.db у них нет:
+    ни находки Grafana, ни «дамп уже настроен» по их CronJob."""
+    from app.api.servers import _db_engine_of
+    from app.collector import _looks_dump_cron
+
+    for img in ("grafana/loki:3.4", "grafana/promtail:3.4", "grafana/alloy:v1.8", "grafana/tempo:2.7",
+                "grafana/mimir:2.15", "grafana/k6:latest", "grafana/agent:v0.44", "grafana/grafana-image-renderer:3"):
+        assert _db_engine_of(img) is None, img
+    for img in ("grafana/grafana:11", "grafana/grafana-enterprise:11", "bitnami/grafana:11@sha256:0123"):
+        assert _db_engine_of(img) == "Grafana", img
+
+    pods = [
+        {"ns": "logs", "name": "loki-0", "phase": "Running", "owner": "StatefulSet", "image": "grafana/loki:3.4"},
+        {"ns": "logs", "name": "promtail-x7k2p", "phase": "Running", "owner": "DaemonSet",
+         "image": "grafana/promtail:3.4"},
+    ]
+    s = _server(pods=pods, docker={"present": True, "access": True, "containers": [
+        {"name": "logs-alloy", "image": "grafana/alloy:v1.8", "state": "running"}]})
+    assert [k for k in _audit(s) if k[0] == "Grafana"] == []
+
+    cj = {"ns": "logs", "name": "grafana-logs-backup", "image": "grafana/loki:3.4", "schedule": "0 3 * * *"}
+    assert not _looks_dump_cron(cj)
+    assert _looks_dump_cron(dict(cj, image="grafana/grafana:11"))
+    s = _server(pods=[{"ns": "default", "name": "grafana-7c9d8f6b5d-x2k7m", "phase": "Running",
+                       "owner": "ReplicaSet", "image": "grafana/grafana:11"}],
+                setup_versions={"backup-setup": "0.61"})
+    s.last_report["kube"]["cronjobs"] = [cj]
+    graf = _audit(s)[("Grafana", "k8s.default.deploy.grafana")]
+    assert graf.kind == "db" and graf.can_dump and "CronJob" not in graf.detail

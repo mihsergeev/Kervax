@@ -80,6 +80,7 @@ from app import fleet_rollout
 from app import oom as oom_mod
 from app import software as software_mod
 from app.collector import BACKUP_DEPLOY_TIMEOUT, CONTAINER_COMMAND_TIMEOUT, _muted, _ver_tuple, command_expired
+from app.collector import GRAFANA_IMAGE as _GRAFANA_IMAGE, db_image_is as _image_is
 from app.disk_forecast import disk_inventory
 from app.collector import (
     _OFFLINE_ALERT_EXTRA, _backup_problem_repos, alert_since, awaiting_after_pause, backup_cadence, backup_rotation_items, backup_unmonitored,
@@ -1118,7 +1119,7 @@ def _db_engine_of(image: str, name: str = "") -> str | None:
             return None
         return eng
     for key, eng in _DB_IMAGES.items():
-        if key in img:
+        if _image_is(key, img):
             return eng
     return None
 
@@ -1237,13 +1238,6 @@ def _qdrant_dump_block(agent_version: str, rep: dict, container: str) -> str:
     if _ver_key(have) < (0, 51):
         return "для снапшотов Qdrant обновите backup-helper до 0.51 или новее"
     return ""
-
-
-# Образы, с которых снимается дамп Grafana в kubernetes: grafana/grafana, grafana-oss,
-# grafana-enterprise, bitnami/grafana. _db_engine_of узнает Grafana по подстроке и ловит
-# grafana/loki, promtail, alloy, tempo - у них нет grafana.db, кнопка дампа там ни к чему.
-# Docker-слоты не трогаем: там дамп уже включали по прежнему правилу.
-_GRAFANA_IMAGE = re.compile(r"(?:^|/)(?:grafana|grafana-oss|grafana-enterprise)(?::[^/]*)?(?:@.*)?$")
 
 
 def _kube_grafana_block(rep: dict, target: str) -> str:
@@ -1450,7 +1444,7 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
         img, nm = (cj.get("image") or "").lower(), (cj.get("name") or "").lower()
         looks_backup = any(w in nm for w in ("backup", "dump", "pgdump", "mysqldump"))
         for key, eng in _DB_IMAGES.items():
-            if key in img and (looks_backup or key in nm):
+            if _image_is(key, img) and (looks_backup or key in nm):
                 label = f"{cj.get('ns', '?')}/{cj.get('name', '?')}"
                 sched = cj.get("schedule") or ""
                 existing[eng] = f"{label}{f' ({sched})' if sched else ''}"
@@ -1520,8 +1514,8 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
             insts.append("")
         now_c = datetime.now(timezone.utc)
         # кому достается старый слот дампа без цели (helper < v8): первому экземпляру. У Grafana -
-        # единственному экземпляру с образом Grafana: в docker она узнается по подстроке, и loki
-        # с promtail тоже "Grafana"; при двух настоящих Grafana слот не засчитываем никому
+        # единственному экземпляру с образом Grafana (настроенная цель дампа остается в списке и
+        # со своей сборкой образа); при двух настоящих Grafana слот не засчитываем никому
         legacy_inst = insts[0] if insts else ""
         if code == "grafana":
             images = {str(c.get("name") or ""): str(c.get("image") or "").lower()
