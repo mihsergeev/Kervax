@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.211] - 2026-12-17
+
+- Security: quickstart and the install guide build the caddy proxy with Go 1.27.5 (CVE-2026-97044 and related issues in the Go standard library), `golang.org/x/net` 0.64.0 and `github.com/klauspost/compress` 1.20.2 (CVE-2026-116591). Existing installations pick this up by downloading the new quickstart and running it again, or by updating the caddy build in their compose file the same way.
+
+The panel, the agent and database migrations are unchanged.
+
 ## [1.8.210] - 2026-12-17
 
 - Database dumps from containers and Kubernetes pods read root passwords from `*_PASSWORD_FILE` when the image provides only a secret file, as Bitnami MariaDB charts do, and MySQL/MariaDB dumps use the root user configured by the image. Passwords are still read inside the container and never stored in generated scripts or passed on the host command line. Dump scripts set up before this release keep working as they are; enable the dump again to use the new password lookup.
