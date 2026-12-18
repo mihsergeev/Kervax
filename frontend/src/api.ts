@@ -2887,6 +2887,9 @@ export type Server = {
   // dev_hint - имя похоже на разработку, а пометки нет
   is_dev?: boolean
   dev_hint?: boolean
+  // сервисные алерты молчат (backend app/alert_category.py): до (null - бессрочно), кто и когда
+  // включил и какие виды молчат (список держит бэкенд); null - не молчат
+  services_muted?: ServicesMuted | null
   backup_audit_mutes?: string[] | null // приглушённые находки покрытия (по ключу)
   backup_not_required: boolean // на сервере бэкап не требуется (алерт снят)
   db_dumps_ok: boolean // дампы СУБД настроены отдельно (пункт снят с главной)
@@ -3690,6 +3693,16 @@ export function scanExposure(id: number): Promise<Server> {
   return api<Server>(`/api/servers/${id}/exposure/scan`, { method: 'POST' })
 }
 // Быстрый снуз алертов сервера на N часов (0 = снять).
+// Сервисные алерты сервера молчат: поды, контейнеры, базы, 5xx и логи. Devops-алерты идут как обычно
+// keep - ключи строк, которые алертят и под заглушкой (инфраструктурные юниты: unit:docker.service и т.п.)
+export type ServicesMuted = { until: string | null; by: string; at: string | null; kinds: string[]; keep?: string[] }
+// hours > 0 - на срок, forever - бессрочно, hours 0 - вернуть
+export function muteServerServices(id: number, hours: number, forever = false): Promise<Server> {
+  return api<Server>(`/api/servers/${id}/services-mute`, {
+    method: 'POST',
+    body: JSON.stringify(forever ? { forever: true } : { hours }),
+  })
+}
 export function snoozeServer(id: number, hours: number): Promise<Server> {
   return api<Server>(`/api/servers/${id}/snooze`, {
     method: 'POST',

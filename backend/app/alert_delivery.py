@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import exists, or_, select, update
 from sqlalchemy.orm import aliased
 
+from app import alert_category
 from app import notification_store as store
 from app.models import AlertEvent, AppSetting, Check, CheckIncident, NotificationDelivery, NotificationEvent, NotificationStream, NotificationTransport, Server, TgAlert, User
 
@@ -313,7 +314,15 @@ async def _source_policy(session, row, message, now):
             keys.add(prefix + str(notice["instance"]))
     if keys and keys.issubset(permanent):
         return False
-    deadlines = []
+    # Сервисные алерты сервера молчат (app/alert_category.py): бессрочно - как мьют, на срок - как снуз.
+    # В алерте есть инфраструктурный юнит (docker, kubelet, sshd) - он devops и идет. Его ищем и в
+    # участниках: новый упавший юнит приложения при объявленном docker.service коллектор шлет, ключ у
+    # сообщения - только новый (alert_category.infra_keys, collector.muted_kinds - одно правило)
+    svc_on, svc_until = alert_category.mute(source, now) if isinstance(source, Server) else (False, None)
+    svc_on = svc_on and alert_category.service(kind) and not alert_category.infra_keys(kind, keys, notice)
+    if svc_on and svc_until is None:
+        return False
+    deadlines = [svc_until] if svc_on else []
     if until := _active_until(source.snooze_until, now):
         deadlines.append(until)
     snoozes = (source.alert_snoozes or {}) if isinstance(source, Server) else {}

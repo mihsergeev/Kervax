@@ -68,7 +68,7 @@ from app import fixed as fixed_mod
 from app import restarts as srv_restarts
 from app import ssh_audit
 from app import known as known_mod
-from app import dev_mode
+from app import alert_category, dev_mode
 from app import onboard as onboard_mod
 from app import liveness
 from app import disk_wear
@@ -8687,6 +8687,18 @@ async def _evaluate_servers_serial(
                     mutes.discard(mk)
                     if mk == mute_watch.SERVER:
                         quiet_srv = s.id in maint_srv
+        # Сервисные алерты сервера молчат (app/alert_category.py): их виды - как под снузом вида. После
+        # жизни заглушек: снятый там снуз вида не возвращает его, пока молчат сервисные
+        # own_mutes - без нее: отбой объявленного до заглушки идет по ним (как у снуза вида), а то он
+        # пришел бы пачкой после снятия, при бессрочной - никогда
+        # Юниты инфраструктуры (docker, kubelet, sshd: alert_category.INFRA_UNITS) - devops. Лежит такой
+        # сейчас или он в объявленном - вид units не в svc_mute и алертит как обычно, вместе с ним в
+        # сообщении и юниты приложений (новый упавший юнит приложения - тоже новостью; доставка
+        # пропускает его по docker.service в участниках, alert_category.infra_keys). Иначе упавший демон
+        # Docker под заглушкой не дал бы ни одного алерта
+        svc_mute = alert_category.muted_kinds(s, now, conds.get("units", (0, {}))[1].get("sig") or [])
+        own_mutes = set(mutes)
+        mutes |= svc_mute
         # состояние дебаунса ведём КАЖДЫЙ тик, даже без смены уровня алерта — иначе
         # оно не накопится (при level==prev цикл ниже делает continue без записи).
         # «<тип>_since» — момент начала «жарки» (по времени); throttle — «_streak».
@@ -8904,8 +8916,8 @@ async def _evaluate_servers_serial(
             observed_entry = {k: v for k, v in ent.items() if k != "gone_at"} if report_epoch else ent
             new_k, what = known_mod.step(observed_entry, int(k_ctx["raw"]) if "raw" in k_ctx else k_lvl, k_ctx.get("sig"), now,
                                         confirmed=confirmed)
-            # сервер разработки: про приложение не напоминаем, отметка пишется сразу
-            k_dev = what == "remind" and dev and dev_mode.quiet(kk)
+            # сервер разработки и молчащие сервисные алерты: про приложение не напоминаем, отметка пишется сразу
+            k_dev = what == "remind" and ((dev and dev_mode.quiet(kk)) or kk in svc_mute)
             if new_k != ent:
                 # отметку напоминания - только когда напоминание дошло (как fire_apply): иначе сбой
                 # отправки откладывал следующее на неделю
@@ -9640,8 +9652,9 @@ async def _evaluate_servers_serial(
                 # беду и тогда, когда сообщение о ней не ушло
                 cs["loop"] = looping
                 was_loop = bool(cs.get("alerted_loop"))
-                loop_ok = (r_loop and r_loop["enabled"] and "docker_loop" not in mutes and _rule_scope_ok(r_loop, s)
-                           and name not in dm_loop)
+                loop_rec = (r_loop and r_loop["enabled"] and "docker_loop" not in own_mutes and _rule_scope_ok(r_loop, s)
+                            and name not in dm_loop)
+                loop_ok = loop_rec and "docker_loop" not in mutes
                 if looping and not was_loop and loop_ok:
                     ctx = {"container": name, "restarts": len(loops),
                            "window": round(_DOCKER_LOOP_WINDOW / 60), "policy": policy or "no", "state": state,
@@ -9651,7 +9664,7 @@ async def _evaluate_servers_serial(
                 elif was_loop and not loops:  # рестарты прекратились
                     # Отметку снимаем всегда, отбой шлем только по живому правилу: иначе контейнер,
                     # заглушенный посреди алерта, навсегда оставался "в цикле" на главной.
-                    if loop_ok:
+                    if loop_rec:
                         recoveries.append(instance_back(s, "docker_loop", name,
                             fixed_mod.recovery_text("docker_loop", fix_now["docker_loop"])
                             if "docker_loop" in fix_now else f"{name} больше не перезапускается"))
@@ -9661,8 +9674,9 @@ async def _evaluate_servers_serial(
                 why = docker_down_why(c)
                 is_down = why is not None
                 was_down = bool(cs.get("alerted_down"))
-                down_ok = (r_down and r_down["enabled"] and "docker_down" not in mutes and _rule_scope_ok(r_down, s)
-                           and name not in dm_down)
+                down_rec = (r_down and r_down["enabled"] and "docker_down" not in own_mutes and _rule_scope_ok(r_down, s)
+                            and name not in dm_down)
+                down_ok = down_rec and "docker_down" not in mutes
                 if is_down:
                     since = cs.get("down_since") or now.isoformat()
                     cs["down_since"] = since
@@ -9680,7 +9694,7 @@ async def _evaluate_servers_serial(
                     cs["down_since"] = None
                     cs["down"] = False
                     if was_down:  # снова поднялся; отметку снимаем и у заглушенного
-                        if down_ok:
+                        if down_rec:
                             # не поднялся, но это уже не авария: остановили руками, сняли policy
                             back = (f"контейнер {name} снова работает" if state == "running"
                                     else f"контейнер {name} остановлен штатно, тревога снята")
@@ -9699,7 +9713,8 @@ async def _evaluate_servers_serial(
         rs = units_restarting(s.last_report or {}) if online_now else None
         if rs is not None:
             ul_rule = rules.get("unit_loop")
-            ul_ok = bool(ul_rule and ul_rule["enabled"] and "unit_loop" not in mutes and _rule_scope_ok(ul_rule, s))
+            ul_rec = bool(ul_rule and ul_rule["enabled"] and "unit_loop" not in own_mutes and _rule_scope_ok(ul_rule, s))
+            ul_ok = ul_rec and "unit_loop" not in mutes  # для юнитов инфраструктуры - ul_rec (ниже)
             muted_u = units_muted(s, now)
             ustate = dict(st.get("unit_loops") or {})
             for (sid, kind, name), phase in instance_phases.items():
@@ -9714,7 +9729,7 @@ async def _evaluate_servers_serial(
                     cs["hits"] = []  # перезапуски на прогреве - загрузка, не цикл (как у контейнеров)
                 # отметили "починили" (app/fixed.py): перезапуски до отметки не в счет
                 hits = unit_loop_hits(cs, now, fixed_mod.after(s, "unit_loop"))
-                quiet = name in muted_u or not ul_ok
+                quiet = name in muted_u or not (ul_rec if alert_category.infra_unit(name) else ul_ok)
                 if len(hits) >= _UNIT_LOOP_MIN and not cs["alerted"] and not quiet:
                     count, why = unit_loop_text(u, hits)
                     fires.append(srv_fire(s, "unit_loop", ul_rule, {
@@ -9722,8 +9737,8 @@ async def _evaluate_servers_serial(
                         "_instance": name}))
                     cs["alerted"] = True
                 elif cs["alerted"] and not hits:
-                    # отметку снимаем всегда, отбой шлем только по живому правилу
-                    if not quiet:
+                    # отметку снимаем всегда, отбой шлем только по живому правилу (и под заглушкой сервисных)
+                    if ul_rec and name not in muted_u:
                         recoveries.append(instance_back(s, "unit_loop", name,
                             fixed_mod.recovery_text("unit_loop", fix_now["unit_loop"])
                             if "unit_loop" in fix_now else f"{name} больше не перезапускается"))
@@ -9732,7 +9747,7 @@ async def _evaluate_servers_serial(
             # юнит пропал из списка: счетчик обнулили ручным restart, юнит убрали, перезагрузка
             for gone in [n for n in ustate if n not in seen_u]:
                 cs = ustate.pop(gone)
-                if cs.get("alerted") and ul_ok and gone not in muted_u:
+                if cs.get("alerted") and ul_rec and gone not in muted_u:
                     recoveries.append(instance_back(s, "unit_loop", gone, f"{gone} больше не перезапускается"))
             if ustate != (st.get("unit_loops") or {}):
                 apply(s.id, "unit_loops", ustate)
@@ -9802,7 +9817,8 @@ async def _evaluate_servers_serial(
         # КАЖДУЮ очередь: очередей десятки, и одна разбухшая не должна глушить
         # остальные, а вернувшаяся в норму обязана дать отбой сама по себе.
         qr = rules.get("queue")
-        if online_now and qr and qr["enabled"] and "queue" not in mutes and _rule_scope_ok(qr, s):
+        # под заглушкой сервисных (svc_mute) блок идет ради отбоя объявленного, новое не шлется
+        if online_now and qr and qr["enabled"] and "queue" not in own_mutes and _rule_scope_ok(qr, s):
             qstate = dict(st.get("queues") or {})
             # с какого момента очередь подряд выше порога: глубина у порога давала тревогу и отбой на
             # соседних тиках (у queue_stuck это лечили выдержкой в 1.8.9)
@@ -9835,7 +9851,7 @@ async def _evaluate_servers_serial(
                         qsince.pop(key, None)
                     over = _parse_iso(str(qsince.get(key) or ""))
                     held = over is not None and (now - over).total_seconds() >= _QUEUE_HOLD_S
-                    if depth >= thr and held and not was and not warm:
+                    if depth >= thr and held and not was and not warm and "queue" not in mutes:
                         # на прогреве потребители еще встают: переросла и не разобралась - после
                         ctx = {"queue": q.get("name") or "?", "source": src or "rabbitmq",
                                "value": depth, "threshold": thr, "_instance": key}
@@ -10370,7 +10386,7 @@ def _would_alert(s: Server, key: str, rules: dict, now: datetime) -> bool:
     rule = rules.get(key)
     if rule is not None and (not rule.get("enabled", True) or not _rule_scope_ok(rule, s)):
         return False
-    mutes = set(s.alert_mutes or [])
+    mutes = set(s.alert_mutes or []) | alert_category.muted_kinds(s, now)
     for k, until in (s.alert_snoozes or {}).items():
         u = _parse_iso(until)
         if u is not None and u > now:

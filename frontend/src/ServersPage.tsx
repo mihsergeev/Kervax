@@ -87,6 +87,7 @@ import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSign
 import { ServerDeleteDialog } from './ServerDeleteDialog'
 import { toastError } from './toast'
 import { useUrlCard, useUrlParam } from './deeplink'
+import { ServicesMuteBar } from './ServicesMute'
 import { CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { fmtBytes, fmtDur, rateUnits, timeUnits } from './units'
 import { systemdUnitArg } from './shell'
@@ -7314,8 +7315,9 @@ function ServerDetail({
   const cur = DETAIL_SECTIONS.find((x) => x.id === active) ?? DETAIL_SECTIONS[0]
   // на сводке строками: проблемы из другого раздела панели (со ссылкой туда) и то, у чего нет
   // своего раздела. Часы и DNS не здесь: у них свои блоки с тем, что делать
-  // сервер разработки: виды приложений там же, серым после настоящих (backend app/dev_mode.py)
-  const ovIssues = [...issues, ...srvMuted(s, t).filter((i) => i.dev)].filter(
+  // сервер разработки: виды приложений там же, серым после настоящих (backend app/dev_mode.py); так же
+  // то, что молчит из-за заглушки сервисных алертов (backend app/alert_category.py)
+  const ovIssues = [...issues, ...srvMuted(s, t).filter((i) => i.dev || i.svc)].filter(
     (i) => i.section || (i.kind !== 'offline' && i.kind !== 'clock' && i.kind !== 'dns' && (secOfLink(i.sec) ?? 'overview') === 'overview'),
   )
   const known = s.known_issues ?? {}
@@ -7363,16 +7365,18 @@ function ServerDetail({
                     foot={t('Пока тормозят резолверы провайдера: systemd-resolved спросит их вместе с резолверами сети и возьмет первый ответ.')} />}
         </div>
       ))}
+      <ServicesMuteBar server={s} canEdit={!isViewer} onChanged={onChanged} compact />
       <OvRows
         rows={ovIssues.map((i) => ({
           tone: i.tone,
           text: i.text,
           since: i.since,
           dev: i.dev,
+          muted: i.svc,
           act: i.section && onOpenSection
             ? { label: t(SECTION_LABEL[i.section] ?? i.section), onClick: () => onOpenSection(i.section!, i.srv, i.sec) }
             : undefined,
-          fix: !isViewer && !i.dev && i.kind && FIX_KINDS.has(i.kind)
+          fix: !isViewer && !i.dev && !i.svc && i.kind && FIX_KINDS.has(i.kind)
             ? () => setFixFor({ kind: i.kind!, title: i.text, known: !!s.alert_since?.[i.kind!] })
             : undefined,
         }))}
@@ -8023,6 +8027,7 @@ function ServerDetail({
 
         {active === 'alerts' && (
           <div className="srv-sec">
+            <ServicesMuteBar server={s} canEdit={!isViewer} onChanged={onChanged} />
             {!isViewer ? (
               <SnoozeBar
                 windows={windows}

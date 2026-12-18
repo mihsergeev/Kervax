@@ -114,6 +114,7 @@ export type OvRow = {
   since?: string | null
   act?: { label: string; onClick: () => void }
   dev?: boolean // сервер разработки, вид приложения: серым с пометкой (backend app/dev_mode.py)
+  muted?: boolean // молчат сервисные алерты сервера: серым с пометкой (backend app/alert_category.py)
   fix?: () => void // починили: закрыть алерт сейчас (FixedDialog.tsx)
 }
 export function OvRows({ rows }: { rows: OvRow[] }) {
@@ -123,8 +124,10 @@ export function OvRows({ rows }: { rows: OvRow[] }) {
     <div className="ov-issues">
       {rows.map((i, n) => (
         <div key={n} className="ov-issue">
-          <span className={`lk-dot ${i.dev ? 'lk-dot-idle' : i.tone === 't-down' ? 'lk-dot-bad' : 'lk-dot-warn'}`} />
-          <span className={`ov-issue-text${i.dev ? ' muted' : ''}`}>{i.dev ? t('разработка: {text}', { text: i.text }) : i.text}</span>
+          <span className={`lk-dot ${i.dev || i.muted ? 'lk-dot-idle' : i.tone === 't-down' ? 'lk-dot-bad' : 'lk-dot-warn'}`} />
+          <span className={`ov-issue-text${i.dev || i.muted ? ' muted' : ''}`}>
+            {i.dev ? t('разработка: {text}', { text: i.text }) : i.muted ? t('заглушено: {text}', { text: i.text }) : i.text}
+          </span>
           {sinceShort(i.since, t) && <span className="muted small">{sinceShort(i.since, t)}</span>}
           {i.fix && (
             <button className="ghost small row-act" title={t('Починили: убрать алерт сейчас и считать заново')}

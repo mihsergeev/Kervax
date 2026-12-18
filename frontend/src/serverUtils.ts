@@ -1,4 +1,4 @@
-import type { BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, UnitsBlock, WebRate } from './api'
+import type { BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
 import { tr } from './i18n'
 import { fmtBytes } from './units'
 
@@ -104,10 +104,11 @@ export function srvRamPct(s: Server): number | null {
 // section и srv - куда вести с главной, если проблема не про карточку сервера (см. ServerProblem)
 // level - уровень с бэкенда (тот же, что у алерта): по нему мьют вида с уровнем (units@1)
 // dev - сервер разработки, вид приложения (backend app/dev_mode.py): как заглушенное, серым
+// svc - заглушено только тем, что молчат сервисные алерты сервера (backend app/alert_category.py)
 export type SrvIssue = {
   tone: 't-down' | 't-degraded'; text: string; sec?: string; mute?: string; kind?: string; since?: string | null
   section?: 'kuber' | 'services' | 'backups' | 'docker'; srv?: boolean; level?: number; dev?: boolean
-  listenPort?: number
+  listenPort?: number; svc?: boolean
 }
 
 // Сколько длится проблема, коротко: "40 мин", "5 ч", "3 дн". Меньше минуты - пусто: только что
@@ -203,20 +204,39 @@ export function srvKnownOf(s: Server, i: SrvIssue): KnownIssue | null {
 }
 
 // Проблемы сервера без приглушенных и без известных: известные показываются отдельно (srvKnown)
-// Заглушенное у сервера сейчас: насовсем и на время (снуз 🔕 с главной на час, день, неделю)
-export function srvMutesNow(s: Server): Set<string> {
+// Заглушенное у сервера сейчас: насовсем и на время (снуз 🔕 с главной на час, день, неделю) и виды,
+// которые молчат, пока молчат сервисные алерты сервера (services - учитывать ли их)
+export function srvMutesNow(s: Server, services = true): Set<string> {
   const out = new Set(s.alert_mutes ?? [])
   const now = Date.now()
   for (const [k, u] of Object.entries(s.alert_snoozes ?? {})) if (Date.parse(u) > now) out.add(k)
+  if (services) for (const k of srvServicesMuted(s)?.kinds ?? []) out.add(k)
   return out
+}
+
+// Сервисные алерты сервера молчат (backend app/alert_category.py): действующая заглушка или null.
+// Срок мог выйти после загрузки списка: тогда ее уже нет
+export function srvServicesMuted(s: Server, now = Date.now()): ServicesMuted | null {
+  const m = s.services_muted
+  if (!m) return null
+  return m.until && Date.parse(m.until) <= now ? null : m
+}
+
+// Строка молчит: своими заглушками (own - srvMutesNow без сервисных) или потому, что молчат сервисные
+// алерты сервера и ее вид сервисный. Кроме строк из keep (инфраструктурные юниты: docker, kubelet, sshd)
+function issueMuted(s: Server, i: SrvIssue, own: Set<string>): boolean {
+  if (srvIssueMuted(i, own)) return true
+  const m = srvServicesMuted(s)
+  if (!m || !i.kind || !m.kinds.includes(i.kind)) return false
+  return !(i.mute && (m.keep ?? []).includes(i.mute))
 }
 
 export function srvIssues(
   s: Server,
   t: (k: string, p?: Record<string, string | number>) => string,
 ): SrvIssue[] {
-  const mutes = srvMutesNow(s)
-  return srvIssuesRaw(s, t).filter((i) => !i.dev && !srvIssueMuted(i, mutes) && !srvKnownOf(s, i))
+  const own = srvMutesNow(s, false)
+  return srvIssuesRaw(s, t).filter((i) => !i.dev && !issueMuted(s, i, own) && !srvKnownOf(s, i))
 }
 
 // Приглушенные проблемы сервера: на главной их нет, а в карточке раздел с такой проблемой серый с
@@ -226,8 +246,9 @@ export function srvMuted(
   s: Server,
   t: (k: string, p?: Record<string, string | number>) => string,
 ): SrvIssue[] {
-  const mutes = srvMutesNow(s)
-  return srvIssuesRaw(s, t).flatMap((i) => (srvIssueMuted(i, mutes) ? [{ ...i, dev: false }] : i.dev ? [i] : []))
+  const own = srvMutesNow(s, false)
+  return srvIssuesRaw(s, t).flatMap((i) => (issueMuted(s, i, own)
+    ? [{ ...i, dev: false, svc: !srvIssueMuted(i, own) }] : i.dev ? [i] : []))
 }
 
 // Известные проблемы сервера: что сломано и что про это написали
@@ -235,10 +256,10 @@ export function srvKnown(
   s: Server,
   t: (k: string, p?: Record<string, string | number>) => string,
 ): (SrvIssue & { known: KnownIssue })[] {
-  const mutes = srvMutesNow(s)
+  const own = srvMutesNow(s, false)
   return srvIssuesRaw(s, t).flatMap((i) => {
     const k = srvKnownOf(s, i)
-    return k && !i.dev && !srvIssueMuted(i, mutes) ? [{ ...i, known: k }] : []
+    return k && !i.dev && !issueMuted(s, i, own) ? [{ ...i, known: k }] : []
   })
 }
 

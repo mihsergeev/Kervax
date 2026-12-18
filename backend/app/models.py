@@ -953,6 +953,9 @@ class Server(Base):
     backup_mirror_sync: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # сервер разработки (app/dev_mode.py): поведение приложений не будит алертами, в панели серым
     is_dev: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # сервисные алерты молчат (app/alert_category.py): {"until": ISO или None - бессрочно, "by", "at"};
+    # None - заглушки нет. Devops-алерты сервера идут как обычно
+    services_mute: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

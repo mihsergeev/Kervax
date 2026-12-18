@@ -9,6 +9,7 @@ import {
   listServers,
   localProbeSuggestions,
   muteServerKeys,
+  muteServerServices,
   retireListeningPort,
   snoozeServer,
   snoozeServerAlert,
@@ -24,7 +25,7 @@ import {
   type KnownIssue,
 } from './api'
 import type { Section } from './App'
-import { backupAlive, backupDest, backupDestWhere, backupWindowNote, dbAuditNames, knownText, dockRiskText, knownActive, proxyBuilt, shortList, sinceShort, srvIssues, srvKnown, knownMeta, tallyTile, type TallyTile } from './serverUtils'
+import { backupAlive, backupDest, backupDestWhere, backupWindowNote, dbAuditNames, knownText, dockRiskText, knownActive, proxyBuilt, shortList, sinceShort, srvIssues, srvKnown, srvServicesMuted, knownMeta, tallyTile, type TallyTile } from './serverUtils'
 import { RecheckButton, RecheckSummary, recheckKey, recheckUnavailable, useAlertRechecks, type RecheckRef } from './AlertRecheck'
 import { KnownDialog } from './KnownDialog'
 import { FIX_KINDS } from './FixedDialog'
@@ -1119,6 +1120,18 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     ? srvList.map((s) => ({ s, items: wideMutes(s, t) })).filter((x) => x.items.length > 0)
         .sort((a, b) => a.s.name.localeCompare(b.s.name))
     : []
+  // сервисные алерты сервера молчат (backend app/alert_category.py): их проблемы на главную не идут, а
+  // сам сервер - строкой "к сведению" с возвратом
+  const svcRows = canSee('servers')
+    ? srvList.flatMap((s) => {
+        const m = srvServicesMuted(s)
+        return m ? [{ s, m }] : []
+      }).sort((a, b) => a.s.name.localeCompare(b.s.name))
+    : []
+  const liftSvc = (s: Server) => {
+    setWideBusy(`svc|${s.id}`)
+    muteServerServices(s.id, 0).then(load).catch(toastError).finally(() => setWideBusy(''))
+  }
   // вернуть: снять ключ теми же ручками, что в "Заглушено" (mutes.tsx liftMute) - снуз на 0 часов
   const liftWide = (s: Server, i: WideMute) => {
     const id = `${s.id}|${i.key}|${i.until ?? ''}`
@@ -1618,6 +1631,44 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
             </button>
           </div>
         )}
+      </>
+    ),
+  })
+  if (svcRows.length > 0) blocks.push({
+    key: 'svcmute', icon: '🔕', title: t('Сервисные алерты молчат'), count: svcRows.length, tone: 'soft',
+    body: (
+      <>
+        <div className="muted small home-attention-note">
+          {t('Молчат поды, контейнеры, юниты, очереди, базы, 5xx и ошибки в логах. Недоступность, CPU, память, диски и бэкапы алертят как обычно')}
+        </div>
+        <div className="home-attention-list">
+          {svcRows.map(({ s, m }) => (
+            <div key={s.id} role="button" tabIndex={0} className="home-attention-row home-attention-muted"
+              onClick={() => onOpen('servers', s.id)}
+              onKeyDown={(ev) => ev.key === 'Enter' && ev.target === ev.currentTarget && onOpen('servers', s.id)}>
+              <span className="lk-dot" />
+              <span className="home-attention-ico">🔕</span>
+              <span className="home-attention-txt">
+                <CountryFlag code={s.country} /> <b>{s.name}</b>
+                <span className="muted">
+                  {' '}({m.until ? t('до {d}', { d: whenText(m.until) }) : t('бессрочно')}
+                  {m.by ? `, ${t('включил {who}', { who: m.by })}` : ''})
+                </span>
+                {!isViewer && (
+                  <>
+                    {' '}
+                    <button className="linklike small" disabled={!!wideBusy}
+                      title={t('Вернуть сервисные алерты')}
+                      onClick={(e) => { e.stopPropagation(); liftSvc(s) }}>
+                      {wideBusy === `svc|${s.id}` ? '...' : t('вернуть')}
+                    </button>
+                  </>
+                )}
+              </span>
+              <span className="home-open">→</span>
+            </div>
+          ))}
+        </div>
       </>
     ),
   })

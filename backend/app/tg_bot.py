@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from app import alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
+from app import alert_category, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
 from app import kube_expiry as kube_expiry_mod
 from app.config import Settings, get_settings
 from app.deps import group_allowed, section_allowed
@@ -124,6 +124,13 @@ def _aware(t: datetime | None) -> datetime | None:
     if t is None:
         return None
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def _repeat_mutes(row: TgAlert) -> list[str]:
+    """Ключи для сообщения повтора и эскалации: вещи алерта и его инфраструктурные юниты (undo["infra"],
+    tg_buttons.prepare) - по ним доставка пропускает повтор про docker.service под заглушкой сервисных."""
+    undo = row.undo or {}
+    return list(dict.fromkeys([*(undo.get("keys") or []), *(undo.get("infra") or [])]))
 
 
 def _item_keys(row: TgAlert) -> list[str]:
@@ -335,6 +342,8 @@ async def apply(session, row: TgAlert, op: str, who: str, user: User | None,
         undo["fix"], undo["fix_by"] = True, who[:64]
         row.undo = undo
         return "Отмечено: починили, алерт закроется", "alert_fixed"
+    if op in (tg_buttons.OP_SVC, tg_buttons.OP_SVC_UNDO):
+        return await _services(session, row, op, user, now, tz)
     if op == tg_buttons.OP_UNDO:
         how = undo.pop("mute", None)
         if how is None:
@@ -361,6 +370,71 @@ async def apply(session, row: TgAlert, op: str, who: str, user: User | None,
     return f"Заглушено {label}", "tg_mute"
 
 
+async def _services(session, row: TgAlert, op: str, user: User, now: datetime, tz: str) -> tuple[str, str]:
+    """Кнопка "сервисные сутки" (app/alert_category.py): сервисные алерты сервера молчат 24 ч, devops идут.
+    Вернуть - снимает только поставленную этой кнопкой и возвращает прежнюю, если та еще действует (в
+    панели стояла на 1 ч, кнопкой - сутки, вернули - снова 1 ч). Заглушку, которую в панели уже сняли или
+    поставили заново (другой at), не трогает: только перерисовывает сообщение (_REDRAW, без журнала)."""
+    undo = dict(row.undo or {})
+    obj, ids = _ref(row)
+    if obj != "srv" or not ids or not alert_category.service(row.kind):
+        return "Не к чему применить", ""
+    servers = [s for s in [await session.get(Server, i) for i in ids] if s is not None]
+    if not servers:
+        return "Сервер удален", ""
+    if op == tg_buttons.OP_SVC_UNDO:
+        how = undo.pop("svc", None)
+        if how is None:
+            return "Сервисные уже не заглушены этой кнопкой", ""
+        mine = [s for s in servers if isinstance(s.services_mute, dict)
+                and s.services_mute.get("at") == (how.get("set") or {}).get(str(s.id))]
+        back: list[datetime] = []
+        for s in mine:
+            prev = (how.get("prev") or {}).get(str(s.id))
+            s.services_mute = dict(prev) if isinstance(prev, dict) else None
+            on, u = alert_category.mute(s, now)
+            if not on:
+                alert_category.turn_off(s)  # прежняя за это время истекла - снимаем
+            elif u is not None:
+                back.append(u)
+        at = tg_buttons.hhmm(now, tz, now)
+        row.undo = undo
+        if not mine:
+            undo["svc_line"] = "↩️ заглушку сервисных уже сняли или поменяли в панели"
+            return "Заглушку уже сняли или поменяли в панели: ничего не трогаю", _REDRAW
+        if back and len(back) == len(mine):
+            prev_at = tg_buttons.hhmm(max(back), tz, now)
+            undo["svc_line"] = f"↩️ {user.username} вернул прежнюю заглушку сервисных (до {prev_at}) в {at}"
+            return f"Вернул прежнюю заглушку: сервисные молчат до {prev_at}", alert_category.AUDIT_ON
+        undo["svc_line"] = f"↩️ {user.username} вернул сервисные алерты в {at}"
+        return "Сервисные алерты вернулись", alert_category.AUDIT_OFF
+    if "svc" in undo:
+        return "Уже молчат", ""
+    until = now + timedelta(hours=tg_buttons.SVC_HOURS)
+
+    def longer(s) -> bool:
+        on, u = alert_category.mute(s, now)
+        return on and (u is None or u >= until)
+
+    todo = [s for s in servers if not longer(s)]
+    if not todo:
+        _on, u = alert_category.mute(servers[0], now)
+        return "Уже молчат " + (f"до {tg_buttons.hhmm(u, tz, now)}" if u else "бессрочно"), ""
+    # прежняя заглушка (короче суток), чтобы "вернуть" поставило ее обратно, как у снуза (_unmute)
+    prev = {str(s.id): dict(s.services_mute) for s in todo if alert_category.mute(s, now)[0]}
+    put = {str(s.id): alert_category.turn_on(s, now, user.username, tg_buttons.SVC_HOURS)["at"] for s in todo}
+    undo["svc"] = {"set": put, "until": until.isoformat(), **({"prev": prev} if prev else {})}
+    undo["svc_line"] = (f"🔕 сервисные алерты сервера молчат до {tg_buttons.hhmm(until, tz, now)} · "
+                        f"{user.username}")
+    row.undo = undo
+    return "Сервисные алерты сервера молчат сутки, devops идут", alert_category.AUDIT_ON
+
+
+# действие кнопки без записи в журнал, но с перерисовкой сообщения (handle_callback): нажали "вернуть", а
+# в панели уже все поменяли - в сообщении не должно остаться старой строки и кнопки
+_REDRAW = "-redraw"
+
+
 async def _refresh(cfg: dict, row: TgAlert, tz: str) -> None:
     """Дописать статус во все копии алерта и поменять кнопки."""
     text = tg_buttons.row_text(row, tz)
@@ -376,9 +450,13 @@ async def _srv_wanted(session, row: TgAlert, sid: int, now: datetime,
     s = await session.get(Server, sid)
     if s is None or not s.enabled:
         return False
-    if (s.snooze_until is not None and _aware(s.snooze_until) > now) or row.kind in _server_mutes(s, now):
-        return False
     keys = _item_keys(row) if keys is None else keys
+    # алерт про инфраструктурный юнит (docker.service: в вещах или undo["infra"]) - devops, заглушка
+    # сервисных его не глушит: повтор и эскалация идут, как шел и сам алерт (alert_delivery._source_policy)
+    infra = bool((row.undo or {}).get("infra")) or any(alert_category.infra_key(k) for k in keys)
+    if (s.snooze_until is not None and _aware(s.snooze_until) > now) or row.kind in _server_mutes(
+            s, now, services=not infra):
+        return False
     if keys:
         # глушили поштучно (кнопкой или в панели): все вещи алерта заглушены - не повторять
         cur = set(s.alert_mutes or []) | {k for k, v in (s.alert_snoozes or {}).items()
@@ -470,7 +548,7 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
             mins = int((now - _aware(row.ts)).total_seconds() // 60) if row.ts else esc["after_min"]
             text = f"⏰ Никто не взял за {mins} мин\n\n" + tg_buttons.row_text(row, tz, now)
             message = alerts.Msg(text, row.section, row.grp, row.kind, row.target,
-                                 ref=row.ref, mutes=list((row.undo or {}).get("keys") or []))
+                                 ref=row.ref, mutes=_repeat_mutes(row))
             # учетке - только про ее разделы и группы, как и личные алерты (alerts.wants): повтор
             # не повод показать ей сервер или монитор, которого она не видит в панели
             chats = list(dict.fromkeys(c for c in base + [u.tg_chat_id for u in users if alerts.wants(u, message)]
@@ -526,7 +604,7 @@ async def dup_catchup(session_factory, settings: Settings, now: datetime | None 
             mins = int((now - _aware(row.ts)).total_seconds() // 60)
             text = f"⏰ В чате группы никто не взял за {mins} мин\n\n" + tg_buttons.row_text(row, tz, now)
             message = alerts.Msg(text, row.section, row.grp, row.kind, row.target,
-                                 ref=row.ref, mutes=list((row.undo or {}).get("keys") or []))
+                                 ref=row.ref, mutes=_repeat_mutes(row))
             pending.append((row.id, chat, alerts.short_message(message, 'HTML')))
         await session.commit()
     from app import alert_delivery, alert_delivery_actions
@@ -560,8 +638,9 @@ async def handle_callback(session_factory, cfg: dict, cq: dict, now: datetime) -
                 toast, action = await apply(session, row, op, who, user, now, cfg.get("tz") or "UTC")
                 await session.commit()
                 if action:
-                    await audit.record(session, f"tg:{who}", action, row.target,
-                                       f"{row.kind} {op}")
+                    if action != _REDRAW:
+                        await audit.record(session, f"tg:{who}", action, row.target,
+                                           f"{row.kind} {op}")
                     await session.refresh(row)
                 else:
                     row = None
@@ -590,8 +669,12 @@ def _label(kind: str) -> str:
     return settings_store.SERVER_ALERT_KINDS.get(kind, (kind, ""))[0]
 
 
-def _server_mutes(s: Server, now: datetime) -> set[str]:
+def _server_mutes(s: Server, now: datetime, services: bool = True) -> set[str]:
+    # и виды, которые молчат из-за заглушки сервисных алертов (app/alert_category.py; units - нет, пока
+    # лежит инфраструктурный юнит); services=False - без нее
     mutes = set(m for m in (s.alert_mutes or []) if ":" not in m)
+    if services:
+        mutes |= alert_category.muted_kinds(s, now)
     for k, v in (s.alert_snoozes or {}).items():
         t = _parse(v)
         if t is not None and t > now:
@@ -662,6 +745,11 @@ async def mutes_text(session, user: User | None, now: datetime, tz: str) -> str:
         parts = []
         if s.snooze_until is not None and _aware(s.snooze_until) > now:
             parts.append(f"весь сервер до {tg_buttons.hhmm(_aware(s.snooze_until), tz, now)}")
+        svc_on, svc_until = alert_category.mute(s, now)
+        if svc_on:
+            parts.append("сервисные алерты " + (f"до {tg_buttons.hhmm(svc_until, tz, now)}" if svc_until else "бессрочно")
+                         + ("" if "units" in alert_category.muted_kinds(s, now)
+                            else " (юниты алертят: лежит инфраструктурный)"))
         for k, v in sorted((s.alert_snoozes or {}).items()):
             t = _parse(v)
             if t is not None and t > now:

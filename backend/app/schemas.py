@@ -517,6 +517,16 @@ class SnoozeIn(BaseModel):
     hours: float = Field(ge=0, le=24 * 30)  # до 30 дней
 
 
+class ServicesMuteIn(BaseModel):
+    """Сервисные алерты сервера молчат (app/alert_category.py): на N часов, бессрочно (forever) или
+    снять (hours 0 без forever). Devops-алерты сервера идут как обычно."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hours: float = Field(default=0, ge=0, le=24 * 30)
+    forever: bool = False
+
+
 class AlertSnoozeIn(BaseModel):
     """Точечный снуз ОДНОГО типа алерта сервера на N часов (0 = снять)."""
 
@@ -1915,6 +1925,9 @@ class ServerOut(BaseModel):
     # сервер разработки (app/dev_mode.py); dev_hint - имя похоже на разработку, а пометки нет
     is_dev: bool = False
     dev_hint: bool = False
+    # сервисные алерты молчат (app/alert_category.py): до (None - бессрочно), кто и когда включил и
+    # какие виды молчат; None - не молчат
+    services_muted: dict | None = None
     # что открыто в интернет: последняя внешняя проверка портов (app/exposure.py)
     exposure: dict | None = None
     # что сделать с ОС ноды (os_support.advice): конец поддержки, перезагрузка, обновления

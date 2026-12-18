@@ -736,3 +736,200 @@ async def test_storm_old_undo_records_still_work(client, tg):
     await _press(f, aid, "un")
     async with f() as s:
         assert "disk" not in ((await s.get(Server, sid)).alert_mutes or [])
+
+
+# --- кнопка "сервисные сутки" (app/alert_category.py) ---
+
+def _texts(kb: dict) -> list[str]:
+    return [b["text"] for r in kb["inline_keyboard"] for b in r]
+
+
+def test_services_button_only_for_service_kinds():
+    kb = tg_buttons.keyboard(5, "kube_restarts")
+    assert "🔕 сервисные сутки" in _texts(kb)
+    assert kb["inline_keyboard"][1] == [{"text": "🔕 сервисные сутки", "callback_data": "kx:5:sv"}]
+    assert all(len(r) <= 3 for r in kb["inline_keyboard"])
+    assert "↩️ Вернуть сервисные" in _texts(tg_buttons.keyboard(5, "web_5xx", svc=True))
+    for kind in ("disk", "offline", "cpu", "oom", "access_change", "down", "ssl"):
+        assert not any("сервисн" in t for t in _texts(tg_buttons.keyboard(5, kind))), kind
+    assert all(len(f"kx:{2**31}:{op}".encode()) <= 64 for op in tg_buttons.OPS)
+
+
+async def test_services_button_mutes_day_audits_and_undo(client, auth_headers, tg):
+    f = _factory(client)
+    sid = await _server(f, name="srv-a")
+    aid = await _row(f, f"srv:{sid}", "kube_restarts")
+    await _press(f, aid, tg_buttons.OP_SVC)
+    assert tg.of("answerCallbackQuery")[-1]["text"].startswith("Сервисные алерты сервера молчат сутки")
+    async with f() as s:
+        m = (await s.get(Server, sid)).services_mute
+        row = await s.get(TgAlert, aid)
+    assert datetime.fromisoformat(m["until"]) == NOW + timedelta(hours=24) and m["by"] == "@petya"
+    assert not row.muted and row.undo["svc_line"] == "🔕 сервисные алерты сервера молчат до 15:00 15.10 · @petya"
+    edit = tg.of("editMessageText")[-1]
+    assert "сервисные алерты сервера молчат до 15:00 15.10 · @petya" in edit["text"]
+    assert "↩️ Вернуть сервисные" in _texts(edit["reply_markup"])
+    r = await client.get("/api/audit", headers=auth_headers)
+    assert any(a["action"] == "server_services_mute" and a["username"] == "tg:@petya" for a in r.json())
+    await _press(f, aid, tg_buttons.OP_SVC_UNDO)
+    assert tg.of("answerCallbackQuery")[-1]["text"] == "Сервисные алерты вернулись"
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute is None
+    assert "🔕 сервисные сутки" in _texts(tg.of("editMessageText")[-1]["reply_markup"])
+    r = await client.get("/api/audit", headers=auth_headers)
+    assert any(a["action"] == "server_services_unmute" and a["username"] == "tg:@petya" for a in r.json())
+
+
+async def test_services_undo_keeps_mute_reset_in_panel(client, tg):
+    f = _factory(client)
+    sid = await _server(f, name="srv-a")
+    aid = await _row(f, f"srv:{sid}", "db_health")
+    await _press(f, aid, tg_buttons.OP_SVC)
+    async with f() as s:
+        (await s.get(Server, sid)).services_mute = {"until": None, "by": "admin", "at": NOW.isoformat() + "x"}
+        await s.commit()
+    await _press(f, aid, tg_buttons.OP_SVC_UNDO)
+    assert "уже сняли или поменяли" in tg.of("answerCallbackQuery")[-1]["text"]
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute["by"] == "admin"
+
+
+async def test_services_button_does_not_shorten_longer_mute(client, tg):
+    f = _factory(client)
+    sid = await _server(f, name="srv-a", services_mute={"until": None, "by": "admin", "at": NOW.isoformat()})
+    aid = await _row(f, f"srv:{sid}", "web_5xx")
+    await _press(f, aid, tg_buttons.OP_SVC)
+    assert tg.of("answerCallbackQuery")[-1]["text"] == "Уже молчат бессрочно"
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute == {"until": None, "by": "admin", "at": NOW.isoformat()}
+        assert "svc" not in ((await s.get(TgAlert, aid)).undo or {})
+
+
+async def test_services_button_refused_for_viewer_foreign_group_and_devops(client, tg):
+    f = _factory(client)
+    async with f() as s:
+        s.add(User(username="guest", password_hash="x", role="viewer", tg_chat_id="555"))
+        await s.commit()
+    sid = await _server(f, name="srv-a", group_name="web")
+    aid = await _row(f, f"srv:{sid}", "kube_restarts")
+    await _press(f, aid, tg_buttons.OP_SVC)
+    assert tg.of("answerCallbackQuery")[-1]["text"] == "Нужны права оператора"
+    other = await _server(f, name="srv-b", group_name="db")
+    await _linked(f, uid="556", name="@ops", sections=["servers"], server_groups=["web"])
+    foreign = await _row(f, f"srv:{other}", "kube_restarts")
+    await _press(f, foreign, tg_buttons.OP_SVC, frm={"id": 556, "username": "ops"})
+    assert "доступа" in tg.of("answerCallbackQuery")[-1]["text"]
+    devops = await _row(f, f"srv:{sid}", "disk")
+    await _press(f, devops, tg_buttons.OP_SVC, frm={"id": 556, "username": "ops"})
+    assert tg.of("answerCallbackQuery")[-1]["text"] == "Не к чему применить"
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute is None
+        assert (await s.get(Server, other)).services_mute is None
+
+
+async def test_services_undo_redraws_when_reset_in_panel(client, auth_headers, tg):
+    # заглушку сняли в панели: "вернуть" ничего не трогает и в журнал не пишет, но сообщение
+    # перерисовывается - старой строки "молчат до" и кнопки "вернуть" в нем не остается
+    f = _factory(client)
+    sid = await _server(f, name="srv-a")
+    aid = await _row(f, f"srv:{sid}", "web_5xx")
+    await _press(f, aid, tg_buttons.OP_SVC)
+    async with f() as s:
+        (await s.get(Server, sid)).services_mute = None
+        await s.commit()
+    edits = len(tg.of("editMessageText"))
+    await _press(f, aid, tg_buttons.OP_SVC_UNDO)
+    assert "уже сняли или поменяли" in tg.of("answerCallbackQuery")[-1]["text"]
+    assert len(tg.of("editMessageText")) == edits + 1
+    edit = tg.of("editMessageText")[-1]
+    assert "молчат до" not in edit["text"] and "уже сняли или поменяли в панели" in edit["text"]
+    assert "↩️ Вернуть сервисные" not in _texts(edit["reply_markup"])
+    assert "🔕 сервисные сутки" in _texts(edit["reply_markup"])
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute is None
+    r = await client.get("/api/audit", headers=auth_headers)
+    assert not any(a["action"] == "server_services_unmute" for a in r.json())
+
+
+async def test_services_undo_restores_previous_mute(client, tg):
+    # в панели стояла на 1 ч, кнопкой - сутки, "вернуть" - снова тот же 1 ч, а не без заглушки
+    f = _factory(client)
+    prev = {"until": (NOW + timedelta(hours=1)).isoformat(), "by": "admin", "at": (NOW - timedelta(minutes=5)).isoformat()}
+    sid = await _server(f, name="srv-a", services_mute=prev)
+    aid = await _row(f, f"srv:{sid}", "db_health")
+    await _press(f, aid, tg_buttons.OP_SVC)
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute["by"] == "@petya"
+    await _press(f, aid, tg_buttons.OP_SVC_UNDO)
+    assert tg.of("answerCallbackQuery")[-1]["text"] == "Вернул прежнюю заглушку: сервисные молчат до 16:00"
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute == prev
+    assert "вернул прежнюю заглушку сервисных (до 16:00)" in tg.of("editMessageText")[-1]["text"]
+
+
+async def test_services_undo_drops_previous_mute_that_expired(client, tg):
+    f = _factory(client)
+    prev = {"until": (NOW - timedelta(minutes=1)).isoformat(), "by": "admin", "at": NOW.isoformat()}
+    sid = await _server(f, name="srv-a")
+    aid = await _row(f, f"srv:{sid}", "db_health")
+    await _press(f, aid, tg_buttons.OP_SVC)
+    async with f() as s:
+        row = await s.get(TgAlert, aid)
+        row.undo = {**row.undo, "svc": {**row.undo["svc"], "prev": {str(sid): prev}}}
+        await s.commit()
+    await _press(f, aid, tg_buttons.OP_SVC_UNDO)
+    assert tg.of("answerCallbackQuery")[-1]["text"] == "Сервисные алерты вернулись"
+    async with f() as s:
+        assert (await s.get(Server, sid)).services_mute is None
+
+
+async def test_services_mute_infra_unit_alert_repeats_and_escalates(client, tg):
+    # под заглушкой сервисных docker.service в цикле перезапусков: первый алерт ушел, повтор "никто не
+    # взял" и эскалация тоже идут (unit_loop без поштучных ключей - юнит из экземпляра в undo["infra"]).
+    # Юнит приложения под той же заглушкой не повторяется
+    f = _factory(client)
+    await _esc_setup(f, kinds=["unit_loop", "units"])
+    mute = {"until": (NOW + timedelta(hours=24)).isoformat(), "by": "admin", "at": NOW.isoformat()}
+    sid = await _server(f, name="srv-a", services_mute=mute, alert_state={"units": 2, "units_sig": ["app-worker.service"]})
+    loop = alerts.Msg("🔴 srv-a: docker.service перезапускается в цикле", "servers", "", "unit_loop", "srv-a",
+                      ref=f"srv:{sid}")
+    loop.notice = {"stream": f"server:{sid}:unit_loop:docker.service", "instance": "docker.service",
+                   "members": [], "level": 2}
+    app = alerts.Msg("🔴 srv-a: упал app-worker.service", "servers", "", "units", "srv-a", ref=f"srv:{sid}",
+                     mutes=["unit:app-worker.service"])
+    app.notice = {"stream": f"server:{sid}:units", "members": ["app-worker.service|level:2"], "level": 2}
+    ids = await tg_buttons.prepare(f, [loop, app])
+    async with f() as s:
+        for aid in ids.values():
+            row = await s.get(TgAlert, aid)
+            row.messages, row.ts = [{"chat": "-100", "id": 7}], NOW - timedelta(minutes=20)
+        await s.commit()
+        assert (await s.get(TgAlert, ids[0])).undo == {"infra": ["unit:docker.service"]}
+        assert "infra" not in (await s.get(TgAlert, ids[1])).undo
+    assert await tg_bot.escalate(f, collector.get_settings(), NOW) == 1
+    sent = tg.of("sendMessage")[-1]
+    assert sent["chat_id"] == "-200" and "docker.service" in sent["text"]
+    assert not any("app-worker" in m["text"] for m in tg.of("sendMessage"))
+    async with f() as s:
+        assert (await s.get(TgAlert, ids[0])).esc_level == 1
+        assert (await s.get(TgAlert, ids[1])).esc_level == 2  # заглушен сервисными - не повторяем
+    # второй повтор - тоже идет
+    assert await tg_bot.escalate(f, collector.get_settings(), NOW + timedelta(minutes=16)) == 1
+    assert "docker.service" in tg.of("sendMessage")[-1]["text"]
+
+
+async def test_services_mute_status_keeps_units_with_infra_unit(client, tg):
+    f = _factory(client)
+    mute = {"until": None, "by": "admin", "at": NOW.isoformat()}
+    await _server(f, name="srv-a", services_mute=mute,
+                  alert_state={"units": 2, "units_sig": ["docker.service", "app.service"], "web_5xx": 2})
+    await _server(f, name="srv-b", services_mute=mute, alert_state={"units": 2, "units_sig": ["app.service"]})
+    async with f() as s:
+        text = await tg_bot.status_text(s, None, NOW)
+        muted = await tg_bot.mutes_text(s, None, NOW, "Europe/Moscow")
+    lines = {ln.split("</b>")[0].removeprefix("<b>"): ln for ln in text.splitlines() if ln.startswith("<b>")}
+    assert "🔕 Systemd: упал юнит" not in lines["srv-a"] and "Systemd: упал юнит" in lines["srv-a"]
+    assert "🔕 " in lines["srv-a"]  # 5xx молчит
+    assert "🔕 " in lines["srv-b"]
+    assert "srv-a</b>: сервисные алерты бессрочно (юниты алертят: лежит инфраструктурный)" in muted
+    assert "srv-b</b>: сервисные алерты бессрочно" in muted and "srv-b</b>: сервисные алерты бессрочно (" not in muted

@@ -292,6 +292,15 @@ const EN: Record<string, string> = {
   'сервер разработки: упали или крутятся по кругу, алерт не шлется': 'development server: down or restarting in a loop, no alert is sent',
   'пометил сервер разработкой': 'marked the server as development',
   'пометил сервер продом': 'marked the server as production',
+  // сервисные алерты сервера молчат (ServicesMute.tsx, HomePage.tsx; backend app/alert_category.py)
+  'Сервисные алерты молчат': 'Service alerts muted',
+  'Сервисные алерты молчат:': 'Mute service alerts:',
+  'включил {who}': 'by {who}',
+  'Вернуть сервисные алерты': 'Restore service alerts',
+  'Молчат поды, контейнеры, юниты, очереди, базы, 5xx и ошибки в логах. Недоступность, CPU, память, диски и бэкапы алертят как обычно':
+    'Pods, containers, units, queues, databases, 5xx and log errors stay silent. Downtime, CPU, memory, disks and backups alert as usual',
+  'заглушил сервисные алерты сервера': 'muted the server service alerts',
+  'вернул сервисные алерты сервера': 'restored the server service alerts',
   // резервный сервер бэкапов (BsrvMirror.tsx, auditActs.ts)
   'основной не пустил по SSH': 'the main server refused SSH',
   'список файлов с основного пришел неполным': 'the file list from the main server came incomplete',

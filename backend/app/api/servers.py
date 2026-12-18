@@ -63,7 +63,7 @@ from app import webfiles as webfiles_mod
 from app import changes as srv_changes
 from app import fixed, known, listen_watch, podnames
 from app import kube_expiry
-from app import dev_mode
+from app import alert_category, dev_mode
 from app import onboard
 from app import parents as parents_mod
 from app import probe_scope
@@ -174,6 +174,7 @@ from app.schemas import (
     ServerMetricOut,
     ServerOut,
     ServerUpdate,
+    ServicesMuteIn,
     SnoozeIn,
 )
 from app.secret_masks import mask_probe_urls
@@ -383,6 +384,7 @@ def _out(
             o.target_agent_version = ""
         o.display_external_ip = server.external_ip
         o.problems = [report_data.problem(server, exc)]
+        o.services_muted = alert_category.view(server, now)
         if report_mutes:
             o.problems = _report_unmuted(server, o.problems)
         return o
@@ -501,6 +503,7 @@ def _out_full(
         dev_mode.mark(o.problems)
     else:
         o.dev_hint = dev_mode.looks_dev(server.name) or dev_mode.looks_dev(server.group_name or "")
+    o.services_muted = alert_category.view(server, now)
     if ((server.last_report or {}).get("kube") or {}).get("access"):
         o.kube_cron_issues = {**cron_job_issues(server.last_report, now, True, server.alert_state),
                               **cron_job_issues(server.last_report, now, False, server.alert_state)}
@@ -1957,6 +1960,26 @@ async def snooze_server(
     await session.commit()
     await session.refresh(server)
     await audit.record(session, user.username, "server_snooze", server.name, f"{body.hours}ч")
+    return _out(server, datetime.now(timezone.utc))
+
+
+@router.post("/{server_id}/services-mute", response_model=ServerOut)
+async def mute_server_services(
+    server_id: int, body: ServicesMuteIn, user: CurrentUser, session: SessionDep
+) -> ServerOut:
+    """Сервисные алерты сервера молчат (app/alert_category.py): на N часов или бессрочно, hours 0 без
+    forever - вернуть. Devops-алерты (недоступность, CPU, память, диски, бэкапы) идут как обычно."""
+    server = await _get_or_404(server_id, session, user, lock=True)
+    now = datetime.now(timezone.utc)
+    if body.forever or body.hours > 0:
+        alert_category.turn_on(server, now, user.username, None if body.forever else body.hours)
+        action, detail = alert_category.AUDIT_ON, "бессрочно" if body.forever else f"{body.hours:g}ч"
+    else:
+        alert_category.turn_off(server)
+        action, detail = alert_category.AUDIT_OFF, ""
+    await session.commit()
+    await session.refresh(server)
+    await audit.record(session, user.username, action, server.name, detail)
     return _out(server, datetime.now(timezone.utc))
 
 

@@ -10,14 +10,17 @@ import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from app import fixed, listen_watch
+from app import alert_category, fixed, listen_watch
 from app.models import Server, TgAlert
 
 log = logging.getLogger("kervax.tg_buttons")
 
 # Действия кнопок (callback_data "kx:<id>:<op>", лимит Telegram 64 байта)
 OP_HOUR, OP_MORNING, OP_FOREVER, OP_ACK, OP_US, OP_UNDO, OP_FIX = "h1", "mo", "pm", "ak", "us", "un", "fx"
-OPS = (OP_HOUR, OP_MORNING, OP_FOREVER, OP_ACK, OP_US, OP_UNDO, OP_FIX)
+# сервисные алерты сервера молчат сутки (app/alert_category.py) и вернуть их
+OP_SVC, OP_SVC_UNDO = "sv", "sx"
+SVC_HOURS = 24
+OPS = (OP_HOUR, OP_MORNING, OP_FOREVER, OP_ACK, OP_US, OP_UNDO, OP_FIX, OP_SVC, OP_SVC_UNDO)
 MORNING_HOUR = 9
 
 # Что глушит кнопка под алертом. Раньше - вид целиком: "заглушить" под алертом про один CronJob
@@ -77,14 +80,22 @@ def _btn(text: str, aid: int, op: str) -> dict:
     return {"text": text, "callback_data": f"kx:{aid}:{op}"}
 
 
+def _svc_btn(aid: int, svc: bool) -> dict:
+    return _btn("↩️ Вернуть сервисные", aid, OP_SVC_UNDO) if svc else _btn("🔕 сервисные сутки", aid, OP_SVC)
+
+
 def keyboard(aid: int, kind: str, *, muted: bool = False, acked: bool = False,
-             us_done: bool = False, fix_done: bool = False) -> dict:
+             us_done: bool = False, fix_done: bool = False, svc: bool = False) -> dict:
     rows = []
     if muted:
         rows.append([_btn("↩️ Вернуть алерты", aid, OP_UNDO)])
     else:
         rows.append([_btn("🔕 1 ч", aid, OP_HOUR), _btn("🔕 до утра", aid, OP_MORNING),
                      _btn("🔕 насовсем", aid, OP_FOREVER)])
+    # сервисный вид (поды, базы, 5xx...): заглушить сервисные алерты всего сервера на сутки, devops
+    # идут как обычно. Сервисные виды бывают только у серверов, у мониторов сайтов их нет
+    if alert_category.service(kind):
+        rows.append([_svc_btn(aid, svc)])
     second = []
     if not acked:
         second.append(_btn("✋ Взял", aid, OP_ACK))
@@ -102,9 +113,12 @@ def row_keyboard(row: TgAlert) -> dict:
     undo = row.undo or {}
     if row.resolved_at is not None:
         # беда ушла: глушить и брать нечего, но заглушенное кнопкой надо уметь вернуть
-        return {"inline_keyboard": [[_btn("↩️ Вернуть алерты", row.id, OP_UNDO)]] if "mute" in undo else []}
+        rows = [[_btn("↩️ Вернуть алерты", row.id, OP_UNDO)]] if "mute" in undo else []
+        if "svc" in undo:
+            rows.append([_svc_btn(row.id, True)])
+        return {"inline_keyboard": rows}
     return keyboard(row.id, row.kind, muted="mute" in undo, acked=bool(row.acked_by),
-                    us_done=bool(undo.get("us")), fix_done=bool(undo.get("fix")))
+                    us_done=bool(undo.get("us")), fix_done=bool(undo.get("fix")), svc="svc" in undo)
 
 
 def _cut_html(text: str, limit: int) -> str:
@@ -146,6 +160,8 @@ def row_text(row: TgAlert, tz: str, now: datetime | None = None) -> str:
         lines.append(f"✅ {_esc(str(undo.get('fix_by') or ''))}: починили")
     if row.muted:
         lines.append(_esc(row.muted))
+    if undo.get("svc_line"):
+        lines.append(_esc(str(undo["svc_line"])))
     if row.resolved_at is not None:
         lines.append(f"✅ снова в норме в {hhmm(row.resolved_at, tz, now)}")
     text = row.text or ""
@@ -176,6 +192,10 @@ async def prepare(session_factory, messages: list) -> dict[int, int]:
                 # что именно глушить (ITEM_MUTE): ключи вещей из алерта
                 keys = [str(k) for k in getattr(m, "mutes", None) or [] if k][:50]
                 undo = {"keys": keys} if keys else {}
+                # инфраструктурные юниты алерта (docker.service): повтор и эскалация идут и под заглушкой
+                # сервисных. Отдельно от keys - кнопка "заглушить" глушит только вещи из keys
+                if infra := alert_category.infra_keys(getattr(m, "kind", ""), keys, getattr(m, "notice", None)):
+                    undo["infra"] = infra
                 if (episodes := getattr(m, "listen_episodes", None)) and m.ref[4:].isdigit():
                     srv = servers.get(int(m.ref[4:]))
                     if not listen_watch.can_notify(srv, episodes, now):
