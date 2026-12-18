@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.214] - 2026-12-18
+
+- Alerts: a server can keep only its infrastructure alerts for a while. "Service alerts muted" in the server card (1 hour, 1 day, 1 week or until turned back) silences alerts about what runs on the server: Kubernetes pods and jobs, Docker containers, HTTP 5xx and log errors, database health (long transactions, locks, connections), queues, php-fpm, application systemd units and stuck cron jobs. Alerts about the server itself keep coming: the server or agent going offline, CPU, memory and OOM, disks, network, time, Kubernetes nodes, backups, security and certificate expiry. Any alert kind not on the service list keeps alerting.
+- Infrastructure units such as docker, containerd, kubelet, k3s, rke2, crio and sshd keep alerting under the mute. Problems that appeared before the mute still get their recovery message when they are fixed. When the mute ends, whatever is still broken is announced as usual. Site monitors are not affected.
+- The home page shows servers with muted service alerts, who muted them and until when, with a button to turn the alerts back; their service problems leave the critical list and stay visible in the server card. Turning the mute on and off is recorded in the audit log.
+- Telegram: service alerts about a server have a "service alerts for a day" button that mutes the server's service alerts for 24 hours, and a button to undo it, which brings back the previous mute if there was one. A longer mute is never shortened by the button. Buttons work for users who linked their Telegram account to the panel and can edit the server.
+
+Database migration 0156 adds the server's service alert mute. The agent and helpers are unchanged.
+
 ## [1.8.213] - 2026-12-18
 
 - Home: when a server is not reporting, the site monitors that wait for it are folded into the server's critical card instead of a card each. The card shows how many sites wait for the server and lists them in the details, its recheck covers them too, and the sites stay on the fleet map. A site is folded only when every silent server it depends on has its own critical card; if that card is muted or not visible, the site keeps its own card.
