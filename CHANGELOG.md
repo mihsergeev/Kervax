@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.216] - 2026-12-21
+
+- Security: the "free up by hand" command for disk usage items is rebuilt by the panel from the item id and path using fixed templates, never taken from the node report; a container log is truncated by container id via docker inspect --type container, an oversized log via find without following symlinks, printing the file it emptied; paths with quotes, control, format, private-use or unassigned characters get no command.
+- Security: docker socket fix and proxy upgrade commands now run as one root script that first checks the container's own compose labels (project, working dir, config files) against what the panel shows, then resolves the project path and checks it and every parent directory: owned by root or the project owner, never by the agent user, not world-writable, group-writable only for the owner's own group; otherwise it stops with a clear message and the offending path without changing anything. Backups are made with cp --remove-destination, a failed image line edit stops before pull and up, and any report value with a line break or invisible character gets no command at all.
+- Security: a ready docker socket fix is offered only for /var/lib/kervax/sockfix/<project>.yml and a single compose file from the container labels, never under /etc, /usr, /boot or /root outside the project directory; proxy upgrade steps accept only a numeric line, plain image references (both the compose value and the running image) and plain files from the label list, relative compose v1 paths included; the sed replacement is escaped.
+- Security: backup server cleanup names, proxy response-code addresses (IPv4 only), compose snippet names and GID, account and PostgreSQL library names no longer accept a trailing newline or other values that could add a line to a copied command; the proxy response-code snapshot is kept in the home directory instead of /tmp.
+- Release workflow: images are scanned in a separate job without publishing rights or outputs; publish uses only the checksums, image IDs and artifact ID recorded by build and waits for the scan.
+
 ## [1.8.215] - 2026-12-20
 
 Upgrade note: compose.yml and the images must come from the same release - the new compose.yml does not work with an older backend image. Docker Compose 2.23.1 or newer is required.
