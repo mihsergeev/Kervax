@@ -740,8 +740,9 @@ def advice(x: dict, lv: dict | None, *, pg_count: int = 1, ssd: bool | None = No
 # проверяет, что она есть в сборке (иначе после перезапуска база не поднимется)
 PGSS = "pg_stat_statements"
 _SPL = "shared_preload_libraries"
-_LIB_RX = re.compile(r"^[A-Za-z0-9_.-]+$")
-_SPL_RAW_RX = re.compile(r'^[A-Za-z0-9_.," -]+$')
+# \Z, а не $: $ пропускал перевод строки в конце, а оба значения идут в команду
+_LIB_RX = re.compile(r"^[A-Za-z0-9_.-]+\Z")
+_SPL_RAW_RX = re.compile(r'^[A-Za-z0-9_.," -]+\Z')
 RESTART_WAIT = 120  # docker restart -t: дать базе дописать чекпоинт, обычно это секунды
 
 

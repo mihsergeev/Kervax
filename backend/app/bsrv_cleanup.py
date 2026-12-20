@@ -36,8 +36,11 @@ LEGACY = "/etc/systemd-rest.conf"
 PRUNE_DIR = "/app/rest-server/system/scripts"
 ENV_DIR = "/app/rest-server/system/envs"
 LOG_DIR = "/app/rest-server/system/logs"
-# имя репозитория, хоста: как valid_name у helper'а. Остальное в команду не подставляем
-_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+# имя репозитория, хоста: как valid_name у helper'а (не с "." и не с "-", до 128 знаков). Остальное в
+# команду не подставляем. \Z, а не $: $ пропускал имя с переводом строки в конце, и в командах с
+# несколькими именами следующие имена уходили отдельной строкой ("x\n", "sudo", "reboot"); имя с "-"
+# helper принял бы за ключ ("--apply" в пробном прогоне)
+_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 # с какой версии helper'а есть команда
 ADOPT_VER = (0, 25)   # adopt-legacy: перенос со старого скрипта, блоки на удаленные репозитории
 GROUP_VER = (0, 42)   # точные теги для forget-group и merge-group

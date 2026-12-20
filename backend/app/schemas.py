@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator, model_validator
 
-from app import report_data
+from app import disk_fix, report_data
 from app.deps import ALL_SECTIONS
 from app.mute_limits import MUTE_KEY_MAX, MUTES_CHARS, MUTES_LIST_MAX, MUTES_MAX
 from app.secret_masks import mask_probe_urls
@@ -1868,7 +1868,9 @@ class ServerOut(BaseModel):
     # только что поставлена (первые 20 минут после первого отчета): установщик еще ставит helper'ы
     # и прокси Docker, "Требует действий" их не требует
     fresh: bool = False
-    last_report: dict | None
+    # команды "освободить вручную" в разборе диска - из шаблона панели, и у отчетов, принятых
+    # до проверки на приеме (app/disk_fix.py)
+    last_report: Annotated[dict | None, AfterValidator(disk_fix.view)]
     last_seen: datetime | None
     snooze_until: datetime | None = None
     alert_snoozes: dict[str, datetime] | None = None  # {тип: до} — точечный снуз

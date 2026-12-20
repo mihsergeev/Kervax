@@ -19,6 +19,7 @@ promtail): они не принимают запросы снаружи.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
@@ -50,6 +51,9 @@ def image_kind(image: str) -> str | None:
 FIX_MAX_AGE = 3600  # helper пишет раз в 10 минут; старше часа - встал, его файл мог устареть
 _FIX_KEYS = ("ok", "why", "why_detail", "file", "dir", "project", "service", "fixed", "diff", "gid", "nets", "sock",
              "compose")
+# имя сервиса compose и сети docker: фронт вставляет их в compose-снипет для ручной правки
+# (DockerPage, SockWarning), перевод строки в них дописал бы в снипет свои ключи (privileged, volumes)
+_COMPOSE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def fixes(rep: dict) -> dict[str, dict]:
@@ -66,6 +70,15 @@ def fixes(rep: dict) -> dict[str, dict]:
         if not isinstance(it, dict) or not it.get("container"):
             continue
         fx = {k: it[k] for k in _FIX_KEYS if it.get(k) not in (None, "", [])}
+        if not (isinstance(fx.get("gid"), int) and not isinstance(fx["gid"], bool) and 0 <= fx["gid"] < 2**32):
+            fx.pop("gid", None)
+        if not (isinstance(fx.get("service"), str) and _COMPOSE_NAME.fullmatch(fx["service"])):
+            fx.pop("service", None)
+        if "nets" in fx:
+            nets = fx["nets"] if isinstance(fx["nets"], list) else []
+            fx["nets"] = [n for n in nets if isinstance(n, str) and _COMPOSE_NAME.fullmatch(n)]
+            if not fx["nets"]:
+                fx.pop("nets")
         fx["ok"] = bool(it.get("ok") and it.get("fixed") and it.get("file") and it.get("dir") and it.get("project"))
         if fx["ok"]:
             fx.update(commands(fx))
@@ -279,8 +292,16 @@ def edges(rep: dict) -> dict[str, dict]:
 # Коды ответов доменов прокси через него самого, до и после: curl --resolve на адрес, где он слушает
 # 443 (или 80), мимо DNS и CDN. Домены - из web_services агента (у caddy-docker-proxy - из меток).
 _WEB_KIND = {"caddy": "Caddy", "traefik": "Traefik", "nginx-proxy": "nginx"}
-_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\Z")
 CODES_MAX = 40
+
+
+def _ipv4(s: str) -> bool:
+    try:
+        ipaddress.IPv4Address(s)
+    except ValueError:
+        return False
+    return True
 
 
 def _codes(p: dict, rep: dict) -> str:
@@ -302,7 +323,8 @@ def _codes(p: dict, rep: dict) -> str:
         scheme = "https" if pp is tls else "http"
         port = int(pp.get("pub") or 0) or (443 if pp is tls else 80)
         ip = str(pp.get("ip") or "")
-        if ip in ("", "0.0.0.0") or ":" in ip:
+        # адрес идет в команду как есть: только IPv4 из отчета, прочее (IPv6, мусор) - 127.0.0.1
+        if ip == "0.0.0.0" or not _ipv4(ip):
             ip = "127.0.0.1"
     url = f"{scheme}://$d/" if port in (80, 443) else f"{scheme}://$d:{port}/"
     return (f"for d in {' '.join(sites[:CODES_MAX])}; do echo \"$d $(curl -s -o /dev/null -m 10 -w '%{{http_code}}' "

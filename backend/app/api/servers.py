@@ -26,7 +26,7 @@ from app import backup_command_result, backup_unit
 from app import backup_verify
 from app.dump_lifecycle import dump_paused
 from app import gre as gre_mod, relay as relay_mod
-from app import disk_wear
+from app import disk_fix, disk_wear
 from app import maint
 from app import notes
 from app import mute_limits, mute_watch
@@ -4762,6 +4762,8 @@ async def agent_report(
     backup_target.clean_report(report_dict)
     # старый runner (restic в ExecStart юнита): пути бэкапа из самого юнита, а не из скрипта панели
     backup_unit.apply(report_dict)
+    # команда "освободить вручную" у пунктов разбора диска - из шаблона панели, а не строкой ноды
+    disk_fix.clean_report(report_dict)
     # отчет, собранный до перевода на https, не возвращает старый http-адрес
     backup_target.carry(prev_rep, report_dict, now.timestamp())
     # убийства, которые еще не попали в точку графика (точка пишется раз в минуту)

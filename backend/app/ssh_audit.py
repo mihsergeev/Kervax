@@ -54,7 +54,7 @@ DROPIN = "/etc/ssh/sshd_config.d/00-no-password.conf"
 CONF = "/etc/ssh/sshd_config"
 CONF_BAK = CONF + ".bak-nopass"
 # имя учетки, которое можно вставить в команду как есть (с ~имя тоже)
-NAME_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*\$?$")
+NAME_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*\$?\Z")  # \Z: $ пропускал перевод строки в конце
 
 
 def block(rep: dict) -> dict | None:
