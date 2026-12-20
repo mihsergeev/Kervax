@@ -84,6 +84,12 @@ def verdict(test: str, ok: str, bad: str) -> str:
     return f'{test} && echo "{ok}" || echo "{bad}"'
 
 
+def guard(test: str, bad: str) -> str:
+    """Строка скрипта под set -e: не прошла проверка - сказать словами и остановиться, ничего не
+    меняя. Фраза, как у verdict, без переменных: ее переводит английская панель."""
+    return f'{test} || {{ echo "{bad}"; exit 1; }}'
+
+
 def image_is(name: str, image: str) -> str:
     """Контейнер name сейчас на образе image (как он записан в compose)."""
     return f"sudo docker inspect -f '{{{{.Config.Image}}}}' {shlex.quote(name)} | grep -qxF -- {shlex.quote(image)}"

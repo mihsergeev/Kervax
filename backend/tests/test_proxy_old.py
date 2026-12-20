@@ -68,27 +68,36 @@ def test_ready_commands_for_this_node():
     assert list(st) == ["codes", "apply", "check", "rollback"]
     loop = ("for d in api.example.com shop.example.com; do echo \"$d $(curl -s -o /dev/null -m 10 -w '%{http_code}' "
             "--resolve $d:443:127.0.0.1 https://$d/)\"; done")
-    assert st["codes"]["cmd"] == loop + " | tee /tmp/kervax-codes-caddy-proxy-caddy-1.txt"
+    # файл кодов - в домашнем каталоге того, кто выполняет: в /tmp его подменили бы симлинком
+    saved = '"$HOME/kervax-codes-caddy-proxy-caddy-1.txt"'
+    assert st["codes"]["cmd"] == loop + " | tee " + saved
     assert st["apply"]["arg"] == "docker-compose.yml:5"
-    assert st["apply"]["cmd"] == (
+    # под root, но сначала сверка с метками самого контейнера и владельцем файлов (root_script)
+    head = st["apply"]["cmd"].split("\ncd /app/caddy-proxy\n")[0]
+    assert head.startswith("sudo sh -eu <<'KERVAX'\n{\nc=caddy-proxy-caddy-1\n")
+    assert ('[ "$(l project.config_files)" = /app/caddy-proxy/docker-compose.yml ] || { echo "СТОП: ') in head
+    assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f || { echo" in head
+    assert st["apply"]["cmd"].endswith(
         "cd /app/caddy-proxy\n"
-        "cp docker-compose.yml docker-compose.yml.bak-kervax-image\n"
+        "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax-image\n"
         "sed -i '5s|lucaslorentz/caddy-docker-proxy:alpine|lucaslorentz/caddy-docker-proxy:2.13.1-alpine|' docker-compose.yml\n"
         # строка после правки и вывод, вышло ли: sed, не нашедший тег в этой строке, молчит
         "sed -n 5p docker-compose.yml\n"
         "sed -n 5p docker-compose.yml | grep -qF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine"
         ' && echo "образ заменен" || echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"\n'
         "docker compose -p caddy-proxy -f docker-compose.yml pull caddy\n"
-        "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy")
-    assert st["check"]["cmd"].split("\n")[-2] == loop + " | diff /tmp/kervax-codes-caddy-proxy-caddy-1.txt - && echo OK"
+        "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy\n}\nKERVAX")
+    assert st["check"]["cmd"].split("\n")[-2] == loop + " | diff " + saved + " - && echo OK"
     # и последней строкой - на новом ли образе прокси, а не только Up
     assert st["check"]["cmd"].split("\n")[-1] == (
         "docker inspect -f '{{.Config.Image}}' caddy-proxy-caddy-1 | grep -qxF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine"
         ' && echo "контейнер на новом образе" || echo "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше"')
-    assert "docker compose -p caddy-proxy -f docker-compose.yml ps caddy" in st["check"]["cmd"]
-    assert st["rollback"]["cmd"] == (
+    assert ("docker ps -a --filter label=com.docker.compose.project=caddy-proxy"
+            " --filter label=com.docker.compose.service=caddy") in st["check"]["cmd"]
+    assert "own /app/caddy-proxy/docker-compose.yml.bak-kervax-image f" in st["rollback"]["cmd"]
+    assert st["rollback"]["cmd"].endswith(
         "cd /app/caddy-proxy\ncp docker-compose.yml.bak-kervax-image docker-compose.yml\n"
-        "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy")
+        "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy\n}\nKERVAX")
 
 
 def test_sed_takes_the_old_tag_literally_and_ports_from_the_container():

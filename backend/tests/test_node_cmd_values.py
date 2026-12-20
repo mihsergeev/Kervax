@@ -2,6 +2,8 @@
 строки в конце, ключ вместо имени или адрес с $(...) не должны дописать в команду свою строку."""
 import time
 
+import pytest
+
 from app import access_audit, bsrv_cleanup, db_health, docker_exposure, ssh_audit
 
 VER = (0, 50)
@@ -73,7 +75,7 @@ def test_sockfix_snippet_values_are_names_and_numbers():
 
 
 READY = {"container": "caddy-proxy-caddy-1", "kind": "caddy", "ok": True, "project": "caddy-proxy", "service": "caddy",
-         "dir": "/srv/caddy", "file": "/srv/caddy/docker-compose.yml",
+         "dir": "/srv/caddy", "file": "/srv/caddy/docker-compose.yml", "files": ["/srv/caddy/docker-compose.yml"],
          "fixed": "/var/lib/kervax/sockfix/caddy-proxy.yml", "diff": "--- a\n+++ b", "gid": 989}
 
 
@@ -97,11 +99,17 @@ def test_sockfix_apply_only_with_the_file_the_helper_writes():
         {"file": "/srv/caddy/doc\u200bker-compose.yml"},             # zero-width
         {"dir": "/srv/ca\u202eddy", "file": "/srv/ca\u202eddy/docker-compose.yml"},
         {"file": "/etc/sudoers"},                                     # не compose-файл
+        {"file": "/srv/caddy/other.yml"},                             # не из меток config_files
+        {"files": ["/srv/caddy/docker-compose.yml", "/srv/caddy/x.yml"]},
+        {"files": "/srv/caddy/docker-compose.yml"},
+        {"dir": "/srv/caddy", "file": "/etc/netplan/50-cloud-init.yaml",  # системный файл вне каталога
+         "files": ["/etc/netplan/50-cloud-init.yaml"]},
+        {"container": "caddy'x"},
         {"file": "srv/caddy/docker-compose.yml"},
         {"file": ["/srv/caddy/docker-compose.yml"]},
     ]
     for b in bad:
-        fx = docker_exposure.fixes(_sock({**READY, **b}))["caddy-proxy-caddy-1"]
+        fx = docker_exposure.fixes(_sock({**READY, **b}))[b.get("container", "caddy-proxy-caddy-1")]
         assert not fx["ok"], b
         assert not {"apply", "rollback", "fixed", "file", "dir"} & set(fx), b
         assert fx["gid"] == 989  # ручной снипет остается
@@ -130,3 +138,40 @@ def test_proxy_upgrade_edge_takes_only_helper_shaped_values():
         ed = _edge(**kw)
         assert not ed["ok"], kw
         assert not {"dir", "files", "file", "line", "ref", "project", "service"} & set(ed), kw
+
+
+def test_proxy_upgrade_never_puts_a_report_image_into_sed():
+    # образ контейнера из отчета (ref у helper'а нет): x.y|;e touch PWNED - GNU sed выполнил бы команду
+    ed = _edge()
+    ed.pop("ref")
+    for image in ("x.y|;e touch PWNED #/caddy:2.6", "caddy:2.6\n1e touch PWNED", "caddy:2.6&x"):
+        p = {"name": "caddy-proxy-caddy-1", "image": image, "kind": "caddy", "version": "", "built": 1}
+        fx = docker_exposure.upgrade(p, {}, {"caddy-proxy-caddy-1": ed})
+        assert fx["target"] == "" and "PWNED" not in str(fx) and not any("sed -i" in s.get("cmd", "") for s in fx["steps"])
+    # обычный образ - как раньше
+    p = {"name": "caddy-proxy-caddy-1", "image": "lucaslorentz/caddy-docker-proxy:2.8", "kind": "caddy", "version": "",
+         "built": 1}
+    fx = docker_exposure.upgrade(p, {}, {"caddy-proxy-caddy-1": ed})
+    assert fx["target"] and any("sed -i '5s|" in s.get("cmd", "") for s in fx["steps"])
+    # замена sed - буквально, перевода строки в ней быть не может
+    assert docker_exposure._sed_repl("a|b&c\\d") == "a\\|b\\&c\\\\d"
+    with pytest.raises(ValueError):
+        docker_exposure._sed_repl("a\n1e id")
+
+
+def test_proxy_upgrade_steps_check_labels_and_owner_first():
+    p = {"name": "caddy-proxy-caddy-1", "image": "lucaslorentz/caddy-docker-proxy:2.8", "kind": "caddy",
+         "version": "", "built": 1}
+    # compose v1: в метке относительные файлы, helper пишет file от каталога
+    ed = _edge(files=["docker-compose.yml"])
+    assert ed["ok"]
+    fx = docker_exposure.upgrade(p, {}, {"caddy-proxy-caddy-1": ed})
+    for st in fx["steps"]:
+        if st["id"] in ("apply", "rollback"):
+            cmd = st["cmd"]
+            assert cmd.startswith("sudo sh -eu <<'KERVAX'\n{\nc=caddy-proxy-caddy-1\n") and cmd.endswith("\n}\nKERVAX")
+            assert '[ "$(l project.config_files)" = docker-compose.yml ]' in cmd
+            assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f" in cmd
+            # сверка - до любой записи
+            assert cmd.index("own /app") < cmd.index("\ncd /app/caddy-proxy\n")
+    assert "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax-image" in fx["steps"][0]["cmd"]

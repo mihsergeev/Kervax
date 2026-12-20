@@ -271,7 +271,8 @@ def _rep(items, ts=None, name="caddy-proxy-caddy-1"):
 
 
 READY = {"container": "caddy-proxy-caddy-1", "kind": "caddy", "ok": True, "project": "caddy-proxy", "service": "caddy",
-         "dir": "/srv/caddy", "file": "/srv/caddy/docker-compose.yml", "fixed": "/var/lib/kervax/sockfix/caddy-proxy.yml",
+         "dir": "/srv/caddy", "file": "/srv/caddy/docker-compose.yml", "files": ["/srv/caddy/docker-compose.yml"],
+         "fixed": "/var/lib/kervax/sockfix/caddy-proxy.yml",
          "diff": "--- a\n+++ b\n-      - /var/run/docker.sock:/var/run/docker.sock", "gid": 989, "nets": ["caddy"]}
 
 
@@ -279,16 +280,24 @@ def test_card_gets_the_ready_fix_and_commands():
     [x] = docker_exposure.view(_rep([READY]))
     fx = x["fix"]
     assert fx["ok"] and fx["diff"].startswith("--- a")
-    assert fx["apply"] == ("cd /srv/caddy\ncp docker-compose.yml docker-compose.yml.bak-kervax\n"
-                           "cp /var/lib/kervax/sockfix/caddy-proxy.yml docker-compose.yml\n"
-                           "docker compose -p caddy-proxy -f docker-compose.yml up -d")
+    # под root, но сначала сверка с метками контейнера и владельцем: пути из отчета - только показ
+    assert fx["apply"].startswith("sudo sh -eu <<'KERVAX'\n{\nc=caddy-proxy-caddy-1\n")
+    assert ('[ "$(l project)" = caddy-proxy ] && [ "$(l project.working_dir)" = /srv/caddy ]'
+            ' && [ "$(l project.config_files)" = /srv/caddy/docker-compose.yml ] || { echo "СТОП: ') in fx["apply"]
+    assert ("own /srv/caddy d && own /srv/caddy/docker-compose.yml f && own /var/lib/kervax/sockfix/caddy-proxy.yml f"
+            " || { echo") in fx["apply"]
+    assert fx["apply"].endswith("cd /srv/caddy\ncp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax\n"
+                                "cp /var/lib/kervax/sockfix/caddy-proxy.yml docker-compose.yml\n"
+                                "docker compose -p caddy-proxy -f docker-compose.yml up -d\n}\nKERVAX")
+    assert "own /srv/caddy/docker-compose.yml.bak-kervax f" in fx["rollback"]
     assert fx["rollback"].endswith("cp docker-compose.yml.bak-kervax docker-compose.yml\n"
-                                   "docker compose -p caddy-proxy -f docker-compose.yml up -d --remove-orphans")
+                                   "docker compose -p caddy-proxy -f docker-compose.yml up -d --remove-orphans\n}\nKERVAX")
     assert "logs --since 10m docker-api | grep -c blocked" in fx["check"]
     # файл вне каталога проекта - полным путем, имена с пробелами в кавычках
-    odd = {**READY, "dir": "/srv/my caddy", "file": "/etc/caddy/compose.yml"}
-    assert "cp /etc/caddy/compose.yml /etc/caddy/compose.yml.bak-kervax" in docker_exposure.view(_rep([odd]))[0]["fix"]["apply"]
-    assert docker_exposure.view(_rep([odd]))[0]["fix"]["apply"].startswith("cd '/srv/my caddy'\n")
+    odd = {**READY, "dir": "/srv/my caddy", "file": "/opt/caddy/compose.yml", "files": ["/opt/caddy/compose.yml"]}
+    cmd = docker_exposure.view(_rep([odd]))[0]["fix"]["apply"]
+    assert "cp -p --remove-destination /opt/caddy/compose.yml /opt/caddy/compose.yml.bak-kervax" in cmd
+    assert "\ncd '/srv/my caddy'\n" in cmd and "own '/srv/my caddy' d && own /opt/caddy d && " in cmd
     # алерт и "Что сломано" видят только имена: exposed без fix
     assert "fix" not in docker_exposure.exposed(_rep([READY]))[0]
 

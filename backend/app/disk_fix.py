@@ -41,9 +41,10 @@ _FIXED = {
 # dnf-cache: команду выбирает путь кэша
 _DNF = {"/var/cache/dnf": "dnf clean all", "/var/cache/yum": "yum clean all"}
 _MAX_PATH = 4096
-# управляющие (C0, DEL, C1), форматные (bidi, zero-width), суррогаты и разделители строк Unicode:
+# управляющие (C0, DEL, C1), форматные (bidi, zero-width), суррогаты, частные и неназначенные
+# символы, разделители строк Unicode:
 # в терминале и в браузере они меняют то, что человек видит и копирует
-_BAD_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_BAD_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 # в -path у find это шаблон, а не буквальный путь
 _GLOB = re.compile(r"[*?\[\]\\]")
 _HEX = r"[0-9a-f]{64}"
@@ -91,7 +92,9 @@ def build(item: dict) -> str:
             # только если он обычный и лежит в /var/log без симлинков по дороге. truncate по пути
             # прошел бы по симлинку /var/log/x -> /etc/... и обнулил бы мишень. -H - только сам /var/log
             depth = p.count("/") - 2
-            return f"find -H /var/log -mindepth {depth} -maxdepth {depth} -path '{p}' -type f -exec truncate -s 0 {{}} +"
+            # -print: админ видит, что файл нашелся и обнулен; пустой вывод - не тронут
+            return (f"find -H /var/log -mindepth {depth} -maxdepth {depth} -path '{p}' -type f"
+                    " -exec truncate -s 0 {} + -print")
     elif iid in ("tmp-dir", "vartmp-dir"):
         # как в helper'е: удаление целиком предлагается, только когда свежих файлов внутри нет
         if item.get("fresh") is False and _child_of(p, "/tmp" if iid == "tmp-dir" else "/var/tmp"):
@@ -104,7 +107,7 @@ def build(item: dict) -> str:
         # контейнера, сам путь к логу называет docker: путь ноды мог вести через симлинк куда угодно
         m = _CONTAINER_LOG.fullmatch(p)
         if m:
-            return f"sh -c 'truncate -s 0 -- \"$(docker inspect -f \"{{{{.LogPath}}}}\" {m.group(1)})\"'"
+            return f"sh -c 'truncate -s 0 -- \"$(docker inspect --type container -f \"{{{{.LogPath}}}}\" {m.group(1)})\"'"
     return ""
 
 

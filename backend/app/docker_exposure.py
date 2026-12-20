@@ -27,7 +27,7 @@ import time
 
 from app import tg_fmt
 from app.disk_fix import bad_chars, safe_path
-from app.compose_cmd import verdict
+from app.compose_cmd import guard, verdict
 
 _SOCK = frozenset({"/var/run/docker.sock", "/run/docker.sock", "/var/run", "/run"})
 
@@ -62,16 +62,66 @@ SOCKFIX_DIR = "/var/lib/kervax/sockfix"
 _COMPOSE_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml")
 # каталоги, куда пишет кто угодно: compose-проект оттуда - не проект, а подложенный файл
 _SCRATCH = ("/tmp", "/var/tmp", "/dev/shm")
+# системные каталоги: файл compose вне каталога проекта там - не compose, а чужой файл под затирание
+_SYSTEM = ("/etc", "/usr", "/boot", "/root")
+# имя контейнера docker
+_CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
+
+
+def _under(x: str, tops: tuple[str, ...]) -> bool:
+    return any(x == t or x.startswith(t + "/") for t in tops)
 
 
 def compose_file_ok(f: object, d: object) -> bool:
-    """Файл compose и каталог проекта из отчета годятся для команды: абсолютные, нормализованные, без
-    кавычек, управляющих и bidi-символов, не во временных каталогах; файл - обычное имя *.yml/*.yaml."""
+    """Файл compose и каталог проекта из отчета годятся для показа и сверки: абсолютные,
+    нормализованные, без кавычек, управляющих и bidi-символов, не во временных каталогах; файл -
+    обычное имя *.yml/*.yaml, а вне каталога проекта - не в системных каталогах."""
     if safe_path(f) is None or safe_path(d) is None:
         return False
-    if any(x == t or x.startswith(t + "/") for x in (f, d) for t in _SCRATCH):
+    if _under(f, _SCRATCH) or _under(d, _SCRATCH):
+        return False
+    if os.path.dirname(f) != d and _under(f, _SYSTEM):
         return False
     return bool(_COMPOSE_FILE.fullmatch(os.path.basename(f)))
+
+
+def _abs_files(files: object, d: object) -> list[str] | None:
+    """Файлы из метки config_files так, как их открывает compose: относительные (compose v1) - от
+    каталога проекта, как делает helper (join(dir, f)). None - метка не список строк."""
+    if not isinstance(files, list) or not files or not isinstance(d, str) \
+            or not all(isinstance(f, str) and f for f in files):
+        return None
+    return [os.path.normpath(os.path.join(d, f)) if not f.startswith("/") else f for f in files]
+
+
+# Команды, которые меняют файлы проекта и поднимают его, выполняет root, а пути в отчет пишет агент
+# (без root): подставь он свой каталог или файл - cp пошел бы по симлинку в /etc, а up поднял бы его
+# compose. Поэтому скрипт сначала сверяет каталог, проект и файлы с метками самого контейнера (их
+# ставит compose от root, агент их не подделает) и проверяет, что каталог и файлы принадлежат root и
+# не открыты на запись другим. Не совпало - стоп, ничего не меняя. Пути из отчета - только для показа
+# и этой сверки
+STOP_LABELS = "СТОП: метки контейнера не совпали с тем, что показывает панель, ничего не изменено"
+STOP_OWNER = "СТОП: каталог или файл проекта не root или открыт на запись другим, ничего не изменено, поправьте руками"
+_LABEL_FN = 'l() { docker inspect --type container -f "{{index .Config.Labels \\"com.docker.compose.$1\\"}}" "$c"; }'
+_OWN_FN = 'own() { [ -n "$(find "$1" -maxdepth 0 -user root ! -perm /022 -type "$2")" ]; }'
+
+
+def root_script(container: str, project: str, d: str, files_label: str, files: list[str], extra: list[str],
+                body: list[str]) -> str:
+    """sudo sh -eu со сверкой меток и владельца, потом body. files - абсолютные пути файлов compose,
+    extra - еще файлы, которые читает или пишет body (готовый файл, копия для отката)."""
+    q = shlex.quote
+    dirs = list(dict.fromkeys([d] + [os.path.dirname(f) for f in files]))
+    own = [f"own {q(x)} d" for x in dirs] + [f"own {q(x)} f" for x in dict.fromkeys(files + extra)]
+    lines = [
+        f"c={q(container)}",
+        _LABEL_FN,
+        guard(f'[ "$(l project)" = {q(project)} ] && [ "$(l project.working_dir)" = {q(d)} ]'
+              f' && [ "$(l project.config_files)" = {q(files_label)} ]', STOP_LABELS),
+        _OWN_FN,
+        guard(" && ".join(own), STOP_OWNER),
+    ] + body
+    return "sudo sh -eu <<'KERVAX'\n{\n" + "\n".join(lines) + "\n}\nKERVAX"
 
 
 def _project_ok(proj: object) -> bool:
@@ -104,8 +154,10 @@ def fixes(rep: dict) -> dict[str, dict]:
         for k in ("fixed", "file", "dir"):  # их показывает и текст ручной правки
             if k in fx and safe_path(fx[k]) is None:
                 fx.pop(k)
+        files = _abs_files(it.get("files"), fx.get("dir"))
         fx["ok"] = bool(it.get("ok") and fx.get("fixed") and fx.get("file") and fx.get("dir") and fx.get("project")
                         and _project_ok(fx["project"]) and compose_file_ok(fx["file"], fx["dir"])
+                        and files == [fx["file"]] and _CONTAINER.fullmatch(str(it["container"]))
                         and fx["fixed"] == f"{SOCKFIX_DIR}/{fx['project']}.yml")
         if it.get("ok") and not fx["ok"]:
             # готово, но не то, что пишет helper: без команд apply/rollback и без путей, только ручной снипет
@@ -113,22 +165,28 @@ def fixes(rep: dict) -> dict[str, dict]:
                 fx.pop(k, None)
             fx.update(why="unexpected", why_detail="paths in the report failed the panel check")
         if fx["ok"]:
-            fx.update(commands(fx))
+            fx.update(commands(fx, str(it["container"]), ",".join(it["files"])))
         out[str(it["container"])] = fx
     return out
 
 
-def commands(fx: dict) -> dict[str, str]:
-    """Применить готовый файл, проверить, вернуть как было. Файл проекта - по имени, если лежит в его
-    каталоге, иначе полным путем; проект - явно (-p), как его запустили."""
-    d, f, proj = str(fx["dir"]), str(fx["file"]), str(fx["project"])
+def commands(fx: dict, container: str, files_label: str) -> dict[str, str]:
+    """Применить готовый файл, проверить, вернуть как было (root_script: сверка с метками контейнера
+    и владельцем). Файл проекта - по имени, если лежит в его каталоге, иначе полным путем; проект -
+    явно (-p), как его запустили. Копия для отката - cp --remove-destination: симлинк на ее месте
+    заменяется, а не ведет запись в свою мишень."""
+    d, f, proj, fixed = str(fx["dir"]), str(fx["file"]), str(fx["project"]), str(fx["fixed"])
     name = os.path.basename(f) if os.path.dirname(f) == d.rstrip("/") else f
     q = shlex.quote
     up = f"docker compose -p {q(proj)} -f {q(name)} up -d"
+    bak = f + ".bak-kervax"
     return {
-        "apply": "\n".join([f"cd {q(d)}", f"cp {q(name)} {q(name + '.bak-kervax')}", f"cp {q(str(fx['fixed']))} {q(name)}", up]),
+        "apply": root_script(container, proj, d, files_label, [f], [fixed], [
+            f"cd {q(d)}", f"cp -p --remove-destination {q(name)} {q(name + '.bak-kervax')}",
+            f"cp {q(fixed)} {q(name)}", up]),
         "check": "\n".join([f"docker compose -p {q(proj)} ps", f"docker compose -p {q(proj)} logs --since 10m docker-api | grep -c blocked"]),
-        "rollback": "\n".join([f"cd {q(d)}", f"cp {q(name + '.bak-kervax')} {q(name)}", up + " --remove-orphans"]),
+        "rollback": root_script(container, proj, d, files_label, [f], [bak], [
+            f"cd {q(d)}", f"cp {q(name + '.bak-kervax')} {q(name)}", up + " --remove-orphans"]),
     }
 
 
@@ -313,9 +371,12 @@ def _edge_safe(ed: dict) -> bool:
         return False
     if "service" in ed and not (isinstance(ed["service"], str) and _COMPOSE_NAME.fullmatch(ed["service"])):
         return False
-    if files is not None and not (isinstance(files, list) and all(compose_file_ok(f, d) for f in files)):
+    full = _abs_files(files, d) if files is not None else None
+    if files is not None and not (full and all(compose_file_ok(f, d) for f in full)):
         return False
-    if "file" in ed and not (isinstance(files, list) and ed["file"] in files):
+    # helper пишет file уже от каталога проекта (join(dir, f)), а files - как в метке (у compose v1
+    # относительные)
+    if "file" in ed and not (full and ed["file"] in full):
         return False
     line = ed.get("line")
     if line is not None and not (isinstance(line, int) and not isinstance(line, bool) and 0 < line < 10**6):
@@ -398,70 +459,99 @@ def _rel(f: str, d: str) -> str:
 _SED_META = re.compile(r"[.*^$|\\\[\]]")
 
 
+def _sed_repl(s: str) -> str:
+    """Замена в s|...|...| буквально: \\, | и & экранированы; перевод строки начал бы новую команду
+    sed (e - выполнить), его быть не может."""
+    if "\n" in s or "\r" in s:
+        raise ValueError("newline in sed replacement")
+    return re.sub(r"([\\|&])", r"\\\1", s)
+
+
 def upgrade(p: dict, rep: dict, eds: dict[str, dict] | None = None) -> dict:
     """Как обновить старый образ прокси p на этой ноде: {"target", "why"?, "steps"}, шаги - [{"id",
     "cmd"?, "arg"?}], тексты во фронте по id. Команды - под ноду: каталог, compose-файлы, проект,
     сервис и строка image из отчета helper'а; после них пункт уходит сам. Панель ничего не применяет:
-    у агента к Docker только чтение и перезапуск."""
+    у агента к Docker только чтение и перезапуск. Все, что меняет файлы проекта или поднимает его, -
+    root_script: каталог и файлы сверяются с метками контейнера на ноде, а образ из отчета (ref и
+    image контейнера) и новый тег - только по _IMAGE_REF."""
     q = shlex.quote
     ed = (edges(rep) if eds is None else eds).get(p["name"]) or {}
     ref = str(ed.get("ref") or p["image"])
-    tgt = target(ref, p.get("version") or "", int(p.get("built") or 0))
+    tgt = target(ref, p.get("version") or "", int(p.get("built") or 0)) if _IMAGE_REF.fullmatch(ref) else ""
+    if not _IMAGE_REF.fullmatch(tgt):
+        tgt = ""
     out: dict = {"target": tgt, "steps": []}
     steps = out["steps"]
+    name = str(p["name"])
     loop = _codes(p, rep)
-    saved = f"/tmp/kervax-codes-{re.sub(r'[^A-Za-z0-9_.-]', '_', p['name'])}.txt"
+    # в домашнем каталоге того, кто выполняет: файл в /tmp с известным именем агент подменил бы симлинком
+    saved = f"\"$HOME/kervax-codes-{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}.txt\""
     if loop:
         steps.append({"id": "codes", "cmd": f"{loop} | tee {saved}"})
     proj, svc, d = str(ed.get("project") or ""), str(ed.get("service") or ""), str(ed.get("dir") or "")
-    names = [_rel(str(f), d) for f in ed.get("files") or []]
+    full = _abs_files(ed.get("files"), d) or []
+    label = ",".join(ed.get("files") or [])
+    names = [_rel(f, d) for f in full]
     dc = f"{ed.get('cli') or 'docker compose'} -p {q(proj)} " + " ".join(f"-f {q(n)}" for n in names)
     cd = f"cd {q(d)}"
     pull_up = [f"{dc} pull {q(svc)}", f"{dc} up -d --no-deps {q(svc)}"]
+    # компоуз-проект известен и имя контейнера годится: команды под root со сверкой меток
+    known = bool(proj and svc and d and full and _CONTAINER.fullmatch(name))
+
+    def root(body: list[str], extra: list[str] | None = None) -> str:
+        return root_script(name, proj, d, label, full, extra or [], [cd] + body)
+
+    lbl = "label=com.docker.compose."
     check = {"id": "check", "cmd": "\n".join(
-        [cd, f"{dc} ps {q(svc)}", f"docker logs --since 5m {q(p['name'])} 2>&1 | tail -n 20"]
+        ([f"docker ps -a --filter {q(lbl + 'project=' + proj)} --filter {q(lbl + 'service=' + svc)}"] if known else [])
+        + [f"docker logs --since 5m {q(name)} 2>&1 | tail -n 20"]
         + ([f"{loop} | diff {saved} - && echo OK"] if loop else []))}
     # где тег меняют в файле (sed или руками): проверка заодно скажет, на новом ли образе прокси, а не
     # только Up - sed, не нашедший строку, молчит, и up -d поднимал прежний образ
     on_new = {**check, "cmd": check["cmd"] + "\n" + verdict(
-        f"docker inspect -f '{{{{.Config.Image}}}}' {q(p['name'])} | grep -qxF -- {q(tgt)}",
+        f"docker inspect -f '{{{{.Config.Image}}}}' {q(name)} | grep -qxF -- {q(tgt)}",
         "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")} if tgt else check
     if not ed.get("ok"):
         # helper не прислал, где образ (не стоит, старый, не разобрал файл): что знаем - руками
         out["why"] = str(ed.get("why") or "nohelper")
         if out["why"] == "nocompose":
             steps.append({"id": "run", "cmd": f"docker pull {q(tgt)}" if tgt else None, "arg": tgt})
-        elif proj and svc and d and names:
-            steps += [{"id": "manual", "arg": tgt, "cmd": "\n".join([cd] + pull_up)}, on_new]
+        elif known:
+            steps += [{"id": "manual", "arg": tgt, "cmd": root(pull_up)}, on_new]
         else:
             labels = " ".join("{{index .Config.Labels \"com.docker.compose.%s\"}}" % k
                               for k in ("project.working_dir", "project.config_files", "project", "service"))
-            steps += [{"id": "find", "cmd": f"docker inspect -f {q(labels)} {q(p['name'])}"},
+            steps += [{"id": "find", "cmd": f"docker inspect -f {q(labels)} {q(name)}"},
                       {"id": "manual", "arg": tgt}]
         out["steps"] = [{k: v for k, v in s.items() if v not in (None, "")} for s in steps]
         return out
-    f = _rel(str(ed.get("file") or ""), d)
-    at = f"{f}:{ed.get('line')}"
-    if ed.get("build"):
+    f = str(ed.get("file") or "")
+    fr = _rel(f, d)
+    at = f"{fr}:{ed.get('line')}"
+    if not known:
+        steps += [{"id": "custom", "arg": at}]
+    elif ed.get("build"):
         # образ собирается здесь же: тег не поменять, только FROM в Dockerfile и пересборка
-        steps += [{"id": "build", "arg": tgt, "cmd": "\n".join([cd, f"{dc} build --pull {q(svc)}", pull_up[1]])}, check]
+        steps += [{"id": "build", "arg": tgt, "cmd": root([f"{dc} build --pull {q(svc)}", pull_up[1]])}, check]
     elif not tgt:
         steps += [{"id": "custom", "arg": at}]
     elif tgt.lower() == ref.lower():
         # тег тот же (traefik:v2.11 скачан год назад): прежний образ - под тегом kervax-old для отката
         old = tgt.rsplit(":", 1)[0] + ":kervax-old"
-        steps += [{"id": "apply_same", "cmd": "\n".join([cd, f"docker tag {q(tgt)} {q(old)}"] + pull_up)}, check,
-                  {"id": "rollback_same", "cmd": "\n".join([cd, f"docker tag {q(old)} {q(tgt)}", pull_up[1]])}]
+        steps += [{"id": "apply_same", "cmd": root([f"docker tag {q(tgt)} {q(old)}"] + pull_up)}, check,
+                  {"id": "rollback_same", "cmd": root([f"docker tag {q(old)} {q(tgt)}", pull_up[1]])}]
     else:
         # sed меняет значение только в той строке, где helper нашел image: прочие сервисы с тем же
-        # образом и закомментированные строки не трогает; точки и прочее в старом теге - буквально
-        bak = f + ".bak-kervax-image"
-        sed = "%ss|%s|%s|" % (ed.get("line"), _SED_META.sub(r"\\\g<0>", ref), tgt)
-        line = f"sed -n {q(str(ed.get('line')) + 'p')} {q(f)}"
-        apply = [cd, f"cp {q(f)} {q(bak)}", f"sed -i {q(sed)} {q(f)}", line,
+        # образом и закомментированные строки не трогает; точки и прочее в старом теге - буквально.
+        # Копия для отката - cp --remove-destination: симлинк на ее месте не ведет запись в мишень
+        bak = fr + ".bak-kervax-image"
+        sed = "%ss|%s|%s|" % (int(ed["line"]), _SED_META.sub(r"\\\g<0>", ref), _sed_repl(tgt))
+        line = f"sed -n {q(str(int(ed['line'])) + 'p')} {q(fr)}"
+        apply = [f"cp -p --remove-destination {q(fr)} {q(bak)}", f"sed -i {q(sed)} {q(fr)}", line,
                  verdict(f"{line} | grep -qF -- {q(tgt)}", "образ заменен",
                          "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками")] + pull_up
-        steps += [{"id": "apply", "arg": at, "cmd": "\n".join(apply)}, on_new, {"id": "rollback", "cmd": "\n".join([cd, f"cp {q(bak)} {q(f)}", pull_up[1]])}]
+        steps += [{"id": "apply", "arg": at, "cmd": root(apply)}, on_new,
+                  {"id": "rollback", "cmd": root([f"cp {q(bak)} {q(fr)}", pull_up[1]], [f + ".bak-kervax-image"])}]
     return out
 
 

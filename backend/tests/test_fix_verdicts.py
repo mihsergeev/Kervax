@@ -30,7 +30,7 @@ def _phrases() -> set[str]:
         for node in ast.walk(tree):
             fn = getattr(node, "func", None)
             name = getattr(fn, "id", getattr(fn, "attr", ""))
-            if not isinstance(node, ast.Call) or name not in ("verdict", "changed"):
+            if not isinstance(node, ast.Call) or name not in ("verdict", "changed", "guard"):
                 continue
             for a in node.args[1:3] if name == "verdict" else node.args[1:2]:
                 if isinstance(a, ast.Name) and a.id in names:

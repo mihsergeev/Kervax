@@ -31,6 +31,8 @@ const ECHO = [
   'НЕ УБРАН: docker-сокет все еще у контейнера',
   'pg_stat_statements добавлен',
   'НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками',
+  'СТОП: метки контейнера не совпали с тем, что показывает панель, ничего не изменено',
+  'СТОП: каталог или файл проекта не root или открыт на запись другим, ничего не изменено, поправьте руками',
 ].sort((a, b) => b.length - a.length)
 
 function cmdText(cmd: string, lang: string, t: (s: string) => string): string {
