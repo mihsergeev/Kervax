@@ -84,10 +84,12 @@ def verdict(test: str, ok: str, bad: str) -> str:
     return f'{test} && echo "{ok}" || echo "{bad}"'
 
 
-def guard(test: str, bad: str) -> str:
-    """Строка скрипта под set -e: не прошла проверка - сказать словами и остановиться, ничего не
-    меняя. Фраза, как у verdict, без переменных: ее переводит английская панель."""
-    return f'{test} || {{ echo "{bad}"; exit 1; }}'
+def guard(test: str, bad: str, then: str = "") -> str:
+    """Строка скрипта под set -e: не прошла проверка - сказать словами (и выполнить then, например
+    показать, что не так) и остановиться, ничего не меняя. Фраза, как у verdict, без переменных: ее
+    переводит английская панель."""
+    more = f"{then}; " if then else ""
+    return f'{test} || {{ echo "{bad}"; {more}exit 1; }}'
 
 
 def image_is(name: str, image: str) -> str:

@@ -7543,8 +7543,8 @@ const EN: Record<string, string> = {
     'NOT REMOVED: the container still has the docker socket',
   'СТОП: метки контейнера не совпали с тем, что показывает панель, ничего не изменено':
     'STOP: the container labels do not match what the panel shows, nothing changed',
-  'СТОП: каталог или файл проекта не root или открыт на запись другим, ничего не изменено, поправьте руками':
-    'STOP: a project directory or file is not owned by root or is writable by others, nothing changed, fix it by hand',
+  'СТОП: путь проекта доступен на запись не только владельцу проекта и root, ничего не изменено, поправьте руками':
+    'STOP: the project path is writable by someone other than the project owner and root, nothing changed, fix it by hand',
   'pg_stat_statements добавлен':
     'pg_stat_statements added',
   'НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками':

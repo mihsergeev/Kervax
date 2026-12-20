@@ -58,6 +58,12 @@ def bad_chars(s: str) -> bool:
     return "'" in s or any(unicodedata.category(ch) in _BAD_CATS for ch in s)
 
 
+def bad_line(s: str) -> bool:
+    """Символ, который разорвал бы строку скрипта (перевод строки, CR) или выглядит не тем, что
+    вставится; кавычки здесь можно - это строка команды, а не значение."""
+    return any(unicodedata.category(ch) in _BAD_CATS for ch in s)
+
+
 def safe_path(p: object) -> str | None:
     """Путь, годный для подстановки в '...': абсолютный, нормализованный, без кавычки и
     управляющих символов. None - не годен."""

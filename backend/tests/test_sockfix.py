@@ -286,7 +286,10 @@ def test_card_gets_the_ready_fix_and_commands():
             ' && [ "$(l project.config_files)" = /srv/caddy/docker-compose.yml ] || { echo "СТОП: ') in fx["apply"]
     assert ("own /srv/caddy d && own /srv/caddy/docker-compose.yml f && own /var/lib/kervax/sockfix/caddy-proxy.yml f"
             " || { echo") in fx["apply"]
-    assert fx["apply"].endswith("cd /srv/caddy\ncp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax\n"
+    # каталог - настоящий путь после readlink -f, его же проверил own
+    assert "\nrd=$(readlink -f -- /srv/caddy || true)\n" in fx["apply"]
+    assert fx["apply"].endswith('cd -- "$rd"\n'
+                                "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax\n"
                                 "cp /var/lib/kervax/sockfix/caddy-proxy.yml docker-compose.yml\n"
                                 "docker compose -p caddy-proxy -f docker-compose.yml up -d\n}\nKERVAX")
     assert "own /srv/caddy/docker-compose.yml.bak-kervax f" in fx["rollback"]
@@ -297,7 +300,7 @@ def test_card_gets_the_ready_fix_and_commands():
     odd = {**READY, "dir": "/srv/my caddy", "file": "/opt/caddy/compose.yml", "files": ["/opt/caddy/compose.yml"]}
     cmd = docker_exposure.view(_rep([odd]))[0]["fix"]["apply"]
     assert "cp -p --remove-destination /opt/caddy/compose.yml /opt/caddy/compose.yml.bak-kervax" in cmd
-    assert "\ncd '/srv/my caddy'\n" in cmd and "own '/srv/my caddy' d && own /opt/caddy d && " in cmd
+    assert "\nrd=$(readlink -f -- '/srv/my caddy' || true)\n" in cmd and "own '/srv/my caddy' d && own /opt/caddy d && " in cmd
     # алерт и "Что сломано" видят только имена: exposed без fix
     assert "fix" not in docker_exposure.exposed(_rep([READY]))[0]
 

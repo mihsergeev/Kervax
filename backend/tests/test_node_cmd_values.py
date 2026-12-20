@@ -134,7 +134,12 @@ def test_proxy_upgrade_edge_takes_only_helper_shaped_values():
                {"dir": "/tmp/p", "files": ["/tmp/p/compose.yml"], "file": "/tmp/p/compose.yml"},
                {"file": "/etc/caddy/compose.yml"},                    # не из files
                {"files": ["/app/caddy-proxy/docker-compose.yml", "/etc/passwd"]},
-               {"project": "caddy\nproxy"}, {"service": "-caddy"}):
+               {"project": "caddy\nproxy"}, {"service": "-caddy"},
+               # перевод строки в элементе метки закрыл бы heredoc root_script: x\nKERVAX\n<команда>\n/..
+               {"files": ["x\nKERVAX\nid > /tmp/owned\n/../../../docker-compose.yml"]},
+               {"files": ["/app/caddy-proxy/x\nKERVAX\nid\n/../docker-compose.yml"]},
+               {"files": ["../caddy-proxy/docker-compose.yml"]}, {"files": ["./docker-compose.yml"]},
+               {"files": ["a,b.yml"]}, {"files": [5]}):
         ed = _edge(**kw)
         assert not ed["ok"], kw
         assert not {"dir", "files", "file", "line", "ref", "project", "service"} & set(ed), kw
@@ -173,5 +178,37 @@ def test_proxy_upgrade_steps_check_labels_and_owner_first():
             assert '[ "$(l project.config_files)" = docker-compose.yml ]' in cmd
             assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f" in cmd
             # сверка - до любой записи
-            assert cmd.index("own /app") < cmd.index("\ncd /app/caddy-proxy\n")
+            assert cmd.index("own /app") < cmd.index('\ncd -- "$rd"\n')
     assert "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax-image" in fx["steps"][0]["cmd"]
+
+
+NL = "x\nKERVAX\nid > /tmp/kervax-poc-owned\n/../../../docker-compose.yml"   # normpath(join(dir, NL)) = file
+
+
+def test_newline_in_compose_label_files_gives_no_root_script():
+    import posixpath
+    assert posixpath.normpath(posixpath.join("/srv/caddy", NL)) == "/srv/caddy/docker-compose.yml"
+    for files in ([NL], ["/srv/caddy/docker-compose.yml\nKERVAX\nid"], ["docker-compose.yml\r"]):
+        fx = docker_exposure.fixes(_sock({**READY, "files": files}))["caddy-proxy-caddy-1"]
+        assert not fx["ok"] and not {"apply", "rollback"} & set(fx) and "KERVAX" not in str(fx)
+    # и в шагах обновления прокси: ни apply, ни rollback, ни manual с командой
+    p = {"name": "caddy-proxy-caddy-1", "image": "lucaslorentz/caddy-docker-proxy:2.8", "kind": "caddy",
+         "version": "", "built": 1}
+    nl = NL   # три имени и три .. - тот же каталог при любом dir
+    for kw in ({"files": [nl]}, {"files": ["/app/caddy-proxy/docker-compose.yml\nKERVAX\nid"]},
+               {"files": [nl], "ok": False, "why": "var", "line": None, "ref": None, "file": None}):
+        fx = docker_exposure.upgrade(p, {}, {"caddy-proxy-caddy-1": _edge(**kw)})
+        assert not [s for s in fx["steps"] if s["id"] in ("apply", "rollback", "manual", "build") and "cmd" in s], kw
+        assert "KERVAX" not in str(fx)
+
+
+def test_root_script_refuses_line_breaks():
+    ok = ("c", "p", "/srv/a", "compose.yml", ["/srv/a/compose.yml"], [], ["true"])
+    assert docker_exposure.root_script(*ok).endswith("\ntrue\n}\nKERVAX")
+    for i, bad in ((0, "c\nid"), (1, "p\rx"), (2, "/srv/a\nKERVAX"), (3, "compose.yml\nKERVAX\nid"),
+                   (4, ["/srv/a/x\u2028y.yml"]), (5, ["/srv/a/x'y"]), (6, ["KERVAX"]), (6, ["true\nid"]),
+                   (6, ["echo \u202eevil"])):
+        args = list(ok)
+        args[i] = bad
+        with pytest.raises(ValueError):
+            docker_exposure.root_script(*args)

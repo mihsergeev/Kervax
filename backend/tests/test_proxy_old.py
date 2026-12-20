@@ -73,18 +73,20 @@ def test_ready_commands_for_this_node():
     assert st["codes"]["cmd"] == loop + " | tee " + saved
     assert st["apply"]["arg"] == "docker-compose.yml:5"
     # под root, но сначала сверка с метками самого контейнера и владельцем файлов (root_script)
-    head = st["apply"]["cmd"].split("\ncd /app/caddy-proxy\n")[0]
+    head = st["apply"]["cmd"].split('\ncd -- "$rd"\n')[0]
     assert head.startswith("sudo sh -eu <<'KERVAX'\n{\nc=caddy-proxy-caddy-1\n")
     assert ('[ "$(l project.config_files)" = /app/caddy-proxy/docker-compose.yml ] || { echo "СТОП: ') in head
     assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f || { echo" in head
     assert st["apply"]["cmd"].endswith(
-        "cd /app/caddy-proxy\n"
+        'cd -- "$rd"\n'
         "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax-image\n"
         "sed -i '5s|lucaslorentz/caddy-docker-proxy:alpine|lucaslorentz/caddy-docker-proxy:2.13.1-alpine|' docker-compose.yml\n"
         # строка после правки и вывод, вышло ли: sed, не нашедший тег в этой строке, молчит
         "sed -n 5p docker-compose.yml\n"
+        # не заменилось - стоп до pull и up (sh -e), иначе они поднимут прежний образ
         "sed -n 5p docker-compose.yml | grep -qF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine"
-        ' && echo "образ заменен" || echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"\n'
+        ' || { echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"; exit 1; }\n'
+        'echo "образ заменен"\n'
         "docker compose -p caddy-proxy -f docker-compose.yml pull caddy\n"
         "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy\n}\nKERVAX")
     assert st["check"]["cmd"].split("\n")[-2] == loop + " | diff " + saved + " - && echo OK"
@@ -96,7 +98,7 @@ def test_ready_commands_for_this_node():
             " --filter label=com.docker.compose.service=caddy") in st["check"]["cmd"]
     assert "own /app/caddy-proxy/docker-compose.yml.bak-kervax-image f" in st["rollback"]["cmd"]
     assert st["rollback"]["cmd"].endswith(
-        "cd /app/caddy-proxy\ncp docker-compose.yml.bak-kervax-image docker-compose.yml\n"
+        'cd -- "$rd"\ncp docker-compose.yml.bak-kervax-image docker-compose.yml\n'
         "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy\n}\nKERVAX")
 
 
