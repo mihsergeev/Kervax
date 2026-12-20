@@ -32,6 +32,7 @@ import { FixSteps } from './FixSteps'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { KUBE_NAME_RE } from './shell'
 import { useI18n } from './i18n'
+import { readPref, savePref } from './localPref'
 import { isAbort, usePoll, waitCommand } from './poll'
 import { useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
@@ -1799,11 +1800,11 @@ export function KuberPage({
   const [addNode, setAddNode] = useState<{ name: string; group: string; ip: string } | null>(null)
   const [enroll, setEnroll] = useState<ServerEnroll | null>(null)
   const [groupBy, setGroupBy] = useState<'none' | 'group'>(
-    () => (localStorage.getItem('kervax_kube_groupby') as 'none' | 'group') || 'group',
+    () => (readPref('kervax_kube_groupby') as 'none' | 'group') || 'group',
   )
   const setGrouping = (g: 'none' | 'group') => {
     setGroupBy(g)
-    localStorage.setItem('kervax_kube_groupby', g)
+    savePref('kervax_kube_groupby', g)
   }
 
   const load = usePoll(

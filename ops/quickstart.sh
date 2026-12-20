@@ -75,6 +75,22 @@ done
 say() { printf '\n\033[1m→ %s\033[0m\n' "$*"; }
 die() { printf '\n\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
+# The domain and the allowed addresses go into .env, caddy's labels and the commands below:
+# only a host name or an address passes. A value with | ; or a newline (or a forged answer of
+# api.ipify.org) used to run commands as root through the sed that wrote .env.
+# The whole value is checked, not line by line: a newline would smuggle anything past grep.
+valid_host() {
+    case "$1" in ''|*[!A-Za-z0-9.-]*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eqx '[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*'
+}
+valid_ipv4() {
+    case "$1" in ''|*[!0-9.]*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}'
+}
+case "$ALLOW_IPS" in
+    *[!0-9A-Fa-f.:/\ ]*) die "--allow-ips takes addresses and networks separated by spaces: \"203.0.113.10 198.51.100.0/24\"" ;;
+esac
+
 # The script is often run right after removing the panel — from a directory that no
 # longer exists. git and docker then fail with an opaque "Unable to read current
 # working directory", and the script blames a failed clone: the wrong cause, sending
@@ -109,6 +125,15 @@ else
     echo "  $(docker --version)"
 fi
 docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (the compose plugin)"
+# compose.yml passes the panel's secrets to the containers as files made from the .env values
+# (secrets: environment), and compose knows that since 2.23.1. An older one would stop at the start
+# of the panel, after its files were already replaced. A version it does not print plainly is let through.
+compose_ver=$(docker compose version --short 2>/dev/null | sed 's/^v//; s/[^0-9.].*//')
+case "$compose_ver" in
+    [0-9]*.[0-9]*.[0-9]*)
+        [ "$(printf '%s\n2.23.1\n' "$compose_ver" | sort -t . -k 1,1n -k 2,2n -k 3,3n | head -n 1)" = 2.23.1 ] ||
+            die "Docker Compose 2.23.1 or newer is required, this one is $compose_ver: update the docker-compose-plugin package" ;;
+esac
 
 # ── 3. Domain ────────────────────────────────────────────────────────────────
 # A repeated run (an upgrade: quickstart without arguments) keeps what the first one
@@ -144,8 +169,8 @@ if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then
     echo "  (the certificate comes from caddy's internal CA, see the end of the output)"
 elif [ -z "$DOMAIN" ]; then
     IP=$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)
-    [ -n "$IP" ] || IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
-    [ -n "$IP" ] || die "could not determine the public IP — pass --domain"
+    valid_ipv4 "$IP" || IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
+    valid_ipv4 "$IP" || die "could not determine the public IP — pass --domain"
     DOMAIN="$IP.sslip.io"
     say "No domain given, using $DOMAIN"
     echo "  (sslip.io resolves to $IP — Let's Encrypt will issue a certificate for that name)"
@@ -156,6 +181,7 @@ else
         echo "  this name to the panel: local DNS or /etc/hosts, see docs/install.md)"
     fi
 fi
+valid_host "$DOMAIN" || die "the domain must be a host name or an IPv4 address (letters, digits, - and .)"
 
 # ── 4. Caddy ─────────────────────────────────────────────────────────────────
 # --ipv6 here is not cosmetic. In an IPv4-only network docker forwards IPv6
@@ -429,7 +455,6 @@ UPGRADE=0
 OLD_VER=""
 if [ -f .env ]; then
     say ".env already exists — leaving it as is"
-    ADMIN_PW=$(grep '^KERVAX_ADMIN_PASSWORD=' .env | cut -d= -f2-)
     # the release the panel runs until the start below (its database is dumped below)
     UPGRADE=1
     OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
@@ -440,7 +465,12 @@ else
     # the chmod below, and the secrets go into it in between
     (umask 077 && cp .env.example .env)
     ADMIN_PW=$(openssl rand -base64 18)
-    set_env() { sed -i "s|^$1=.*|$1=$2|" .env; }
+    # The value reaches awk through the environment, never the text of a program (sed "s|..|$2|"
+    # ran a crafted value as a command). The copy is 0600 too, and .env keeps its inode and mode.
+    set_env() {
+        (umask 077 && K="$1" V="$2" awk 'index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next }
+            { print }' .env > .env.new) && cat .env.new > .env && rm -f .env.new
+    }
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
@@ -803,9 +833,15 @@ else
     printf '  Address: https://%s\n' "$DOMAIN"
     printf '  Check: docker compose %s logs --tail=50\n' "$FILES"
 fi
-printf '  Login:     \033[1madmin\033[0m\n'
-printf '  Password:  \033[1m%s\033[0m\n' "$ADMIN_PW"
-printf '  It is also stored in %s/.env\n' "$DIR"
+if [ "$UPGRADE" = 1 ]; then
+    # an upgrade does not print the password: it stays in the terminal's scrollback and in CI logs,
+    # and the one in .env is only the first one, the panel's own may be different by now
+    printf '  Login:     admin, the password as before (the first one is KERVAX_ADMIN_PASSWORD in %s/.env)\n' "$DIR"
+else
+    printf '  Login:     \033[1madmin\033[0m\n'
+    printf '  Password:  \033[1m%s\033[0m\n' "$ADMIN_PW"
+    printf '  It is also stored in %s/.env\n' "$DIR"
+fi
 [ -z "$DUMP_FILE" ] || printf '  Database before the upgrade: %s (how to go back: above)\n' "$DUMP_FILE"
 [ -z "$DUMP_WARN" ] || printf '  \033[31mWARNING: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then

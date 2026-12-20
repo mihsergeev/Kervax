@@ -11,6 +11,8 @@ no domain of your own required, and not one line of nginx config.
 
 - A Linux server with Docker support. **2 GB of RAM is enough** — verified on
   Ubuntu 26.04 with 2 GB: the panel builds from source and runs.
+- Docker Compose **2.23.1 or newer**: the panel's secrets go into the containers as
+  Compose secrets (see [Secrets](#secrets)).
 - **Ports 80 and 443 free.** Caddy takes them and obtains a Let's Encrypt
   certificate on its own. Already running nginx? See
   [«I already have a proxy»](#i-already-have-a-proxy).
@@ -206,6 +208,25 @@ The panel checks the first three at startup and **refuses to run** on empty or
 default values. `KERVAX_PANEL_URL` is the same domain with a scheme: the agent
 install command and the deep links in alerts are built from it.
 
+<a id="secrets"></a>**Secrets.** `KERVAX_JWT_SECRET`, `KERVAX_ADMIN_PASSWORD`,
+`KERVAX_DB_PASSWORD` and `KERVAX_BACKUP_KEY` reach the containers as Compose
+secrets: files in `/run/secrets`, not environment variables. The environment of a
+container is visible to anyone who can run `docker inspect`, the Kervax agent on
+the panel host included. Compose reads the values from `.env` itself, nothing else
+is stored on disk. After you change one of them in `.env`, recreate the containers,
+a plain `up -d` keeps the old file:
+
+```bash
+sudo docker compose up -d --force-recreate backend    # in scale mode: backend scheduler
+```
+
+Running the backend image without Compose (Kubernetes, your own runner): every
+`KERVAX_*` setting can come from a file named in `KERVAX_<NAME>_FILE`, for example
+`KERVAX_JWT_SECRET_FILE=/run/secrets/jwt`. The file wins over the variable of the
+same name (the log warns when both are set). A missing file counts as not set.
+`KERVAX_DB_PASSWORD` (or `KERVAX_DB_PASSWORD_FILE`) becomes the password of
+`KERVAX_DB_URL`, so the URL itself carries none. The plain variables still work.
+
 The sixth line is who may open the panel:
 
 ```ini
@@ -383,6 +404,13 @@ inside it goes the same TLS connection to the panel, only to an inner address. S
 * the panel gives the server its own /30 from `KERVAX_GRE_POOL` (`10.254.0.0/16` by default):
   the first address is the panel host's, the second the server's. It stays with the server
   when GRE is switched off, so switching it on again brings back the same addresses;
+* the server takes from the panel only a /30 of the pool, and not one that holds an address of the
+  server or overlaps a route of it as narrow as the pool or narrower (a wider one, such as
+  `10.0.0.0/8` of a cloud network or `0.0.0.0/1` of an OpenVPN client, is no obstacle): a panel
+  taken over cannot put the server's LAN or a DNS resolver into the tunnel. The pool is not taken
+  from the panel's answer for the same reason, so with a `KERVAX_GRE_POOL` of your own write it on
+  every GRE server into `/etc/kervax/gre-pool` (root's file, networks separated by spaces or
+  lines); until then the server card says the addresses are outside the GRE pool;
 * the `gre-setup` helper shows up in "Action needed", the `kervax_helpers.yml` playbook installs
   it (python3 and iproute2 are needed). Every minute it asks the panel what to hold with the
   agent token, brings up `kervax-gre` (`ip tunnel mode gre`, mtu 1476) as its own systemd unit,
@@ -431,7 +459,10 @@ install -m644 ops/kervax-gre-host.service ops/kervax-gre-host.path /etc/systemd/
 systemctl daemon-reload && systemctl enable --now kervax-gre-host.path kervax-gre-host.service
 ```
 
-(the units assume `/app/kervax/data` - edit them if yours differs). The web server in front of
+(the units assume `/app/kervax/data` - edit them if yours differs). The list is written by the
+panel's container, so the host brings up the same /30s only (see above) and reports any other one
+as an error. With a `KERVAX_GRE_POOL` of your own, set it in `kervax-gre-host.service` too (the
+`Environment=KERVAX_GRE_POOL=` line there) and run `systemctl daemon-reload`. The web server in front of
 the panel has to listen on 443 on every address of the host: a port docker publishes as
 `443:443` does, one published on a single address does not reach the inner one.
 

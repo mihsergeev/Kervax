@@ -64,7 +64,7 @@ def test_helper_header():
     # ловушки без security.txt и graphql
     parse = SRC[SRC.index("PARSE='"):SRC.index("# Hits within the window")]
     assert "\\/\\.well-known\\/" in parse and "graphql" not in parse
-    assert 'c == "priv" && xff && proxy(ip) && match' in parse
+    assert 'c == "priv" && xff && match(l, /"[0-9A-Fa-f.:, ]+"$/)' in parse and "if (proxy(ip)) {" in parse
     assert 'xff=${rest%%"$TAB"*}; [ "$xff" = 1 ] || xff=0' in SRC
     assert "printf '\\001L\\t%s\\t%s\\t%s\\n'" in SRC
 
@@ -100,14 +100,25 @@ function addr(ip) { return ip }
     assert "172.64.0.0/13" in SRC and "100.64.0.0/10" in SRC and "2606:4700::/32" in SRC
 
 
-def _helper_run(tmp_path, proxies: str = "", realip: str = "") -> dict:
-    """The helper itself, in watch mode, on a log of nginx behind something on 172.17.0.1 (docker-proxy
-    or a proxy container): a scanner sends X-Forwarded-For: 198.51.100.7 itself. Returns the report."""
+# ip -o addr show of the node: loopback, the docker bridge and a public address
+IP_ADDRS = ("1: lo    inet 127.0.0.1/8 scope host lo\n"
+            "2: eth0    inet 203.0.113.20/24 brd 203.0.113.255 scope global eth0\n"
+            "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n")
+
+
+def _helper_run(tmp_path, proxies: str = "", realip: str = "", src: str = "172.17.0.1") -> dict:
+    """The helper itself, in watch mode, on a log of nginx behind something on src (172.17.0.1, the
+    docker bridge of the node: docker-proxy) with X-Forwarded-For: 198.51.100.7. Returns the report."""
     bash, flock = shutil.which("bash"), shutil.which("flock")
     if not bash or not flock or not shutil.which("dd") or not shutil.which("timeout"):
         pytest.skip("нет bash, flock или coreutils")
     tmp_path.mkdir(parents=True, exist_ok=True)
     helper = tmp_path / "kervax-autoban"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "ip").write_text(f"#!/bin/sh\n[ \"$*\" = \"-o addr show\" ] && printf '%s' '{IP_ADDRS}'\nexit 0\n",
+                                encoding="utf-8", newline="\n")
+    (bin_dir / "ip").chmod(0o755)
     helper.write_text(re.search(r"<<'HELPER_EOF'\n(.*?\n)HELPER_EOF\n", SRC, re.S).group(1), encoding="utf-8", newline="\n")
     log, d = tmp_path / "access.log", tmp_path / "state"
     log.write_text("", encoding="utf-8")
@@ -117,7 +128,7 @@ def _helper_run(tmp_path, proxies: str = "", realip: str = "") -> dict:
         (tmp_path / "autoban-proxies").write_text(proxies, encoding="utf-8")
     if realip:
         (tmp_path / "web-realip.json").write_text(realip, encoding="utf-8")
-    env = {**os.environ, "KERVAX_AUTOBAN_DIR": d.as_posix(), "KERVAX_AUTOBAN_OUT": (tmp_path / "autoban.json").as_posix(),
+    env = {**os.environ, "PATH": f"{bin_dir.as_posix()}{os.pathsep}{os.environ['PATH']}", "KERVAX_AUTOBAN_DIR": d.as_posix(), "KERVAX_AUTOBAN_OUT": (tmp_path / "autoban.json").as_posix(),
            "KERVAX_AUTOBAN_MAP": (tmp_path / "web-logs.tsv").as_posix(),
            "KERVAX_AUTOBAN_CONF": (tmp_path / "autoban.conf").as_posix(),
            "KERVAX_AUTOBAN_ALLOW": (tmp_path / "autoban-allow").as_posix(),
@@ -133,20 +144,30 @@ def _helper_run(tmp_path, proxies: str = "", realip: str = "") -> dict:
     run()   # the first run starts at the end of the logs
     with log.open("a", encoding="utf-8") as f:
         for i, path in enumerate(("/.env", "/.git/config", "/actuator/env")):
-            f.write(f'172.17.0.1 - - [20/Dec/2026:10:00:0{i} +0000] "GET {path} HTTP/1.1" 404 0 "-" "scan" "198.51.100.7"\n')
+            f.write(f'{src} - - [20/Dec/2026:10:00:0{i} +0000] "GET {path} HTTP/1.1" 404 0 "-" "scan" "198.51.100.7"\n')
     run()
     return json.loads((tmp_path / "autoban.json").read_text(encoding="utf-8"))
 
 
 def test_xff_is_believed_only_from_trusted_proxies(tmp_path):
     """0.3: any private source had its last X-Forwarded-For field believed. Behind an L4 forwarder
-    the header is the client's own, and a scanner got any address it named banned (the admin's, the
-    panel's). Believed now only from set_real_ip_from of nginx and /etc/kervax/autoban-proxies."""
+    on the node (docker-proxy, DNAT) the request comes from an address of the node with the header
+    the client wrote, and a scanner got any address it named banned (the admin's, the panel's). From
+    the node's own addresses it is believed now only from set_real_ip_from of nginx and
+    /etc/kervax/autoban-proxies; from a proxy in its own container as before."""
     def bans(rep):
         return [b["ip"] for b in rep["bans"]]
 
     rep = _helper_run(tmp_path / "none")
     assert bans(rep) == [] and rep["cls"]["priv"] == 3
+    assert rep["cls"]["xff"] == 3 and rep["cls"]["xff_from"] == "172.17.0.1"
+    # Traefik or Caddy in a container in front of nginx in a container: its own address, the real
+    # client is the last hop it added
+    rep = _helper_run(tmp_path / "container", src="172.18.0.5")
+    assert bans(rep) == ["198.51.100.7"] and rep["cls"]["xff"] == 0 and rep["cls"]["xff_from"] == ""
+    # loopback is the node too: sslh or haproxy in tcp mode pass the client's header as is
+    assert bans(_helper_run(tmp_path / "lo", src="127.0.0.1")) == []
+    assert bans(_helper_run(tmp_path / "lo-trusted", src="127.0.0.1", proxies="127.0.0.1\n")) == ["198.51.100.7"]
     assert bans(_helper_run(tmp_path / "node", proxies="# docker bridge\n172.17.0.0/16\n")) == ["198.51.100.7"]
     nginx = '{"v":1,"ts":1,"items":[{"server":"nginx","where":"host","hdr":["X-Forwarded-For"],"from":["10.0.0.0/8","172.17.0.1"],"ports":[80],"acl":0,"names":[]}]}'
     assert bans(_helper_run(tmp_path / "realip", realip=nginx)) == ["198.51.100.7"]
@@ -198,6 +219,14 @@ def test_notes_say_where_ban_does_not_work():
     assert [x["k"] for x in t] == ["nolog"] and t[0]["text"].startswith("край Caddy без access-лога")
     priv = _block(cls={"pub": 0, "cf": 0, "priv": 300})
     assert autoban.notes(_srv(priv, web=[{"kind": "Caddy"}, {"kind": "nginx"}]), priv)[0]["k"] == "priv"
+    # the proxy sends X-Forwarded-For, but from an address of the node: not "a proxy without it"
+    xff = _block(cls={"pub": 0, "cf": 0, "priv": 300, "xff": 280, "xff_from": "172.17.0.1"})
+    n = autoban.notes(_srv(xff, web=[{"kind": "nginx"}]), xff)
+    assert [x["k"] for x in n] == ["xff"] and n[0]["level"] == 2
+    assert "172.17.0.1" in n[0]["text"] and "/etc/kervax/autoban-proxies" in n[0]["text"] and "280" in n[0]["text"]
+    assert not _NOT_KEYBOARD.search(n[0]["text"])
+    part = _block(cls={"pub": 500, "cf": 0, "priv": 30, "xff": 30, "xff_from": "127.0.0.1"})
+    assert [(x["k"], x["level"]) for x in autoban.notes(_srv(part), part)] == [("xff", 1)]
     nonft = _block(nft=False)
     assert "nft" in [x["k"] for x in autoban.notes(_srv(nonft), nonft)]
     assert autoban.notes(_srv(_block()), _block()) == []

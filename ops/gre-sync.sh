@@ -33,9 +33,10 @@
 #
 # The list is written by the panel's container, and the addresses inside a tunnel become routes of
 # this host: only a /30 of the GRE pool is brought up (KERVAX_GRE_POOL, 10.254.0.0/16 by default -
-# set it in the unit and the cron line too when the panel's .env names another pool), and not one
-# that overlaps an address or a route the host already has. A container taken over could otherwise
-# put the host's LAN or a resolver's address on a tunnel and take the host's traffic to it.
+# set it in kervax-gre-host.service too when the panel's .env names another pool), and not one that
+# holds an address of the host or overlaps a route of the host as narrow as the pool or narrower.
+# A container taken over could otherwise put the host's LAN or a resolver's address on a tunnel and
+# take the host's traffic to it.
 
 set -eu
 
@@ -99,10 +100,12 @@ IP4='([0-9]{1,3}\.){3}[0-9]{1,3}'
 # valid lines only: no shell surprises coming from the file
 WANT=$(printf '%s\n' "$LIST_TEXT" | grep -E "^kvxg[0-9]{1,8} $IP4 $IP4/30 $IP4\$" || true)
 
-# Addresses and routes of the host, not of its own tunnels and not the default route: a tunnel's /30
-# must not overlap any of them
+# Addresses (as /32) and routes of the host, not of its own tunnels and not the default route. Only
+# those of the pool's size or narrower count against a tunnel's /30: a wider route (10.0.0.0/8 of a
+# cloud's private network, 0.0.0.0/1 of an OpenVPN redirect-gateway) loses to the /30 by the longest
+# prefix and keeps all its other addresses, while a running tunnel taken down for it cuts its node off
 HOSTNETS=$({
-  ip -o -4 addr show 2>/dev/null | awk '$3 == "inet" && $2 !~ /^kvxg[0-9]+$/ { print $4 }'
+  ip -o -4 addr show 2>/dev/null | awk '$3 == "inet" && $2 !~ /^kvxg[0-9]+$/ { sub(/[/].*/, "", $4); print $4 "/32" }'
   ip -4 route show table all 2>/dev/null | awk '{ i = 1
     if ($1 ~ /^(local|broadcast|unicast|unreachable|blackhole|prohibit|throw|multicast|anycast|nat)$/) i = 2
     for (j = i; j < NF; j++) if ($j == "dev" && $(j + 1) ~ /^kvxg[0-9]+$/) next
@@ -123,11 +126,12 @@ net_bad() {
       if (!rng(c) || LEN != 30) { print "the tunnel network is not a /30"; exit }
       base = LO; top = HI; mine = n(substr(c, 1, index(c, "/") - 1)); nd = n(node)
       if (mine <= base || mine >= top || nd <= base || nd >= top || nd == mine) { print "the tunnel addresses are not two hosts of its /30"; exit }
-      np = split(pools, P, /[ ,]+/); ok = 0
-      for (i = 1; i <= np; i++) if (rng(P[i]) && LO <= base && top <= HI) ok = 1
-      if (!ok) { print "the tunnel network is outside the GRE pool " pools; exit }
+      # the widest pool the /30 is in: its prefix is the narrowest route that may still overlap
+      np = split(pools, P, /[ ,]+/); pl = 33
+      for (i = 1; i <= np; i++) if (rng(P[i]) && LO <= base && top <= HI && LEN < pl) pl = LEN
+      if (pl > 32) { print "the tunnel network is outside the GRE pool " pools; exit }
       nh = split(host, H, " ")
-      for (i = 1; i <= nh; i++) if (rng(H[i]) && LEN > 0 && LO <= top && base <= HI) { print "the tunnel network overlaps " H[i] " of this host"; exit }
+      for (i = 1; i <= nh; i++) if (rng(H[i]) && LEN >= pl && LO <= top && base <= HI) { print "the tunnel network overlaps " H[i] " of this host"; exit }
     }'
 }
 

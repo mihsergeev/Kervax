@@ -161,8 +161,10 @@ async def _two_servers(client, auth_headers, client_bk, n=1):
         ca, cb = await s.get(Server, a), await s.get(Server, b)
         ca.last_report = {"backup": client_bk}
         ca.agent_ip = "10.0.0.5"
-        cb.last_report = {"backup_server": {"present": True, "running": True, "port": 64100, "tls_port": 64101}}
+        cb.last_report = {"backup_server": {"present": True, "running": True, "port": 64100, "tls_port": 64101},
+                          "setup_versions": {"backupserver-setup": "0.43"}}
         cb.agent_ip = "10.0.0.6"
+        cb.agent_version = "2.69"
         await s.commit()
     return a, b
 

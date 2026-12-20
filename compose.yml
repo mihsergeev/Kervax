@@ -53,7 +53,10 @@ services:
       # существующего кластера задайте прежние значения в .env, чтобы не мигрировать данные
       POSTGRES_DB: ${KERVAX_DB_NAME:-kervax}
       POSTGRES_USER: ${KERVAX_DB_USER:-kervax}
-      POSTGRES_PASSWORD: ${KERVAX_DB_PASSWORD}
+      # файлом, а не значением: см. secrets внизу
+      POSTGRES_PASSWORD_FILE: /run/secrets/kervax_db_password
+    secrets:
+      - kervax_db_password
     volumes:
       # PG18+ хранит данные в подкаталоге с мажор-версией (…/18/docker) —
       # монтируем корень кластера, а не сам каталог данных.
@@ -83,10 +86,13 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      KERVAX_DB_URL: postgresql+asyncpg://${KERVAX_DB_USER:-kervax}:${KERVAX_DB_PASSWORD}@db:5432/${KERVAX_DB_NAME:-kervax}
-      KERVAX_JWT_SECRET: ${KERVAX_JWT_SECRET}
+      # секреты - файлами (secrets внизу), в окружении только пути к ним; пароль базы
+      # бэкенд сам подставляет в URL
+      KERVAX_DB_URL: postgresql+asyncpg://${KERVAX_DB_USER:-kervax}@db:5432/${KERVAX_DB_NAME:-kervax}
+      KERVAX_DB_PASSWORD_FILE: /run/secrets/kervax_db_password
+      KERVAX_JWT_SECRET_FILE: /run/secrets/kervax_jwt_secret
       KERVAX_ADMIN_USER: ${KERVAX_ADMIN_USER}
-      KERVAX_ADMIN_PASSWORD: ${KERVAX_ADMIN_PASSWORD}
+      KERVAX_ADMIN_PASSWORD_FILE: /run/secrets/kervax_admin_password
       # break-glass: 1 сбрасывает пароль/2FA админа при старте (потом убрать)
       KERVAX_ADMIN_PASSWORD_RESET: ${KERVAX_ADMIN_PASSWORD_RESET:-0}
       KERVAX_DATA_DIR: /data
@@ -102,7 +108,12 @@ services:
       KERVAX_DISK_ALERT_PERCENT: ${KERVAX_DISK_ALERT_PERCENT:-90}
       KERVAX_BACKUP_INTERVAL_HOURS: ${KERVAX_BACKUP_INTERVAL_HOURS:-24}
       KERVAX_BACKUP_KEEP: ${KERVAX_BACKUP_KEEP:-14}
-      KERVAX_BACKUP_KEY: ${KERVAX_BACKUP_KEY:-}
+      KERVAX_BACKUP_KEY_FILE: /run/secrets/kervax_backup_key
+    secrets:
+      - kervax_db_password
+      - kervax_jwt_secret
+      - kervax_admin_password
+      - kervax_backup_key
     volumes:
       - ./data:/data
     depends_on:
@@ -132,3 +143,19 @@ services:
 
 networks:
   internal:
+
+# Секреты панели идут в контейнеры файлами в /run/secrets, а не переменными окружения: окружение
+# отдает docker inspect, а его читает и агент на хосте панели (через socket-proxy - ради рестартов
+# и health контейнеров). Значения те же, из .env: compose (2.23.1+) берет переменную проекта и
+# кладет файл в контейнер при его создании, на диске хоста отдельных файлов нет. Пустое значение
+# файла не создает - для бэкенда это "не задано". Смена значения в .env контейнер сама не
+# пересоздает: docker compose up -d --force-recreate backend
+secrets:
+  kervax_db_password:
+    environment: KERVAX_DB_PASSWORD
+  kervax_jwt_secret:
+    environment: KERVAX_JWT_SECRET
+  kervax_admin_password:
+    environment: KERVAX_ADMIN_PASSWORD
+  kervax_backup_key:
+    environment: KERVAX_BACKUP_KEY

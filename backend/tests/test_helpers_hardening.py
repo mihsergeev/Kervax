@@ -68,7 +68,7 @@ def test_agent_private_tmp_and_child_home():
             body = s.split(f"cat > /etc/systemd/system/{unit} <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
             assert "\nProtectHome=true\n" in body and "\nPrivateTmp=yes\n" in body, (name, unit)
     wd = _src("agent-watchdog.sh")
-    assert "KERVAX_SETUP_VERSION=1.1  # " in wd and "[Service]\nPrivateTmp=yes\n" in wd
+    assert "KERVAX_SETUP_VERSION=1.2  # " in wd and "[Service]\nPrivateTmp=yes\n" in wd
     assert '"$(cat "$MARK" 2>/dev/null)" = "$KERVAX_SETUP_VERSION"' in wd and 'prop "$1" PrivateTmp' in wd
     # у systemd 219 (CentOS 7) нет `show --value`: с ним скрипт падал, не записав маркер
     assert "--value" not in wd
@@ -204,3 +204,38 @@ def test_journal_hides_json_and_flag_secrets():
     got = _mask("".join(k + "\n" for k in cases)).splitlines()
     assert got == list(cases.values())
 
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="no bash")
+def test_watchdog_hands_old_agent_configs_to_root(tmp_path):
+    """install.sh makes the agent config root:kervax 0640 only on a new install: agent-watchdog 1.2
+    (every node, every run) does it for the configs left the agent's own, and leaves the rest."""
+    wd = _src("agent-watchdog.sh")
+    block = re.search(r'\nif \[ "\$\(id -gn kervax 2>/dev/null\)" = kervax \]; then\n.*?\nfi\n', wd, re.S).group(0)
+    assert wd.index(block) < wd.index('if [ "$(cat "$MARK" 2>/dev/null)" = "$KERVAX_SETUP_VERSION" ]')
+    etc, bin_dir, log = tmp_path / "etc", tmp_path / "bin", tmp_path / "calls"
+    etc.mkdir()
+    bin_dir.mkdir()
+    owners = {"kervax-agent.conf": "kervax", "kervax-agent-p2.conf": "kervax", "kervax-agent-p3.conf": "root"}
+    for name in owners:
+        (etc / name).write_text("url=https://panel.example\n")
+    (etc / "kervax-agent-p4.conf").symlink_to(etc / "kervax-agent.conf")
+    stubs = {"id": '[ "$*" = "-gn kervax" ] && echo "${GRP:-kervax}"',
+             "stat": 'case "$3" in ' + " ".join(f'*/{n}) echo {o} ;;' for n, o in owners.items()) + ' *) echo kervax ;; esac',
+             "chmod": f'echo "chmod $*" >> {log.as_posix()}', "chown": f'echo "chown $*" >> {log.as_posix()}'}
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    script = block.replace("/etc/kervax-agent", (etc / "kervax-agent").as_posix())
+    env = dict(os.environ, PATH=f"{bin_dir.as_posix()}{os.pathsep}{os.environ['PATH']}")
+    r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    e = etc.as_posix()
+    assert log.read_text().splitlines() == [
+        f"chmod 0640 {e}/kervax-agent.conf", f"chown root:kervax {e}/kervax-agent.conf",
+        f"chmod 0640 {e}/kervax-agent-p2.conf", f"chown root:kervax {e}/kervax-agent-p2.conf"]
+    # no group of its own (nogroup): the config stays the agent's
+    log.unlink()
+    r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=dict(env, GRP="nogroup"),
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and not log.exists()

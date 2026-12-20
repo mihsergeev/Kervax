@@ -1,10 +1,55 @@
+import logging
+import os
 from functools import lru_cache
+from typing import Any
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import model_validator
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+from sqlalchemy.engine import make_url
+
+log = logging.getLogger("kervax.config")
+
+
+class _SecretFiles(PydanticBaseSettingsSource):
+    """KERVAX_<ИМЯ>_FILE: значение настройки из файла (compose secrets, секреты kubernetes).
+
+    Секрет в переменной окружения контейнера виден каждому, кто может сделать docker inspect,
+    в том числе агенту на хосте панели через socket-proxy. Файл в /run/secrets в inspect не
+    попадает. Файл важнее переменной: compose.yml передает секреты только так, и переменная с тем
+    же именем из чужого оверлея не должна молча подменить их. Файла нет - настройки как бы нет:
+    compose не создает файл секрета с пустым значением (KERVAX_BACKUP_KEY по умолчанию пуст)."""
+
+    def get_field_value(self, field, field_name):  # обязателен в базовом классе, значения дает __call__
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name in self.settings_cls.model_fields:
+            env = f"KERVAX_{name.upper()}"
+            path = os.environ.get(env + "_FILE")
+            if not path:
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    value = f.read()
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                raise RuntimeError(f"{env}_FILE: не прочитать {path}: {e.strerror}") from None
+            if os.environ.get(env) is not None:
+                log.warning("заданы и %s, и %s_FILE: берется файл", env, env)
+            # перевод строки в конце дописывают echo и редакторы, частью секрета он не бывает
+            out[name] = value.rstrip("\r\n")
+        return out
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="KERVAX_", env_file=".env")
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings,
+                                   file_secret_settings):
+        return init_settings, _SecretFiles(settings_cls), env_settings, dotenv_settings, file_secret_settings
 
     app_name: str = "Kervax"
     version: str = "1.8.214"
@@ -14,6 +59,9 @@ class Settings(BaseSettings):
     panel_url: str = ""
 
     db_url: str = "sqlite+aiosqlite:///./data/kervax.db"
+    # Пароль к db_url отдельно (KERVAX_DB_PASSWORD_FILE в compose.yml): URL лежит в окружении
+    # контейнера, и пароль в нем виден в docker inspect. Задан - заменяет пароль из URL
+    db_password: str = ""
     data_dir: str = "./data"
     # Проверка IP источника agent API: включать после настройки доверенных прокси.
     agent_source_guard: bool = False
@@ -130,6 +178,14 @@ class Settings(BaseSettings):
     # сбрасывает пароль админа на admin_password и отключает 2FA. Убрать флаг
     # из .env после входа. Нужно, если потерян пароль И 2FA.
     admin_password_reset: bool = False
+
+    @model_validator(mode="after")
+    def _db_password_into_url(self) -> "Settings":
+        if self.db_password:
+            url = make_url(self.db_url)
+            if url.get_backend_name() != "sqlite":
+                self.db_url = url.set(password=self.db_password).render_as_string(hide_password=False)
+        return self
 
 
 @lru_cache

@@ -29,7 +29,7 @@ from app import gre as gre_mod, relay as relay_mod
 from app import disk_wear
 from app import maint
 from app import notes
-from app import mute_watch
+from app import mute_limits, mute_watch
 from app import drive_mute
 from app import report_data, request_watch
 from app import client_ip as client_ip_mod
@@ -137,7 +137,6 @@ from app.schemas import (
     HelperRolloutReq,
     HelperRunOut,
     AlertMutesIn,
-    MUTES_MAX,
     AlertSnoozeIn,
     BackupCommandIn,
     AutobanCmdIn,
@@ -150,6 +149,7 @@ from app.schemas import (
     ServerDeleteIn,
     BackupRepoMuteIn,
     BackupCredsOut,
+    BackupRepoPlanOut,
     BackupAudit,
     BackupResultIn,
     BackupServerDeployIn,
@@ -2221,9 +2221,8 @@ async def update_alert_mutes(
     before = server.alert_mutes or []
     kept = [key for key in before if key not in removed and not ("@" in key and key.partition("@")[0] in groups)]
     mutes = list(dict.fromkeys([*kept, *body.add]))
-    if len(mutes) > MUTES_MAX and len(mutes) > len(before):
-        # сверх потолка не растем; снять лишнее (или заменить) можно всегда
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Слишком много заглушек у сервера (больше {MUTES_MAX})")
+    # сверх потолка не растем; снять лишнее (или заменить) можно всегда
+    mute_limits.check_added(before, mutes)
     server.alert_mutes = mutes
     await session.commit()
     await session.refresh(server)
@@ -2263,6 +2262,9 @@ async def update_server(
 ) -> ServerOut:
     fields = body.model_dump(exclude_unset=True)
     server = await _get_or_404(server_id, session, user, lock="skip_kervax_updates" in fields)
+    if fields.get("alert_mutes") is not None:
+        # форма шлет список целиком: проверяются только добавленные ключи, лежащие - как есть
+        fields["alert_mutes"] = mute_limits.check_added(server.alert_mutes, fields["alert_mutes"])
     if fields.get("skip_kervax_updates"):
         server.target_agent_version = ""
     if fields.get("qdrant_monitor_enabled", False) is None:
@@ -3570,6 +3572,58 @@ def _san_backup_name(raw: str, fallback_id: int) -> str:
     return s or f"node{fallback_id}"
 
 
+_REPO_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+
+
+def _repo_pin(s: Server) -> dict | None:
+    """Закрепленный за сервером репозиторий {"name", "bs"} или None."""
+    p = s.backup_repo
+    if isinstance(p, dict) and isinstance(p.get("name"), str) and _REPO_NAME_RE.fullmatch(p["name"]) \
+            and isinstance(p.get("bs"), int):
+        return p
+    return None
+
+
+async def _backup_repo_plan(session, client: Server, bs: Server, adopt: str | None = None) -> dict:
+    """Какой репозиторий настройка возьмет на этом сервере бэкапов.
+
+    Имя из hostname присылает сам агент, поэтому чужой репозиторий по нему не отдается:
+    - adopt - админ явно подключает существующий репозиторий (policy reuse);
+    - за сервером уже закреплен репозиторий на этом сервере бэкапов - он и берется (reuse);
+    - иначе новый репозиторий (policy new: helper откажет, если имя есть). Имя, занятое
+      репозиторием на сервере бэкапов или закрепленное за другим сервером, заменяется
+      на <имя>-<id>; занятое имя возвращается в existing, чтобы админ мог подключить его явно."""
+    others: set[str] = set()
+    for sid, pin in (await session.execute(
+            select(Server.id, Server.backup_repo).where(Server.id != client.id))).all():
+        if isinstance(pin, dict) and pin.get("bs") == bs.id and isinstance(pin.get("name"), str):
+            others.add(pin["name"])
+    if adopt:
+        return {"name": adopt, "policy": "reuse", "kind": "adopt", "existing": None,
+                "existing_current": False, "taken": adopt in others}
+    pin = _repo_pin(client)
+    if pin and pin["bs"] == bs.id:
+        return {"name": pin["name"], "policy": "reuse", "kind": "pinned", "existing": None,
+                "existing_current": False, "taken": False}
+    bs_rep = (bs.last_report or {}).get("backup_server") or {}
+    on_bs = {r.get("name") for r in bs_rep.get("repos") or [] if isinstance(r, dict) and r.get("name")}
+    base = pin["name"] if pin else _san_backup_name(client.hostname or client.name, client.id)
+    taken = others | on_bs
+    name = base
+    if base in taken:
+        for i in range(1, 1000):
+            suffix = f"-{client.id}" if i == 1 else f"-{client.id}-{i}"
+            name = base[:128 - len(suffix)] + suffix
+            if name not in taken:
+                break
+    existing = base if base != name and base in on_bs and base not in others else None
+    t = backup_target.view(client.last_report or {})
+    current = bool(existing and t and t["kind"] == "rest" and t["repo"] == existing
+                   and t["host"].lower() in backup_target.addrs(bs))
+    return {"name": name, "policy": "new", "kind": "new", "existing": existing,
+            "existing_current": current, "taken": base in others}
+
+
 def _pick_ip(s: Server) -> str:
     return (s.external_ip or s.agent_ip or "").strip()
 
@@ -3793,6 +3847,12 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
                 return await save("error", "бэкап-сервер вернул пустой пароль существующего репозитория")
             steps.append({"step": "existing-repo", "ok": True, "detail": ""})
             await save()
+        # репозиторий теперь за этим сервером: повторная настройка возьмет его, а не hostname
+        async with session_factory() as s:
+            srv = await s.get(Server, params["client_id"])
+            if srv is not None:
+                srv.backup_repo = {"name": name, "bs": params["bs_id"]}
+                await s.commit()
         ok, _ = await step("provision-client", params["client_id"], "provision",
                            {"repo_url": repo_url, "repopass": repopass, "mode": params["mode"],
                             "schedule": params["schedule"], "paths": params["paths"], "delay": "1h",
@@ -3812,6 +3872,23 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
         except BaseException:  # noqa: BLE001
             pass
         raise
+
+
+@router.get("/{server_id}/backup/repo-plan", response_model=BackupRepoPlanOut)
+async def backup_repo_plan(
+    server_id: int, user: CurrentUser, session: SessionDep, backup_server_id: int = Query(...)
+) -> BackupRepoPlanOut:
+    """В какой репозиторий пойдет бэкап при настройке (показывается в окне до запуска)."""
+    client = await _get_or_404(server_id, session, user)
+    bs = await _get_or_404(backup_server_id, session, user)
+    if not ((bs.last_report or {}).get("backup_server") or {}).get("present"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "выбранный сервер не является бэкап-сервером")
+    plan = await _backup_repo_plan(session, client, bs)
+    return BackupRepoPlanOut(
+        repo=plan["name"], kind=plan["kind"], existing=plan["existing"],
+        existing_current=plan["existing_current"], taken=plan["taken"],
+        can_adopt=user.role == "admin" and not user.server_groups,
+    )
 
 
 @router.post("/{server_id}/backup/setup", response_model=BackupSetupJobOut)
@@ -3835,9 +3912,16 @@ async def backup_setup(
     bs_rep = backup_report.get("backup_server") or {}
     if not bs_rep.get("present"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "выбранный сервер не является бэкап-сервером")
-    # Имя репозитория зависит от отчета агента. Секрет существующего репозитория
-    # может запросить только администратор с доступом ко всем группам.
-    create_only = user.role != "admin" or bool(user.server_groups)
+    # Имя репозитория из hostname присылает агент. Пароль существующего репозитория нода
+    # получает только из своего закрепленного репозитория или по явному adopt_repo
+    # администратора с доступом ко всем группам; иначе helper создает новый (provision_new)
+    if body.adopt_repo and (user.role != "admin" or user.server_groups):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "подключить существующий репозиторий может только "
+                                                       "администратор без ограничений по группам")
+    plan = await _backup_repo_plan(session, client, bs, body.adopt_repo)
+    if plan["kind"] == "adopt" and plan["taken"]:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "этот репозиторий закреплен за другим сервером панели")
+    name, create_only = plan["name"], plan["policy"] == "new"
     helper = (backup_report.get("setup_versions") or {}).get("backupserver-setup")
     if create_only and (_ver_key(bs.agent_version) < (2, 69) or _ver_key(helper) < (0, 43)):
         raise HTTPException(status.HTTP_409_CONFLICT,
@@ -3848,7 +3932,6 @@ async def backup_setup(
     paths = body.paths or (list(DEFAULT_BACKUP_EXCLUDES) if body.mode == "exclude" else [])
     if not paths:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "для режима include укажите пути")
-    name = _san_backup_name(client.hostname or client.name, client.id)
     job = BackupSetupJob(server_id=client.id, backup_server_id=bs.id, status="running", steps=[])
     session.add(job)
     await session.commit()
@@ -3856,6 +3939,9 @@ async def backup_setup(
         session, user.username, "backup_setup",
         f"{name}→{bs.name} ({body.mode}{', поверх' if body.reinstall else ''})", f"srv={server_id}"
     )
+    if plan["kind"] == "adopt":
+        # подключен существующий репозиторий: его история и пароль достанутся этой ноде
+        await audit.record(session, user.username, "backup_repo_adopt", f"{name}→{bs.name}", f"srv={server_id}")
     # Порты берём у САМОГО бэкап-сервера (агент шлёт их в отчёте), а не константами:
     # панель разрешает развернуть rest-server на своём порту, и тогда репозиторий
     # надо создавать там же. Раньше здесь стояли 64100/64101, и сервер на другом

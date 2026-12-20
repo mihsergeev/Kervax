@@ -48,10 +48,12 @@ services:
     command: ["python", "-m", "app.scheduler_run"]
     environment:
       KERVAX_RUN_SCHEDULER: "1"
-      KERVAX_DB_URL: postgresql+asyncpg://${KERVAX_DB_USER:-kervax}:${KERVAX_DB_PASSWORD}@db:5432/${KERVAX_DB_NAME:-kervax}
-      KERVAX_JWT_SECRET: ${KERVAX_JWT_SECRET}
+      # секреты - файлами, как у backend (secrets в compose.yml)
+      KERVAX_DB_URL: postgresql+asyncpg://${KERVAX_DB_USER:-kervax}@db:5432/${KERVAX_DB_NAME:-kervax}
+      KERVAX_DB_PASSWORD_FILE: /run/secrets/kervax_db_password
+      KERVAX_JWT_SECRET_FILE: /run/secrets/kervax_jwt_secret
       KERVAX_ADMIN_USER: ${KERVAX_ADMIN_USER}
-      KERVAX_ADMIN_PASSWORD: ${KERVAX_ADMIN_PASSWORD}
+      KERVAX_ADMIN_PASSWORD_FILE: /run/secrets/kervax_admin_password
       KERVAX_ADMIN_PASSWORD_RESET: ${KERVAX_ADMIN_PASSWORD_RESET:-0}
       KERVAX_DATA_DIR: /data
       KERVAX_PANEL_URL: ${KERVAX_PANEL_URL:-}
@@ -60,7 +62,12 @@ services:
       KERVAX_DISK_ALERT_PERCENT: ${KERVAX_DISK_ALERT_PERCENT:-90}
       KERVAX_BACKUP_INTERVAL_HOURS: ${KERVAX_BACKUP_INTERVAL_HOURS:-24}
       KERVAX_BACKUP_KEEP: ${KERVAX_BACKUP_KEEP:-14}
-      KERVAX_BACKUP_KEY: ${KERVAX_BACKUP_KEY:-}
+      KERVAX_BACKUP_KEY_FILE: /run/secrets/kervax_backup_key
+    secrets:
+      - kervax_db_password
+      - kervax_jwt_secret
+      - kervax_admin_password
+      - kervax_backup_key
     volumes:
       - ./data:/data
     depends_on:

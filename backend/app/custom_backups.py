@@ -9,7 +9,7 @@ Neo4j, ансибл-роль, пишущая метрики для node_exporter
 """
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 from app import tg_fmt
@@ -210,8 +210,16 @@ def cron_interval(sched) -> int:
     return _DAY if len(s) > 200 else _cron_interval(s)
 
 
-@lru_cache(maxsize=512)  # разбор календаря - тысячи дней, а расписаний на панели немного
-def _cron_interval(s: str) -> int:
+def _star(v: str) -> bool:
+    # как в cron (Vixie, robfig): поле "со звездочки" (*, */2, ?) не включает правило ИЛИ для
+    # числа и дня недели - тогда нужны оба
+    return v.startswith(("*", "?"))
+
+
+@lru_cache(maxsize=512)
+def _cron_parse(s: str) -> tuple | None:
+    """Разобранное расписание: (минуты суток по порядку, числа, месяцы, дни недели 0-6, ИЛИ для
+    числа и дня недели, сами поля). None - не 5 полей или поле не разобрать; @every - ("every", сек)."""
     # CronJob до Kubernetes 1.27 держал часовой пояс прямо в расписании
     if s.startswith(("CRON_TZ=", "TZ=")):
         s = s.partition(" ")[2]
@@ -220,30 +228,125 @@ def _cron_interval(s: str) -> int:
         dur = s[7:].strip()
         parts = _GO_DUR.findall(dur)
         if not parts or "".join(n + u for n, u in parts) != dur:
-            return _DAY
-        return max(int(sum(float(n) * _GO_UNIT[u] for n, u in parts)), 1)
+            return None
+        return ("every", max(int(sum(float(n) * _GO_UNIT[u] for n, u in parts)), 1))
     p = s.split()
     if len(p) != 5:
-        return _DAY
+        return None
     minute, hour, dom, mon, dow = (_cron_field(v, *f) for v, f in zip(p, _CRON_FIELDS))
-    if minute is None or hour is None or dom is None or mon is None:
+    if minute is None or hour is None or dom is None or mon is None or dow is None:
+        return None
+    times = tuple(sorted(h * 60 + m for h in hour for m in minute))
+    any_day = not _star(p[2]) and not _star(p[4])
+    return (times, frozenset(dom), frozenset(mon), frozenset(d % 7 for d in dow), any_day, tuple(p))
+
+
+@lru_cache(maxsize=512)  # разбор календаря - тысячи дней, а расписаний на панели немного
+def _cron_interval(s: str) -> int:
+    c = _cron_parse(s)
+    if c is not None and c[0] == "every":
+        return c[1]
+    if c is None:
+        p = s.split()
+        # дни недели не разобрать (fri-mon) - как раньше, раз в неделю; остальное - сутки
+        if len(p) == 5 and all(_cron_field(v, *f) is not None for v, f in zip(p[:4], _CRON_FIELDS)):
+            return 7 * _DAY
         return _DAY
-    if dow is None:
-        return 7 * _DAY  # дни недели не разобрать (fri-mon) - как раньше, раз в неделю
-    dow = {d % 7 for d in dow}
+    times, dom, mon, dow, any_day, p = c
     # Дни решают раньше всего: задание по средам и субботам молчит до 4 дней, сколько бы раз
     # в день оно ни шло. Каждый день (перерыв 1) - решает время внутри суток
     if p[2] in ("*", "?") and p[3] in ("*", "?"):
         ds = sorted(dow)
         gap = max([y - x for x, y in zip(ds, ds[1:])] + [ds[0] + 7 - ds[-1]])
     else:
-        gap = _day_gap(frozenset(dom), frozenset(mon), frozenset(dow), p[2] not in ("*", "?") and p[4] not in ("*", "?"))
+        gap = _day_gap(dom, mon, dow, any_day)
         if gap is None:
             return 366 * _DAY  # 31 февраля: запусков нет вовсе
     if gap >= 2:
         return gap * _DAY
-    t = sorted(h * 60 + m for h in hour for m in minute)
+    t = times
     return max([y - x for x, y in zip(t, t[1:])] + [t[0] + 1440 - t[-1]]) * 60
+
+
+def _fires_day(c: tuple, d) -> bool:
+    _times, dom, mon, dow, any_day, _p = c
+    if d.month not in mon:
+        return False
+    a, b = d.day in dom, d.isoweekday() % 7 in dow
+    return (a or b) if any_day else (a and b)
+
+
+# Сколько дней назад искать запуски: годовое расписание находится, 29 февраля - уже нет (тогда
+# судят по интервалу)
+_FIRES_BACK_DAYS = 400
+
+
+def _last_fires(c: tuple, t: float, n: int, offset: int) -> list[float]:
+    """n последних запусков не позже t (unix, по убыванию), если расписание идет по часам пояса
+    со сдвигом offset секунд от UTC. Пусто - за _FIRES_BACK_DAYS запусков не нашлось."""
+    local = datetime.fromtimestamp(t + offset, timezone.utc)
+    day, now_min = local.date(), local.hour * 60 + local.minute
+    out: list[float] = []
+    for i in range(_FIRES_BACK_DAYS):
+        d = day - timedelta(days=i)
+        if _fires_day(c, d):
+            base = datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() - offset
+            for m in reversed(c[0]):
+                if i == 0 and m > now_min:
+                    continue
+                out.append(base + m * 60)
+                if len(out) == n:
+                    return out
+    return []
+
+
+def _fires_at(c: tuple, ts: float, offset: int) -> bool:
+    local = datetime.fromtimestamp(ts + offset, timezone.utc)
+    return _fires_day(c, local.date()) and (local.hour * 60 + local.minute) in c[0]
+
+
+# Часовой пояс CronJob панели неизвестен (spec.timeZone агент не шлет, контроллер обычно в UTC):
+# сдвиги от -12 до +14 часов через полчаса. Какие из них возможны, видно по последнему запуску
+_OFFSETS = tuple(range(-12 * 3600, 14 * 3600 + 1, 1800))
+
+
+def missed_runs(sched, last_run: float, ran: float, nowts: float) -> bool | None:
+    """По расписанию после ran прошло уже два запуска (один пропуск cron простителен). last_run -
+    время последнего запуска по расписанию (lastScheduleTime): по нему видно, в каком поясе идет
+    CronJob. None - расписание не разобрать или запусков не найти: судить по интервалу.
+    В отличие от cron_interval ("самый длинный перерыв") здесь видно, когда задание ДОЛЖНО идти:
+    по будням каждые 10 минут - тревога в среду через полчаса, а в субботу ее нет вовсе."""
+    s = " ".join(str(sched or "").split())
+    if len(s) > 200:
+        return None
+    try:
+        fire = _second_last_fire(s, int(last_run or 0), int(nowts // 60))
+    except (OverflowError, OSError, ValueError):  # время из отчета вне календаря
+        return None
+    if fire is None:
+        return None
+    # и не меньше двух обычных перерывов (между двумя последними запусками): у ежедневного - 2 суток,
+    # как раньше, хоть успех и был не в час запуска
+    second, gap = fire
+    return ran < second - 59 and nowts - ran > 2 * gap
+
+
+@lru_cache(maxsize=2048)  # разбор идет каждый тик и из карточки: раз в минуту на CronJob
+def _second_last_fire(s: str, last_run: int, minute: int) -> tuple[float, float] | None:
+    c = _cron_parse(s)
+    if c is None or c[0] == "every":
+        return None
+    nowts = minute * 60 + 59
+    offs = [o for o in _OFFSETS if last_run and _fires_at(c, last_run, o)] or _OFFSETS
+    worst = None
+    for o in offs:
+        fires = _last_fires(c, nowts, 2, o)
+        if len(fires) < 2:
+            return None
+        # из всех возможных поясов - самый поздний срок тревоги: ложная тревога хуже поздней
+        if worst is None or fires[1] < worst[0]:
+            worst = (fires[1], fires[0] - fires[1])
+    return worst
 
 
 def calendar_interval(cal: str) -> int:

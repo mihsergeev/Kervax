@@ -162,7 +162,8 @@ async def test_scoped_setup_cannot_attach_existing_repository(client, auth_heade
     created = await client.post(path, headers=operator, json=body)
     assert created.status_code == 200, created.text
     command = await _wait_for_command(client, backup_agent)
-    assert command["action"] == "provision_new" and command["name"] == "existing-repo"
+    # имя занято репозиторием на сервере бэкапов: панель создает отдельный
+    assert command["action"] == "provision_new" and command["name"] == f"existing-repo-{source_id}"
     # Even an unexpected response resembling legacy provisioning cannot send this password to the client.
     secret = "synthetic-existing-password"
     encoded = base64.b64encode(secret.encode()).decode()

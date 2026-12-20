@@ -2,10 +2,11 @@ import re
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator, model_validator
 
 from app import report_data
 from app.deps import ALL_SECTIONS
+from app.mute_limits import MUTE_KEY_MAX, MUTES_CHARS, MUTES_MAX
 from app.secret_masks import mask_probe_urls
 from app.security import MIN_PASSWORD_LEN
 
@@ -277,14 +278,17 @@ class ApiTokenCreatedOut(ApiTokenOut):
 _METHOD = "^(GET|HEAD|POST|PUT|OPTIONS)$"
 
 
-# Заглушки (alert_mutes): тип алерта или пункт с отпечатком. Самые длинные - "cron:<где>|<команда>"
-# и подобные, как kind у снуза (AlertSnoozeIn, до 480). Список был без потолка: два запроса по 10 МБ
-# от редактора одной группы раздули GET /api/servers у любого зрителя до 20 МБ, а 20 000 ключей
-# держали event loop секунды. 1000 - с большим запасом: ключи ставят по одному пункту или списком
-# пунктов одного сервера (обновления ОС, порты), сотни уже редкость
-MUTE_KEY_MAX = 512
-MUTES_MAX = 1000
-MuteKeys = Annotated[list[Annotated[str, Field(max_length=MUTE_KEY_MAX)]], Field(max_length=MUTES_MAX)]
+# Заглушки (alert_mutes) нового монитора: все ключи новые, потолок прямо в схеме. Полный список
+# при правке сервера или монитора проверяет обработчик (mute_limits.check_added): уже лежащие
+# ключи любой длины сохраняются как есть
+def _mute_keys_size(v: list[str]) -> list[str]:
+    if sum(len(k) for k in v) > MUTES_CHARS:
+        raise ValueError("Слишком большой список заглушек")
+    return list(dict.fromkeys(v))
+
+
+MuteKeys = Annotated[list[Annotated[str, Field(max_length=MUTE_KEY_MAX)]], Field(max_length=MUTES_MAX),
+                     AfterValidator(_mute_keys_size)]
 
 
 class CheckCreate(BaseModel):
@@ -462,7 +466,7 @@ class CheckUpdate(BaseModel):
     domain_warn_days: list[int] | None = None
     check_locations: bool | None = None
     location_ids: list[int] | None = None
-    alert_mutes: MuteKeys | None = None
+    alert_mutes: list[str] | None = None  # потолок у добавленных - в обработчике (mute_limits)
 
     extra_paths: list[str] | None = None
 
@@ -564,7 +568,7 @@ class AlertMutesIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     add: list[Annotated[str, Field(min_length=1, max_length=MUTE_KEY_MAX)]] = Field(default_factory=list, max_length=MUTES_MAX)
-    remove: list[Annotated[str, Field(min_length=1, max_length=MUTE_KEY_MAX)]] = Field(default_factory=list, max_length=MUTES_MAX)
+    remove: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)  # снять можно любой
     replace_same_group: bool = False
 
 
@@ -1560,7 +1564,7 @@ class ServerUpdate(BaseModel):
     # переопределения по очередям: {"<источник>|<vhost>/<имя>": порог}, 0 = не алертить
     queue_alert_over: dict | None = None
     disk_temp_alert_c: int | None = Field(default=None, ge=0, le=120)
-    alert_mutes: MuteKeys | None = None  # типы, заглушённые для этого сервера
+    alert_mutes: list[str] | None = None  # типы, заглушённые для этого сервера (потолок: mute_limits)
     backup_not_required: bool | None = None  # «бэкап на сервере не требуется» (снять алерт)
     db_dumps_ok: bool | None = None  # «дампы СУБД настроены отдельно»
     backup_deadline_hour: int | None = Field(default=None, ge=0, le=23)  # окно бэкапа: до часа
@@ -2758,6 +2762,9 @@ class BackupSetupIn(BaseModel):
     # на ноде уже есть бэкап: переписать его настройку на клиенте (репозиторий и история на
     # бэкап-сервере остаются, если он тот же)
     reinstall: bool = False
+    # подключить существующий репозиторий с этим именем (его история и пароль достанутся ноде).
+    # Без поля панель создает новый репозиторий, а занятое имя заменяет своим
+    adopt_repo: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 
     @field_validator("paths")
     @classmethod
@@ -2766,6 +2773,17 @@ class BackupSetupIn(BaseModel):
             if not re.match(_BACKUP_PATH, p) or ".." in p:
                 raise ValueError(f"недопустимый путь: {p}")
         return v
+
+
+class BackupRepoPlanOut(BaseModel):
+    """Куда пойдет бэкап при настройке на этот сервер бэкапов (окно "Настроить бэкап")."""
+
+    repo: str                    # имя репозитория, которое панель создаст или возьмет
+    kind: str                    # pinned - репозиторий этого сервера, new - новый
+    existing: str | None = None  # имя занято репозиторием на сервере бэкапов: его можно подключить
+    existing_current: bool = False  # агент сообщает, что бэкап ноды идет как раз туда
+    taken: bool = False          # имя закреплено за другим сервером панели
+    can_adopt: bool = False      # подключить существующий может только администратор без групп
 
 
 class BackupCredsOut(BaseModel):

@@ -25,6 +25,7 @@ import { AddMonitor } from './AddMonitor'
 import { StatusBar } from './charts/StatusBar'
 import { ImportModal } from './ImportModal'
 import { useI18n } from './i18n'
+import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { MaintChip } from './MaintModal'
 import { useAuth } from './auth'
@@ -111,11 +112,11 @@ export function ChecksPage({ onUnauthorized, openCheckId, openSec = null, onCons
   const toggleFilter = (s: CheckStatus | 'disabled' | 'partial' | 'flaky') =>
     setStatusFilter((cur) => (cur === s ? 'all' : s))
   const [groupBy, setGroupBy] = useState<'group' | 'type' | 'none'>(
-    () => (localStorage.getItem('kervax_groupby') as 'group' | 'type' | 'none') || 'group',
+    () => (readPref('kervax_groupby') as 'group' | 'type' | 'none') || 'group',
   )
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const setGrouping = (g: 'group' | 'type' | 'none') => {
-    localStorage.setItem('kervax_groupby', g)
+    savePref('kervax_groupby', g)
     setGroupBy(g)
   }
   const toggleCollapse = (k: string) =>

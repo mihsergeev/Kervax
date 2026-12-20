@@ -97,11 +97,10 @@ def changed_at(state: dict | None, name: str) -> float:
 
 
 def interval(sched: str) -> int:
-    """Оценка интервала расписания CronJob в секундах - общая со своими бэкапами
-    (custom_backups.cron_interval): списки, диапазоны, поле месяца, @weekly/@monthly. Нужна, чтобы
-    порог «давно нет успеха» был адекватен частоте (ежечасный ≠ ежедневный, квартальный ≠
-    ежемесячный). Раньше своя копия падала на "*/15,45" (int("15,45")), а "0 0 1 */3 *" считала
-    ежемесячным и через 2 месяца писала «не запускается»."""
+    """Самый длинный перерыв расписания CronJob в секундах - общий со своими бэкапами
+    (custom_backups.cron_interval). Нужен для "прогон висит" и как запасной порог, когда
+    расписание без календаря (@every); "не запускается" судит _overdue по самому календарю.
+    Раньше своя копия падала на "*/15,45" (int("15,45")) и не знала @monthly и поле месяца."""
     return custom_backups.cron_interval(sched)
 
 
@@ -150,12 +149,23 @@ def _ev_why(cj: dict) -> str:
     return _short(f"{r}: {m}" if m else r, 140) if ev.get("w") else ""
 
 
+def _overdue(cj: dict, since: float, nowts: float, every: int) -> bool:
+    """После since по расписанию прошло два запуска, и не меньше 2 ч. Когда задание ДОЛЖНО было
+    идти, считает custom_backups.missed_runs: по будням каждые 10 минут - тревога в среду через
+    пару часов, а не через 6 дней, и ни одной в выходные или ночью вне окна "9-18". Расписание без
+    календаря (@every, не разобрать) - как раньше, два интервала."""
+    if nowts - since <= 2 * 3600:
+        return False
+    m = custom_backups.missed_runs(cj.get("schedule"), _int(cj.get("last_schedule")), since, nowts)
+    return nowts - since > every * 2 if m is None else m
+
+
 def _stale(cj: dict, state: dict | None, nowts: float) -> bool:
-    """Не запускается: последний запуск (или смена расписания) старше двух интервалов."""
+    """Не запускается: после последнего запуска (или смены расписания) прошло два по расписанию."""
     every = interval(str(cj.get("schedule") or ""))
     ls = _int(cj.get("last_schedule"))
     ran = max(ls, changed_at(state, key(cj)))
-    return bool(ran) and nowts - ran > max(every * 2, 2 * 3600)
+    return bool(ran) and _overdue(cj, ran, nowts, every)
 
 
 def _all_stale(rep: dict, state: dict | None, nowts: float) -> bool:
@@ -186,7 +196,8 @@ def issue(rep: dict, cj: dict, now: datetime, state: dict | None, dumps: bool) -
     ls, ok = _int(cj.get("last_schedule")), _int(cj.get("last_success"))
     every = interval(str(cj.get("schedule") or ""))
     if cj.get("active"):
-        if not (ls and nowts - ls > max(every * 2, 86400)):
+        # висит - когда по расписанию прошло уже два запуска, и не меньше суток
+        if not (ls and nowts - ls > 86400 and _overdue(cj, ls, nowts, every)):
             # Прогон идет и не завис. Прошлый законченный упал - это все еще беда, пока новый не
             # кончится успехом: иначе у падающего ежедневного крона в момент запуска уходил отбой,
             # а через 30 секунд, когда Job падал, - снова тревога. Каждый день два сообщения
@@ -206,9 +217,8 @@ def issue(rep: dict, cj: dict, now: datetime, state: dict | None, dumps: bool) -
     cause = run_cause(last)
     line = _short(last.get("log") or "", _LOG_MAX) if last.get("st") == "failed" else ""
     since = changed_at(state, key(cj))
-    stale_after = max(every * 2, 2 * 3600)
     what = "дампа" if dumps else "прогона"
-    if ok > 0 and nowts - max(ok, since) > stale_after:
+    if ok > 0 and _overdue(cj, max(ok, since), nowts, every):
         if _stale(cj, state, nowts):
             why = _ev_why(cj) or ("контроллер не создает Job: стоят все CronJob кластера"
                                   if _all_stale(rep, state, nowts) else "")

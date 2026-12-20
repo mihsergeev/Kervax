@@ -21,6 +21,7 @@ import {
 import { useAuth } from './auth'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { useI18n } from './i18n'
+import { readPref, savePref } from './localPref'
 import { isAbort, usePoll, waitCommand } from './poll'
 import { useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
@@ -1539,11 +1540,11 @@ export function DockerPage({
   const [query, setQuery] = useState('')
   const { tile, setTile, tileProps } = useTileFilter<DFilter>()
   const [groupBy, setGroupBy] = useState<'none' | 'group'>(
-    () => (localStorage.getItem('kervax_docker_groupby') as 'none' | 'group') || 'group',
+    () => (readPref('kervax_docker_groupby') as 'none' | 'group') || 'group',
   )
   const setGrouping = (g: 'none' | 'group') => {
     setGroupBy(g)
-    localStorage.setItem('kervax_docker_groupby', g)
+    savePref('kervax_docker_groupby', g)
   }
 
   const load = usePoll(

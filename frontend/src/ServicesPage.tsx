@@ -28,6 +28,7 @@ import {
 } from './api'
 import { LlmSection } from './Gpu'
 import { useI18n } from './i18n'
+import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { blurField, useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
@@ -2715,11 +2716,11 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   const { tile, setTile, tileProps } = useTileFilter<SFilter | 'problems'>()
   const [searchRo, setSearchRo] = useState(true) // защита от автозаполнения, см. «Бэкапы»
   const [groupBy, setGroupBy] = useState<'none' | 'group'>(
-    () => (localStorage.getItem('kervax_services_groupby') as 'none' | 'group') || 'group',
+    () => (readPref('kervax_services_groupby') as 'none' | 'group') || 'group',
   )
   const setGroup = (g: 'none' | 'group') => {
     setGroupBy(g)
-    localStorage.setItem('kervax_services_groupby', g)
+    savePref('kervax_services_groupby', g)
   }
 
   // ошибка загрузки - текстом, а не вечная "загрузка…" (как в Докере и Кубере)

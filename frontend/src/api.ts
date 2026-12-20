@@ -4031,6 +4031,20 @@ export type BackupSetupBody = {
   keep_monthly: number
   tls: boolean
   reinstall?: boolean // на ноде уже есть бэкап: переписать его настройку поверх
+  adopt_repo?: string // подключить существующий репозиторий с этим именем (только админ без групп)
+}
+// в какой репозиторий пойдет бэкап: pinned - закрепленный за сервером, new - новый; existing - имя
+// занято репозиторием на сервере бэкапов (его можно подключить явно)
+export type BackupRepoPlan = {
+  repo: string
+  kind: 'pinned' | 'new'
+  existing: string | null
+  existing_current: boolean
+  taken: boolean
+  can_adopt: boolean
+}
+export function backupRepoPlan(serverId: number, backupServerId: number): Promise<BackupRepoPlan> {
+  return api<BackupRepoPlan>(`/api/servers/${serverId}/backup/repo-plan?backup_server_id=${backupServerId}`)
 }
 export function backupSetup(serverId: number, body: BackupSetupBody): Promise<BackupSetupJob> {
   return api<BackupSetupJob>(`/api/servers/${serverId}/backup/setup`, {

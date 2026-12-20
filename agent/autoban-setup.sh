@@ -27,11 +27,14 @@
 # every run and spool request stopped at flock. It is root's own now, 0600; the umask of the
 # run stays as it was.
 # 0.4: a private source took the last X-Forwarded-For field from anyone: behind an L4 forwarder
-# (docker-proxy, a TCP balancer) the header comes from the client as is, and a scanner could get
-# any address banned, the admin's or the panel's. The field is believed only from the addresses
-# nginx itself trusts (set_real_ip_from, from webserver-setup's report) and from the node's own
-# list /etc/kervax/autoban-proxies. A request of the panel is read once, without following a
-# symlink and without waiting on a FIFO.
+# on the node (docker-proxy, DNAT, sslh) the request comes from an address of the node itself
+# (the docker bridge, loopback) with the header from the client as is, and a scanner could get any
+# address banned, the admin's or the panel's. From the node's own addresses the field is believed
+# only when nginx itself trusts them (set_real_ip_from, from webserver-setup's report) or the
+# node's list /etc/kervax/autoban-proxies names them; from other private addresses (a proxy in its
+# own container or on another host of the network) as before. Lines whose header was not believed
+# are counted in the report, so the panel can say why nobody is banned. A request of the panel is
+# read once, without following a symlink and without waiting on a FIFO.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
@@ -128,13 +131,14 @@ function net_add(c, lab,   p, b, n, g, i) {
   if (v6(c, g)) { if (b == "") b = 128; if (b + 0 > 128) return 0
     n = ++NN; NT[n] = 6; NB[n] = b + 0; NL[n] = lab; for (i = 1; i <= 8; i++) NG[n, i] = g[i]; return 1 }
   return 0 }
-# label of the first network the address falls into: of the allow list (px 0) or of the trusted
-# proxies (px 1, label "\001proxy": node and panel labels lose control characters, so none is one)
-function inlist(s, px,   x, g, n, i, b, full, r) {
+# label of the first network the address falls into: of the allow list (want "") or of the list
+# with the label want ("\001proxy" - the trusted proxies, "\001self" - addresses of the node itself:
+# node and panel labels lose control characters, so none is one of them)
+function inlist(s, want,   x, g, n, i, b, full, r) {
   x = v4(s); r = ""
   if (x < 0 && !v6(s, g)) return ""
   for (n = 1; n <= NN && r == ""; n++) {
-    if ((NL[n] == "\001proxy") != px) continue
+    if (want == "" ? substr(NL[n], 1, 1) == "\001" : NL[n] != want) continue
     if (x >= 0) { if (NT[n] == 4 && int(x / 2 ^ (32 - NB[n])) == NV[n]) r = NL[n]; continue }
     if (NT[n] != 6) continue
     b = NB[n]; full = int(b / 16)
@@ -144,9 +148,9 @@ function inlist(s, px,   x, g, n, i, b, full, r) {
     r = NL[n] }
   return r }
 # label of the allow list the address falls into, "" - none
-function allowed(s) { if (!(s in ALC)) ALC[s] = inlist(s, 0); return ALC[s] }
-# 1 - a proxy whose X-Forwarded-For is believed
-function proxy(s) { if (!(s in PXC)) PXC[s] = (inlist(s, 1) != ""); return PXC[s] }
+function allowed(s) { if (!(s in ALC)) ALC[s] = inlist(s, ""); return ALC[s] }
+# 1 - a private source whose X-Forwarded-For is believed: not an address of the node, or a trusted one
+function proxy(s) { if (!(s in PXC)) PXC[s] = (inlist(s, "\001self") == "" || inlist(s, "\001proxy") != ""); return PXC[s] }
 function load_allow(f,   l, t) { while ((getline l < f) > 0) { split(l, t, "\t"); net_add(t[1], t[2]) } close(f) }
 '
 
@@ -164,15 +168,15 @@ build_allow() {
   {
     for n in $LOCAL_NETS; do printf '%s\tlocal\n' "$n"; done
     for n in $CF_NETS; do printf '%s\tcloudflare\n' "$n"; done
-    ip -o addr show 2>/dev/null | awk '{ split($4, a, "/"); if (a[1] != "") print a[1] "\tself" }'
+    ip -o addr show 2>/dev/null | awk '{ split($4, a, "/"); if (a[1] != "") print a[1] "\tself\n" a[1] "\t\001self" }'
     [ -f "$NODE_ALLOW" ] && awk '{ c = $1; if (c == "" || c ~ /^#/) next; lab = "node"
         if (match($0, /#.*/)) { lab = substr($0, RSTART + 1); gsub(/^[ \t]+|[ \t]+$/, "", lab) }
         gsub(/[\\"\t\001-\037]/, "", lab); if (lab == "") lab = "node"; print c "\t" substr(lab, 1, 40) }' "$NODE_ALLOW"
     [ -f "$D/panel-allow" ] && cat "$D/panel-allow"
-    # Whose X-Forwarded-For is believed: what nginx itself trusts (set_real_ip_from of its server
-    # blocks, collected by webserver-setup) and the node's own list. Not the private networks as
-    # such: an L4 forwarder (docker-proxy, a TCP balancer) has a private address too and passes
-    # the header from the client as is
+    # Whose X-Forwarded-For is believed from the node's own addresses: what nginx itself trusts
+    # (set_real_ip_from of its server blocks, collected by webserver-setup) and the node's own
+    # list. An L4 forwarder on the node (docker-proxy, DNAT) comes from them too and passes the
+    # header from the client as is
     [ -f "$NODE_PROXIES" ] && awk '{ c = $1; if (c != "" && c !~ /^#/) print c "\t\001proxy" }' "$NODE_PROXIES"
     [ -f "$REALIP" ] && grep -o '{"server":"nginx"[^}]*}' "$REALIP" | grep -o '"from":\[[^]]*\]' \
       | sed 's/^"from":\[//; s/\]$//' | tr ',' '\n' | tr -d '"' | awk '$1 != "" { print $1 "\t\001proxy" }'
@@ -275,7 +279,8 @@ collect() {
 #   A ip                    - asked for an ACME challenge
 #   S ip n                  - lines of an address that is banned right now
 #   C log ip n / N log n    - requests per address and per log (a proxy in front gives a big share)
-#   K pub cf priv           - whom the logs show: clients themselves, Cloudflare edges, private
+#   K pub cf priv xu xs     - whom the logs show: clients themselves, Cloudflare edges, private;
+#                             lines with an X-Forwarded-For not believed and the last such source
 PARSE='
 function trap(p) {
   if (p ~ /\/\.well-known\//) return 0
@@ -309,10 +314,11 @@ substr($0, 1, 1) == "\001" { split($0, t, "\t"); lg = t[2]; where = t[3]; xff = 
   sp = index(l, " "); ip = addr(sp ? substr(l, 1, sp - 1) : l)
   if (ip == "") next
   c = cls(ip)
-  if (c == "priv" && xff && proxy(ip) && match(l, /"[0-9A-Fa-f.:, ]+"$/)) {
-    # nginx behind a trusted proxy on this node: the last X-Forwarded-For hop is the one the proxy saw
-    x = substr(l, RSTART + 1, RLENGTH - 2); n = split(x, xs, ","); y = xs[n]; gsub(/ /, "", y); y = addr(y)
-    if (y != "") { ip = y; c = cls(ip) } }
+  if (c == "priv" && xff && match(l, /"[0-9A-Fa-f.:, ]+"$/)) {
+    # nginx behind a proxy: the last X-Forwarded-For hop is the one the proxy saw
+    if (proxy(ip)) { x = substr(l, RSTART + 1, RLENGTH - 2); n = split(x, xs, ","); y = xs[n]; gsub(/ /, "", y); y = addr(y)
+      if (y != "") { ip = y; c = cls(ip) } }
+    else { XU++; XS = ip } }
   K[c]++
   if (c == "priv") next
   CNT[lg, ip]++; TOT[lg]++
@@ -334,7 +340,7 @@ END {
   for (x in SEEN) print "S\t" x "\t" SEEN[x]
   for (x in CNT) if (CNT[x] >= 3) { split(x, kk, SUBSEP); print "C\t" kk[1] "\t" kk[2] "\t" CNT[x] }
   for (x in TOT) print "N\t" x "\t" TOT[x]
-  print "K\t" (K["pub"] + 0) "\t" (K["cf"] + 0) "\t" (K["priv"] + 0)
+  print "K\t" (K["pub"] + 0) "\t" (K["cf"] + 0) "\t" (K["priv"] + 0) "\t" (XU + 0) "\t" XS
 }'
 
 # Hits within the window -> bans. Files: bans.tsv (ip since until n hits paths more where w seen
@@ -410,10 +416,11 @@ BEGIN { FS = "\t"
   while ((getline l < selff) > 0) { split(l, t, "\t"); if (t[1] <= now - 86400 || ns >= 20) continue; ns++
     sf = sf (sf == "" ? "" : ",") "{\"ip\":\"" jl(t[2]) "\",\"label\":\"" jl(t[3]) "\",\"ts\":" t[1] "}" }
   close(selff)
-  while ((getline l < clsf) > 0) { split(l, t, "\t"); if (t[1] <= now - 3600) continue; cp += t[2]; cc += t[3]; cv += t[4] }
+  while ((getline l < clsf) > 0) { split(l, t, "\t"); if (t[1] <= now - 3600) continue; cp += t[2]; cc += t[3]; cv += t[4]
+    cx += t[5]; if (t[6] != "") xs = t[6] }
   close(clsf)
   printf "{\"v\":1,\"ts\":%s,\"mode\":\"%s\",\"auto\":\"%s\",\"nft\":%s,\"can\":%s,\"err\":\"%s\",\"err_since\":%s,\"logs\":%s,", now, mode, jl(auto), nft, can, jl(err), es, logs
-  printf "\"cls\":{\"pub\":%.0f,\"cf\":%.0f,\"priv\":%.0f},\"active\":%.0f,\"hour\":%.0f,\"day\":%.0f,\"drops\":%s,\"allow_sha\":\"%s\",", cp, cc, cv, nb, hour, day, drops, sha
+  printf "\"cls\":{\"pub\":%.0f,\"cf\":%.0f,\"priv\":%.0f,\"xff\":%.0f,\"xff_from\":\"%s\"},\"active\":%.0f,\"hour\":%.0f,\"day\":%.0f,\"drops\":%s,\"allow_sha\":\"%s\",", cp, cc, cv, cx, jl(xs), nb, hour, day, drops, sha
   printf "\"bans\":[%s],\"own\":[%s],\"proxy\":[%s],\"self\":[%s]}\n", b, o, pr, sf
 }'
 
@@ -457,7 +464,7 @@ run() {
     mv -f "$D/proxy.tmp" "$D/proxy.tsv"; rm -f "$D/proxy.new"
     awk -F'\t' -v now="$now" '$1 == "A" { print $2 "\t" (now + 86400) }' "$facts" >> "$D/acme.tsv"
     awk -F'\t' -v now="$now" '$2 > now && !s[$1]++' "$D/acme.tsv" > "$D/acme.tmp" && mv -f "$D/acme.tmp" "$D/acme.tsv"
-    awk -F'\t' -v now="$now" '$1 == "K" { print now "\t" $2 "\t" $3 "\t" $4 }' "$facts" >> "$D/cls.tsv"
+    awk -F'\t' -v now="$now" '$1 == "K" { print now "\t" $2 "\t" $3 "\t" $4 "\t" ($5 + 0) "\t" $6 }' "$facts" >> "$D/cls.tsv"
     prune "$D/cls.tsv" 3600; prune "$D/own.tsv" 86400; prune "$D/self.tsv" 86400
     awk -F'\t' -v now="$now" '$2 > now' "$D/immune.tsv" > "$D/immune.tmp" && mv -f "$D/immune.tmp" "$D/immune.tsv"
     grep -E '^(T|S)' "$facts" | awk -v now="$now" -v window="$WINDOW" -v traps="$TRAPS" -v watch=$([ "$can" = true ] && echo 0 || echo 1) \

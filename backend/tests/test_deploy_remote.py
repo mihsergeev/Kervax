@@ -51,6 +51,8 @@ elif a[0] == 'compose':
         if mode == 'db-pull-fail': print('manifest unknown', file=sys.stderr); sys.exit(27)
     elif 'config' in a:
         print(json.dumps({'services':{'backend':{'environment':{'KERVAX_AGENT_SOURCE_GUARD':'1'}}}}))
+    elif a[1:] == ['version', '--short']:
+        print('2.20.2' if mode == 'compose-old' else '2.40.3+ds1-0ubuntu1')
     elif 'build' in a:
         (s/'built').touch()
         if mode == 'build-fail': sys.exit(24)
@@ -230,6 +232,16 @@ def test_failed_build_restores_files_and_immutable_image_tags(deployment, manage
     assert ['tag', 'sha256:old-backend', 'fixture-backend:latest'] in calls
     assert ['tag', 'sha256:old-frontend', 'fixture-frontend:latest'] in calls
     assert (panel / '.kervax-deployed').exists() == managed
+    assert_old_sources(deployment)
+
+
+def test_too_old_compose_fails_like_a_build_and_restores_files(deployment):
+    # compose.yml берет секреты из .env через secrets: environment (compose 2.23.1+): старый
+    # compose не поднял бы выпуск, исходники возвращаются, контейнеры не трогаются
+    result, status, calls = execute(deployment, 'compose-old')
+    assert result.returncode != 0 and status == 'build-failed'
+    assert 'docker compose 2.20.2 is older than 2.23.1' in result.stdout
+    assert not any(a[0] == 'compose' and ('build' in a or 'up' in a) for a in calls)
     assert_old_sources(deployment)
 
 

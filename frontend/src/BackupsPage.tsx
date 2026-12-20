@@ -8,6 +8,7 @@ import {
   backupCredentials,
   backupRepoArchive,
   backupRepoMute,
+  backupRepoPlan,
   backupSetup,
   backupSetupStatus,
   CURRENT_BACKUP_HELPER,
@@ -25,6 +26,7 @@ import {
   type BackupRun,
   type BackupServerExtra,
   type BackupServerInfo,
+  type BackupRepoPlan,
   type BackupSetupJob,
   type CustomBackup,
   type RepoStat,
@@ -3691,11 +3693,23 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   const [job, setJob] = useState<BackupSetupJob | null>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  // куда пойдет бэкап на выбранном сервере бэкапов; adopt - админ подключает существующий репозиторий
+  // ответ и выбор помнят, к какому серверу бэкапов относятся: смена сервера их сбрасывает сама
+  const [planFor, setPlanFor] = useState<{ bs: number; plan: BackupRepoPlan } | null>(null)
+  const [adoptBs, setAdoptBs] = useState(0)
+  const plan = planFor?.bs === bsId ? planFor.plan : null
+  const adopt = adoptBs === bsId && !!plan?.existing
+  const setAdopt = (on: boolean) => setAdoptBs(on ? bsId : 0)
   const alive = useRef(true)
   useEffect(() => {
     alive.current = true
     return () => { alive.current = false }
   }, [])
+  useEffect(() => {
+    let live = true
+    if (bsId) backupRepoPlan(s.id, bsId).then((p) => { if (live) setPlanFor({ bs: bsId, plan: p }) }).catch(() => {})
+    return () => { live = false }
+  }, [s.id, bsId])
 
   // повторное нажатие на выбранный режим ничего не трогает, смена режима берет пути ноды для него
   // (если они есть): раньше любое нажатие молча заменяло свои пути стандартными
@@ -3719,6 +3733,7 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
         backup_server_id: bsId, mode, paths: list, schedule, tls,
         keep_last: ret.last, keep_daily: ret.daily, keep_weekly: ret.weekly, keep_monthly: ret.monthly,
         reinstall: hasBackup && reinstall,
+        ...(adopt && plan?.existing ? { adopt_repo: plan.existing } : {}),
       })
       setJob(j)
       let cur = j
@@ -3730,7 +3745,8 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
       }
       if (cur.status === 'done' && alive.current) window.setTimeout(() => alive.current && onDone(), 1400)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
+      // 409 с другой причиной (старые версии на сервере бэкапов) показываем как есть
+      if (e instanceof ApiError && e.status === 409 && /переустановить поверх/.test(String((e.body as { detail?: unknown } | null)?.detail ?? ''))) {
         // пока окно было открыто, бэкап настроили (или агент о нем только что сообщил)
         setFound(true)
         setErr(t('На сервере уже есть бэкап: отметьте "переустановить поверх", если его надо переписать'))
@@ -3790,6 +3806,36 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
             <select className="field-inp" value={bsId} onChange={(e) => setBsId(Number(e.target.value))}>
               {backupServers.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
             </select>
+            {plan && !plan.existing && (
+              <div className="muted small">
+                {plan.kind === 'pinned'
+                  ? t('Репозиторий: {repo} - закреплен за этим сервером, история сохранится', { repo: plan.repo })
+                  : t('Репозиторий: {repo} - будет создан', { repo: plan.repo })}
+              </div>
+            )}
+            {plan?.existing && (
+              <div className="card small">
+                <div>
+                  {t('На сервере бэкапов уже есть репозиторий {repo}.', { repo: plan.existing })}
+                  {plan.existing_current && <> {t('По отчету агента бэкап этого сервера идет в него.')}</>}
+                </div>
+                <label className="nobackup-check">
+                  <input type="radio" checked={!adopt} onChange={() => setAdopt(false)} />
+                  {t('создать отдельный репозиторий {repo}', { repo: plan.repo })}
+                </label>
+                <label className="nobackup-check">
+                  <input type="radio" checked={adopt} disabled={!plan.can_adopt} onChange={() => setAdopt(true)} />
+                  {t('подключить существующий {repo}', { repo: plan.existing })}
+                </label>
+                {plan.can_adopt ? (
+                  <div className={adopt ? 'form-error' : 'muted'}>
+                    {t('Нода получит пароль и всю историю этого репозитория. Если в него бэкапится другой сервер, его бэкап перестанет работать: пароль доступа к rest-server сменится. Подключайте, только если это репозиторий этого же сервера.')}
+                  </div>
+                ) : (
+                  <div className="muted">{t('Подключить существующий репозиторий может только администратор без ограничений по группам')}</div>
+                )}
+              </div>
+            )}
 
             <div className="backup-manage-row">
               <label className="backup-manage-label">{t('Что бэкапить')}</label>

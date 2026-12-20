@@ -12,12 +12,14 @@
 # marker is written anyway: the next run does not restart the agent for the same thing again.
 # Installed LOCALLY by the ansible playbook, not from the panel.
 #
+# Since 1.2 it also hands the agent configs over to root on nodes installed before: see below.
+#
 # SAFE ON ANY NODE (KERVAX_SETUP_ALWAYS): if the agent is older than 1.77 and never sends
 # READY=1, the start under Type=notify fails, the script notices and ROLLS BACK the drop-in
 # (no marker is written, so the next run retries after an OTA update). Run as root.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=1.1  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=1.2  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # install on the first pass too (the rollback self-gate is safe anywhere)
 
 UNIT=kervax-agent
@@ -40,6 +42,21 @@ if [ "$(id -u)" != 0 ]; then echo "Root required." >&2; exit 1; fi
 if ! systemctl cat "$UNIT" >/dev/null 2>&1; then
   echo "· $UNIT is not installed - the watchdog does not apply, skipping."
   exit 0
+fi
+
+# The agent config (and the configs of instances) was the agent's own file, 0600: the agent never
+# writes it, but where ProtectSystem=strict is not known (systemd before 232, CentOS 7) it could
+# rewrite it, and its url= went to the helper conditions root runs here and in the playbook. Since
+# install.sh of the same release it is root's, read through the agent's group (root:kervax 0640);
+# nodes installed before get the same here. Only a config the agent owns, only with a group of its
+# own (adduser --system puts it in nogroup): anything else is someone's decision. chmod goes first,
+# so the agent can read the file at every moment (connect= is re-read while it runs). Every run,
+# before the shortcut below: it costs nothing and needs no restart.
+if [ "$(id -gn kervax 2>/dev/null)" = kervax ]; then
+  for c in /etc/kervax-agent.conf /etc/kervax-agent-*.conf; do
+    [ -f "$c" ] && [ ! -L "$c" ] && [ "$(stat -c %U "$c")" = kervax ] || continue
+    chmod 0640 "$c" && chown root:kervax "$c" && echo "· $c: root:kervax 0640 (the agent reads it through its group)."
+  done
 fi
 
 instances() { systemctl list-units --plain --no-legend --state=active 'kervax-agent@*.service' 2>/dev/null | awk '{print $1}'; }

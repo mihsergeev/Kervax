@@ -189,6 +189,45 @@ def test_sync_holds_only_a_30_of_the_pool_that_overlaps_nothing_of_the_node(sync
     assert mod.main(["x"]) == 0 and json.loads((tmp / "gre.json").read_text())["addr"] == "192.168.1.2"
 
 
+def test_sync_is_not_held_back_by_routes_wider_than_the_pool(sync):
+    """A cloud's private network (10.0.0.0/8 via 10.0.0.1) or an OpenVPN redirect-gateway (0.0.0.0/1\n    and 128.0.0.0/1) is wider than the pool: the /30 wins over it by the longest prefix and takes\n    nothing else from it. The first 0.5 counted them as a conflict and kept GRE off on such nodes."""
+    mod, calls, env, tmp = sync
+    env["addrs"] += ("3: ens10    inet 10.0.0.2/32 brd 10.0.0.2 scope global dynamic ens10\n"
+                     "4: tun0    inet 10.8.0.6/24 scope global tun0\n"
+                     "7: kervax-gre    inet 10.254.0.2/30 scope global kervax-gre\n")
+    env["routes"] += ("10.0.0.0/8 via 10.0.0.1 dev ens10\n10.0.0.1 dev ens10 scope link\n"
+                      "0.0.0.0/1 via 10.8.0.1 dev tun0\n128.0.0.0/1 via 10.8.0.1 dev tun0\n"
+                      "10.8.0.0/24 dev tun0 proto kernel scope link src 10.8.0.6\n"
+                      "10.254.0.0/30 dev kervax-gre proto kernel scope link src 10.254.0.2\n")
+    assert mod.main(["x"]) == 0 and json.loads((tmp / "gre.json").read_text())["addr"] == "10.254.0.2"
+    # a route of the pool's size or narrower is still a conflict, whatever wider ones there are
+    env["routes"] += "10.254.0.0/20 via 10.0.0.1 dev ens10\n"
+    env["reply"] = dict(ANSWER, local_addr="10.254.0.6", panel_addr="10.254.0.5")
+    assert mod.main(["x"]) == 1
+    assert "overlap this node's route 10.254.0.0/20" in json.loads((tmp / "gre" / "state.json").read_text())["error"]
+    # with the node's own wider pool, a route as wide as that pool counts
+    (tmp / "gre-pool").write_text("10.0.0.0/8\n")
+    env["routes"] = env["routes"].replace("10.254.0.0/20 via 10.0.0.1 dev ens10\n", "")
+    assert mod.main(["x"]) == 1
+    assert "route 10.0.0.0/8 via 10.0.0.1" in json.loads((tmp / "gre" / "state.json").read_text())["error"]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="chown needs root")
+def test_connect_keeps_the_agent_config_root_kervax_0640(sync, monkeypatch):
+    """install.sh and agent-watchdog 1.2 make the agent config root:kervax 0640: connect= is
+    written with the same owner, group and mode, and the agent still reads it through its group."""
+    import posix
+    mod, calls, env, tmp = sync
+    monkeypatch.setattr(os, "chown", posix.chown)   # the fixture stubs it for Windows
+    conf = tmp / "kervax-agent.conf"
+    os.chown(conf, 0, 4321)
+    os.chmod(conf, 0o640)
+    assert mod.set_connect("10.254.0.1")
+    st = os.stat(conf)
+    assert (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) == (0, 4321, 0o640)
+    assert "connect=10.254.0.1" in conf.read_text() and "token=fake-token-example" in conf.read_text()
+
+
 def test_sync_removes_everything_only_when_explicitly_switched_off(sync):
     mod, calls, env, tmp = sync
     mod.main(["x"])
@@ -473,6 +512,30 @@ def test_host_takes_only_a_30_of_the_pool_that_overlaps_nothing_of_the_host(tmp_
         "kvxg8 198.51.100.14 - err the tunnel addresses are not two hosts of its /30",
         "kvxg9 198.51.100.15 - err the tunnel addresses are not two hosts of its /30"], applied
     assert sorted(p.name for p in ifs.iterdir()) == ["kvxg3"]
+    # a cloud's private network and an OpenVPN redirect-gateway are wider than the pool: a running
+    # tunnel stays as it is (the first 0.5 took it down with its rules and cut its node off)
+    (tmp_path / "host-addrs").write_text("2: eth0    inet 203.0.113.5/24 scope global eth0\n"
+                                         "3: ens10    inet 10.0.0.3/32 scope global dynamic ens10\n"
+                                         "4: tun0    inet 10.8.0.6/24 scope global tun0\n"
+                                         "9: kvxg3    inet 10.254.0.1/30 scope global kvxg3\n")
+    (tmp_path / "host-routes").write_text("default via 203.0.113.1 dev eth0\n10.0.0.0/8 via 10.0.0.1 dev ens10\n"
+                                          "0.0.0.0/1 via 10.8.0.1 dev tun0\n128.0.0.0/1 via 10.8.0.1 dev tun0\n"
+                                          "10.8.0.0/24 dev tun0 proto kernel scope link src 10.8.0.6\n"
+                                          "10.254.0.0/30 dev kvxg3 proto kernel scope link src 10.254.0.1\n")
+    (ifs / "kvxg3").write_text("198.51.100.10\n203.0.113.5\n10.254.0.1/30\nuntouched\n")
+    lst.write_text("# kervax-gre v1\nkvxg3 198.51.100.10 10.254.0.1/30 10.254.0.2\n"
+                   "kvxg4 198.51.100.11 10.254.0.5/30 10.254.0.6\n")
+    r = subprocess.run(["sh", HOST.as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "gre_tunnels.applied").read_text().splitlines()[1:] == [
+        "kvxg3 198.51.100.10 203.0.113.5 ok", "kvxg4 198.51.100.11 203.0.113.5 ok"]
+    assert (ifs / "kvxg3").read_text().splitlines()[3] == "untouched" and (ifs / "kvxg4").exists()
+    # a route of the pool's size or narrower still is a conflict
+    (tmp_path / "host-routes").write_text((tmp_path / "host-routes").read_text() + "10.254.0.4/30 via 10.0.0.1 dev ens10\n")
+    r = subprocess.run(["sh", HOST.as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
+    assert (tmp_path / "gre_tunnels.applied").read_text().splitlines()[2] == \
+        "kvxg4 198.51.100.11 - err the tunnel network overlaps 10.254.0.4/30 of this host"
+    assert not (ifs / "kvxg4").exists() and (ifs / "kvxg3").read_text().splitlines()[3] == "untouched"
     # the pool of a panel with KERVAX_GRE_POOL of its own is the host's setting
     lst.write_text("# kervax-gre v1\nkvxg6 198.51.100.12 10.99.0.1/30 10.99.0.2\n")
     r = subprocess.run(["sh", HOST.as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60,

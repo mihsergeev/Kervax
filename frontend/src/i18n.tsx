@@ -475,6 +475,7 @@ const EN: Record<string, string> = {
     'Settings saved. The note was changed elsewhere meanwhile: choose in the note which one to keep.',
   // отказы проверок полей бэкенда (app/schemas.py), приходят как value_error
   'дополнительных путей не больше 10': 'at most 10 extra paths',
+  'Слишком большой список заглушек': 'The mute list is too large',
   'IP сервера - один адрес IPv4 или IPv6, без подсети': 'Server IP - a single IPv4 or IPv6 address, without a subnet',
   'IP сервера - адрес конкретной машины': 'Server IP - the address of a specific machine',
   'IP сервера - адрес, с которого агент ходит в панель: не loopback, не link-local и не широковещательный':
@@ -4104,6 +4105,18 @@ const EN: Record<string, string> = {
   'Переустановить бэкап': 'Reinstall the backup',
   'настройка заново поверх этой: бэкап-сервер, пути, расписание': 'set it up again over this one: backup server, paths, schedule',
   '▶ Переустановить и запустить': '▶ Reinstall and run',
+  'Репозиторий: {repo} - закреплен за этим сервером, история сохранится': 'Repository: {repo} - pinned to this server, the history is kept',
+  'Репозиторий: {repo} - будет создан': 'Repository: {repo} - will be created',
+  'На сервере бэкапов уже есть репозиторий {repo}.': 'The backup server already has a repository {repo}.',
+  'По отчету агента бэкап этого сервера идет в него.': "According to the agent's report, this server's backup goes there.",
+  'создать отдельный репозиторий {repo}': 'create a separate repository {repo}',
+  'подключить существующий {repo}': 'attach the existing {repo}',
+  'Нода получит пароль и всю историю этого репозитория. Если в него бэкапится другой сервер, его бэкап перестанет работать: пароль доступа к rest-server сменится. Подключайте, только если это репозиторий этого же сервера.':
+    "The node gets the password and the whole history of this repository. If another server backs up into it, that backup stops working: the rest-server access password changes. Attach it only if it is this same server's repository.",
+  'Подключить существующий репозиторий может только администратор без ограничений по группам': 'Only an administrator without group restrictions can attach an existing repository',
+  'подключить существующий репозиторий может только администратор без ограничений по группам': 'only an administrator without group restrictions can attach an existing repository',
+  'этот репозиторий закреплен за другим сервером панели': 'this repository is pinned to another panel server',
+  'на бэкап-сервере нужны агент 2.69+ и backupserver-setup 0.43+': 'the backup server needs agent 2.69+ and backupserver-setup 0.43+',
   'настройка не прошла: {n}': 'setup failed: {n}',
   'бэкап не свежий: последний {ago}': 'backup is not fresh: last one {ago}',
   'бэкапа еще не было': 'no backup yet',
@@ -6745,6 +6758,7 @@ const EN: Record<string, string> = {
     'changed the company name',
   'настроил бэкап сервера':
     'set up server backup',
+  'подключил существующий репозиторий бэкапа': 'attached an existing backup repository',
   'изменил пути бэкапа':
     'changed backup paths',
   'изменил расписание бэкапа':

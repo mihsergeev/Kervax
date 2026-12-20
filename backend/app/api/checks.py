@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import case, delete as sa_delete, func, select, true, update as sa_update
 
 from app import allowlist_hint, audit, domain_probe, expiry_snooze, known, maint, manual_probe, net_guard, notes, probe_scope, site_group, try_probe
-from app import api_token
+from app import api_token, mute_limits
 from app import parents as parents_mod
 from app.checks import status_matches
 from app import checks as checks_exec
@@ -1689,6 +1689,9 @@ async def update_check(
     before = _request_edit_state(check, old_request)
     old_port = check.port
     fields = body.model_dump(exclude_unset=True)
+    if fields.get("alert_mutes") is not None:
+        # список целиком: потолок - только у добавленных ключей (app/mute_limits.py)
+        fields["alert_mutes"] = mute_limits.check_added(check.alert_mutes, fields["alert_mutes"])
     _keep_masked(check, fields)
     # перенос монитора в чужую группу: алерты уходили бы ее получателям, а создавать там нельзя
     if "group_name" in fields and fields["group_name"] != check.group_name and (

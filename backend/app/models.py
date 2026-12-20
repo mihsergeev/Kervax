@@ -864,6 +864,10 @@ class Server(Base):
     # "Проблемах" раздела "Бэкапы", а не в "Без бэкапа" (app/backup_state.py). Снимается удачной
     # настройкой или "удалить настройку"
     backup_setup_err: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # репозиторий бэкапа, закрепленный за сервером: {"name", "bs"} (id сервера бэкапов). Пишется,
+    # когда панель создала или подключила его при настройке; повторная настройка берет имя отсюда,
+    # а не из hostname, который присылает агент (app/api/servers.py, _backup_repo_plan)
+    backup_repo: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # файлы сайтов (app/webfiles.py, helper webfiles-setup): веб-корни, новые php и правки вне
     # выкладки, последний прогон helper'а и корни без своего монитора
     webfiles: Mapped[dict | None] = mapped_column(JSON, nullable=True)

@@ -23,10 +23,11 @@
 # 0.5: the addresses inside the tunnel were taken from the panel as any /24-/30: a panel taken over
 # could put a network of its choice (the node's LAN, a DNS resolver) on kervax-gre and take the
 # node's traffic to it. Only a /30 of the panel's pool is held now (10.254.0.0/16, the panel's
-# default KERVAX_GRE_POOL; a panel with another pool names it in /etc/kervax/gre-pool on the node),
-# and not when it overlaps an address or a route the node already has. The url in the condition
-# below is used only when it is http(s):// without spaces: the agent config is the agent's file,
-# and the condition runs as root.
+# default KERVAX_GRE_POOL; another pool of the panel goes into /etc/kervax/gre-pool on the node),
+# and not when it holds an address of the node or overlaps a route of the node as narrow as the
+# pool or narrower (a wider one, such as a cloud's 10.0.0.0/8, loses only the /30 to the tunnel).
+# The url in the condition below is used only when it is http(s):// without spaces: the agent
+# config is the agent's file, and the condition runs as root.
 
 KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
 # Only where GRE is switched on in the panel: asked with this node's agent token, which goes as the
@@ -328,15 +329,17 @@ def pools():
     return out or [ipaddress.IPv4Network(POOL)]
 
 
-def taken(net):
-    """An address or a route of this node (not of the tunnel itself, not the default route) that
-    overlaps net: "" - none. The tunnel's /30 would take the traffic to it."""
+def taken(net, plen):
+    """An address of this node in net, or a route of it (not of the tunnel itself, not the default
+    route) at least plen long (the pool's prefix) that overlaps net: "" - none. The tunnel's /30
+    would take the traffic to it. A wider route (10.0.0.0/8 of a cloud's private network, 0.0.0.0/1
+    of an OpenVPN redirect-gateway) loses only the /30 to it by the longest prefix."""
     lines = run("ip", "-o", "-4", "addr", "show").stdout.splitlines()
     for line in lines:
         w = line.split()
         if len(w) > 3 and w[2] == "inet" and w[1].split("@")[0] != IFACE:
             try:
-                if ipaddress.IPv4Interface(w[3]).network.overlaps(net):
+                if ipaddress.IPv4Interface(w[3]).ip in net:
                     return "%s on %s" % (w[3], w[1])
             except ValueError:
                 pass
@@ -351,7 +354,7 @@ def taken(net):
             dst = ipaddress.IPv4Network(w[0], strict=False)
         except ValueError:
             continue
-        if dst.prefixlen and dst.overlaps(net):
+        if dst.prefixlen >= plen and dst.overlaps(net):
             return "route " + " ".join(w[:5])
     return ""
 
@@ -372,11 +375,13 @@ def valid_answer(ans):
     if prefix != 30 or panel not in net.hosts() or mine not in net.hosts() or panel == mine \
             or not 1280 <= mtu <= 1500:
         return None, "the panel sent a tunnel config this helper does not accept"
-    if not any(net.network_address in p and net.broadcast_address in p for p in pools()):  # 3.6: no subnet_of
+    # 3.6: no subnet_of
+    inside = [p for p in pools() if net.network_address in p and net.broadcast_address in p]
+    if not inside:
         return None, ("the panel's tunnel addresses %s are outside the GRE pool %s (another "
                       "KERVAX_GRE_POOL on the panel: list it in %s)"
                       % (net, " ".join(str(p) for p in pools()), POOL_FILE))
-    busy = taken(net)
+    busy = taken(net, min(p.prefixlen for p in inside))
     if busy:
         return None, "the panel's tunnel addresses %s overlap this node's %s" % (net, busy)
     return {"remote": remote, "addr": str(mine), "peer": str(panel), "prefix": prefix, "mtu": mtu}, ""

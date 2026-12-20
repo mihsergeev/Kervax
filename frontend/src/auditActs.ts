@@ -127,6 +127,7 @@ export const ACT: Record<string, string> = {
   backup_export: 'выгрузил конфигурацию панели',
   backup_download: 'скачал бэкап панели',
   backup_setup: 'настроил бэкап сервера',
+  backup_repo_adopt: 'подключил существующий репозиторий бэкапа',
   backup_set_paths: 'изменил пути бэкапа',
   backup_set_schedule: 'изменил расписание бэкапа',
   backup_run_now: 'запустил бэкап',

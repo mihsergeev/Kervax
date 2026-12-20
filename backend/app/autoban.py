@@ -151,6 +151,16 @@ def notes(srv: Server, b: dict | None) -> list[dict]:
         out.append({"k": "nolog", "level": 2,
                     "text": (f"край {', '.join(edge)} без access-лога: адресов клиентов не видно, банить не по чему"
                              if edge else "access-логов веб-сервера не найдено: банить не по чему")})
+    elif xff := int(_num(cls.get("xff"))):
+        # autoban 0.4+: X-Forwarded-For пришел с адреса самой ноды (docker-proxy, DNAT, прокси на
+        # localhost) - такой заголовок клиент пишет сам, ему не верят, и прокси надо назвать явно
+        src = str(cls.get("xff_from") or "")[:64]
+        out.append({"k": "xff", "level": 1 if pub else 2,
+                    "text": (f"{'часть запросов' if pub else 'все запросы'} приходит с адреса самой ноды"
+                             f"{' ' + src if src else ''} с X-Forwarded-For ({xff} за час): так их передает "
+                             "docker-proxy или проброс порта, и заголовок клиент пишет сам, автобан ему не верит. "
+                             "Если это ваш прокси, впишите его адрес в /etc/kervax/autoban-proxies на ноде "
+                             "или в set_real_ip_from nginx")})
     elif not pub and priv:
         out.append({"k": "priv", "level": 2,
                     "text": (f"в логах только внутренние адреса: перед nginx стоит {', '.join(edge) or 'прокси'} "

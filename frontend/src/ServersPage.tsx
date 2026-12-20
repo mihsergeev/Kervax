@@ -82,6 +82,7 @@ import { OsIcon } from './osIcon'
 import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
 import { currentLang, useI18n } from './i18n'
+import { readPref, savePref } from './localPref'
 import { useEscape } from './useEscape'
 import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { ServerDeleteDialog } from './ServerDeleteDialog'
@@ -5363,7 +5364,7 @@ export function ServersPage({ onUnauthorized, openServerId, openServerSec, onCon
   )
   const [query, setQuery] = useState('')
   const [groupBy, setGroupBy] = useState<'none' | 'group'>(
-    () => (localStorage.getItem('kervax_srv_groupby') as 'none' | 'group') || 'none',
+    () => (readPref('kervax_srv_groupby') as 'none' | 'group') || 'none',
   )
   const [sortBy, setSortBy] = useState<'name' | 'cpu' | 'ram' | 'disk'>('name')
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
@@ -5378,7 +5379,7 @@ export function ServersPage({ onUnauthorized, openServerId, openServerSec, onCon
   const [dragOverKey, setDragOverKey] = useState<string | null>(null)
   const setGrouping = (g: 'none' | 'group') => {
     setGroupBy(g)
-    localStorage.setItem('kervax_srv_groupby', g)
+    savePref('kervax_srv_groupby', g)
   }
   const toggleCollapse = (k: string) =>
     setCollapsed((cur) => {

@@ -43,7 +43,7 @@ from app.collector import STOP_BUDGET, collector_loop, pause_watch
 from app.config import get_settings
 from app.deps import CurrentUser
 from app.db import create_engine_and_factory
-from app import api_token, client_ip, impersonate, net_guard
+from app import api_token, client_ip, impersonate, net_guard, panel_errors
 from app.gzip_request import GzipRequestMiddleware
 from app.panel_errors import PanelErrorMiddleware
 from app.request_watch import RequestWatchMiddleware
@@ -81,10 +81,17 @@ _BAD_VALUE_CODES = frozenset({"22000", "22001", "22003", "22021", "22P05"})
 async def _bad_db_value(request: Request, exc: DBAPIError) -> JSONResponse:
     """Значение, которое PostgreSQL не принимает, - ошибка запроса, а не панели: NUL в имени
     сервера, заголовке окна, логине или ?q= истории, id больше int4 в пути или теле. Раньше это
-    500 на любой странный ввод; теперь 422 без текста SQL. Прочие ошибки базы - как были (500)."""
+    500 на любой странный ввод; теперь 422 без текста SQL. Прочие ошибки базы - как были (500).
+    Машинные пути (агент, ansible) - тоже 500: их ввод панель сама чистит и обрезает (NUL в отчете -
+    report_data.nul_free), и отказ базы там - ошибка панели (поле длиннее колонки). Ей место в
+    журнале ошибок панели, а 422 от машины журнал не пишет: отчет терялся бы молча."""
     code = str(getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None) or "")
-    if code not in _BAD_VALUE_CODES:
+    path = request.url.path if request is not None else ""
+    if code not in _BAD_VALUE_CODES or path.startswith(panel_errors.MACHINE):
         raise exc
+    # что отклонено - в лог без значений: GET с 422 журнал ошибок панели не пишет
+    logging.getLogger("kervax.main").warning("база отклонила значение запроса: %s %s, sqlstate %s",
+                                             request.method if request is not None else "", path, code)
     return JSONResponse({"detail": "Недопустимое значение в запросе"}, status_code=422)
 
 

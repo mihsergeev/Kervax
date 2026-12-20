@@ -75,6 +75,22 @@ done
 say() { printf '\n\033[1m→ %s\033[0m\n' "$*"; }
 die() { printf '\n\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
+# Домен и разрешенные адреса попадают в .env, метки caddy и команды ниже: проходят только имя
+# хоста или адрес. Значение с | ; или переводом строки (или подмененный ответ api.ipify.org)
+# выполняло команды от root через sed, которым писался .env.
+# Проверяется значение целиком, а не построчно: перевод строки протащил бы что угодно мимо grep.
+valid_host() {
+    case "$1" in ''|*[!A-Za-z0-9.-]*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eqx '[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*'
+}
+valid_ipv4() {
+    case "$1" in ''|*[!0-9.]*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}'
+}
+case "$ALLOW_IPS" in
+    *[!0-9A-Fa-f.:/\ ]*) die "--allow-ips - адреса и сети через пробел: \"203.0.113.10 198.51.100.0/24\"" ;;
+esac
+
 # Скрипт часто запускают сразу после сноса панели — из каталога, которого уже
 # нет. Тогда git и docker падают невнятным «Unable to read current working
 # directory», а скрипт объявляет, что не смог склонировать репозиторий: причина
@@ -109,6 +125,15 @@ else
     echo "  $(docker --version)"
 fi
 docker compose version >/dev/null 2>&1 || die "нужен Docker Compose v2 (плагин compose)"
+# compose.yml передает секреты панели в контейнеры файлами из значений .env (secrets: environment),
+# а это compose умеет с 2.23.1. Старый остановился бы на старте панели, когда ее файлы уже заменены.
+# Версию, которую он не печатает просто, пропускаем.
+compose_ver=$(docker compose version --short 2>/dev/null | sed 's/^v//; s/[^0-9.].*//')
+case "$compose_ver" in
+    [0-9]*.[0-9]*.[0-9]*)
+        [ "$(printf '%s\n2.23.1\n' "$compose_ver" | sort -t . -k 1,1n -k 2,2n -k 3,3n | head -n 1)" = 2.23.1 ] ||
+            die "нужен Docker Compose 2.23.1 или новее, здесь $compose_ver: обновите пакет docker-compose-plugin" ;;
+esac
 
 # ── 3. Домен ─────────────────────────────────────────────────────────────────
 # Повторный запуск (обновление: quickstart без аргументов) оставляет то, что выбрал первый.
@@ -144,8 +169,8 @@ if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then
     echo "  (сертификат от внутреннего CA caddy, подробности в конце вывода)"
 elif [ -z "$DOMAIN" ]; then
     IP=$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)
-    [ -n "$IP" ] || IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
-    [ -n "$IP" ] || die "не смог определить внешний IP — задайте --domain"
+    valid_ipv4 "$IP" || IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
+    valid_ipv4 "$IP" || die "не смог определить внешний IP — задайте --domain"
     DOMAIN="$IP.sslip.io"
     say "Домен не задан, беру $DOMAIN"
     echo "  (sslip.io резолвится в $IP — Let's Encrypt выдаст на это имя сертификат)"
@@ -156,6 +181,7 @@ else
         echo "  с агентом и на вашем компьютере: локальный DNS или /etc/hosts, см. docs/install.ru.md)"
     fi
 fi
+valid_host "$DOMAIN" || die "домен - имя хоста или IPv4-адрес (буквы, цифры, - и .)"
 
 # ── 4. Caddy ─────────────────────────────────────────────────────────────────
 # --ipv6 здесь не для красоты. В сети без IPv6 docker проносит IPv6-соединения
@@ -429,7 +455,6 @@ UPGRADE=0
 OLD_VER=""
 if [ -f .env ]; then
     say ".env уже есть — оставляю как есть"
-    ADMIN_PW=$(grep '^KERVAX_ADMIN_PASSWORD=' .env | cut -d= -f2-)
     # выпуск, на котором панель работает до старта ниже (ниже сначала снимается дамп ее базы)
     UPGRADE=1
     OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
@@ -440,7 +465,12 @@ else
     # пишутся в нее как раз между ними
     (umask 077 && cp .env.example .env)
     ADMIN_PW=$(openssl rand -base64 18)
-    set_env() { sed -i "s|^$1=.*|$1=$2|" .env; }
+    # Значение попадает в awk через окружение, а не в текст программы (sed "s|..|$2|" выполнял
+    # подобранное значение как команду). Копия тоже 0600, а у .env остаются inode и права.
+    set_env() {
+        (umask 077 && K="$1" V="$2" awk 'index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next }
+            { print }' .env > .env.new) && cat .env.new > .env && rm -f .env.new
+    }
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
@@ -799,9 +829,15 @@ else
     printf '  Адрес: https://%s\n' "$DOMAIN"
     printf '  Смотрите: docker compose %s logs --tail=50\n' "$FILES"
 fi
-printf '  Логин:   \033[1madmin\033[0m\n'
-printf '  Пароль:  \033[1m%s\033[0m\n' "$ADMIN_PW"
-printf '  Он же лежит в %s/.env\n' "$DIR"
+if [ "$UPGRADE" = 1 ]; then
+    # при обновлении пароль не печатается: он остается в истории терминала и логах CI, а в .env
+    # лежит только первый, у панели он мог давно смениться
+    printf '  Логин:   admin, пароль прежний (первый - KERVAX_ADMIN_PASSWORD в %s/.env)\n' "$DIR"
+else
+    printf '  Логин:   \033[1madmin\033[0m\n'
+    printf '  Пароль:  \033[1m%s\033[0m\n' "$ADMIN_PW"
+    printf '  Он же лежит в %s/.env\n' "$DIR"
+fi
 [ -z "$DUMP_FILE" ] || printf '  База до обновления: %s (как вернуться - выше)\n' "$DUMP_FILE"
 [ -z "$DUMP_WARN" ] || printf '  \033[31mВНИМАНИЕ: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then

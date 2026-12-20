@@ -367,8 +367,18 @@ if [ -f "$RD/agent.tar" ]; then
 fi
 cp "$RD/manifest.txt" .kervax-deployed || unpack_failed
 
+# compose.yml passes the panel's secrets as files made from the .env values (secrets: environment),
+# which compose knows since 2.23.1. An older one could not start this release: it fails like a
+# build, and the previous sources come back. A version it does not print plainly is let through.
+compose_too_old() {
+    cv=$(docker compose version --short 2>/dev/null | sed 's/^v//; s/[^0-9.].*//')
+    case "$cv" in [0-9]*.[0-9]*.[0-9]*) ;; *) return 1 ;; esac
+    [ "$(printf '%s\n2.23.1\n' "$cv" | sort -t . -k 1,1n -k 2,2n -k 3,3n | head -n 1)" = 2.23.1 ] && return 1
+    echo "docker compose $cv is older than 2.23.1, which compose.yml needs" > "$RD/build.log"
+}
+
 step "Building: $SERVICES"
-if ! dc build $SERVICES > "$RD/build.log" 2>&1; then
+if compose_too_old || ! dc build $SERVICES > "$RD/build.log" 2>&1; then
     tail -20 "$RD/build.log"
     note "the build failed - the containers were not touched"
     restored=1

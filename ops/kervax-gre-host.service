@@ -7,6 +7,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 Environment=KERVAX_GRE_LIST=/app/kervax/data/gre_tunnels
+# The panel's KERVAX_GRE_POOL when its .env sets another one: the list above is written by the
+# panel's container, and only a /30 of this pool is brought up from it
+#Environment=KERVAX_GRE_POOL=10.254.0.0/16
 ExecStart=/lib65/kervax/gre-sync.sh
 
 [Install]

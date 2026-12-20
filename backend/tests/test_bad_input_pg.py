@@ -80,21 +80,35 @@ async def test_ids_beyond_int4_are_not_500(client, auth_headers):
         assert 400 <= r.status_code < 500, (url, r.status_code, r.text)
 
 
+def _req(path: str, method: str = "POST"):
+    from starlette.requests import Request
+    return Request({"type": "http", "method": method, "path": path, "headers": [], "query_string": b""})
+
+
 async def test_db_value_errors_answer_422_without_sql():
     from app.main import _bad_db_value
 
     class Nul(Exception):
         sqlstate = "22021"
 
-    r = await _bad_db_value(None, DBAPIError("INSERT INTO servers", {"name": "a"}, Nul("invalid byte sequence")))
+    r = await _bad_db_value(_req("/api/servers"), DBAPIError("INSERT INTO servers", {"name": "a"}, Nul("invalid byte")))
     assert r.status_code == 422 and b"INSERT" not in r.body
+
+    class TooLong(Exception):
+        sqlstate = "22001"
+
+    # агент и ansible: их ввод панель чистит сама, отказ базы - ее ошибка, 500 и журнал ошибок
+    # панели (422 от машины журнал не пишет - отчет терялся бы молча)
+    for path in ("/api/agent/report", "/api/ansible/servers"):
+        with pytest.raises(DBAPIError):
+            await _bad_db_value(_req(path), DBAPIError("UPDATE servers", {}, TooLong("value too long")))
 
     class Unique(Exception):
         sqlstate = "23505"
 
     # прочие ошибки базы - как были: исключение (500 и запись в журнал ошибок панели)
     with pytest.raises(DBAPIError):
-        await _bad_db_value(None, DBAPIError("INSERT", {}, Unique("duplicate key")))
+        await _bad_db_value(_req("/api/servers"), DBAPIError("INSERT", {}, Unique("duplicate key")))
 
 
 @pytest.mark.parametrize("ts", ["1e300", "-1e300", "inf", "nan", "1e18", "-1"])
