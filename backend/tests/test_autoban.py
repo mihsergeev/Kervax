@@ -130,7 +130,13 @@ def _helper_run(tmp_path, proxies: str = "", realip: str = "", src: str = "172.1
         (net / name).mkdir(parents=True)
         if name.startswith(("docker", "br")):
             (net / name / "bridge").mkdir()
-    helper.write_text(re.search(r"<<'HELPER_EOF'\n(.*?\n)HELPER_EOF\n", SRC, re.S).group(1), encoding="utf-8", newline="\n")
+    # The helper puts the system directories first in PATH: on a host with iproute2 (a CI runner) the
+    # real ip and the host's own docker0 would answer instead of the stub above
+    text = re.search(r"<<'HELPER_EOF'\n(.*?\n)HELPER_EOF\n", SRC, re.S).group(1)
+    sys_path = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}\n"
+    assert text.count(sys_path) == 1
+    helper.write_text(text.replace(sys_path, f"export PATH={bin_dir.as_posix()}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}\n"),
+                      encoding="utf-8", newline="\n")
     log, d = tmp_path / "access.log", tmp_path / "state"
     log.write_text("", encoding="utf-8")
     (tmp_path / "web-logs.tsv").write_text(f"{log.as_posix()}\tsite.example\t\t\t\t1\n", encoding="utf-8")
