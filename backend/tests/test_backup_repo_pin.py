@@ -105,7 +105,7 @@ async def test_clone_with_same_hostname_gets_separate_repository(client, auth_he
     plan = (await client.get(f"/api/servers/{clone}/backup/repo-plan", params={"backup_server_id": bs},
                              headers=auth_headers)).json()
     assert plan == {"repo": f"web-1-{clone}", "kind": "new", "existing": "web-1", "existing_current": False,
-                    "taken": False, "can_adopt": True}
+                    "taken": False, "missing": False, "can_adopt": True}
     r = await client.post(f"/api/servers/{clone}/backup/setup", json=BODY | {"backup_server_id": bs},
                           headers=auth_headers)
     assert r.status_code == 200, r.text
@@ -133,6 +133,7 @@ async def test_repeat_setup_uses_pinned_name(client, auth_headers, started):
     plan = (await client.get(f"/api/servers/{sid}/backup/repo-plan", params={"backup_server_id": bs},
                              headers=auth_headers)).json()
     assert plan["repo"] == "old-name" and plan["kind"] == "pinned" and plan["existing"] is None
+    assert plan["missing"] is False
     r = await client.post(f"/api/servers/{sid}/backup/setup", json=BODY | {"backup_server_id": bs},
                           headers=auth_headers)
     assert r.status_code == 200, r.text
@@ -142,6 +143,13 @@ async def test_repeat_setup_uses_pinned_name(client, auth_headers, started):
     r = await client.post(f"/api/servers/{sid}/backup/setup", json=BODY | {"backup_server_id": bs}, headers=operator)
     assert r.status_code == 200, r.text
     assert started[-1]["name"] == "old-name" and started[-1]["create_only"] is False
+
+    # закрепленного репозитория на сервере бэкапов больше нет: окно говорит, что истории не будет
+    await _set(client, sid, backup_repo={"name": "gone-repo", "bs": bs})
+    plan = (await client.get(f"/api/servers/{sid}/backup/repo-plan", params={"backup_server_id": bs},
+                             headers=auth_headers)).json()
+    assert plan["kind"] == "pinned" and plan["missing"] is True
+    await _set(client, sid, backup_repo={"name": "old-name", "bs": bs})
 
     # другой сервер бэкапов: закрепленное имя создается там заново, как новый репозиторий
     bs2 = await _bsrv(client, auth_headers, group="team-a", name="bk-2")
@@ -263,45 +271,73 @@ def _run(conn, step: str) -> None:
 
 def _check(conn) -> None:
     import json
+    from datetime import datetime, timedelta, timezone
 
+    t0 = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
     bsrv = {"backup_server": {"present": True}}
 
-    def dest(url):
-        return {"backup": {"repo_dest": url}}
+    def dest(url, **extra):
+        return {"backup": {"repo_dest": url}, **extra}
 
-    rows = [
+    servers = [
         (10, "bk-1", "bk-1.example.com", "10.0.0.10", bsrv),
-        # настроен панелью, адрес в отчете смотрит на этот сервер бэкапов - имя из адреса
+        (11, "bk-2", "bk-2.example.com", "10.0.0.11", {**bsrv, "ips": ["172.17.0.1"]}),
+        # настроен панелью, адрес в отчете подтверждает имя из журнала
         (1, "web-1", "web-1.example.com", "10.0.0.1", dest("rest:https://10.0.0.10:64101/web-1")),
-        # настроен панелью, адреса в отчете нет - прежнее правило из hostname
+        # настроен панелью, записи в журнале и адреса нет - прежнее правило из hostname
         (2, "app", "App.Example.com", "10.0.0.2", {}),
-        # настроен вне панели, но бэкап идет на сервер бэкапов панели
+        # настроен вне панели, бэкап идет на сервер бэкапов панели (по его имени)
         (3, "ans", "ans", "10.0.0.3", dest("rest:http://bk-1.example.com:64100/ansible-node/")),
-        # два сервера заявляют один репозиторий без настройки из панели - ни за кем
+        # клоны вне панели с одним репозиторием - ни за кем
         (4, "c1", "c1", "10.0.0.4", dest("rest:http://10.0.0.10:64100/shared")),
         (5, "c2", "c2", "10.0.0.5", dest("rest:http://10.0.0.10:64100/shared")),
         # сервер бэкапов не из панели
         (6, "ext", "ext", "10.0.0.6", dest("rest:http://198.51.100.7:64100/ext")),
-        # заявляет репозиторий сервера 1, настройки из панели нет - закреплен только за 1
-        (7, "spoof", "spoof", "10.0.0.7", dest("rest:http://10.0.0.10:64100/web-1")),
+        # взломанная нода с настройкой из панели подменила адрес на репозиторий жертвы
+        (7, "spoof", "spoof", "10.0.0.7", dest("rest:http://10.0.0.10:64100/victim")),
         # настройка из панели упала
         (8, "failed", "failed", "10.0.0.8", {}),
+        (9, "victim", "victim", "10.0.0.9", dest("rest:http://10.0.0.10:64100/victim")),
+        # клоны, оба настроены панелью в один репозиторий - ни за кем
+        (12, "d1", "dup", "10.0.0.12", dest("rest:http://10.0.0.10:64100/dup")),
+        (13, "d2", "dup", "10.0.0.13", dest("rest:http://10.0.0.10:64100/dup")),
+        # панель настраивала на bk-1, потом бэкап перенесли на bk-2 вне панели
+        (14, "moved", "moved", "10.0.0.14", dest("rest:http://10.0.0.11:64100/moved")),
+        # адрес docker bridge из отчета агента сервером бэкапов не считается
+        (15, "bridge", "bridge", "10.0.0.15", dest("rest:http://172.17.0.1:64100/bridge")),
+        # настройка, потом перевод на https (своей записи в журнале у него нет)
+        (17, "web-17", "renamed", "10.0.0.17", dest("rest:https://10.0.0.10:64101/web-17")),
     ]
     srv = sa.table("servers", sa.column("id", sa.Integer), sa.column("name", sa.String),
                    sa.column("hostname", sa.String), sa.column("agent_ip", sa.String),
                    sa.column("last_report", sa.JSON))
-    for sid, name, host, ip, rep in rows:
+    for sid, name, host, ip, rep in servers:
         conn.execute(sa.insert(srv).values(id=sid, name=name, hostname=host, agent_ip=ip, last_report=rep))
-    for jid, sid, bs, st in [(1, 1, 10, "done"), (2, 2, 10, "error"), (3, 2, 10, "done"), (4, 8, 10, "error"),
-                             (5, 10, 10, "done")]:
-        conn.execute(sa.text("INSERT INTO backup_setup_jobs (id, server_id, backup_server_id, status) "
-                             "VALUES (:j, :s, :b, :st)"), {"j": jid, "s": sid, "b": bs, "st": st})
+    jobs = sa.table("backup_setup_jobs", sa.column("id", sa.Integer), sa.column("server_id", sa.Integer),
+                    sa.column("backup_server_id", sa.Integer), sa.column("status", sa.String),
+                    sa.column("created_at", sa.DateTime(timezone=True)))
+    audit = sa.table("audit_log", sa.column("ts", sa.DateTime(timezone=True)), sa.column("action", sa.String),
+                     sa.column("target", sa.String), sa.column("detail", sa.Text))
+    plan = [  # (сервер, сервер бэкапов, статус, имя в журнале или None, сдвиг в часах)
+        (1, 10, "done", "web-1", 0), (2, 10, "error", "app", 1), (2, 10, "done", None, 2),
+        (7, 10, "done", "spoof", 3), (8, 10, "error", "failed", 4), (9, 10, "done", "victim", 5),
+        (12, 10, "done", "dup", 6), (13, 10, "done", "dup", 7), (14, 10, "done", "moved", 8),
+        (10, 10, "done", None, 9), (17, 10, "done", "web-17", 10), (17, 10, "done", None, 34),
+    ]
+    for jid, (sid, bs, st, logged, h) in enumerate(plan, 1):
+        ts = t0 + timedelta(hours=h)
+        conn.execute(sa.insert(jobs).values(id=jid, server_id=sid, backup_server_id=bs, status=st, created_at=ts))
+        if logged:
+            conn.execute(sa.insert(audit).values(ts=ts + timedelta(seconds=1), action="backup_setup",
+                                                 target=f"{logged}→bk-1 (exclude)", detail=f"srv={sid}"))
     _run(conn, "upgrade")
     got = {sid: (json.loads(v) if isinstance(v, str) else v)
            for sid, v in conn.execute(sa.text("SELECT id, backup_repo FROM servers ORDER BY id")).all()}
     assert got == {
         1: {"name": "web-1", "bs": 10}, 2: {"name": "app.example.com", "bs": 10},
-        3: {"name": "ansible-node", "bs": 10}, 4: None, 5: None, 6: None, 7: None, 8: None, 10: None,
+        3: {"name": "ansible-node", "bs": 10}, 4: None, 5: None, 6: None, 7: None, 8: None,
+        9: {"name": "victim", "bs": 10}, 10: None, 11: None, 12: None, 13: None,
+        14: {"name": "moved", "bs": 11}, 15: None, 17: {"name": "web-17", "bs": 10},
     }
     _run(conn, "downgrade")
     assert "backup_repo" not in {c["name"] for c in sa.inspect(conn).get_columns("servers")}
@@ -309,9 +345,10 @@ def _check(conn) -> None:
 
 _DDL = (
     "CREATE TABLE servers (id INTEGER PRIMARY KEY, name VARCHAR(128), hostname VARCHAR(255), "
-    "external_ip VARCHAR(64), agent_ip VARCHAR(64), local_ip VARCHAR(64), last_report {json})",
+    "external_ip VARCHAR(64), agent_ip VARCHAR(64), last_report {json})",
     "CREATE TABLE backup_setup_jobs (id INTEGER PRIMARY KEY, server_id INTEGER, backup_server_id INTEGER, "
-    "status VARCHAR(16))",
+    "status VARCHAR(16), created_at {ts})",
+    "CREATE TABLE audit_log (id {pk}, ts {ts}, action VARCHAR(48), target VARCHAR(255), detail TEXT)",
 )
 
 
@@ -319,7 +356,7 @@ def test_migration_pins_existing_backups():
     eng = sa.create_engine("sqlite://")
     with eng.begin() as conn:
         for q in _DDL:
-            conn.execute(sa.text(q.format(json="JSON")))
+            conn.execute(sa.text(q.format(json="JSON", ts="DATETIME", pk="INTEGER PRIMARY KEY")))
         _check(conn)
 
 
@@ -336,7 +373,7 @@ async def test_migration_on_postgresql():
             await conn.exec_driver_sql("CREATE SCHEMA mig0157")
             await conn.exec_driver_sql("SET LOCAL search_path TO mig0157")
             for q in _DDL:
-                await conn.exec_driver_sql(q.format(json="json"))
+                await conn.exec_driver_sql(q.format(json="json", ts="timestamptz", pk="serial PRIMARY KEY"))
             await conn.run_sync(_check)
             await conn.exec_driver_sql("DROP SCHEMA mig0157 CASCADE")
     finally:

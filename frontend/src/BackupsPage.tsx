@@ -3809,8 +3809,12 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
             {plan && !plan.existing && (
               <div className="muted small">
                 {plan.kind === 'pinned'
-                  ? t('Репозиторий: {repo} - закреплен за этим сервером, история сохранится', { repo: plan.repo })
-                  : t('Репозиторий: {repo} - будет создан', { repo: plan.repo })}
+                  ? plan.missing
+                    ? t('Репозиторий: {repo} - закреплен за этим сервером, но на сервере бэкапов его нет: будет создан заново, без прежней истории', { repo: plan.repo })
+                    : t('Репозиторий: {repo} - закреплен за этим сервером, история сохранится', { repo: plan.repo })
+                  : plan.taken
+                    ? t('Репозиторий: {repo} - будет создан (имя по hostname закреплено за другим сервером панели)', { repo: plan.repo })
+                    : t('Репозиторий: {repo} - будет создан', { repo: plan.repo })}
               </div>
             )}
             {plan?.existing && (

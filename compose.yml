@@ -148,8 +148,9 @@ networks:
 # отдает docker inspect, а его читает и агент на хосте панели (через socket-proxy - ради рестартов
 # и health контейнеров). Значения те же, из .env: compose (2.23.1+) берет переменную проекта и
 # кладет файл в контейнер при его создании, на диске хоста отдельных файлов нет. Пустое значение
-# файла не создает - для бэкенда это "не задано". Смена значения в .env контейнер сама не
-# пересоздает: docker compose up -d --force-recreate backend
+# файла не создает - для бэкенда это "не задано", но строка в .env нужна: без нее compose не
+# запускает сервис. Смена значения в .env контейнер сама не пересоздает:
+# docker compose up -d --force-recreate backend (в режиме scale и scheduler)
 secrets:
   kervax_db_password:
     environment: KERVAX_DB_PASSWORD

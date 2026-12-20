@@ -29,12 +29,19 @@
 # 0.4: a private source took the last X-Forwarded-For field from anyone: behind an L4 forwarder
 # on the node (docker-proxy, DNAT, sslh) the request comes from an address of the node itself
 # (the docker bridge, loopback) with the header from the client as is, and a scanner could get any
-# address banned, the admin's or the panel's. From the node's own addresses the field is believed
-# only when nginx itself trusts them (set_real_ip_from, from webserver-setup's report) or the
-# node's list /etc/kervax/autoban-proxies names them; from other private addresses (a proxy in its
-# own container or on another host of the network) as before. Lines whose header was not believed
-# are counted in the report, so the panel can say why nobody is banned. A request of the panel is
-# read once, without following a symlink and without waiting on a FIFO.
+# address banned, the admin's or the panel's. The same goes for an L4 forwarder elsewhere in the
+# network: a cloud balancer in TCP mode, haproxy in tcp mode or sslh on another host, SNAT of
+# kube-proxy from another node. The field is believed now from what nginx itself trusts
+# (set_real_ip_from, from webserver-setup's report), from the node's list
+# /etc/kervax/autoban-proxies, and from a container of this node: an address of the subnet of a
+# docker, podman or CNI bridge here (docker0, br-<id>, cni0, cbr0, kube-bridge, podman*), not its
+# gateway, which is the node itself. So Caddy or Traefik in a container in front of nginx keep
+# banning the real client. A container that passes TCP through without reading it (a TCP router
+# of Traefik, haproxy in tcp mode, sslh) can not be told from such a proxy by its address: list it
+# as !<address> in autoban-proxies, and its header is not believed. Lines whose header was not
+# believed, and the ones believed only for coming from a container, are counted in the report, so
+# the panel can say why nobody is banned and whom it trusts. A request of the panel is read once,
+# without following a symlink and without waiting on a FIFO.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
@@ -74,6 +81,7 @@ MAP=${KERVAX_AUTOBAN_MAP:-/var/lib/kervax/web-logs.tsv}
 CONF=${KERVAX_AUTOBAN_CONF:-/etc/kervax/autoban.conf}
 NODE_ALLOW=${KERVAX_AUTOBAN_ALLOW:-/etc/kervax/autoban-allow}
 NODE_PROXIES=${KERVAX_AUTOBAN_PROXIES:-/etc/kervax/autoban-proxies}
+SYS_NET=${KERVAX_AUTOBAN_SYSNET:-/sys/class/net}
 REALIP=${KERVAX_AUTOBAN_REALIP:-/var/lib/kervax/report.d/web-realip.json}
 REQ_DIR=${KERVAX_AUTOBAN_REQ:-/var/lib/kervax/autoban-req}
 RES_DIR=${KERVAX_AUTOBAN_RES:-/var/lib/kervax/autoban-res}
@@ -132,7 +140,8 @@ function net_add(c, lab,   p, b, n, g, i) {
     n = ++NN; NT[n] = 6; NB[n] = b + 0; NL[n] = lab; for (i = 1; i <= 8; i++) NG[n, i] = g[i]; return 1 }
   return 0 }
 # label of the first network the address falls into: of the allow list (want "") or of the list
-# with the label want ("\001proxy" - the trusted proxies, "\001self" - addresses of the node itself:
+# with the label want ("\001proxy" - the trusted proxies, "\001noproxy" - never trusted, "\001box" -
+# subnets of the container bridges here, "\001self" - addresses of the node itself:
 # node and panel labels lose control characters, so none is one of them)
 function inlist(s, want,   x, g, n, i, b, full, r) {
   x = v4(s); r = ""
@@ -149,8 +158,12 @@ function inlist(s, want,   x, g, n, i, b, full, r) {
   return r }
 # label of the allow list the address falls into, "" - none
 function allowed(s) { if (!(s in ALC)) ALC[s] = inlist(s, ""); return ALC[s] }
-# 1 - a private source whose X-Forwarded-For is believed: not an address of the node, or a trusted one
-function proxy(s) { if (!(s in PXC)) PXC[s] = (inlist(s, "\001self") == "" || inlist(s, "\001proxy") != ""); return PXC[s] }
+# whose X-Forwarded-For is believed: 2 - a trusted proxy, 1 - a container of this node (not the
+# address of the bridge itself: that is the node, behind docker-proxy or DNAT), 0 - not believed
+function proxy(s) {
+  if (!(s in PXC)) PXC[s] = inlist(s, "\001noproxy") != "" ? 0 : inlist(s, "\001proxy") != "" ? 2 \
+    : (inlist(s, "\001box") != "" && inlist(s, "\001self") == "") ? 1 : 0
+  return PXC[s] }
 function load_allow(f,   l, t) { while ((getline l < f) > 0) { split(l, t, "\t"); net_add(t[1], t[2]) } close(f) }
 '
 
@@ -173,11 +186,23 @@ build_allow() {
         if (match($0, /#.*/)) { lab = substr($0, RSTART + 1); gsub(/^[ \t]+|[ \t]+$/, "", lab) }
         gsub(/[\\"\t\001-\037]/, "", lab); if (lab == "") lab = "node"; print c "\t" substr(lab, 1, 40) }' "$NODE_ALLOW"
     [ -f "$D/panel-allow" ] && cat "$D/panel-allow"
-    # Whose X-Forwarded-For is believed from the node's own addresses: what nginx itself trusts
-    # (set_real_ip_from of its server blocks, collected by webserver-setup) and the node's own
-    # list. An L4 forwarder on the node (docker-proxy, DNAT) comes from them too and passes the
-    # header from the client as is
-    [ -f "$NODE_PROXIES" ] && awk '{ c = $1; if (c != "" && c !~ /^#/) print c "\t\001proxy" }' "$NODE_PROXIES"
+    # Whose X-Forwarded-For is believed besides the containers of this node: what nginx itself
+    # trusts (set_real_ip_from of its server blocks, collected by webserver-setup) and the node's
+    # own list, where !<address> is never believed. An L4 forwarder (docker-proxy, DNAT, a TCP
+    # balancer) passes the header from the client as is
+    [ -f "$NODE_PROXIES" ] && awk '{ c = $1; if (c == "" || c ~ /^#/) next
+        if (c ~ /^!/) print substr(c, 2) "\t\001noproxy"; else print c "\t\001proxy" }' "$NODE_PROXIES"
+    # subnets of the container bridges of this node: a bridge only (a br0 over the LAN is not one
+    # of them, and pods of other nodes come through flannel.1 or tunl0), scope link addresses aside
+    for n in "$SYS_NET"/*; do
+      [ -d "$n/bridge" ] || continue
+      case "${n##*/}" in
+        docker0|br-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        cni0|cbr0|kube-bridge|podman[0-9]*|cni-podman[0-9]*) ;;
+        *) continue ;;
+      esac
+      ip -o addr show dev "${n##*/}" 2>/dev/null | awk '$3 ~ /^inet6?$/ && !/ scope link / { print $4 "\t\001box" }'
+    done
     [ -f "$REALIP" ] && grep -o '{"server":"nginx"[^}]*}' "$REALIP" | grep -o '"from":\[[^]]*\]' \
       | sed 's/^"from":\[//; s/\]$//' | tr ',' '\n' | tr -d '"' | awk '$1 != "" { print $1 "\t\001proxy" }'
   } > "$D/allow.cur"
@@ -279,8 +304,9 @@ collect() {
 #   A ip                    - asked for an ACME challenge
 #   S ip n                  - lines of an address that is banned right now
 #   C log ip n / N log n    - requests per address and per log (a proxy in front gives a big share)
-#   K pub cf priv xu xs     - whom the logs show: clients themselves, Cloudflare edges, private;
-#                             lines with an X-Forwarded-For not believed and the last such source
+#   K pub cf priv xu xs xb xbs - whom the logs show: clients themselves, Cloudflare edges, private;
+#                             lines with an X-Forwarded-For not believed and the last such source,
+#                             lines with one believed from a container of this node and its source
 PARSE='
 function trap(p) {
   if (p ~ /\/\.well-known\//) return 0
@@ -316,7 +342,8 @@ substr($0, 1, 1) == "\001" { split($0, t, "\t"); lg = t[2]; where = t[3]; xff = 
   c = cls(ip)
   if (c == "priv" && xff && match(l, /"[0-9A-Fa-f.:, ]+"$/)) {
     # nginx behind a proxy: the last X-Forwarded-For hop is the one the proxy saw
-    if (proxy(ip)) { x = substr(l, RSTART + 1, RLENGTH - 2); n = split(x, xs, ","); y = xs[n]; gsub(/ /, "", y); y = addr(y)
+    if (pv = proxy(ip)) { if (pv == 1) { XB++; XBS = ip }
+      x = substr(l, RSTART + 1, RLENGTH - 2); n = split(x, xs, ","); y = xs[n]; gsub(/ /, "", y); y = addr(y)
       if (y != "") { ip = y; c = cls(ip) } }
     else { XU++; XS = ip } }
   K[c]++
@@ -340,7 +367,7 @@ END {
   for (x in SEEN) print "S\t" x "\t" SEEN[x]
   for (x in CNT) if (CNT[x] >= 3) { split(x, kk, SUBSEP); print "C\t" kk[1] "\t" kk[2] "\t" CNT[x] }
   for (x in TOT) print "N\t" x "\t" TOT[x]
-  print "K\t" (K["pub"] + 0) "\t" (K["cf"] + 0) "\t" (K["priv"] + 0) "\t" (XU + 0) "\t" XS
+  print "K\t" (K["pub"] + 0) "\t" (K["cf"] + 0) "\t" (K["priv"] + 0) "\t" (XU + 0) "\t" XS "\t" (XB + 0) "\t" XBS
 }'
 
 # Hits within the window -> bans. Files: bans.tsv (ip since until n hits paths more where w seen
@@ -417,10 +444,10 @@ BEGIN { FS = "\t"
     sf = sf (sf == "" ? "" : ",") "{\"ip\":\"" jl(t[2]) "\",\"label\":\"" jl(t[3]) "\",\"ts\":" t[1] "}" }
   close(selff)
   while ((getline l < clsf) > 0) { split(l, t, "\t"); if (t[1] <= now - 3600) continue; cp += t[2]; cc += t[3]; cv += t[4]
-    cx += t[5]; if (t[6] != "") xs = t[6] }
+    cx += t[5]; if (t[6] != "") xs = t[6]; cb += t[7]; if (t[8] != "") xb = t[8] }
   close(clsf)
   printf "{\"v\":1,\"ts\":%s,\"mode\":\"%s\",\"auto\":\"%s\",\"nft\":%s,\"can\":%s,\"err\":\"%s\",\"err_since\":%s,\"logs\":%s,", now, mode, jl(auto), nft, can, jl(err), es, logs
-  printf "\"cls\":{\"pub\":%.0f,\"cf\":%.0f,\"priv\":%.0f,\"xff\":%.0f,\"xff_from\":\"%s\"},\"active\":%.0f,\"hour\":%.0f,\"day\":%.0f,\"drops\":%s,\"allow_sha\":\"%s\",", cp, cc, cv, cx, jl(xs), nb, hour, day, drops, sha
+  printf "\"cls\":{\"pub\":%.0f,\"cf\":%.0f,\"priv\":%.0f,\"xff\":%.0f,\"xff_from\":\"%s\",\"xff_box\":%.0f,\"xff_box_from\":\"%s\"},\"active\":%.0f,\"hour\":%.0f,\"day\":%.0f,\"drops\":%s,\"allow_sha\":\"%s\",", cp, cc, cv, cx, jl(xs), cb, jl(xb), nb, hour, day, drops, sha
   printf "\"bans\":[%s],\"own\":[%s],\"proxy\":[%s],\"self\":[%s]}\n", b, o, pr, sf
 }'
 
@@ -464,7 +491,7 @@ run() {
     mv -f "$D/proxy.tmp" "$D/proxy.tsv"; rm -f "$D/proxy.new"
     awk -F'\t' -v now="$now" '$1 == "A" { print $2 "\t" (now + 86400) }' "$facts" >> "$D/acme.tsv"
     awk -F'\t' -v now="$now" '$2 > now && !s[$1]++' "$D/acme.tsv" > "$D/acme.tmp" && mv -f "$D/acme.tmp" "$D/acme.tsv"
-    awk -F'\t' -v now="$now" '$1 == "K" { print now "\t" $2 "\t" $3 "\t" $4 "\t" ($5 + 0) "\t" $6 }' "$facts" >> "$D/cls.tsv"
+    awk -F'\t' -v now="$now" '$1 == "K" { print now "\t" $2 "\t" $3 "\t" $4 "\t" ($5 + 0) "\t" $6 "\t" ($7 + 0) "\t" $8 }' "$facts" >> "$D/cls.tsv"
     prune "$D/cls.tsv" 3600; prune "$D/own.tsv" 86400; prune "$D/self.tsv" 86400
     awk -F'\t' -v now="$now" '$2 > now' "$D/immune.tsv" > "$D/immune.tmp" && mv -f "$D/immune.tmp" "$D/immune.tsv"
     grep -E '^(T|S)' "$facts" | awk -v now="$now" -v window="$WINDOW" -v traps="$TRAPS" -v watch=$([ "$can" = true ] && echo 0 || echo 1) \

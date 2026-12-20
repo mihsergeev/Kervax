@@ -60,7 +60,7 @@ class Settings(BaseSettings):
 
     db_url: str = "sqlite+aiosqlite:///./data/kervax.db"
     # Пароль к db_url отдельно (KERVAX_DB_PASSWORD_FILE в compose.yml): URL лежит в окружении
-    # контейнера, и пароль в нем виден в docker inspect. Задан - заменяет пароль из URL
+    # контейнера, и пароль в нем виден в docker inspect. Подставляется, только если в URL пароля нет
     db_password: str = ""
     data_dir: str = "./data"
     # Проверка IP источника agent API: включать после настройки доверенных прокси.
@@ -183,7 +183,9 @@ class Settings(BaseSettings):
     def _db_password_into_url(self) -> "Settings":
         if self.db_password:
             url = make_url(self.db_url)
-            if url.get_backend_name() != "sqlite":
+            # пароль в самом URL важнее: compose всегда передает KERVAX_DB_PASSWORD_FILE, а свой
+            # оверлей с URL внешнего PostgreSQL несет в URL свой пароль
+            if url.get_backend_name() != "sqlite" and not url.password:
                 self.db_url = url.set(password=self.db_password).render_as_string(hide_password=False)
         return self
 

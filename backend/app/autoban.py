@@ -129,7 +129,7 @@ def _web_kinds(rep: dict) -> set[str]:
 
 def notes(srv: Server, b: dict | None) -> list[dict]:
     """Честно: где бан на ноде не поможет. {k, level, text}; level 2 - бан не работает совсем,
-    1 - работает не для всех сайтов."""
+    1 - работает не для всех сайтов, 0 - справка (кому автобан верит адрес клиента)."""
     rep = srv.last_report or {}
     out: list[dict] = []
     cf = ((srv.exposure or {}) if isinstance(srv.exposure, dict) else {}).get("cf") or {}
@@ -152,19 +152,30 @@ def notes(srv: Server, b: dict | None) -> list[dict]:
                     "text": (f"край {', '.join(edge)} без access-лога: адресов клиентов не видно, банить не по чему"
                              if edge else "access-логов веб-сервера не найдено: банить не по чему")})
     elif xff := int(_num(cls.get("xff"))):
-        # autoban 0.4+: X-Forwarded-For пришел с адреса самой ноды (docker-proxy, DNAT, прокси на
-        # localhost) - такой заголовок клиент пишет сам, ему не верят, и прокси надо назвать явно
+        # autoban 0.4+: X-Forwarded-For с внутреннего адреса, который не контейнер этой ноды
+        # (docker-proxy, DNAT, TCP-балансировщик, sslh) - заголовок пишет клиент, ему не верят,
+        # и прокси надо назвать явно
         src = str(cls.get("xff_from") or "")[:64]
         out.append({"k": "xff", "level": 1 if pub else 2,
-                    "text": (f"{'часть запросов' if pub else 'все запросы'} приходит с адреса самой ноды"
-                             f"{' ' + src if src else ''} с X-Forwarded-For ({xff} за час): так их передает "
-                             "docker-proxy или проброс порта, и заголовок клиент пишет сам, автобан ему не верит. "
-                             "Если это ваш прокси, впишите его адрес в /etc/kervax/autoban-proxies на ноде "
-                             "или в set_real_ip_from nginx")})
+                    "text": (f"{'часть запросов' if pub else 'все запросы'} приходит с внутреннего адреса"
+                             f"{' ' + src if src else ''} с X-Forwarded-For ({xff} за час), и это не контейнер "
+                             "на этой ноде: так передают docker-proxy, проброс порта или TCP-балансировщик, "
+                             "заголовок в них пишет клиент, автобан ему не верит. Если это ваш прокси, который "
+                             "сам дописывает адрес клиента, впишите его адрес в /etc/kervax/autoban-proxies на "
+                             "ноде или в set_real_ip_from nginx")})
     elif not pub and priv:
         out.append({"k": "priv", "level": 2,
                     "text": (f"в логах только внутренние адреса: перед nginx стоит {', '.join(edge) or 'прокси'} "
                              "без X-Forwarded-For или без своего access-лога, клиентов не видно")})
+    if box := int(_num(cls.get("xff_box"))):
+        # autoban 0.4+: X-Forwarded-For принят от контейнера этой ноды. Прокси с TLS-passthrough
+        # по адресу не отличить от Caddy/Traefik - говорим, кому верим и как это отменить
+        src = str(cls.get("xff_box_from") or "")[:64] or "контейнера"
+        out.append({"k": "xffbox", "level": 0,
+                    "text": (f"адрес клиента берется из X-Forwarded-For от контейнера {src} на этой ноде "
+                             f"({box} за час). Если этот контейнер пробрасывает TCP без расшифровки (TCP-роутер "
+                             "Traefik, haproxy mode tcp, sslh), заголовок пишет клиент: впишите "
+                             f"!{src if src != 'контейнера' else '<адрес>'} в /etc/kervax/autoban-proxies на ноде")})
     if b.get("nft") is False:
         out.append({"k": "nft", "level": 2, "text": "на ноде нет nftables: банить нечем, работает только наблюдение"})
     return out

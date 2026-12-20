@@ -4116,7 +4116,12 @@ const EN: Record<string, string> = {
   'Подключить существующий репозиторий может только администратор без ограничений по группам': 'Only an administrator without group restrictions can attach an existing repository',
   'подключить существующий репозиторий может только администратор без ограничений по группам': 'only an administrator without group restrictions can attach an existing repository',
   'этот репозиторий закреплен за другим сервером панели': 'this repository is pinned to another panel server',
-  'на бэкап-сервере нужны агент 2.69+ и backupserver-setup 0.43+': 'the backup server needs agent 2.69+ and backupserver-setup 0.43+',
+  'чтобы создать новый репозиторий, обновите на сервере бэкапов агент до 2.69+ и backupserver-setup до 0.43+':
+    'to create a new repository, update the agent on the backup server to 2.69+ and backupserver-setup to 0.43+',
+  'Репозиторий: {repo} - закреплен за этим сервером, но на сервере бэкапов его нет: будет создан заново, без прежней истории':
+    'Repository: {repo} - pinned to this server, but the backup server does not have it: it will be created anew, without the previous history',
+  'Репозиторий: {repo} - будет создан (имя по hostname закреплено за другим сервером панели)':
+    'Repository: {repo} - will be created (the name from the hostname is pinned to another panel server)',
   'настройка не прошла: {n}': 'setup failed: {n}',
   'бэкап не свежий: последний {ago}': 'backup is not fresh: last one {ago}',
   'бэкапа еще не было': 'no backup yet',

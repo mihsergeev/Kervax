@@ -310,6 +310,19 @@ if [ -z "${SRC_SHA256:-}" ] || [ "$src_sha" != "$SRC_SHA256" ]; then
     finish failed 1
 fi
 tar tf "$RD/src.tar" > /dev/null 2>&1 || finish failed 1
+# compose.yml passes the panel's secrets as files made from .env (secrets: environment), and compose
+# refuses to start a service whose secret variable is missing from it, even an empty one is enough.
+# Without these three the panel cannot run anyway: said here, before anything changes.
+env_has() { grep -Eq "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$DIR/.env"; }
+for k in KERVAX_JWT_SECRET KERVAX_ADMIN_PASSWORD KERVAX_DB_PASSWORD; do
+    env_has "$k" || { note "$DIR/.env has no $k line, compose cannot start the panel - nothing was changed"; finish failed 1; }
+done
+# KERVAX_BACKUP_KEY may be empty, but installs older than 1.8.27 have no line of it at all. Appended
+# in place: the rest of .env, its owner, mode and inode stay as they are.
+if ! env_has KERVAX_BACKUP_KEY; then
+    { [ -z "$(tail -c 1 "$DIR/.env")" ] || echo; echo 'KERVAX_BACKUP_KEY='; } >> "$DIR/.env" || finish failed 1
+    note "an empty KERVAX_BACKUP_KEY= added to .env (compose needs the line)"
+fi
 migration > "$RD/mig-before" || { note "cannot read the migration - nothing was changed"; finish snapshot-failed 1; }
 note "migration: $(cat "$RD/mig-before")"
 : > "$RD/images" || finish snapshot-failed 1

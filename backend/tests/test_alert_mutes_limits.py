@@ -3,7 +3,7 @@
 replace_same_group держали event loop секунды. Но уже лежащие ключи любой длины (крон с длинной
 командой) и любого числа сохраняются формой сервера и снимаются как есть."""
 from app.models import Server
-from app.mute_limits import MUTE_KEY_MAX, MUTES_CHARS, MUTES_MAX
+from app.mute_limits import MUTE_KEY_MAX, MUTES_CHARS, MUTES_LIST_MAX, MUTES_MAX
 from tests.test_api_access import _server
 
 
@@ -114,3 +114,24 @@ async def test_repeats_and_volume_do_not_bloat_the_list(client, auth_headers):
     assert r.status_code in (200, 201) and r.json()["alert_mutes"] == ["a", "b"]
     r = await client.patch(f"/api/checks/{r.json()['id']}", json={"alert_mutes": ["a"] * 3000}, headers=auth_headers)
     assert r.status_code == 200 and r.json()["alert_mutes"] == ["a"]
+
+
+async def test_full_lists_and_remove_have_an_item_cap(client, auth_headers):
+    """Полный список и remove без потолка разбирались бы целиком: в тело 4 МБ влезает миллион
+    коротких ключей. Сверх MUTES_LIST_MAX - 422 еще в схеме, а длинный лежащий ключ снимается."""
+    sid, _ = await _server(client, auth_headers, "node-a")
+    many = ["a"] * (MUTES_LIST_MAX + 1)
+    r = await client.post(f"/api/servers/{sid}/alert-mutes", json={"remove": many}, headers=auth_headers)
+    assert r.status_code == 422
+    r = await client.patch(f"/api/servers/{sid}", json={"alert_mutes": many}, headers=auth_headers)
+    assert r.status_code == 422
+    r = await client.post("/api/checks", json={"name": "c", "type": "http", "target": "https://example.com/"},
+                          headers=auth_headers)
+    r = await client.patch(f"/api/checks/{r.json()['id']}", json={"alert_mutes": many}, headers=auth_headers)
+    assert r.status_code == 422
+    huge = "cron:root|" + "z" * (4 * MUTE_KEY_MAX)
+    await _put(client, sid, [huge, "disk"])
+    r = await client.post(f"/api/servers/{sid}/alert-mutes", json={"remove": [huge, *["b"] * 100]},
+                          headers=auth_headers)
+    assert r.status_code == 200, r.text
+    assert await _mutes(client, sid) == ["disk"]

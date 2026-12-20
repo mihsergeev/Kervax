@@ -6,7 +6,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializ
 
 from app import report_data
 from app.deps import ALL_SECTIONS
-from app.mute_limits import MUTE_KEY_MAX, MUTES_CHARS, MUTES_MAX
+from app.mute_limits import MUTE_KEY_MAX, MUTES_CHARS, MUTES_LIST_MAX, MUTES_MAX
 from app.secret_masks import mask_probe_urls
 from app.security import MIN_PASSWORD_LEN
 
@@ -466,7 +466,7 @@ class CheckUpdate(BaseModel):
     domain_warn_days: list[int] | None = None
     check_locations: bool | None = None
     location_ids: list[int] | None = None
-    alert_mutes: list[str] | None = None  # потолок у добавленных - в обработчике (mute_limits)
+    alert_mutes: list[str] | None = Field(None, max_length=MUTES_LIST_MAX)  # потолок у добавленных - в обработчике (mute_limits)
 
     extra_paths: list[str] | None = None
 
@@ -568,7 +568,7 @@ class AlertMutesIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     add: list[Annotated[str, Field(min_length=1, max_length=MUTE_KEY_MAX)]] = Field(default_factory=list, max_length=MUTES_MAX)
-    remove: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)  # снять можно любой
+    remove: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list, max_length=MUTES_LIST_MAX)  # снять можно любой
     replace_same_group: bool = False
 
 
@@ -1564,7 +1564,7 @@ class ServerUpdate(BaseModel):
     # переопределения по очередям: {"<источник>|<vhost>/<имя>": порог}, 0 = не алертить
     queue_alert_over: dict | None = None
     disk_temp_alert_c: int | None = Field(default=None, ge=0, le=120)
-    alert_mutes: list[str] | None = None  # типы, заглушённые для этого сервера (потолок: mute_limits)
+    alert_mutes: list[str] | None = Field(None, max_length=MUTES_LIST_MAX)  # заглушённые типы сервера (потолок: mute_limits)
     backup_not_required: bool | None = None  # «бэкап на сервере не требуется» (снять алерт)
     db_dumps_ok: bool | None = None  # «дампы СУБД настроены отдельно»
     backup_deadline_hour: int | None = Field(default=None, ge=0, le=23)  # окно бэкапа: до часа
@@ -2783,6 +2783,7 @@ class BackupRepoPlanOut(BaseModel):
     existing: str | None = None  # имя занято репозиторием на сервере бэкапов: его можно подключить
     existing_current: bool = False  # агент сообщает, что бэкап ноды идет как раз туда
     taken: bool = False          # имя закреплено за другим сервером панели
+    missing: bool = False        # закрепленного репозитория на сервере бэкапов нет: создастся заново
     can_adopt: bool = False      # подключить существующий может только администратор без групп
 
 

@@ -4041,6 +4041,7 @@ export type BackupRepoPlan = {
   existing: string | null
   existing_current: boolean
   taken: boolean
+  missing: boolean // закрепленного репозитория на сервере бэкапов нет: создастся заново
   can_adopt: boolean
 }
 export function backupRepoPlan(serverId: number, backupServerId: number): Promise<BackupRepoPlan> {

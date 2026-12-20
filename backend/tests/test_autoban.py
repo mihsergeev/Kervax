@@ -64,7 +64,7 @@ def test_helper_header():
     # ловушки без security.txt и graphql
     parse = SRC[SRC.index("PARSE='"):SRC.index("# Hits within the window")]
     assert "\\/\\.well-known\\/" in parse and "graphql" not in parse
-    assert 'c == "priv" && xff && match(l, /"[0-9A-Fa-f.:, ]+"$/)' in parse and "if (proxy(ip)) {" in parse
+    assert 'c == "priv" && xff && match(l, /"[0-9A-Fa-f.:, ]+"$/)' in parse and "if (pv = proxy(ip)) {" in parse
     assert 'xff=${rest%%"$TAB"*}; [ "$xff" = 1 ] || xff=0' in SRC
     assert "printf '\\001L\\t%s\\t%s\\t%s\\n'" in SRC
 
@@ -100,10 +100,14 @@ function addr(ip) { return ip }
     assert "172.64.0.0/13" in SRC and "100.64.0.0/10" in SRC and "2606:4700::/32" in SRC
 
 
-# ip -o addr show of the node: loopback, the docker bridge and a public address
+# ip -o addr show of the node: loopback, a public address, the docker bridge, a docker network and
+# br0, a bridge over the LAN (VMs), which is no container network
 IP_ADDRS = ("1: lo    inet 127.0.0.1/8 scope host lo\n"
             "2: eth0    inet 203.0.113.20/24 brd 203.0.113.255 scope global eth0\n"
-            "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n")
+            "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n"
+            "3: docker0    inet6 fe80::42:1/64 scope link \n"
+            "4: br-0123456789ab    inet 172.18.0.1/16 brd 172.18.255.255 scope global br-0123456789ab\n"
+            "5: br0    inet 10.0.0.2/8 brd 10.255.255.255 scope global br0\n")
 
 
 def _helper_run(tmp_path, proxies: str = "", realip: str = "", src: str = "172.17.0.1") -> dict:
@@ -116,9 +120,16 @@ def _helper_run(tmp_path, proxies: str = "", realip: str = "", src: str = "172.1
     helper = tmp_path / "kervax-autoban"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "ip").write_text(f"#!/bin/sh\n[ \"$*\" = \"-o addr show\" ] && printf '%s' '{IP_ADDRS}'\nexit 0\n",
-                                encoding="utf-8", newline="\n")
+    (bin_dir / "ip").write_text(f"#!/bin/sh\n[ \"$*\" = \"-o addr show\" ] && printf '%s' '{IP_ADDRS}'\n"
+                                f"[ \"$1 $2 $3\" = \"-o addr show\" ] && [ \"$4\" = dev ] && printf '%s' '{IP_ADDRS}' | grep \" $5 \"\n"
+                                "exit 0\n", encoding="utf-8", newline="\n")
     (bin_dir / "ip").chmod(0o755)
+    # /sys/class/net: which interfaces are bridges
+    net = tmp_path / "net"
+    for name in ("lo", "eth0", "docker0", "br-0123456789ab", "br0"):
+        (net / name).mkdir(parents=True)
+        if name.startswith(("docker", "br")):
+            (net / name / "bridge").mkdir()
     helper.write_text(re.search(r"<<'HELPER_EOF'\n(.*?\n)HELPER_EOF\n", SRC, re.S).group(1), encoding="utf-8", newline="\n")
     log, d = tmp_path / "access.log", tmp_path / "state"
     log.write_text("", encoding="utf-8")
@@ -132,7 +143,7 @@ def _helper_run(tmp_path, proxies: str = "", realip: str = "", src: str = "172.1
            "KERVAX_AUTOBAN_MAP": (tmp_path / "web-logs.tsv").as_posix(),
            "KERVAX_AUTOBAN_CONF": (tmp_path / "autoban.conf").as_posix(),
            "KERVAX_AUTOBAN_ALLOW": (tmp_path / "autoban-allow").as_posix(),
-           "KERVAX_AUTOBAN_PROXIES": (tmp_path / "autoban-proxies").as_posix(),
+           "KERVAX_AUTOBAN_PROXIES": (tmp_path / "autoban-proxies").as_posix(), "KERVAX_AUTOBAN_SYSNET": net.as_posix(),
            "KERVAX_AUTOBAN_REALIP": (tmp_path / "web-realip.json").as_posix(),
            "KERVAX_AUTOBAN_REQ": (tmp_path / "req").as_posix(), "KERVAX_AUTOBAN_RES": (tmp_path / "res").as_posix(),
            "KERVAX_AUTOBAN_LOCK": (tmp_path / "lock").as_posix(), "KERVAX_AUTOBAN_NFT": "kervax-no-nft"}
@@ -153,8 +164,9 @@ def test_xff_is_believed_only_from_trusted_proxies(tmp_path):
     """0.3: any private source had its last X-Forwarded-For field believed. Behind an L4 forwarder
     on the node (docker-proxy, DNAT) the request comes from an address of the node with the header
     the client wrote, and a scanner got any address it named banned (the admin's, the panel's). From
-    the node's own addresses it is believed now only from set_real_ip_from of nginx and
-    /etc/kervax/autoban-proxies; from a proxy in its own container as before."""
+    the node's own addresses, and from private addresses elsewhere (a cloud balancer in TCP mode,
+    sslh on another host), it is believed now only from set_real_ip_from of nginx and
+    /etc/kervax/autoban-proxies; from a proxy in a container of this node as before."""
     def bans(rep):
         return [b["ip"] for b in rep["bans"]]
 
@@ -165,6 +177,20 @@ def test_xff_is_believed_only_from_trusted_proxies(tmp_path):
     # client is the last hop it added
     rep = _helper_run(tmp_path / "container", src="172.18.0.5")
     assert bans(rep) == ["198.51.100.7"] and rep["cls"]["xff"] == 0 and rep["cls"]["xff_from"] == ""
+    assert rep["cls"]["xff_box"] == 3 and rep["cls"]["xff_box_from"] == "172.18.0.5"
+    allow = (tmp_path / "container" / "state" / "allow.cur").read_text(encoding="utf-8")
+    assert "172.17.0.1/16\t\x01box" in allow and "172.18.0.1/16\t\x01box" in allow
+    assert "10.0.0.2/8\t\x01box" not in allow and "fe80" not in allow.split("\x01self")[-1]
+    # a container passing TCP through (a TCP router of Traefik, sslh) is named in the list
+    rep = _helper_run(tmp_path / "passthrough", src="172.18.0.5", proxies="!172.18.0.5\n")
+    assert bans(rep) == [] and rep["cls"]["xff"] == 3 and rep["cls"]["xff_box"] == 0
+    # a private address that is no container here: a cloud balancer in TCP mode, a host of the LAN
+    # behind br0, a container of another host - the header is the client's
+    for name, src in (("lb", "10.0.0.5"), ("other", "172.19.0.5")):
+        rep = _helper_run(tmp_path / name, src=src)
+        assert bans(rep) == [] and rep["cls"]["xff"] == 3 and rep["cls"]["xff_from"] == src, name
+    rep = _helper_run(tmp_path / "lb-trusted", src="10.0.0.5", proxies="10.0.0.5\n")
+    assert bans(rep) == ["198.51.100.7"] and rep["cls"]["xff_box"] == 0
     # loopback is the node too: sslh or haproxy in tcp mode pass the client's header as is
     assert bans(_helper_run(tmp_path / "lo", src="127.0.0.1")) == []
     assert bans(_helper_run(tmp_path / "lo-trusted", src="127.0.0.1", proxies="127.0.0.1\n")) == ["198.51.100.7"]
@@ -227,6 +253,12 @@ def test_notes_say_where_ban_does_not_work():
     assert not _NOT_KEYBOARD.search(n[0]["text"])
     part = _block(cls={"pub": 500, "cf": 0, "priv": 30, "xff": 30, "xff_from": "127.0.0.1"})
     assert [(x["k"], x["level"]) for x in autoban.notes(_srv(part), part)] == [("xff", 1)]
+    # whom it trusts as a container of the node: said, with the way to take it back
+    box = _block(cls={"pub": 500, "cf": 0, "priv": 0, "xff_box": 500, "xff_box_from": "172.18.0.5"})
+    n = autoban.notes(_srv(box), box)
+    assert [(x["k"], x["level"]) for x in n] == [("xffbox", 0)]
+    assert "!172.18.0.5" in n[0]["text"] and "/etc/kervax/autoban-proxies" in n[0]["text"]
+    assert not _NOT_KEYBOARD.search(n[0]["text"])
     nonft = _block(nft=False)
     assert "nft" in [x["k"] for x in autoban.notes(_srv(nonft), nonft)]
     assert autoban.notes(_srv(_block()), _block()) == []

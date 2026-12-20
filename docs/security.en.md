@@ -96,6 +96,18 @@ container environment values or commands to the panel. It does not change or
 restart containers. Unknown command rules, changed program files and unavailable
 image ancestry keep the warning active.
 
+The `autoban-setup` helper bans web scanners by the client address in nginx's access
+log. When the request reaches nginx from a private address, the client is the last
+`X-Forwarded-For` hop, and that hop is believed only from a proxy that writes it itself:
+an address nginx trusts (`set_real_ip_from`), an address in `/etc/kervax/autoban-proxies`
+on the node, or a container of this node (an address in the subnet of a docker, podman or
+CNI bridge here, not the bridge's own address). From anything else, such as docker-proxy,
+a forwarded port, a cloud balancer in TCP mode or sslh, the header is the client's own and is
+ignored, so a scanner cannot get the admin's or the panel's address banned; the panel says
+when this happens. A container that passes TCP through without reading it (a TCP router of
+Traefik, haproxy in `mode tcp`, sslh) looks like any other container proxy: list it as
+`!<address>` in `/etc/kervax/autoban-proxies`, and the panel shows which container it trusts.
+
 ## 3. What the panel can even tell the agent
 
 The panel's reply to the agent is a struct with exactly two fields:

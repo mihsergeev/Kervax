@@ -149,7 +149,8 @@ def deployment(tmp_path):
                               "EPOCH='fixture'\nVERSION='1.8.81'\nPREV_VERSION='1.8.80'\nREV='fixture'\n")
     old = {'app.txt': 'old application', 'removed.txt': 'old removed source',
            'orphan.txt': 'old orphan source', 'compose.yml': 'old compose'}
-    protected = {'.env': 'KERVAX_DB_PASSWORD=fixture-only-placeholder\n',
+    protected = {'.env': 'KERVAX_JWT_SECRET=fixture-jwt\nKERVAX_ADMIN_PASSWORD=fixture-admin\n'
+                         'KERVAX_DB_PASSWORD=fixture-only-placeholder\nKERVAX_BACKUP_KEY=\n',
                  'data/settings.json': 'saved settings', 'agent-signing/local.key': 'fixture marker',
                  'agent-dist/manifest.json': 'old signed manifest', 'agent-dist/manifest.sig': 'old signature'}
     for name, value in {**old, **protected}.items():
@@ -242,6 +243,33 @@ def test_too_old_compose_fails_like_a_build_and_restores_files(deployment):
     assert result.returncode != 0 and status == 'build-failed'
     assert 'docker compose 2.20.2 is older than 2.23.1' in result.stdout
     assert not any(a[0] == 'compose' and ('build' in a or 'up' in a) for a in calls)
+    assert_old_sources(deployment)
+
+
+def test_missing_backup_key_line_is_added_in_place(deployment):
+    # установки до 1.8.27: строки KERVAX_BACKUP_KEY нет, а compose без нее не стартует (secrets:
+    # environment). Дописывается пустая, остальное в .env (и его inode) как было
+    panel, *_ = deployment
+    env = panel / '.env'
+    env.write_text('KERVAX_JWT_SECRET=fixture-jwt\nKERVAX_ADMIN_PASSWORD=fixture-admin\n'
+                   'KERVAX_DB_PASSWORD=fixture-only-placeholder')            # без перевода строки в конце
+    inode = env.stat().st_ino
+    result, status, _ = execute(deployment)
+    assert status == 'ok', result.stdout
+    assert env.read_text() == ('KERVAX_JWT_SECRET=fixture-jwt\nKERVAX_ADMIN_PASSWORD=fixture-admin\n'
+                               'KERVAX_DB_PASSWORD=fixture-only-placeholder\nKERVAX_BACKUP_KEY=\n')
+    assert env.stat().st_ino == inode
+
+
+@pytest.mark.parametrize('key', ['KERVAX_JWT_SECRET', 'KERVAX_ADMIN_PASSWORD', 'KERVAX_DB_PASSWORD'])
+def test_missing_secret_line_stops_before_anything_changes(deployment, key):
+    panel, _, _, _, _, protected = deployment
+    protected['.env'] = ''.join(x + '\n' for x in protected['.env'].splitlines() if not x.startswith(key + '='))
+    (panel / '.env').write_text(protected['.env'])
+    result, status, calls = execute(deployment)
+    assert result.returncode != 0 and status == 'failed'
+    assert f'has no {key} line' in result.stdout and 'nothing was changed' in result.stdout
+    assert not any(a[0] in ('tag', 'compose') for a in calls)
     assert_old_sources(deployment)
 
 

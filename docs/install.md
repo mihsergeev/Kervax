@@ -213,8 +213,10 @@ install command and the deep links in alerts are built from it.
 secrets: files in `/run/secrets`, not environment variables. The environment of a
 container is visible to anyone who can run `docker inspect`, the Kervax agent on
 the panel host included. Compose reads the values from `.env` itself, nothing else
-is stored on disk. After you change one of them in `.env`, recreate the containers,
-a plain `up -d` keeps the old file:
+is stored on disk. Each of the four lines must be in `.env` (`KERVAX_BACKUP_KEY=` may
+stay empty): Compose refuses to start the panel when one is missing, and quickstart and
+`ops/deploy.sh` add an empty `KERVAX_BACKUP_KEY=` to an older `.env` themselves. After you
+change one of them in `.env`, recreate the containers, a plain `up -d` keeps the old file:
 
 ```bash
 sudo docker compose up -d --force-recreate backend    # in scale mode: backend scheduler
@@ -225,7 +227,8 @@ Running the backend image without Compose (Kubernetes, your own runner): every
 `KERVAX_JWT_SECRET_FILE=/run/secrets/jwt`. The file wins over the variable of the
 same name (the log warns when both are set). A missing file counts as not set.
 `KERVAX_DB_PASSWORD` (or `KERVAX_DB_PASSWORD_FILE`) becomes the password of
-`KERVAX_DB_URL`, so the URL itself carries none. The plain variables still work.
+`KERVAX_DB_URL` when the URL has none of its own, so the URL itself need not carry it.
+The plain variables still work.
 
 The sixth line is who may open the panel:
 

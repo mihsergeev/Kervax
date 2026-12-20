@@ -43,6 +43,7 @@
 set -eu
 
 DOMAIN=""
+DOMAIN_FROM_ENV=0
 ALLOW_IPS=""
 BUILD=0
 NO_BUILD=0
@@ -155,7 +156,19 @@ if [ -f "$DIR/.env" ]; then
             echo "  (--no-build switches it to the released images from GHCR)"
         fi
     fi
-    [ -n "$DOMAIN" ] || DOMAIN=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | cut -d= -f2-)
+    # The domain the first run wrote. A value edited by hand is cleaned of quotes and of the CR of a
+    # Windows editor; anything else odd in it only gets a warning below: it goes into no sed, awk or
+    # command text here, and caddy takes it from .env as before
+    if [ -z "$DOMAIN" ]; then
+        DOMAIN=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/^[\"']//; s/[\"']\$//")
+        [ -z "$DOMAIN" ] || DOMAIN_FROM_ENV=1
+    fi
+    # compose passes the panel's secrets as files made from .env (secrets: environment) and refuses
+    # to start the panel when a line of them is missing: said now, before any file is replaced
+    for k in KERVAX_JWT_SECRET KERVAX_ADMIN_PASSWORD KERVAX_DB_PASSWORD; do
+        grep -Eq "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*=" "$DIR/.env" ||
+            die "$DIR/.env has no $k line, the panel cannot start without it. Put it back (docs/install.md, Secrets) and run this again"
+    done
 fi
 if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then
     # The panel is addressed by its LAN IP itself: no DNS name means nothing to put into
@@ -181,7 +194,11 @@ else
         echo "  this name to the panel: local DNS or /etc/hosts, see docs/install.md)"
     fi
 fi
-valid_host "$DOMAIN" || die "the domain must be a host name or an IPv4 address (letters, digits, - and .)"
+if ! valid_host "$DOMAIN"; then
+    [ "$DOMAIN_FROM_ENV" = 1 ] || die "the domain must be a host name or an IPv4 address (letters, digits, - and .)"
+    say "WARNING: KERVAX_DOMAIN in $DIR/.env is not a plain host name or IPv4 address: $DOMAIN"
+    echo "  The upgrade goes on with it, caddy takes it from .env as before. If the panel does not open, fix it there."
+fi
 
 # ── 4. Caddy ─────────────────────────────────────────────────────────────────
 # --ipv6 here is not cosmetic. In an IPv4-only network docker forwards IPv6
@@ -465,6 +482,12 @@ if [ -f .env ]; then
     UPGRADE=1
     OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
     printf '%s\n' "$OLD_VER" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || OLD_VER=""
+    # compose needs a KERVAX_BACKUP_KEY line (secrets: environment), an empty one will do, and installs
+    # older than 1.8.27 have none. Appended in place: the rest of .env, its mode and inode stay
+    if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?KERVAX_BACKUP_KEY[[:space:]]*=' .env; then
+        { [ -z "$(tail -c 1 .env)" ] || echo; echo 'KERVAX_BACKUP_KEY='; } >> .env
+        echo "  an empty KERVAX_BACKUP_KEY= added to it (compose needs the line)"
+    fi
 else
     say "Writing .env with random secrets"
     # 0600 from the start: with the default umask the copy was readable by everyone until
@@ -787,7 +810,7 @@ if [ "$LOCAL_CA" = "1" ]; then
             && mv -fT "$ca_tmp" "$CA_FILE"
         CURL_CA="--cacert $CA_FILE"
         # a name is checked against this server itself: it may well have no DNS record
-        case "$DOMAIN" in *[!0-9.]*) CURL_CA="$CURL_CA --resolve $DOMAIN:443:127.0.0.1" ;; esac
+        case "$DOMAIN" in *[!0-9.]*) ! valid_host "$DOMAIN" || CURL_CA="$CURL_CA --resolve $DOMAIN:443:127.0.0.1" ;; esac
         echo "  $CA_FILE"
     else
         echo "  caddy has not created it yet: docker logs ${CADDY_CT:-<caddy container>} --tail=50"

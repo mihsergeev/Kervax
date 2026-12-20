@@ -43,6 +43,7 @@
 set -eu
 
 DOMAIN=""
+DOMAIN_FROM_ENV=0
 ALLOW_IPS=""
 BUILD=0
 NO_BUILD=0
@@ -155,7 +156,19 @@ if [ -f "$DIR/.env" ]; then
             echo "  (--no-build переводит ее на готовые образы из GHCR)"
         fi
     fi
-    [ -n "$DOMAIN" ] || DOMAIN=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | cut -d= -f2-)
+    # Домен, который записал первый запуск. Правленое руками значение очищается от кавычек и CR
+    # редактора из Windows, остальное странное в нем дает только предупреждение ниже: здесь оно не
+    # попадает ни в sed, ни в awk, ни в текст команд, а caddy берет его из .env, как и раньше
+    if [ -z "$DOMAIN" ]; then
+        DOMAIN=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/^[\"']//; s/[\"']\$//")
+        [ -z "$DOMAIN" ] || DOMAIN_FROM_ENV=1
+    fi
+    # compose передает секреты панели файлами из .env (secrets: environment) и не запускает панель,
+    # если строки любого из них нет: говорим сразу, пока ни один файл не заменен
+    for k in KERVAX_JWT_SECRET KERVAX_ADMIN_PASSWORD KERVAX_DB_PASSWORD; do
+        grep -Eq "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*=" "$DIR/.env" ||
+            die "в $DIR/.env нет строки $k, без нее панель не запустится. Верните ее (docs/install.ru.md, Секреты) и запустите снова"
+    done
 fi
 if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then
     # Адрес панели - сам IP в локалке: нет имени, значит нечего прописывать в /etc/hosts
@@ -181,7 +194,11 @@ else
         echo "  с агентом и на вашем компьютере: локальный DNS или /etc/hosts, см. docs/install.ru.md)"
     fi
 fi
-valid_host "$DOMAIN" || die "домен - имя хоста или IPv4-адрес (буквы, цифры, - и .)"
+if ! valid_host "$DOMAIN"; then
+    [ "$DOMAIN_FROM_ENV" = 1 ] || die "домен - имя хоста или IPv4-адрес (буквы, цифры, - и .)"
+    say "ВНИМАНИЕ: KERVAX_DOMAIN в $DIR/.env - не просто имя хоста или IPv4-адрес: $DOMAIN"
+    echo "  Обновление идет с ним, caddy берет его из .env, как и раньше. Если панель не откроется, исправьте его там."
+fi
 
 # ── 4. Caddy ─────────────────────────────────────────────────────────────────
 # --ipv6 здесь не для красоты. В сети без IPv6 docker проносит IPv6-соединения
@@ -465,6 +482,12 @@ if [ -f .env ]; then
     UPGRADE=1
     OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
     printf '%s\n' "$OLD_VER" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || OLD_VER=""
+    # compose нужна строка KERVAX_BACKUP_KEY (secrets: environment), хватит и пустой, а у установок
+    # старше 1.8.27 ее нет. Дописывается на месте: остальной .env, его права и inode не меняются
+    if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?KERVAX_BACKUP_KEY[[:space:]]*=' .env; then
+        { [ -z "$(tail -c 1 .env)" ] || echo; echo 'KERVAX_BACKUP_KEY='; } >> .env
+        echo "  в него дописан пустой KERVAX_BACKUP_KEY= (compose нужна эта строка)"
+    fi
 else
     say "Готовлю .env со случайными секретами"
     # 0600 сразу: с обычным umask копия была читаема всем до chmod ниже, а секреты
@@ -784,7 +807,7 @@ if [ "$LOCAL_CA" = "1" ]; then
             && mv -fT "$ca_tmp" "$CA_FILE"
         CURL_CA="--cacert $CA_FILE"
         # имя проверяем на этом же сервере: записи в DNS у него может и не быть
-        case "$DOMAIN" in *[!0-9.]*) CURL_CA="$CURL_CA --resolve $DOMAIN:443:127.0.0.1" ;; esac
+        case "$DOMAIN" in *[!0-9.]*) ! valid_host "$DOMAIN" || CURL_CA="$CURL_CA --resolve $DOMAIN:443:127.0.0.1" ;; esac
         echo "  $CA_FILE"
     else
         echo "  caddy его еще не создал: docker logs ${CADDY_CT:-<контейнер caddy>} --tail=50"

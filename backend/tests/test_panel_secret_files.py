@@ -73,9 +73,11 @@ def test_db_password_goes_into_the_url(monkeypatch, tmp_path):
     monkeypatch.setenv("KERVAX_DB_PASSWORD_FILE", str(tmp_path / "pw"))
     url = make_url(Settings().db_url)
     assert (url.username, url.password, url.host, url.database) == ("kervax", "p@ss/w:rd%#", "db", "kervax")
-    # отдельный пароль важнее пароля в URL; sqlite пароля не знает и не трогается
-    monkeypatch.setenv("KERVAX_DB_URL", "postgresql+asyncpg://" + "kervax:old" + "@db:5432/kervax")
-    assert make_url(Settings().db_url).password == "p@ss/w:rd%#"
+    # пароль в самом URL важнее: свой оверлей с URL внешней базы, а compose все равно передает
+    # KERVAX_DB_PASSWORD_FILE своей; sqlite пароля не знает и не трогается
+    monkeypatch.setenv("KERVAX_DB_URL", "postgresql+asyncpg://" + "kervax:own-external" + "@pg.example.com:5432/kervax")
+    url = make_url(Settings().db_url)
+    assert (url.password, url.host) == ("own-external", "pg.example.com")
     monkeypatch.setenv("KERVAX_DB_URL", "sqlite+aiosqlite:///./data/x.db")
     assert Settings().db_url == "sqlite+aiosqlite:///./data/x.db"
 
@@ -174,3 +176,69 @@ def test_quickstart_needs_compose_with_environment_secrets(name, version, ok, tm
         assert r.returncode == 0, r.stdout + r.stderr
     else:
         assert r.returncode != 0 and "2.23.1" in r.stderr and "git clone" not in log, r.stdout
+
+
+def _set_line(d: Path, key: str, line: str | None) -> None:
+    """Строка key=... в .env установки: заменить на line или убрать (None)."""
+    rows = [x for x in (d / ".env").read_bytes().split(b"\n") if not x.startswith(key.encode() + b"=")]
+    if line is not None:
+        rows.insert(0, line.encode())
+    (d / ".env").write_bytes(b"\n".join(rows))
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_upgrade_adds_a_missing_backup_key_line_in_place(name, tmp_path):
+    # установки до 1.8.27: строки KERVAX_BACKUP_KEY нет, а compose без нее не стартует
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    _set_line(d, "KERVAX_BACKUP_KEY", None)
+    (d / ".env").write_bytes((d / ".env").read_bytes().rstrip(b"\n"))   # и без перевода строки в конце
+    before = (d / ".env").read_text()
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    after = (d / ".env").read_text()
+    assert _env_lines(d, "KERVAX_BACKUP_KEY") == ["KERVAX_BACKUP_KEY="]
+    # дописана одна строка, остальное как было (quickstart и раньше правил .env через sed -i, inode
+    # здесь не сохраняется; deploy-remote дописывает на месте)
+    assert after == before + "\nKERVAX_BACKUP_KEY=\n"
+    assert oct((d / ".env").stat().st_mode & 0o777) == "0o600"
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0 and _env_lines(d, "KERVAX_BACKUP_KEY") == ["KERVAX_BACKUP_KEY="]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("key", ["KERVAX_JWT_SECRET", "KERVAX_ADMIN_PASSWORD", "KERVAX_DB_PASSWORD"])
+def test_quickstart_upgrade_stops_early_without_a_secret_line(name, key, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    _set_line(d, key, None)
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode != 0 and key in r.stderr
+    # раньше, чем файлы панели переключены на новый выпуск
+    assert "checkout" not in log and "fetch" not in log and " up -d" not in log
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_upgrade_takes_the_domain_from_env_loosely(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    warn = "WARNING: KERVAX_DOMAIN" if name == "quickstart.sh" else "ВНИМАНИЕ: KERVAX_DOMAIN"
+    # кавычки и CR редактора из Windows - просто очищаются
+    _set_line(d, "KERVAX_DOMAIN", 'KERVAX_DOMAIN="panel.example.test"\r')
+    r, d, log = _quickstart(name, tmp_path, ["--domain", ""])
+    assert r.returncode == 0 and warn not in r.stdout, r.stdout + r.stderr
+    assert "https://panel.example.test/api/health" in log
+    # остальное странное (несколько имен, wildcard, даже символы оболочки) - предупреждение, не отказ,
+    # и ни во что не исполняется: .env при обновлении не переписывается
+    for value in ("a.example.test,b.example.test", "*.example.test", "x;id>proof;true|e;#"):
+        _set_line(d, "KERVAX_DOMAIN", "KERVAX_DOMAIN=" + value)
+        r, d, _ = _quickstart(name, tmp_path, ["--domain", ""])
+        assert r.returncode == 0 and warn in r.stdout, r.stdout + r.stderr
+        assert _env_lines(d, "KERVAX_DOMAIN") == ["KERVAX_DOMAIN=" + value]
+    assert not list(tmp_path.rglob("proof"))
+    # строго проверяется только то, что пришло в --domain
+    r, d, _ = _quickstart(name, tmp_path, ["--domain", "a.example.test,b.example.test"])
+    assert r.returncode != 0

@@ -115,7 +115,7 @@ export function AutobanSection({ server: s, onUnauthorized }: { server: Server; 
       )}
       {v?.mode === 'on' && d?.enrolled === false && <div className="small ab-warn">{t('Нода не получает белый список панели: автобан на ней включили не из панели. Нажмите "банит", чтобы свои серверы не попадали в бан')}</div>}
       {v?.problems.map((p) => <div key={p.key} className="small ab-bad">{p.text}</div>)}
-      {v?.notes.map((n) => <div key={n.k} className={`small ${n.level >= 2 ? 'ab-bad' : 'ab-warn'}`}>{n.text}</div>)}
+      {v?.notes.map((n) => <div key={n.k} className={`small ${n.level >= 2 ? 'ab-bad' : n.level === 1 ? 'ab-warn' : 'muted'}`}>{n.text}</div>)}
       {v && v.bans.length > 0 && (
         <BanList t={t} title={t('Забанены сейчас')} rows={v.bans} onUnban={can ? (ip) => act('unban', ip) : undefined} busy={busy} />
       )}

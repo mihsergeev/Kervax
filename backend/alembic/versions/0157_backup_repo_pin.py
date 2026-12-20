@@ -4,17 +4,22 @@
 с подмененным hostname получала чужой репозиторий. Теперь панель запоминает имя при настройке.
 
 Серверам, у которых бэкап уже настроен, имя ставится здесь, чтобы повторная настройка не увела их в
-новый пустой репозиторий:
-- была удачная настройка или перевод на https из панели (backup_setup_jobs, status done) - сервер
-  бэкапов из последней такой задачи, имя из адреса репозитория в отчете агента, если он смотрит на
-  этот сервер бэкапов, иначе по прежнему правилу из hostname;
-- задач нет, но агент сообщает, что бэкап идет на сервер бэкапов панели (настроен вне панели) -
-  имя из этого адреса.
-Одно и то же имя на одном сервере бэкапов у нескольких серверов: закрепляется только за теми, у
-кого была настройка из панели; если ее не было ни у кого, ни за кем (админ подключит явно).
+новый пустой репозиторий. Адрес репозитория в отчете агента (repo_dest) и hostname присылает сама
+нода, поэтому они только подтверждают то, что панель знает сама:
+- была удачная настройка из панели (backup_setup_jobs, status done): сервер бэкапов из последней
+  такой задачи, имя - то, что панель тогда записала в журнал (audit backup_setup "имя→сервер"), без
+  записи - по прежнему правилу из hostname. Если отчет показывает тот же сервер бэкапов, но другое
+  имя, не закрепляем;
+- задач нет или отчет показывает другой сервер бэкапов панели (бэкап перенесли вне панели): имя из
+  адреса в отчете.
+Адрес сопоставляется только с адресами, которыми панель сама адресует сервер бэкапов (внешний IP,
+адрес агента) и его именем; совпало с несколькими серверами - не закрепляем. Одну пару (имя, сервер
+бэкапов) заявляют несколько серверов (клоны, подмененный адрес) - не закрепляем ни за кем: админ
+подключит репозиторий явно.
 """
 
 import re
+from datetime import timezone
 from urllib.parse import urlsplit
 
 import sqlalchemy as sa
@@ -47,55 +52,81 @@ def _dest(dest) -> tuple[str, str] | None:
     return (host, name) if host and _NAME.fullmatch(name) else None
 
 
+def _naive(ts):
+    if ts is None:
+        return None
+    return ts.astimezone(timezone.utc).replace(tzinfo=None) if ts.tzinfo else ts
+
+
 def upgrade() -> None:
     op.add_column("servers", sa.Column("backup_repo", sa.JSON(), nullable=True))
     bind = op.get_bind()
     srv = sa.table("servers", sa.column("id", sa.Integer), sa.column("name", sa.String),
                    sa.column("hostname", sa.String), sa.column("external_ip", sa.String),
-                   sa.column("agent_ip", sa.String), sa.column("local_ip", sa.String),
-                   sa.column("last_report", sa.JSON), sa.column("backup_repo", sa.JSON))
+                   sa.column("agent_ip", sa.String), sa.column("last_report", sa.JSON),
+                   sa.column("backup_repo", sa.JSON))
     jobs = sa.table("backup_setup_jobs", sa.column("id", sa.Integer), sa.column("server_id", sa.Integer),
-                    sa.column("backup_server_id", sa.Integer), sa.column("status", sa.String))
+                    sa.column("backup_server_id", sa.Integer), sa.column("status", sa.String),
+                    sa.column("created_at", sa.DateTime(timezone=True)))
+    audit = sa.table("audit_log", sa.column("ts", sa.DateTime(timezone=True)), sa.column("action", sa.String),
+                     sa.column("target", sa.String), sa.column("detail", sa.Text))
     rows = bind.execute(sa.select(
-        srv.c.id, srv.c.name, srv.c.hostname, srv.c.external_ip, srv.c.agent_ip, srv.c.local_ip,
-        srv.c.last_report["backup"], srv.c.last_report["backup_server"], srv.c.last_report["ips"],
+        srv.c.id, srv.c.name, srv.c.hostname, srv.c.external_ip, srv.c.agent_ip,
+        srv.c.last_report["backup"], srv.c.last_report["backup_server"],
     )).all()
     addrs: dict[int, set[str]] = {}
     present: set[int] = set()
     dests: dict[int, tuple[str, str]] = {}
     names: dict[int, str] = {}
-    for sid, name, hostname, ext, agent, local, backup, bsrv, ips in rows:
+    for sid, name, hostname, ext, agent, backup, bsrv in rows:
         names[sid] = hostname or name or ""
-        a = {ext, agent, local, hostname, name, *(ips if isinstance(ips, list) else [])}
-        addrs[sid] = {str(x).lower() for x in a if x}
+        addrs[sid] = {str(x).strip().lower() for x in (ext, agent, hostname, name) if x and str(x).strip()}
         if isinstance(bsrv, dict) and bsrv.get("present"):
             present.add(sid)
         d = _dest(backup.get("repo_dest") if isinstance(backup, dict) else None)
         if d:
             dests[sid] = d
+    # что панель записала в журнал при настройке: srv=N -> [(время, имя репозитория)]
+    logged: dict[int, list[tuple]] = {}
+    for ts, target, detail in bind.execute(sa.select(audit.c.ts, audit.c.target, audit.c.detail)
+                                           .where(audit.c.action == "backup_setup")).all():
+        m = re.fullmatch(r"srv=(\d+)", detail or "")
+        repo = (target or "").split("→", 1)[0].strip()
+        if m and ts is not None and "→" in (target or "") and _NAME.fullmatch(repo):
+            logged.setdefault(int(m.group(1)), []).append((_naive(ts), repo))
     last_job: dict[int, int] = {}
-    for sid, bs in bind.execute(sa.select(jobs.c.server_id, jobs.c.backup_server_id)
-                                .where(jobs.c.status == "done", jobs.c.server_id != jobs.c.backup_server_id)
-                                .order_by(jobs.c.id)).all():
-        if sid in names and bs in names:
-            last_job[sid] = bs
-    # (имя, сервер бэкапов) -> [(сервер, была ли настройка из панели)]
-    claims: dict[tuple[str, int], list[tuple[int, bool]]] = {}
+    panel_name: dict[tuple[int, int], str] = {}
+    for sid, bs, created in bind.execute(
+            sa.select(jobs.c.server_id, jobs.c.backup_server_id, jobs.c.created_at)
+            .where(jobs.c.status == "done", jobs.c.server_id != jobs.c.backup_server_id)
+            .order_by(jobs.c.id)).all():
+        if sid not in names or bs not in names:
+            continue
+        last_job[sid] = bs
+        # запись журнала делается сразу после создания задачи; перевод на https своей не оставляет
+        c = _naive(created)
+        near = [(abs((ts - c).total_seconds()), repo) for ts, repo in logged.get(sid, [])
+                if c is not None and -60 <= (ts - c).total_seconds() <= 600]
+        if near:
+            panel_name[(sid, bs)] = min(near)[1]
+    # (имя, сервер бэкапов) -> серверы, которые его заявляют
+    claims: dict[tuple[str, int], list[int]] = {}
     for sid in names:
         d = dests.get(sid)
-        d_bs = next((b for b in sorted(present) if b != sid and d and d[0] in addrs[b]), None)
-        if sid in last_job:
-            bs = last_job[sid]
-            repo = d[1] if d and d_bs == bs else _san(names[sid], sid)
+        hits = [b for b in sorted(present) if b != sid and d and d[0] in addrs[b]]
+        d_bs = hits[0] if len(hits) == 1 else None
+        bs = last_job.get(sid)
+        if bs is not None and (d_bs is None or d_bs == bs):
+            repo = panel_name.get((sid, bs)) or _san(names[sid], sid)
+            if d and d_bs == bs and d[1] != repo:
+                continue  # отчет говорит о другом репозитории, чем ставила панель
             if _NAME.fullmatch(repo):
-                claims.setdefault((repo, bs), []).append((sid, True))
+                claims.setdefault((repo, bs), []).append(sid)
         elif d_bs is not None:
-            claims.setdefault((d[1], d_bs), []).append((sid, False))
+            claims.setdefault((d[1], d_bs), []).append(sid)
     for (repo, bs), who in claims.items():
-        panel = [sid for sid, by_panel in who if by_panel]
-        pick = panel or ([who[0][0]] if len(who) == 1 else [])
-        for sid in pick:
-            bind.execute(sa.update(srv).where(srv.c.id == sid).values(backup_repo={"name": repo, "bs": bs}))
+        if len(who) == 1:
+            bind.execute(sa.update(srv).where(srv.c.id == who[0]).values(backup_repo={"name": repo, "bs": bs}))
 
 
 def downgrade() -> None:

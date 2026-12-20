@@ -3600,13 +3600,16 @@ async def _backup_repo_plan(session, client: Server, bs: Server, adopt: str | No
             others.add(pin["name"])
     if adopt:
         return {"name": adopt, "policy": "reuse", "kind": "adopt", "existing": None,
-                "existing_current": False, "taken": adopt in others}
+                "existing_current": False, "taken": adopt in others, "missing": False}
     pin = _repo_pin(client)
-    if pin and pin["bs"] == bs.id:
-        return {"name": pin["name"], "policy": "reuse", "kind": "pinned", "existing": None,
-                "existing_current": False, "taken": False}
     bs_rep = (bs.last_report or {}).get("backup_server") or {}
     on_bs = {r.get("name") for r in bs_rep.get("repos") or [] if isinstance(r, dict) and r.get("name")}
+    if pin and pin["bs"] == bs.id:
+        # missing: сервер бэкапов присылает список репозиториев, а закрепленного в нем нет -
+        # helper создаст его заново, истории не будет
+        return {"name": pin["name"], "policy": "reuse", "kind": "pinned", "existing": None,
+                "existing_current": False, "taken": False,
+                "missing": isinstance(bs_rep.get("repos"), list) and pin["name"] not in on_bs}
     base = pin["name"] if pin else _san_backup_name(client.hostname or client.name, client.id)
     taken = others | on_bs
     name = base
@@ -3621,7 +3624,7 @@ async def _backup_repo_plan(session, client: Server, bs: Server, adopt: str | No
     current = bool(existing and t and t["kind"] == "rest" and t["repo"] == existing
                    and t["host"].lower() in backup_target.addrs(bs))
     return {"name": name, "policy": "new", "kind": "new", "existing": existing,
-            "existing_current": current, "taken": base in others}
+            "existing_current": current, "taken": base in others, "missing": False}
 
 
 def _pick_ip(s: Server) -> str:
@@ -3886,7 +3889,7 @@ async def backup_repo_plan(
     plan = await _backup_repo_plan(session, client, bs)
     return BackupRepoPlanOut(
         repo=plan["name"], kind=plan["kind"], existing=plan["existing"],
-        existing_current=plan["existing_current"], taken=plan["taken"],
+        existing_current=plan["existing_current"], taken=plan["taken"], missing=plan["missing"],
         can_adopt=user.role == "admin" and not user.server_groups,
     )
 
@@ -3925,7 +3928,8 @@ async def backup_setup(
     helper = (backup_report.get("setup_versions") or {}).get("backupserver-setup")
     if create_only and (_ver_key(bs.agent_version) < (2, 69) or _ver_key(helper) < (0, 43)):
         raise HTTPException(status.HTTP_409_CONFLICT,
-                            "на бэкап-сервере нужны агент 2.69+ и backupserver-setup 0.43+")
+                            "чтобы создать новый репозиторий, обновите на сервере бэкапов агент до 2.69+ "
+                            "и backupserver-setup до 0.43+")
     client_ip, server_ip = _pick_ip(client), _pick_ip(bs)
     if not client_ip or not server_ip:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "не удалось определить IP клиента/сервера")
