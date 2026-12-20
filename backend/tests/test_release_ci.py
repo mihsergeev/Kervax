@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('release_ci', ROOT / 'ops/release-ci.py')
@@ -166,6 +167,35 @@ def test_workflow_keeps_full_ci_and_release_image_scans_without_a_second_suite()
         for step in steps:
             assert 'name: ' + step in ci
     assert 'cancel-in-progress: true' in ci
+
+
+def test_release_scanner_never_runs_with_the_publishing_token():
+    jobs = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8'))['jobs']
+    build, publish = jobs['build'], jobs['publish']
+    # право публиковать образы есть только у publish
+    assert [n for n, j in jobs.items() if j['permissions'].get('packages') == 'write'] == ['publish']
+    assert build['permissions'] == {'contents': 'read'}
+    assert publish['needs'] == 'build'
+    # в publish нет стороннего кода, кроме входа в реестр, и ничего не собирается
+    uses = sorted(s['uses'].split('@')[0] for s in publish['steps'] if 'uses' in s)
+    assert uses == ['actions/checkout', 'actions/download-artifact', 'docker/login-action']
+    assert all(re.search(r'@[0-9a-f]{40}$', s['uses']) for j in jobs.values()
+               for s in j['steps'] if 'uses' in s)
+    # архивы, их sha256, ID образов и ID артефакта зафиксированы до сканирования
+    names = [s.get('name') or s['uses'] for s in build['steps']]
+    first_scan = min(i for i, s in enumerate(build['steps']) if 'trivy-action' in s.get('uses', ''))
+    assert names.index('Save built images') < names.index('Upload built images') < first_scan
+    for key in ('backend-id', 'frontend-id', 'backend-sha256', 'frontend-sha256', 'artifact-id'):
+        assert key in build['outputs']
+    download = next(s for s in publish['steps'] if 'download-artifact' in s.get('uses', ''))
+    assert download['with']['artifact-ids'] == '${{ needs.build.outputs.artifact-id }}'
+    assert 'name' not in download['with']
+    load = next(s for s in publish['steps'] if s.get('name') == 'Load and verify built images')
+    assert 'sha256sum -c -' in load['run'] and '"$got" != "$want_id"' in load['run']
+    steps = [s.get('name') for s in publish['steps']]
+    assert steps.index('Load and verify built images') < steps.index('Log in to GHCR') \
+        < steps.index('Publish verified images')
+    assert 'docker build' not in str(publish) and 'build-push-action' not in str(publish)
 
 
 def test_backend_image_smoke_is_required_and_runs_on_the_ci_postgres():

@@ -34,15 +34,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 ops/release-ci.py
 
-  images:
+  # Сборка и сканирование без права публикации: сторонний trivy-action работает здесь, где
+  # токен только читает. Архивы образов, их sha256, ID образов и ID артефакта фиксируются
+  # ДО сканирования: следующие шаги не меняют уже записанные outputs шага и загруженный
+  # артефакт, а подмена артефакта дает ему новый ID, по которому publish его не скачает.
+  build:
     needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+    outputs:
+      owner: ${{ steps.meta.outputs.owner }}
+      version: ${{ steps.meta.outputs.version }}
+      latest: ${{ steps.meta.outputs.latest }}
+      backend-id: ${{ steps.save.outputs.backend-id }}
+      frontend-id: ${{ steps.save.outputs.frontend-id }}
+      backend-sha256: ${{ steps.save.outputs.backend-sha256 }}
+      frontend-sha256: ${{ steps.save.outputs.frontend-sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       # Токен не остается в .git/config на время сборки и сканирования: git ниже только читает
-      # публичные теги (ls-remote), а образы публикует docker login, не git.
+      # публичные теги (ls-remote).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -59,7 +71,7 @@ jobs:
           latest=$(printf '%s\n' "$tags" | sh ops/release-latest.sh "$GITHUB_REF_NAME")
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
-      # Собираем локально: в GHCR попадут именно проверенные ниже образы.
+      # Собираем локально: в GHCR попадут именно эти образы, проверенные ниже.
       - name: Build backend
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -76,6 +88,32 @@ jobs:
           load: true
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/kervax-frontend:${{ steps.meta.outputs.version }}
+
+      - name: Save built images
+        id: save
+        env:
+          OWNER: ${{ steps.meta.outputs.owner }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir release-images
+          for image in kervax-backend kervax-frontend; do
+            ref="ghcr.io/$OWNER/$image:$VERSION"
+            docker save -o "release-images/$image.tar" "$ref"
+            id=$(docker image inspect --format '{{.Id}}' "$ref")
+            sum=$(sha256sum "release-images/$image.tar" | cut -d' ' -f1)
+            echo "${image#kervax-}-id=$id" >> "$GITHUB_OUTPUT"
+            echo "${image#kervax-}-sha256=$sum" >> "$GITHUB_OUTPUT"
+            echo "$ref id=$id archive sha256=$sum"
+          done
+
+      - name: Upload built images
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-images
+          path: release-images/
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Scan release backend
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -96,6 +134,66 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
+      # Сканер не должен был трогать собранные образы: ID те же, что ушли в артефакт.
+      - name: Confirm scanned images are the saved ones
+        env:
+          OWNER: ${{ steps.meta.outputs.owner }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BACKEND_ID: ${{ steps.save.outputs.backend-id }}
+          FRONTEND_ID: ${{ steps.save.outputs.frontend-id }}
+        run: |
+          test "$(docker image inspect --format '{{.Id}}' "ghcr.io/$OWNER/kervax-backend:$VERSION")" = "$BACKEND_ID"
+          test "$(docker image inspect --format '{{.Id}}' "ghcr.io/$OWNER/kervax-frontend:$VERSION")" = "$FRONTEND_ID"
+
+  # Публикация: только образы, собранные и просканированные в build. Здесь нет стороннего кода,
+  # кроме входа в GHCR, и ничего не собирается: архивы сверяются по sha256, образы после
+  # docker load - по ID, и только потом push.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Нужен только ops/release-latest.sh и origin для ls-remote, токен в .git/config не остается.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # По ID артефакта из build, а не по имени: артефакт, загруженный позже, сюда не попадет.
+      - name: Download built images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release-images
+
+      - name: Load and verify built images
+        env:
+          OWNER: ${{ needs.build.outputs.owner }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BACKEND_ID: ${{ needs.build.outputs.backend-id }}
+          FRONTEND_ID: ${{ needs.build.outputs.frontend-id }}
+          BACKEND_SHA256: ${{ needs.build.outputs.backend-sha256 }}
+          FRONTEND_SHA256: ${{ needs.build.outputs.frontend-sha256 }}
+        run: |
+          verify() {
+            image=$1 want_id=$2 want_sum=$3
+            ref="ghcr.io/$OWNER/$image:$VERSION"
+            # пустые ожидания (сбой outputs) - это ошибка, а не пропуск проверки
+            if [ -z "$want_id" ] || [ -z "$want_sum" ]; then
+              echo "::error::no recorded id or sha256 for $image"; return 1
+            fi
+            echo "$want_sum  release-images/$image.tar" | sha256sum -c - || return 1
+            docker load -i "release-images/$image.tar" || return 1
+            got=$(docker image inspect --format '{{.Id}}' "$ref") || return 1
+            if [ "$got" != "$want_id" ]; then
+              echo "::error::$ref loaded as $got, scanned $want_id"; return 1
+            fi
+            echo "$ref id=$got verified"
+          }
+          verify kervax-backend "$BACKEND_ID" "$BACKEND_SHA256"
+          verify kervax-frontend "$FRONTEND_ID" "$FRONTEND_SHA256"
+
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -105,9 +203,9 @@ jobs:
 
       - name: Publish verified images
         env:
-          OWNER: ${{ steps.meta.outputs.owner }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          LATEST: ${{ steps.meta.outputs.latest }}
+          OWNER: ${{ needs.build.outputs.owner }}
+          VERSION: ${{ needs.build.outputs.version }}
+          LATEST: ${{ needs.build.outputs.latest }}
         run: |
           docker push "ghcr.io/$OWNER/kervax-backend:$VERSION"
           docker push "ghcr.io/$OWNER/kervax-frontend:$VERSION"
