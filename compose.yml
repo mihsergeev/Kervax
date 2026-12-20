@@ -9,7 +9,7 @@ x-logging: &logging
 
 services:
   db:
-    image: postgres:18.7-alpine@sha256:ff64c9e3bdf8e2120107d3559de8db314e8305f7e38c5105903c6295876738ff
+    image: postgres:18.7-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d
     restart: unless-stopped
     # по сигналу остановки postgres делает чекпоинт и закрывает WAL; 10 с по умолчанию на большой
     # базе не хватает, docker добивает его SIGKILL, и следующий старт идет через восстановление

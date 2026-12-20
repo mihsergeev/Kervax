@@ -749,6 +749,54 @@ def test_quickstart_rerun_updates_its_own_caddy(name, tmp_path):
     assert (c / "compose.yml").read_text() == new and not (c / "compose.yml.new").exists()
 
 
+# Строки шаблона, которые писали прошлые выпуски quickstart (сборка caddy из исходников):
+# 19.11.2026 (Go 1.27.4) и 17.12.2026 (Go 1.27.5). Их файл - тоже свой: повторный запуск
+# его обновляет, а не оставляет с предупреждением о чужом caddy.
+PREV_CADDY_LINES = {
+    "2026-11": [
+        ("caddy:2.11.9-builder-alpine@", "caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy"),
+        ("golang:", "golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build"),
+        ("--replace golang.org/x/net=", "--replace golang.org/x/net=golang.org/x/net@v0.62.0"),
+        ("--replace github.com/klauspost/compress=", None),
+        ("wollomatic/socket-proxy:", "wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848"),
+    ],
+    "2026-12": [
+        ("caddy:2.11.9-builder-alpine@", "caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy"),
+        ("--replace golang.org/x/net=", "--replace golang.org/x/net=golang.org/x/net@v0.64.0 \\"),
+        ("--replace github.com/klauspost/compress=", "--replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2"),
+        ("wollomatic/socket-proxy:", "wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848"),
+    ],
+}
+
+
+def _prev_caddy(name: str, when: str) -> str:
+    out = []
+    for line in _caddy_template(name).replace("__PORTS__", '["0.0.0.0:80:80", "0.0.0.0:443:443"]') \
+            .replace("__DGID__", "988").splitlines():
+        for key, old in PREV_CADDY_LINES[when]:
+            if key in line:
+                line = None if old is None else line[:line.index(key)] + old
+                break
+        if line is not None:
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("when", sorted(PREV_CADDY_LINES))
+def test_quickstart_rerun_updates_caddy_of_a_previous_release(name, when, tmp_path):
+    prev = _prev_caddy(name, when)
+    assert prev != _caddy_template(name)
+    c = _caddy_dir(tmp_path, prev)
+    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "WARNING: caddy-docker-proxy" not in r.stdout and "ВНИМАНИЕ: caddy-docker-proxy" not in r.stdout
+    assert f"docker compose up -d --build @{c.as_posix()}" in log
+    assert (c / "compose.yml").read_text() != prev and "__" not in (c / "compose.yml").read_text()
+
+
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
 @pytest.mark.parametrize("case", ["own line", "other directory", "no compose label"])

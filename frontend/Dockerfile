@@ -1,12 +1,12 @@
 # package.json и lock без версии панели: она меняется каждый релиз, и из-за нее npm ci шел с
 # нуля на каждой выкладке. Здесь версия заменяется на 0.0.0 - слой с npm ci пересобирается,
 # только когда меняются сами зависимости (lock фиксирует их точно, отставать нечему).
-FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS deps
+FROM node:26.15.0-alpine@sha256:df75aada7d777a1df91caffb68473c444bd6c9704280d878e6d66b4f638a58d3 AS deps
 WORKDIR /d
 COPY package.json package-lock.json ./
 RUN node -e "const fs = require('fs'); for (const f of ['package.json', 'package-lock.json']) { const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.version = '0.0.0'; if (j.packages && j.packages['']) j.packages[''].version = '0.0.0'; fs.writeFileSync(f, JSON.stringify(j)) }"
 
-FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS build
+FROM node:26.15.0-alpine@sha256:df75aada7d777a1df91caffb68473c444bd6c9704280d878e6d66b4f638a58d3 AS build
 
 WORKDIR /build
 COPY --from=deps /d/package.json /d/package-lock.json ./
@@ -24,7 +24,7 @@ RUN npm run build
 # Официальный nginx запускает мастер-процесс от root — только ради права занять
 # 80-й порт, который панели не нужен: наружу её всё равно публикует реверс-прокси.
 # Этот образ — тот же nginx, собранный под работу от uid 101 и порт 8080.
-FROM ghcr.io/nginx/nginx-unprivileged:1.31.9-alpine@sha256:60214a103e6f38e953ff957f34b1f2e97a9db801ab2df3821da955d0fe6cadd6
+FROM ghcr.io/nginx/nginx-unprivileged:1.31.11-alpine@sha256:49e1d0154e09907c0042c8ac6c48b760c3f1a36d0859bbe29be7738134d794b8
 
 # Тег nginx может отставать от исправлений Alpine: обновляем runtime-пакеты,
 # затем возвращаем штатного непривилегированного пользователя образа.

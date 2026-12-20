@@ -29,14 +29,14 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
 # --only-binary: только колеса, никакого setup.py и непроверенных зависимостей сборки.
 # --prefix: в итоговый образ уходит только установленное. .pyc компилируем с путями
 # /usr/local, куда файлы лягут, иначе трейсбеки ссылались бы на /install.
-FROM python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS pydeps
+FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS pydeps
 COPY backend/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --no-compile --require-hashes --no-deps --only-binary :all: \
       --prefix=/install -r /tmp/requirements.txt \
  && python -m compileall -q -j 0 -s /install -p /usr/local /install
 
 # --- бэкенд ---
-FROM python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 
 # Пакеты ОС обновляются без выпуска: ops/deploy.sh передает DEPS_EPOCH - номер недели, и слой
 # apt пересобирается раз в неделю (исправления openssl и т.п. приезжают не позже чем через

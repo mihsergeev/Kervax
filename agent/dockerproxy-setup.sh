@@ -26,12 +26,12 @@
 # end and /info is gone (the agent never asks it).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="docker inspect kervax-docker-proxy || docker inspect kervax-docker-proxy-old"
 
 NAME=kervax-docker-proxy
 OLD=$NAME-old
-IMAGE=wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848
+IMAGE=wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
 ALLOW_GET='^/(v[0-9.]+/)?(version|_ping|containers/json|images/json|containers/[a-zA-Z0-9_.-]+/(json|logs))$'
 ALLOW_POST='^/(v[0-9.]+/)?containers/[a-zA-Z0-9_.-]+/(restart|stop|start)$'
 SOCK_DIR=/var/lib/kervax/docker

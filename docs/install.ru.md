@@ -156,13 +156,13 @@ services:
     build:
       context: .
       dockerfile_inline: |
-        FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy
+        FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
         FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
         COPY --from=xcaddy /usr/bin/xcaddy /usr/bin/xcaddy
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
-              --replace golang.org/x/net=golang.org/x/net@v0.64.0 \
-              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
+              --replace golang.org/x/net=golang.org/x/net@v0.65.0 \
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
         FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
         RUN apk upgrade --no-cache
         COPY --from=build /out/caddy /usr/bin/caddy
