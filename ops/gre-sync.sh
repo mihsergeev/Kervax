@@ -30,6 +30,12 @@
 # What was done goes back to the panel in <data>/gre_tunnels.applied: a line per interface with the
 # local address the host sends GRE from (the node needs it as the far end of its tunnel) and ok or
 # the error. Written every run, so its age tells the panel whether this script runs at all.
+#
+# The list is written by the panel's container, and the addresses inside a tunnel become routes of
+# this host: only a /30 of the GRE pool is brought up (KERVAX_GRE_POOL, 10.254.0.0/16 by default -
+# set it in the unit and the cron line too when the panel's .env names another pool), and not one
+# that overlaps an address or a route the host already has. A container taken over could otherwise
+# put the host's LAN or a resolver's address on a tunnel and take the host's traffic to it.
 
 set -eu
 
@@ -41,6 +47,7 @@ LIST="${KERVAX_GRE_LIST:-/app/kervax/data/gre_tunnels}"
 APPLIED="${KERVAX_GRE_APPLIED:-$LIST.applied}"
 STATE="${KERVAX_GRE_STATE:-/var/lib/kervax/gre-opened}"
 LOCK="${KERVAX_GRE_LOCK:-/run/kervax-gre.lock}"
+POOL="${KERVAX_GRE_POOL:-10.254.0.0/16}"
 MTU=1476
 COMMENT=kervax-gre
 [ -r "$LIST" ] || exit 0
@@ -91,6 +98,38 @@ if have_ufw; then FW=ufw; elif have_fwd; then FW=firewalld; else FW=none; fi
 IP4='([0-9]{1,3}\.){3}[0-9]{1,3}'
 # valid lines only: no shell surprises coming from the file
 WANT=$(printf '%s\n' "$LIST_TEXT" | grep -E "^kvxg[0-9]{1,8} $IP4 $IP4/30 $IP4\$" || true)
+
+# Addresses and routes of the host, not of its own tunnels and not the default route: a tunnel's /30
+# must not overlap any of them
+HOSTNETS=$({
+  ip -o -4 addr show 2>/dev/null | awk '$3 == "inet" && $2 !~ /^kvxg[0-9]+$/ { print $4 }'
+  ip -4 route show table all 2>/dev/null | awk '{ i = 1
+    if ($1 ~ /^(local|broadcast|unicast|unreachable|blackhole|prohibit|throw|multicast|anycast|nat)$/) i = 2
+    for (j = i; j < NF; j++) if ($j == "dev" && $(j + 1) ~ /^kvxg[0-9]+$/) next
+    if ($i != "default") print $i }'
+} | tr '\n' ' ')
+# why the tunnel addresses $1 (the host's, a.b.c.d/30) and $2 (the node's) are not taken; empty - fine
+net_bad() {
+  awk -v c="$1" -v node="$2" -v pools="$POOL" -v host="$HOSTNETS" '
+    function n(s,   a, k, v) { if (split(s, a, ".") != 4) return -1; v = 0
+      for (k = 1; k <= 4; k++) { if (a[k] !~ /^[0-9]+$/ || a[k] + 0 > 255) return -1; v = v * 256 + a[k] }
+      return v }
+    # network s (a.b.c.d[/len]) -> LO, HI; 0 - not a network
+    function rng(s,   p, l, v, sz) { p = index(s, "/"); l = p ? substr(s, p + 1) : 32
+      if (p) s = substr(s, 1, p - 1)
+      if (l !~ /^[0-9]+$/ || l + 0 > 32 || (v = n(s)) < 0) return 0
+      sz = 2 ^ (32 - l); LO = int(v / sz) * sz; HI = LO + sz - 1; LEN = l + 0; return 1 }
+    BEGIN {
+      if (!rng(c) || LEN != 30) { print "the tunnel network is not a /30"; exit }
+      base = LO; top = HI; mine = n(substr(c, 1, index(c, "/") - 1)); nd = n(node)
+      if (mine <= base || mine >= top || nd <= base || nd >= top || nd == mine) { print "the tunnel addresses are not two hosts of its /30"; exit }
+      np = split(pools, P, /[ ,]+/); ok = 0
+      for (i = 1; i <= np; i++) if (rng(P[i]) && LO <= base && top <= HI) ok = 1
+      if (!ok) { print "the tunnel network is outside the GRE pool " pools; exit }
+      nh = split(host, H, " ")
+      for (i = 1; i <= nh; i++) if (rng(H[i]) && LEN > 0 && LO <= top && base <= HI) { print "the tunnel network overlaps " H[i] " of this host"; exit }
+    }'
+}
 
 # Firewall rules this script added, one per line: "<fw> gre <node IP>" or "<fw> in <iface> <node
 # inner IP>". The firewall is part of the rule: switched from ufw to firewalld, the old ones are
@@ -157,6 +196,14 @@ for line in $(printf '%s\n' "$WANT" | tr ' ' '|'); do
   peer=$(echo "$line" | cut -d'|' -f2)
   cidr=$(echo "$line" | cut -d'|' -f3)
   node=$(echo "$line" | cut -d'|' -f4)
+  # not brought up and not kept: an interface of it left from before goes away below with its rules
+  why=$(net_bad "$cidr" "$node")
+  if [ -n "$why" ]; then
+    OUT="$OUT$iface $peer - err $why
+"
+    logger -t kervax-gre "$iface: $cidr not taken: $why" 2>/dev/null || true
+    continue
+  fi
   WANT_IF="$WANT_IF $iface"
   # the address this host sends from towards the node: the near end of the tunnel
   src=$(ip -o route get "$peer" 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)

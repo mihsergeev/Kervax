@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import select
 
 from app import vulns
 from app.models import VulnFeed
@@ -237,3 +238,34 @@ async def test_due_releases(client, age_h, err, tried_h, due):
                            tried=now - timedelta(hours=tried_h) if tried_h is not None else None))
         await s.commit()
         assert (await vulns.due_releases(s, now) == ["noble"]) is due
+
+
+async def test_fleet_page_queries_do_not_grow_with_servers(client, auth_headers):
+    """Страница уязвимостей: пакеты всех серверов одним запросом. Раньше сервер без пакетов (и без
+    базы своего релиза) стоил еще запрос (session.get в for_server) - N+1 на парке."""
+    from sqlalchemy import event
+
+    from app.models import Server
+    f = client._transport.app.state.session_factory  # noqa: SLF001
+    engine = client._transport.app.state.engine.sync_engine  # noqa: SLF001
+    n = [0]
+
+    def count(*_a, **_k):
+        n[0] += 1
+
+    async def queries(total):
+        async with f() as s:
+            have = len((await s.scalars(select(Server))).all())
+            s.add_all([Server(name=f"n{i}", token_hash=f"t{i}", enabled=True, os="Ubuntu 24.04.3 LTS")
+                       for i in range(have, total)])
+            await s.commit()
+        n[0] = 0
+        r = await client.get("/api/vulns", headers=auth_headers)
+        assert r.status_code == 200 and len(r.json()["servers"]) == total
+        return n[0]
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        assert await queries(2) == await queries(8)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)

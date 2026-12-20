@@ -538,8 +538,16 @@ EOF
 # агент (2.56+) ходит на адрес панели в GRE-туннеле; дальше connect= держит helper gre-setup
 # и убирает, когда туннель перестает отвечать
 [ -n "$CONNECT" ] && printf 'connect=%s\n' "$CONNECT" >> "$CONF"
-chown kervax "$CONF" 2>/dev/null || true
 chmod 0600 "$CONF"
+# файл root, агент читает его через свою группу: сам агент его не пишет, а будь файл агента, он
+# мог бы переписать его там, где ProtectSystem=strict не знают (systemd до 232, CentOS 7): url= на
+# выбор агента попадал в условия helper'ов, которые root выполняет здесь и в плейбуке. Без своей
+# группы (adduser --system кладет в nogroup) файл остается агента, 0600
+if [ "$(id -gn kervax 2>/dev/null)" = kervax ] && chown root:kervax "$CONF" 2>/dev/null; then
+  chmod 0640 "$CONF"
+else
+  chown kervax "$CONF" 2>/dev/null || true
+fi
 umask 022
 
 # одиночный юнит (по умолчанию)

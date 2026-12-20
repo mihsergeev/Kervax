@@ -3907,11 +3907,20 @@ export function BackupsPage({
   // изменение обнаруживалось только при закрытии окна.
   const [covId, setCovId] = useState<number | null>(null)
   // подвал «не требуется» свёрнут по умолчанию; выбор помним между заходами
-  const [showOptOut, setShowOptOut] = useState(
-    () => localStorage.getItem('kervax.backups.showOptOut') === '1',
-  )
+  // без хранилища (запрет сайта) выбор живет до перезагрузки, а страница не падает
+  const [showOptOut, setShowOptOut] = useState(() => {
+    try {
+      return localStorage.getItem('kervax.backups.showOptOut') === '1'
+    } catch {
+      return false
+    }
+  })
   useEffect(() => {
-    localStorage.setItem('kervax.backups.showOptOut', showOptOut ? '1' : '0')
+    try {
+      localStorage.setItem('kervax.backups.showOptOut', showOptOut ? '1' : '0')
+    } catch {
+      // только в памяти
+    }
   }, [showOptOut])
   useEffect(() => {
     if (openHostId != null) {
@@ -3932,12 +3941,20 @@ export function BackupsPage({
   const [query, setQuery] = useState('')
   const { tile, setTile, tileProps } = useTileFilter<BFilter>()
   const [searchRo, setSearchRo] = useState(true) // см. поле поиска ниже
-  const [groupBy, setGroupBy] = useState<'none' | 'group'>(
-    () => (localStorage.getItem('kervax_backup_groupby') as 'none' | 'group') || 'group',
-  )
+  const [groupBy, setGroupBy] = useState<'none' | 'group'>(() => {
+    try {
+      return (localStorage.getItem('kervax_backup_groupby') as 'none' | 'group') || 'group'
+    } catch {
+      return 'group'
+    }
+  })
   const setGrouping = (g: 'none' | 'group') => {
     setGroupBy(g)
-    localStorage.setItem('kervax_backup_groupby', g)
+    try {
+      localStorage.setItem('kervax_backup_groupby', g)
+    } catch {
+      // только в памяти
+    }
   }
 
   const load = usePoll(

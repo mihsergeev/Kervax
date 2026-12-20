@@ -22,6 +22,7 @@ from sqlalchemy import delete, select
 from app import alert_category, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
 from app import kube_expiry as kube_expiry_mod
 from app.config import Settings, get_settings
+from app.db import LIKE_ESCAPE, like_escape
 from app.deps import group_allowed, section_allowed
 from app.models import Check, MaintenanceWindow, Server, TgAlert, User
 
@@ -804,7 +805,8 @@ async def _link(session, cfg: dict, msg: dict, code: str, now: datetime | None =
         return None
     if ((msg.get("chat") or {}).get("type") or "private") != "private":
         return "Код привязки принимается только в личном чате с ботом"
-    user = await session.scalar(select(User).where(User.tg_link_code.like(f"{code}.%")))
+    # % и _ из кода - буквально: "/link %" находил первый же чужой код (дальше его отсекает сверка)
+    user = await session.scalar(select(User).where(User.tg_link_code.like(f"{like_escape(code)}.%", escape=LIKE_ESCAPE)))
     if user is None or link_code_parse(user.tg_link_code, now) != code:
         return None
     if user.tg_token and user.tg_token != cfg.get("telegram_token"):

@@ -99,7 +99,8 @@ export function VaultPanel({ servers }: { servers: Server[] }) {
     }
   }, [key, lock])
 
-  // нет доступа (403) - блока нет. Любая другая ошибка - текстом: иначе админ решил бы, что сейфа нет
+  // нет доступа (403) - блока нет. Любая другая ошибка - текстом: иначе админ решил бы, что сейфа нет.
+  // Без t в зависимостях: смена языка не перезагружает сейф, "Ошибка" переводится при отрисовке
   const [metaErr, setMetaErr] = useState<string | null>(null)
   useEffect(() => {
     vaultMeta()
@@ -109,9 +110,9 @@ export function VaultPanel({ servers }: { servers: Server[] }) {
       })
       .catch((e) => {
         setMeta(null)
-        if (!(e instanceof ApiError && (e.status === 403 || e.status === 401))) setMetaErr(e instanceof Error ? e.message : t('Ошибка'))
+        if (!(e instanceof ApiError && (e.status === 403 || e.status === 401))) setMetaErr(e instanceof Error ? e.message : '')
       })
-  }, [t])
+  }, [])
 
   async function loadRows(k: CryptoKey) {
     const items = await vaultList()
@@ -263,10 +264,10 @@ export function VaultPanel({ servers }: { servers: Server[] }) {
   }
 
   if (meta === null)
-    return metaErr ? (
+    return metaErr !== null ? (
       <div className="chart-card vault-box">
         <div className="chart-cap vault-cap">{t('Доступы к бэкапам')}</div>
-        <p className="form-error small">{t('Сейф не загрузился: {err}', { err: metaErr })}</p>
+        <p className="form-error small">{t('Сейф не загрузился: {err}', { err: metaErr || t('Ошибка') })}</p>
       </div>
     ) : null
 

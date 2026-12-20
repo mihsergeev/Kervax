@@ -65,21 +65,24 @@ send() {
   local msg="$1" token chat api hook
   token=$(val tg_token); chat=$(val tg_chat); api=$(val tg_api); hook=$(val webhook)
   # The heartbeat is written by the container, while this curl runs as root: values go only as
-  # the address (--url) and data. A non-http(s) address ("-K file", file://) is dropped; addresses,
+  # the address and data. A non-http(s) address ("-K file", file://) is dropped; addresses,
   # token and chat must have no spaces or control characters. A chat may be a negative id
-  # (-100...): it sits inside chat_id=, so it never becomes an option
-  case "$api" in *[[:space:][:cntrl:]]*) api="https://api.telegram.org";; http://*|https://*) ;;
+  # (-100...): it sits inside chat_id=, so it never becomes an option.
+  # The address carries the bot token (and a webhook its own secret), so it goes to curl in its
+  # config on stdin, not in argv: /proc/<pid>/cmdline is open to every user of the host. A quote or
+  # a backslash would end or change the quoted value there: such an address is not used either
+  case "$api" in *[[:space:][:cntrl:]\"\\]*) api="https://api.telegram.org";; http://*|https://*) ;;
     *) api="https://api.telegram.org";; esac
-  case "$hook" in *[[:space:][:cntrl:]]*) hook="";; http://*|https://*) ;; *) hook="";; esac
-  case "$token" in -*|*[[:space:][:cntrl:]]*) token="";; esac
+  case "$hook" in *[[:space:][:cntrl:]\"\\]*) hook="";; http://*|https://*) ;; *) hook="";; esac
+  case "$token" in -*|*[[:space:][:cntrl:]\"\\]*) token="";; esac
   case "$chat" in -|-*[!0-9]*|*[[:space:][:cntrl:]]*) chat="";; esac
   if [ -n "$token" ] && [ -n "$chat" ]; then
-    curl -q -g -s --max-time 15 --proto =http,https --url "$api/bot$token/sendMessage" \
+    printf 'url = "%s"\n' "$api/bot$token/sendMessage" | curl -q -g -s --max-time 15 --proto =http,https -K - \
       --data-urlencode "chat_id=$chat" --data-urlencode "text=$msg" \
       --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
   fi
-  [ -n "$hook" ] && curl -q -g -s --max-time 15 --proto =http,https -H 'Content-Type: application/json' \
-    --data "$(json_text "$msg")" --url "$hook" >/dev/null 2>&1
+  [ -n "$hook" ] && printf 'url = "%s"\n' "$hook" | curl -q -g -s --max-time 15 --proto =http,https -K - \
+    -H 'Content-Type: application/json' --data "$(json_text "$msg")" >/dev/null 2>&1
 }
 
 # {"text": <msg>} for the webhook. The panel name comes from the heartbeat and may carry control

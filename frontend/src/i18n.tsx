@@ -547,6 +547,7 @@ const EN: Record<string, string> = {
   'Неверный логин или пароль': 'Wrong login or password',
   'Код из приложения (2FA)': 'Code from the app (2FA)',
   'Неверный код 2FA': 'Invalid 2FA code',
+  'Другой логин': 'Use another login',
 
   // --- смена пароля ---
   'Сменить пароль': 'Change password',

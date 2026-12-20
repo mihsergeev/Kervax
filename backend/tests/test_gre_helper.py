@@ -38,12 +38,17 @@ def sync(tmp_path, monkeypatch):
     agent = tmp_path / "kervax-agent.conf"
     agent.write_text("url=https://panel.example\ntoken=fake-token-example\n", encoding="utf-8")
     for name, val in (("AGENT_CONF", agent), ("CONF", tmp_path / "gre.json"), ("STATE", tmp_path / "gre" / "state.json"),
-                      ("VERSION_FILE", tmp_path / "gre-setup.ver"), ("HELPER_DIR", tmp_path)):
+                      ("VERSION_FILE", tmp_path / "gre-setup.ver"), ("HELPER_DIR", tmp_path),
+                      ("POOL_FILE", tmp_path / "gre-pool")):
         monkeypatch.setattr(mod, name, str(val))
     (tmp_path / "gre").mkdir()
     (tmp_path / "gre-setup.ver").write_text("0.1\n")
     calls = []
-    env = {"src": "198.51.100.10", "reach": True, "fw": "ufw", "reply": dict(ANSWER), "sent": []}
+    env = {"src": "198.51.100.10", "reach": True, "fw": "ufw", "reply": dict(ANSWER), "sent": [],
+           # ip -o -4 addr show / ip -4 route show table all of the node
+           "addrs": "1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet 198.51.100.10/24 brd 198.51.100.255 scope global eth0\n",
+           "routes": "default via 198.51.100.1 dev eth0\n198.51.100.0/24 dev eth0 proto kernel scope link src 198.51.100.10\n"
+                     "local 127.0.0.0/8 dev lo table local proto kernel scope host src 127.0.0.1\n"}
 
     class R:
         def __init__(self, out=""):
@@ -53,6 +58,10 @@ def sync(tmp_path, monkeypatch):
         calls.append(" ".join(args))
         if args[:4] == ("ip", "-o", "route", "get"):
             return R(f"{args[4]} via 192.0.2.1 dev eth0 src {env['src']} uid 0")
+        if args == ("ip", "-o", "-4", "addr", "show"):
+            return R(env["addrs"])
+        if args == ("ip", "-4", "route", "show", "table", "all"):
+            return R(env["routes"])
         return R()
 
     def request(url, token, body, via=None):
@@ -141,6 +150,43 @@ def test_sync_refuses_a_strange_answer(sync):
         env["reply"] = bad
         assert mod.main(["x"]) == 1, bad
     assert not (tmp / "gre.json").exists()
+
+
+def test_sync_holds_only_a_30_of_the_pool_that_overlaps_nothing_of_the_node(sync):
+    """0.4 took any /24-/30 the panel named: a panel taken over put the node's LAN or a resolver on
+    kervax-gre and got the node's traffic to it."""
+    mod, calls, env, tmp = sync
+
+    def refused(answer, why):
+        env["reply"] = answer
+        assert mod.main(["x"]) == 1, answer
+        assert not (tmp / "gre.json").exists()
+        err = json.loads((tmp / "gre" / "state.json").read_text())["error"]
+        assert why in err, err
+
+    lan = dict(ANSWER, local_addr="192.168.1.2", panel_addr="192.168.1.1")
+    refused(lan, "outside the GRE pool 10.254.0.0/16")
+    refused(dict(ANSWER, local_addr="192.0.2.2", panel_addr="192.0.2.1"), "outside the GRE pool")
+    # a wider network is not the panel's /30
+    refused(dict(ANSWER, prefix=24, panel_addr="10.254.0.77"), "does not accept")
+    refused(dict(ANSWER, local_addr="10.254.0.3", panel_addr="10.254.0.1"), "does not accept")   # broadcast
+    # in the pool, but the node has it already: an address of a VPN, a route
+    env["addrs"] += "5: wg0    inet 10.254.0.1/24 scope global wg0\n"
+    refused(dict(ANSWER), "overlap this node's 10.254.0.1/24 on wg0")
+    env["addrs"] = env["addrs"].replace("5: wg0    inet 10.254.0.1/24 scope global wg0\n", "")
+    env["routes"] += "10.254.0.0/16 via 192.168.7.1 dev wg1 proto static\n"
+    refused(dict(ANSWER), "overlap this node's route 10.254.0.0/16 via 192.168.7.1")
+    # its own tunnel and its routes are not a conflict
+    env["routes"] = env["routes"].replace("10.254.0.0/16 via 192.168.7.1 dev wg1 proto static\n", "")
+    env["addrs"] += "7: kervax-gre    inet 10.254.0.2/30 scope global kervax-gre\n"
+    env["routes"] += ("10.254.0.0/30 dev kervax-gre proto kernel scope link src 10.254.0.2\n"
+                      "local 10.254.0.2 dev kervax-gre table local proto kernel scope host src 10.254.0.2\n")
+    env["reply"] = dict(ANSWER)
+    assert mod.main(["x"]) == 0 and json.loads((tmp / "gre.json").read_text())["addr"] == "10.254.0.2"
+    # another pool of the panel is the node's own setting, not the panel's answer
+    (tmp / "gre-pool").write_text("192.168.1.0/24\n")
+    env["reply"] = lan
+    assert mod.main(["x"]) == 0 and json.loads((tmp / "gre.json").read_text())["addr"] == "192.168.1.2"
 
 
 def test_sync_removes_everything_only_when_explicitly_switched_off(sync):
@@ -296,6 +342,7 @@ def test_helper_script_rules():
     when = re.search(r'^KERVAX_SETUP_WHEN="([^"]+)"', src, re.M).group(1)
     assert not set(when) & set("{}'\\"), when
     assert "/api/agent/gre-wanted" in when
+    assert re.search(r"^KERVAX_SETUP_VERSION=0\.5  # ", src, re.M)
     # условие идет до set -e: подстановка в нем выполняется и при запуске самого скрипта
     assert src.index("KERVAX_SETUP_WHEN=") < src.index("set -euo pipefail")
     assert re.search(r"^KERVAX_SETUP_VERSION=[0-9.]+  # ", src, re.M)
@@ -318,6 +365,8 @@ case "$*" in
   "addr flush dev "*) [ -f "$D/$4" ] && sed -i 3d "$D/$4" && echo >> "$D/$4" ;;
   "addr add "*) [ -f "$D/$5" ] && { head -n 2 "$D/$5"; echo "$3"; } > "$D/x" && mv "$D/x" "$D/$5" ;;
   "link set "*) [ -f "$D/$3" ] ;;
+  "-o -4 addr show") cat "$D/../host-addrs" 2>/dev/null ;;
+  "-4 route show table all") cat "$D/../host-routes" 2>/dev/null ;;
   "-o link show") n=10; for f in "$D"/kvxg*; do [ -f "$f" ] && n=$((n+1)) && echo "$n: $(basename "$f")@NONE: <POINTOPOINT,NOARP,UP> mtu 1476"; done; echo "2: eth0: <UP> mtu 1500" ;;
 esac
 exit 0
@@ -385,3 +434,48 @@ case "$1" in status) echo "Status: active" ;; *) echo "$*" >> {ufw_log.as_posix(
     lst.write_text("# kervax-gre v1\n")
     assert run()[1:] == []
     assert not (ifs / "kvxg4").exists()
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="нет sh")
+def test_host_takes_only_a_30_of_the_pool_that_overlaps_nothing_of_the_host(tmp_path):
+    """The list is the panel container's file: a /30 outside the pool or over a network the host
+    already has is not brought up, and a tunnel of it left from before goes away."""
+    bin_dir, ifs = tmp_path / "bin", tmp_path / "ifs"
+    bin_dir.mkdir()
+    ifs.mkdir()
+    (bin_dir / "ip").write_bytes(IP_STUB.replace("{d}", ifs.as_posix()).encode())
+    (bin_dir / "ufw").write_bytes(b"#!/bin/sh\ncase \"$1\" in status) echo \"Status: active\" ;; esac\n")
+    for name in ("logger", "flock"):
+        (bin_dir / name).write_bytes(b"#!/bin/sh\n")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    (tmp_path / "host-addrs").write_text("2: eth0    inet 192.168.77.10/24 brd 192.168.77.255 scope global eth0\n"
+                                         "9: kvxg3    inet 10.254.0.1/30 scope global kvxg3\n")
+    (tmp_path / "host-routes").write_text("default via 192.168.77.1 dev eth0\n10.254.1.0/24 via 192.168.77.7 dev eth0\n"
+                                          "10.254.0.0/30 dev kvxg3 proto kernel scope link src 10.254.0.1\n")
+    (ifs / "kvxg6").write_text("198.51.100.12\n203.0.113.5\n192.168.77.1/30\n")   # left from before
+    lst = tmp_path / "gre_tunnels"
+    lst.write_text("# kervax-gre v1\nkvxg3 198.51.100.10 10.254.0.1/30 10.254.0.2\n"
+                   "kvxg6 198.51.100.12 192.168.77.1/30 192.168.77.2\n"
+                   "kvxg7 198.51.100.13 10.254.1.1/30 10.254.1.2\n"
+                   "kvxg8 198.51.100.14 10.254.0.9/30 10.254.0.9\n"
+                   "kvxg9 198.51.100.15 10.254.0.12/30 10.254.0.13\n")
+    env = dict(os.environ, PATH=f"{bin_dir.as_posix()}{os.pathsep}{os.environ['PATH']}",
+               KERVAX_GRE_LIST=lst.as_posix(), KERVAX_GRE_STATE=(tmp_path / "state").as_posix(),
+               KERVAX_GRE_LOCK=(tmp_path / "gre.lock").as_posix())
+    r = subprocess.run(["sh", HOST.as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
+    assert r.returncode == 0, r.stderr
+    applied = (tmp_path / "gre_tunnels.applied").read_text().splitlines()[1:]
+    assert applied == [
+        "kvxg3 198.51.100.10 203.0.113.5 ok",
+        "kvxg6 198.51.100.12 - err the tunnel network is outside the GRE pool 10.254.0.0/16",
+        "kvxg7 198.51.100.13 - err the tunnel network overlaps 10.254.1.0/24 of this host",
+        "kvxg8 198.51.100.14 - err the tunnel addresses are not two hosts of its /30",
+        "kvxg9 198.51.100.15 - err the tunnel addresses are not two hosts of its /30"], applied
+    assert sorted(p.name for p in ifs.iterdir()) == ["kvxg3"]
+    # the pool of a panel with KERVAX_GRE_POOL of its own is the host's setting
+    lst.write_text("# kervax-gre v1\nkvxg6 198.51.100.12 10.99.0.1/30 10.99.0.2\n")
+    r = subprocess.run(["sh", HOST.as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60,
+                       env=dict(env, KERVAX_GRE_POOL="10.99.0.0/16"))
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "gre_tunnels.applied").read_text().splitlines()[1:] == ["kvxg6 198.51.100.12 203.0.113.5 ok"]

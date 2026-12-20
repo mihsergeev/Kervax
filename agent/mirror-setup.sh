@@ -47,10 +47,14 @@ fi
 # 0.6: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
 #      every pull, verify and spool request stopped at flock. It is root's own now, 0600; the
 #      umask of the run stays as it was.
-KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.7: the condition below put the url of the agent config into curl's arguments unquoted, and root
+#      runs it: an agent config with "url=-o /etc/cron.d/x http://..." wrote a file as root. Only
+#      the first url= that is http(s):// with no white space is taken now, and it goes after --url.
+#      A spool request is read once, without following a symlink and without waiting on a FIFO.
+KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Only where the panel made this server a mirror (Backups -> Mirror servers). Being a mirror is a
 # decision of a person, not a property of the node: the playbook and the installer ask the panel.
-KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- $(sed -n s/^url=//p /etc/kervax-agent.conf 2>/dev/null)/api/agent/mirror-wanted | grep -qx yes"
+KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- --url $(sed -n -e /^url=https*:[/][/]/!d -e /[[:space:]]/d -e s/^url=//p -e q /etc/kervax-agent.conf 2>/dev/null)/api/agent/mirror-wanted | grep -qx yes"
 
 # apt without debconf questions and needrestart, with its own timeout (see the other helpers)
 apt_q() {
@@ -857,7 +861,8 @@ cmd_process_spool() {
         action) action="$v" ;;
         source) printf '%s\n' "$v" >> "$list" ;;
       esac
-    done < <(head -c 262144 "$req")
+    # read once: nofollow refuses a symlink swapped in after the check, nonblock a FIFO
+    done < <(timeout 5 dd if="$req" iflag=nofollow,nonblock bs=262144 count=1 status=none 2>/dev/null)
     rm -f "$req"
     out=""; ok=false
     case "$action" in

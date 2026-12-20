@@ -21,8 +21,9 @@ async def fleet_vulns(user: CurrentUser, session: SessionDep) -> dict:
         select(ServerPackages).where(ServerPackages.server_id.in_(ids)))).all()} if ids else {}
     out = []
     feeds: dict[str, dict] = {}
+    known: dict = {}
     for s in servers:
-        v = await vulns_mod.for_server(session, s, rows.get(s.id))
+        v = await vulns_mod.for_server(session, s, rows.get(s.id), loaded=True, feeds=known)
         if v["release"] and v["release"] not in feeds:
             feeds[v["release"]] = {"release": v["release"], "ts": v["feed_ts"], "gen": v["feed_gen"],
                                    "err": v["feed_err"]}

@@ -34,13 +34,17 @@
 # 0.5: a 401 or 403 from the panel removed the relay: the panel answers so for up to half a minute
 # while it is being updated, and the relay took itself off the node, port and all. Only an
 # authorized answer with enabled=false removes it now; any failed request keeps it and is retried.
+# 0.6: the condition below put the url of the agent config into curl's arguments unquoted, and root
+# runs it: an agent config with "url=-o /etc/cron.d/x http://..." wrote a file as root. Only the
+# first url= that is http(s):// with no white space is taken now, and it goes after --url.
 
-KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
 # Only where the relay is switched on in the panel: asked with this node's agent token, which
 # goes as the request body straight from the agent config (no quotes, braces or backslashes here:
-# the condition travels through the playbook and the panel's helper index as is). Assigned before
-# set -e: the command substitution in it runs here too, and must not end the script.
-KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- $(sed -n s/^url=//p /etc/kervax-agent.conf 2>/dev/null)/api/agent/relay-wanted | grep -qx yes"
+# the condition travels through the playbook and the panel's helper index as is, so the url is
+# checked by sed instead of quoted). Assigned before set -e: the command substitution in it runs
+# here too, and must not end the script.
+KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- --url $(sed -n -e /^url=https*:[/][/]/!d -e /[[:space:]]/d -e s/^url=//p -e q /etc/kervax-agent.conf 2>/dev/null)/api/agent/relay-wanted | grep -qx yes"
 set -euo pipefail
 
 HELPER_DIR=/lib65/kervax

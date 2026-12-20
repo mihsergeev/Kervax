@@ -2305,6 +2305,7 @@ async def evaluate_location_alerts(
         lines: list[str] = []  # строка на локацию: «🟢/🔴 Имя — доступен/недоступен»
         down_ids: list[int] = []
         n_up = n_down = 0
+        n_blind = 0  # сломанные прокси, про которые сайту нечего сказать: в отбое не считаются
         thr = max(c.alert_after_failures, 1)  # столько же подряд-сбоев, как для основного алерта
         locations = effective_locations(c, enabled)
         for loc in locations:
@@ -2315,6 +2316,8 @@ async def evaluate_location_alerts(
                     lines.append(f"🔴 {loc.name} — недоступен")
                     down_ids.append(loc.id)
                     n_down += 1
+                else:
+                    n_blind += 1
                 continue
             if not loc.url:  # прямая = основная проверка
                 st, cf = c.last_status, c.consecutive_fails
@@ -2353,7 +2356,9 @@ async def evaluate_location_alerts(
                     ("locpart", c.name, "", "\n".join(lines), None, c.id,
                      ("loc_notified", down_ids), "")
                 )
-        elif n_up and n_up == len(locations):  # все точки подтвердили, что сайт доступен
+        elif n_up and n_up == len(locations) - n_blind:
+            # все точки, которым можно верить, подтвердили, что сайт доступен. Сломанный прокси
+            # другой страны отбой не держит: раньше "недоступен из RU" висел, пока не починят KZ
             if prev is not None or c.loc_partial_since is not None:
                 state_updates.append((c.id, None, None))
             # Отбой — только по алерту, который действительно был отправлен.
@@ -3203,9 +3208,26 @@ def cron_job_items(rep: dict, now: datetime, dumps: bool, state: dict | None = N
     for cj in kube_cron.cronjobs(rep):
         if _looks_dump_cron(cj) != dumps:
             continue
-        if (it := kube_cron.issue(rep, cj, now, state, dumps)) is not None:
+        try:
+            it = kube_cron.issue(rep, cj, now, state, dumps)
+        except Exception:  # noqa: BLE001
+            # Странное поле одного CronJob (новый агент, свой отчет) стоит только его признака.
+            # Раньше исключение уходило в one_server, и у сервера молчали все алерты, даже диск
+            _cron_bad_once(kube_cron.key(cj))
+            continue
+        if it is not None:
             out[kube_cron.key(cj)] = it
     return out
+
+
+_CRON_BAD_LOGGED: set[str] = set()
+
+
+def _cron_bad_once(name: str) -> None:
+    """В лог один раз на CronJob: разбор идет каждый тик и из карточки сервера."""
+    if name not in _CRON_BAD_LOGGED and len(_CRON_BAD_LOGGED) < 1000:
+        _CRON_BAD_LOGGED.add(name)
+        log.exception("CronJob %s: не разобрать, признак пропущен", name)
 
 
 def cron_job_issues(rep: dict, now: datetime, dumps: bool, state: dict | None = None) -> dict[str, str]:

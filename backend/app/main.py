@@ -3,8 +3,9 @@ import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DBAPIError
 
 from app.api import (
     alert_rechecks,
@@ -71,6 +72,22 @@ def _enforce_secrets(settings) -> None:
         )
 
 
+# SQLSTATE значений, которые PostgreSQL не принимает из запроса: 22000 - asyncpg не закодировал
+# параметр (id больше int4), 22001 - строка длиннее колонки, 22003 - переполнение числа, 22021 и
+# 22P05 - NUL в строке. Деление на ноль и кривые приведения (тоже класс 22) - ошибки самой панели
+_BAD_VALUE_CODES = frozenset({"22000", "22001", "22003", "22021", "22P05"})
+
+
+async def _bad_db_value(request: Request, exc: DBAPIError) -> JSONResponse:
+    """Значение, которое PostgreSQL не принимает, - ошибка запроса, а не панели: NUL в имени
+    сервера, заголовке окна, логине или ?q= истории, id больше int4 в пути или теле. Раньше это
+    500 на любой странный ввод; теперь 422 без текста SQL. Прочие ошибки базы - как были (500)."""
+    code = str(getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None) or "")
+    if code not in _BAD_VALUE_CODES:
+        raise exc
+    return JSONResponse({"detail": "Недопустимое значение в запросе"}, status_code=422)
+
+
 def create_app() -> FastAPI:
     # httpx на INFO печатает URL каждого запроса, а токен Telegram-бота живёт ПРЯМО
     # В URL (/bot<token>/sendMessage) — иначе валидный секрет оседает в логах, куда
@@ -125,6 +142,7 @@ def create_app() -> FastAPI:
     )
     app.state.engine = engine
     app.state.session_factory = session_factory
+    app.add_exception_handler(DBAPIError, _bad_db_value)
 
     # пометка "админ вошел под чужой учеткой" живет на запрос, сбрасываем ее в начале каждого
     app.add_middleware(impersonate.ResetMiddleware)

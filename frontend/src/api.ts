@@ -20,22 +20,42 @@ export { getToken, setToken } from './sessionToken'
 const IMP_ADMIN_KEY = 'kervax_admin_token'
 const IMP_ID_KEY = 'kervax_imp_id'
 
-// вход, начатый до обновления, лежал в localStorage: забирает первая открытая вкладка
-for (const key of [IMP_ADMIN_KEY, IMP_ID_KEY]) {
-  const old = localStorage.getItem(key)
-  if (old !== null) {
-    if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, old)
-    localStorage.removeItem(key)
+// вход, начатый до обновления, лежал в localStorage: забирает первая открытая вкладка.
+// Хранилище браузер может запретить (SecurityError): тогда переносить нечего, а модуль не должен
+// падать при загрузке - иначе белый экран вместо входа
+try {
+  for (const key of [IMP_ADMIN_KEY, IMP_ID_KEY]) {
+    const old = localStorage.getItem(key)
+    if (old !== null) {
+      if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, old)
+      localStorage.removeItem(key)
+    }
+  }
+} catch {
+  // хранилища нет
+}
+
+// без sessionStorage входа под чужой учеткой в этой вкладке просто нет: startImpersonation
+// упадет на записи с ошибкой, остальное работает
+function impGet(key: string): string | null {
+  try {
+    return sessionStorage.getItem(key)
+  } catch {
+    return null
   }
 }
 
 export function impersonating(): boolean {
-  return !!sessionStorage.getItem(IMP_ADMIN_KEY)
+  return !!impGet(IMP_ADMIN_KEY)
 }
 
 export function forgetImpersonation(): void {
-  sessionStorage.removeItem(IMP_ADMIN_KEY)
-  sessionStorage.removeItem(IMP_ID_KEY)
+  try {
+    sessionStorage.removeItem(IMP_ADMIN_KEY)
+    sessionStorage.removeItem(IMP_ID_KEY)
+  } catch {
+    // хранилища нет - и забывать нечего
+  }
 }
 
 export type ImpersonateOut = { access_token: string; imp_id: number; username: string; expires_at: string }
@@ -53,10 +73,9 @@ export async function startImpersonation(userId: number): Promise<ImpersonateOut
 // Вернуться к себе: токен админа на место, вход закрывается на сервере (его токен перестает
 // действовать сразу). Закрытие - уже с токеном админа: токен входа к этому времени мог истечь
 export async function stopImpersonation(): Promise<void> {
-  const own = sessionStorage.getItem(IMP_ADMIN_KEY)
-  const id = sessionStorage.getItem(IMP_ID_KEY)
-  sessionStorage.removeItem(IMP_ADMIN_KEY)
-  sessionStorage.removeItem(IMP_ID_KEY)
+  const own = impGet(IMP_ADMIN_KEY)
+  const id = impGet(IMP_ID_KEY)
+  forgetImpersonation()
   setToken(own)
   setReadOnly(false) // дальше запросы с токеном админа, даже если смотрели глазами наблюдателя
   if (own && id) {
@@ -73,8 +92,8 @@ export async function stopImpersonation(): Promise<void> {
 // sendBeacon: тот заголовков не шлет. false - вход закончен или токен админа уже не годится,
 // null - не узнали (нет связи), вход это не заканчивает
 export async function impersonationAlive(leaving = false): Promise<boolean | null> {
-  const own = sessionStorage.getItem(IMP_ADMIN_KEY)
-  const id = sessionStorage.getItem(IMP_ID_KEY)
+  const own = impGet(IMP_ADMIN_KEY)
+  const id = impGet(IMP_ID_KEY)
   if (!own || !id) return null
   try {
     const res = await fetch(`/api/users/impersonation/${id}/alive`, {

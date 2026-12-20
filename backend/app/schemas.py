@@ -277,6 +277,16 @@ class ApiTokenCreatedOut(ApiTokenOut):
 _METHOD = "^(GET|HEAD|POST|PUT|OPTIONS)$"
 
 
+# Заглушки (alert_mutes): тип алерта или пункт с отпечатком. Самые длинные - "cron:<где>|<команда>"
+# и подобные, как kind у снуза (AlertSnoozeIn, до 480). Список был без потолка: два запроса по 10 МБ
+# от редактора одной группы раздули GET /api/servers у любого зрителя до 20 МБ, а 20 000 ключей
+# держали event loop секунды. 1000 - с большим запасом: ключи ставят по одному пункту или списком
+# пунктов одного сервера (обновления ОС, порты), сотни уже редкость
+MUTE_KEY_MAX = 512
+MUTES_MAX = 1000
+MuteKeys = Annotated[list[Annotated[str, Field(max_length=MUTE_KEY_MAX)]], Field(max_length=MUTES_MAX)]
+
+
 class CheckCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     type: CheckType
@@ -310,7 +320,7 @@ class CheckCreate(BaseModel):
     domain_warn_days: list[int] = [7, 1]
     check_locations: bool = False  # локации опциональны — по умолчанию не через прокси
     location_ids: list[int] | None = None
-    alert_mutes: list[str] | None = None  # типы алертов, заглушённые для этого монитора
+    alert_mutes: MuteKeys | None = None  # типы алертов, заглушённые для этого монитора
 
     # additional paths of the same site, checked with the main address (see checks.extra_paths_of)
     extra_paths: list[str] = []
@@ -452,7 +462,7 @@ class CheckUpdate(BaseModel):
     domain_warn_days: list[int] | None = None
     check_locations: bool | None = None
     location_ids: list[int] | None = None
-    alert_mutes: list[str] | None = None
+    alert_mutes: MuteKeys | None = None
 
     extra_paths: list[str] | None = None
 
@@ -553,8 +563,8 @@ class AlertSnoozeIn(BaseModel):
 class AlertMutesIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    add: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
-    remove: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    add: list[Annotated[str, Field(min_length=1, max_length=MUTE_KEY_MAX)]] = Field(default_factory=list, max_length=MUTES_MAX)
+    remove: list[Annotated[str, Field(min_length=1, max_length=MUTE_KEY_MAX)]] = Field(default_factory=list, max_length=MUTES_MAX)
     replace_same_group: bool = False
 
 
@@ -1550,7 +1560,7 @@ class ServerUpdate(BaseModel):
     # переопределения по очередям: {"<источник>|<vhost>/<имя>": порог}, 0 = не алертить
     queue_alert_over: dict | None = None
     disk_temp_alert_c: int | None = Field(default=None, ge=0, le=120)
-    alert_mutes: list[str] | None = None  # типы, заглушённые для этого сервера
+    alert_mutes: MuteKeys | None = None  # типы, заглушённые для этого сервера
     backup_not_required: bool | None = None  # «бэкап на сервере не требуется» (снять алерт)
     db_dumps_ok: bool | None = None  # «дампы СУБД настроены отдельно»
     backup_deadline_hour: int | None = Field(default=None, ge=0, le=23)  # окно бэкапа: до часа
@@ -2305,8 +2315,9 @@ class AgentReportIn(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _sane_numbers(cls, data):
-        # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет
-        data = report_data.finite(data, _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
+        # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет.
+        # То же с NUL в строках (os, local_ip, имя контейнера): заменяем, а не теряем отчет
+        data = report_data.finite(report_data.nul_free(data), _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
         if isinstance(data, dict):
             # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
             # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,

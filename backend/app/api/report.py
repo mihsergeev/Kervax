@@ -333,7 +333,10 @@ async def report(user: CurrentUser, session: SessionDep, days: int = Query(7, ge
     until = now
     since = now - timedelta(days=days)
     prev_since = since - timedelta(days=days)
-    keep = get_settings().sample_retention_days
+    # сроки хранения - из настроек панели (их меняет админ), а не из env: при 7 днях в панели и
+    # 90 в env отчет за неделю показывал "было 0 инцидентов" по уже вычищенному периоду
+    keep_days = await settings_store.get_retention(session, get_settings())
+    keep = keep_days["sample_days"]
     sections = set(user_sections(user))
     cfg = await settings_store.get_alert_config(session, get_settings())
     tz = cfg.get("tz") or "Europe/Moscow"
@@ -350,7 +353,7 @@ async def report(user: CurrentUser, session: SessionDep, days: int = Query(7, ge
     if "servers" in sections:
         out["servers"] = await _servers(session, user, since, until, prev_since, now, buckets)
         # минутные метрики живут server_metric_retention_days: иначе прошлый период пустой
-        out["servers"]["prev_ok"] = days * 2 <= get_settings().server_metric_retention_days
+        out["servers"]["prev_ok"] = days * 2 <= keep_days["server_days"]
         srv_ids = {i for (i,) in (await session.execute(
             scope_query(user, select(Server.id), Server, "servers"))).all()}
     out["noise"] = await _noise(session, user, since, until, prev_since, buckets, sections)

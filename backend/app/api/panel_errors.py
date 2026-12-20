@@ -10,6 +10,7 @@ from sqlalchemy import func, or_, select, update
 
 from app import audit, impersonate
 from app import panel_errors as pe
+from app.db import LIKE_ESCAPE, like_escape
 from app.deps import AdminUser, CurrentUser, SessionDep
 from app.models import PanelError
 
@@ -149,10 +150,10 @@ async def list_errors(
     if kind in pe.KINDS:
         query = query.where(PanelError.kind == kind)
     if q.strip():
-        like = f"%{q.strip()[:100]}%"
-        query = query.where(or_(PanelError.message.ilike(like), PanelError.action.ilike(like),
-                                PanelError.username.ilike(like), PanelError.server_name.ilike(like),
-                                PanelError.page.ilike(like), PanelError.detail.ilike(like)))
+        like = f"%{like_escape(q.strip()[:100])}%"
+        query = query.where(or_(*(col.ilike(like, escape=LIKE_ESCAPE) for col in (
+            PanelError.message, PanelError.action, PanelError.username, PanelError.server_name,
+            PanelError.page, PanelError.detail))))
     rows = list(await session.scalars(query.order_by(PanelError.last_at.desc()).limit(_SHOWN + 1)))
     by = {k: int(n) for k, n in (await session.execute(_counts_q())).all()}
     day = await session.scalar(select(func.count()).select_from(PanelError).where(

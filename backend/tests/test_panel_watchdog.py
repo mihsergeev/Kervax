@@ -55,6 +55,20 @@ def test_watchdog_short_alarm_persistent_debounce_and_recovery(tmp_path, problem
     assert 'back to normal' in capture.read_text(encoding='utf-8')
 
 
+# argv of a curl call, then the lines of its config from stdin (-K -) as cfg:<line>
+CURL_STUB = ('#!/bin/sh\nprintf "%s\\n" "$@" >> "$ARGS"\n'
+             'k=""; for a in "$@"; do [ "$k" = -K ] && [ "$a" = - ] && sed "s/^/cfg:/" >> "$ARGS"; k=$a; done\n'
+             'printf "==\\n" >> "$ARGS"\n')
+
+
+def _url(call):
+    """The address of a curl call: only in its config on stdin, never in argv."""
+    assert '--url' not in call and not any(a.startswith('http') for a in call), call
+    urls = [a[len('cfg:url = "'):-1] for a in call if a.startswith('cfg:url = "') and a.endswith('"')]
+    assert len(urls) == 1, call
+    return urls[0]
+
+
 def _watchdog_curl_calls(tmp_path, values, extra='', link=False, rc=0):
     """Run the watchdog against a failing heartbeat; return the argv of every curl call.
     link: the heartbeat path is a symlink to the written file."""
@@ -65,7 +79,7 @@ def _watchdog_curl_calls(tmp_path, values, extra='', link=False, rc=0):
     bindir.mkdir()
     args, state, heartbeat = (tmp_path/name for name in ('args.txt', 'state', 'heartbeat'))
     curl = bindir/'curl'
-    curl.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$ARGS"\nprintf "==\\n" >> "$ARGS"\n',
+    curl.write_text(CURL_STUB,
                     encoding='utf-8', newline='\n')
     curl.chmod(0o755)
     env = {**os.environ, 'PATH': str(bindir)+os.pathsep+os.environ['PATH'], 'ARGS': args.as_posix(),
@@ -91,11 +105,15 @@ def test_watchdog_heartbeat_values_never_become_curl_options(tmp_path):
         'tg_token': '123456:TEST-token', 'tg_chat': '-1001234567890',
         'tg_api': 'file:///etc/passwd', 'webhook': f'-K{hb}'},
         extra=f'url=file:///etc/passwd\noutput={(tmp_path/"pwned").as_posix()}\n')
-    assert not [a for call in calls for a in call if a.startswith('-K') or hb in a]
+    assert not [a for call in calls for a in call if (a.startswith('-K') and a != '-K') or hb in a]
+    # -K only ever reads the config this script pipes in
+    assert all(call[call.index('-K')+1] == '-' for call in calls if '-K' in call)
     assert len(calls) == 1, calls
     tg = calls[0]
     # a broken mirror address falls back to the default API; a negative chat id still works
-    assert tg[tg.index('--url')+1] == 'https://api.telegram.org/bot123456:TEST-token/sendMessage'
+    assert _url(tg) == 'https://api.telegram.org/bot123456:TEST-token/sendMessage'
+    # the bot token is never in argv: /proc/<pid>/cmdline is open to every user of the host
+    assert not [a for a in tg if 'TEST-token' in a and not a.startswith('cfg:')]
     assert 'chat_id=-1001234567890' in tg
     assert tg[tg.index('--proto')+1] == '=http,https'
 
@@ -104,7 +122,7 @@ def test_watchdog_sends_to_https_webhook_and_mirror_via_url(tmp_path):
     calls = _watchdog_curl_calls(tmp_path, {
         'tg_token': '123456:TEST-token', 'tg_chat': '@alerts_example', 'tg_api': 'http://[2001:db8::1]:8081',
         'webhook': 'https://hook.example.test/kervax'})
-    urls = sorted(call[call.index('--url')+1] for call in calls)
+    urls = sorted(_url(call) for call in calls)
     assert urls == ['http://[2001:db8::1]:8081/bot123456:TEST-token/sendMessage', 'https://hook.example.test/kervax']
     assert all(call[call.index('--proto')+1] == '=http,https' for call in calls)
     # -q first: root's ~/.curlrc is not read; -g: no [1-99999] globbing in the address
@@ -144,7 +162,8 @@ def test_watchdog_symlinked_heartbeat_counts_as_missing(tmp_path):
 
 
 @pytest.mark.parametrize('token,chat', [('-o/tmp/x', '-1001234567890'), ('123456:TEST-token', '-100 123'),
-                                        ('123456:TEST-token', '-K/tmp/x'), ('123456:TEST-token', '-')])
+                                        ('123456:TEST-token', '-K/tmp/x'), ('123456:TEST-token', '-'),
+                                        ('123:x"\noutput = "/tmp/x', '-1001234567890'), ('123:x\\', '-1001234567890')])
 def test_watchdog_skips_unsafe_telegram_values(tmp_path, token, chat):
     calls = _watchdog_curl_calls(tmp_path, {'tg_token': token, 'tg_chat': chat})
     assert calls == []
@@ -165,7 +184,7 @@ def test_watchdog_drops_webhook_with_control_characters(tmp_path):
         'tg_token': '123456:TEST-token', 'tg_chat': '-1001234567890',
         'webhook': 'https://hook.example.test/kervax\r'})
     assert len(calls) == 1, calls
-    assert calls[0][calls[0].index('--url')+1] == 'https://api.telegram.org/bot123456:TEST-token/sendMessage'
+    assert _url(calls[0]) == 'https://api.telegram.org/bot123456:TEST-token/sendMessage'
 
 
 # --- JSON вебхука, путь к пульсу, отсутствие пульса ---
@@ -186,7 +205,7 @@ def _isolated_run(tmp_path, values, python: bool, env_extra=None, heartbeat=True
     if python:
         (bindir/'python3').symlink_to(sys.executable)
     for name, body in {
-        'curl': '#!/bin/sh\nprintf "%s\\n" "$@" >> "$ARGS"\nprintf "==\\n" >> "$ARGS"\n',
+        'curl': CURL_STUB,
         'hostname': '#!/bin/sh\nprintf "panel-fixture\\n"\n',
         'logger': '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSLOG"\n',
         'docker': '#!/bin/sh\ncase "$*" in *working_dir*) printf "%s\\n" "$PANEL_WD" ;; *) exit 1 ;; esac\n',

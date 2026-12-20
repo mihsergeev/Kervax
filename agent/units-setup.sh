@@ -48,9 +48,14 @@
 # 0.11: a read after the cursor that ran out of time was replayed by dates from the start of the
 # retained week, a window a run: oom.json stayed as it was for 14 runs and more, and fresh OOM kills
 # came late. The replay starts at the time of the entry of the cursor now.
+#
+# 0.12: the journal sent to the panel showed the secret of "password": "x" (JSON: the value opens
+# with a quote) and of --password x / --token x (a flag and its value apart). Both are hidden now.
+# A spool request is read once, without following a symlink and without waiting on a FIFO:
+# swapped in between the check and the read, either one held the helper.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.11  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.12  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads systemctl and the journal
 
 HELPER_DIR=/lib65/kervax
@@ -338,9 +343,14 @@ journal_out() {
   if [ "$unit" = _kernel ]; then jfiles $(($(date +%s) - since * 60)); else jfiles $(($(date +%s) - since * 60)) "" all; fi
   jctl 30 ${sel[@]+"${sel[@]}"} --since "-${since}min" -n "$lines" -p "$prio" \
     -o short-iso --no-pager > "$tmp" 2>&1
-  # secrets in the lines: values after password=, token= and the like, Bearer and Basic, user:password@
+  # secrets in the lines: values after password=, token= and the like, a quoted one to its quote
+  # (JSON "password": "x y", also escaped once or more: \"token\":\"x\" in a command line systemd
+  # logs), after --password, --db-token and the like with a space, Bearer and Basic, user:password@
   head -c 300000 "$tmp" | sed -E \
-    -e 's/((pass(word|wd)?|secret|token|api[_-]?key|authorization)["'"'"']?[[:space:]]*[=:][[:space:]]*)(bearer[[:space:]]+|basic[[:space:]]+)?[^[:space:]"'"'"',;&]+/\1\4***/Ig' \
+    -e 's/("[^"]*(pass(word|wd)?|secret|token|api[_-]?key|authorization)[^"]*"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)*"/\1***"/Ig' \
+    -e 's/((pass(word|wd)?|secret|token|api[_-]?key|authorization)(\\*["'"'"'])?[[:space:]]*[=:][[:space:]]*\\*["'"'"'])[^"'"'"'\\]+/\1***/Ig' \
+    -e 's/((pass(word|wd)?|secret|token|api[_-]?key|authorization)(\\*["'"'"'])?[[:space:]]*[=:][[:space:]]*)(bearer[[:space:]]+|basic[[:space:]]+)?[^[:space:]"'"'"',;&\\]+/\1\5***/Ig' \
+    -e 's/((^|[[:space:]])--?[A-Za-z0-9_.-]*(pass(word|wd)?|secret|token|api[_-]?key)[A-Za-z0-9_.-]*[[:space:]]+)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^[:space:]"'"'"'-][^[:space:]]*)/\1***/Ig' \
     -e 's/(bearer|basic)[[:space:]]+[A-Za-z0-9._~+\/=-]{8,}/\1 ***/Ig' \
     -e 's#(://[^/:@[:space:]]+:)[^/@[:space:]]+@#\1***@#g' \
     | gzip -c | base64 | tr -d '\n'
@@ -369,7 +379,8 @@ process_spool() {
     while IFS= read -r line; do
       k=${line%%=*}; v=${line#*=}
       case "$k" in op) op=$v ;; unit) unit=$v ;; since) since=$v ;; lines) lines=$v ;; prio) prio=$v ;; esac
-    done < <(head -c 4096 "$req")
+    # read once: nofollow refuses a symlink swapped in after the check, nonblock a FIFO
+    done < <(timeout 5 dd if="$req" iflag=nofollow,nonblock bs=4096 count=1 status=none 2>/dev/null)
     rm -f "$req"
     ok=false
     if [ "$op" = journal ]; then

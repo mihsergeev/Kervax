@@ -1566,8 +1566,14 @@ async def _target_ok(typ: str, target: str, dns_server: str, user) -> bool:
     host = _target_host(typ, target)
     if typ in ("http", "cert") and not host:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Неверный адрес для проверки")
+    resolver = (dns_server or "").strip() if typ == "dns" else ""
+    if typ == "dns" and not resolver:
+        # Без своего резолвера имя спрашивают у резолвера контейнера панели, а он знает имена
+        # docker-сети: редактор пробой "db" узнавал адрес базы. К имени - та же политика, что к
+        # хосту http/tcp (без точки, .local, .internal, внутренний адрес - только админ)
+        host = (target or "").strip()
     internal = False
-    for host in (host, (dns_server or "").strip() if typ == "dns" else ""):
+    for host in (host, resolver):
         if not host:
             continue
         cls = await net_guard.host_class(host)
@@ -2034,8 +2040,10 @@ async def check_history(
     hours: int = Query(default=24, ge=1, le=720),
     location_id: int | None = Query(default=None),
     ip: str | None = Query(default=None, max_length=64),  # график по конкретному IP
-    from_ts: float | None = Query(default=None),  # unix-сек — произвольный диапазон (зум)
-    to_ts: float | None = Query(default=None),
+    # unix-секунды, произвольный диапазон (зум). Границы - не только смысл: 1e300 или inf
+    # роняли datetime.fromtimestamp (OverflowError/OSError) в 500
+    from_ts: float | None = Query(default=None, ge=0, le=4102444800),
+    to_ts: float | None = Query(default=None, ge=0, le=4102444800),
 ) -> CheckHistoryOut:
     check = await _get_or_404(check_id, session, user)
     now = datetime.now(timezone.utc)

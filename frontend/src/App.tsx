@@ -4,6 +4,7 @@ import { isCurrentSession, TOKEN_KEY } from './sessionToken'
 import { AuthProvider } from './auth'
 import { useI18n, type Lang } from './i18n'
 import { useUrlSection } from './deeplink'
+import { useEscape } from './useEscape'
 import { BrandLogo, useBranding } from './BrandLogo'
 import { AboutModal } from './AboutModal'
 import { AccountModal } from './AccountModal'
@@ -240,6 +241,11 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false)
   // кнопка ⚙: окно настроек интерфейса возвращает фокус на нее
   const gearRef = useRef<HTMLButtonElement>(null)
+  // Esc закрывает меню ⚙ и возвращает фокус на кнопку, как у меню в карточках
+  useEscape(() => {
+    setMenuOpen(false)
+    gearRef.current?.focus()
+  }, menuOpen)
   const [modal, setModal] = useState<Modal>(null)
   // Ctrl+K (на любой раскладке - по коду клавиши) или "/" вне поля ввода - поиск по парку.
   // Поверх открытого окна поиск не встает: подмена размонтировала бы его без вопроса о несохраненном
@@ -586,6 +592,8 @@ export default function App() {
               className="ghost icon-btn"
               onClick={() => setMenuOpen((v) => !v)}
               aria-label={t('Меню')}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
             >
               <span className="menu-gear">⚙</span>
               {errCount + deliveryCount > 0 && (

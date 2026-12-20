@@ -543,8 +543,16 @@ EOF
 # the agent (2.56+) dials the panel's inner address in the GRE tunnel; the gre-setup helper
 # keeps it from now on and removes it when the tunnel stops answering
 [ -n "$CONNECT" ] && printf 'connect=%s\n' "$CONNECT" >> "$CONF"
-chown kervax "$CONF" 2>/dev/null || true
 chmod 0600 "$CONF"
+# root's file the agent reads through its group: the agent never writes it, and a file of its own
+# was the agent's to rewrite where ProtectSystem=strict is not known (systemd before 232, CentOS 7):
+# a url= of its choice went to the helper conditions root runs here and in the playbook. Without a
+# group of its own (adduser --system puts it in nogroup) it stays the agent's file, 0600
+if [ "$(id -gn kervax 2>/dev/null)" = kervax ] && chown root:kervax "$CONF" 2>/dev/null; then
+  chmod 0640 "$CONF"
+else
+  chown kervax "$CONF" 2>/dev/null || true
+fi
 umask 022
 
 # single unit (default)

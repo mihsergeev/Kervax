@@ -28,7 +28,14 @@ set -euo pipefail
 # arguments.
 # 0.16: with nothing listening on *6443 the empty grep of the API port stopped the setup under
 # set -e and pipefail before kube.json was written (6443 is the default, it stays the default).
-KERVAX_SETUP_VERSION=0.16  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.17: the admission policy held only the pod template, and a patch could still change the rest of
+# the workload: ownerReferences to an object that does not exist (the garbage collector deletes the
+# workload) or persistentVolumeClaimRetentionPolicy Delete with replicas 0 (the PVCs of a
+# StatefulSet and their data go). The rest of the spec, the workload's own labels, annotations,
+# ownerReferences and finalizers, and the finalizers and ownerReferences of the template stay as
+# they are now. The restart annotation the agent sets is kervax.io/restartedAt: the policy allowed
+# only kubectl's kubectl.kubernetes.io/restartedAt and refused every rollout restart from the panel.
+KERVAX_SETUP_VERSION=0.17  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all - read by the installer and by the ansible
 # playbook, and evaluated as a shell condition ON THE NODE.
 KERVAX_SETUP_WHEN="command -v k0s >/dev/null 2>&1 || command -v k3s >/dev/null 2>&1 || command -v microk8s >/dev/null 2>&1 || command -v kubelet >/dev/null 2>&1 || [ -e /etc/kubernetes/admin.conf ] || [ -d /var/lib/k0s ]"
@@ -79,20 +86,59 @@ spec:
     - name: kervax-agent
       expression: request.userInfo.username == "system:serviceaccount:kube-system:kervax-agent"
   variables:
+    # the agent's own annotation and the one of kubectl rollout restart
     - name: rs
-      expression: '"kubectl.kubernetes.io/restartedAt"'
+      expression: '["kervax.io/restartedAt", "kubectl.kubernetes.io/restartedAt"]'
     - name: na
       expression: object.spec.template.metadata.?annotations.orValue({})
     - name: oa
       expression: oldObject.spec.template.metadata.?annotations.orValue({})
+    - name: kind
+      expression: request.kind.kind
+    # the API server itself bumps this one on a DaemonSet whose template changes
+    - name: gen
+      expression: '"deprecated.daemonset.template.generation"'
+    - name: wna
+      expression: object.metadata.?annotations.orValue({})
+    - name: woa
+      expression: oldObject.metadata.?annotations.orValue({})
   validations:
     - expression: object.spec.template.spec == oldObject.spec.template.spec
       message: the kervax agent may only restart a workload (restartedAt), not change its pod spec
     - expression: >-
-        object.spec.template.metadata.?labels.orValue({}) == oldObject.spec.template.metadata.?labels.orValue({})
-        && variables.na.all(k, k == variables.rs || (k in variables.oa && variables.oa[k] == variables.na[k]))
-        && variables.oa.all(k, k == variables.rs || k in variables.na)
+        object.spec.template.metadata.?labels == oldObject.spec.template.metadata.?labels
+        && object.spec.template.metadata.?finalizers == oldObject.spec.template.metadata.?finalizers
+        && object.spec.template.metadata.?ownerReferences == oldObject.spec.template.metadata.?ownerReferences
+        && variables.na.all(k, k in variables.rs || (k in variables.oa && variables.oa[k] == variables.na[k]))
+        && variables.oa.all(k, k in variables.rs || k in variables.na)
       message: the kervax agent may only change the restartedAt annotation of the pod template
+    # the rest of the workload as it is: an owner that does not exist gets it deleted by the garbage
+    # collector, a retention policy Delete with replicas 0 deletes the PVCs of a StatefulSet
+    - expression: >-
+        object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences
+        && object.metadata.?finalizers == oldObject.metadata.?finalizers
+        && object.metadata.?labels == oldObject.metadata.?labels
+        && variables.wna.all(k, k == variables.gen || (k in variables.woa && variables.woa[k] == variables.wna[k]))
+        && variables.woa.all(k, k == variables.gen || k in variables.wna)
+      message: the kervax agent may not change the owners, finalizers, labels or annotations of a workload
+    - expression: >-
+        object.spec.?replicas == oldObject.spec.?replicas
+        && object.spec.selector == oldObject.spec.selector
+        && object.spec.?minReadySeconds == oldObject.spec.?minReadySeconds
+        && object.spec.?revisionHistoryLimit == oldObject.spec.?revisionHistoryLimit
+        && (variables.kind != "Deployment"
+            || (object.spec.?strategy == oldObject.spec.?strategy
+                && object.spec.?paused == oldObject.spec.?paused
+                && object.spec.?progressDeadlineSeconds == oldObject.spec.?progressDeadlineSeconds))
+        && (variables.kind != "StatefulSet"
+            || (object.spec.?updateStrategy == oldObject.spec.?updateStrategy
+                && object.spec.?serviceName == oldObject.spec.?serviceName
+                && object.spec.?podManagementPolicy == oldObject.spec.?podManagementPolicy
+                && object.spec.?volumeClaimTemplates == oldObject.spec.?volumeClaimTemplates
+                && object.spec.?persistentVolumeClaimRetentionPolicy == oldObject.spec.?persistentVolumeClaimRetentionPolicy
+                && object.spec.?ordinals == oldObject.spec.?ordinals))
+        && (variables.kind != "DaemonSet" || object.spec.?updateStrategy == oldObject.spec.?updateStrategy)
+      message: the kervax agent may only restart a workload, not change its spec
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

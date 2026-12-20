@@ -102,6 +102,41 @@ def _bad(v) -> bool:
     return isinstance(v, float) and not math.isfinite(v)
 
 
+NUL_SUB = "\ufffd"
+
+
+def nul_free(data):
+    """NUL (U+0000) в строках разобранного JSON -> U+FFFD (на месте, и в ключах). JSON его
+    допускает ("\\u0000"), а PostgreSQL в text и json-колонке - нет: строка ОС, имя контейнера или
+    вывод docker logs с одним NUL роняли запись целиком 500, а через алерты - и стадию сборщика.
+    Обычный отчет без NUL - одна проверка на скорости C, без обхода."""
+    try:
+        if "\\u0000" not in json.dumps(data):
+            return data
+    except (ValueError, TypeError, RecursionError):
+        pass
+    if isinstance(data, str):
+        return data.replace("\x00", NUL_SUB)
+    stack = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k in [k for k in cur if isinstance(k, str) and "\x00" in k]:
+                cur[k.replace("\x00", NUL_SUB)] = cur.pop(k)
+            items = cur.items()
+        elif isinstance(cur, list):
+            items = enumerate(cur)
+        else:
+            continue
+        for k, v in list(items):
+            if isinstance(v, str):
+                if "\x00" in v:
+                    cur[k] = v.replace("\x00", NUL_SUB)
+            elif isinstance(v, (dict, list)):
+                stack.append(v)
+    return data
+
+
 def finite(data, drop=frozenset(), zero=frozenset()):
     """Убирает из разобранного JSON отчета NaN и Infinity (на месте). Разбор JSON их принимает, а
     колонка json в PostgreSQL - нет: отчет с одним NaN в любом блоке не сохранялся целиком.

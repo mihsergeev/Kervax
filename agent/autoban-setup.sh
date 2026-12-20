@@ -26,9 +26,15 @@
 # 0.3: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
 # every run and spool request stopped at flock. It is root's own now, 0600; the umask of the
 # run stays as it was.
+# 0.4: a private source took the last X-Forwarded-For field from anyone: behind an L4 forwarder
+# (docker-proxy, a TCP balancer) the header comes from the client as is, and a scanner could get
+# any address banned, the admin's or the panel's. The field is believed only from the addresses
+# nginx itself trusts (set_real_ip_from, from webserver-setup's report) and from the node's own
+# list /etc/kervax/autoban-proxies. A request of the panel is read once, without following a
+# symlink and without waiting on a FIFO.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
 # Where nginx runs (on the host, in a container or a pod: pgrep sees them all) - the same sign
 # webserver-setup builds its log map by, and caddy:* lines have no log to read anyway. Not the map
 # itself: its timer writes it only minutes after the install, and a node installed in one pass got
@@ -64,6 +70,8 @@ OUT=${KERVAX_AUTOBAN_OUT:-/var/lib/kervax/report.d/autoban.json}
 MAP=${KERVAX_AUTOBAN_MAP:-/var/lib/kervax/web-logs.tsv}
 CONF=${KERVAX_AUTOBAN_CONF:-/etc/kervax/autoban.conf}
 NODE_ALLOW=${KERVAX_AUTOBAN_ALLOW:-/etc/kervax/autoban-allow}
+NODE_PROXIES=${KERVAX_AUTOBAN_PROXIES:-/etc/kervax/autoban-proxies}
+REALIP=${KERVAX_AUTOBAN_REALIP:-/var/lib/kervax/report.d/web-realip.json}
 REQ_DIR=${KERVAX_AUTOBAN_REQ:-/var/lib/kervax/autoban-req}
 RES_DIR=${KERVAX_AUTOBAN_RES:-/var/lib/kervax/autoban-res}
 LOCK=${KERVAX_AUTOBAN_LOCK:-/run/kervax-autoban.lock}
@@ -120,12 +128,13 @@ function net_add(c, lab,   p, b, n, g, i) {
   if (v6(c, g)) { if (b == "") b = 128; if (b + 0 > 128) return 0
     n = ++NN; NT[n] = 6; NB[n] = b + 0; NL[n] = lab; for (i = 1; i <= 8; i++) NG[n, i] = g[i]; return 1 }
   return 0 }
-# label of the allow list the address falls into, "" - none
-function allowed(s,   x, g, n, i, b, full, r) {
-  if (s in ALC) return ALC[s]
+# label of the first network the address falls into: of the allow list (px 0) or of the trusted
+# proxies (px 1, label "\001proxy": node and panel labels lose control characters, so none is one)
+function inlist(s, px,   x, g, n, i, b, full, r) {
   x = v4(s); r = ""
-  if (x < 0 && !v6(s, g)) { ALC[s] = ""; return "" }
+  if (x < 0 && !v6(s, g)) return ""
   for (n = 1; n <= NN && r == ""; n++) {
+    if ((NL[n] == "\001proxy") != px) continue
     if (x >= 0) { if (NT[n] == 4 && int(x / 2 ^ (32 - NB[n])) == NV[n]) r = NL[n]; continue }
     if (NT[n] != 6) continue
     b = NB[n]; full = int(b / 16)
@@ -133,7 +142,11 @@ function allowed(s,   x, g, n, i, b, full, r) {
     if (i <= full) continue
     if (b % 16 && int(g[full + 1] / 2 ^ (16 - b % 16)) != int(NG[n, full + 1] / 2 ^ (16 - b % 16))) continue
     r = NL[n] }
-  ALC[s] = r; return r }
+  return r }
+# label of the allow list the address falls into, "" - none
+function allowed(s) { if (!(s in ALC)) ALC[s] = inlist(s, 0); return ALC[s] }
+# 1 - a proxy whose X-Forwarded-For is believed
+function proxy(s) { if (!(s in PXC)) PXC[s] = (inlist(s, 1) != ""); return PXC[s] }
 function load_allow(f,   l, t) { while ((getline l < f) > 0) { split(l, t, "\t"); net_add(t[1], t[2]) } close(f) }
 '
 
@@ -156,6 +169,13 @@ build_allow() {
         if (match($0, /#.*/)) { lab = substr($0, RSTART + 1); gsub(/^[ \t]+|[ \t]+$/, "", lab) }
         gsub(/[\\"\t\001-\037]/, "", lab); if (lab == "") lab = "node"; print c "\t" substr(lab, 1, 40) }' "$NODE_ALLOW"
     [ -f "$D/panel-allow" ] && cat "$D/panel-allow"
+    # Whose X-Forwarded-For is believed: what nginx itself trusts (set_real_ip_from of its server
+    # blocks, collected by webserver-setup) and the node's own list. Not the private networks as
+    # such: an L4 forwarder (docker-proxy, a TCP balancer) has a private address too and passes
+    # the header from the client as is
+    [ -f "$NODE_PROXIES" ] && awk '{ c = $1; if (c != "" && c !~ /^#/) print c "\t\001proxy" }' "$NODE_PROXIES"
+    [ -f "$REALIP" ] && grep -o '{"server":"nginx"[^}]*}' "$REALIP" | grep -o '"from":\[[^]]*\]' \
+      | sed 's/^"from":\[//; s/\]$//' | tr ',' '\n' | tr -d '"' | awk '$1 != "" { print $1 "\t\001proxy" }'
   } > "$D/allow.cur"
 }
 
@@ -289,8 +309,8 @@ substr($0, 1, 1) == "\001" { split($0, t, "\t"); lg = t[2]; where = t[3]; xff = 
   sp = index(l, " "); ip = addr(sp ? substr(l, 1, sp - 1) : l)
   if (ip == "") next
   c = cls(ip)
-  if (c == "priv" && xff && match(l, /"[0-9A-Fa-f.:, ]+"$/)) {
-    # nginx behind a proxy on this node: the last X-Forwarded-For hop is the one the proxy saw
+  if (c == "priv" && xff && proxy(ip) && match(l, /"[0-9A-Fa-f.:, ]+"$/)) {
+    # nginx behind a trusted proxy on this node: the last X-Forwarded-For hop is the one the proxy saw
     x = substr(l, RSTART + 1, RLENGTH - 2); n = split(x, xs, ","); y = xs[n]; gsub(/ /, "", y); y = addr(y)
     if (y != "") { ip = y; c = cls(ip) } }
   K[c]++
@@ -513,7 +533,8 @@ process_spool() {
         # net=<cidr> <label>: checked again here, the agent checked it first
         net) printf '%s\n' "$v" >> "$nets" ;;
       esac
-    done < <(head -c 65536 "$req")
+    # read once: nofollow refuses a symlink swapped in after the check, nonblock a FIFO
+    done < <(timeout 5 dd if="$req" iflag=nofollow,nonblock bs=65536 count=1 status=none 2>/dev/null)
     rm -f "$req"
     ok=false; out="bad request"
     case "$op" in

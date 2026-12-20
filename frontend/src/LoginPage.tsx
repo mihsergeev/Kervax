@@ -107,6 +107,16 @@ export function LoginPage({ onLogin, branding }: Props) {
         <button type="submit" disabled={busy}>
           {busy ? t('Проверка…') : t('Войти')}
         </button>
+        {needOtp && (
+          // логин и пароль на шаге кода заблокированы: вернуться к ним, если ошиблись учеткой
+          <button type="button" className="ghost" disabled={busy} onClick={() => {
+            setNeedOtp(false)
+            setOtp('')
+            setError(null)
+          }}>
+            {t('Другой логин')}
+          </button>
+        )}
       </form>
     </div>
   )

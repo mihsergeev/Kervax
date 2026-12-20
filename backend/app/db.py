@@ -16,6 +16,15 @@ class Base(DeclarativeBase):
     pass
 
 
+LIKE_ESCAPE = "\\"
+
+
+def like_escape(text: str) -> str:
+    """Текст для LIKE/ILIKE буквально: % и _ из поиска - не шаблон (ищут "100%", а находили
+    все). Вместе с escape=LIKE_ESCAPE."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def create_engine_and_factory(
     db_url: str,
 ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:

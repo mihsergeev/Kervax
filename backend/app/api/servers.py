@@ -137,6 +137,7 @@ from app.schemas import (
     HelperRolloutReq,
     HelperRunOut,
     AlertMutesIn,
+    MUTES_MAX,
     AlertSnoozeIn,
     BackupCommandIn,
     AutobanCmdIn,
@@ -2214,10 +2215,16 @@ async def update_alert_mutes(
     """Изменить отдельные заглушки, сохранив остальные."""
     server = await _get_or_404(server_id, session, user, lock=True)
     removed = set(body.remove)
-    # Заглушка "до нового" заменяет старый отпечаток того же пункта.
-    prefixes = tuple(key.partition("@")[0] + "@" for key in body.add if "@" in key) if body.replace_same_group else ()
-    kept = [key for key in server.alert_mutes or [] if key not in removed and not key.startswith(prefixes)]
-    server.alert_mutes = list(dict.fromkeys([*kept, *body.add]))
+    # Заглушка "до нового" заменяет старый отпечаток того же пункта. Группа - часть до "@": по
+    # множеству, а не startswith по кортежу префиксов (квадратично на тысячах ключей)
+    groups = {key.partition("@")[0] for key in body.add if "@" in key} if body.replace_same_group else set()
+    before = server.alert_mutes or []
+    kept = [key for key in before if key not in removed and not ("@" in key and key.partition("@")[0] in groups)]
+    mutes = list(dict.fromkeys([*kept, *body.add]))
+    if len(mutes) > MUTES_MAX and len(mutes) > len(before):
+        # сверх потолка не растем; снять лишнее (или заменить) можно всегда
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Слишком много заглушек у сервера (больше {MUTES_MAX})")
+    server.alert_mutes = mutes
     await session.commit()
     await session.refresh(server)
     await audit.record(session, user.username, "server_update", server.name)
@@ -2743,8 +2750,10 @@ async def server_metrics(
     user: CurrentUser,
     session: SessionDep,
     hours: int = Query(default=6, ge=1, le=8760),
-    from_ts: float | None = Query(default=None),  # unix-секунды — произвольный диапазон
-    to_ts: float | None = Query(default=None),
+    # unix-секунды, произвольный диапазон (зум). Границы - не только смысл: 1e300 или inf
+    # роняли datetime.fromtimestamp (OverflowError/OSError) в 500
+    from_ts: float | None = Query(default=None, ge=0, le=4102444800),
+    to_ts: float | None = Query(default=None, ge=0, le=4102444800),
 ) -> list[ServerMetricOut]:
     await _get_or_404(server_id, session, user)
     now = datetime.now(timezone.utc)
@@ -5098,10 +5107,16 @@ async def agent_kube_result(
     return {"ok": True}
 
 
+def _no_nul(text: str) -> str:
+    return text.replace("\x00", report_data.NUL_SUB) if "\x00" in text else text
+
+
 async def _save_container_command_result(session, request, server, kind, command, body):
     if command.status != "running" or not await _transition_running_command(
         session, command, ok=body.ok, status="done" if body.ok else "error",
-        result=(body.output or "")[-20_000_000:], done_at=datetime.now(timezone.utc),
+        # NUL из docker/kube logs бинарного вывода PostgreSQL в text не принимает: 500, а команда
+        # так и висела "идет"
+        result=_no_nul(body.output or "")[-20_000_000:], done_at=datetime.now(timezone.utc),
     ):
         return
     await session.commit()
@@ -5143,7 +5158,7 @@ async def agent_backup_result(
         return {"ok": True}
     # отказ дампа без причины (helper до 0.38) - панель дописывает, что известно; payload с
     # движком еще не стерт
-    out = dump_reason.fill_dump_reason(c.action, body.ok, body.output or "", c.payload,
+    out = dump_reason.fill_dump_reason(c.action, body.ok, _no_nul(body.output or ""), c.payload,
                                        (server.last_report or {}).get("setup_versions"))
     if not await _transition_running_command(
         session, c, ok=body.ok, status=result_status, done_at=done_at, result=out[-100_000:],

@@ -121,3 +121,17 @@ async def test_alert_delta_needs_full_previous_period(client, auth_headers):
         await s.commit()
     noise = (await client.get("/api/report?days=7", headers=auth_headers)).json()["noise"]
     assert (noise["fires"], noise["prev_fires"], noise["prev_ok"]) == (1, 1, True)
+
+
+async def test_report_prev_period_follows_panel_retention(client, auth_headers):
+    """Прошлый период есть, только если его снимки еще хранятся - по срокам из настроек панели, а
+    не из env: при 7 днях в панели отчет за неделю показывал "было 0 инцидентов" по вычищенному."""
+    await _fill(client)
+    r = await client.put("/api/settings/retention", json={"server_days": 7, "sample_days": 7}, headers=auth_headers)
+    assert r.status_code == 200, r.text
+    j = (await client.get("/api/report?days=7", headers=auth_headers)).json()
+    assert j["prev_ok"] is False and j["servers"]["prev_ok"] is False
+    # срок длиннее двух периодов - сравнение есть
+    await client.put("/api/settings/retention", json={"server_days": 15, "sample_days": 14}, headers=auth_headers)
+    j = (await client.get("/api/report?days=7", headers=auth_headers)).json()
+    assert j["prev_ok"] is True and j["servers"]["prev_ok"] is True

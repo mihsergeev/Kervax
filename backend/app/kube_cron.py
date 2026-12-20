@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from app import job_logs
+from app import custom_backups, job_logs
 
 STATE_KEY = "cron_sched"
 # «в процессе» с запасом: запланированный прогон не считаем упавшим ещё 2 ч (длительный дамп)
@@ -64,7 +64,10 @@ def track(prev: dict | None, rep: dict | None, now: datetime) -> dict:
         else:
             rec = {"s": s, "at": now.isoformat() if isinstance(was, dict) else ""}
         if not cj.get("active"):
-            bad = issue(rep or {}, cj, now, {STATE_KEY: {**p, k: rec}}, _looks_dump_cron(cj))
+            try:
+                bad = issue(rep or {}, cj, now, {STATE_KEY: {**p, k: rec}}, _looks_dump_cron(cj))
+            except Exception:  # noqa: BLE001 - один CronJob не роняет учет расписаний сервера
+                bad = None
             if bad is not None and bad.get("kind") in _HELD:
                 rec["bad"] = {x: bad.get(x) for x in ("kind", "why", "detail", "log")}
             else:
@@ -94,27 +97,12 @@ def changed_at(state: dict | None, name: str) -> float:
 
 
 def interval(sched: str) -> int:
-    """Грубая оценка интервала cron-расписания (5 полей) в секундах. Неизвестно → сутки.
-    Нужна, чтобы порог «давно нет успеха» был адекватен частоте (ежечасный ≠ ежедневный)."""
-    p = (sched or "").split()
-    if len(p) != 5:
-        return 86400
-    minute, hour, dom, _mon, dow = p
-    if minute.startswith("*/"):
-        return max(int(minute[2:] or 1) * 60, 60)
-    if minute == "*":
-        return 60
-    if hour == "*":
-        return 3600
-    if hour.startswith("*/"):
-        return max(int(hour[2:] or 1) * 3600, 3600)
-    if dow != "*":
-        return 7 * 86400          # по дню недели → еженедельно
-    if dom.startswith("*/"):
-        return max(int(dom[2:] or 1) * 86400, 86400)
-    if dom != "*":
-        return 28 * 86400         # конкретное число месяца → ~ежемесячно
-    return 86400                  # M H * * * → ежедневно
+    """Оценка интервала расписания CronJob в секундах - общая со своими бэкапами
+    (custom_backups.cron_interval): списки, диапазоны, поле месяца, @weekly/@monthly. Нужна, чтобы
+    порог «давно нет успеха» был адекватен частоте (ежечасный ≠ ежедневный, квартальный ≠
+    ежемесячный). Раньше своя копия падала на "*/15,45" (int("15,45")), а "0 0 1 */3 *" считала
+    ежемесячным и через 2 месяца писала «не запускается»."""
+    return custom_backups.cron_interval(sched)
 
 
 def _days(sec: float) -> str:

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Query
 from sqlalchemy import and_, func, or_, select
 
 from app import alert_what, settings_store
+from app.db import LIKE_ESCAPE, like_escape
 from app.deps import CurrentUser, SessionDep, scope_query, user_sections
 from app.models import AlertEvent, Check, Server
 
@@ -119,7 +120,7 @@ async def alert_history(
     if kind:
         base = base.where(AlertEvent.kind == kind)
     if q:
-        base = base.where(AlertEvent.text.ilike(f"%{q}%"))
+        base = base.where(AlertEvent.text.ilike(f"%{like_escape(q)}%", escape=LIKE_ESCAPE))
     if only == "fires":
         base = base.where(AlertEvent.recovery.is_(False))
     elif only == "recoveries":

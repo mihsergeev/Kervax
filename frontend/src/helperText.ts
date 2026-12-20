@@ -5,6 +5,8 @@
 // известные фразы переводятся, всё незнакомое (например, сырой вывод pg_dump в тексте
 // ошибки) остаётся как пришло. Фразы сверены с agent/backup-setup.sh.
 
+import { shq } from './shell'
+
 type T = (s: string, p?: Record<string, string | number>) => string
 
 const ENGINES: Record<string, string> = {
@@ -33,7 +35,7 @@ const updateHelperCmd = () => `curl -fsSL ${panelOrigin()}/api/agent/setup/backu
 // та же проверка руками: причина будет в выводе (при успехе дамп включится с настройками по умолчанию)
 const manualDumpCmd = (slot: string) => {
   const [eng, cont] = slot.split('@')
-  return `sudo /lib65/kervax/kervax-backup-helper dump-setup ${eng}${cont ? ' ' + cont : ''}`
+  return `sudo /lib65/kervax/kervax-backup-helper dump-setup ${shq(eng)}${cont ? ' ' + shq(cont) : ''}`
 }
 // set -C: готовый /root/.my.cnf команда не перезапишет, а скажет, что файл уже есть
 const myCnfCmd = "sudo sh -c 'umask 077; set -C; printf \"[client]\\nuser=root\\npassword=<password>\\n\" > /root/.my.cnf'"

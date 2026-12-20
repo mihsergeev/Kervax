@@ -9,7 +9,8 @@ Neo4j, ансибл-роль, пишущая метрики для node_exporter
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import lru_cache
 
 from app import tg_fmt
 from app.schemas import CustomBackupDb, CustomBackupOut
@@ -140,81 +141,109 @@ def problem_names(server, now: datetime) -> list[str]:
 
 
 _DOW_NAMES = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+_MON_NAMES = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8,
+              "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+# поля cron по порядку: минута, час, число, месяц, день недели (7 - тоже воскресенье)
+_CRON_FIELDS = ((0, 59, {}), (0, 23, {}), (1, 31, {}), (1, 12, _MON_NAMES), (0, 7, _DOW_NAMES))
+_CRON_MACROS = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
+                "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *",
+                "@annually": "0 0 1 1 *"}
+_GO_DUR = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", re.ASCII)
+_GO_UNIT = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+# Календарь, по которому ищем самый длинный перерыв между днями запуска: 9 лет с тремя
+# високосными, чтобы и "раз в квартал", и 29 февраля нашли следующий запуск
+_CAL_FROM, _CAL_DAYS = datetime(2024, 1, 1).date(), 9 * 366
 
 
-def _dow_num(v: str) -> int | None:
-    v = v.strip().lower()
-    if v.isdigit() and int(v) <= 7:
-        return int(v) % 7
-    return _DOW_NAMES.get(v[:3])
+def _cron_field(v: str, lo: int, hi: int, names: dict) -> set[int] | None:
+    """Значения поля cron: списки, диапазоны и шаги (*/15,45; 9-17/2; 5/10; mon,thu). None -
+    поле не разобрать. Диапазон с переходом через конец (fri-mon) cron не понимает."""
+    def num(x: str) -> int | None:
+        x = x.strip().lower()
+        n = int(x) if x.isascii() and x.isdigit() else names.get(x[:3]) if len(x) >= 3 else None
+        return n if n is not None and lo <= n <= hi else None
 
-
-def dow_gap_days(dow: str) -> int | None:
-    """Самый длинный перерыв между днями недели cron (3,6 -> 4: с субботы до среды), в днях.
-    None - поле не разобрать. Диапазон с переходом через неделю (fri-mon) cron не понимает."""
-    days: set[int] = set()
-    for part in dow.split(","):
-        rng, _, st = part.partition("/")
-        step = int(st) if st.isdigit() and int(st) > 0 else 1
-        if rng == "*":
-            a, b = 0, 6
+    out: set[int] = set()
+    for part in v.split(","):
+        rng, slash, st = part.partition("/")
+        if slash and not (st.isascii() and st.isdigit() and int(st) > 0):
+            return None
+        step = int(st) if slash else 1
+        if rng in ("*", "?"):
+            a, b = lo, hi
         elif "-" in rng:
             x, y = rng.split("-", 1)
-            a, b = _dow_num(x), _dow_num(y)
-            if b == 0 and y.strip() == "7":
-                b = 7  # 1-7: до воскресенья включительно
+            a, b = num(x), num(y)
         else:
-            a = b = _dow_num(rng)
+            a = num(rng)
+            b = hi if slash else a  # "5/10" - с 5-й до конца с шагом 10
         if a is None or b is None or b < a:
             return None
-        days.update(d % 7 for d in range(a, b + 1, step))
-    if not days:
+        out.update(range(a, b + 1, step))
+    return out or None
+
+
+def _day_gap(dom: frozenset, mon: frozenset, dow: frozenset, any_day: bool) -> int | None:
+    """Самый длинный перерыв между днями запуска, в днях (None - не запускается никогда). Число и
+    день недели вместе (оба не "*") - как в cron: подходит любой из двух (any_day)."""
+    days, d = [], _CAL_FROM
+    for i in range(_CAL_DAYS):
+        if d.month in mon:
+            a, b = d.day in dom, d.isoweekday() % 7 in dow
+            if (a or b) if any_day else (a and b):
+                days.append(i)
+        d += timedelta(days=1)
+    if len(days) < 2:
         return None
-    s = sorted(days)
-    return max([y - x for x, y in zip(s, s[1:])] + [s[0] + 7 - s[-1]])
+    return max(y - x for x, y in zip(days, days[1:]))
 
 
-def cron_interval(sched: str) -> int:
-    """Грубая оценка интервала cron-расписания (5 полей или @daily) в секундах."""
-    s = (sched or "").strip()
-    macros = {"@hourly": 3600, "@daily": _DAY, "@midnight": _DAY, "@weekly": 7 * _DAY,
-              "@monthly": 28 * _DAY, "@yearly": 365 * _DAY, "@annually": 365 * _DAY}
-    if s in macros:
-        return macros[s]
+def cron_interval(sched) -> int:
+    """Оценка интервала cron-расписания в секундах: самый длинный перерыв между запусками.
+    5 полей (списки, диапазоны, шаги, имена месяцев и дней, поле месяца), макросы @daily..@yearly
+    и @every из CronJob Kubernetes. Общая для своих бэкапов и CronJob кластера (kube_cron.interval).
+    Расписание приходит из отчета агента: что не разобрать - сутки, а не исключение. Раньше
+    "*/15,45 * * * *" ронял int() в kube_cron, и collector пропускал все алерты сервера.
+    Перерыв в несколько дней считается в целых днях: задание по будням хоть каждый час молчит
+    с пятницы до понедельника, это 3 дня."""
+    s = " ".join(str(sched or "").split())
+    return _DAY if len(s) > 200 else _cron_interval(s)
+
+
+@lru_cache(maxsize=512)  # разбор календаря - тысячи дней, а расписаний на панели немного
+def _cron_interval(s: str) -> int:
+    # CronJob до Kubernetes 1.27 держал часовой пояс прямо в расписании
+    if s.startswith(("CRON_TZ=", "TZ=")):
+        s = s.partition(" ")[2]
+    s = _CRON_MACROS.get(s.lower(), s)
+    if s.lower().startswith("@every "):
+        dur = s[7:].strip()
+        parts = _GO_DUR.findall(dur)
+        if not parts or "".join(n + u for n, u in parts) != dur:
+            return _DAY
+        return max(int(sum(float(n) * _GO_UNIT[u] for n, u in parts)), 1)
     p = s.split()
     if len(p) != 5:
         return _DAY
-    minute, hour, dom, _mon, dow = p
-    # Дни недели решают раньше всего: задание по средам и субботам молчит до 4 дней, сколько бы
-    # раз в день оно ни шло. Раньше любой список дней считался "раз в неделю"
-    if dow != "*":
-        gap = dow_gap_days(dow)
+    minute, hour, dom, mon, dow = (_cron_field(v, *f) for v, f in zip(p, _CRON_FIELDS))
+    if minute is None or hour is None or dom is None or mon is None:
+        return _DAY
+    if dow is None:
+        return 7 * _DAY  # дни недели не разобрать (fri-mon) - как раньше, раз в неделю
+    dow = {d % 7 for d in dow}
+    # Дни решают раньше всего: задание по средам и субботам молчит до 4 дней, сколько бы раз
+    # в день оно ни шло. Каждый день (перерыв 1) - решает время внутри суток
+    if p[2] in ("*", "?") and p[3] in ("*", "?"):
+        ds = sorted(dow)
+        gap = max([y - x for x, y in zip(ds, ds[1:])] + [ds[0] + 7 - ds[-1]])
+    else:
+        gap = _day_gap(frozenset(dom), frozenset(mon), frozenset(dow), p[2] not in ("*", "?") and p[4] not in ("*", "?"))
         if gap is None:
-            return 7 * _DAY
-        if gap >= 2:
-            return gap * _DAY
-
-    def step(v: str) -> int:
-        try:
-            return max(int(v.split("/", 1)[1]), 1)
-        except (IndexError, ValueError):
-            return 1
-
-    if minute == "*":
-        return 60
-    if minute.startswith("*/"):
-        return step(minute) * 60
-    if hour == "*":
-        return 3600
-    if hour.startswith("*/"):
-        return step(hour) * 3600
-    if "," in hour:
-        return max(_DAY // (hour.count(",") + 1), 3600)
-    if dom.startswith("*/"):
-        return step(dom) * _DAY
-    if dom != "*":
-        return 28 * _DAY
-    return _DAY
+            return 366 * _DAY  # 31 февраля: запусков нет вовсе
+    if gap >= 2:
+        return gap * _DAY
+    t = sorted(h * 60 + m for h in hour for m in minute)
+    return max([y - x for x, y in zip(t, t[1:])] + [t[0] + 1440 - t[-1]]) * 60
 
 
 def calendar_interval(cal: str) -> int:

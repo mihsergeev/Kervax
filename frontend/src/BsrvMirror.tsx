@@ -15,6 +15,7 @@ import { FixCmd } from './FixSteps'
 import { NetTile } from './NetLinks'
 import { OsIcon } from './osIcon'
 import { fmtRel } from './ServersPage'
+import { HELPER_UPDATE_CMD, shq } from './shell'
 import { toastError } from './toast'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
@@ -159,8 +160,7 @@ export function RepoMirrorSelection({ active, server: s, repos, servers, canAct,
                   <div>{t('Сервер отмечен резервным, но копировать на него пока нельзя: {why}.', { why: notReady })}</div>
                   <div>{t('Helper mirror-setup ставится плейбуком kervax_helpers.yml: сервер уже в "Требует действий".')}</div>
                 </div>
-                {/^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(target.name)
-                  && <FixCmd cmd={`ansible-playbook playbooks/kervax_helpers.yml -l ${target.name}`} />}
+                <FixCmd cmd={HELPER_UPDATE_CMD} />
                 <button className="ghost" disabled={busy} onClick={() => run()}>{t('Проверить снова')}</button>
               </>
             ) : <span className="repo-copy-status small" role="status"><span className="lk-dot lk-dot-ok" />{t('Сервер готов')}</span>)}
@@ -382,7 +382,7 @@ export function MirrorPanel({ server: s, servers, canAct, onChanged, onRoleRemov
         <div className="repo-fix repo-fix-warn" role="status">
           <div>{t('Сервер отмечен резервным, но копировать на него пока нельзя: {why}.', { why: notReady })}</div>
           <div>{t('Helper mirror-setup ставится плейбуком kervax_helpers.yml: сервер уже в "Требует действий".')}</div>
-          <FixCmd cmd={`ansible-playbook playbooks/kervax_helpers.yml -l ${s.name}`} />
+          <FixCmd cmd={HELPER_UPDATE_CMD} />
         </div>
       ) : (
         <>
@@ -468,7 +468,7 @@ function CopyDetail({ c, rep, primary, canAct }: { c: MirrorCopy; rep: MirrorRep
     issues.push({
       tone: 'bad', head: t('Копия заморожена'),
       why: t('{why}. Если потеря ожидаемая, разморозьте копирование на резервном. Текущее содержимое основного станет точкой отсчета.', { why: frozenText(c, t) }),
-      cmd: `${HELPER} unfreeze ${c.src} ${c.repo}`,
+      cmd: `${HELPER} unfreeze ${shq(c.src)} ${shq(c.repo)}`,
     })
   else if (c.enabled && tone === 'bad')
     issues.push({
@@ -484,7 +484,7 @@ function CopyDetail({ c, rep, primary, canAct }: { c: MirrorCopy; rep: MirrorRep
   if (c.enabled && c.verify_status !== undefined && verifyTone(c) !== 'ok')
     issues.push({ tone: verifyTone(c), head: t('Восстановление второй копии'), why: verifyText(c, t) })
   if (!c.enabled)
-    issues.push({ tone: 'mute', head: t('На паузе'), why: t('Копирование снято в панели: новое не забирается, копия хранится как есть. Удалить ее можно только на резервном.'), cmd: `${HELPER} drop ${c.src} ${c.repo} --yes` })
+    issues.push({ tone: 'mute', head: t('На паузе'), why: t('Копирование снято в панели: новое не забирается, копия хранится как есть. Удалить ее можно только на резервном.'), cmd: `${HELPER} drop ${shq(c.src)} ${shq(c.repo)} --yes` })
   const lag = c.src_newest && c.newest && c.src_newest > c.newest ? c.src_newest - c.newest : 0
   return (
     <>
@@ -558,10 +558,10 @@ function RestoreProof({ c, rep, canAct }: { c: MirrorCopy; rep: MirrorReport; ca
           {c.verify_status !== 'ok' && (
             <>
               <div className="muted small">{t('На резервном root вводит пароль репозитория из сейфа. Пароль хранится только там, в файле с правами 0600; в команду его не добавляйте.')}</div>
-              <FixCmd cmd={`${HELPER} set-password ${c.src} ${c.repo}`} />
+              <FixCmd cmd={`${HELPER} set-password ${shq(c.src)} ${shq(c.repo)}`} />
             </>
           )}
-          <FixCmd cmd={`${HELPER} verify ${c.src} ${c.repo}`} />
+          <FixCmd cmd={`${HELPER} verify ${shq(c.src)} ${shq(c.repo)}`} />
         </>
       )}
     </div>

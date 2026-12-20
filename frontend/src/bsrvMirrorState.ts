@@ -3,6 +3,7 @@
 import type { MirrorCopy, MirrorReport, Server } from './api'
 import type { RepoTone } from './bsrvRepos'
 import { currentLang } from './i18n'
+import { shq } from './shell'
 import { fmtBytes } from './units'
 
 export const HELPER = '/lib65/kervax/kervax-mirror-helper'
@@ -157,7 +158,7 @@ export function entryDrift(p: Server, repo: string, m: Server, t: T): string {
     if (!src?.repos.includes(repo)) return t('{m} еще не получил этот репозиторий в список', { m: m.name })
     if (src.pending)
       return t('{m} ждет подтверждения нового адреса или ключа {p}: на нем {cmd}', {
-        m: m.name, p: p.name, cmd: `${HELPER} accept ${e.src}`,
+        m: m.name, p: p.name, cmd: `${HELPER} accept ${shq(e.src)}`,
       })
   }
   return ''

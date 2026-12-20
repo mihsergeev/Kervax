@@ -89,6 +89,8 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
   const [msg, setMsg] = useState<string | null>(null)
   const mainRef = useRef<HTMLDivElement>(null)
 
+  // без t в зависимостях: смена языка перезагружала сроки и затирала несохраненную правку.
+  // Пустая ошибка - без текста, "Ошибка" подставляется при отрисовке на текущем языке
   useEffect(() => {
     getRetentionOverview()
       .then((r) => {
@@ -97,9 +99,9 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
       })
       .catch((e) => {
         if (e instanceof ApiError && e.status === 401) onUnauthorized()
-        else setErr(e instanceof Error ? e.message : t('Ошибка'))
+        else setErr(e instanceof Error ? e.message : '')
       })
-  }, [onUnauthorized, t])
+  }, [onUnauthorized])
 
   const saved = ov ? daysOf(ov) : want
   const dirty = !!ov && (want.srv !== saved.srv || want.chk !== saved.chk)
@@ -275,7 +277,7 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
               <h4>{t(cur.label)}</h4>
             </div>
             {!ov ? (
-              err ? <p className="form-error">{err}</p> : <p className="muted small">{t('загрузка…')}</p>
+              err !== null ? <p className="form-error">{err || t('Ошибка')}</p> : <p className="muted small">{t('загрузка…')}</p>
             ) : (
               <>
                 <p className="muted small al-lead">{t(g ? GROUP[sec as Gid].what : LEAD[cur.id])}</p>

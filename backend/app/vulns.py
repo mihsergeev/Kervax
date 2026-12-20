@@ -387,10 +387,13 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt else None
 
 
-async def for_server(session: AsyncSession, s: Server, row: ServerPackages | None = None) -> dict:
-    """Что показывает карточка сервера"""
+async def for_server(session: AsyncSession, s: Server, row: ServerPackages | None = None,
+                     loaded: bool = False, feeds: dict | None = None) -> dict:
+    """Что показывает карточка сервера. Для списка серверов: loaded - строки пакетов уже выбраны
+    одним запросом (row None - пакетов нет), feeds - базы релизов, уже прочитанные для соседей.
+    Иначе каждый сервер без пакетов или без базы своего релиза стоил еще запрос (N+1)"""
     rel = release_of(s.os or "")
-    if row is None:
+    if row is None and not loaded:
         row = await session.get(ServerPackages, s.id)
     items = (row.items if row is not None else None) or []
     out = {"release": rel, "os": s.os or "", "eol": EOL.get(rel, ""), "pkgs": len(items),
@@ -399,7 +402,12 @@ async def for_server(session: AsyncSession, s: Server, row: ServerPackages | Non
            "found": [], "summary": summary([])}
     if not rel:
         return out
-    frow, feed = await feed_of(session, rel)
+    if feeds is not None and rel in feeds:
+        frow, feed = feeds[rel]
+    else:
+        frow, feed = await feed_of(session, rel)
+        if feeds is not None:
+            feeds[rel] = (frow, feed)
     if frow is not None:
         out.update(feed_ts=_iso(frow.ts), feed_gen=frow.gen or "", feed_err=frow.err or "")
     if feed is None or not items:

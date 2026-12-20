@@ -33,6 +33,8 @@
 # (root's file, the boot id and the seconds): all its forward steps of one boot together stay
 # within 6 hours. A step back does not give any of it back. A sync confirmed by the time daemon
 # starts the count over; a reboot does too, and a reboot is not the panel's to make.
+# 0.9: a spool request is read once, without following a symlink and without waiting on a FIFO:
+# swapped in between the check and the read, either one held the helper.
 # 0.8: no change in behaviour, one check written as if-then (shellcheck SC2015).
 # 0.7: 0.6 gave 6 hours more for every day of uptime, so a node up for a month could be walked
 # ahead by a week in a series of requests. The budget is 6 hours once, and 30 minutes more for
@@ -52,7 +54,7 @@ REQ_DIR="$STATE_DIR/tsync-req"
 RES_DIR="$STATE_DIR/tsync-res"
 AGENT_USER=kervax
 
-KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node, so it is installed on the first pass too
 if ! getent group "$AGENT_USER" >/dev/null 2>&1; then
   echo "No Kervax agent on this node (group '$AGENT_USER' is missing). Add the node in the panel first." >&2
@@ -230,7 +232,7 @@ cmd_process_spool() {
     while IFS= read -r line; do
       k="${line%%=*}"; v="${line#*=}"
       case "$k" in panel_url) panel="$v" ;; esac
-    done < <(head -c 4096 "$req")
+    done < <(timeout 5 dd if="$req" iflag=nofollow,nonblock bs=4096 count=1 status=none 2>/dev/null)
     rm -f "$req"
     out=""; ok=false
     if out="$(cmd_sync "$panel" 2>&1)"; then ok=true; fi

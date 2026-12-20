@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 from datetime import date, datetime, timezone
 
 from app import reboot_survive
@@ -265,6 +266,10 @@ UNATT_CHECK = ("systemctl list-timers apt-daily.timer apt-daily-upgrade.timer\n"
                "sudo tail -n 30 /var/log/unattended-upgrades/unattended-upgrades.log")
 
 
+def _args(names: list) -> str:
+    return " ".join(shlex.quote(str(n)) for n in names)
+
+
 def _fix(kind: str, rep: dict, now: datetime, mutes: set[str]) -> list[dict]:
     """Шаги для пункта kind: что выполнить на ноде, чтобы пункт ушел."""
     u = rep.get("os_upd") if isinstance(rep.get("os_upd"), dict) else {}
@@ -291,10 +296,12 @@ def _fix(kind: str, rep: dict, now: datetime, mutes: set[str]) -> list[dict]:
             dc = [c["name"] for c in reboot_survive.containers(rep)
                   if reboot_survive.MUTE_PREFIX + c["name"] not in mutes and not c["autorm"]]
             un = [x["unit"] for x in reboot_survive.units(rep, now) if reboot_survive.MUTE_PREFIX + x["unit"] not in mutes]
+            # имена - из отчета агента, а команду человек копирует в root-шелл: "x;curl ..|sh" в
+            # имени контейнера стал бы его командой. shlex.quote обычные имена оставляет как есть
             if dc:
-                steps.append({"id": "noboot_docker", "cmd": "sudo docker update --restart unless-stopped " + " ".join(dc)})
+                steps.append({"id": "noboot_docker", "cmd": "sudo docker update --restart unless-stopped " + _args(dc)})
             if un:
-                steps.append({"id": "noboot_units", "cmd": "sudo systemctl enable " + " ".join(un)})
+                steps.append({"id": "noboot_units", "cmd": "sudo systemctl enable " + _args(un)})
         return steps + [{"id": "reboot", "cmd": "sudo reboot"}]
     if kind == "eol":
         os_name = str(rep.get("os") or "")

@@ -1,6 +1,12 @@
 """Границы root-части helper'ов агента (аудит 24.10): спулы, docker-прокси, kube-setup, install.sh."""
+import os
 import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
+
+import pytest
 
 AGENT = Path(__file__).resolve().parents[2] / "agent"
 
@@ -13,14 +19,14 @@ def _src(name: str) -> str:
 
 def test_spool_answers_are_root_only():
     # каталог ответов root (агент только читает), ответ через mktemp, без chmod по имени после mv
-    for name, ver in (("timesync-setup.sh", "0.8"), ("diskusage-setup.sh", "0.8"), ("units-setup.sh", "0.11")):
+    for name, ver in (("timesync-setup.sh", "0.9"), ("diskusage-setup.sh", "0.9"), ("units-setup.sh", "0.12")):
         s = _src(name)
         assert f"KERVAX_SETUP_VERSION={ver}  # " in s
         assert '-m 0750 "$RES_DIR"' in s and '-m 0770 "$RES_DIR"' not in s
         assert 'mktemp "$RES_DIR/.res.XXXXXX"' in s and 'mv -fT "$t"' in s
         assert 'chmod 0644 "$RES_DIR/$id.res"' not in s and ".res.tmp" not in s
         # симлинк или не файл вместо запроса выбрасывается непрочитанным, читаются первые 4 КБ
-        assert '[ -L "$req" ] || [ ! -f "$req" ]' in s and 'head -c 4096 "$req"' in s
+        assert '[ -L "$req" ] || [ ! -f "$req" ]' in s and 'dd if="$req" iflag=nofollow,nonblock bs=4096 count=1' in s
         assert "-mmin +10 -delete" in s
 
 
@@ -76,9 +82,20 @@ def test_agent_private_tmp_and_child_home():
 
 def test_kube_patch_only_under_admission_policy():
     s = _src("kube-setup.sh")
-    assert "KERVAX_SETUP_VERSION=0.16  # " in s and "kind: ValidatingAdmissionPolicy" in s
+    assert "KERVAX_SETUP_VERSION=0.17  # " in s and "kind: ValidatingAdmissionPolicy" in s
     assert 'WORKLOAD_VERBS="get, list, watch"' in s and 'WORKLOAD_VERBS="get, list, watch, patch"' in s
     assert "object.spec.template.spec == oldObject.spec.template.spec" in s
+    # 0.17: the rest of the workload is held too - an owner that does not exist (the garbage
+    # collector deletes the workload), PVC retention Delete with replicas 0 (the data goes)
+    for held in ("object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences",
+                 "object.metadata.?finalizers == oldObject.metadata.?finalizers",
+                 "object.spec.?replicas == oldObject.spec.?replicas",
+                 "object.spec.?persistentVolumeClaimRetentionPolicy == oldObject.spec.?persistentVolumeClaimRetentionPolicy",
+                 "object.spec.?volumeClaimTemplates == oldObject.spec.?volumeClaimTemplates"):
+        assert held in s, held
+    # the annotation the policy lets through is the one the agent sets
+    key = re.search(r'"annotations":\{"([^"]+)":%q\}', _src("main.go")).group(1)
+    assert f'"{key}"' in s.split("name: rs", 1)[1].split("- name: na", 1)[0], key
     assert re.search(r"resources: \[replicasets\]\n\s+verbs: \[get, list, watch\]", s)
     assert '-H "Authorization: Bearer $TOKEN"' not in s and "curl -sS -K -" in s
 
@@ -97,3 +114,93 @@ def test_kubeexpiry_and_dbstat_secrets():
     assert "/tmp/kv-kube-rows" not in ke
     db = _src("dbstat-setup.sh")
     assert "/tmp/kv-dbs" not in db and "'''?'''" in db
+
+
+# --- 12.2026: условия helper'ов с url из конфига агента, чтение спула, маскировка журнала ---
+
+@pytest.mark.skipif(shutil.which("sh") is None or shutil.which("sed") is None, reason="нет sh/sed")
+@pytest.mark.parametrize("name,ask", [("gre-setup.sh", "gre-wanted"), ("relay-setup.sh", "relay-wanted"),
+                                      ("mirror-setup.sh", "mirror-wanted")])
+def test_condition_never_turns_the_agent_url_into_curl_options(tmp_path, name, ask):
+    """The installer and the playbook run the condition as root, the agent config is the agent's
+    file: url=-o /etc/cron.d/x http://... in it made root's curl write a file of the agent's choice."""
+    when = re.search(r'^KERVAX_SETUP_WHEN="([^"]+)"', _src(name), re.M).group(1)
+    assert not set(when) & set("{}'\\\"") and "--url $(sed -n -e /^url=https*:[/][/]/!d" in when
+    conf, log = tmp_path / "agent.conf", tmp_path / "curl.log"
+    when = when.replace("/etc/kervax-agent.conf", conf.as_posix())
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "curl").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$LOG"; cat > /dev/null; echo yes\n', newline="\n")
+    (bin_ / "curl").chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}", LOG=log.as_posix())
+
+    def argv(text):
+        conf.write_text(text)
+        r = subprocess.run(["sh", "-c", 'eval "$1"', "sh", when], env=env, capture_output=True, text=True,
+                           timeout=30, cwd=tmp_path)
+        return r.returncode, log.read_text().splitlines()
+
+    rc, args = argv("url=https://panel.example\ntoken=t\n")
+    assert rc == 0 and args[-2:] == ["--url", f"https://panel.example/api/agent/{ask}"], args
+    for bad in ("url=-o /tmp/x http://evil.example\n", "url=https://evil.example -o /tmp/x\n",
+                "url=file:///etc/shadow\n", "url=https://a.example\tb\n"):
+        rc, args = argv(bad + "token=t\n")
+        assert "-o" not in args and args[-2:] == ["--url", f"/api/agent/{ask}"], (bad, args)
+    # the first url= that passes, not a second one after it
+    rc, args = argv("url=https://panel.example\nurl=https://other.example\ntoken=t\n")
+    assert args[-1] == f"https://panel.example/api/agent/{ask}", args
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("dd") is None or shutil.which("timeout") is None
+                    or not hasattr(os, "mkfifo"), reason="нет bash/coreutils")
+def test_spool_requests_are_read_without_following_a_swap(tmp_path):
+    """[ -L ] / [ -f ] and the read were two steps: a symlink or a FIFO swapped in between made root
+    read another file or wait on the FIFO for good, and every request after it waited too."""
+    for name in ("units-setup.sh", "diskusage-setup.sh", "timesync-setup.sh", "autoban-setup.sh", "mirror-setup.sh"):
+        s = _src(name)
+        reads = re.findall(r'done < <\((.*"\$req".*)\)$', s, re.M)
+        assert len(reads) == 1 and reads[0].startswith('timeout 5 dd if="$req" iflag=nofollow,nonblock bs='), (name, reads)
+        cmd = reads[0]
+        target = tmp_path / "secret"
+        target.write_text("op=journal\n")
+        link, fifo = tmp_path / f"{name}.link", tmp_path / f"{name}.fifo"
+        link.symlink_to(target)
+        os.mkfifo(fifo)
+        for req, want in ((target, "op=journal\n"), (link, ""), (fifo, "")):
+            t = time.monotonic()
+            r = subprocess.run(["bash", "-c", f'req=$1; {cmd}', "bash", req.as_posix()], capture_output=True,
+                               text=True, timeout=30)
+            assert r.stdout == want and time.monotonic() - t < 4, (name, req.name, r.stdout)
+
+
+def _mask(text: str) -> str:
+    body = _src("units-setup.sh")
+    start = body.index('  head -c 300000 "$tmp" | sed -E \\\n')
+    cmd = body[start:body.index("| gzip -c", start)].replace('head -c 300000 "$tmp" |', "")
+    r = subprocess.run(["bash", "-c", cmd], input=text, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("sed") is None, reason="нет bash/sed")
+def test_journal_hides_json_and_flag_secrets():
+    cases = {
+        'app[1]: login {"user": "bob", "password": "fake pass 1"}': 'app[1]: login {"user": "bob", "password": "***"}',
+        'app[1]: {"db_password":"fake\\"pw","x":1}': 'app[1]: {"db_password":"***","x":1}',
+        'app[1]: cfg {"api_key": 12345, "token":"tok-1"}': 'app[1]: cfg {"api_key": ***, "token":"***"}',
+        'app[1]: msg={\\"token\\":\\"tok-2\\"}': 'app[1]: msg={\\"token\\":\\"***\\"}',
+        'systemd[1]: Started x - sh -c "echo \\"{\\\\\\"password\\\\\\": \\\\\\"fake pw 6\\\\\\"}\\""':
+            'systemd[1]: Started x - sh -c "echo \\"{\\\\\\"password\\\\\\": \\\\\\"***\\\\\\"}\\""',
+        "app[1]: token='fake tok 7' user=bob": "app[1]: token='***' user=bob",
+        "cron[2]: run /bin/tool --password fake-pw --x 1": "cron[2]: run /bin/tool --password *** --x 1",
+        "cron[2]: run tool --db-token tok-3 -v": "cron[2]: run tool --db-token *** -v",
+        'cron[2]: run tool --password "fake pw" --y': "cron[2]: run tool --password *** --y",
+        "cron[2]: tool --token=tok-4 PGPASSWORD=pw5": "cron[2]: tool --token=*** PGPASSWORD=***",
+        "sshd[3]: Accepted password for bob from 192.0.2.1": "sshd[3]: Accepted password for bob from 192.0.2.1",
+        "app[4]: refresh of the access-token failed": "app[4]: refresh of the access-token failed",
+        "app[4]: GET https://u:fake-pw@host.example/ Authorization: Bearer abcdefgh123":
+            "app[4]: GET https://u:***@host.example/ Authorization: Bearer ***",
+    }
+    got = _mask("".join(k + "\n" for k in cases)).splitlines()
+    assert got == list(cases.values())
+

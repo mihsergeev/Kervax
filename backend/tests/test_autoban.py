@@ -1,6 +1,8 @@
 """Автобан сканеров (helper autoban-setup 0.2): блок отчета, где бан не работает, беды для алерта,
 история банов, команды режима и разбана, белый список панели и сводка банов."""
 import hashlib
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -50,7 +52,7 @@ def _srv(block: dict | None, exposure=None, mutes=None, web=None, agent="2.55") 
 # --- helper ---
 
 def test_helper_header():
-    assert "KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR" in SRC and "\r" not in SRC
+    assert "KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR" in SRC and "\r" not in SRC
     when = re.search(r'^KERVAX_SETUP_WHEN="([^"]*)"', SRC, re.M).group(1)
     assert not set(when) & set("{}';")
     assert 'chmod 0644 "$STATE_DIR/versions/autoban-setup.ver"' in SRC
@@ -62,7 +64,7 @@ def test_helper_header():
     # ловушки без security.txt и graphql
     parse = SRC[SRC.index("PARSE='"):SRC.index("# Hits within the window")]
     assert "\\/\\.well-known\\/" in parse and "graphql" not in parse
-    assert 'c == "priv" && xff && match' in parse
+    assert 'c == "priv" && xff && proxy(ip) && match' in parse
     assert 'xff=${rest%%"$TAB"*}; [ "$xff" = 1 ] || xff=0' in SRC
     assert "printf '\\001L\\t%s\\t%s\\t%s\\n'" in SRC
 
@@ -75,6 +77,7 @@ def test_private_source_uses_last_ip_only_for_explicit_xff_format(tmp_path):
     program = r'''
 function load_allow(f) {}
 function allowed(ip) { return (ip == "127.0.0.1") ? "local" : "" }
+function proxy(ip) { return ip == "127.0.0.1" }
 function addr(ip) { return ip }
 ''' + parse
     bans = tmp_path / "bans.tsv"
@@ -95,6 +98,63 @@ function addr(ip) { return ip }
     assert "WINDOW=600" in SRC and "TRAPS=3" in SRC
     # Cloudflare и свои сети вшиты
     assert "172.64.0.0/13" in SRC and "100.64.0.0/10" in SRC and "2606:4700::/32" in SRC
+
+
+def _helper_run(tmp_path, proxies: str = "", realip: str = "") -> dict:
+    """The helper itself, in watch mode, on a log of nginx behind something on 172.17.0.1 (docker-proxy
+    or a proxy container): a scanner sends X-Forwarded-For: 198.51.100.7 itself. Returns the report."""
+    bash, flock = shutil.which("bash"), shutil.which("flock")
+    if not bash or not flock or not shutil.which("dd") or not shutil.which("timeout"):
+        pytest.skip("нет bash, flock или coreutils")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    helper = tmp_path / "kervax-autoban"
+    helper.write_text(re.search(r"<<'HELPER_EOF'\n(.*?\n)HELPER_EOF\n", SRC, re.S).group(1), encoding="utf-8", newline="\n")
+    log, d = tmp_path / "access.log", tmp_path / "state"
+    log.write_text("", encoding="utf-8")
+    (tmp_path / "web-logs.tsv").write_text(f"{log.as_posix()}\tsite.example\t\t\t\t1\n", encoding="utf-8")
+    (tmp_path / "autoban.conf").write_text("mode=watch\n", encoding="utf-8")
+    if proxies:
+        (tmp_path / "autoban-proxies").write_text(proxies, encoding="utf-8")
+    if realip:
+        (tmp_path / "web-realip.json").write_text(realip, encoding="utf-8")
+    env = {**os.environ, "KERVAX_AUTOBAN_DIR": d.as_posix(), "KERVAX_AUTOBAN_OUT": (tmp_path / "autoban.json").as_posix(),
+           "KERVAX_AUTOBAN_MAP": (tmp_path / "web-logs.tsv").as_posix(),
+           "KERVAX_AUTOBAN_CONF": (tmp_path / "autoban.conf").as_posix(),
+           "KERVAX_AUTOBAN_ALLOW": (tmp_path / "autoban-allow").as_posix(),
+           "KERVAX_AUTOBAN_PROXIES": (tmp_path / "autoban-proxies").as_posix(),
+           "KERVAX_AUTOBAN_REALIP": (tmp_path / "web-realip.json").as_posix(),
+           "KERVAX_AUTOBAN_REQ": (tmp_path / "req").as_posix(), "KERVAX_AUTOBAN_RES": (tmp_path / "res").as_posix(),
+           "KERVAX_AUTOBAN_LOCK": (tmp_path / "lock").as_posix(), "KERVAX_AUTOBAN_NFT": "kervax-no-nft"}
+
+    def run():
+        r = subprocess.run([bash, helper.as_posix(), "run"], env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+
+    run()   # the first run starts at the end of the logs
+    with log.open("a", encoding="utf-8") as f:
+        for i, path in enumerate(("/.env", "/.git/config", "/actuator/env")):
+            f.write(f'172.17.0.1 - - [20/Dec/2026:10:00:0{i} +0000] "GET {path} HTTP/1.1" 404 0 "-" "scan" "198.51.100.7"\n')
+    run()
+    return json.loads((tmp_path / "autoban.json").read_text(encoding="utf-8"))
+
+
+def test_xff_is_believed_only_from_trusted_proxies(tmp_path):
+    """0.3: any private source had its last X-Forwarded-For field believed. Behind an L4 forwarder
+    the header is the client's own, and a scanner got any address it named banned (the admin's, the
+    panel's). Believed now only from set_real_ip_from of nginx and /etc/kervax/autoban-proxies."""
+    def bans(rep):
+        return [b["ip"] for b in rep["bans"]]
+
+    rep = _helper_run(tmp_path / "none")
+    assert bans(rep) == [] and rep["cls"]["priv"] == 3
+    assert bans(_helper_run(tmp_path / "node", proxies="# docker bridge\n172.17.0.0/16\n")) == ["198.51.100.7"]
+    nginx = '{"v":1,"ts":1,"items":[{"server":"nginx","where":"host","hdr":["X-Forwarded-For"],"from":["10.0.0.0/8","172.17.0.1"],"ports":[80],"acl":0,"names":[]}]}'
+    assert bans(_helper_run(tmp_path / "realip", realip=nginx)) == ["198.51.100.7"]
+    # what Caddy or Traefik trusts is not nginx's business; a proxy of the list never becomes allowed
+    other = nginx.replace('"server":"nginx"', '"server":"caddy"')
+    assert bans(_helper_run(tmp_path / "caddy", realip=other)) == []
+    allow = (tmp_path / "node" / "state" / "allow.cur").read_text(encoding="utf-8")
+    assert "172.17.0.0/16\t\x01proxy" in allow
 
 
 def test_needed_where_nginx_runs():

@@ -19,13 +19,23 @@
 # brings nothing up. Explicitly switched off in an authorized panel response - the sync removes
 # connect=, the tunnel, its firewall rules and the helper itself, version marker included. Failed
 # requests (including 401/403 during a panel restart) keep the tunnel and retry on the next tick.
+#
+# 0.5: the addresses inside the tunnel were taken from the panel as any /24-/30: a panel taken over
+# could put a network of its choice (the node's LAN, a DNS resolver) on kervax-gre and take the
+# node's traffic to it. Only a /30 of the panel's pool is held now (10.254.0.0/16, the panel's
+# default KERVAX_GRE_POOL; a panel with another pool names it in /etc/kervax/gre-pool on the node),
+# and not when it overlaps an address or a route the node already has. The url in the condition
+# below is used only when it is http(s):// without spaces: the agent config is the agent's file,
+# and the condition runs as root.
 
-KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
 # Only where GRE is switched on in the panel: asked with this node's agent token, which goes as the
 # request body straight from the agent config (no quotes, braces or backslashes here: the condition
-# travels through the playbook and the panel's helper index as is). Assigned before set -e: the
+# travels through the playbook and the panel's helper index as is). The url is unquoted, so only the
+# first url= line that is http(s):// with no white space in it is taken: it stays one word and can
+# not start with a dash, and --url keeps even that from being an option. Assigned before set -e: the
 # command substitution in it runs here too, and must not end the script.
-KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- $(sed -n s/^url=//p /etc/kervax-agent.conf 2>/dev/null)/api/agent/gre-wanted | grep -qx yes"
+KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- --url $(sed -n -e /^url=https*:[/][/]/!d -e /[[:space:]]/d -e s/^url=//p -e q /etc/kervax-agent.conf 2>/dev/null)/api/agent/gre-wanted | grep -qx yes"
 set -euo pipefail
 
 HELPER_DIR=/lib65/kervax
@@ -80,6 +90,9 @@ IFACE = "kervax-gre"
 UNIT = "kervax-gre.service"
 COMMENT = "kervax-gre"
 TIMEOUT = 20
+POOL_FILE = "/etc/kervax/gre-pool"
+# the panel's default KERVAX_GRE_POOL: the /30 inside the tunnel comes from it
+POOL = "10.254.0.0/16"
 
 
 # not usable as a tunnel end: private networks and CGNAT (NAT is behind them, and GRE does not
@@ -298,20 +311,75 @@ def teardown():
     print("kervax-gre: switched off in the panel, removed")
 
 
+def pools():
+    """Networks the /30 inside the tunnel may come from: the panel's default pool, or the node's
+    own list in POOL_FILE (root's file) for a panel with another KERVAX_GRE_POOL. Not from the
+    panel's answer: a panel taken over would name any network there."""
+    out = []
+    try:
+        with open(POOL_FILE, encoding="utf-8") as f:
+            for word in f.read().replace(",", " ").split():
+                try:
+                    out.append(ipaddress.IPv4Network(word, strict=False))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out or [ipaddress.IPv4Network(POOL)]
+
+
+def taken(net):
+    """An address or a route of this node (not of the tunnel itself, not the default route) that
+    overlaps net: "" - none. The tunnel's /30 would take the traffic to it."""
+    lines = run("ip", "-o", "-4", "addr", "show").stdout.splitlines()
+    for line in lines:
+        w = line.split()
+        if len(w) > 3 and w[2] == "inet" and w[1].split("@")[0] != IFACE:
+            try:
+                if ipaddress.IPv4Interface(w[3]).network.overlaps(net):
+                    return "%s on %s" % (w[3], w[1])
+            except ValueError:
+                pass
+    for line in run("ip", "-4", "route", "show", "table", "all").stdout.splitlines():
+        w = line.split()
+        if w and w[0] in ("local", "broadcast", "unicast", "unreachable", "blackhole", "prohibit", "throw",
+                          "multicast", "anycast", "nat"):
+            w = w[1:]
+        if not w or w[0] == "default" or ("dev" in w and w[w.index("dev") + 1:w.index("dev") + 2] == [IFACE]):
+            continue
+        try:
+            dst = ipaddress.IPv4Network(w[0], strict=False)
+        except ValueError:
+            continue
+        if dst.prefixlen and dst.overlaps(net):
+            return "route " + " ".join(w[:5])
+    return ""
+
+
 def valid_answer(ans):
+    """The tunnel config from the panel's answer, or (None, why)."""
     try:
         prefix, mtu = int(ans.get("prefix")), int(ans.get("mtu"))
         mine = ipaddress.IPv4Address(str(ans.get("local_addr")))
         panel = ipaddress.IPv4Address(str(ans.get("panel_addr")))
         remote = str(ans.get("remote") or "")
         if remote and not public4(remote):
-            return None
+            return None, "the panel sent a tunnel config this helper does not accept"
     except (TypeError, ValueError):
-        return None
-    net = ipaddress.IPv4Network("%s/%d" % (mine, prefix), strict=False) if 24 <= prefix <= 30 else None
-    if net is None or panel not in net or panel == mine or not 1280 <= mtu <= 1500:
-        return None
-    return {"remote": remote, "addr": str(mine), "peer": str(panel), "prefix": prefix, "mtu": mtu}
+        return None, "the panel sent a tunnel config this helper does not accept"
+    # the panel gives every server a /30: its first host address is the panel's, the second the node's
+    net = ipaddress.IPv4Network("%s/30" % mine, strict=False)
+    if prefix != 30 or panel not in net.hosts() or mine not in net.hosts() or panel == mine \
+            or not 1280 <= mtu <= 1500:
+        return None, "the panel sent a tunnel config this helper does not accept"
+    if not any(net.network_address in p and net.broadcast_address in p for p in pools()):  # 3.6: no subnet_of
+        return None, ("the panel's tunnel addresses %s are outside the GRE pool %s (another "
+                      "KERVAX_GRE_POOL on the panel: list it in %s)"
+                      % (net, " ".join(str(p) for p in pools()), POOL_FILE))
+    busy = taken(net)
+    if busy:
+        return None, "the panel's tunnel addresses %s overlap this node's %s" % (net, busy)
+    return {"remote": remote, "addr": str(mine), "peer": str(panel), "prefix": prefix, "mtu": mtu}, ""
 
 
 def sync():
@@ -367,9 +435,9 @@ def sync():
     if ans["enabled"] is False:
         teardown()
         return 0
-    want = valid_answer(ans)
+    want, why = valid_answer(ans)
     if want is None:
-        state["error"] = "the panel sent a tunnel config this helper does not accept"
+        state["error"] = why
         write_json(STATE, state, 0o600)
         return 1
 

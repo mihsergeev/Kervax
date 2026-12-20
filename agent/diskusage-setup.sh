@@ -23,9 +23,11 @@
 # Since 0.8 a line of du is taken only with a number for its size: a directory named with a newline
 # and a text after it made a line of its own, the text went into the JSON as the size, and the
 # report of the node was broken by anyone who can make a directory on a filling filesystem.
+# Since 0.9 a spool request is read once, without following a symlink and without waiting on a FIFO:
+# swapped in between the check and the read, either one held the fixer (and every request after it).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: while disks have room it only reads df
 
 HELPER_DIR=/lib65/kervax
@@ -651,7 +653,7 @@ process_spool() {
     while IFS= read -r line; do
       k=${line%%=*}; v=${line#*=}
       case "$k" in action) act=$v ;; mode) mode=$v ;; container) cont=$v ;; mount) mnt=$v ;; esac
-    done < <(head -c 4096 "$req")
+    done < <(timeout 5 dd if="$req" iflag=nofollow,nonblock bs=4096 count=1 status=none 2>/dev/null)
     rm -f "$req"
     ok=false
     case "$mode" in preview|run) ;; *) act="" ;; esac

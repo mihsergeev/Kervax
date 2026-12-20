@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ApiError, getServerVulns, type Server, type ServerVulns, type VulnCve, type VulnFinding } from './api'
 import { useI18n } from './i18n'
+import { shq } from './shell'
 
 // Важные уязвимости в пакетах сервера (backend app/vulns.py). Только справка, как и пакеты: ни
 // алертов, ни пунктов "требует действий". И только важное: critical и уже эксплуатируемые (CISA
@@ -72,7 +73,7 @@ export function VulnRow({ f, proOn }: { f: VulnFinding; proOn: boolean }) {
 // команда обновления: пакеты без Pro-only (если Pro не подключен) и без ядра
 function upgradeCmd(found: VulnFinding[], proOn: boolean): string {
   const bins = [...new Set(found.filter((f) => !f.kernel && (proOn || !f.pro)).flatMap((f) => f.pkgs.map((p) => p[0])))]
-  return bins.length ? `sudo apt update && sudo apt install --only-upgrade ${bins.join(' ')}` : ''
+  return bins.length ? `sudo apt update && sudo apt install --only-upgrade ${bins.map(shq).join(' ')}` : ''
 }
 
 // как закрыть: команда обновления пакетов с кнопкой "копировать" и что делать с ядром.
