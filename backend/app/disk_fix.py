@@ -6,11 +6,16 @@ Helper кладет в каждый пункт блока extras["disk-usage"] �
 приеме отчета (clean_report) и при выдаче в API (view, для отчетов, сохраненных раньше) fix
 собирается заново из id и path пункта по тем же шаблонам, что в agent/diskusage-setup.sh.
 Неизвестный id, путь вне своего места или с опасными символами - fix пустой, подсказки нет.
+
+Путь ноды в команду, которая что-то обнуляет, по возможности не идет как есть: лог контейнера
+обнуляется по id контейнера (путь к логу называет сам docker), большой лог - через find, который
+не идет по симлинкам ни в последнем компоненте, ни в каталогах по дороге.
 """
 from __future__ import annotations
 
 import posixpath
 import re
+import unicodedata
 
 # Константа FIX_ROT из agent/diskusage-setup.sh, дословно
 FIX_ROT = ('find /var/log -xdev -type f \\( -name "*.gz" -o -name "*.xz" -o -name "*.bz2" -o -name "*.zst"'
@@ -29,17 +34,27 @@ _FIXED = {
     "docker-volumes": "docker volume ls -f dangling=true",
     "docker-dangling": "docker image prune -f",
     "old-kernels": "apt-get autoremove --purge",
+    # diskusage-setup 0.1-0.3 (до 1.4.79): старые файлы в /tmp и /var/tmp одним пунктом
+    "tmp-old": "find /tmp -xdev -type f -mtime +10 -ctime +10 -delete",
+    "vartmp-old": "find /var/tmp -xdev -type f -mtime +30 -ctime +30 -delete",
 }
 # dnf-cache: команду выбирает путь кэша
 _DNF = {"/var/cache/dnf": "dnf clean all", "/var/cache/yum": "yum clean all"}
 _MAX_PATH = 4096
-# управляющие символы (C0, DEL, C1) и разделители строк Unicode: в терминале они меняют то,
-# что видит и копирует человек
-_BAD_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029']")
+# управляющие (C0, DEL, C1), форматные (bidi, zero-width), суррогаты и разделители строк Unicode:
+# в терминале и в браузере они меняют то, что человек видит и копирует
+_BAD_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+# в -path у find это шаблон, а не буквальный путь
+_GLOB = re.compile(r"[*?\[\]\\]")
 _HEX = r"[0-9a-f]{64}"
 _CONTAINER_LOG = re.compile(rf"(?:/[^/]+)*/containers/({_HEX})/\1-json\.log")
 _HOME_RESTIC = re.compile(r"/home/[^/]+/\.cache/restic")
 _RESTIC = ("/root/.cache/restic", "/var/cache/restic")
+
+
+def bad_chars(s: str) -> bool:
+    """Кавычка или символ, который в терминале выглядит не тем, что вставится (см. _BAD_CATS)."""
+    return "'" in s or any(unicodedata.category(ch) in _BAD_CATS for ch in s)
 
 
 def safe_path(p: object) -> str | None:
@@ -47,7 +62,7 @@ def safe_path(p: object) -> str | None:
     управляющих символов. None - не годен."""
     if not isinstance(p, str) or not p.startswith("/") or p.startswith("//") or len(p) > _MAX_PATH:
         return None
-    if _BAD_CHARS.search(p) or posixpath.normpath(p) != p or p == "/":
+    if bad_chars(p) or posixpath.normpath(p) != p or p == "/":
         return None
     return p
 
@@ -70,8 +85,13 @@ def build(item: dict) -> str:
     if p is None:
         return ""
     if iid == "big-log":
-        if p.startswith("/var/log/") and p != "/var/log/journal" and not p.startswith("/var/log/journal/"):
-            return f"truncate -s 0 '{p}'"
+        if p.startswith("/var/log/") and p != "/var/log/journal" and not p.startswith("/var/log/journal/") \
+                and not _GLOB.search(p):
+            # find -P (по умолчанию) не идет в каталог-симлинк и -type f ложно на симлинке: файл найдется,
+            # только если он обычный и лежит в /var/log без симлинков по дороге. truncate по пути
+            # прошел бы по симлинку /var/log/x -> /etc/... и обнулил бы мишень. -H - только сам /var/log
+            depth = p.count("/") - 2
+            return f"find -H /var/log -mindepth {depth} -maxdepth {depth} -path '{p}' -type f -exec truncate -s 0 {{}} +"
     elif iid in ("tmp-dir", "vartmp-dir"):
         # как в helper'е: удаление целиком предлагается, только когда свежих файлов внутри нет
         if item.get("fresh") is False and _child_of(p, "/tmp" if iid == "tmp-dir" else "/var/tmp"):
@@ -80,9 +100,11 @@ def build(item: dict) -> str:
         if p in _RESTIC or _HOME_RESTIC.fullmatch(p):
             return f"rm -rf '{p}'"
     elif iid == "container-log":
-        # корень docker берется из docker info и бывает не /var/lib/docker
-        if _CONTAINER_LOG.fullmatch(p):
-            return f"truncate -s 0 '{p}'"
+        # корень docker берется из docker info и бывает не /var/lib/docker. Из пути - только id
+        # контейнера, сам путь к логу называет docker: путь ноды мог вести через симлинк куда угодно
+        m = _CONTAINER_LOG.fullmatch(p)
+        if m:
+            return f"sh -c 'truncate -s 0 -- \"$(docker inspect -f \"{{{{.LogPath}}}}\" {m.group(1)})\"'"
     return ""
 
 

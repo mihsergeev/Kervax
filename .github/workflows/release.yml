@@ -34,10 +34,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 ops/release-ci.py
 
-  # Сборка и сканирование без права публикации: сторонний trivy-action работает здесь, где
-  # токен только читает. Архивы образов, их sha256, ID образов и ID артефакта фиксируются
-  # ДО сканирования: следующие шаги не меняют уже записанные outputs шага и загруженный
-  # артефакт, а подмена артефакта дает ему новый ID, по которому publish его не скачает.
+  # Сборка без права публикации и без стороннего сканера: все, что publish берет на веру (owner,
+  # version, latest, ID образов, sha256 архивов, ID артефакта), приходит только из outputs этой
+  # джобы. На ее ВМ работают только checkout, docker/build-push-action и upload-artifact.
   build:
     needs: checks
     runs-on: ubuntu-latest
@@ -53,7 +52,7 @@ jobs:
       frontend-sha256: ${{ steps.save.outputs.frontend-sha256 }}
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      # Токен не остается в .git/config на время сборки и сканирования: git ниже только читает
+      # Токен не остается в .git/config на время сборки: git ниже только читает
       # публичные теги (ls-remote).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,7 +70,7 @@ jobs:
           latest=$(printf '%s\n' "$tags" | sh ops/release-latest.sh "$GITHUB_REF_NAME")
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
-      # Собираем локально: в GHCR попадут именно эти образы, проверенные ниже.
+      # Собираем локально: в GHCR попадут именно эти образы, их проверяет scan.
       - name: Build backend
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -114,42 +113,77 @@ jobs:
           path: release-images/
           if-no-files-found: error
           retention-days: 1
+          compression-level: 0 # слои в архивах уже сжаты
+
+  # Сканирование - на своей ВМ, без права публикации и без outputs: сторонний trivy-action не
+  # работает ни рядом с токеном packages: write, ни там, где пишутся данные, которые читает
+  # publish. Сканер может только остановить выпуск (или пропустить уязвимость - это его работа),
+  # но не подменить публикуемое: publish скачивает архивы по ID артефакта из build и сверяет их
+  # sha256 и ID образов с outputs build. Скан идет по тем же архивам, сверенным так же.
+  scan:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download built images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release-images
+
+      - name: Load and verify built images
+        id: load
+        env:
+          OWNER: ${{ needs.build.outputs.owner }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BACKEND_ID: ${{ needs.build.outputs.backend-id }}
+          FRONTEND_ID: ${{ needs.build.outputs.frontend-id }}
+          BACKEND_SHA256: ${{ needs.build.outputs.backend-sha256 }}
+          FRONTEND_SHA256: ${{ needs.build.outputs.frontend-sha256 }}
+        run: |
+          verify() {
+            image=$1 want_id=$2 want_sum=$3
+            ref="ghcr.io/$OWNER/$image:$VERSION"
+            # пустые ожидания (сбой outputs) - это ошибка, а не пропуск проверки
+            if [ -z "$want_id" ] || [ -z "$want_sum" ]; then
+              echo "::error::no recorded id or sha256 for $image"; return 1
+            fi
+            echo "$want_sum  release-images/$image.tar" | sha256sum -c - || return 1
+            docker load -i "release-images/$image.tar" || return 1
+            got=$(docker image inspect --format '{{.Id}}' "$ref") || return 1
+            if [ "$got" != "$want_id" ]; then
+              echo "::error::$ref loaded as $got, built $want_id"; return 1
+            fi
+            echo "$ref id=$got verified"
+          }
+          verify kervax-backend "$BACKEND_ID" "$BACKEND_SHA256"
+          verify kervax-frontend "$FRONTEND_ID" "$FRONTEND_SHA256"
 
       - name: Scan release backend
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ghcr.io/${{ steps.meta.outputs.owner }}/kervax-backend:${{ steps.meta.outputs.version }}
+          image-ref: ghcr.io/${{ needs.build.outputs.owner }}/kervax-backend:${{ needs.build.outputs.version }}
           scanners: vuln,secret
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
 
       - name: Scan release frontend
-        if: ${{ !cancelled() && steps.meta.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.load.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ghcr.io/${{ steps.meta.outputs.owner }}/kervax-frontend:${{ steps.meta.outputs.version }}
+          image-ref: ghcr.io/${{ needs.build.outputs.owner }}/kervax-frontend:${{ needs.build.outputs.version }}
           scanners: vuln,secret
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
 
-      # Сканер не должен был трогать собранные образы: ID те же, что ушли в артефакт.
-      - name: Confirm scanned images are the saved ones
-        env:
-          OWNER: ${{ steps.meta.outputs.owner }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          BACKEND_ID: ${{ steps.save.outputs.backend-id }}
-          FRONTEND_ID: ${{ steps.save.outputs.frontend-id }}
-        run: |
-          test "$(docker image inspect --format '{{.Id}}' "ghcr.io/$OWNER/kervax-backend:$VERSION")" = "$BACKEND_ID"
-          test "$(docker image inspect --format '{{.Id}}' "ghcr.io/$OWNER/kervax-frontend:$VERSION")" = "$FRONTEND_ID"
-
-  # Публикация: только образы, собранные и просканированные в build. Здесь нет стороннего кода,
-  # кроме входа в GHCR, и ничего не собирается: архивы сверяются по sha256, образы после
-  # docker load - по ID, и только потом push.
+  # Публикация: только образы, собранные в build и прошедшие scan. Здесь нет стороннего кода,
+  # кроме входа в GHCR, и ничего не собирается. Все данные - из outputs build (у scan их нет):
+  # архивы сверяются по sha256, образы после docker load - по ID, и только потом push.
   publish:
-    needs: build
+    needs: [build, scan]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -187,7 +221,7 @@ jobs:
             docker load -i "release-images/$image.tar" || return 1
             got=$(docker image inspect --format '{{.Id}}' "$ref") || return 1
             if [ "$got" != "$want_id" ]; then
-              echo "::error::$ref loaded as $got, scanned $want_id"; return 1
+              echo "::error::$ref loaded as $got, built $want_id"; return 1
             fi
             echo "$ref id=$got verified"
           }

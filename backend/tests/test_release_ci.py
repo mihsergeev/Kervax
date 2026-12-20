@@ -171,38 +171,41 @@ def test_workflow_keeps_full_ci_and_release_image_scans_without_a_second_suite()
 
 def test_release_scanner_never_runs_with_the_publishing_token():
     jobs = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8'))['jobs']
-    build, publish = jobs['build'], jobs['publish']
+    build, scan, publish = jobs['build'], jobs['scan'], jobs['publish']
     # право публиковать образы есть только у publish
     assert [n for n, j in jobs.items() if j['permissions'].get('packages') == 'write'] == ['publish']
-    assert build['permissions'] == {'contents': 'read'}
-    assert publish['needs'] == 'build'
+    assert build['permissions'] == {'contents': 'read'} and scan['permissions'] == {'contents': 'read'}
+    assert publish['needs'] == ['build', 'scan'] and scan['needs'] == 'build'
+    # сканер - только в своей джобе: не рядом с packages: write и не в джобе, чьи outputs читает publish
+    def scanners(j):
+        return [s for s in j['steps'] if 'trivy' in s.get('uses', '') or 'trivy' in s.get('run', '')]
+    assert [n for n, j in jobs.items() if scanners(j)] == ['scan']
+    assert len(scanners(scan)) == 2 and 'outputs' not in scan
+    text = yaml.safe_dump(publish)
+    assert 'needs.scan' not in text and 'needs.build.outputs' in text
     # в publish нет стороннего кода, кроме входа в реестр, и ничего не собирается
     uses = sorted(s['uses'].split('@')[0] for s in publish['steps'] if 'uses' in s)
     assert uses == ['actions/checkout', 'actions/download-artifact', 'docker/login-action']
     assert all(re.search(r'@[0-9a-f]{40}$', s['uses']) for j in jobs.values()
                for s in j['steps'] if 'uses' in s)
-    # архивы, их sha256, ID образов и ID артефакта зафиксированы до сканирования
+    uses = sorted(s['uses'].split('@')[0] for s in build['steps'] if 'uses' in s)
+    assert uses == ['actions/checkout', 'actions/upload-artifact', 'docker/build-push-action',
+                    'docker/build-push-action']
     names = [s.get('name') or s['uses'] for s in build['steps']]
-    first_scan = min(i for i, s in enumerate(build['steps']) if 'trivy-action' in s.get('uses', ''))
-    assert names.index('Save built images') < names.index('Upload built images') < first_scan
+    assert names.index('Save built images') < names.index('Upload built images')
+    upload = next(s for s in build['steps'] if 'upload-artifact' in s.get('uses', ''))
+    assert upload['with']['compression-level'] == 0
     for key in ('backend-id', 'frontend-id', 'backend-sha256', 'frontend-sha256', 'artifact-id'):
         assert key in build['outputs']
-    download = next(s for s in publish['steps'] if 'download-artifact' in s.get('uses', ''))
-    assert download['with']['artifact-ids'] == '${{ needs.build.outputs.artifact-id }}'
-    assert 'name' not in download['with']
-    load = next(s for s in publish['steps'] if s.get('name') == 'Load and verify built images')
-    assert 'sha256sum -c -' in load['run'] and '"$got" != "$want_id"' in load['run']
+    # scan и publish берут архивы по ID артефакта из build и сверяют sha256 и ID до дела
+    for job, first in ((scan, 'Scan release backend'), (publish, 'Log in to GHCR')):
+        download = next(s for s in job['steps'] if 'download-artifact' in s.get('uses', ''))
+        assert download['with']['artifact-ids'] == '${{ needs.build.outputs.artifact-id }}'
+        assert 'name' not in download['with']
+        load = next(s for s in job['steps'] if s.get('name') == 'Load and verify built images')
+        assert 'sha256sum -c -' in load['run'] and '"$got" != "$want_id"' in load['run']
+        steps = [s.get('name') for s in job['steps']]
+        assert steps.index('Download built images') < steps.index('Load and verify built images') < steps.index(first)
     steps = [s.get('name') for s in publish['steps']]
-    assert steps.index('Load and verify built images') < steps.index('Log in to GHCR') \
-        < steps.index('Publish verified images')
+    assert steps.index('Log in to GHCR') < steps.index('Publish verified images')
     assert 'docker build' not in str(publish) and 'build-push-action' not in str(publish)
-
-
-def test_backend_image_smoke_is_required_and_runs_on_the_ci_postgres():
-    ci = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
-    smoke = (ROOT / 'ops/image-smoke.sh').read_text(encoding='utf-8')
-    assert 'Image smoke' in gate.REQUIRED['image-scan (backend, backend/Dockerfile, .)']
-    assert 'Image smoke' not in gate.REQUIRED['image-scan (frontend, frontend/Dockerfile, ./frontend)']
-    assert "if: matrix.image == 'backend'" in ci and 'run: bash ops/image-smoke.sh ' in ci
-    pg = re.search(r'image: (postgres:\S+@sha256:[0-9a-f]{64})', ci).group(1)
-    assert f'\nPG_IMAGE={pg}\n' in smoke

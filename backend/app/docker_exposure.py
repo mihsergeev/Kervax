@@ -26,6 +26,7 @@ import shlex
 import time
 
 from app import tg_fmt
+from app.disk_fix import bad_chars, safe_path
 from app.compose_cmd import verdict
 
 _SOCK = frozenset({"/var/run/docker.sock", "/run/docker.sock", "/var/run", "/run"})
@@ -54,6 +55,27 @@ _FIX_KEYS = ("ok", "why", "why_detail", "file", "dir", "project", "service", "fi
 # имя сервиса compose и сети docker: фронт вставляет их в compose-снипет для ручной правки
 # (DockerPage, SockWarning), перевод строки в них дописал бы в снипет свои ключи (privileged, volumes)
 _COMPOSE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Готовый файл helper пишет только сюда (каталог 0700 root) и только под этим именем:
+# OUT_DIR/<project с заменой [^A-Za-z0-9_.-] на _>.yml (agent/sockfix-setup.sh, one()). Чужой путь в
+# "fixed" (взломанный агент: /tmp/evil.yml) - и админ поднял бы своим cp + up чужой compose
+SOCKFIX_DIR = "/var/lib/kervax/sockfix"
+_COMPOSE_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml")
+# каталоги, куда пишет кто угодно: compose-проект оттуда - не проект, а подложенный файл
+_SCRATCH = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def compose_file_ok(f: object, d: object) -> bool:
+    """Файл compose и каталог проекта из отчета годятся для команды: абсолютные, нормализованные, без
+    кавычек, управляющих и bidi-символов, не во временных каталогах; файл - обычное имя *.yml/*.yaml."""
+    if safe_path(f) is None or safe_path(d) is None:
+        return False
+    if any(x == t or x.startswith(t + "/") for x in (f, d) for t in _SCRATCH):
+        return False
+    return bool(_COMPOSE_FILE.fullmatch(os.path.basename(f)))
+
+
+def _project_ok(proj: object) -> bool:
+    return isinstance(proj, str) and bool(_COMPOSE_NAME.fullmatch(proj)) and not bad_chars(proj)
 
 
 def fixes(rep: dict) -> dict[str, dict]:
@@ -79,7 +101,17 @@ def fixes(rep: dict) -> dict[str, dict]:
             fx["nets"] = [n for n in nets if isinstance(n, str) and _COMPOSE_NAME.fullmatch(n)]
             if not fx["nets"]:
                 fx.pop("nets")
-        fx["ok"] = bool(it.get("ok") and it.get("fixed") and it.get("file") and it.get("dir") and it.get("project"))
+        for k in ("fixed", "file", "dir"):  # их показывает и текст ручной правки
+            if k in fx and safe_path(fx[k]) is None:
+                fx.pop(k)
+        fx["ok"] = bool(it.get("ok") and fx.get("fixed") and fx.get("file") and fx.get("dir") and fx.get("project")
+                        and _project_ok(fx["project"]) and compose_file_ok(fx["file"], fx["dir"])
+                        and fx["fixed"] == f"{SOCKFIX_DIR}/{fx['project']}.yml")
+        if it.get("ok") and not fx["ok"]:
+            # готово, но не то, что пишет helper: без команд apply/rollback и без путей, только ручной снипет
+            for k in ("fixed", "file", "dir", "project", "diff"):
+                fx.pop(k, None)
+            fx.update(why="unexpected", why_detail="paths in the report failed the panel check")
         if fx["ok"]:
             fx.update(commands(fx))
         out[str(it["container"])] = fx
@@ -269,6 +301,28 @@ _EDGE_KEYS = ("ok", "why", "why_detail", "kind", "image", "project", "service", 
               "build")
 
 
+# строка image в compose, как ее записали: имя образа без подстановок ${...}
+_IMAGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}")
+
+
+def _edge_safe(ed: dict) -> bool:
+    """Поля, которые upgrade() подставляет в cd, -f, sed: как их пишет helper (edge()), без мусора.
+    Нет полей вовсе (helper не разобрал) - проверять нечего."""
+    d, files = ed.get("dir"), ed.get("files")
+    if "project" in ed and not _project_ok(ed["project"]):
+        return False
+    if "service" in ed and not (isinstance(ed["service"], str) and _COMPOSE_NAME.fullmatch(ed["service"])):
+        return False
+    if files is not None and not (isinstance(files, list) and all(compose_file_ok(f, d) for f in files)):
+        return False
+    if "file" in ed and not (isinstance(files, list) and ed["file"] in files):
+        return False
+    line = ed.get("line")
+    if line is not None and not (isinstance(line, int) and not isinstance(line, bool) and 0 < line < 10**6):
+        return False
+    return "ref" not in ed or (isinstance(ed["ref"], str) and bool(_IMAGE_REF.fullmatch(ed["ref"])))
+
+
 def edges(rep: dict) -> dict[str, dict]:
     """Где compose-файл задает образ внешнего прокси (helper sockfix-setup 0.2), по имени контейнера:
     файл, строка и значение image как написано; cli - чем звать compose на этой ноде."""
@@ -283,8 +337,14 @@ def edges(rep: dict) -> dict[str, dict]:
     for it in b["edges"]:
         if isinstance(it, dict) and it.get("container"):
             ed = {k: it[k] for k in _EDGE_KEYS if it.get(k) not in (None, "", [])}
-            ed["ok"] = bool(it.get("ok") and it.get("project") and it.get("service") and it.get("dir")
-                            and it.get("files") and (it.get("line") or it.get("build")))
+            if not _edge_safe(ed):
+                # команды pull/up/sed идут в каталог и по файлам из отчета: не прошли проверку - только
+                # "посмотреть метки контейнера" (docker inspect) и руками
+                for k in ("project", "service", "dir", "files", "file", "line", "ref"):
+                    ed.pop(k, None)
+                ed.update(ok=False, why="unexpected", why_detail="paths in the report failed the panel check")
+            ed["ok"] = bool(ed.get("ok") and ed.get("project") and ed.get("service") and ed.get("dir")
+                            and ed.get("files") and (ed.get("line") or ed.get("build")))
             out[str(it["container"])] = {**ed, "cli": cli}
     return out
 
