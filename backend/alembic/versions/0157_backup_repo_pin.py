@@ -13,9 +13,12 @@
 - задач нет или отчет показывает другой сервер бэкапов панели (бэкап перенесли вне панели): имя из
   адреса в отчете.
 Адрес сопоставляется только с адресами, которыми панель сама адресует сервер бэкапов (внешний IP,
-адрес агента) и его именем; совпало с несколькими серверами - не закрепляем. Одну пару (имя, сервер
-бэкапов) заявляют несколько серверов (клоны, подмененный адрес) - не закрепляем ни за кем: админ
-подключит репозиторий явно.
+адрес агента) и его именем; совпало с несколькими серверами - не закрепляем.
+Одну пару (имя, сервер бэкапов) заявляют несколько серверов: выигрывает заявка, подтвержденная
+журналом панели, затем настройка из панели без записи в журнале, затем только адрес из отчета. Если
+на лучшем из этих уровней заявок больше одной (клоны, подмененный адрес), не закрепляем ни за кем:
+админ подключит репозиторий явно. Заявку только по адресу из отчета не принимаем и тогда, когда
+репозиторий в архиве сервера бэкапов (его сервера уже нет) или его имя - имя другого сервера панели.
 """
 
 import re
@@ -64,7 +67,7 @@ def upgrade() -> None:
     srv = sa.table("servers", sa.column("id", sa.Integer), sa.column("name", sa.String),
                    sa.column("hostname", sa.String), sa.column("external_ip", sa.String),
                    sa.column("agent_ip", sa.String), sa.column("last_report", sa.JSON),
-                   sa.column("backup_repo", sa.JSON))
+                   sa.column("backup_repo", sa.JSON), sa.column("backup_repo_archive", sa.JSON))
     jobs = sa.table("backup_setup_jobs", sa.column("id", sa.Integer), sa.column("server_id", sa.Integer),
                     sa.column("backup_server_id", sa.Integer), sa.column("status", sa.String),
                     sa.column("created_at", sa.DateTime(timezone=True)))
@@ -72,14 +75,18 @@ def upgrade() -> None:
                      sa.column("target", sa.String), sa.column("detail", sa.Text))
     rows = bind.execute(sa.select(
         srv.c.id, srv.c.name, srv.c.hostname, srv.c.external_ip, srv.c.agent_ip,
-        srv.c.last_report["backup"], srv.c.last_report["backup_server"],
+        srv.c.last_report["backup"], srv.c.last_report["backup_server"], srv.c.backup_repo_archive,
     )).all()
     addrs: dict[int, set[str]] = {}
     present: set[int] = set()
     dests: dict[int, tuple[str, str]] = {}
     names: dict[int, str] = {}
-    for sid, name, hostname, ext, agent, backup, bsrv in rows:
+    own: dict[int, set[str]] = {}  # имена, которыми мог бы называться репозиторий самого сервера
+    archived: dict[int, set] = {}
+    for sid, name, hostname, ext, agent, backup, bsrv, arch in rows:
         names[sid] = hostname or name or ""
+        own[sid] = {_san(hostname or name or "", sid), _san(name or "", sid)}
+        archived[sid] = set(arch) if isinstance(arch, dict) else set()
         addrs[sid] = {str(x).strip().lower() for x in (ext, agent, hostname, name) if x and str(x).strip()}
         if isinstance(bsrv, dict) and bsrv.get("present"):
             present.add(sid)
@@ -109,24 +116,30 @@ def upgrade() -> None:
                 if c is not None and -60 <= (ts - c).total_seconds() <= 600]
         if near:
             panel_name[(sid, bs)] = min(near)[1]
-    # (имя, сервер бэкапов) -> серверы, которые его заявляют
-    claims: dict[tuple[str, int], list[int]] = {}
+    # (имя, сервер бэкапов) -> [(уровень, сервер)]: 0 - имя из журнала панели, 1 - настройка из
+    # панели без записи в журнале (имя из hostname), 2 - только адрес в отчете агента
+    claims: dict[tuple[str, int], list[tuple[int, int]]] = {}
     for sid in names:
         d = dests.get(sid)
         hits = [b for b in sorted(present) if b != sid and d and d[0] in addrs[b]]
         d_bs = hits[0] if len(hits) == 1 else None
         bs = last_job.get(sid)
         if bs is not None and (d_bs is None or d_bs == bs):
-            repo = panel_name.get((sid, bs)) or _san(names[sid], sid)
+            logged_name = panel_name.get((sid, bs))
+            repo = logged_name or _san(names[sid], sid)
             if d and d_bs == bs and d[1] != repo:
                 continue  # отчет говорит о другом репозитории, чем ставила панель
             if _NAME.fullmatch(repo):
-                claims.setdefault((repo, bs), []).append(sid)
+                claims.setdefault((repo, bs), []).append((0 if logged_name else 1, sid))
         elif d_bs is not None:
-            claims.setdefault((d[1], d_bs), []).append(sid)
+            if d[1] in archived[d_bs] or any(d[1] in own[o] for o in names if o != sid):
+                continue  # репозиторий удаленного сервера или с именем другого сервера панели
+            claims.setdefault((d[1], d_bs), []).append((2, sid))
     for (repo, bs), who in claims.items():
-        if len(who) == 1:
-            bind.execute(sa.update(srv).where(srv.c.id == who[0]).values(backup_repo={"name": repo, "bs": bs}))
+        best = min(level for level, _ in who)
+        top = [sid for level, sid in who if level == best]
+        if len(top) == 1:
+            bind.execute(sa.update(srv).where(srv.c.id == top[0]).values(backup_repo={"name": repo, "bs": bs}))
 
 
 def downgrade() -> None:

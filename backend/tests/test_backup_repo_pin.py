@@ -307,12 +307,22 @@ def _check(conn) -> None:
         (15, "bridge", "bridge", "10.0.0.15", dest("rest:http://172.17.0.1:64100/bridge")),
         # настройка, потом перевод на https (своей записи в журнале у него нет)
         (17, "web-17", "renamed", "10.0.0.17", dest("rest:https://10.0.0.10:64101/web-17")),
+        # у жертвы настройка из панели с записью в журнале, взломанная нода без нее подделала адрес
+        (20, "v3", "v3", "10.0.0.20", dest("rest:http://10.0.0.10:64100/v3")),
+        (21, "att3", "att3", "10.0.0.21", dest("rest:http://10.0.0.10:64100/v3")),
+        # адрес только из отчета на репозиторий удаленного сервера (он в архиве bk-1)
+        (22, "att2", "att2", "10.0.0.22", dest("rest:http://10.0.0.10:64100/orphan")),
+        # адрес только из отчета на имя другого сервера панели (у того бэкап не настроен)
+        (24, "quiet", "quiet.example.com", "10.0.0.24", {}),
+        (25, "att4", "att4", "10.0.0.25", dest("rest:http://10.0.0.10:64100/quiet.example.com")),
     ]
     srv = sa.table("servers", sa.column("id", sa.Integer), sa.column("name", sa.String),
                    sa.column("hostname", sa.String), sa.column("agent_ip", sa.String),
-                   sa.column("last_report", sa.JSON))
+                   sa.column("last_report", sa.JSON), sa.column("backup_repo_archive", sa.JSON))
     for sid, name, host, ip, rep in servers:
-        conn.execute(sa.insert(srv).values(id=sid, name=name, hostname=host, agent_ip=ip, last_report=rep))
+        arch = {"orphan": {"by": "admin", "at": "2026-10-01T00:00:00+00:00"}} if sid == 10 else None
+        conn.execute(sa.insert(srv).values(id=sid, name=name, hostname=host, agent_ip=ip, last_report=rep,
+                                           backup_repo_archive=arch))
     jobs = sa.table("backup_setup_jobs", sa.column("id", sa.Integer), sa.column("server_id", sa.Integer),
                     sa.column("backup_server_id", sa.Integer), sa.column("status", sa.String),
                     sa.column("created_at", sa.DateTime(timezone=True)))
@@ -323,6 +333,7 @@ def _check(conn) -> None:
         (7, 10, "done", "spoof", 3), (8, 10, "error", "failed", 4), (9, 10, "done", "victim", 5),
         (12, 10, "done", "dup", 6), (13, 10, "done", "dup", 7), (14, 10, "done", "moved", 8),
         (10, 10, "done", None, 9), (17, 10, "done", "web-17", 10), (17, 10, "done", None, 34),
+        (20, 10, "done", "v3", 11),
     ]
     for jid, (sid, bs, st, logged, h) in enumerate(plan, 1):
         ts = t0 + timedelta(hours=h)
@@ -338,6 +349,7 @@ def _check(conn) -> None:
         3: {"name": "ansible-node", "bs": 10}, 4: None, 5: None, 6: None, 7: None, 8: None,
         9: {"name": "victim", "bs": 10}, 10: None, 11: None, 12: None, 13: None,
         14: {"name": "moved", "bs": 11}, 15: None, 17: {"name": "web-17", "bs": 10},
+        20: {"name": "v3", "bs": 10}, 21: None, 22: None, 24: None, 25: None,
     }
     _run(conn, "downgrade")
     assert "backup_repo" not in {c["name"] for c in sa.inspect(conn).get_columns("servers")}
@@ -345,7 +357,7 @@ def _check(conn) -> None:
 
 _DDL = (
     "CREATE TABLE servers (id INTEGER PRIMARY KEY, name VARCHAR(128), hostname VARCHAR(255), "
-    "external_ip VARCHAR(64), agent_ip VARCHAR(64), last_report {json})",
+    "external_ip VARCHAR(64), agent_ip VARCHAR(64), last_report {json}, backup_repo_archive {json})",
     "CREATE TABLE backup_setup_jobs (id INTEGER PRIMARY KEY, server_id INTEGER, backup_server_id INTEGER, "
     "status VARCHAR(16), created_at {ts})",
     "CREATE TABLE audit_log (id {pk}, ts {ts}, action VARCHAR(48), target VARCHAR(255), detail TEXT)",
