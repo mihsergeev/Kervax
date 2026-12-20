@@ -46,14 +46,14 @@ def test_units_whole_journal_needs_fix_conf_and_is_masked():
 
 
 def test_docker_proxy_on_a_unix_socket():
-    pin = "wollomatic/socket-proxy:1.13.2@sha256:"
+    pin = "wollomatic/socket-proxy:1.14.0@sha256:"
     for name in ("dockerproxy-setup.sh", "install.sh", "install-ru.sh"):
         s = _src(name)
         assert pin in s and "--network none" in s and "-proxysocketendpoint /run/kervax/docker.sock" in s
         assert "-listenip" not in s.split("setup_docker_proxy()")[-1] and "tcp://127.0.0.1:2375\\n" not in s
         assert "version|_ping|containers/json" in s and "|info|" not in s
     dp = _src("dockerproxy-setup.sh")
-    assert "KERVAX_SETUP_VERSION=0.3  # " in dp and 'install -d -o root -g kervax -m 2770 "$SOCK_DIR"' in dp
+    assert "KERVAX_SETUP_VERSION=0.4  # " in dp and 'install -d -o root -g kervax -m 2770 "$SOCK_DIR"' in dp
     assert '--group-add "$KGID"' in dp and "switch_agents" in dp
     fe = (AGENT.parent / "frontend" / "src" / "DockerPage.tsx").read_text(encoding="utf-8")
     assert pin in fe and "tcp://127.0.0.1:2375" not in fe

@@ -317,8 +317,8 @@ async def _recent_beats(session, n: int = 30) -> dict[int, list[str]]:
             .order_by(Check.id, latest.c.ts)
         )
         beats: dict[int, list[str]] = {}
-        for cid, status in rows.all():
-            beats.setdefault(cid, []).append(status)
+        for cid, st in rows.all():
+            beats.setdefault(cid, []).append(st)
         return beats
     rn = func.row_number().over(
         partition_by=CheckSample.check_id, order_by=CheckSample.ts.desc()
@@ -332,8 +332,8 @@ async def _recent_beats(session, n: int = 30) -> dict[int, list[str]]:
         .order_by(sub.c.check_id, sub.c.ts)  # ts ↑ → старое→новое (лента слева направо)
     )
     beats: dict[int, list[str]] = {}
-    for cid, status in rows.all():
-        beats.setdefault(cid, []).append(status)
+    for cid, st in rows.all():
+        beats.setdefault(cid, []).append(st)
     return beats
 
 

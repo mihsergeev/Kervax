@@ -215,13 +215,13 @@ services:
     build:
       context: .
       dockerfile_inline: |
-        FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy
+        FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
         FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
         COPY --from=xcaddy /usr/bin/xcaddy /usr/bin/xcaddy
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
-              --replace golang.org/x/net=golang.org/x/net@v0.64.0 \
-              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
+              --replace golang.org/x/net=golang.org/x/net@v0.65.0 \
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
         FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
         RUN apk upgrade --no-cache
         COPY --from=build /out/caddy /usr/bin/caddy
@@ -236,7 +236,7 @@ services:
     networks: [caddy, docker-api]
     depends_on: [docker-api]
   docker-api:
-    image: wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848
+    image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
     restart: unless-stopped
     user: "65534:__DGID__"
     read_only: true
@@ -275,6 +275,12 @@ caddy_ours() {
     image: lucaslorentz/caddy-docker-proxy:2.13.1-alpine
     image: wollomatic/socket-proxy:1
     image: wollomatic/socket-proxy:1.13.1
+    image: wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848
+        FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy
+        FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+              --replace golang.org/x/net=golang.org/x/net@v0.62.0
+              --replace golang.org/x/net=golang.org/x/net@v0.64.0 \
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
     networks: [caddy]
       - -allowHEAD=^/_ping$$
       - -allowGET=^/(v[0-9.]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9_.-]+)?)$$
