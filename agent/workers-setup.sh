@@ -708,18 +708,14 @@ function mvault(s,   o, m, sp, i) { o = ""
     sp = sub(/ $/, "", m); for (i = length(m); substr(m, i, 1) != " "; i--);
     o = o substr(m, 1, i) "***" (sp ? " " : "") }
   return o s }
-# echo <password> | sudo -S: the word echo prints; printf <...> | sudo -S: all printf prints;
-# sudo -S ... <<< <password>: the here-string, mhere (the rest of the line is looked at again)
-function msudo(s,   o, m, h, p, v, f) { o = ""; f = "sudo +(-[A-Za-z]+ +([a-z_][a-z0-9_-]* +)?)*(-[A-Za-z]*[S][A-Za-z]*|--stdin)"
-  while (match(s, "(^|" MB ")echo +(-[neE]+ +)*(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+) *[|] *" f "( |$)")) {
+# echo <...> | sudo -S and printf <...> | sudo -S: all echo or printf prints (after the flags of
+# echo); sudo -S ... <<< <password>: the here-string, mhere (the rest of the line is looked at again)
+function msudo(s,   o, m, h, p, v, f, w) { o = ""; f = "sudo +(-[A-Za-z]+ +([a-z_][a-z0-9_-]* +)?)*(-[A-Za-z]*[S][A-Za-z]*|--stdin)"
+  while (match(s, "(^|" MB ")(echo +(-[neE]+ +)*|printf +)[^|;&]*[^|;& ] *[|] *" f "( |$)")) {
     m = substr(s, RSTART, RLENGTH); o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
-    match(m, "echo +(-[neE]+ +)*"); h = RSTART + RLENGTH - 1; o = o substr(m, 1, h) "***"; m = substr(m, h + 1)
-    match(m, /[|][^|]*$/); v = substr(m, 1, RSTART - 1)
-    match(v, "^(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+)"); s = substr(m, RLENGTH + 1) s }
-  s = o s; o = ""
-  while (match(s, "(^|" MB ")printf +[^|;&]*[^|;& ] *[|] *" f "( |$)")) {
-    m = substr(s, RSTART, RLENGTH); o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
-    match(m, "printf +"); h = RSTART + RLENGTH - 1; p = h + index(substr(m, h + 1), "|"); v = substr(m, h + 1, p - h - 1)
+    match(m, "(echo +(-[neE]+ +)*|printf +)"); h = RSTART + RLENGTH - 1
+    p = h + index(substr(m, h + 1), "|"); v = substr(m, h + 1, p - h - 1)
+    if (v ~ /^ *$/) { w = substr(m, 1, h); sub(/-[neE]+ +$/, "", w); h = length(w); v = substr(m, h + 1, p - h - 1) }
     match(v, / *$/); o = o substr(m, 1, h) "***" substr(v, RSTART); s = substr(m, p) s }
   return mhere(o s) }
 # the here-string after <<< in a command of sudo with -S or --stdin (in the same command: after the

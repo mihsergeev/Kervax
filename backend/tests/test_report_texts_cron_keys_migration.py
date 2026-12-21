@@ -32,9 +32,17 @@ OLD = {f"echo {S} | sudo -S apt-get -y upgrade": "echo *** | sudo -S apt-get -y 
        f"/srv/app.sh auth: {O}": "/srv/app.sh auth: ***"}
 # Digest, у которого старая маска съела слово Digest: с задачей не сходится, но response= прячется
 DIG_HASH = "a1b2c3d4" "e5f6"
-DIG_OLD = f"curl -H Authorization: *** ***u, response={DIG_HASH} https://x.example.test/"
-DIG_LIVE = 'curl -H \'Authorization: Digest username="u", response="***"\' https://x.example.test/'
-DIG_KEY = "curl -H Authorization: *** ***u, response=*** https://x.example.test/"
+OLD.update({
+    # пароль с пробелом: 1.8.217 сняла кавычки (same_mask)
+    "echo Quoted5ecret pw | sudo -S id": "echo *** | sudo -S id",
+    # Digest, у которого старая маска съела слово Digest: через ":" (0.9) и через "=" (0.8)
+    f"curl -H Authorization: *** ***u, response={DIG_HASH} https://x.example.test/":
+        'curl -H \'Authorization: Digest username="u", response="***"\' https://x.example.test/',
+    f"app --auth-header authorization=*** username=u,response={DIG_HASH} --url https://y.example.test/":
+        "app --auth-header authorization=Digest username=u,response=*** --url https://y.example.test/"})
+# задачи с таким Digest больше нет: ключ остается, но без хеша
+DIG_OLD = f"curl -H Authorization: *** ***u, response={DIG_HASH} https://gone.example.test/"
+DIG_KEY = "curl -H Authorization=*** response=*** https://gone.example.test/"
 GONE_OLD, GONE_KEY = f"echo {S} | sudo -S /usr/local/bin/gone.sh", "echo *** | sudo -S /usr/local/bin/gone.sh"
 
 
@@ -89,7 +97,7 @@ def _check(conn) -> None:
         {"id": 2, "last_report": None, "alert_mutes": ["cron:" + K_SAME], "alert_snoozes": None, "alert_state": None,
          "known_issues": None},
         # ключи эпохи 0158 с секретами, которые маска узнала позже
-        {"id": 3, "last_report": {"extras": {"cron": {"v": 1, "ts": 1, "jobs": [_job(c) for c in [*OLD.values(), DIG_LIVE]]}}},
+        {"id": 3, "last_report": {"extras": {"cron": {"v": 1, "ts": 1, "jobs": [_job(c) for c in OLD.values()]}}},
          "alert_mutes": ["cron:" + H + k for k in [*OLD, DIG_OLD, GONE_OLD]],
          "alert_snoozes": {"cron:" + H + k: "2026-12-30T00:00:00+00:00" for k in OLD},
          "alert_state": {"cron_stuck_sig": [H + k for k in [*OLD, GONE_OLD]],
@@ -135,7 +143,7 @@ def _check(conn) -> None:
     assert tg[2] == {"keys": ["cron:" + K_SAME], "mute": {"t": "mute_keys", "added": {"2": ["cron:" + K_SAME]}}}
     assert tg[3] is None
     dump = json.dumps([[tuple(x) for x in rows.values()], tg], ensure_ascii=False, default=str)
-    assert S not in dump and O not in dump and DIG_HASH not in dump
+    assert S not in dump and O not in dump and DIG_HASH not in dump and "Quoted5ecret" not in dump
     # повтор ничего не меняет, downgrade - тоже
     _run(conn, "upgrade")
     _run(conn, "downgrade")
