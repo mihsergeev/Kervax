@@ -63,11 +63,11 @@ _TOKENS = [re.compile(r, re.I) for r in (
     r"([^a-z0-9_][rs]k_(?:live|test)_)" + _A + "{16,}",
     r"(kvx_)[a-z0-9_-]{16,}",
     r"([^0-9][0-9]{6,}:)[a-z0-9_-]{30,}",
-    r"([^a-z0-9_-]eyj)[a-z0-9_-]{1,512}\.eyj[a-z0-9_-]{1,512}\.[a-z0-9_-]{1,512}",
+    r"([^a-z0-9_-]eyj)[a-z0-9_-]{1,600}\.eyj[a-z0-9_-]{1,600}\.[a-z0-9_-]{1,600}",
 )]
 _AWS = re.compile(r"(AKIA|ASIA)[0-9A-Z]{16}")
 _PRIVKEY = re.compile(r"(-----begin [a-z ]*private key-----)[^*-]+(?:-----end [a-z ]*private key-----)?", re.I)
-_URL_USER = re.compile(r"""(://[^/ :@"']*:)[^/ "']+@""")
+_URL_USER = re.compile(r"""(://[^/ :@"']*:)[^/ ,]+@""")
 _QUERY = re.compile(r"""([?&][a-z0-9_.%-]*(?:token|key|secret|password|passwd|pass|passphrase|pwd|auth|signature|sig"""
                     r"""|credential|credentials)=)[^&# "']+""", re.I)
 _HOOKS = (re.compile(r"""(hooks\.slack\.com/(?:services|workflows|triggers)/)[^ "'?#]+""", re.I),
@@ -87,11 +87,14 @@ _SEGMENTS = tuple((re.compile(_MB + p + r" [^;|&]*", re.I), re.compile(r), re.co
     (r"(?:mongo[a-z]*|(?:docker|podman|nerdctl|buildah) +login)", r"( -p +)" + _MVD, None),
     (r"(?:zip|unzip|zipcloak)", r"( -P +)" + _MVD, None),
     (r"7z[ar]?", r"( -p)" + _MV, None),
-    (r"openssl", r"""( -pass(?:in|out)? +["']?pass:)[^ "']+""", None),
-    (r"openssl", r"( -[kK] +)" + _MVD, None),
+    # openssl pass: - в кавычках вокруг pass: закрывающая кавычка остается (группа 2)
+    (r"openssl", r"""( -pass(?:in|out)? +"pass:)[^"]*(")""", None),
+    (r"openssl", r"""( -pass(?:in|out)? +'pass:)[^']*(')""", None),
+    (r"openssl", r"""( -pass(?:in|out)? +["']?pass:)""" + _MV, None),
+    (r"openssl", r"( -[kK] +)" + _MVD, r""" -[kK] +["']?(?:env|file|fd):"""),
     (r"(?:smbclient|rpcclient|smbcacls|smbget)", r"""( (?:-U|--user)(?: +|=)["']?[^ %"']*%)[^ "']+""", None),
     (r"lftp", r"""( -u +["']?[^ ,"']*,)[^ "']+""", None),
-    (r"ldap[a-z]*", r"( -w +)" + _MVD, None),
+    (r"ldap[a-z]*", r"( -w *)" + _MVD, None),
     # htpasswd -b файл пользователь пароль, -nb пользователь пароль
     (r"htpasswd", r"( -[a-mo-zA-Z]*b[a-mo-zA-Z]* +[^ ]+ +[^ ]+ +)" + _MV, None),
     (r"htpasswd", r"( -[a-zA-Z]*(?:n[a-zA-Z]*b|b[a-zA-Z]*n)[a-zA-Z]* +[^ ]+ +)" + _MV, None),
@@ -99,8 +102,8 @@ _SEGMENTS = tuple((re.compile(_MB + p + r" [^;|&]*", re.I), re.compile(r), re.co
 _SSHPASS = re.compile("(" + _MB + r"sshpass +-p *)" + _MV)
 _FLAG = re.compile(r"( --?[a-z0-9-]*(?:pass|passwd|password|passphrase|pwd|secret|token|apikey|api-key|access-key|secret-key"
                    r"|private-key|auth|credential|credentials) +)" + _MVD, re.I)
-# --no-password, --bypass x, путь, файл ключа, env:/file:/fd: (где лежит пароль), уже скрытое pass:***
-_FLAG_KEEP = re.compile(r"""^ --?no-|^ --?[a-z0-9-]*bypass |key +["']?[~.]| +["']?(?:/|(?:env|file|fd):|pass:\*)""")
+# --no-password, --ask-pass и --skip-password (флаги без значения), --bypass x, путь, файл ключа, env:/file:/fd: (где лежит пароль), уже скрытое pass:***
+_FLAG_KEEP = re.compile(r"""^ --?no-|^ --?(?:ask|skip)-|^ --?[a-z0-9-]*bypass |key +["']?[~.]| +["']?(?:/|(?:env|file|fd):|pass:\*)""")
 # key = value. Ключ - целое слово (перед ним не буква, не цифра и не _.-): без этой границы поиск
 # перебирал каждое начало внутри длинного слова, и строка разбиралась секундами.
 # Секретный ли ключ, решает _kv_key - как mkv() в awk helper'ов
@@ -112,13 +115,17 @@ _W = (r"pass|passwd|password|passwords|passphrase|pwd|secret|secrets|token|apike
 _KV_WORD = re.compile(r"(?:" + _W + r"|key|auth)[0-9]*(?:[_.-][a-z0-9_.-]*)?$")
 _KV_STRONG = re.compile(r"(?:" + _W + r"|access[_-]key|private[_-]key)[0-9]*(?:[_.-][a-z0-9_.-]*)?$")
 _MAX_TEXT = 600  # helper'ы присылают до 300 символов
-_MAX_ITEMS = 500  # строк с текстом на блок helper'а: лишние отбрасываются
+_MAX_ITEMS = 500  # строк с текстом на блок helper'а: у лишних текст стирается, сама строка остается
+# и символов на весь отчет: злая строка в 600 символов разбирается до 2 мс, 2500 таких - 5 с приема
+_MAX_CHARS = 200_000
 _KV_NOT = re.compile(r"^(?:file|path|dir|type|name|count|len|length|min|max|ttl|timeout|expires|expiry|expiration|url|uri"
                      r"|endpoint|header|stdin|env|mode|policy|limit|size|hint|prompt|reset|required|enabled|changed|version"
                      r"|format|id|ids|field|column|pattern|rotation|age)$")
 _KV_EMPTY = re.compile(r"^(?:yes|no|on|off|true|false|null|none|nil)$")
 _CNTRL = re.compile(r"[\x00-\x1f\x7f]")
 _TAIL_WORD = re.compile(r" +[A-Za-z0-9][A-Za-z0-9_.~+/-]*=*")
+_QUOTE_TAIL = {c: re.compile(r"\*\*\* [^ %s]+%s(?=[ ,;)]|$)" % (c, c)) for c in ('"', "'")}
+_CUT_SIGN = re.compile(r"[^A-Za-z0-9][A-Za-z0-9]*$")
 
 
 def _bearer(m: re.Match) -> str:
@@ -141,17 +148,22 @@ def _kv_key(m: re.Match) -> str | None:
     return k
 
 
-def _tail(line: str, a: str, k: str) -> tuple[str, int] | None:
+def _tail(line: str, a: str, k: str, sep: str) -> tuple[str, int] | None:
     """Что могло остаться от секрета после слова, взятого в значение (маска старых helper'ов тоже
     брала одно слово), как mtail() в awk: остаток значения в кавычках, когда кавычки строки не
-    парные (password: *** two" -> password: ***"), или похожее на токен слово после auth-ключа
-    (Authorization: *** <токен> - в значение ушло "Bearer"; после других ключей дальше команда).
-    (что поставить после ***, сколько текста заменить) или None."""
+    парные (password: *** two" -> password: ***"), следующее слово после заголовка Authorization
+    (оно целиком - учетные данные: в значение ушло "Bearer"), после "token:" и других auth-ключей -
+    похожее на токен слово (после других ключей дальше команда), после "key =***" - значение в
+    кавычках, которое шло после "=>" (старая маска взяла в значение ">"). (что поставить после ***,
+    сколько текста заменить) или None."""
+    if re.fullmatch(r"""[\\]?["']? +=""", sep) and (mt := re.match(r""" +(?:"[^"]*"|'[^']*')""", a)):
+        return "", mt.end()
     for c in ('"', "'"):
         mt = re.match(" [^%s]+%s" % (c, c), a)
         if mt and len(mt.group()) <= 200 and line.count(c) % 2:
             return c, len(mt.group())
-    mt = _TAIL_WORD.match(a) if "auth" in k else None
+    tok = re.sub(r"[^=:>]", "", sep) == ":" and k.endswith("token")
+    mt = _TAIL_WORD.match(a) if "auth" in k or tok else None
     if not mt:
         return None
     n = mt.end()
@@ -160,8 +172,9 @@ def _tail(line: str, a: str, k: str) -> tuple[str, int] | None:
         return None
     q = w.rstrip("=")
     # путь (bin/x-2024.sh) не токен: с / только base64 с + или = в конце
-    if len(q) < 8 or ("/" in w and not ("+" in w or w.endswith("="))) or not (
-            len(q) >= 20 or re.search(r"[0-9+=]", w) or len(re.findall(r"[A-Z]", w)) >= 2):
+    if not k.endswith("authorization") and (len(q) < 8 or (
+            not tok and "/" in w and not ("+" in w or w.endswith("="))) or not (
+            len(q) >= 20 or re.search(r"[0-9+=]", w) or len(re.findall(r"[A-Z]", w)) >= 2)):
         return None
     return a[:n - len(w)] + "***", n
 
@@ -187,8 +200,8 @@ def _kv_all(s: str) -> str:
         # слово значения, скрытое сейчас или раньше: что могло остаться от секрета после него
         out.append(s[pos:m.start()] + m.group(1) + m.group(2) + "***")
         pos = m.end()
-        t = None if m.group(3) else _tail("".join(out) + s[pos:], s[pos:], k)
-        if t:
+        t = None if m.group(3) else _tail("".join(out) + s[pos:], s[pos:], k, m.group(2))
+        if t is not None:
             out.append(t[0])
             pos += t[1]
     out.append(s[pos:])
@@ -196,8 +209,17 @@ def _kv_all(s: str) -> str:
 
 
 def _segment(seg: re.Match, rx: re.Pattern, keep: re.Pattern | None) -> str:
-    return rx.sub(lambda m: m.group(0) if keep is not None and keep.match(m.group(0)) else m.group(1) + "***",
-                  seg.group(0))
+    return rx.sub(lambda m: m.group(0) if keep is not None and keep.match(m.group(0))
+                  else m.group(1) + "***" + (m.group(2) if rx.groups > 1 else ""), seg.group(0))
+
+
+def _quote_tail(s: str) -> str:
+    """Что маска старых helper'ов оставила от значения в кавычках после флага: остаток слова до
+    кавычки, когда кавычки строки не парные (mysql -p*** 2x" db -> mysql -p***" db), как mqt()."""
+    for c, rx in _QUOTE_TAIL.items():
+        if s.count(c) % 2 and (m := rx.search(s)):
+            s = s[:m.start() + 3] + c + s[m.end():]
+    return s
 
 
 def mask_secrets(text: Any) -> Any:
@@ -207,13 +229,19 @@ def mask_secrets(text: Any) -> Any:
     -u user:pass и -b у curl, Cookie:, sshpass -p, zip -P, 7z -p, openssl pass:, smbclient -U,
     lftp -u, ldapsearch -w, htpasswd -b, вебхуки Slack и Discord, ключи AWS, приватные ключи, токены
     GitHub, GitLab, Slack, OpenAI, Stripe, Telegram и JWT, след маски старых helper'ов. Строка длиннее
-    _MAX_TEXT теряет слово, на котором обрезана. Не строка - как есть."""
+    _MAX_TEXT теряет слово, на котором обрезана (одно слово без пробела - до последнего знака, без
+    знаков - целиком становится ***). Не строка - как есть.
+
+    Используется миграцией 0158 (ключи заглушек кронов) - не переименовывать и не удалять."""
     if not isinstance(text, str) or not text:
         return text
     s = text[:_MAX_TEXT + 1]
     s = _CNTRL.sub(" ", s)
     if len(text) > _MAX_TEXT:
-        s = s[:s.rfind(" ") + 1]
+        i = s.rfind(" ")
+        if i < 0 and (m := _CUT_SIGN.search(s)):
+            i = m.start()
+        s = s[:i + 1] if i >= 0 else "***"
     s = " " + s
     s = _PRIVKEY.sub(r"\1***", s)
     s = _URL_USER.sub(r"\1***@", s)
@@ -229,8 +257,29 @@ def mask_secrets(text: Any) -> Any:
         s = prog.sub(lambda seg, rx=rx, keep=keep: _segment(seg, rx, keep), s)
     s = _SSHPASS.sub(r"\1***", s)
     s = _FLAG.sub(lambda m: m.group(0) if _FLAG_KEEP.search(m.group(0).lower()) else m.group(1) + "***", s)
-    s = _kv_all(s)
+    s = _quote_tail(_kv_all(s))
     return s.strip(" ")
+
+
+_SAME_SCHEME = re.compile(r"(?<![a-z0-9_-])(?:bearer|basic|token|digest) +\*\*\*", re.I)
+
+
+def same_mask(text: str) -> str:
+    """Строка с маской в одном виде, для сравнения ключей: команда крона, скрытая маской старого
+    helper'а и потом панелью (так ее ключ переписала миграция 0158), и та же команда, скрытая
+    маской нового helper'а, расходятся в мелочах - "Authorization: *** ***" против "Authorization:
+    Bearer ***", кавычки вокруг ***, остаток значения после него ("***,foo", "***&x=1"), "key =***"
+    против "key => ***". Здесь кавычек нет совсем (непарная кавычка после маски дала бы маске
+    повода съесть еще слово), схема перед *** тоже ***, остаток после *** убран, "=>" и пробелы
+    вокруг "=" перед *** - просто "=", пробелы схлопнуты, после "Cookie: ***" ничего (без кавычек
+    маска cookie съела бы и остальное). Повторный вызов, как и mask_secrets поверх, ничего не
+    меняет. Используется миграцией 0158 - не переименовывать и не удалять."""
+    s = re.sub(r"""\\?["']""", "", text)
+    s = _SAME_SCHEME.sub("*** ***", s)
+    s = re.sub(r"\*\*\*[,;&)}\]][^ ]*", "***", s)
+    s = re.sub(r" *=>? *\*\*\*", "=***", s)
+    s = re.sub(r"(?i)((?:^|[^a-z0-9_-])(?:set-)?cookie *: *\*\*\*).*", r"\1", s)
+    return re.sub(" {2,}", " ", s).strip(" ")
 
 
 # поля отчета, где helper'ы присылают текст с ноды: блок extras -> (путь до списка строк, None -
@@ -243,34 +292,38 @@ _HELPER_TEXTS = {
 }
 
 
-def _mask_fields(item: Any, fields: tuple) -> None:
+def _mask_fields(item: Any, fields: tuple, left: list[int]) -> None:
+    """Тексты строки через маску; строка с непустым текстом тратит единицу left[0], каждый текст -
+    свою длину (до _MAX_TEXT) из left[1]. Кончился бюджет - текст стирается: сама строка (задача,
+    демон, программа) остается, и алерт про нее придет, только без текста с ноды."""
+    nodes = []
     for f in fields:
         node = item
         for k in f[:-1]:
             node = node.get(k) if isinstance(node, dict) else None
-        if isinstance(node, dict) and f[-1] in node:
-            node[f[-1]] = mask_secrets(node[f[-1]])
+        if isinstance(node, dict) and node.get(f[-1]) not in (None, ""):
+            if not isinstance(node[f[-1]], str):  # текст не строкой панель все равно покажет через str()
+                node[f[-1]] = str(node[f[-1]])
+            nodes.append((node, f[-1]))
+    if not nodes:
+        return
+    left[0] -= 1
+    for node, k in nodes:
+        left[1] -= min(len(node[k]), _MAX_TEXT + 1)
+        node[k] = mask_secrets(node[k]) if left[0] >= 0 and left[1] >= 0 else ""
 
 
 def _walk(node: Any, path: tuple, fields: tuple, left: list[int]) -> None:
-    """Строки списка по пути: не больше left[0] на весь блок, лишние отбрасываются - злая нода не
-    займет прием разбором тысяч строк."""
+    """Строки списка по пути: масками не больше left[0] строк с текстом на весь блок, у остальных
+    текст стирается - злая нода не займет прием разбором тысяч строк."""
     lst = node.get(path[0]) if isinstance(node, dict) else None
     if not isinstance(lst, list):
         return
-    if len(path) > 1:  # (список, None, вложенный список)
-        n = 0
-        for item in lst:
-            if left[0] <= 0:
-                break
-            _walk(item, path[2:], fields, left)
-            n += 1
-        del lst[n:]
-        return
-    del lst[max(left[0], 0):]
-    left[0] -= len(lst)
     for item in lst:
-        _mask_fields(item, fields)
+        if len(path) > 1:  # (список, None, вложенный список)
+            _walk(item, path[2:], fields, left)
+        else:
+            _mask_fields(item, fields, left)
 
 
 def clean_helper_report(rep: dict) -> None:
@@ -279,5 +332,7 @@ def clean_helper_report(rep: dict) -> None:
     extras = rep.get("extras") if isinstance(rep, dict) else None
     if not isinstance(extras, dict):
         return
+    left = [0, _MAX_CHARS]
     for block, (path, fields) in _HELPER_TEXTS.items():
-        _walk(extras.get(block), path, fields, [_MAX_ITEMS])
+        left[0] = _MAX_ITEMS
+        _walk(extras.get(block), path, fields, left)

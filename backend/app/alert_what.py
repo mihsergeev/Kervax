@@ -28,6 +28,26 @@ _PCT = re.compile(r"^(.+?) (\d+(?:\.\d+)?)% ≥ (\d+(?:\.\d+)?)%(?:\s*-\s*(.*))?
 _NGINX_TS = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\w+\] \d+#\d+: ")
 _KEYPRINT = re.compile(r":? *(?:ssh-)?[A-Z0-9-]+ SHA256:\S+")
 
+# Виды, у которых строка "↳ ..." - текст с ноды: строка лога (log_errors, workers), ошибка упавшей
+# задачи (queue_failed). Учетка только для просмотра без галки "может читать логи" их не видит -
+# ни в "Что сломано", ни в истории алертов, ни в отчете. У кронов "↳" - команда, она видна
+LOG_LINE_KINDS = frozenset({"log_errors", "queue_failed", "workers"})
+# поштучные заглушки этих видов: mute_live "w" - тексты их бед
+LOG_LINE_MUTES = ("logerr:", "qfail:", "worker:")
+
+
+def without_log_lines(text):
+    """Текст без строк "↳ ...". Не строка - как есть."""
+    if not isinstance(text, str) or "↳" not in text:
+        return text
+    return "\n".join(ln for ln in text.split("\n") if not ln.lstrip().startswith("↳"))
+
+
+def log_lines_of(kind: str) -> bool:
+    """Строки "↳" вида kind или заглушки с ключом kind ("log_errors", "logerr:<источник>") - текст с ноды."""
+    kind = str(kind or "")
+    return kind.split("@", 1)[0] in LOG_LINE_KINDS or kind.startswith(LOG_LINE_MUTES)
+
 
 def _cut(s: str, n: int) -> str:
     s = " ".join(s.split()).rstrip(" ,;:-")

@@ -25,7 +25,11 @@ CPU копии со всеми ее детьми в секундах, проце
 После ушедшего алерта наслоение держится, пока вторая копия старше OVERLAP_S / 2.
 
 Заглушить задачу можно насовсем (alert_mutes "cron:<ключ>") или на время (alert_snoozes с тем же
-ключом); ключ - "<где>|<команда>", например "на хосте|/lib65/scripts/sync.sh".
+ключом); ключ - "<где>|<команда>", например "на хосте|/lib65/scripts/sync.sh". Команда в ключе - в
+одном виде маски (secret_masks.same_mask): та же задача от cron-setup 0.8 (старая маска, потом
+маска панели, так ключи переписала миграция 0158) и от 0.9 дает тот же ключ, и заглушка, известная
+проблема и "уже сообщали" не отваливаются при обновлении helper'а. Сохраненные ключи сравниваются
+в том же виде.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ from datetime import datetime, timezone
 from app import tg_fmt
 from app.models import Server
 from app.queue_watch import where_in, where_text
+from app.secret_masks import same_mask
 
 MUTE_PREFIX = "cron:"
 OVERLAP_S = 900  # вторая копия идет четверть часа - наслоение не мимолетное
@@ -78,7 +83,7 @@ def jobs(rep: dict) -> list[dict]:
         if not isinstance(j, dict) or not j.get("cmd"):
             continue
         src = where_text(str(j.get("where") or ""))
-        row = {**j, "source": src, "key": f"{src}|{j['cmd']}",
+        row = {**j, "source": src, "key": f"{src}|{same_mask(str(j['cmd']))}",
                "run": [_sane_age(r, limit) for r in j.get("run") or [] if isinstance(r, dict)]}
         # тот же мусор, запомненный helper'ом 0.1 как длительность законченной копии: "обычно до
         # 47721 сут" и предел "висит" в 130 лет на месяц, пока запись не выйдет из кэша
@@ -148,8 +153,14 @@ def trouble(j: dict, held: bool = False) -> tuple[int, str] | None:
     return lvl, ", ".join(p for p in parts if p)
 
 
+def same_key(k: str) -> str:
+    """Сохраненный ключ задачи (заглушка, снуз, известная проблема) в виде ключа из jobs()."""
+    where, sep, cmd = str(k).partition("|")
+    return where + sep + same_mask(cmd) if sep else str(k)
+
+
 def _muted(s: Server, now: datetime) -> set[str]:
-    keys = {m[len(MUTE_PREFIX):] for m in (s.alert_mutes or []) if m.startswith(MUTE_PREFIX)}
+    keys = {same_key(m[len(MUTE_PREFIX):]) for m in (s.alert_mutes or []) if m.startswith(MUTE_PREFIX)}
     for k, until in (getattr(s, "alert_snoozes", None) or {}).items():
         if not str(k).startswith(MUTE_PREFIX):
             continue
@@ -158,7 +169,7 @@ def _muted(s: Server, now: datetime) -> set[str]:
         except ValueError:
             continue
         if (u if u.tzinfo else u.replace(tzinfo=timezone.utc)) > now:
-            keys.add(k[len(MUTE_PREFIX):])
+            keys.add(same_key(k[len(MUTE_PREFIX):]))
     return keys
 
 
@@ -167,7 +178,7 @@ def muted_keys(s: Server, now: datetime) -> set[str]:
 
 
 def _held(s: Server) -> set[str]:
-    return {str(k) for k in ((s.alert_state or {}).get("cron_stuck_sig") or [])}
+    return {same_key(k) for k in ((s.alert_state or {}).get("cron_stuck_sig") or [])}
 
 
 def _all(s: Server) -> list[dict]:
@@ -353,8 +364,8 @@ def view(s: Server, now: datetime) -> dict | None:
         return None
     muted = _muted(s, now)
     held = _held(s)
-    perm = {m[len(MUTE_PREFIX):] for m in (s.alert_mutes or []) if m.startswith(MUTE_PREFIX)}
-    snz = {str(k)[len(MUTE_PREFIX):]: str(v) for k, v in (getattr(s, "alert_snoozes", None) or {}).items()
+    perm = {same_key(m[len(MUTE_PREFIX):]) for m in (s.alert_mutes or []) if m.startswith(MUTE_PREFIX)}
+    snz = {same_key(str(k)[len(MUTE_PREFIX):]): str(v) for k, v in (getattr(s, "alert_snoozes", None) or {}).items()
            if str(k).startswith(MUTE_PREFIX)}
     rows = []
     for j in jobs(s.last_report or {}):

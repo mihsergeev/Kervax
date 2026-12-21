@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from app.secret_masks import clean_helper_report, mask_secrets
+from app.secret_masks import clean_helper_report, mask_secrets, same_mask
 
 AGENT = Path(__file__).resolve().parents[2] / "agent"
 HELPERS = ("cron-setup.sh", "logerr-setup.sh", "queues-setup.sh", "workers-setup.sh")
@@ -131,6 +131,26 @@ MASKED = [
     ("curl -H 'Authorization: " f"*** {OPQ}' https://x.example.test", "curl -H 'Authorization: " "*** ***' https://x.example.test"),
     ('DB_PASSWORD=*** sec0nd-part" /srv/job.sh', 'DB_PASSWORD=***" /srv/job.sh'),
     ('error {"password": *** sec0nd-part"}', 'error {"password": ***"}'),
+    # после заголовка Authorization все следующее слово - учетные данные, после "token:" - похожее на токен
+    ("curl -H 'Authorization: " "*** deadbeefcafebabe' https://x.example.test",
+     "curl -H 'Authorization: " "*** ***' https://x.example.test"),
+    ("Proxy-Authorization: " "*** abc.def.ghi-jklmnop", "Proxy-Authorization: " "*** ***"),
+    ("access_token: " "*** abc/def/ghi/jklmnopqrstu rejected", "access_token: " "*** *** rejected"),
+    ("token: " f"*** {OPQ}", "token: " "*** ***"),
+    ("token: abc expired", "token: *** expired"),
+    # остаток значения в кавычках после флага, значение после "=>" (старая маска взяла ">")
+    ('mysqldump -uroot -p*** sec0nd-part" app', 'mysqldump -uroot -p***" app'),
+    (f"password =*** '{S}' ok", "password =*** ok"),
+    (f'"password" =*** "{S}"', '"password" =***'),
+    (f'mongodb://app:{S}"q@db.example.test/app', "mongodb://app:***@db.example.test/app"),
+    (f"ldapsearch -x -H ldap://192.0.2.4 -w{S} -b dc=example,dc=test",
+     "ldapsearch -x -H ldap://192.0.2.4 -w*** -b dc=example,dc=test"),
+    (f'openssl enc -aes-256-cbc -pass pass:"{S} two" -in a.tar -out a.enc',
+     "openssl enc -aes-256-cbc -pass pass:*** -in a.tar -out a.enc"),
+    (f'openssl enc -aes-256-cbc -pass "pass:{S} two" -in a.tar -out a.enc',
+     'openssl enc -aes-256-cbc -pass "pass:***" -in a.tar -out a.enc'),
+    (f"openssl enc -aes-256-cbc -pass 'pass:{S} two' -in a.tar -out a.enc",
+     "openssl enc -aes-256-cbc -pass 'pass:***' -in a.tar -out a.enc"),
 ]
 # ложные срабатывания: пути, имена, числа, обычные ошибки - как есть
 KEPT = [
@@ -190,6 +210,12 @@ KEPT = [
     "PGPASSWORD=*** pg_dump -h 192.0.2.5 app2026",
     "TOKEN=*** python3.11 /srv/app/main.py",
     'echo "DB_PASSWORD=*** done"',
+    # флаги без значения и где лежит пароль
+    "ansible-playbook --ask-pass site.yml",
+    "ansible-playbook --ask-become-pass -i hosts site.yml",
+    "mysql --skip-password app",
+    "openssl enc -k env:ENC_KEY -in a.tar",
+    "ldapsearch -x -W -D cn=admin,dc=example,dc=test",
 ]
 
 
@@ -355,8 +381,11 @@ OLD_LINES = [
     f'DB_PASSWORD="{S} sec0nd-part" /srv/job.sh',
     f'password: "{S} sec0nd-part" host',
     f'error {{"password": "{S} sec0nd-part"}}',
+    f'mysqldump -uroot -p"{S} sec0nd-part" app',
+    f"$db = ['password' => '{S}'];",
+    'curl -H "Authorization: ' 'Bearer abc/def/ghi/jklmnopqrstu" https://x.example.test',
 ]
-OLD_LEAKS = (OPQ, S, "sec0nd-part")
+OLD_LEAKS = (OPQ, S, "sec0nd-part", "jklmnopqrstu")
 
 
 def _old_texts():
@@ -366,7 +395,7 @@ def _old_texts():
             if old not in out:
                 out.append(old)
     # старая маска на самом деле оставляла токен
-    assert sum(OPQ in x for x in out) == 4 and sum("sec0nd-part" in x for x in out) == 3
+    assert [sum(x in o for o in out) for x in OLD_LEAKS] == [4, 2, 5, 1]
     return out
 
 
@@ -375,6 +404,23 @@ def test_panel_masks_what_old_helpers_left():
         got = mask_secrets(old)
         assert not any(x in got for x in OLD_LEAKS), (old, got)
         assert mask_secrets(got) == got, got
+
+
+def test_old_and_new_mask_give_one_cron_key():
+    """Ключ задачи (app/cron_watch.py): команда 0.8 (старая маска, потом панель) и 0.9 (новая
+    маска) в одном виде совпадают; same_mask поверх маски ничего не меняет при повторе."""
+    raws = [x for x in OLD_LINES if "error {" not in x] + [
+        'curl -fsS -H "Authorization: ' f'Bearer {OPQ}" https://hc.example.test/x',
+        f"mysqldump --user=root --password='{S}' app", f"wget -q 'https://x.example.test/a?token={S}&x=1' -O-",
+        f'{{"password": "{S}"}}', f"redis-cli -a {S} ping", "/usr/bin/php /var/www/artisan schedule:run >> /dev/null 2>&1"]
+    for raw in raws:
+        old, new = same_mask(mask_secrets(_old_cmask(raw))), same_mask(mask_secrets(raw))
+        assert old == new, (raw, old, new)
+        assert same_mask(mask_secrets(old)) == old and same_mask(old) == old
+        assert not any(x in old for x in OLD_LEAKS), old
+    for x in [a for a, _ in MASKED] + KEPT:
+        k = same_mask(mask_secrets(x))
+        assert same_mask(mask_secrets(k)) == k, (x, k)
 
 
 @NEED_SH
@@ -410,7 +456,9 @@ def _straddling(limit):
 def test_panel_mask_drops_the_word_cut_at_its_limit():
     line, want = _straddling(600)
     assert mask_secrets(line) == want
-    assert mask_secrets("x" * 700) == "" and mask_secrets("a\tb") == "a b"
+    # одно слово без пробела: до последнего знака, без знаков - *** (не пустая строка и не кусок)
+    assert mask_secrets("x" * 700) == "***" and mask_secrets("a\tb") == "a b"
+    assert mask_secrets("ERROR:" + GH[:4] + "x" * 700) == "ERROR:" + GH[:4]
 
 
 @NEED_SH
@@ -419,33 +467,53 @@ def test_awk_mask_drops_the_word_cut_at_2000(tmp_path, awk):
     prog = tmp_path / "m.awk"
     prog.write_text(_block(_src("queues-setup.sh")) + "\n{ print mask($0) }\n")
     line, want = _straddling(2000)
-    (tmp_path / "in").write_text(line + "\n")
+    (tmp_path / "in").write_text(line + "\n" + "x" * 2100 + "\n" + "ERROR:" + GH[:4] + "x" * 2100 + "\n")
     r = _bash(f"awk -f {prog} {tmp_path}/in", _shim(tmp_path, awk))
-    assert r.returncode == 0 and r.stdout.rstrip("\n") == want, r.stdout
+    assert r.returncode == 0 and r.stdout.split("\n")[:3] == [want, "***", "ERROR:" + GH[:4]], r.stdout
 
 
 # ---- злая нода: прием не разбирает лишнего ----
 
 def test_clean_helper_report_caps_the_lists_and_the_time():
-    """Строк в списке не больше 500, худшая строка (одни "eyj") - за миллисекунды: прием отчета
-    синхронный, 4000 таких строк держали его секунды."""
+    """Маской не больше 500 строк с текстом на блок и 200 000 символов на отчет: у лишних текст
+    стирается, сами строки остаются - упавший воркер за пределом все равно даст алерт. Худшая
+    строка (одни "eyj") - за миллисекунды: прием отчета синхронный."""
     worst = "eyj" * 667
     t = time.perf_counter()
-    assert mask_secrets(worst) == ""  # одно слово длиннее предела уходит целиком
+    assert mask_secrets(worst) == "***"  # одно слово длиннее предела без знаков - целиком ***
     assert mask_secrets(worst[:600]) == worst[:600]
     one = time.perf_counter() - t
     rep = {"extras": {"logerr": {"sources": [{"last": "eyj" * 199} for _ in range(4000)]},
                       "workers": {"daemons": [{"progs": [{"log": "eyj" * 199, "desc": "eyj" * 199} for _ in range(3)]}
                                               for _ in range(2000)]},
-                      "cron": {"jobs": [{"cmd": "eyj" * 199}] * 10}}}
+                      "cron": {"jobs": [{"cmd": "eyj" * 199} for _ in range(10)]}}}
     t = time.perf_counter()
     clean_helper_report(rep)
     took = time.perf_counter() - t
     ex = rep["extras"]
-    # на блок: workers - 500 программ (166 демонов целиком и 2 программы 167-го)
-    assert len(ex["logerr"]["sources"]) == 500 and len(ex["cron"]["jobs"]) == 10
-    assert len(ex["workers"]["daemons"]) == 167 and sum(len(d["progs"]) for d in ex["workers"]["daemons"]) == 500
+    progs = [p for d in ex["workers"]["daemons"] for p in d["progs"]]
+    assert len(ex["logerr"]["sources"]) == 4000 and len(ex["workers"]["daemons"]) == 2000 and len(progs) == 6000
+    # блоки по порядку: cron (10 строк), logerr - пока не кончатся 200 000 символов, дальше тексты
+    # пустые, строки на месте
+    assert all(j["cmd"] for j in ex["cron"]["jobs"])
+    assert sum(bool(x["last"]) for x in ex["logerr"]["sources"]) == 200_000 // 597 - 10
+    assert not any(p["log"] or p["desc"] for p in progs)
     assert one < 0.1 and took < 2, (one, took)
+
+
+def test_clean_helper_report_keeps_every_item():
+    """30 демонов по 20 программ: все на месте, тексты первых 500 программ - через маску, у
+    остальных стерты; у другого блока свой счет."""
+    rep = {"extras": {"workers": {"daemons": [{"name": f"d{d}", "progs": [
+        {"name": f"p{i}", "log": f"FATAL password={S}", "desc": ""} for i in range(20)]} for d in range(30)]},
+        "cron": {"jobs": [{"cmd": f"PGPASSWORD={S} pg_dump app"}, {"cmd": ""}, {"cmd": None}]}}}
+    clean_helper_report(rep)
+    ds = rep["extras"]["workers"]["daemons"]
+    progs = [p for d in ds for p in d["progs"]]
+    assert [d["name"] for d in ds] == [f"d{d}" for d in range(30)] and len(progs) == 600
+    assert [p["log"] for p in progs] == ["FATAL password=***"] * 500 + [""] * 100
+    assert rep["extras"]["cron"]["jobs"] == [{"cmd": "PGPASSWORD=*** pg_dump app"}, {"cmd": ""}, {"cmd": None}]
+    assert S not in json.dumps(rep)
 
 
 # ---- helper'ы целиком: настоящий awk каждого на синтетических данных ----

@@ -502,12 +502,59 @@ async def test_viewer_without_logs_gets_no_job_errors(client, auth_headers):
     lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
     for path in (f"/api/servers/{sid}", "/api/servers"):
         body = (await client.get(path, headers=vh)).text
-        # сами поля; текст "Что сломано" (problems) несет строку "↳ ..." как алерт - отдельный вопрос
-        assert "qerr-marker" not in body and '"desc":"spawn error: werr-marker"' not in body, path
+        # ни в полях, ни в строке "↳ ..." текста "Что сломано" (problems)
+        assert "qerr-marker" not in body and "werr-marker" not in body, path
         assert "cron-marker" in body and "mailers" in body, path
+    srv = (await client.get(f"/api/servers/{sid}", headers=vh)).json()
+    workers = [p for p in srv["problems"] if p["kind"] == "workers"]
+    assert workers and all("↳" not in p["text"] for p in workers), srv["problems"]
     for h in (lv, auth_headers):
         body = (await client.get(f"/api/servers/{sid}", headers=h)).text
         assert "qerr-marker" in body and '"desc":"spawn error: werr-marker"' in body
+        assert any("↳ spawn error: werr-marker" in p["text"] for p in json.loads(body)["problems"])
+
+
+async def test_viewer_without_logs_gets_no_log_lines_in_mutes_and_history(client, auth_headers):
+    """Строка "↳" у ошибок в логах, упавших задач и воркеров - текст с ноды: учетке без галки "может
+    читать логи" ее не отдаем ни в "что сейчас под заглушкой" (mute_live), ни в истории алертов
+    (в поиске тоже), ни в отчете "что шумело". У крона "↳" - команда, она видна."""
+    from app.models import AlertEvent, Server
+
+    sid, _ah = await _server(client, auth_headers, "node-a")
+    now = datetime.now(timezone.utc)
+    async with client._transport.app.state.session_factory() as s:
+        srv = await s.get(Server, sid)
+        srv.alert_snoozes = {"worker:host|listen": "2099-01-01T00:00:00+00:00"}
+        srv.alert_state = {"mute_live": {
+            "worker:host|listen": {"on": 1, "t": "x", "w": "воркер listen упал\n↳ spawn error: live-marker"},
+            "": {"on": 1, "t": "x", "w": "ошибки в логе: app\n↳ ERROR live2-marker"},
+            "cron:на хосте|/usr/local/bin/cron-live.sh": {"on": 1, "t": "x", "w": "крон висит\n↳ /usr/local/bin/cron-live.sh"}}}
+        s.add_all([
+            AlertEvent(ts=now, kind="workers", target="node-a", section="servers", grp="",
+                       text="🔴 node-a — воркер listen (на хосте) упал\n↳ spawn error: hist-marker"),
+            AlertEvent(ts=now, kind="log_errors", target="node-a", section="servers", grp="",
+                       text="🔴 node-a — ошибки в логе: app, 120 за час\n↳ ERROR hist2-marker"),
+            AlertEvent(ts=now, kind="cron_stuck", target="node-a", section="servers", grp="",
+                       text="🔴 node-a — крон на хосте висит\n↳ /usr/local/bin/cron-hist.sh")])
+        await s.commit()
+    vh = await _user(client, auth_headers, "watcher", role="viewer")
+    lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
+    markers = ("live-marker", "live2-marker", "hist-marker", "hist2-marker")
+    body = (await client.get(f"/api/servers/{sid}", headers=vh)).text
+    assert not any(m in body for m in markers) and "cron-live.sh" in body
+    hist = (await client.get("/api/alert-history", headers=vh)).text
+    assert not any(m in hist for m in markers) and "cron-hist.sh" in hist and "воркер listen" in hist
+    found = (await client.get("/api/alert-history", params={"q": "hist-marker"}, headers=vh)).json()
+    assert found["events"] == [] and found["summary"]["total"] == 0
+    assert (await client.get("/api/alert-history", params={"q": "cron-hist"}, headers=vh)).json()["summary"]["total"] == 1
+    rep = (await client.get("/api/report", headers=vh)).text
+    assert "воркер listen" in rep and not any(m in rep for m in markers)
+    assert "hist-marker" in (await client.get("/api/report", headers=auth_headers)).text
+    for h in (lv, auth_headers):
+        assert "live-marker" in (await client.get(f"/api/servers/{sid}", headers=h)).text
+        assert "hist-marker" in (await client.get("/api/alert-history", headers=h)).text
+        found = (await client.get("/api/alert-history", params={"q": "hist-marker"}, headers=h)).json()
+        assert found["summary"]["total"] == 1
 
 
 async def test_viewer_without_logs_gets_5xx_summary_without_lines(client, auth_headers):

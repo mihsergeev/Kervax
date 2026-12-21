@@ -26,7 +26,7 @@ from app import inventory, maint, report_data, settings_store
 from app.api.alert_history import _scope as _alert_scope, group_fires, noise_item, target_ids
 from app.collector import offline_extra, seen_online
 from app.config import get_settings
-from app.deps import CurrentUser, SessionDep, scope_query, user_sections
+from app.deps import CurrentUser, SessionDep, logs_closed, scope_query, user_sections
 from app.models import AlertEvent, Check, CheckIncident, CheckSample, MaintenanceWindow, Server, ServerMetric
 
 router = APIRouter(prefix="/report", tags=["report"])
@@ -296,7 +296,7 @@ async def _noise(session, user, since, until, prev_since, buckets, sections: set
         day = _day_of(_aware(r.ts), buckets)
         if day >= 0:
             per_day[day] += 1
-    groups = group_fires(rows, lambda ts: _day_of(ts, buckets))
+    groups = group_fires(rows, lambda ts: _day_of(ts, buckets), hide_logs=logs_closed(user))
     srv, chk = await target_ids(session, user, sections)
     items = [noise_item(g, srv, chk) for g in groups]
     return {"fires": total, "prev_fires": prev, "prev_ok": prev_ok, "per_day": per_day,

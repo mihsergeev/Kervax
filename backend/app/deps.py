@@ -195,6 +195,11 @@ async def _viewer_reads_logs(request: Request, user: User) -> bool:
     return True
 
 
+def logs_closed(user: User) -> bool:
+    """Учетке закрыты логи: только для просмотра и без галки "может читать логи"."""
+    return user.role == "viewer" and not user.can_read_logs
+
+
 def viewer_command_ok(user: User, kind: str, action: str) -> None:
     """Вторая проверка в обработчике команды, по уже разобранному телу: учетке только для
     просмотра можно только чтение логов и только с галкой. Первая - в get_current_user."""

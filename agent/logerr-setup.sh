@@ -125,7 +125,8 @@ function e(s,   _jp, _jn, _ji) { gsub(/[[:cntrl:]]/, "", s); _jn = split(s, _jp,
 # Telegram and JWTs, and what the mask of older helpers left: "Authorization: *** <token>" and the
 # rest of a quoted value. Matched on a lower-case copy (the same length under LC_ALL=C), without
 # {n} and without ^ inside a group: mawk 1.3.3 has neither. A line over 2000 bytes loses the word
-# it was cut in; at most 300 bytes come out.
+# it was cut in (one word without a space - up to its last sign, no sign - all of it becomes ***);
+# at most 300 bytes come out.
 function mrep(c, n,   r) { r = ""; while (n-- > 0) r = r c; return r }
 function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
   MV = "(" q "|[^ \"\047]+)"; MVD = "(" q "|[^ \"\047-][^ \"\047]*)"; MB = "[ /\"\047=(;|&]"
@@ -145,7 +146,7 @@ function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
   MQ = "[?&][a-z0-9_.%-]*" w "=[^&# \"\047]+"; MQK = "^[?&][a-z0-9_.%-]*" w "="
   w = "(pass|passwd|password|passphrase|pwd|secret|token|apikey|api-key|access-key|secret-key|private-key|auth|credential|credentials)"
   MF = " --?[a-z0-9-]*" w " +" MVD; MFK = "^ --?[a-z0-9-]*" w " +"
-  MFX = "^ --?no-|^ --?[a-z0-9-]*bypass |key +[\"\047]?[~.]| +[\"\047]?(/|(env|file|fd):|pass:[*])"
+  MFX = "^ --?no-|^ --?(ask|skip)-|^ --?[a-z0-9-]*bypass |key +[\"\047]?[~.]| +[\"\047]?(/|(env|file|fd):|pass:[*])"
   # key = value: the word ends the key or is followed by its parts (DB_PASSWORD, password_hash,
   # "secret_key"); key alone or NAME_KEY and auth only with =
   MKE = "[\\\\]?[\"\047]?[a-z0-9_.-]+[\\\\]?[\"\047]?[ ]*$"
@@ -164,9 +165,9 @@ function msub(s, r, k, t, lc, x,   o, st, ln, m, l) { o = ""
     o = o (match(l, k) ? substr(m, 1, RLENGTH) : "") "***" t }
   return o s }
 # msub inside each command of program p (up to ; | &), case as written
-function mseg(s, p, r, k, x,   o, st, ln) { o = ""
+function mseg(s, p, r, k, x, t,   o, st, ln) { o = ""
   while (match(tolower(s), p)) { st = RSTART; ln = RLENGTH
-    o = o substr(s, 1, st - 1) msub(substr(s, st, ln), r, k, "", 0, x); s = substr(s, st + ln) }
+    o = o substr(s, 1, st - 1) msub(substr(s, st, ln), r, k, t, 0, x); s = substr(s, st + ln) }
   return o s }
 # Bearer and Basic: a token of eight characters or more with a digit, + / = or two capitals, not
 # followed by a letter or a digit ("Bearer expires_in=3600" is a key); "basic authentication" stays
@@ -178,20 +179,25 @@ function mbear(s,   o, st, ln, m, v, c, h) { o = ""
   return o s }
 # what may be left of a secret after the one word taken for its value (the mask of older helpers
 # took one word too): the rest of a quoted value when the quotes of the line do not pair
-# (password: *** two" -> password: ***"), or after an auth key a word that looks like a token
-# (Authorization: *** <token> - "Bearer" went for the value; after other keys the next word is the
-# command, pg_dump after the password). The new text for after ***, MTL - how much of r it
-# replaces; "" - nothing to do
-function mtail(o, r, h, k,   a, c, w, n, q) { a = substr(r, h + 4); MTL = 0
+# (password: *** two" -> password: ***"), or the next word after an Authorization header (all of
+# it is the credential: "Bearer" went for the value), after "token:" and after other auth keys a
+# word that looks like a token (after other keys the next word is the command, pg_dump after the
+# password), and after "key =***" the quoted value that followed "=>" (the old mask took ">" for
+# it). The new text for after ***, MTL - how much of r it replaces (0 - nothing to do)
+function mtail(o, r, h, k, sp,   a, c, w, n, q, t) { a = substr(r, h + 4); MTL = 0
+  if (sp == "=" && !h && substr(o, length(o) - 1, 1) == " " && match(a, /^ +("[^"]*"|\047[^\047]*\047)/)) {
+    MTL = RLENGTH; return "" }
   for (q = 1; q <= 2; q++) { c = q == 1 ? "\"" : "\047"
     if (match(a, "^ [^" c "]+" c) && RLENGTH <= 200) { n = RLENGTH; w = o r
       if (gsub(c, "", w) % 2) { MTL = n; return c } } }
-  if (k !~ /auth/ || !match(a, /^ +[A-Za-z0-9][A-Za-z0-9_.~+\/-]*=*/)) return ""
+  t = sp == ":" && k ~ /token$/
+  if ((k !~ /auth/ && !t) || !match(a, /^ +[A-Za-z0-9][A-Za-z0-9_.~+\/-]*=*/)) return ""
   n = RLENGTH; w = substr(a, 1, n); sub(/^ +/, "", w); c = substr(a, n + 1, 1)
   if (c != "" && c !~ /[ "\047,;]/) return ""
   q = w; sub(/=+$/, "", q); c = w
   # a path (bin/x-2024.sh) is not a token: with / only base64 that has + or = at its end
-  if (length(q) < 8 || (w ~ /\// && w !~ /[+]|=$/) || !(length(q) >= 20 || w ~ /[0-9+=]/ || gsub(/[A-Z]/, "", c) >= 2)) return ""
+  if (k !~ /authorization$/ && (length(q) < 8 || (!t && w ~ /\// && w !~ /[+]|=$/) ||
+      !(length(q) >= 20 || w ~ /[0-9+=]/ || gsub(/[A-Z]/, "", c) >= 2))) return ""
   MTL = n; return substr(a, 1, n - length(w)) "***" }
 # key = value: a separator, the word right before it (a quote and spaces between allowed, the last
 # 70 characters looked at) and the value after it. One regex over the whole line took mawk seconds
@@ -215,15 +221,25 @@ function mkv(s,   o, p, sp, b, n, k, g, r, lr, h, v, q, t) { o = ""
         s = substr(r, h + length(v) + 1); continue }
       r = substr(r, 1, h) "***" substr(r, h + length(v) + 1) }
     # a word for the value, masked now or before: what may be left of the secret after it
-    t = substr(r, 1, h) ~ /^ *$/ ? mtail(o, r, h, k) : ""
-    o = o substr(r, 1, h) "***" t; s = substr(r, h + 4 + (t != "" ? MTL : 0)) }
+    MTL = 0; t = substr(r, 1, h) ~ /^ *$/ ? mtail(o, r, h, k, sp) : ""
+    o = o substr(r, 1, h) "***" t; s = substr(r, h + 4 + MTL) }
   return o s }
+# what the mask of older helpers left of a quoted value after a flag: the rest of the word up to
+# the quote when the quotes of the line do not pair (mysql -p*** 2x" db -> mysql -p***" db)
+function mqt(s,   q, c, w, n) {
+  for (q = 1; q <= 2; q++) { c = q == 1 ? "\"" : "\047"; w = s
+    if (gsub(c, "", w) % 2 && match(s, "[*][*][*] [^ " c "]+" c "([ ,;)]|$)")) {
+      n = RLENGTH - (substr(s, RSTART + RLENGTH - 1, 1) != c)
+      s = substr(s, 1, RSTART + 2) c substr(s, RSTART + n) } }
+  return s }
 function mask(s,   i, n) { if (!MI) minit()
   n = length(s) > 2000; s = substr(s, 1, 2001); gsub(/[[:cntrl:]]/, " ", s)
-  if (n) { for (i = 2001; i > 0 && substr(s, i, 1) != " "; i--); s = substr(s, 1, i) }
+  if (n) { for (i = 2001; i > 0 && substr(s, i, 1) != " "; i--);
+    if (!i) for (i = 2001; i > 0 && substr(s, i, 1) ~ /[A-Za-z0-9]/; i--);
+    s = i ? substr(s, 1, i) : "***" }
   s = " " s
   s = msub(s, MPK, "^-----begin [a-z ]*private key-----", "", 1, "")
-  s = msub(s, "://[^/ :@\"\047]*:[^/ \"\047]+@", "^://[^/ :@\"\047]*:", "@", 1, "")
+  s = msub(s, "://[^/ :@\"\047]*:[^/ ,]+@", "^://[^/ :@\"\047]*:", "@", 1, "")
   s = msub(s, MQ, MQK, "", 1, "")
   s = msub(s, "hooks[.]slack[.]com/(services|workflows|triggers)/[^ \"\047?#]+", "^hooks[.]slack[.]com/[a-z]+/", "", 1, "")
   s = msub(s, "discord(app)?[.]com/api/webhooks/[^ \"\047?#]+", "^discord(app)?[.]com/api/webhooks/", "", 1, "")
@@ -238,16 +254,18 @@ function mask(s,   i, n) { if (!MI) minit()
   s = mseg(s, MB "(mongo[a-z]*|(docker|podman|nerdctl|buildah) +login) [^;|&]*", " -p +" MVD, "^ -p +", "")
   s = mseg(s, MB "(zip|unzip|zipcloak) [^;|&]*", " -P +" MVD, "^ -P +", "")
   s = mseg(s, MB "7z[ar]? [^;|&]*", " -p" MV, "^ -p", "")
-  s = mseg(s, MB "openssl [^;|&]*", " -pass(in|out)? +[\"\047]?pass:[^ \"\047]+", "^ -pass(in|out)? +[\"\047]?pass:", "")
-  s = mseg(s, MB "openssl [^;|&]*", " -[kK] +" MVD, "^ -[kK] +", "")
+  s = mseg(s, MB "openssl [^;|&]*", " -pass(in|out)? +\"pass:[^\"]*\"", "^ -pass(in|out)? +\"pass:", "", "\"")
+  s = mseg(s, MB "openssl [^;|&]*", " -pass(in|out)? +\047pass:[^\047]*\047", "^ -pass(in|out)? +\047pass:", "", "\047")
+  s = mseg(s, MB "openssl [^;|&]*", " -pass(in|out)? +[\"\047]?pass:" MV, "^ -pass(in|out)? +[\"\047]?pass:", "")
+  s = mseg(s, MB "openssl [^;|&]*", " -[kK] +" MVD, "^ -[kK] +", "^ -[kK] +[\"\047]?(env|file|fd):")
   s = mseg(s, MB "(smbclient|rpcclient|smbcacls|smbget) [^;|&]*", " (-U|--user)( +|=)[\"\047]?[^ %\"\047]*%[^ \"\047]+", "^ (-U|--user)( +|=)[\"\047]?[^ %\"\047]*%", "")
   s = mseg(s, MB "lftp [^;|&]*", " -u +[\"\047]?[^ ,\"\047]*,[^ \"\047]+", "^ -u +[\"\047]?[^ ,\"\047]*,", "")
-  s = mseg(s, MB "ldap[a-z]* [^;|&]*", " -w +" MVD, "^ -w +", "")
+  s = mseg(s, MB "ldap[a-z]* [^;|&]*", " -w *" MVD, "^ -w *", "")
   s = mseg(s, MB "htpasswd [^;|&]*", " -[a-mo-zA-Z]*b[a-mo-zA-Z]* +[^ ]+ +[^ ]+ +" MV, "^ -[a-mo-zA-Z]*b[a-mo-zA-Z]* +[^ ]+ +[^ ]+ +", "")
   s = mseg(s, MB "htpasswd [^;|&]*", " -[a-zA-Z]*(n[a-zA-Z]*b|b[a-zA-Z]*n)[a-zA-Z]* +[^ ]+ +" MV, "^ -[a-zA-Z]*(n[a-zA-Z]*b|b[a-zA-Z]*n)[a-zA-Z]* +[^ ]+ +", "")
   s = msub(s, MB "sshpass +-p *" MV, "^" MB "sshpass +-p *", "", 0, "")
   s = msub(s, MF, MFK, "", 1, MFX)
-  s = mkv(s)
+  s = mqt(mkv(s))
   gsub(/^ +| +$/, "", s); return substr(s, 1, 300) }
 # <<< secret mask
 # the message of a log line: the "log" field of Docker json-file (unescaped), or the text after

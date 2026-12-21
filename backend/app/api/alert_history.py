@@ -1,7 +1,8 @@
 """История отправленных алертов: что приходило, про какой сервер или монитор и как часто.
 
 Права те же, что у персональной рассылки (alerts.wants): админ видит все, остальные - свои
-разделы и группы. Алерт без раздела (сводки) общий и виден всем.
+разделы и группы. Алерт без раздела (сводки) общий и виден всем. Учетке без галки "может читать
+логи" строки "↳" с текстом с ноды (alert_what.LOG_LINE_KINDS) не отдаются и в поиск не идут.
 
 Что шумело - не вид алерта со счетчиком, а что именно и где: какой юнит упал, какой под
 перезапускается (из текста алерта, app/alert_what.py). Так же считает отчет (api/report.py).
@@ -14,7 +15,7 @@ from sqlalchemy import and_, func, or_, select
 
 from app import alert_what, settings_store
 from app.db import LIKE_ESCAPE, like_escape
-from app.deps import CurrentUser, SessionDep, scope_query, user_sections
+from app.deps import CurrentUser, SessionDep, logs_closed, scope_query, user_sections
 from app.models import AlertEvent, Check, Server
 
 router = APIRouter(prefix="/alert-history", tags=["alerts"])
@@ -52,14 +53,17 @@ def _iso(ts: datetime) -> str:
     return _aware(ts).isoformat()
 
 
-def group_fires(rows, day_of=None) -> list[dict]:
+def group_fires(rows, day_of=None, hide_logs: bool = False) -> list[dict]:
     """Срабатывания (ts, kind, target, section, text) по возрастанию времени - в строки "что
     именно и где": объект, вид, что, сколько раз, первый и последний раз, дни (day_of дает номер
-    дня). Сообщения без объекта (про саму панель) - не беда объекта, их пропускаем."""
+    дня). Сообщения без объекта (про саму панель) - не беда объекта, их пропускаем. hide_logs -
+    без строк "↳" с текстом с ноды: из них "почему" брало строку лога."""
     groups: dict[tuple, dict] = {}
     for ts, kind, target, section, text in rows:
         if not target:
             continue
+        if hide_logs and alert_what.log_lines_of(kind):
+            text = alert_what.without_log_lines(text)
         ts = _aware(ts)
         day = day_of(ts) if day_of else -1
         for what, why in alert_what.items(kind, text) or [(_label(kind), "")]:
@@ -114,6 +118,7 @@ async def alert_history(
     limit: int = Query(200, ge=1, le=500),
 ) -> dict:
     since = datetime.now(timezone.utc) - timedelta(days=days)
+    hide = logs_closed(user)
     base = _scope(user, select(AlertEvent).where(AlertEvent.ts >= since))
     if target:
         base = base.where(AlertEvent.target == target)
@@ -121,6 +126,9 @@ async def alert_history(
         base = base.where(AlertEvent.kind == kind)
     if q:
         base = base.where(AlertEvent.text.ilike(f"%{like_escape(q)}%", escape=LIKE_ESCAPE))
+        if hide:
+            # поиск по скрытой строке "↳" отвечал бы "да/нет" про ее текст: такие алерты не ищутся
+            base = base.where(or_(AlertEvent.kind.notin_(alert_what.LOG_LINE_KINDS), ~AlertEvent.text.contains("↳")))
     if only == "fires":
         base = base.where(AlertEvent.recovery.is_(False))
     elif only == "recoveries":
@@ -146,12 +154,13 @@ async def alert_history(
     )).all()
     groups = group_fires((await session.execute(
         select(sub.c.ts, sub.c.kind, sub.c.target, sub.c.section, sub.c.text).where(fired)
-        .order_by(sub.c.ts, sub.c.id))).all())
+        .order_by(sub.c.ts, sub.c.id))).all(), hide_logs=hide)
     srv, chk = await target_ids(session, user, set(user_sections(user)))
     return {
         "events": [
             {"id": r.id, "ts": _iso(r.ts), "kind": r.kind, "label": _label(r.kind),
-             "target": r.target, "section": r.section, "recovery": r.recovery, "text": r.text}
+             "target": r.target, "section": r.section, "recovery": r.recovery,
+             "text": alert_what.without_log_lines(r.text) if hide and alert_what.log_lines_of(r.kind) else r.text}
             for r in rows
         ],
         "more": len(rows) == limit,

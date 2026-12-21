@@ -63,7 +63,7 @@ from app import webfiles as webfiles_mod
 from app import changes as srv_changes
 from app import fixed, known, listen_watch, podnames
 from app import kube_expiry
-from app import alert_category, dev_mode
+from app import alert_category, alert_what, dev_mode
 from app import onboard
 from app import parents as parents_mod
 from app import probe_scope
@@ -343,6 +343,9 @@ def _strip_logs(v, depth: int = 0):
             # ошибка запуска программы у helper'а воркеров (workers, spawnerr)
             out["progs"] = [{k: x for k, x in p.items() if k != "desc"} if isinstance(p, dict) else p
                             for p in out["progs"]]
+        if isinstance(out.get("text"), str) and out.get("kind") in alert_what.LOG_LINE_KINDS:
+            # беда в "Что сломано": строка "↳" у ошибок в логах, упавших задач и воркеров - текст с ноды
+            out["text"] = alert_what.without_log_lines(out["text"])
         return out
     if isinstance(v, list):
         return [_strip_logs(x, depth + 1) for x in v]
@@ -356,6 +359,11 @@ def _logs_for(o: ServerOut, user) -> ServerOut:
         val = getattr(o, name, None)
         if isinstance(val, (dict, list)):
             setattr(o, name, _strip_logs(val))
+    if isinstance(o.mute_live, dict):
+        # что сейчас есть под заглушкой: тексты бед, у заглушки всего сервера ("") - всех
+        o.mute_live = {k: {**e, "w": alert_what.without_log_lines(e["w"])}
+                       if isinstance(e, dict) and isinstance(e.get("w"), str) and (k == mute_watch.SERVER or alert_what.log_lines_of(k))
+                       else e for k, e in o.mute_live.items()}
     return o
 
 
