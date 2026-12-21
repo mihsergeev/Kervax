@@ -29,19 +29,29 @@ _NGINX_TS = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\w+\] \d+#\d+: ")
 _KEYPRINT = re.compile(r":? *(?:ssh-)?[A-Z0-9-]+ SHA256:\S+")
 
 # Виды, у которых строка "↳ ..." - текст с ноды: строка лога (log_errors, workers, журнал юнита у
-# units, slowlog и таймаут у fpm), ошибка упавшей задачи (queue_failed). Учетка только для
-# просмотра без галки "может читать логи" их не видит - ни в "Что сломано", ни в истории алертов,
-# ни в отчете, ни в личном чате Telegram. У кронов "↳" - команда, она видна
-LOG_LINE_KINDS = frozenset({"log_errors", "queue_failed", "workers", "fpm", "units"})
+# units, slowlog и таймаут у fpm, суть ошибки и лог пода у kube_job), ошибка упавшей задачи
+# (queue_failed). Учетка только для просмотра без галки "может читать логи" их не видит - ни в
+# "Что сломано", ни в истории алертов, ни в отчете, ни в личном чате Telegram. У кронов "↳" -
+# команда, она видна
+LOG_LINE_KINDS = frozenset({"log_errors", "queue_failed", "workers", "fpm", "units", "kube_job"})
 # поштучные заглушки этих видов: mute_live "w" - тексты их бед
 LOG_LINE_MUTES = ("logerr:", "qfail:", "worker:", "fpm:", "unit:")
 
 
 def without_log_lines(text):
-    """Текст без строк "↳ ...". Не строка - как есть."""
+    """Текст без строк "↳ ...", а от строки "↳ под ..." - и без всего до конца: это лог пода
+    упавшего Job, job_logs.attach дописывает его в хвост блоками <pre> (так и в старой истории).
+    Не строка - как есть."""
     if not isinstance(text, str) or "↳" not in text:
         return text
-    return "\n".join(ln for ln in text.split("\n") if not ln.lstrip().startswith("↳"))
+    out = []
+    for ln in text.split("\n"):
+        st = ln.lstrip()
+        if st.startswith("↳ под "):
+            break
+        if not st.startswith("↳"):
+            out.append(ln)
+    return "\n".join(out)
 
 
 def log_lines_of(kind: str) -> bool:

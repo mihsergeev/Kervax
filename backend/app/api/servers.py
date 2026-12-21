@@ -337,6 +337,9 @@ def _strip_logs(v, depth: int = 0):
             # пример строки лога у helper'а ошибок в логах (logerr)
             out["sources"] = [{k: x for k, x in s.items() if k != "last"} if isinstance(s, dict) else s
                               for s in out["sources"]]
+        if isinstance(out.get("kern"), dict):
+            # строка падения php из журнала ядра у helper'а PHP-FPM (fpm_pools.kern: crash_last)
+            out["kern"] = {k: x for k, x in out["kern"].items() if k != "last"}
         if isinstance(out.get("failed"), dict):
             # ошибка упавшей задачи у helper'а очередей (queues): текст исключения с ноды
             out["failed"] = {k: x for k, x in out["failed"].items() if k != "err"}

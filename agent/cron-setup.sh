@@ -59,7 +59,7 @@
 # keeps the commands.
 #
 # 0.10: the mask also hides the token of "vault login <token>", the password in "echo <password> |
-# sudo -S", response= of an Authorization: Digest header (a response= elsewhere stays) and the
+# sudo -S" (and printf ... | sudo -S, sudo -S ... <<< <password>), response= of an Authorization: Digest header (a response= elsewhere stays) and the
 # value of "auth:" when it looks like a token (auth: failed, auth: none stay). A job whose command has one of them
 # gets a new key in the cache: its durations start over. Two commands the mask makes the same
 # (a password or a DSN apart) were one job: their copies counted together (a false overlap), one
@@ -473,14 +473,14 @@ function pct(c,   i, ch, o, n) { if (!index(c, "%")) return c; o = ""; n = lengt
 # flag with its value apart, -p of the mysql and mongo clients and docker login, -a of redis-cli
 # and its kin, -u user:pass of curl and wget, -b of curl, Cookie:, sshpass -p, zip -P, 7z -p,
 # openssl pass:, smbclient -U u%pass, lftp -u u,pass, ldapsearch -w, htpasswd -b, vault login
-# <token>, echo <password> | sudo -S, response= of Authorization: Digest, Slack and
-# Discord webhooks, AWS access keys, private keys, tokens of GitHub, GitLab, Slack, OpenAI, Stripe,
-# Telegram and JWTs, and what the mask of older helpers left: "Authorization: *** <token>" and the
-# rest of a quoted value. Matched on a lower-case copy (the same length under LC_ALL=C), without
-# {n} and without ^ inside a group: mawk 1.3.3 has neither. A line over 2000 bytes loses the word
-# it was cut in (one word without a space - up to its last sign, no sign - all of it becomes ***);
-# at most 300 bytes come out.
-function mrep(c, n,   r) { r = ""; while (n-- > 0) r = r c; return r }
+# <token>, echo or printf <password> | sudo -S, sudo -S <<< <password>, response= of
+# Authorization: Digest, Slack and Discord webhooks, AWS access keys, private keys, tokens of
+# GitHub, GitLab, Slack, OpenAI, Stripe, Telegram and JWTs, and what the mask of older helpers
+# left: "Authorization: *** <token>" and the rest of a quoted value. Matched on a lower-case
+# copy (the same length under LC_ALL=C), without {n} and without ^ inside a group: mawk 1.3.3
+# has neither. A line over 2000 bytes loses the word it was cut in (one word without a space -
+# up to its last sign, no sign - all of it becomes ***); at most 300 bytes come out.
+function mrep(c, mln,   r) { r = ""; while (mln-- > 0) r = r c; return r }
 function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
   MV = "(" q "|[^ \"\047]+)"; MVD = "(" q "|[^ \"\047-][^ \"\047]*)"; MB = "[ /\"\047=(;|&]"
   NT = 0; w = "[a-z0-9]"
@@ -537,33 +537,33 @@ function mbear(s,   o, st, ln, m, v, c, h) { o = ""
 # word that looks like a token (after other keys the next word is the command, pg_dump after the
 # password), and after "key =***" the quoted value that followed "=>" (the old mask took ">" for
 # it). The new text for after ***, MTL - how much of r it replaces (0 - nothing to do)
-function mtail(o, r, h, k, sp,   a, c, w, n, q, t) { a = substr(r, h + 4); MTL = 0
+function mtail(o, r, h, k, sp,   a, c, w, mln, q, t) { a = substr(r, h + 4); MTL = 0
   if (sp == "=" && !h && substr(o, length(o) - 1, 1) == " " && match(a, /^ +("[^"]*"|\047[^\047]*\047)/)) {
     MTL = RLENGTH; return "" }
   for (q = 1; q <= 2; q++) { c = q == 1 ? "\"" : "\047"
-    if (match(a, "^ [^" c "]+" c) && RLENGTH <= 200) { n = RLENGTH; w = o r
-      if (gsub(c, "", w) % 2) { MTL = n; return c } } }
+    if (match(a, "^ [^" c "]+" c) && RLENGTH <= 200) { mln = RLENGTH; w = o r
+      if (gsub(c, "", w) % 2) { MTL = mln; return c } } }
   t = sp == ":" && k ~ /token$/
   if ((k !~ /auth/ && !t) || !match(a, /^ +[A-Za-z0-9][A-Za-z0-9_.~+\/-]*=*/)) return ""
-  n = RLENGTH; w = substr(a, 1, n); sub(/^ +/, "", w); c = substr(a, n + 1, 1)
+  mln = RLENGTH; w = substr(a, 1, mln); sub(/^ +/, "", w); c = substr(a, mln + 1, 1)
   if (c != "" && c !~ /[ "\047,;]/) return ""
   q = w; sub(/=+$/, "", q); c = w
   # a path (bin/x-2024.sh) is not a token: with / only base64 that has + or = at its end
   if (k !~ /authorization$/ && (length(q) < 8 || (!t && w ~ /\// && w !~ /[+]|=$/) ||
       !(length(q) >= 20 || w ~ /[0-9+=]/ || gsub(/[A-Z]/, "", c) >= 2))) return ""
-  MTL = n; return substr(a, 1, n - length(w)) "***" }
+  MTL = mln; return substr(a, 1, mln - length(w)) "***" }
 # key = value: a separator, the word right before it (a quote and spaces between allowed, the last
 # 70 characters looked at) and the value after it. One regex over the whole line took mawk seconds
 # on a long word: it backtracks
-function mkv(s,   o, p, sp, b, n, k, g, r, lr, h, v, q, t, w, c) { o = ""
+function mkv(s,   o, p, sp, b, mln, k, g, r, lr, h, v, q, t, w, c) { o = ""
   while (match(s, /=>|[=:]/)) { p = RSTART; sp = substr(s, p, RLENGTH)
-    b = substr(s, 1, p - 1); n = length(b); b = substr(b, n > 70 ? n - 69 : 1)
+    b = substr(s, 1, p - 1); mln = length(b); b = substr(b, mln > 70 ? mln - 69 : 1)
     o = o substr(s, 1, p - 1) sp; r = substr(s, p + length(sp)); s = r
     if (!match(tolower(b), MKE)) continue
-    k = tolower(substr(b, RSTART)); gsub(/[^a-z0-9_.-]/, "", k); sub(/^-+/, "", k); n = split(k, g, /[_.-]/)
+    k = tolower(substr(b, RSTART)); gsub(/[^a-z0-9_.-]/, "", k); sub(/^-+/, "", k); mln = split(k, g, /[_.-]/)
     # "auth: x" - only a value that looks like a token (auth: failed, auth: none stay)
     w = sp == ":" && k ~ /auth$/ && k !~ MKW
-    if (k !~ MKWD || g[n] ~ MKX || k == "pwd" || (k == "pass" && sp == ":") ||
+    if (k !~ MKWD || g[mln] ~ MKX || k == "pwd" || (k == "pass" && sp == ":") ||
         (!w && k !~ MKW && (sp == ":" || (k != "key" && k !~ /[_.-]key$/ && k !~ /auth$/)))) continue
     lr = tolower(r); match(lr, MKP); h = RLENGTH
     if (!match(substr(lr, h + 1), MKV)) { match(lr, /^ */); h = RLENGTH; if (!match(substr(lr, h + 1), MKV)) continue }
@@ -590,12 +590,30 @@ function mvault(s,   o, m, sp, i) { o = ""
     sp = sub(/ $/, "", m); for (i = length(m); substr(m, i, 1) != " "; i--);
     o = o substr(m, 1, i) "***" (sp ? " " : "") }
   return o s }
-# echo <password> | sudo -S: the word echo prints (the rest of the line is looked at again)
-function msudo(s,   o, m, h) { o = ""
-  while (match(s, "(^|" MB ")echo +(-[neE]+ +)*(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+) *[|] *sudo +(-[A-Za-z]+ +([a-z_][a-z0-9_-]* +)?)*(-[A-Za-z]*[S][A-Za-z]*|--stdin)( |$)")) {
+# echo <password> | sudo -S: the word echo prints; printf <...> | sudo -S: all printf prints;
+# sudo -S ... <<< <password>: the here-string, mhere (the rest of the line is looked at again)
+function msudo(s,   o, m, h, p, v, f) { o = ""; f = "sudo +(-[A-Za-z]+ +([a-z_][a-z0-9_-]* +)?)*(-[A-Za-z]*[S][A-Za-z]*|--stdin)"
+  while (match(s, "(^|" MB ")echo +(-[neE]+ +)*(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+) *[|] *" f "( |$)")) {
     m = substr(s, RSTART, RLENGTH); o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
     match(m, "echo +(-[neE]+ +)*"); h = RSTART + RLENGTH - 1; o = o substr(m, 1, h) "***"; m = substr(m, h + 1)
-    match(m, "^(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+)"); s = substr(m, RLENGTH + 1) s }
+    match(m, /[|][^|]*$/); v = substr(m, 1, RSTART - 1)
+    match(v, "^(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+)"); s = substr(m, RLENGTH + 1) s }
+  s = o s; o = ""
+  while (match(s, "(^|" MB ")printf +[^|;&]*[^|;& ] *[|] *" f "( |$)")) {
+    m = substr(s, RSTART, RLENGTH); o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+    match(m, "printf +"); h = RSTART + RLENGTH - 1; p = h + index(substr(m, h + 1), "|"); v = substr(m, h + 1, p - h - 1)
+    match(v, / *$/); o = o substr(m, 1, h) "***" substr(v, RSTART); s = substr(m, p) s }
+  return mhere(o s) }
+# the here-string after <<< in a command of sudo with -S or --stdin (in the same command: after the
+# last | ; &); looked at piece by piece: a regex over the whole of it is slow in mawk
+function mhere(s,   o, p, b, a, g, h, sp, v) { o = ""
+  while ((p = index(s, "<<<")) > 0) {
+    b = substr(s, 1, p - 1); a = substr(s, p + 3); g = " " b; h = 0
+    if (match(g, /[|;&][^|;&]*$/)) g = " " substr(g, RSTART + 1)
+    if (match(g, MB "sudo ")) h = match(substr(g, RSTART + RLENGTH - 1) " ", / (-[A-Za-z]*[S][A-Za-z]*|--stdin) /)
+    sp = match(a, /^ +/) ? RLENGTH : 0; v = substr(a, sp + 1)
+    if (h && match(v, "^((\"[^\"]*\"|\047[^\047]*\047|[^ \"\047|;&])+(\"[^\"]*|\047[^\047]*)?|\"[^\"]*|\047[^\047]*)")) { o = o b "<<<" substr(a, 1, sp) "***"; s = substr(v, RLENGTH + 1) }
+    else { o = o b "<<<"; s = a } }
   return o s }
 # response= of an Authorization: Digest header: the hash that checks a password; a response=
 # elsewhere in a log is not it
@@ -610,15 +628,15 @@ function mdig(s,   o) { o = ""
   return o s }
 # what the mask of older helpers left of a quoted value after a flag: the rest of the word up to
 # the quote when the quotes of the line do not pair (mysql -p*** 2x" db -> mysql -p***" db)
-function mqt(s,   q, c, w, n) {
+function mqt(s,   q, c, w, mln) {
   for (q = 1; q <= 2; q++) { c = q == 1 ? "\"" : "\047"; w = s
     if (gsub(c, "", w) % 2 && match(s, "[*][*][*] [^ " c "]+" c "([ ,;)]|$)")) {
-      n = RLENGTH - (substr(s, RSTART + RLENGTH - 1, 1) != c)
-      s = substr(s, 1, RSTART + 2) c substr(s, RSTART + n) } }
+      mln = RLENGTH - (substr(s, RSTART + RLENGTH - 1, 1) != c)
+      s = substr(s, 1, RSTART + 2) c substr(s, RSTART + mln) } }
   return s }
-function mask(s,   i, n) { if (!MI) minit()
-  n = length(s) > 2000; s = substr(s, 1, 2001); gsub(/[[:cntrl:]]/, " ", s)
-  if (n) { for (i = 2001; i > 0 && substr(s, i, 1) != " "; i--);
+function mask(s,   i, mln) { if (!MI) minit()
+  mln = length(s) > 2000; s = substr(s, 1, 2001); gsub(/[[:cntrl:]]/, " ", s)
+  if (mln) { for (i = 2001; i > 0 && substr(s, i, 1) != " "; i--);
     if (!i) for (i = 2001; i > 0 && substr(s, i, 1) ~ /[A-Za-z0-9]/; i--);
     s = i ? substr(s, 1, i) : "***" }
   s = " " s

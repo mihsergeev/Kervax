@@ -286,3 +286,18 @@ def test_legacy_key_of_twin_commands_holds_neither():
     legacy = "на хосте|mysqldump -p***  app"
     got = cw.resolve([legacy, live[0], live[1], "на хосте|bash -c ./x"], live)
     assert got == {live[0]: live[0], live[1]: live[1], "на хосте|bash -c ./x": live[2]}
+
+
+def test_key_of_1_8_217_with_a_secret_holds_the_job_of_the_new_helper():
+    """Ключ, записанный маской 1.8.217 (echo | sudo -S, vault login, auth: открытым текстом), держит
+    задачу, которую helper 0.10 прислал уже под маской: вид маски считается нынешней маской."""
+    s3 = "s3cr3t-example"
+    tok = "Opq7xT2v" "R9kLm4Wn"
+    pairs = {f"echo {s3} | sudo -S apt-get -y upgrade": "echo *** | sudo -S apt-get -y upgrade",
+             f"vault login {s3}": "vault login ***",
+             f"printf %s\\n {s3} | sudo -S id": "printf *** | sudo -S id",
+             f"/srv/app.sh auth: {tok}": "/srv/app.sh auth: ***"}
+    live = ["на хосте|" + c for c in pairs.values()]
+    got = cw.resolve(["на хосте|" + k for k in pairs], live)
+    assert got == {"на хосте|" + k: "на хосте|" + c for k, c in pairs.items()}
+    assert all(s3 not in cw.same_key(k) and tok not in cw.same_key(k) for k in got)

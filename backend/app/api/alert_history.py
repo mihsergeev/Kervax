@@ -53,6 +53,15 @@ def _iso(ts: datetime) -> str:
     return _aware(ts).isoformat()
 
 
+def _log_kind(col):
+    """Вид, у которого "↳" - текст с ноды, тем же правилом, что alert_what.log_lines_of: вид из
+    LOG_LINE_KINDS (и с суффиксом "@...") или ключ поштучной заглушки из LOG_LINE_MUTES."""
+    kinds = sorted(alert_what.LOG_LINE_KINDS)
+    return or_(col.in_(kinds),
+               *(col.like(like_escape(k) + "@%", escape=LIKE_ESCAPE) for k in kinds),
+               *(col.like(like_escape(p) + "%", escape=LIKE_ESCAPE) for p in alert_what.LOG_LINE_MUTES))
+
+
 def group_fires(rows, day_of=None, hide_logs: bool = False) -> list[dict]:
     """Срабатывания (ts, kind, target, section, text) по возрастанию времени - в строки "что
     именно и где": объект, вид, что, сколько раз, первый и последний раз, дни (day_of дает номер
@@ -128,7 +137,7 @@ async def alert_history(
         base = base.where(AlertEvent.text.ilike(f"%{like_escape(q)}%", escape=LIKE_ESCAPE))
         if hide:
             # поиск по скрытой строке "↳" отвечал бы "да/нет" про ее текст: такие алерты не ищутся
-            base = base.where(or_(AlertEvent.kind.notin_(alert_what.LOG_LINE_KINDS), ~AlertEvent.text.contains("↳")))
+            base = base.where(or_(~_log_kind(AlertEvent.kind), ~AlertEvent.text.contains("↳")))
     if only == "fires":
         base = base.where(AlertEvent.recovery.is_(False))
     elif only == "recoveries":

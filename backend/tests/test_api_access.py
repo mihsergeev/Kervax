@@ -524,14 +524,15 @@ async def test_viewer_without_logs_gets_no_fpm_log_lines(client, auth_headers):
             "tout_d": 250, "slowlog": 1, "terminate": 30, "status": 0,
             "tout_last": "script '/srv/fpmt-marker.php' execution timed out",
             "slow_last": "script '/srv/fpms-marker.php' executing too slow"}
-    extras = {"fpm": {"v": 1, "ts": ts, "skipped": [], "pools": [pool]}}
+    extras = {"fpm": {"v": 1, "ts": ts, "skipped": [], "pools": [pool],
+                      "kern": {"n": 1, "n_d": 2, "last": "php-fpm[123]: segfault fpmk-marker", "ts": ts}}}
     r = await client.post("/api/agent/report", json=_report(clock_unix=ts, extras=extras), headers=ah)
     assert r.status_code == 200, r.text
     vh = await _user(client, auth_headers, "watcher", role="viewer")
     lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
     for path in (f"/api/servers/{sid}", "/api/servers"):
         body = (await client.get(path, headers=vh)).text
-        assert "fpmt-marker" not in body and "fpms-marker" not in body, path
+        assert "fpmt-marker" not in body and "fpms-marker" not in body and "fpmk-marker" not in body, path
     srv = (await client.get(f"/api/servers/{sid}", headers=vh)).json()
     fpm = [p for p in srv["problems"] if p["kind"] == "fpm"]
     assert fpm and all("↳" not in p["text"] for p in fpm), srv["problems"]
@@ -539,11 +540,13 @@ async def test_viewer_without_logs_gets_no_fpm_log_lines(client, auth_headers):
     for h in (lv, auth_headers):
         got = (await client.get(f"/api/servers/{sid}", headers=h)).json()
         assert got["fpm"]["pools"][0]["tout_last"].startswith("script '/srv/fpmt-marker.php'")
+        assert "fpmk-marker" in got["last_report"]["extras"]["fpm"]["kern"]["last"]
         assert any("↳ script '/srv/fpmt-marker.php'" in p["text"] for p in got["problems"] if p["kind"] == "fpm")
 
 
 async def test_viewer_without_logs_gets_no_log_lines_in_mutes_and_history(client, auth_headers):
-    """Строка "↳" у ошибок в логах, упавших задач, воркеров, юнитов и PHP-FPM - текст с ноды: учетке без галки "может
+    """Строка "↳" у ошибок в логах, упавших задач, воркеров, юнитов, PHP-FPM и упавших Job (и лог пода
+    после "↳ под") - текст с ноды: учетке без галки "может
     читать логи" ее не отдаем ни в "что сейчас под заглушкой" (mute_live), ни в истории алертов
     (в поиске тоже), ни в отчете "что шумело". У крона "↳" - команда, она видна."""
     from app.models import AlertEvent, Server
@@ -568,17 +571,28 @@ async def test_viewer_without_logs_gets_no_log_lines_in_mutes_and_history(client
             AlertEvent(ts=now, kind="fpm", target="node-a", section="servers", grp="",
                        text="🔴 node-a — PHP-FPM www: таймауты\n↳ script /x.php timed out hist4-marker"),
             AlertEvent(ts=now, kind="cron_stuck", target="node-a", section="servers", grp="",
-                       text="🔴 node-a — крон на хосте висит\n↳ /usr/local/bin/cron-hist.sh")])
+                       text="🔴 node-a — крон на хосте висит\n↳ /usr/local/bin/cron-hist.sh"),
+            # суть ошибки и лог пода упавшего Job (job_logs.attach): от "↳ под" - до конца
+            AlertEvent(ts=now, kind="kube_job", target="node-a", section="servers", grp="",
+                       text="🔴 node-a — упал Job: app/migrate\n↳ relation hist5-marker\n"
+                            "↳ под migrate-abcde (Error), конец лога:\n<pre>start\nFATAL hist6-marker</pre>"),
+            # вид с суффиксом "@": тем же правилом, что log_lines_of
+            AlertEvent(ts=now, kind="log_errors@k8s", target="node-a", section="servers", grp="",
+                       text="🔴 node-a — ошибки в логе: api\n↳ ERROR hist7-marker")])
         await s.commit()
     vh = await _user(client, auth_headers, "watcher", role="viewer")
     lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
-    markers = ("live-marker", "live2-marker", "live3-marker", "hist-marker", "hist2-marker", "hist3-marker", "hist4-marker")
+    markers = ("live-marker", "live2-marker", "live3-marker", "hist-marker", "hist2-marker", "hist3-marker", "hist4-marker",
+               "hist5-marker", "hist6-marker", "hist7-marker")
     body = (await client.get(f"/api/servers/{sid}", headers=vh)).text
     assert not any(m in body for m in markers) and "cron-live.sh" in body
     hist = (await client.get("/api/alert-history", headers=vh)).text
     assert not any(m in hist for m in markers) and "cron-hist.sh" in hist and "воркер listen" in hist
     found = (await client.get("/api/alert-history", params={"q": "hist-marker"}, headers=vh)).json()
     assert found["events"] == [] and found["summary"]["total"] == 0
+    for q in ("hist6-marker", "hist7-marker"):
+        assert (await client.get("/api/alert-history", params={"q": q}, headers=vh)).json()["summary"]["total"] == 0, q
+    assert "упал Job: app/migrate" in hist
     assert (await client.get("/api/alert-history", params={"q": "cron-hist"}, headers=vh)).json()["summary"]["total"] == 1
     rep = (await client.get("/api/report", headers=vh)).text
     assert "воркер listen" in rep and not any(m in rep for m in markers)
@@ -586,8 +600,9 @@ async def test_viewer_without_logs_gets_no_log_lines_in_mutes_and_history(client
     for h in (lv, auth_headers):
         assert "live-marker" in (await client.get(f"/api/servers/{sid}", headers=h)).text
         assert "hist-marker" in (await client.get("/api/alert-history", headers=h)).text
-        found = (await client.get("/api/alert-history", params={"q": "hist-marker"}, headers=h)).json()
-        assert found["summary"]["total"] == 1
+        for q in ("hist-marker", "hist6-marker", "hist7-marker"):
+            found = (await client.get("/api/alert-history", params={"q": q}, headers=h)).json()
+            assert found["summary"]["total"] == 1, q
 
 
 async def test_viewer_without_logs_gets_5xx_summary_without_lines(client, auth_headers):

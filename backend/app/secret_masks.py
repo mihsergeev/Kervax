@@ -129,9 +129,18 @@ _QUOTE_TAIL = {c: re.compile(r"\*\*\* [^ %s]+%s(?=[ ,;)]|$)" % (c, c)) for c in 
 _CUT_SIGN = re.compile(r"[^A-Za-z0-9][A-Za-z0-9]*$")
 # vault login <token>: первое слово после флагов, если это не key=value
 _VAULT = re.compile("(" + _MB + r"""vault +login(?: +-[^ ]+)* +)[^- ="'][^ ="']*(?= |$)""")
-# echo <пароль> | sudo -S: слово, которое печатает echo
+# echo <пароль> | sudo -S: слово, которое печатает echo; printf <...> | sudo -S: все, что печатает
+# printf; sudo -S ... <<< <пароль>: here-string
+_SUDO_FLAGS = r"sudo +(?:-[A-Za-z]+ +(?:[a-z_][a-z0-9_-]* +)?)*(?:-[A-Za-z]*S[A-Za-z]*|--stdin)"
 _SUDO_S = re.compile("(" + _MB + r"""echo +(?:-[neE]+ +)*)(?:"[^"]*"?|'[^']*'?|[^ "'|]+)"""
-                     r"""(?= *[|] *sudo +(?:-[A-Za-z]+ +(?:[a-z_][a-z0-9_-]* +)?)*(?:-[A-Za-z]*S[A-Za-z]*|--stdin)(?: |$))""")
+                     r"(?= *[|] *" + _SUDO_FLAGS + "(?: |$))")
+_SUDO_PRINTF = re.compile("(" + _MB + r"printf +)[^|;&]*[^|;& ](?= *[|] *" + _SUDO_FLAGS + "(?: |$))")
+# here-string: после <<< в команде sudo с -S или --stdin (в той же команде - после последнего | ; &)
+_HERE_SEP = re.compile(r"[|;&][^|;&]*$")
+_HERE_SUDO = re.compile(_MB + "sudo ")
+_HERE_FLAG = re.compile(r" (?:-[A-Za-z]*S[A-Za-z]*|--stdin) ")
+# слово shell: кавычки и знаки подряд, незакрытая кавычка - до конца строки
+_HERE_VAL = re.compile(r"""(?:"[^"]*"|'[^']*'|[^ "'|;&])+(?:"[^"]*|'[^']*)?|"[^"]*|'[^']*""")
 # response= заголовка Authorization: Digest: хеш, которым проверяют пароль; response= в другом
 # месте лога - не он
 _DIGEST = re.compile(r"""authorization["']? *[:=] *["']?digest """, re.I)
@@ -269,13 +278,33 @@ def _quote_tail(s: str) -> str:
     return s
 
 
+def _here(s: str) -> str:
+    """sudo -S ... <<< <пароль>: по кускам до каждого <<<, как mhere в awk (регулярка на всю
+    строку в mawk медленная)."""
+    out = []
+    while (p := s.find("<<<")) >= 0:
+        b, a = s[:p], s[p + 3:]
+        g = " " + b
+        if m := _HERE_SEP.search(g):
+            g = " " + g[m.start() + 1:]
+        h = bool((m := _HERE_SUDO.search(g)) and _HERE_FLAG.search(g[m.end() - 1:] + " "))
+        sp = len(a) - len(a.lstrip(" "))
+        if h and (m := _HERE_VAL.match(a, sp)):
+            out.append(b + "<<<" + a[:sp] + "***")
+            s = a[m.end():]
+        else:
+            out.append(b + "<<<")
+            s = a
+    return "".join(out) + s
+
+
 def mask_secrets(text: Any) -> Any:
     """Строка helper'а без секретов: user:pass@ в адресе, token=/key=/sig= в query, Bearer и Basic,
     *PASSWORD*=, *SECRET*=, *TOKEN*=, *_KEY=, *PASSPHRASE* (env-префикс, export, конфиг, JSON), флаг
     пароля со значением через пробел, -p у клиентов MySQL и Mongo и docker login, -a у redis-cli,
     -u user:pass и -b у curl, Cookie:, sshpass -p, zip -P, 7z -p, openssl pass:, smbclient -U,
-    lftp -u, ldapsearch -w, htpasswd -b, vault login <токен>, echo <пароль> | sudo -S, response=
-    заголовка Authorization: Digest, вебхуки Slack и Discord, ключи AWS, приватные ключи, токены
+    lftp -u, ldapsearch -w, htpasswd -b, vault login <токен>, echo/printf <пароль> | sudo -S и
+    sudo -S <<< <пароль>, response= заголовка Authorization: Digest, вебхуки Slack и Discord, ключи AWS, приватные ключи, токены
     GitHub, GitLab, Slack, OpenAI, Stripe, Telegram и JWT, след маски старых helper'ов. Строка длиннее
     _MAX_TEXT теряет слово, на котором обрезана (одно слово без пробела - до последнего знака, без
     знаков - целиком становится ***). Не строка - как есть.
@@ -306,6 +335,7 @@ def mask_secrets(text: Any) -> Any:
         s = prog.sub(lambda seg, rx=rx, keep=keep: _segment(seg, rx, keep), s)
     s = _SSHPASS.sub(r"\1***", s)
     s = _SUDO_S.sub(r"\1***", _VAULT.sub(r"\1***", s))
+    s = _here(_SUDO_PRINTF.sub(r"\1***", s))
     s = _FLAG.sub(lambda m: m.group(0) if _FLAG_KEEP.search(m.group(0).lower()) else m.group(1) + "***", s)
     s = _quote_tail(_kv_all(_digest(s)))
     return s.strip(" ")
@@ -332,6 +362,30 @@ def same_mask(text: str) -> str:
     s = re.sub(r" *=>? *\*\*\*", "=***", s)
     s = re.sub(r"(?i)((?:^|[^a-z0-9_-])(?:set-)?cookie *: *\*\*\*).*", r"\1", s)
     return re.sub(" {2,}", " ", s).strip(" ")
+
+
+# response= Digest-заголовка, который старая маска уже превратила в "Authorization: *** ***..."
+_KEY_DIGEST = re.compile(r"(authorization *: *\*\*\* [^|;&]*?[ ,]response *= *)[^ ,|;&]+", re.I)
+
+
+_KEY_PASSES = 8
+
+
+def cron_key_form(text: str) -> str:
+    """Вид ключа крона для сопоставления (cron_watch.same_key): same_mask поверх mask_secrets.
+    Ключ 0158 записан маской 1.8.217 - пароль echo | sudo -S, токен vault login, auth: и прочее, что
+    маска узнала позже, в нем открытым текстом; здесь его прячет нынешняя маска, и ключ сходится с
+    задачей нового helper'а. response= Digest-заголовка, у которого старая маска съела слово Digest,
+    - тоже ***. Без кавычек маска иногда находит еще что спрятать: шаг повторяется, пока строка не
+    перестанет меняться (не больше _KEY_PASSES раз), так что повторный вызов ничего не меняет.
+    Используется миграцией 0159 - не переименовывать, не удалять и не менять."""
+    s = str(text)
+    for _ in range(_KEY_PASSES):
+        t = same_mask(_KEY_DIGEST.sub(r"\1***", same_mask(mask_secrets(s))))
+        if t == s:
+            break
+        s = t
+    return s
 
 
 # поля отчета, где helper'ы присылают текст с ноды: блок extras -> (путь до списка строк, None -

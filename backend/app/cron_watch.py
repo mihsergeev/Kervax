@@ -29,12 +29,13 @@ CPU копии со всеми ее детьми в секундах, проце
 в отчете, после маски секретов (app/secret_masks.py): у разных задач узла и ключи разные (helper
 склеивает одинаковые после маски строки, а совпавшие все же ключи различает " #2"). Сохраненный
 ключ (заглушка, снуз, "уже сообщали", известная проблема) держит задачу с тем же ключом, а если
-такой нет - ту, что дает тот же вид маски (secret_masks.same_mask), и только если она одна (resolve):
+такой нет - ту, что дает тот же вид маски (secret_masks.cron_key_form), и только если она одна (resolve):
 так ключи переписала миграция 0158, и так же расходится маска разных версий helper'а. Несколько
 задач в том же виде - сохраненный ключ не держит ни одну и остается как есть.
 """
 from __future__ import annotations
 
+import functools
 import posixpath
 import re
 from collections.abc import Iterable
@@ -43,7 +44,7 @@ from datetime import datetime, timezone
 from app import tg_fmt
 from app.models import Server
 from app.queue_watch import where_in, where_text
-from app.secret_masks import same_mask
+from app.secret_masks import cron_key_form
 
 MUTE_PREFIX = "cron:"
 OVERLAP_S = 900  # вторая копия идет четверть часа - наслоение не мимолетное
@@ -163,10 +164,13 @@ def trouble(j: dict, held: bool = False) -> tuple[int, str] | None:
     return lvl, ", ".join(p for p in parts if p)
 
 
+@functools.lru_cache(maxsize=20000)
 def same_key(k: str) -> str:
-    """Ключ задачи в одном виде маски (secret_masks.same_mask) - только для сопоставления в resolve."""
+    """Ключ задачи в одном виде маски (secret_masks.cron_key_form: нынешняя маска и same_mask) -
+    только для сопоставления в resolve. Маска - доли миллисекунды на ключ, а ключи задач от тика к
+    тику те же: кэш."""
     where, sep, cmd = str(k).partition("|")
-    return where + sep + same_mask(cmd) if sep else str(k)
+    return where + sep + cron_key_form(cmd) if sep else str(k)
 
 
 _TWIN = re.compile(r" #[0-9]+$")

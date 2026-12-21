@@ -42,8 +42,29 @@ def test_job_alert_gets_error_gist_line_and_full_log():
     m = job_logs.attach(_job_msg(), logs)
     lines = str(m).split("\n")
     assert lines[1:] == ["<b>Упал Job</b>", "app/migrate (BackoffLimitExceeded)",
-                         "relation &quot;users&quot; does not exist"]
+                         "↳ relation &quot;users&quot; does not exist"]
     assert "<pre>" in m.full and "<pre>" not in str(m)
+
+
+def test_job_log_has_no_secrets_and_is_hidden_from_viewer_without_logs():
+    """Лог пода проходит маску секретов (в чат и историю), а учетке без галки "может читать логи"
+    не видно ни суть ошибки, ни блок лога: строка "↳" и все от "↳ под" до конца."""
+    from app import alert_what
+    s3 = "s3cr3t-example"
+    logs = [{"pod": "migrate-abcde", "reason": "Error", "ok": True,
+             "log": f"start\n  connecting postgres://app:{s3}@db.example.test/app\n"
+                    f"FATAL: password authentication failed, PGPASSWORD={s3}\n"}]
+    m = job_logs.attach(_job_msg(), logs)
+    assert s3 not in str(m) and s3 not in m.full
+    assert "  connecting postgres://app:***@db.example.test/app" in m.full and "PGPASSWORD=***" in str(m)
+    assert alert_what.log_lines_of("kube_job")
+    short, full = (alert_what.without_log_lines(x) for x in (str(m), m.full))
+    assert "↳" not in short and "↳" not in full and "<pre>" not in full and "migrate-abcde" not in full
+    assert short.split("\n")[1:] == ["<b>Упал Job</b>", "app/migrate (BackoffLimitExceeded)"]
+    assert full.startswith(str(_job_msg().full or _job_msg()).split("\n")[0])
+    # старая история: суть без "↳", лог блоком в конце - блок вырезается до конца
+    old = "упал Job: app/migrate\n↳ под migrate-abcde (Error), конец лога:\n<pre>FATAL: x\nmore</pre>"
+    assert alert_what.without_log_lines(old) == "упал Job: app/migrate"
 
 
 def test_job_alert_without_error_line_stays_short():

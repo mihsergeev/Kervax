@@ -12,6 +12,7 @@ import html
 import re
 
 from app import alerts, podnames
+from app.secret_masks import mask_secrets
 
 _WAIT = 90        # сек ждем лог, дальше алерт без него
 _TAIL = 60        # строк просим у агента: последние бывают пустыми или служебными
@@ -19,6 +20,7 @@ _JOBS = 2         # логов на один алерт: больше - не в�
 _LINES = 15
 _CHARS = 1400     # на все логи алерта: сообщение Telegram - до 4096 символов
 _LINE_MAX = 200
+_MASK_MAX = 2000  # строка лога до маски: дальше маске нечего смотреть, а обрезать до нее - разрезать секрет
 _GIST_MAX = 100   # суть ошибки в чате - одна строка
 _KEEP = 86400
 
@@ -68,14 +70,20 @@ def find_pod(rep: dict, job: dict) -> dict | None:
 
 
 def tail_text(raw: str, lines: int = _LINES, chars: int = _CHARS) -> str:
-    """Последние строки лога без меток времени и цветовых кодов, не длиннее chars."""
+    """Последние строки лога без меток времени, цветовых кодов и секретов (маска, как у строк
+    helper'ов: лог пода уходит в чаты и историю), не длиннее chars."""
     out = []
-    for ln in (raw or "").splitlines():
+    for ln in reversed((raw or "").splitlines()):
+        if len(out) >= lines:
+            break
         ln = _CTRL.sub("", _ANSI.sub("", _TS.sub("", ln.rstrip())))
         if not ln.strip():
             continue
+        # отступ - не секрет, а по нему видно кадр стека (gist)
+        body = ln.lstrip()
+        ln = ln[:len(ln) - len(body)] + mask_secrets(body[:_MASK_MAX])
         out.append(ln if len(ln) <= _LINE_MAX else ln[:_LINE_MAX] + "...")
-    out = out[-lines:]
+    out.reverse()
     while len(out) > 1 and sum(len(x) + 1 for x in out) > chars:
         out.pop(0)
     if out and len(out[0]) > chars:
@@ -180,10 +188,11 @@ def attach(msg: alerts.Msg, logs: list[dict]) -> alerts.Msg:
     if not parts:
         return msg
     # у короткого алерта лог только в полном тексте: в чате он не читается, смотрят в панели.
-    # В чат - одна строка с сутью ошибки, если она в логе нашлась
+    # В чат - одна строка с сутью ошибки, если она в логе нашлась; "↳" - строка лога с ноды
+    # (alert_what.LOG_LINE_KINDS): учетке без галки "может читать логи" ее не видно
     g = next((gist(x["log"]) for x in logs if x["ok"] and gist(x["log"])), "")
     from app import tg_fmt
-    return msg.tail("".join(parts), "\n" + html.escape(tg_fmt.clean(g)) if g else "")
+    return msg.tail("".join(parts), "\n↳ " + html.escape(tg_fmt.clean(g)) if g else "")
 
 
 def prune(now_ts: float) -> None:

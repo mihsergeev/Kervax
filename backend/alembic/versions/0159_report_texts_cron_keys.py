@@ -10,11 +10,14 @@ secret_masks.clean_helper_report и backup_target.clean_report (fix разбор
 same_mask, в который миграция 0158 переписала заглушки: в том виде разные задачи узла склеивались.
 Сохраненный ключ (cron:<ключ> в alert_mutes и alert_snoozes, ключи задач в alert_state
 cron_stuck_*, заглушки в mute_live и mute_over, known_issues["cron_stuck"]["sig"], tg_alerts.undo)
-становится ключом задачи из отчета сервера, если она одна дает тот же вид same_mask (как
-cron_watch.resolve; "<команда>" и "<команда> #2" для этого - одна команда). Совпал с несколькими
-задачами или ни с одной - остается как есть: панель сопоставит его, когда задача станет одна. Два ключа сошлись в один - одна заглушка: мьют один раз,
-снуз до более позднего срока. Строки - пачками по BATCH. Повтор ничего не меняет; downgrade ничего
-не делает (вернуть старую маску нельзя и не нужно)."""
+становится ключом задачи из отчета сервера, если она одна дает тот же вид
+secret_masks.cron_key_form (как cron_watch.resolve; "<команда>" и "<команда> #2" для этого - одна
+команда). Ключ 0158 записан маской 1.8.217: пароль echo | sudo -S, токен vault login, auth: и
+прочее, что маска узнала позже, в нем открытым текстом. Поэтому ключ, который совпал с несколькими
+задачами или ни с одной, записывается в виде cron_key_form (нынешняя маска поверх, как 0158
+писала в виде same_mask): панель сопоставит его, когда задача станет одна. Два ключа сошлись в
+один - одна заглушка: мьют один раз, снуз до более позднего срока. Строки - пачками по BATCH.
+Повтор ничего не меняет; downgrade ничего не делает (вернуть старую маску нельзя и не нужно)."""
 
 import copy
 import re
@@ -25,7 +28,7 @@ from alembic import op
 
 from app.backup_target import clean_report
 from app.queue_watch import where_text
-from app.secret_masks import clean_helper_report, same_mask
+from app.secret_masks import clean_helper_report, cron_key_form
 
 revision = "0159"
 down_revision = "0158"
@@ -39,7 +42,7 @@ BATCH = 100
 
 def _same(k: str) -> str:
     where, sep, cmd = k.partition("|")
-    return where + sep + same_mask(cmd) if sep else k
+    return where + sep + cron_key_form(cmd) if sep else k
 
 
 def _live(rep) -> list[str]:
@@ -58,7 +61,8 @@ def _live(rep) -> list[str]:
 
 
 def _resolver(live: list[str]):
-    """Сохраненный ключ задачи -> ключ задачи из отчета (как cron_watch.resolve), иначе как есть."""
+    """Сохраненный ключ задачи -> ключ задачи из отчета (как cron_watch.resolve), иначе он же в виде
+    cron_key_form (без секретов старой маски)."""
     exact = set(live)
     by: dict[str, set[str]] = {}
     for k in live:
@@ -68,7 +72,7 @@ def _resolver(live: list[str]):
         if not isinstance(k, str) or "|" not in k or k in exact:
             return k
         c = by.get(_same(k)) or set()
-        return next(iter(c)) if len(c) == 1 else k
+        return next(iter(c)) if len(c) == 1 else _same(k)
     return conv
 
 
