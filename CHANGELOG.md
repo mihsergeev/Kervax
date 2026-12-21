@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.217] - 2026-12-21
+
+- Security: cron-setup 0.9, logerr-setup 0.6, queues-setup 0.15 and workers-setup 0.14 mask secrets on the node before cron commands, log error lines, failed job errors, worker logs and worker start errors reach the panel: URL credentials, secret query parameters, Bearer and Basic tokens and the whole Authorization header value, password, secret, token and key variables and config values, password flags and client options (mysql/mariadb -p, mongo and docker login -p, redis-cli -a, curl and wget -u, curl -b, Cookie headers, sshpass -p, zip -P, 7z -p, openssl pass: and -k, smbclient -U, lftp -u, ldapsearch -w, htpasswd -b), Slack and Discord webhooks, AWS access keys, private keys, GitHub, GitLab, Slack, OpenAI, Stripe and Telegram tokens and JWTs. Before, most of them were visible to every viewer of the server and in alert messages. The four helpers share one mask.
+- Security: the panel applies the same mask when it receives reports from older helpers, including what their old mask left behind ("Authorization: *** <token>", the rest of a quoted password, the value after "=>"). It parses at most 600 characters per text, 500 texts per helper block and 200,000 characters per report; texts over the limit are emptied, while jobs, daemons and programs are kept, so their alerts still fire.
+- Security: the failed jobs cache of queues-setup and the cron cache of cron-setup are masked and readable by root only.
+- Security: accounts without "can read logs" no longer see failed job errors, worker start errors and the log or error line of log error, failed job and worker alerts - on the server page, in "what is broken", in mute status, in alert history (search included) and in the period report.
+- Migration 0158 masks cron commands in cron mute and snooze keys, alert state, known issues and Telegram button undo data, and brings them to one form; the panel compares cron job keys in that form, so mutes, snoozes and known issues set before the update keep working with old and new helpers. Keys that become identical are merged, the later snooze wins. Alert history and messages already sent are not changed.
+- Secrets that appeared in cron commands, log errors, failed job errors or worker logs before this release should be rotated.
+
 ## [1.8.216] - 2026-12-21
 
 - Security: the "free up by hand" command for disk usage items is rebuilt by the panel from the item id and path using fixed templates, never taken from the node report; a container log is truncated by container id via docker inspect --type container, an oversized log via find without following symlinks, printing the file it emptied; paths with quotes, control, format, private-use or unassigned characters get no command.
