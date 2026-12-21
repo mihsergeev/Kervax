@@ -31,6 +31,8 @@ S = "s3cr3t-example"
 JWT = ".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "c2lnbmF0dXJlLWV4YW1wbGU"))
 GH = "ghp" "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 TG = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw2"
+# токен без известного формата: его прячет только правило по месту (ключ, флаг, схема)
+OPQ = "Opq7xT2v" "R9kLm4Wn"
 # секреты, которых не должно остаться нигде (без коротких: "pass word" и "abc123def" - части строк)
 LEAKS = (S, JWT.split(".")[2], GH[4:], TG.split(":")[1], "IOSFODNN7EXAMPLE", "MIIEowIBAAKCAQEA", "dXNlcjpwYXNzd29yZA",
          "abcDEF123456", "p%40ss-example", "wJalrXUtnFEMI")
@@ -95,6 +97,40 @@ MASKED = [
      "export AWS_ACCESS_KEY_ID=AKIA***; aws s3 sync /srv s3://bucket"),
     (f"worker failed: Mail::send(): SMTP auth=on user=mailer@example.test password={S} host=smtp.example.test",
      "worker failed: Mail::send(): SMTP auth=on user=mailer@example.test password=*** host=smtp.example.test"),
+    # passphrase, имя с цифрой, SECRETS=, флаг с одним дефисом, таб вместо пробела
+    (f"BORG_PASSPHRASE={S} borg create ::x /srv", "BORG_PASSPHRASE=*** borg create ::x /srv"),
+    (f"gpg --batch --passphrase {S} -d /b/a.gpg", "gpg --batch --passphrase *** -d /b/a.gpg"),
+    (f"duplicity --passphrase={S} /srv file:///b", "duplicity --passphrase=*** /srv file:///b"),
+    (f"DB_PASSWORD2={S} PASSWORD1={S} SECRETS={S} ./run.sh", "DB_PASSWORD2=*** PASSWORD1=*** SECRETS=*** ./run.sh"),
+    (f"consul kv get -token {S} app/x", "consul kv get -token *** app/x"),
+    (f"keytool -list -storepass {S} -keystore /etc/k.jks", "keytool -list -storepass *** -keystore /etc/k.jks"),
+    (f"mysqladmin --password\t{S} status", "mysqladmin --password *** status"),
+    # пароль во флаге клиента
+    (f"mongodump -u app -p {S} --db app", "mongodump -u app -p *** --db app"),
+    (f"docker login -u ci -p {S} registry.example.test", "docker login -u ci -p *** registry.example.test"),
+    (f"zip -P {S} -r /b/a.zip /srv", "zip -P *** -r /b/a.zip /srv"),
+    (f"7z a -p{S} /b/a.7z /srv", "7z a -p*** /b/a.7z /srv"),
+    (f"openssl enc -aes-256-cbc -pass pass:{S} -in a -out b", "openssl enc -aes-256-cbc -pass pass:*** -in a -out b"),
+    (f"openssl rsa -passin pass:{S} -in k.pem && openssl enc -k {S} -in a",
+     "openssl rsa -passin pass:*** -in k.pem && openssl enc -k *** -in a"),
+    (f"smbclient //fs.example.test/b -U " f"backup%{S} -c ls", "smbclient //fs.example.test/b -U " "backup%*** -c ls"),
+    (f"lftp -u " f"backup,{S} sftp://192.0.2.9", "lftp -u " "backup,*** sftp://192.0.2.9"),
+    (f"ldapsearch -x -D cn=admin,dc=example,dc=test -w {S} -b dc=example,dc=test",
+     "ldapsearch -x -D cn=admin,dc=example,dc=test -w *** -b dc=example,dc=test"),
+    (f"htpasswd -bc /etc/nginx/.htpasswd admin {S}", "htpasswd -bc /etc/nginx/.htpasswd admin ***"),
+    (f"htpasswd -nbB admin {S}", "htpasswd -nbB admin ***"),
+    # вебхуки, cookie
+    ("curl -X POST https://hooks.slack" ".com/services/T0000EXAMPLE/B0000EXAMPLE/abcdEXAMPLE1234 -d @m.json",
+     "curl -X POST https://hooks.slack" ".com/services/*** -d @m.json"),
+    ("POST https://discord" ".com/api/webhooks/123456789012345678/abcdEXAMPLEtoken failed: 429",
+     "POST https://discord" ".com/api/webhooks/*** failed: 429"),
+    (f"curl -H 'Cookie: session={S}; theme=dark' https://x.example.test", "curl -H 'Cookie: ***' https://x.example.test"),
+    (f"Set-Cookie: sid={S}; Path=/; HttpOnly", "Set-Cookie: ***"),
+    (f"curl -b 'sid={S}' https://x.example.test", "curl -b *** https://x.example.test"),
+    # след маски старых helper'ов: она брала в значение одно слово ("Bearer", начало строки в кавычках)
+    ("curl -H 'Authorization: " f"*** {OPQ}' https://x.example.test", "curl -H 'Authorization: " "*** ***' https://x.example.test"),
+    ('DB_PASSWORD=*** sec0nd-part" /srv/job.sh', 'DB_PASSWORD=***" /srv/job.sh'),
+    ('error {"password": *** sec0nd-part"}', 'error {"password": ***"}'),
 ]
 # ложные срабатывания: пути, имена, числа, обычные ошибки - как есть
 KEPT = [
@@ -136,6 +172,24 @@ KEPT = [
     "SQLSTATE[HY000] [2002] Connection refused (Connection: mysql, SQL: select * from jobs)",
     "/usr/local/bin/backup.sh --config /etc/backup.conf --keep 7 2>&1 | logger -t backup",
     "App\\\\Jobs\\\\ProcessPodcast has been attempted too many times or run too long",
+    "gpg --batch --passphrase-file /etc/backup/pass -d /b/a.gpg",
+    "zip -r /b/a.zip /srv -x '*.log'",
+    "7z x -o/tmp/out /b/a.7z",
+    "openssl enc -d -aes-256-cbc -pass env:BACKUP_KEY -in a -out b",
+    "openssl s_client -connect 192.0.2.4:443 -servername x.example.test",
+    "ldapsearch -x -H ldap://192.0.2.4 -b dc=example,dc=test",
+    "htpasswd -D /etc/nginx/.htpasswd olduser",
+    "mongosh --port 27017 --eval 'db.stats()'",
+    "lftp -e 'mirror /a /b; quit' sftp://192.0.2.9",
+    "curl -b /tmp/cookies.txt -c /tmp/cookies.txt https://x.example.test",
+    "smbclient -L //fs.example.test -N",
+    "session cookies: 3",
+    "prompt_tokens=120 completion_tokens=80",
+    "hooks.slack.com is unreachable",
+    # уже скрытое: слово после него - команда, а не хвост секрета
+    "PGPASSWORD=*** pg_dump -h 192.0.2.5 app2026",
+    "TOKEN=*** python3.11 /srv/app/main.py",
+    'echo "DB_PASSWORD=*** done"',
 ]
 
 
@@ -191,7 +245,9 @@ def test_one_mask_in_all_four_helpers():
         assert "function cmask" not in src and 'match(m, /[=:][ ]*/)' not in src, n
     w = _src("workers-setup.sh")
     assert "SUP_AWK=$MASK_AWK'" in w and "json=$(awk -F'\\t' \"$MASK_AWK\"'" in w
-    assert 'e(mask($10))' in w and 'e(mask($11))' in w
+    assert 'e(substr(mask($10), 1, 200))' in w and 'e(mask($11))' in w
+    # python и node демона больше не маскируют сами: их маска оставляла "Authorization: *** <токен>"
+    assert "const SECRET" not in w and "SECRET = re.compile" not in w and '(p.get("spawnerr") or "")[:2000]' in w
     assert 'lsm[$2] = mask($4)' in _src("logerr-setup.sh")
     assert "e(mask(a[3]))" in _src("queues-setup.sh")
 
@@ -246,7 +302,7 @@ def test_awk_mask_cuts_after_masking(tmp_path, awk):
     (tmp_path / "in").write_text(line + "\n")
     r = _bash(f"awk -f {prog} {tmp_path}/in", _shim(tmp_path, awk))
     out = r.stdout.rstrip("\n")
-    assert out == "ERROR config: -----BEGIN OPENSSH PRIVATE KEY-----*** url=postgres://app:***@192.0.2.5/app", out
+    assert out == "ERROR config: -----BEGIN OPENSSH " "PRIVATE KEY-----*** url=postgres://app:***@192.0.2.5/app", out
     assert len(out.encode()) <= 300
 
 
@@ -257,6 +313,139 @@ def test_panel_mask_vectors():
     for k in KEPT:
         assert mask_secrets(k) == k, k
     assert mask_secrets("") == "" and mask_secrets(None) is None and mask_secrets(5) == 5
+
+
+
+# ---- след маски старых helper'ов: она брала в значение ключа одно слово ----
+
+_OLD_KEY = re.compile(r"""(pass(word|wd)?|secret|token|api[_-]?key|authorization)["']?[ ]*[=:][ ]*[^ ]+""")
+
+
+def _old_mask(s, cut=300):
+    """mask() до 12.2026 (cron 0.8, logerr 0.5, queues 0.14): после имени - одно слово."""
+    s, out = s[:600], ""
+    while m := _OLD_KEY.search(s.lower()):
+        seg = s[m.start():m.end()]
+        out += s[:m.start()] + seg[:re.search(r"[=:][ ]*", seg).end()] + "***"
+        s = s[m.end():]
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", out + s).strip(" ")
+    return s[:cut]
+
+
+def _old_cmask(s):
+    """cmask() cron 0.8: та же маска плюс user:pass@, mysql -p, -u user:pass, Bearer и Basic."""
+    s = _old_mask(s, None)
+    s = re.sub(r"://([^/:@ ]+):[^@/ ]+@", r"://\1:***@", s)
+    if re.search("mysql|mariadb", s):
+        s = re.sub(r" -p[^ ]+", " -p***", s)
+    s = re.sub(r" (-u|--user) ([^ :]+):[^ ]+", r" \1 \2:***", s)
+    return re.sub(r"""(Bearer|Basic) [^ "']+""", r"\1 ***", s)[:300]
+
+
+def _old_worker(s):
+    """Маска python и node демона в workers-setup до 0.14."""
+    return re.sub(r"""(?i)(pass(word|wd)?|secret|token|api[_-]?key|authorization)(["']?\s*[=:]\s*)\S+""", r"\1\3***", s)
+
+
+OLD_LINES = [
+    "curl -H 'Authorization: " f"Bearer {OPQ}' https://x.example.test",
+    'curl -H "Authorization: ' f'Bearer {OPQ}" https://x.example.test',
+    "Authorization: " f"Basic {OPQ}==",
+    f"wget --header='Authorization: token {OPQ}' https://x.example.test",
+    f'DB_PASSWORD="{S} sec0nd-part" /srv/job.sh',
+    f'password: "{S} sec0nd-part" host',
+    f'error {{"password": "{S} sec0nd-part"}}',
+]
+OLD_LEAKS = (OPQ, S, "sec0nd-part")
+
+
+def _old_texts():
+    out = []
+    for line in OLD_LINES:
+        for old in (_old_mask(line), _old_cmask(line), _old_worker(line)):
+            if old not in out:
+                out.append(old)
+    # старая маска на самом деле оставляла токен
+    assert sum(OPQ in x for x in out) == 4 and sum("sec0nd-part" in x for x in out) == 3
+    return out
+
+
+def test_panel_masks_what_old_helpers_left():
+    for old in _old_texts():
+        got = mask_secrets(old)
+        assert not any(x in got for x in OLD_LEAKS), (old, got)
+        assert mask_secrets(got) == got, got
+
+
+@NEED_SH
+@pytest.mark.parametrize("awk", _awks())
+def test_awk_mask_masks_what_old_helpers_left(tmp_path, awk):
+    """Строка logerr.state от 0.5 и текст в отчете старого helper'а через новую маску."""
+    prog = tmp_path / "m.awk"
+    prog.write_text(_block(_src("logerr-setup.sh")) + "\n{ print mask($0) }\n")
+    old = _old_texts()
+    (tmp_path / "in").write_text("\n".join(old) + "\n")
+    r = _bash(f"awk -f {prog} {tmp_path}/in", _shim(tmp_path, awk))
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    got = r.stdout.split("\n")[:-1]
+    assert len(got) == len(old) and got == [mask_secrets(x) for x in old], list(zip(old, got))
+    assert not any(x in r.stdout for x in OLD_LEAKS), r.stdout
+
+
+# ---- обрезка длинной строки: слово на краю уходит целиком ----
+
+def _straddling(limit):
+    """Строка, где приватный ключ съедает почти всю длину, а токен GitHub разрезан на limit:
+    после маски ключа хвост попадает в видимое начало."""
+    head = "ERROR config: -----BEGIN OPENSSH " "PRIVATE KEY----- "
+    tail = " -----END OPENSSH " "PRIVATE KEY----- "
+    body = "QUJD" * ((limit - 15 - len(head) - len(tail) - 20) // 4)
+    base = head + body + tail
+    pad = "a" * (limit - 15 - len(base) - 1) + " "
+    line = base + pad + GH + " end"
+    assert line.index(GH) == limit - 15
+    return line, "ERROR config: -----BEGIN OPENSSH " "PRIVATE KEY-----*** " + pad.strip()
+
+
+def test_panel_mask_drops_the_word_cut_at_its_limit():
+    line, want = _straddling(600)
+    assert mask_secrets(line) == want
+    assert mask_secrets("x" * 700) == "" and mask_secrets("a\tb") == "a b"
+
+
+@NEED_SH
+@pytest.mark.parametrize("awk", _awks())
+def test_awk_mask_drops_the_word_cut_at_2000(tmp_path, awk):
+    prog = tmp_path / "m.awk"
+    prog.write_text(_block(_src("queues-setup.sh")) + "\n{ print mask($0) }\n")
+    line, want = _straddling(2000)
+    (tmp_path / "in").write_text(line + "\n")
+    r = _bash(f"awk -f {prog} {tmp_path}/in", _shim(tmp_path, awk))
+    assert r.returncode == 0 and r.stdout.rstrip("\n") == want, r.stdout
+
+
+# ---- злая нода: прием не разбирает лишнего ----
+
+def test_clean_helper_report_caps_the_lists_and_the_time():
+    """Строк в списке не больше 500, худшая строка (одни "eyj") - за миллисекунды: прием отчета
+    синхронный, 4000 таких строк держали его секунды."""
+    worst = "eyj" * 667
+    t = time.perf_counter()
+    assert mask_secrets(worst) == ""  # одно слово длиннее предела уходит целиком
+    assert mask_secrets(worst[:600]) == worst[:600]
+    one = time.perf_counter() - t
+    rep = {"extras": {"logerr": {"sources": [{"last": "eyj" * 199} for _ in range(4000)]},
+                      "workers": {"daemons": [{"progs": [{"log": "eyj" * 199, "desc": "eyj" * 199} for _ in range(3)]}
+                                              for _ in range(2000)]},
+                      "cron": {"jobs": [{"cmd": "eyj" * 199}] * 10}}}
+    t = time.perf_counter()
+    clean_helper_report(rep)
+    took = time.perf_counter() - t
+    ex = rep["extras"]
+    # на блок: workers - 500 программ (166 демонов целиком и 2 программы 167-го)
+    assert len(ex["logerr"]["sources"]) == 500 and len(ex["cron"]["jobs"]) == 10
+    assert len(ex["workers"]["daemons"]) == 167 and sum(len(d["progs"]) for d in ex["workers"]["daemons"]) == 500
+    assert one < 0.1 and took < 2, (one, took)
 
 
 # ---- helper'ы целиком: настоящий awk каждого на синтетических данных ----

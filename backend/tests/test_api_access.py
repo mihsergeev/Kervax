@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import json
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -474,6 +475,39 @@ async def test_viewer_without_logs_gets_no_log_lines(client, auth_headers):
     lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
     assert "fakepass" in (await client.get(f"/api/servers/{sid}", headers=lv)).text
     assert "fakepass" in (await client.get(f"/api/servers/{sid}", headers=auth_headers)).text
+
+
+async def test_viewer_without_logs_gets_no_job_errors(client, auth_headers):
+    """Ошибка упавшей задачи (queues) и ошибка запуска программы (workers) - тоже текст с ноды: учетке
+    только для просмотра без галки "может читать логи" их не отдаем, как строки логов. Команда крона
+    и имена очередей видны всем."""
+    sid, ah = await _server(client, auth_headers, "node-a")
+    ts = int(time.time())
+    extras = {
+        "queues": {"v": 1, "ts": ts, "skipped": [], "brokers": [
+            {"system": "sidekiq", "where": "host", "db": 0, "ns": "", "total": 1, "queues": [{"name": "mailers", "ready": 5}],
+             "failed": {"h1": 1, "d1": 1, "span": 86400, "top": [], "err_q": "mailers", "err_job": "MailJob",
+                        "err": "MailJob: upstream timed out qerr-marker"}}]},
+        "workers": {"v": 1, "ts": ts, "skipped": [], "daemons": [
+            {"kind": "supervisor", "where": "host", "progs": [
+                {"name": "listen", "state": "FATAL", "since": ts, "up": 0, "pid": 0, "exit": 1, "r15": 0, "r60": 0,
+                 "desc": "spawn error: werr-marker"}]}]},
+        "cron": {"v": 1, "ts": ts, "journal": True, "disc24": 0, "daemons": [], "jobs": [
+            {"where": "host", "kind": "cron", "user": "root", "sched": "* * * * *", "src": "/etc/crontab",
+             "cmd": "/usr/local/bin/cron-marker.sh", "last": 0, "runs": -1, "max": 0, "done": 0, "n": 0, "run": []}]},
+    }
+    r = await client.post("/api/agent/report", json=_report(clock_unix=ts, extras=extras), headers=ah)
+    assert r.status_code == 200, r.text
+    vh = await _user(client, auth_headers, "watcher", role="viewer")
+    lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
+    for path in (f"/api/servers/{sid}", "/api/servers"):
+        body = (await client.get(path, headers=vh)).text
+        # сами поля; текст "Что сломано" (problems) несет строку "↳ ..." как алерт - отдельный вопрос
+        assert "qerr-marker" not in body and '"desc":"spawn error: werr-marker"' not in body, path
+        assert "cron-marker" in body and "mailers" in body, path
+    for h in (lv, auth_headers):
+        body = (await client.get(f"/api/servers/{sid}", headers=h)).text
+        assert "qerr-marker" in body and '"desc":"spawn error: werr-marker"' in body
 
 
 async def test_viewer_without_logs_gets_5xx_summary_without_lines(client, auth_headers):
