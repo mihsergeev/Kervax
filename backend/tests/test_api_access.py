@@ -462,7 +462,8 @@ async def test_dump_dir_rules(client, auth_headers):
 async def test_viewer_without_logs_gets_no_log_lines(client, auth_headers):
     sid, ah = await _server(client, auth_headers, "node-a")
     rep = _report(procs=[{"pid": 1, "comm": "mysqld", "cmdline": "mysqld --password=fakepass", "cpu": 1, "rss": 1}],
-                  extras={"logerr": {"v": 1, "sources": [{"where": "web", "last": "token=fakepass"}]}})
+                  extras={"logerr": {"v": 1, "sources": [{"where": "web", "last": "upstream timed out: fakepass"}]}})
+    # token=... в строке скрыла бы маска при приеме (test_helper_secret_mask) - тут проверяется только доступ
     assert (await client.post("/api/agent/report", json=rep, headers=ah)).status_code == 200
     vh = await _user(client, auth_headers, "watcher", role="viewer")
     for path in (f"/api/servers/{sid}", "/api/servers"):

@@ -178,7 +178,7 @@ from app.schemas import (
     ServicesMuteIn,
     SnoozeIn,
 )
-from app.secret_masks import mask_probe_urls
+from app.secret_masks import clean_helper_report, mask_probe_urls
 from app.security import generate_agent_token, hash_agent_token
 from app.agent_auth import require_agent_source
 
@@ -4764,6 +4764,9 @@ async def agent_report(
     backup_unit.apply(report_dict)
     # команда "освободить вручную" у пунктов разбора диска - из шаблона панели, а не строкой ноды
     disk_fix.clean_report(report_dict)
+    # команды кронов, строки логов, ошибки задач и воркеров - без секретов: helper старой версии
+    # на ноде прятал не все (app/secret_masks.py)
+    clean_helper_report(report_dict)
     # отчет, собранный до перевода на https, не возвращает старый http-адрес
     backup_target.carry(prev_rep, report_dict, now.timestamp())
     # убийства, которые еще не попали в точку графика (точка пишется раз в минуту)

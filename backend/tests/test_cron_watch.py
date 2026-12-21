@@ -161,13 +161,14 @@ def test_alert_condition():
 
 def test_helper_script():
     src = (Path(__file__).resolve().parents[2] / "agent" / "cron-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.8" in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
+    assert "KERVAX_SETUP_VERSION=0.9" in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
     # 0.2: etimes дольше аптайма (procps-ng 4.0.4) - копия только что началась; мусор из кэша выбрасывается
     assert 'UP=$(cut -d. -f1 /proc/uptime' in src and "$3 + 0 > up + 5) ? 0 : $3" in src and "34560000" in src
     # обратный слэш в команде удваивается так, что mawk его не теряет: иначе отчет не JSON
     assert '_jn = split(s, _jp, "\\\\")' in src
     # пароли в командах маскируются: password=, mysql -p, user:pass@ в адресе, curl -u, Bearer
-    assert "function cmask" in src and '" -p***"' in src and ":***@" in src and '" ***"' in src
+    # (0.9: одна маска для cron, logerr, queues, workers - test_helper_secret_mask.py)
+    assert "function mask(" in src and '" -p" MV' in src and '"@"' in src and "mbear(s)" in src
     # журнал читается по курсору, после сбоя курсора - с прошлого чтения, не за сутки снова
     assert "--after-cursor" in src and "--show-cursor" in src and 'since=$cts' in src
     # имя контейнера: docker ps один раз в файл (where_of идет в $(...), переменная бы не дожила)

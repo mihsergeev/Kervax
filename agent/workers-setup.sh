@@ -15,7 +15,7 @@
 # For each program: its state, since when, its uptime, the exit code, and how many times it was
 # restarted in the last 15 minutes and hour - counted here between runs by its start time. For
 # a program that is down or was started within 15 minutes, the last line of its log (stderr,
-# else stdout), with values after password=, token= and the like masked. Read only.
+# else stdout), with passwords, tokens and keys in it masked. Read only.
 #
 # 0.2: a backslash in a name or a line (App\Jobs\Mail, a regex in a query) made the report invalid
 # JSON on Debian and Ubuntu, whose awk is mawk: there gsub(/\\/, "\\\\") puts back one backslash,
@@ -46,6 +46,12 @@
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
 #
+# 0.14: the last log line hid only the value after password=, token= and the like, and the error
+# of a start (spawnerr) nothing: a URL with user:pass@, a Bearer token, a query token=, AWS and
+# private keys, tokens of GitHub, GitLab, Slack, OpenAI and Telegram, JWTs went to the panel and
+# to the alert in the chat. One mask hides them in the report now, whichever way the line came
+# (curl of the host, the daemon's python or node), the same block in cron-, logerr-, queues- and
+# workers-setup (and on the panel for older helpers).
 # 0.13: the room a container must have left under its memory limit before anything runs in it was a flat
 # 64 MiB: a container limited to 64-128 MiB (a socket proxy, nginx, redis) was never asked. It is a
 # quarter of the limit now, 8 MiB at least and 64 MiB at most, on every level; where the OOM killer takes
@@ -81,7 +87,7 @@
 # namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.13  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.14  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -570,15 +576,107 @@ sup_here() { # pid conf -> 0 when the host itself asks this supervisord (sup_ask
   { [ -n "$ROOTIO_PY" ] || on_host "$1"; } && { [ "$CURL_UNIX" = 1 ] || sup_ini "$1" "$2" | grep -q '^http://'; }
 }
 xq() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+# a log line and an error of a program with its secrets hidden (mask), here and in the report
+MASK_AWK='
+# >>> secret mask: the same text in cron-, logerr-, queues- and workers-setup; the panel applies
+# the same rules (app/secret_masks.py) to what older helpers sent. mask(s) is the line with the
+# value of every secret replaced by ***, the name of its key or flag kept: user:pass@ of a URL,
+# token=, key=, sig= and the like in a query, Bearer and Basic, NAME_PASSWORD= NAME_SECRET=
+# NAME_TOKEN= NAME_KEY= (an env prefix, export, a config line, JSON), a password flag with its
+# value apart, -p of the mysql clients, -a of redis-cli and its kin, -u user:pass of curl and wget,
+# sshpass -p, AWS access keys, private keys, tokens of GitHub, GitLab, Slack, OpenAI, Stripe,
+# Telegram and JWTs. Matched on a lower-case copy (the same length under LC_ALL=C), without {n}
+# and without ^ inside a group: mawk 1.3.3 has neither. At most 300 bytes come out.
+function mrep(c, n,   r) { r = ""; while (n-- > 0) r = r c; return r }
+function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
+  MV = "(" q "|[^ \"\047]+)"; MVD = "(" q "|[^ \"\047-][^ \"\047]*)"; MB = "[ /\"\047=(;|&]"
+  NT = 0; w = "[a-z0-9]"
+  TR[++NT] = "[^a-z0-9_]gh[pousr]_" mrep(w, 20) w "*"; TK[NT] = "^[^a-z0-9_]gh[pousr]_"
+  TR[++NT] = "[^a-z0-9_]github_pat_" mrep("[a-z0-9_]", 20) "[a-z0-9_]*"; TK[NT] = "^[^a-z0-9_]github_pat_"
+  TR[++NT] = "[^a-z0-9_-]glpat-" mrep("[a-z0-9_-]", 20) "[a-z0-9_-]*"; TK[NT] = "^[^a-z0-9_-]glpat-"
+  TR[++NT] = "[^a-z0-9_-]xox[abposr]-" mrep("[a-z0-9-]", 10) "[a-z0-9-]*"; TK[NT] = "^[^a-z0-9_-]xox[abposr]-"
+  TR[++NT] = "[^a-z0-9_-]sk-" mrep("[a-z0-9_-]", 20) "[a-z0-9_-]*"; TK[NT] = "^[^a-z0-9_-]sk-"
+  TR[++NT] = "[^a-z0-9_][rs]k_(live|test)_" mrep(w, 16) w "*"; TK[NT] = "^[^a-z0-9_][rs]k_(live|test)_"
+  TR[++NT] = "kvx_" mrep("[a-z0-9_-]", 16) "[a-z0-9_-]*"; TK[NT] = "^kvx_"
+  TR[++NT] = "[^0-9]" mrep("[0-9]", 6) "[0-9]*:" mrep("[a-z0-9_-]", 30) "[a-z0-9_-]*"; TK[NT] = "^[^0-9][0-9]*:"
+  TR[++NT] = "eyj[a-z0-9_-]+[.]eyj[a-z0-9_-]+[.][a-z0-9_-]+"; TK[NT] = "^eyj"
+  MAK = "(AKIA|ASIA)" mrep("[0-9A-Z]", 16)
+  MPK = "-----begin [a-z ]*private key-----[^*-]+(-----end [a-z ]*private key-----)?"
+  w = "(token|key|secret|password|passwd|pass|pwd|auth|signature|sig|credential|credentials)"
+  MQ = "[?&][a-z0-9_.%-]*" w "=[^&# \"\047]+"; MQK = "^[?&][a-z0-9_.%-]*" w "="
+  w = "(pass|passwd|password|pwd|secret|token|apikey|api-key|access-key|secret-key|private-key|auth|credential|credentials)"
+  MF = " --[a-z0-9-]*" w " +" MVD; MFK = "^ --[a-z0-9-]*" w " +"; MFX = "^ --no-| +[\"\047]?/|key +[\"\047]?[~.]"
+  # key = value: the word ends the key or is followed by its parts (DB_PASSWORD, password_hash,
+  # "secret_key"); key alone or NAME_KEY and auth only with =
+  MKE = "[\\\\]?[\"\047]?[a-z0-9_.-]+[\\\\]?[\"\047]?[ ]*$"
+  MKWD = "(pass|passwd|password|pwd|secret|token|apikey|api[_-]key|key|credential|credentials|authorization|auth|dsn)([_.-][a-z0-9_.-]*)?$"
+  MKP = "^[ ]*((bearer|basic|token|digest) +)?"
+  MKV = "^([\\\\]?\"[^\"]*\"?|[\\\\]?\047[^\047]*\047?|[^ \"\047,;&]+)"
+  MKW = "(pass|passwd|password|pwd|secret|token|apikey|api[_-]key|access[_-]key|private[_-]key|credential|credentials|authorization|dsn)([_.-][a-z0-9_.-]*)?$"
+  MKX = "^(file|path|dir|type|name|count|len|length|min|max|ttl|timeout|expires|expiry|expiration|url|uri|endpoint|header|stdin|env|mode|policy|limit|size|hint|prompt|reset|required|enabled|changed|version|format|id|ids|field|column|pattern|rotation|age)$"
+  MQT = "^[\\\\]?[\"\047]"; MQS = "[\\\\\"\047)}]"; MKN = "^(yes|no|on|off|true|false|null|none|nil)$" }
+# every match of r in s (in the lower-case copy when lc): its start that k matches stays, the
+# rest becomes *** followed by t; a match that x matches stays as it is
+function msub(s, r, k, t, lc, x,   o, st, ln, m, l) { o = ""
+  while (match(lc ? tolower(s) : s, r)) { st = RSTART; ln = RLENGTH; m = substr(s, st, ln); l = lc ? tolower(m) : m
+    o = o substr(s, 1, st - 1); s = substr(s, st + ln)
+    if (x != "" && l ~ x) { o = o m; continue }
+    o = o (match(l, k) ? substr(m, 1, RLENGTH) : "") "***" t }
+  return o s }
+# msub inside each command of program p (up to ; | &), case as written
+function mseg(s, p, r, k, x,   o, st, ln) { o = ""
+  while (match(tolower(s), p)) { st = RSTART; ln = RLENGTH
+    o = o substr(s, 1, st - 1) msub(substr(s, st, ln), r, k, "", 0, x); s = substr(s, st + ln) }
+  return o s }
+# Bearer and Basic: a token of eight characters or more with a digit, + / = or two capitals, not
+# followed by a letter or a digit ("Bearer expires_in=3600" is a key); "basic authentication" stays
+function mbear(s,   o, st, ln, m, v, c, h) { o = ""
+  while (match(tolower(s), "(bearer|basic) +[a-z0-9._~+/-]+=*")) { st = RSTART; ln = RLENGTH; m = substr(s, st, ln)
+    o = o substr(s, 1, st - 1); s = substr(s, st + ln)
+    match(m, / +/); h = RSTART + RLENGTH - 1; v = substr(m, h + 1); c = v
+    o = o ((length(v) >= 8 && substr(s, 1, 1) !~ /[A-Za-z0-9]/ && (v ~ /[0-9+\/=]/ || gsub(/[A-Z]/, "", c) >= 2)) ? substr(m, 1, h) "***" : m) }
+  return o s }
+# key = value: a separator, the word right before it (a quote and spaces between allowed, the last
+# 70 characters looked at) and the value after it. One regex over the whole line took mawk seconds
+# on a long word: it backtracks
+function mkv(s,   o, p, sp, b, n, k, g, r, lr, h, v, q) { o = ""
+  while (match(s, /=>|[=:]/)) { p = RSTART; sp = substr(s, p, RLENGTH)
+    b = substr(s, 1, p - 1); n = length(b); b = substr(b, n > 70 ? n - 69 : 1)
+    o = o substr(s, 1, p - 1) sp; r = substr(s, p + length(sp)); s = r
+    if (!match(tolower(b), MKE)) continue
+    k = tolower(substr(b, RSTART)); gsub(/[^a-z0-9_.-]/, "", k); sub(/^-+/, "", k); n = split(k, g, /[_.-]/)
+    if (k !~ MKWD || g[n] ~ MKX || k == "pwd" || (k == "pass" && sp == ":") ||
+        (k !~ MKW && (sp == ":" || (k != "key" && k !~ /[_.-]key$/ && k !~ /auth$/)))) continue
+    lr = tolower(r); match(lr, MKP); h = RLENGTH
+    if (!match(substr(lr, h + 1), MKV)) { match(lr, /^ */); h = RLENGTH; if (!match(substr(lr, h + 1), MKV)) continue }
+    v = substr(r, h + 1, RLENGTH)
+    # "using password: NO" of MySQL says no password was given; *** is masked already
+    q = tolower(v); gsub(MQS, "", q); if (q ~ MKN || substr(q, 1, 3) == "***") continue
+    q = match(v, MQT) ? substr(v, 1, RLENGTH) : ""
+    o = o substr(r, 1, h) q "***" ((q != "" && length(v) > length(q) && substr(v, length(v) - length(q) + 1) == q) ? q : "")
+    s = substr(r, h + length(v) + 1) }
+  return o s }
+function mask(s,   i) { if (!MI) minit()
+  s = substr(s, 1, 2000); gsub(/[[:cntrl:]]/, " ", s); s = " " s
+  s = msub(s, MPK, "^-----begin [a-z ]*private key-----", "", 1, "")
+  s = msub(s, "://[^/ :@\"\047]*:[^/ \"\047]+@", "^://[^/ :@\"\047]*:", "@", 1, "")
+  s = msub(s, MQ, MQK, "", 1, "")
+  s = mbear(s)
+  for (i = 1; i <= NT; i++) s = msub(s, TR[i], TK[i], "", 1, "")
+  s = msub(s, MAK, "^(AKIA|ASIA)", "", 0, "")
+  s = mseg(s, MB "(mysql[a-z_-]*|mariadb[a-z_-]*|mydumper|myloader) [^;|&]*", " -p" MV, "^ -p", "^ -port")
+  s = mseg(s, MB "(redis|valkey|keydb)-cli [^;|&]*", " -a +" MVD, "^ -a +", "")
+  s = mseg(s, MB "(curl|wget) [^;|&]*", " (-u|-U|--user|--proxy-user)( +|=)?[\"\047]?[^ :\"\047]*:[^ \"\047]+", "^ (-u|-U|--user|--proxy-user)( +|=)?[\"\047]?[^ :\"\047]*:", "")
+  s = msub(s, MB "sshpass +-p *" MV, "^" MB "sshpass +-p *", "", 0, "")
+  s = msub(s, MF, MFK, "", 1, MFX)
+  s = mkv(s)
+  gsub(/^ +| +$/, "", s); return substr(s, 1, 300) }
+# <<< secret mask
+'
 # XML-RPC replies, read tag by tag; values unescaped, a log line with secrets hidden
-SUP_AWK='
+SUP_AWK=$MASK_AWK'
 function un(s) { gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); gsub(/&quot;/, "\"", s); gsub(/&apos;/, "\047", s); gsub(/&amp;/, "\\&", s); return s }
 function cl(s) { gsub(/[\t\r\n]+/, " ", s); return s }
-function mask(s,   out, st, ln, m) { s = substr(s, 1, 600); out = ""
-  while (match(tolower(s), /(pass(word|wd)?|secret|token|api[_-]?key|authorization)["\047]?[ ]*[=:][ ]*[^ ]+/)) {
-    st = RSTART; ln = RLENGTH; m = substr(s, st, ln); match(m, /[=:][ ]*/)
-    out = out substr(s, 1, st - 1) substr(m, 1, RSTART + RLENGTH - 1) "***"; s = substr(s, st + ln) }
-  s = out s; gsub(/[[:cntrl:]]/, " ", s); return substr(s, 1, 300) }
 BEGIN { RS = "<" }
 { i = index($0, ">"); t = substr($0, 1, i - 1); x = substr($0, i + 1) }
 t == "fault" { fault = 1 }
@@ -713,7 +811,7 @@ for p in info:
                 continue
             ls = [x.strip() for x in ANSI.sub("", data).splitlines() if x.strip()]
             if ls:
-                line = SECRET.sub(r"\1\3***", ls[-1])[:300]
+                line = SECRET.sub(r"\1\3***", ls[-1])[:2000]
                 break
     print("\t".join(clean(x) for x in ("P", full, st, p["start"], p["now"], p["pid"], p["exitstatus"],
                                         (p.get("spawnerr") or "")[:200], line)))
@@ -757,7 +855,7 @@ const tail = (f) => {
     const st = fs.statSync(f), n = Math.min(st.size, 4000), b = Buffer.alloc(n), fd = fs.openSync(f, "r");
     fs.readSync(fd, b, 0, n, st.size - n); fs.closeSync(fd);
     const ls = b.toString().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split("\n").map((x) => x.trim()).filter(Boolean);
-    return ls.length ? ls[ls.length - 1].replace(SECRET, "$1$3***").slice(0, 300) : "";
+    return ls.length ? ls[ls.length - 1].replace(SECRET, "$1$3***").slice(0, 2000) : "";
   } catch (e) { return "" }
 };
 const down = () => { console.log("E\tdown"); process.exit(0) };
@@ -901,7 +999,7 @@ awk -F'\t' -v OFS='\t' -v now="$NOW" -v cf="$CACHE" -v nc="$TMPD/cache" '
 mv -f "$TMPD/cache" "$CACHE" 2>/dev/null || : > "$CACHE"
 
 # -- the report: a daemon per id, its programs in the order it gave them --
-json=$(awk -F'\t' '
+json=$(awk -F'\t' "$MASK_AWK"'
   function e(s,   _jp, _jn, _ji) { gsub(/[[:cntrl:]]/, "", s); _jn = split(s, _jp, "\\"); s = _jp[1]; for (_ji = 2; _ji <= _jn; _ji++) s = s "\\\\" _jp[_ji]; gsub(/"/, "\\\"", s); return s }
   function n(v) { return (v ~ /^-?[0-9]+$/) ? v + 0 : "null" }
   function flush() { if (g == "") return
@@ -909,7 +1007,7 @@ json=$(awk -F'\t' '
   { if ($1 != g) { flush(); g = $1; gw = $2; gk = $3; ps = ""; np = 0 }
     up = ($5 == "RUNNING" || $5 == "online") && $6 > 0 ? $7 - $6 : 0
     ps = ps (np++ ? "," : "") sprintf("{\"name\":\"%s\",\"state\":\"%s\",\"since\":%d,\"up\":%d,\"pid\":%s,\"exit\":%s,\"r15\":%d,\"r60\":%d,\"p60\":%d%s%s}",
-      e($4), e($5), $12, up, n($8), n($9), $13, $14, $15, $10 != "" ? ",\"desc\":\"" e($10) "\"" : "", $11 != "" ? ",\"log\":\"" e($11) "\"" : "") }
+      e($4), e($5), $12, up, n($8), n($9), $13, $14, $15, $10 != "" ? ",\"desc\":\"" e(mask($10)) "\"" : "", $11 != "" ? ",\"log\":\"" e(mask($11)) "\"" : "") }
   END { flush(); printf "%s", b }' "$TMPD/rows2")
 skip=$(sort -u "$TMPD/skip" | head -50 | awk -F'\t' '
   function e(s,   _jp, _jn, _ji) { gsub(/[[:cntrl:]]/, "", s); _jn = split(s, _jp, "\\"); s = _jp[1]; for (_ji = 2; _ji <= _jn; _ji++) s = s "\\\\" _jp[_ji]; gsub(/"/, "\\\"", s); return s }
