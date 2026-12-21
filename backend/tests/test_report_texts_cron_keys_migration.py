@@ -32,9 +32,12 @@ OLD = {f"echo {S} | sudo -S apt-get -y upgrade": "echo *** | sudo -S apt-get -y 
        f"/srv/app.sh auth: {O}": "/srv/app.sh auth: ***"}
 # Digest, у которого старая маска съела слово Digest: с задачей не сходится, но response= прячется
 DIG_HASH = "a1b2c3d4" "e5f6"
+HUNTER = "Hunter" "2xA"
 OLD.update({
     # пароль с пробелом: 1.8.217 сняла кавычки (same_mask)
     "echo Quoted5ecret pw | sudo -S id": "echo *** | sudo -S id",
+    # here-string с пробелом: 1.8.217 сняла кавычки, вторая половина пароля - отдельное слово
+    f"sudo -u app -S id <<< {HUNTER} b": "sudo -u app -S id <<< ***",
     # Digest, у которого старая маска съела слово Digest: через ":" (0.9) и через "=" (0.8)
     f"curl -H Authorization: *** ***u, response={DIG_HASH} https://x.example.test/":
         'curl -H \'Authorization: Digest username="u", response="***"\' https://x.example.test/',
@@ -44,6 +47,8 @@ OLD.update({
 DIG_OLD = f"curl -H Authorization: *** ***u, response={DIG_HASH} https://gone.example.test/"
 DIG_KEY = "curl -H Authorization=*** response=*** https://gone.example.test/"
 GONE_OLD, GONE_KEY = f"echo {S} | sudo -S /usr/local/bin/gone.sh", "echo *** | sudo -S /usr/local/bin/gone.sh"
+HGONE_OLD, HGONE_KEY = (f"sudo -S /usr/local/bin/gone.sh <<< {HUNTER} b | tee /tmp/x",
+                        "sudo -S /usr/local/bin/gone.sh <<< *** | tee /tmp/x")
 
 
 @functools.cache
@@ -98,9 +103,9 @@ def _check(conn) -> None:
          "known_issues": None},
         # ключи эпохи 0158 с секретами, которые маска узнала позже
         {"id": 3, "last_report": {"extras": {"cron": {"v": 1, "ts": 1, "jobs": [_job(c) for c in OLD.values()]}}},
-         "alert_mutes": ["cron:" + H + k for k in [*OLD, DIG_OLD, GONE_OLD]],
+         "alert_mutes": ["cron:" + H + k for k in [*OLD, DIG_OLD, GONE_OLD, HGONE_OLD]],
          "alert_snoozes": {"cron:" + H + k: "2026-12-30T00:00:00+00:00" for k in OLD},
-         "alert_state": {"cron_stuck_sig": [H + k for k in [*OLD, GONE_OLD]],
+         "alert_state": {"cron_stuck_sig": [H + k for k in [*OLD, GONE_OLD, HGONE_OLD]],
                          "mute_live": {"cron:" + H + k: {"on": 1, "t": "x"} for k in [*OLD, DIG_OLD]}},
          "known_issues": {"cron_stuck": {"level": 2, "sig": [H + k for k in OLD], "text": "t"}}},
     ])
@@ -109,7 +114,7 @@ def _check(conn) -> None:
             "t": "snooze_keys", "keys": ["cron:" + K_SAME], "prev": {"1": {"cron:" + K_SAME: None}}}}},
         {"id": 2, "ref": "srv:2", "undo": {"keys": ["cron:" + K_SAME], "mute": {"t": "mute_keys", "added": {"2": ["cron:" + K_SAME]}}}},
         {"id": 3, "ref": "chk:1", "undo": None},
-        {"id": 4, "ref": "srv:3", "undo": {"keys": ["cron:" + H + k for k in [*OLD, GONE_OLD]], "mute": {
+        {"id": 4, "ref": "srv:3", "undo": {"keys": ["cron:" + H + k for k in [*OLD, GONE_OLD, HGONE_OLD]], "mute": {
             "t": "mute_keys", "keys": ["cron:" + H + k for k in OLD], "added": {"3": ["cron:" + H + k for k in OLD]}}}},
     ])
     _run(conn, "upgrade")
@@ -130,13 +135,13 @@ def _check(conn) -> None:
     assert rows[2].alert_mutes == ["cron:" + K_SAME] and rows[2].last_report is None
     new = [H + c for c in OLD.values()]
     r3 = rows[3]
-    assert r3.alert_mutes == ["cron:" + k for k in [*new, H + DIG_KEY, H + GONE_KEY]]
+    assert r3.alert_mutes == ["cron:" + k for k in [*new, H + DIG_KEY, H + GONE_KEY, H + HGONE_KEY]]
     assert r3.alert_snoozes == {"cron:" + k: "2026-12-30T00:00:00+00:00" for k in new}
-    assert r3.alert_state == {"cron_stuck_sig": [*new, H + GONE_KEY],
+    assert r3.alert_state == {"cron_stuck_sig": [*new, H + GONE_KEY, H + HGONE_KEY],
                               "mute_live": {"cron:" + k: {"on": 1, "t": "x"} for k in [*new, H + DIG_KEY]}}
     assert r3.known_issues == {"cron_stuck": {"level": 2, "sig": new, "text": "t"}}
     tg = {x.id: x.undo for x in conn.execute(sa.select(TG)).all()}
-    assert tg[4] == {"keys": ["cron:" + k for k in [*new, H + GONE_KEY]], "mute": {
+    assert tg[4] == {"keys": ["cron:" + k for k in [*new, H + GONE_KEY, H + HGONE_KEY]], "mute": {
         "t": "mute_keys", "keys": ["cron:" + k for k in new], "added": {"3": ["cron:" + k for k in new]}}}
     assert tg[1] == {"keys": ["cron:" + K, "cron:" + TWIN], "mute": {"t": "snooze_keys", "keys": ["cron:" + K],
                                                                     "prev": {"1": {"cron:" + K: None}}}}
@@ -144,6 +149,7 @@ def _check(conn) -> None:
     assert tg[3] is None
     dump = json.dumps([[tuple(x) for x in rows.values()], tg], ensure_ascii=False, default=str)
     assert S not in dump and O not in dump and DIG_HASH not in dump and "Quoted5ecret" not in dump
+    assert HUNTER not in dump and "2xA b" not in dump
     # повтор ничего не меняет, downgrade - тоже
     _run(conn, "upgrade")
     _run(conn, "downgrade")

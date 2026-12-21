@@ -298,9 +298,10 @@ def test_key_of_1_8_217_with_a_secret_holds_the_job_of_the_new_helper():
              f"printf %s\\n {s3} | sudo -S id": "printf *** | sudo -S id",
              f"/srv/app.sh auth: {tok}": "/srv/app.sh auth: ***",
              "echo Quoted5ecret pw | sudo -S id": "echo *** | sudo -S id",
+             "sudo -u app -S id <<< Hunter" "2xA b": "sudo -u app -S id <<< ***",
              "app --auth-header authorization=*** username=u,response=a1b2c3d4" "e5f6 --url https://y.example.test/":
                  "app --auth-header authorization=Digest username=u,response=*** --url https://y.example.test/"}
     live = ["на хосте|" + c for c in pairs.values()]
     got = cw.resolve(["на хосте|" + k for k in pairs], live)
     assert got == {"на хосте|" + k: "на хосте|" + c for k, c in pairs.items()}
-    assert all(x not in cw.same_key(k) for k in got for x in (s3, tok, "Quoted5ecret", "a1b2c3d4" "e5f6"))
+    assert all(x not in cw.same_key(k) for k in got for x in (s3, tok, "Quoted5ecret", "a1b2c3d4" "e5f6", "2xA b"))

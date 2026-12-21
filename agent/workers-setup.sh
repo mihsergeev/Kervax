@@ -709,24 +709,29 @@ function mvault(s,   o, m, sp, i) { o = ""
     o = o substr(m, 1, i) "***" (sp ? " " : "") }
   return o s }
 # echo <...> | sudo -S and printf <...> | sudo -S: all echo or printf prints (after the flags of
-# echo); sudo -S ... <<< <password>: the here-string, mhere (the rest of the line is looked at again)
-function msudo(s,   o, m, h, p, v, f, w) { o = ""; f = "sudo +(-[A-Za-z]+ +([a-z_][a-z0-9_-]* +)?)*(-[A-Za-z]*[S][A-Za-z]*|--stdin)"
-  while (match(s, "(^|" MB ")(echo +(-[neE]+ +)*|printf +)[^|;&]*[^|;& ] *[|] *" f "( |$)")) {
+# echo), a | inside quotes too (a line without sudo -S is let be, one without quotes is looked at
+# by the same regex without quotes: faster in mawk); sudo -S ... <<< <password>: the here-string,
+# mhere (the rest of the line is looked at again)
+function msudo(s,   o, m, h, v, f, q) { o = ""; f = "sudo +(-[A-Za-z]+ +([a-z_][a-z0-9_-]* +)?)*(-[A-Za-z]*[S][A-Za-z]*|--stdin)"
+  q = "(\"[^\"]*\"|\047[^\047]*\047|[^|;&\"\047])*(\"[^\"]*\"|\047[^\047]*\047|[^|;&\"\047 ])"
+  if (s !~ f) return mhere(s); if (s !~ /["\047]/) q = "[^|;&]*[^|;& ]"
+  while (match(s, "(^|" MB ")(echo +(-[neE]+ +)*|printf +)" q " *[|] *" f "( |$)")) {
     m = substr(s, RSTART, RLENGTH); o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
     match(m, "(echo +(-[neE]+ +)*|printf +)"); h = RSTART + RLENGTH - 1
-    p = h + index(substr(m, h + 1), "|"); v = substr(m, h + 1, p - h - 1)
-    if (v ~ /^ *$/) { w = substr(m, 1, h); sub(/-[neE]+ +$/, "", w); h = length(w); v = substr(m, h + 1, p - h - 1) }
-    match(v, / *$/); o = o substr(m, 1, h) "***" substr(v, RSTART); s = substr(m, p) s }
+    if (!match(substr(m, h + 1), "^" q)) { v = substr(m, 1, h); sub(/-[neE]+ +$/, "", v); h = length(v); match(substr(m, h + 1), "^" q) }
+    o = o substr(m, 1, h) "***"; s = substr(m, h + RLENGTH + 1) s }
   return mhere(o s) }
 # the here-string after <<< in a command of sudo with -S or --stdin (in the same command: after the
-# last | ; &); looked at piece by piece: a regex over the whole of it is slow in mawk
-function mhere(s,   o, p, b, a, g, h, sp, v) { o = ""
+# last | ; &), all of it up to ; | & or the end (a | inside quotes too); looked at piece by piece: a
+# regex over the whole of it is slow in mawk
+function mhere(s,   o, p, b, a, g, h, sp, v, w) { o = ""
   while ((p = index(s, "<<<")) > 0) {
     b = substr(s, 1, p - 1); a = substr(s, p + 3); g = " " b; h = 0
     if (match(g, /[|;&][^|;&]*$/)) g = " " substr(g, RSTART + 1)
     if (match(g, MB "sudo ")) h = match(substr(g, RSTART + RLENGTH - 1) " ", / (-[A-Za-z]*[S][A-Za-z]*|--stdin) /)
-    sp = match(a, /^ +/) ? RLENGTH : 0; v = substr(a, sp + 1)
-    if (h && match(v, "^((\"[^\"]*\"|\047[^\047]*\047|[^ \"\047|;&])+(\"[^\"]*|\047[^\047]*)?|\"[^\"]*|\047[^\047]*)")) { o = o b "<<<" substr(a, 1, sp) "***"; s = substr(v, RLENGTH + 1) }
+    sp = match(a, /^ +/) ? RLENGTH : 0; v = substr(a, sp + 1); w = ""
+    if (h && match(v, "^(\"[^\"]*\"|\047[^\047]*\047|[^|;&\"\047])*(\"[^\"]*|\047[^\047]*)?")) { w = substr(v, 1, RLENGTH); sub(/ +$/, "", w) }
+    if (w != "") { o = o b "<<<" substr(a, 1, sp) "***"; s = substr(v, length(w) + 1) }
     else { o = o b "<<<"; s = a } }
   return o s }
 # response= of an Authorization: Digest header: the hash that checks a password; a response=

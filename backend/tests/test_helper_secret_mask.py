@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from app.secret_masks import clean_helper_report, mask_secrets, same_mask
+from app.secret_masks import clean_helper_report, cron_key_form, mask_secrets, same_mask
 
 AGENT = Path(__file__).resolve().parents[2] / "agent"
 HELPERS = ("cron-setup.sh", "logerr-setup.sh", "queues-setup.sh", "workers-setup.sh")
@@ -170,6 +170,14 @@ MASKED = [
     (f"sudo -k -S -u app ls /srv <<<{S} && echo ok", "sudo -k -S -u app ls /srv <<<*** && echo ok"),
     (f'sudo --stdin true <<< "{S} two"; date', "sudo --stdin true <<< ***; date"),
     (f"cd /srv && sudo -S -u app ./run.sh <<<'{S}'x | tee /tmp/log", "cd /srv && sudo -S -u app ./run.sh <<<*** | tee /tmp/log"),
+    # | ; & в кавычках не обрывают пароль, here-string - вся до ; | & или конца строки
+    (f'echo "{S}|b" | sudo -S id', "echo *** | sudo -S id"),
+    (f"printf '%s' '{S};b' | sudo -S id; date", "printf *** | sudo -S id; date"),
+    (f"echo '{S}&b' x |sudo -k -S true && date", "echo *** |sudo -k -S true && date"),
+    (f"sudo -u app -S id <<< {S} b", "sudo -u app -S id <<< ***"),
+    (f'sudo -S id <<< "{S}|b" | tee /tmp/log', "sudo -S id <<< *** | tee /tmp/log"),
+    (f"sudo -S id <<< {S} two ; date", "sudo -S id <<< *** ; date"),
+    (f"sudo -S id <<< '{S} b", "sudo -S id <<< ***"),
     ('curl -s -H \'Authorization: Digest username="bob", realm="api", nonce="n1", uri="/x", '
      'response="a1b2c3d4e5f6a7b8"\' https://api.example.test/x',
      'curl -s -H \'Authorization: Digest username="bob", realm="api", nonce="n1", uri="/x", '
@@ -253,6 +261,9 @@ KEPT = [
     "sudo tee /etc/app.conf <<< 'debug=1'",
     "cat <<< hello | sudo -S true",
     "sudo -S true; cat <<< hello",
+    'echo "a|b" | sudo tee /etc/motd',
+    'echo "x | sudo -S id"',
+    "sudo tee /etc/app.conf <<< 'a b' | cat",
     "echo 3 | sudo sysctl -w vm.drop_caches=3",
     'level=info msg="request done" response="ok" status=200',
     "upstream response=502 in 0.3s",
@@ -452,7 +463,9 @@ def test_panel_masks_what_old_helpers_left():
 
 def test_old_and_new_mask_give_one_cron_key():
     """Ключ задачи (app/cron_watch.py): команда 0.8 (старая маска, потом панель) и 0.9 (новая
-    маска) в одном виде совпадают; same_mask поверх маски ничего не меняет при повторе."""
+    маска) в одном виде совпадают; same_mask поверх маски ничего не меняет при повторе. Вид ключа
+    любого вектора (cron_key_form) при повторе и под маской тот же: here-string - до ; | &, а
+    same_mask убирает ; после ***, так что одного same_mask поверх маски для этого мало."""
     raws = [x for x in OLD_LINES if "error {" not in x] + [
         'curl -fsS -H "Authorization: ' f'Bearer {OPQ}" https://hc.example.test/x',
         f"mysqldump --user=root --password='{S}' app", f"wget -q 'https://x.example.test/a?token={S}&x=1' -O-",
@@ -463,8 +476,8 @@ def test_old_and_new_mask_give_one_cron_key():
         assert same_mask(mask_secrets(old)) == old and same_mask(old) == old
         assert not any(x in old for x in OLD_LEAKS), old
     for x in [a for a, _ in MASKED] + KEPT:
-        k = same_mask(mask_secrets(x))
-        assert same_mask(mask_secrets(k)) == k, (x, k)
+        k = cron_key_form(x)
+        assert cron_key_form(k) == k and cron_key_form(mask_secrets(k)) == k, (x, k)
 
 
 @NEED_SH

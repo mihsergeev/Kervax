@@ -130,16 +130,17 @@ _CUT_SIGN = re.compile(r"[^A-Za-z0-9][A-Za-z0-9]*$")
 # vault login <token>: первое слово после флагов, если это не key=value
 _VAULT = re.compile("(" + _MB + r"""vault +login(?: +-[^ ]+)* +)[^- ="'][^ ="']*(?= |$)""")
 # echo <...> | sudo -S и printf <...> | sudo -S: все, что печатает echo (после его флагов) или
-# printf; sudo -S ... <<< <пароль>: here-string
+# printf, | в кавычках тоже; sudo -S ... <<< <пароль>: here-string
 _SUDO_FLAGS = r"sudo +(?:-[A-Za-z]+ +(?:[a-z_][a-z0-9_-]* +)?)*(?:-[A-Za-z]*S[A-Za-z]*|--stdin)"
-_SUDO_S = re.compile("(" + _MB + r"(?:echo +(?:-[neE]+ +)*|printf +))[^|;&]*[^|;& ]"
+_SUDO_S = re.compile("(" + _MB + r"(?:echo +(?:-[neE]+ +)*|printf +))"
+                     r"""(?:"[^"]*"|'[^']*'|[^|;&"'])*(?:"[^"]*"|'[^']*'|[^|;&"' ])"""
                      r"(?= *[|] *" + _SUDO_FLAGS + "(?: |$))")
 # here-string: после <<< в команде sudo с -S или --stdin (в той же команде - после последнего | ; &)
 _HERE_SEP = re.compile(r"[|;&][^|;&]*$")
 _HERE_SUDO = re.compile(_MB + "sudo ")
 _HERE_FLAG = re.compile(r" (?:-[A-Za-z]*S[A-Za-z]*|--stdin) ")
-# слово shell: кавычки и знаки подряд, незакрытая кавычка - до конца строки
-_HERE_VAL = re.compile(r"""(?:"[^"]*"|'[^']*'|[^ "'|;&])+(?:"[^"]*|'[^']*)?|"[^"]*|'[^']*""")
+# все до ; | & вне кавычек или до конца строки, незакрытая кавычка - до конца строки
+_HERE_VAL = re.compile(r"""(?:"[^"]*"|'[^']*'|[^|;&"'])*(?:"[^"]*|'[^']*)?""")
 # response= заголовка Authorization: Digest: хеш, которым проверяют пароль; response= в другом
 # месте лога - не он
 _DIGEST = re.compile(r"""authorization["']? *[:=] *["']?digest """, re.I)
@@ -288,9 +289,10 @@ def _here(s: str) -> str:
             g = " " + g[m.start() + 1:]
         h = bool((m := _HERE_SUDO.search(g)) and _HERE_FLAG.search(g[m.end() - 1:] + " "))
         sp = len(a) - len(a.lstrip(" "))
-        if h and (m := _HERE_VAL.match(a, sp)):
+        w = _HERE_VAL.match(a, sp).group().rstrip(" ") if h else ""
+        if w:
             out.append(b + "<<<" + a[:sp] + "***")
-            s = a[m.end():]
+            s = a[sp + len(w):]
         else:
             out.append(b + "<<<")
             s = a
