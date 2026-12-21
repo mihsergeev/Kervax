@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.218] - 2026-12-22
+
+- Cron jobs: each job now has its own mute key (the exact masked command); jobs that only looked alike after masking no longer share a mute, snooze or known issue, and the cron list no longer shows duplicate rows. Mutes saved in the old form still apply when exactly one job on the node matches them.
+- cron-setup 0.10: commands that the secret mask turns into the same text are reported as separate jobs ("#2").
+- Security: the secret mask (cron-setup 0.10, logerr-setup 0.7, queues-setup 0.16, workers-setup 0.15 and the panel) also hides `vault login <token>`, everything echo or printf pipes into `sudo -S`, the here-string of `sudo -S ... <<<`, the Digest `response=` in an Authorization header, and token-like `auth:` values.
+- Security: failed Kubernetes Job alerts: the pod log and the error line now pass the secret mask before they reach chats and the alert history.
+- Security: PHP-FPM slow/timeout/crash lines, unit journal lines and the pod log of failed Jobs are hidden from viewers without the "can read logs" permission (sections, alert history and its search), and personal Telegram alerts to such users no longer include node log lines.
+- Migration 0159: stored server reports are re-cleaned with the current secret mask (including backup repository credentials), and saved cron mute keys are converted to the new exact form; keys saved by 1.8.217 lose secrets the older mask had left in them.
+- Helper text size limits now apply per block, so one large block no longer empties the texts of the others.
+- Known limitation: jobs whose commands mask to the same text are told apart by position (" #2"); when one of them is removed, its mute can move to the remaining one, and an ambiguous key saved before 0159 attaches to the job that is left.
+
 ## [1.8.217] - 2026-12-21
 
 - Security: cron-setup 0.9, logerr-setup 0.6, queues-setup 0.15 and workers-setup 0.14 mask secrets on the node before cron commands, log error lines, failed job errors, worker logs and worker start errors reach the panel: URL credentials, secret query parameters, Bearer and Basic tokens and the whole Authorization header value, password, secret, token and key variables and config values, password flags and client options (mysql/mariadb -p, mongo and docker login -p, redis-cli -a, curl and wget -u, curl -b, Cookie headers, sshpass -p, zip -P, 7z -p, openssl pass: and -k, smbclient -U, lftp -u, ldapsearch -w, htpasswd -b), Slack and Discord webhooks, AWS access keys, private keys, GitHub, GitLab, Slack, OpenAI, Stripe and Telegram tokens and JWTs. Before, most of them were visible to every viewer of the server and in alert messages. The four helpers share one mask.
