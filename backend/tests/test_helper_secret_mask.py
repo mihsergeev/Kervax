@@ -30,7 +30,7 @@ NEED_SH = pytest.mark.skipif(sys.platform != "linux" or not BASH or "system32" i
 S = "s3cr3t-example"
 JWT = ".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "c2lnbmF0dXJlLWV4YW1wbGU"))
 GH = "ghp" "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-TG = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw2"
+TG = "123456789:" "AA" "HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw2"
 # токен без известного формата: его прячет только правило по месту (ключ, флаг, схема)
 OPQ = "Opq7xT2v" "R9kLm4Wn"
 # секреты, которых не должно остаться нигде (без коротких: "pass word" и "abc123def" - части строк)

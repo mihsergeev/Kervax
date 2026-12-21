@@ -46,7 +46,7 @@ async def _viewer(client, auth_headers):
 
 def test_mask_hides_secrets_in_text_and_bodies():
     s = pe.mask_text('REPOPASS_B64=c2VjcmV0 password=hunter2 "token": "abc" https://bk:pw123@h:64101/x '
-                     "Authorization: Bearer eyJhbGciOi.abc.def bot 123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                     "Authorization: Bearer eyJhbGciOi.abc.def bot 123456789:" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
     for secret in ("c2VjcmV0", "hunter2", '"abc"', "pw123", "eyJhbGciOi", "AAAAAAAAAAAAAAAAAAAA"):
         assert secret not in s, s
     assert "https://bk:***@h:64101/x" in s
