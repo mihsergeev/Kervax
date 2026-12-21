@@ -25,16 +25,19 @@ CPU копии со всеми ее детьми в секундах, проце
 После ушедшего алерта наслоение держится, пока вторая копия старше OVERLAP_S / 2.
 
 Заглушить задачу можно насовсем (alert_mutes "cron:<ключ>") или на время (alert_snoozes с тем же
-ключом); ключ - "<где>|<команда>", например "на хосте|/lib65/scripts/sync.sh". Команда в ключе - в
-одном виде маски (secret_masks.same_mask): та же задача от cron-setup 0.8 (старая маска, потом
-маска панели, так ключи переписала миграция 0158) и от 0.9 дает тот же ключ, и заглушка, известная
-проблема и "уже сообщали" не отваливаются при обновлении helper'а. Сохраненные ключи сравниваются
-в том же виде.
+ключом); ключ - "<где>|<команда>", например "на хосте|/lib65/scripts/sync.sh". Команда в ключе - как
+в отчете, после маски секретов (app/secret_masks.py): у разных задач узла и ключи разные (helper
+склеивает одинаковые после маски строки, а совпавшие все же ключи различает " #2"). Сохраненный
+ключ (заглушка, снуз, "уже сообщали", известная проблема) держит задачу с тем же ключом, а если
+такой нет - ту, что дает тот же вид маски (secret_masks.same_mask), и только если она одна (resolve):
+так ключи переписала миграция 0158, и так же расходится маска разных версий helper'а. Несколько
+задач в том же виде - сохраненный ключ не держит ни одну и остается как есть.
 """
 from __future__ import annotations
 
 import posixpath
 import re
+from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from app import tg_fmt
@@ -77,13 +80,20 @@ def _sane_age(r: dict, limit: float) -> dict:
 def jobs(rep: dict) -> list[dict]:
     """Задачи: как в отчете плюс "source" (где, словами) и "key" (для мьюта)"""
     out = []
+    seen: dict[str, int] = {}
     up = float((rep or {}).get("uptime_seconds") or 0)
     limit = up + 900 if up > 0 else BOGUS_S
     for j in (block(rep) or {}).get("jobs") or []:
         if not isinstance(j, dict) or not j.get("cmd"):
             continue
         src = where_text(str(j.get("where") or ""))
-        row = {**j, "source": src, "key": f"{src}|{same_mask(str(j['cmd']))}",
+        key = f"{src}|{j['cmd']}"
+        # две строки отчета с одним ключом (старый helper склеивал по своей маске, а панель скрыла
+        # больше): вторая - "#2", заглушка одной не держит другую, у строк раздела разные key
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > 1:
+            key = f"{key} #{seen[key]}"
+        row = {**j, "source": src, "key": key,
                "run": [_sane_age(r, limit) for r in j.get("run") or [] if isinstance(r, dict)]}
         # тот же мусор, запомненный helper'ом 0.1 как длительность законченной копии: "обычно до
         # 47721 сут" и предел "висит" в 130 лет на месяц, пока запись не выйдет из кэша
@@ -154,38 +164,82 @@ def trouble(j: dict, held: bool = False) -> tuple[int, str] | None:
 
 
 def same_key(k: str) -> str:
-    """Сохраненный ключ задачи (заглушка, снуз, известная проблема) в виде ключа из jobs()."""
+    """Ключ задачи в одном виде маски (secret_masks.same_mask) - только для сопоставления в resolve."""
     where, sep, cmd = str(k).partition("|")
     return where + sep + same_mask(cmd) if sep else str(k)
 
 
-def _muted(s: Server, now: datetime) -> set[str]:
-    keys = {same_key(m[len(MUTE_PREFIX):]) for m in (s.alert_mutes or []) if m.startswith(MUTE_PREFIX)}
-    for k, until in (getattr(s, "alert_snoozes", None) or {}).items():
-        if not str(k).startswith(MUTE_PREFIX):
-            continue
-        try:
-            u = datetime.fromisoformat(str(until))
-        except ValueError:
-            continue
-        if (u if u.tzinfo else u.replace(tzinfo=timezone.utc)) > now:
-            keys.add(same_key(k[len(MUTE_PREFIX):]))
-    return keys
+_TWIN = re.compile(r" #[0-9]+$")
+
+
+def resolve(stored: Iterable[str], live: Iterable[str]) -> dict[str, str]:
+    """{сохраненный ключ: ключ живой задачи, которую он держит}. Тот же ключ; нет такого - задача,
+    у которой тот же вид маски (same_key), если она одна. Ключ, который совпал с несколькими
+    задачами или ни с одной, задачу не держит (и в ответ не попадает). Задачи "<команда>" и
+    "<команда> #2" (команды, которые маска делает одинаковыми) для вида маски - одна команда: старый
+    ключ держал обе, какую из них он значит, не узнать."""
+    exact = set(live)
+    out = {k: k for k in stored if k in exact}
+    rest = [k for k in stored if k not in exact]
+    if rest:  # вид маски считается, только когда есть что сопоставлять
+        by: dict[str, set[str]] = {}
+        for k in exact:
+            by.setdefault(same_key(_TWIN.sub("", k)), set()).add(k)
+        for k in rest:
+            if len(c := by.get(same_key(k)) or set()) == 1:
+                out[k] = next(iter(c))
+    return out
+
+
+def _aware(until) -> datetime | None:
+    try:
+        u = datetime.fromisoformat(str(until))
+    except ValueError:
+        return None
+    return u if u.tzinfo else u.replace(tzinfo=timezone.utc)
+
+
+def _stored(s: Server) -> tuple[list[str], dict[str, str]]:
+    """(ключи задач из alert_mutes, {ключ: срок} из alert_snoozes), без "cron:"."""
+    perm = [m[len(MUTE_PREFIX):] for m in (s.alert_mutes or []) if str(m).startswith(MUTE_PREFIX)]
+    snz = {str(k)[len(MUTE_PREFIX):]: str(v) for k, v in (getattr(s, "alert_snoozes", None) or {}).items()
+           if str(k).startswith(MUTE_PREFIX)}
+    return perm, snz
+
+
+def _live(s: Server, js: list[dict] | None = None) -> list[str]:
+    return [j["key"] for j in (jobs(s.last_report or {}) if js is None else js)]
+
+
+def _muted(s: Server, now: datetime, js: list[dict] | None = None) -> set[str]:
+    """Заглушенные сейчас ключи: сохраненные как есть и ключи живых задач, которые они держат."""
+    perm, snz = _stored(s)
+    keys = set(perm) | {k for k, until in snz.items() if (u := _aware(until)) is not None and u > now}
+    return keys | set(resolve(keys, _live(s, js)).values())
 
 
 def muted_keys(s: Server, now: datetime) -> set[str]:
     return _muted(s, now)
 
 
-def _held(s: Server) -> set[str]:
-    return {same_key(k) for k in ((s.alert_state or {}).get("cron_stuck_sig") or [])}
+def mute_alias(s: Server) -> dict[str, str]:
+    """{"cron:<сохраненный ключ>": "cron:<ключ задачи>"} - заглушки и снузы, которые держат задачу под
+    другим ключом (mute_watch судит их по беде задачи)."""
+    perm, snz = _stored(s)
+    return {MUTE_PREFIX + k: MUTE_PREFIX + j for k, j in resolve([*perm, *snz], _live(s)).items() if k != j}
+
+
+def _held(s: Server, js: list[dict] | None = None) -> set[str]:
+    sig = [str(k) for k in ((s.alert_state or {}).get("cron_stuck_sig") or [])]
+    return set(sig) | set(resolve(sig, _live(s, js)).values())
 
 
 def _all(s: Server) -> list[dict]:
-    held = _held(s)
+    js = jobs(s.last_report or {})
+    held = _held(s, js)
     out = []
     ts = int((block(s.last_report or {}) or {}).get("ts") or 0)
-    for j in jobs(s.last_report or {}):
+    for j in js:
         t = trouble(j, j["key"] in held)
         if t is None:
             continue
@@ -358,17 +412,25 @@ def tg_short(cp: list[dict]) -> tuple[str, list[str]] | None:
 def view(s: Server, now: datetime) -> dict | None:
     """Для раздела "Кроны": {"ts", "journal", "disc24", "daemons", "jobs"}; у задачи "key", беда
     ("level", "why"), обычная длительность ("usual": секунды, 1 - меньше минуты) и мьют
-    ({"perm": True} | {"until": iso})"""
+    ({"perm": True} | {"until": iso}; "key" - сохраненный ключ, если он не ключ задачи: снять - его)"""
     b = block(s.last_report or {})
     if b is None:
         return None
-    muted = _muted(s, now)
-    held = _held(s)
-    perm = {same_key(m[len(MUTE_PREFIX):]) for m in (s.alert_mutes or []) if m.startswith(MUTE_PREFIX)}
-    snz = {same_key(str(k)[len(MUTE_PREFIX):]): str(v) for k, v in (getattr(s, "alert_snoozes", None) or {}).items()
-           if str(k).startswith(MUTE_PREFIX)}
+    js = jobs(s.last_report or {})
+    live = _live(s, js)
+    held = _held(s, js)
+    stored_perm, stored_snz = _stored(s)
+    perm: dict[str, str] = {}
+    for k, j in resolve(stored_perm, live).items():
+        if perm.get(j) != j:  # свой ключ задачи главнее чужого
+            perm[j] = k
+    snz: dict[str, tuple[datetime, str]] = {}
+    active = {k: u for k, v in stored_snz.items() if (u := _aware(v)) is not None and u > now}
+    for k, j in resolve(active, live).items():
+        if j not in snz or active[k] > snz[j][0]:
+            snz[j] = (active[k], k)
     rows = []
-    for j in jobs(s.last_report or {}):
+    for j in js:
         k = j["key"]
         row = {"where": j["source"], "kind": KIND_LABEL.get(str(j.get("kind") or ""), str(j.get("kind") or "")),
                "user": str(j.get("user") or ""), "sched": str(j.get("sched") or ""), "src": str(j.get("src") or ""),
@@ -382,9 +444,9 @@ def view(s: Server, now: datetime) -> dict | None:
         if t is not None:
             row["level"], row["why"] = t
         if k in perm:
-            row["mute"] = {"perm": True}
-        elif k in muted and k in snz:
-            row["mute"] = {"until": snz[k]}
+            row["mute"] = {"perm": True, **({"key": perm[k]} if perm[k] != k else {})}
+        elif k in snz:
+            row["mute"] = {"until": stored_snz[snz[k][1]], **({"key": snz[k][1]} if snz[k][1] != k else {})}
         rows.append(row)
     ds = [{"where": where_text(str(d.get("where") or "")), "kind": KIND_LABEL.get(str(d.get("kind") or ""), str(d.get("kind") or "")),
            "mta": bool(d.get("mta")), "jobs": int(d.get("jobs") or 0)}

@@ -3055,7 +3055,7 @@ export type WorkerDaemon = { kind: string; label: string; where: string; source:
 // (-1 - журнала нет), n - идет копий сейчас, run - самые старые (возраст и CPU в секундах), usual -
 // обычная длительность (секунды, 1 - меньше минуты, 0 - неизвестна), lost - вывод доходит до cron, а
 // почты нет, order - stderr ушел в cron из-за 2>&1 перед перенаправлением в файл; level/why - беда,
-// mute - заглушена по ключу cron:<key>
+// mute - заглушена по ключу cron:<key> (mute.key - по сохраненному ключу в другом виде маски)
 export type CronJob = {
   where: string
   kind: string
@@ -3073,7 +3073,7 @@ export type CronJob = {
   order?: boolean
   level?: number
   why?: string
-  mute?: { perm?: boolean; until?: string }
+  mute?: { perm?: boolean; until?: string; key?: string }
 }
 // Лог контейнера или пода с ошибками за сутки (log_errors.view): h1/d1 - строк с ошибками за час и
 // сутки, lines1 - всех строк за час, base - обычный час (null - истории меньше 4 часов), last -

@@ -8166,7 +8166,10 @@ def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talk
         present = mute_present(s, now, cur)
         # открытый алерт вида, о котором сейчас не знаем: снуз всего сервера не "тихий"
         open_blind = {k for k in mute_watch.blind_kinds(conds, unknown) if _int(st.get(k)) > 0}
-        judged = {k: mute_watch.judge(k, conds, probs, shadow, present, items, unknown, open_blind) for k in cur}
+        # заглушка крона под ключом в другом виде маски судится по беде задачи, которую она держит
+        alias = cron_watch.mute_alias(s) if any(k.startswith(cron_watch.MUTE_PREFIX) for k in cur) else {}
+        judged = {k: mute_watch.judge(alias.get(k, k), conds, probs, shadow, present, items, unknown, open_blind)
+                  for k in cur}
     # нода говорит, а источник не прочитан: время вслепую тишиной не считается
     blind = {k for k in cur if judged.get(k) is None} if talking else set()
     live = mute_watch.live_step(st.get(mute_watch.LIVE), cur, judged, now, blind)

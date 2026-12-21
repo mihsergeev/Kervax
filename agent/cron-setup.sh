@@ -57,9 +57,16 @@
 # mutes already (migration 0158) and compares keys in one form of the mask, so the mutes, known
 # issues and snoozes of such a job hold across this update. The cache is root's own, 0600: it
 # keeps the commands.
+#
+# 0.10: the mask also hides the token of "vault login <token>", the password in "echo <password> |
+# sudo -S", response= of an Authorization: Digest header (a response= elsewhere stays) and the
+# value of "auth:" when it looks like a token (auth: failed, auth: none stay). A job whose command has one of them
+# gets a new key in the cache: its durations start over. Two commands the mask makes the same
+# (a password or a DSN apart) were one job: their copies counted together (a false overlap), one
+# mute on the panel held both. The second is a job of its own now, " #2" after its command.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a cron daemon it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -465,7 +472,8 @@ function pct(c,   i, ch, o, n) { if (!index(c, "%")) return c; o = ""; n = lengt
 # NAME_TOKEN= NAME_KEY= NAME_PASSPHRASE= (an env prefix, export, a config line, JSON), a password
 # flag with its value apart, -p of the mysql and mongo clients and docker login, -a of redis-cli
 # and its kin, -u user:pass of curl and wget, -b of curl, Cookie:, sshpass -p, zip -P, 7z -p,
-# openssl pass:, smbclient -U u%pass, lftp -u u,pass, ldapsearch -w, htpasswd -b, Slack and
+# openssl pass:, smbclient -U u%pass, lftp -u u,pass, ldapsearch -w, htpasswd -b, vault login
+# <token>, echo <password> | sudo -S, response= of Authorization: Digest, Slack and
 # Discord webhooks, AWS access keys, private keys, tokens of GitHub, GitLab, Slack, OpenAI, Stripe,
 # Telegram and JWTs, and what the mask of older helpers left: "Authorization: *** <token>" and the
 # rest of a quoted value. Matched on a lower-case copy (the same length under LC_ALL=C), without
@@ -547,17 +555,23 @@ function mtail(o, r, h, k, sp,   a, c, w, n, q, t) { a = substr(r, h + 4); MTL =
 # key = value: a separator, the word right before it (a quote and spaces between allowed, the last
 # 70 characters looked at) and the value after it. One regex over the whole line took mawk seconds
 # on a long word: it backtracks
-function mkv(s,   o, p, sp, b, n, k, g, r, lr, h, v, q, t) { o = ""
+function mkv(s,   o, p, sp, b, n, k, g, r, lr, h, v, q, t, w, c) { o = ""
   while (match(s, /=>|[=:]/)) { p = RSTART; sp = substr(s, p, RLENGTH)
     b = substr(s, 1, p - 1); n = length(b); b = substr(b, n > 70 ? n - 69 : 1)
     o = o substr(s, 1, p - 1) sp; r = substr(s, p + length(sp)); s = r
     if (!match(tolower(b), MKE)) continue
     k = tolower(substr(b, RSTART)); gsub(/[^a-z0-9_.-]/, "", k); sub(/^-+/, "", k); n = split(k, g, /[_.-]/)
+    # "auth: x" - only a value that looks like a token (auth: failed, auth: none stay)
+    w = sp == ":" && k ~ /auth$/ && k !~ MKW
     if (k !~ MKWD || g[n] ~ MKX || k == "pwd" || (k == "pass" && sp == ":") ||
-        (k !~ MKW && (sp == ":" || (k != "key" && k !~ /[_.-]key$/ && k !~ /auth$/)))) continue
+        (!w && k !~ MKW && (sp == ":" || (k != "key" && k !~ /[_.-]key$/ && k !~ /auth$/)))) continue
     lr = tolower(r); match(lr, MKP); h = RLENGTH
     if (!match(substr(lr, h + 1), MKV)) { match(lr, /^ */); h = RLENGTH; if (!match(substr(lr, h + 1), MKV)) continue }
     v = substr(r, h + 1, RLENGTH)
+    # Digest: the value is its parameters (username=, realm=), mdig() hid response=
+    if (substr(lr, 1, h) ~ /^ *digest/ && v ~ /=/) continue
+    if (w && v != "***") { q = v; sub(/=+$/, "", q); c = v
+      if (length(q) < 8 || v ~ /[*]/ || (v ~ /\// && v !~ /[+]|=$/) || !(length(q) >= 20 || v ~ /[0-9+=]/ || gsub(/[A-Z]/, "", c) >= 2)) continue }
     if (v != "***") {
       # "using password: NO" of MySQL says no password was given; ***... is masked already
       q = tolower(v); gsub(MQS, "", q); if (q ~ MKN || substr(q, 1, 3) == "***") continue
@@ -568,6 +582,31 @@ function mkv(s,   o, p, sp, b, n, k, g, r, lr, h, v, q, t) { o = ""
     # a word for the value, masked now or before: what may be left of the secret after it
     MTL = 0; t = substr(r, 1, h) ~ /^ *$/ ? mtail(o, r, h, k, sp) : ""
     o = o substr(r, 1, h) "***" t; s = substr(r, h + 4 + MTL) }
+  return o s }
+# vault login <token>: the first word after the flags that is not key=value
+function mvault(s,   o, m, sp, i) { o = ""
+  while (match(s, "(^|" MB ")vault +login( +-[^ ]+)* +[^- =\"\047][^ =\"\047]*( |$)")) {
+    m = substr(s, RSTART, RLENGTH); o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+    sp = sub(/ $/, "", m); for (i = length(m); substr(m, i, 1) != " "; i--);
+    o = o substr(m, 1, i) "***" (sp ? " " : "") }
+  return o s }
+# echo <password> | sudo -S: the word echo prints (the rest of the line is looked at again)
+function msudo(s,   o, m, h) { o = ""
+  while (match(s, "(^|" MB ")echo +(-[neE]+ +)*(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+) *[|] *sudo +(-[A-Za-z]+ +([a-z_][a-z0-9_-]* +)?)*(-[A-Za-z]*[S][A-Za-z]*|--stdin)( |$)")) {
+    m = substr(s, RSTART, RLENGTH); o = o substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+    match(m, "echo +(-[neE]+ +)*"); h = RSTART + RLENGTH - 1; o = o substr(m, 1, h) "***"; m = substr(m, h + 1)
+    match(m, "^(\"[^\"]*\"?|\047[^\047]*\047?|[^ \"\047|]+)"); s = substr(m, RLENGTH + 1) s }
+  return o s }
+# response= of an Authorization: Digest header: the hash that checks a password; a response=
+# elsewhere in a log is not it
+function mdig(s,   o) { o = ""
+  while (match(tolower(s), "authorization[\"\047]? *[:=] *[\"\047]?digest ")) {
+    o = o substr(s, 1, RSTART + RLENGTH - 1); s = substr(s, RSTART + RLENGTH)
+    if (!match(tolower(s), "^[^|;&]*[ ,]response *= *")) continue
+    o = o substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+    if (match(s, "^\"[^\"]*\"")) { o = o "\"***\""; s = substr(s, RLENGTH + 1) }
+    else if (substr(s, 1, 1) == "\"") { o = o "\"***"; s = "" }
+    else if (match(s, "^[^ ,\"\047]+")) { o = o "***"; s = substr(s, RLENGTH + 1) } }
   return o s }
 # what the mask of older helpers left of a quoted value after a flag: the rest of the word up to
 # the quote when the quotes of the line do not pair (mysql -p*** 2x" db -> mysql -p***" db)
@@ -609,8 +648,9 @@ function mask(s,   i, n) { if (!MI) minit()
   s = mseg(s, MB "htpasswd [^;|&]*", " -[a-mo-zA-Z]*b[a-mo-zA-Z]* +[^ ]+ +[^ ]+ +" MV, "^ -[a-mo-zA-Z]*b[a-mo-zA-Z]* +[^ ]+ +[^ ]+ +", "")
   s = mseg(s, MB "htpasswd [^;|&]*", " -[a-zA-Z]*(n[a-zA-Z]*b|b[a-zA-Z]*n)[a-zA-Z]* +[^ ]+ +" MV, "^ -[a-zA-Z]*(n[a-zA-Z]*b|b[a-zA-Z]*n)[a-zA-Z]* +[^ ]+ +", "")
   s = msub(s, MB "sshpass +-p *" MV, "^" MB "sshpass +-p *", "", 0, "")
+  s = msudo(mvault(s))
   s = msub(s, MF, MFK, "", 1, MFX)
-  s = mqt(mkv(s))
+  s = mqt(mkv(mdig(s)))
   gsub(/^ +| +$/, "", s); return substr(s, 1, 300) }
 # <<< secret mask
 # the same command comes again and again (every start in the journal): masked once
@@ -692,9 +732,15 @@ awk -F'\t' -v OFS='\t' -v now="$NOW" -v jran="$JRAN" -v jreset="$JRESET" -v jcap
     # shown only while one of them runs
     if (mw[mp] != "host" && c ~ /run-parts (--report )?\/etc\/(cron\.(hourly|daily|weekly|monthly)|periodic\/)/) stock[k] = 1
     else mj[mp]++
+    # the same line twice is one job; another command the mask made the same (a password or a
+    # DSN apart) is a job of its own: " #2" after the command keeps their keys apart on the panel
+    if ((k in job) && jraw[k] != c) {
+      for (q = 2; ((k " #" q) in job) && jraw[k " #" q] != c; q++);
+      cm = cm " #" q; k = k " #" q }
     if (k in job) next
     job[k] = 1; jn++; jk[jn] = k; jw[k] = mw[mp]; jkd[k] = mk[mp]; ju[k] = $4; jsc[k] = $5; jsrc[k] = $3; jc[k] = cm
-    bycmd[mp SUBSEP c] = k; byunq[mp SUBSEP unquote(c)] = k
+    jraw[k] = c; bycmd[mp SUBSEP c] = k; byunq[mp SUBSEP unquote(c)] = k
+    if (mw[mp] == "host") hraw[c] = k
     r = reach(c)
     if (r != "" && mk[mp] != "supercronic" && ($6 == "none" || !mmta[mp])) { jlost[k] = r; jord[k] = ordbug }
     next }
@@ -723,7 +769,7 @@ awk -F'\t' -v OFS='\t' -v now="$NOW" -v jran="$JRAN" -v jreset="$JRESET" -v jcap
     if (index($0, "No MTA installed, discarding output")) { hb["X" SUBSEP int(ts / 3600)]++; next }
     p = index($0, "]: ("); if (!p) next
     rest = substr($0, p + 4); q = index(rest, ") CMD ("); if (!q) next
-    c = substr(rest, q + 7); sub(/\)[ \t]*$/, "", c); k = "host|" mcache(norm(c))
+    c = substr(rest, q + 7); sub(/\)[ \t]*$/, "", c); c = norm(c); k = (c in hraw) ? hraw[c] : "host|" mcache(c)
     if (ts > last[k]) last[k] = ts
     hb[k SUBSEP int(ts / 3600)]++; lk[k] = 1
     next }

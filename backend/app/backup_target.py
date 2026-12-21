@@ -42,7 +42,8 @@ def clean(dest: str) -> str:
 
 
 def clean_report(rep: dict) -> None:
-    """Вырезает логин и пароль из backup.repo_dest отчета агента (на месте)."""
+    """Вырезает логин и пароль из backup.repo_dest отчета агента (на месте). Используется миграцией
+    0159 - не переименовывать и не удалять."""
     b = rep.get("backup") if isinstance(rep, dict) else None
     if isinstance(b, dict) and b.get("repo_dest"):
         b["repo_dest"] = clean(b["repo_dest"])

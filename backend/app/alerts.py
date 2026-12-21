@@ -87,6 +87,32 @@ class Msg(str):
         return out
 
 
+def logs_closed(user) -> bool:
+    """Учетка только для просмотра без галки "может читать логи" (как deps.logs_closed)."""
+    return getattr(user, "role", "") == "viewer" and not getattr(user, "can_read_logs", False)
+
+
+def without_log_text(m: str) -> str:
+    """Алерт без строк "↳" видов, где это текст с ноды (alert_what.LOG_LINE_KINDS), - в тексте,
+    полном тексте и строке пачки: для личного чата учетки, которой логи закрыты (logs_closed).
+    У пачки разных видов строки "↳" убираются целиком, если в ней есть такой вид. Общие чаты и
+    маршруты - настройка админа, им текст как есть. Нечего убирать - тот же объект."""
+    from app import alert_what
+    kinds = [getattr(p, "kind", "") for p in getattr(m, "parts", None) or []] + [getattr(m, "kind", "")]
+    if not any(alert_what.log_lines_of(k) for k in kinds):
+        return m
+    text, full, line = (alert_what.without_log_lines(x) for x in (str(m), getattr(m, "full", ""), getattr(m, "line", "")))
+    if (text, full, line) == (str(m), getattr(m, "full", ""), getattr(m, "line", "")):
+        return m
+    out = Msg(text, getattr(m, "section", ""), getattr(m, "group", ""), getattr(m, "kind", ""),
+              getattr(m, "target", ""), getattr(m, "recovery", False), getattr(m, "ref", ""), full, line,
+              mutes=getattr(m, "mutes", None))
+    for key in ("parts", "notice", "listen_episodes", "resolves", "sent_to"):
+        if getattr(m, key, None) is not None:
+            setattr(out, key, getattr(m, key))
+    return out
+
+
 def full_text(m: str) -> str:
     """Полный текст алерта (с подробностями), как он лежит в истории: у короткого - full."""
     return getattr(m, "full", "") or str(m)
@@ -946,7 +972,9 @@ async def _send_personal(link: "_Link", api: str, common: str, users: list, mess
         # кнопки нажимаются в общем боте: у своего бота человека их некому прочитать
         own_bot = bool(user.tg_token) and user.tg_token != common
         digest = bool(threshold and len(mine) >= threshold)
-        batch = [(None, _digest([messages[i] for i in mine]))] if digest else [(i, messages[i]) for i in mine]
+        # учетке без галки "может читать логи" - без строк логов с ноды
+        texts = {i: without_log_text(messages[i]) if logs_closed(user) else messages[i] for i in mine}
+        batch = [(None, _digest([texts[i] for i in mine]))] if digest else [(i, texts[i]) for i in mine]
         for i, text in batch:
             aid = (rows or {}).get(i) if i is not None and not own_bot else None
             markup = tg_buttons.keyboard(aid, getattr(text, "kind", "")) if aid else None

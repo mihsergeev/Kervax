@@ -32,6 +32,8 @@ _monotonic = time.monotonic
 _FIELDS = ("section", "group", "kind", "target", "recovery", "ref", "full", "line", "mutes")
 # стадия сборщика, в пульсе которой видна деградация доставки (collector_loop, то же имя)
 DELIVERY_STAGE = "доставка уведомлений"
+# пометка в настройке доставки личного чата учетки без галки "может читать логи" (_configuration)
+_LOGS_CLOSED = "_logs_closed"
 # сбой пачки до POST, не привязанный к строке: отсрочка всей пачки
 _BUNDLE_DELAY = 120
 # страховка копии отказа группы в основной чат: только отказы не старше этого (_reconcile_rejected).
@@ -233,6 +235,12 @@ async def _configuration(factory, cfg, row, message):
         if str(user.tg_chat_id) != target["chat"]:
             return None
         token = user.tg_token or token
+        if alerts.logs_closed(user):
+            # строки логов с ноды уберутся из текста перед отправкой (_post_owned), история - как есть
+            key, transport = _telegram_identity(cfg.get("telegram_api"), token, target["chat"])
+            if not token or key != row["recipient_key"] or transport != row["transport_key"]:
+                return None
+            return {**cfg, "telegram_token": token, "telegram_chat": target["chat"], "webhook": "", _LOGS_CLOSED: True}
     elif target.get("route") in ("main", "group"):
         owned_main = target.get("recovery_owned") and target["route"] == "main" and (
             str(cfg.get("telegram_chat") or "") == target["chat"])
@@ -938,8 +946,12 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
     ids = [row["id"] for row, _, _ in allowed]
     event_ids = [row["event_id"] for row, _, _ in allowed]
     texts = alerts.merge_storm(_messages(allowed, now))
-    message = alerts._digest(texts) if len(texts) > 1 else texts[0]
     configuration = allowed[0][2]
+    if configuration.get(_LOGS_CLOSED):
+        # личный чат учетки без галки "может читать логи": без строк логов с ноды
+        texts = [alerts.without_log_text(t) for t in texts]
+        configuration = {k: v for k, v in configuration.items() if k != _LOGS_CLOSED}
+    message = alerts._digest(texts) if len(texts) > 1 else texts[0]
     aid = await _button(factory, configuration, event_ids[0], message) if (
         len(texts) == 1 and allowed[0][0]["target"].get("bot") != "personal") else None
     if aid:

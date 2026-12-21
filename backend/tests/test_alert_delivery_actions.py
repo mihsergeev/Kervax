@@ -18,19 +18,19 @@ NOW = datetime(2026, 11, 15, 16, tzinfo=timezone.utc)
 SETTINGS = Settings()
 
 
-async def setup(factory, *, messages=True, held=False, kind="offline", users=None):
+async def setup(factory, *, messages=True, held=False, kind="offline", users=None, text="🔴 node: недоступен"):
     cfg = configuration(tg_buttons=True, tz="Europe/Moscow")
     async with factory() as session:
         await settings_store.set_raw(session, settings_store.ALERTS_KEY, json.dumps(cfg))
         await settings_store.set_tg_poll(session, {"status": "ok"})
         await settings_store.set_escalation(session, {"enabled": True, "after_min": 15, "repeat": 2,
                                                      "chat": "" if users else "-200", "users": users or [],
-                                                     "kinds": ["offline", "down", "listen_gone"]})
+                                                     "kinds": ["offline", "down", "listen_gone", "log_errors"]})
         server = Server(name="node", token_hash="fixture", enabled=True, group_name="fixture", alert_state={kind: 1})
         session.add(server)
         await session.flush()
         row = TgAlert(ref=f"srv:{server.id}", kind=kind, target="node", section="servers", grp="fixture",
-                      text="🔴 node: недоступен", ts=NOW - timedelta(minutes=20),
+                      text=text, ts=NOW - timedelta(minutes=20),
                       messages=[{"chat": "-300", "id": 71}] if messages else [],
                       undo={"held": "-100", "keys": ["offline"]} if held else None)
         session.add(row)
@@ -208,6 +208,21 @@ async def test_escalation_reaches_a_user_only_within_their_groups_and_sections(d
         await session.commit()
     assert await tg_bot.escalate(factory, SETTINGS, NOW) == 1
     assert sorted(job.target["chat"] for job in await values(factory, NotificationDelivery)) == ["701", "704"]
+
+
+async def test_escalation_with_log_lines_skips_a_user_without_log_access(database, paused_worker):
+    """Повтор один на всех: в нем строка лога с ноды ("↳") - учетке только для просмотра без галки
+    "может читать логи" его нет, учетке с галкой - есть. Без строки лога повтор идет обеим."""
+    factory, _url = database
+    await setup(factory, kind="log_errors", users=["watcher", "reader"],
+                text="🔴 node: ошибки в логе: app\n↳ ERROR esc-marker")
+    async with factory() as session:
+        session.add_all([User(username="watcher", password_hash="fixture", tg_chat_id="801", role="viewer"),
+                         User(username="reader", password_hash="fixture", tg_chat_id="802", role="viewer",
+                              can_read_logs=True)])
+        await session.commit()
+    assert await tg_bot.escalate(factory, SETTINGS, NOW) == 1
+    assert [job.target["chat"] for job in await values(factory, NotificationDelivery)] == ["802"]
 
 
 async def test_escalation_level_passes_when_no_chosen_user_may_see_the_alert(database, paused_worker):

@@ -153,7 +153,8 @@ async def test_migration_on_postgresql():
 def test_migrated_mute_holds_the_job_of_the_new_helper():
     """Задача с токеном в заголовке: cron-setup 0.8 прислал команду со следом старой маски, панель
     скрыла остальное, миграция переписала заглушку. После обновления helper'а (0.9 маскирует сам,
-    "Authorization: Bearer ***" вместо "Authorization: *** ***") та же заглушка глушит ту же задачу."""
+    "Authorization: Bearer ***" вместо "Authorization: *** ***") та же заглушка глушит ту же задачу:
+    ключ задачи - точная команда, а сохраненный в виде same_mask держит ее, пока она одна такая."""
     import sys
     from app import cron_watch as cw
     from app.secret_masks import mask_secrets
@@ -169,10 +170,12 @@ def test_migrated_mute_holds_the_job_of_the_new_helper():
     ages = [3600, 3540, 3480, 3420, 3360]
     for cmd in (old, new):
         s = _srv(_rep([_job(cmd, ages)]), mutes=[mute])
-        assert cw.problems(s, NOW) == [] and cw.view(s, NOW)["jobs"][0]["mute"] == {"perm": True}
+        assert cw.problems(s, NOW) == []
+        assert cw.view(s, NOW)["jobs"][0]["mute"] == {"perm": True, "key": mute[len("cron:"):]}
         s.alert_mutes = []
         p = cw.problems(s, NOW)
-        assert ["cron:" + x["key"] for x in p] == [mute] and "Opq7xT2v" not in p[0]["text"]
+        assert [x["key"] for x in p] == ["на хосте|" + cmd] and "Opq7xT2v" not in p[0]["text"]
+        assert cw.mute_alias(_srv(s.last_report, mutes=[mute])) == {mute: "cron:" + p[0]["key"]}
         # снуз и "уже сообщали" со старым видом ключа (до миграции, без секрета) - тоже тот же
         s.alert_snoozes = {"cron:на хосте|" + old: datetime(2027, 1, 1, tzinfo=timezone.utc).isoformat()}
         assert cw.problems(s, NOW) == []

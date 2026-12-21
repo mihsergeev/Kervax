@@ -1453,16 +1453,18 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
   useEscapeHold(picking !== null || mBusy, () => {
     if (!mBusy) setPicking(null)
   })
-  const mute = async (key: string, hours: number) => {
+  // held - сохраненный ключ, который держит задачу под другим видом маски (cron_watch.view): снять и его
+  const mute = async (key: string, hours: number, held?: string) => {
     const kind = CRON_MUTE + key
     setMBusy(true)
     try {
       if (hours < 0) {
         await muteServerKeys(server.id, [kind])
       } else if (hours === 0) {
-        if ((server.alert_mutes ?? []).includes(kind))
-          await muteServerKeys(server.id, [], [kind])
-        if (server.alert_snoozes?.[kind]) await snoozeServerAlert(server.id, kind, 0)
+        for (const k of held ? [kind, CRON_MUTE + held] : [kind]) {
+          if ((server.alert_mutes ?? []).includes(k)) await muteServerKeys(server.id, [], [k])
+          if (server.alert_snoozes?.[k]) await snoozeServerAlert(server.id, k, 0)
+        }
       } else await snoozeServerAlert(server.id, kind, hours)
       setPicking(null)
       onChanged()
@@ -1537,7 +1539,7 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
                     <span className="snooze-active-chip snooze-perm">
                       🔇 {j.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: fmt(j.mute.until!) }) })}
                       {!isViewer && (
-                        <button className="chip-x" disabled={mBusy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(j.key, 0)}>
+                        <button className="chip-x" disabled={mBusy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(j.key, 0, j.mute?.key)}>
                           ✕
                         </button>
                       )}

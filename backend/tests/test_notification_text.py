@@ -189,3 +189,69 @@ async def test_direct_legacy_notifications_and_edits_are_also_bounded(monkeypatc
     for _, body in http.calls:
         bounded(body['text'])
     assert '✅ снова в норме' in http.calls[-1][1]['text']
+
+
+async def test_personal_chat_without_log_access_gets_no_log_lines(tmp_path, monkeypatch):
+    """Строка "↳" у ошибок в логах - текст с ноды: в личный чат учетки только для просмотра без
+    галки "может читать логи" она не уходит. Общий чат, учетки с галкой и админ получают ее, история
+    пишется полной."""
+    engine, factory = await _panel(tmp_path)
+    async with factory() as session:
+        server = Server(name='node-a', token_hash='fixture-log-lines', enabled=True, group_name='ops')
+        session.add(server)
+        session.add_all([
+            User(username='operator', password_hash='unused', role='admin', tg_chat_id='op', tg_alerts=True),
+            User(username='watcher', password_hash='unused', role='viewer', tg_chat_id='watch', tg_alerts=True),
+            User(username='reader', password_hash='unused', role='viewer', can_read_logs=True, tg_chat_id='read',
+                 tg_alerts=True)])
+        await session.commit()
+        sid = server.id
+    http = FakeHTTP()
+
+    async def client(self, *url):
+        return http
+    monkeypatch.setattr(alerts._Link, 'client', client)
+    text = f'🔴 <a href="{BASE}">node-a</a> — ошибки в логе: app, 120 за час\n↳ ERROR logline-marker'
+    msg = alerts.Msg(text, 'servers', 'ops', 'log_errors', 'node-a', ref=f'srv:{sid}')
+    cfg = {'telegram_token': 'fixture', 'telegram_chat': 'main', 'tg_buttons': False}
+    try:
+        assert await alerts.dispatch(cfg, True, [msg], 6, 'HTML', factory)
+        got = {body['chat_id']: body['text'] for _, body in http.calls if 'chat_id' in body}
+        assert set(got) == {'main', 'op', 'watch', 'read'}
+        assert all('logline-marker' in got[c] for c in ('main', 'op', 'read')), got
+        assert 'logline-marker' not in got['watch'] and 'ошибки в логе: app' in got['watch'], got
+        async with factory() as session:
+            event = await session.scalar(select(AlertEvent).where(AlertEvent.kind == 'log_errors'))
+            assert event is not None and 'logline-marker' in event.text
+    finally:
+        await engine.dispose()
+
+
+async def test_legacy_personal_send_and_alert_kinds_without_log_lines():
+    """Старый путь личной рассылки (_send_personal) тоже без строк логов для учетки без галки; у
+    видов без текста с ноды (кроны: "↳" - команда) строка остается. fpm и units - тоже текст с ноды."""
+    class Link:
+        def __init__(self):
+            self.sent = []
+
+        async def tg(self, api, token, chat, text, parse_mode, markup):
+            self.sent.append((chat, str(text)))
+            return 1
+    users = [User(username='watcher', role='viewer', tg_chat_id='watch', tg_alerts=True),
+             User(username='operator', role='admin', tg_chat_id='op', tg_alerts=True)]
+    msgs = [alerts.Msg('🔴 node-a — PHP-FPM www: таймауты\n↳ script /x.php timed out fpm-marker', 'servers', '', 'fpm',
+                       'node-a'),
+            alerts.Msg('🔴 node-a — крон висит\n↳ /usr/local/bin/cron-marker.sh', 'servers', '', 'cron_stuck', 'node-a')]
+    link = Link()
+    await alerts._send_personal(link, '', 'fixture', users, msgs, 0, 'HTML', None, None)
+    sent = dict.fromkeys(c for c, _ in link.sent)
+    watch = [t for c, t in link.sent if c == 'watch']
+    assert set(sent) == {'watch', 'op'} and len(watch) == 2
+    assert 'fpm-marker' not in watch[0] and 'cron-marker' in watch[1]
+    assert any('fpm-marker' in t for c, t in link.sent if c == 'op')
+    full = alerts.Msg('Systemd: упал юнит', 'servers', '', 'units', 'node-a',
+                      full='упал app.service: код 1\n↳ boom unit-marker', line='node-a: упал юнит')
+    out = alerts.without_log_text(full)
+    assert out is not full and 'unit-marker' not in out.full and out.line == full.line and out.kind == 'units'
+    disk = alerts.Msg('диск\n↳ похоже на временные файлы', 'servers', '', 'disk', 'node-a')
+    assert alerts.without_log_text(disk) is disk

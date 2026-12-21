@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from app import collector, cron_watch as cw
 from app.models import Server
 
@@ -161,7 +163,7 @@ def test_alert_condition():
 
 def test_helper_script():
     src = (Path(__file__).resolve().parents[2] / "agent" / "cron-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.9" in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
+    assert "KERVAX_SETUP_VERSION=0.10" in src and "KERVAX_SETUP_ALWAYS=1" in src and "\r" not in src
     # 0.2: etimes дольше аптайма (procps-ng 4.0.4) - копия только что началась; мусор из кэша выбрасывается
     assert 'UP=$(cut -d. -f1 /proc/uptime' in src and "$3 + 0 > up + 5) ? 0 : $3" in src and "34560000" in src
     # обратный слэш в команде удваивается так, что mawk его не теряет: иначе отчет не JSON
@@ -175,3 +177,112 @@ def test_helper_script():
     assert '"$TMPD/dps"' in src and "DNAME" not in src
     # порядок перенаправлений: 2>&1 до >> file отдает stderr в cron
     assert "ordbug" in src and '\\"order\\":1' in src
+
+
+# Пары задач, которые в виде same_mask одинаковы, а задачи разные (повторное ревью маски)
+_TWINS = [
+    ('curl -fsS "https://hc.example.test/ping?token=***&check=backup"',
+     'curl -fsS "https://hc.example.test/ping?token=***&check=db"'),
+    ("php run.php --dsn='mysql:host=db1;password=***;dbname=a'", "php run.php --dsn='mysql:host=db1;password=***;dbname=b'"),
+    ("curl -H 'Cookie: ***' https://a.example.test/one", "curl -H 'Cookie: ***' https://a.example.test/two"),
+    ('echo "a  b"', "echo 'a b'"),
+]
+
+
+@pytest.mark.parametrize("a,b", _TWINS)
+def test_twin_jobs_never_share_a_mute(a, b):
+    """Разные задачи узла: разные ключи в разделе, заглушка, снуз и "уже сообщали" одной не держат
+    другую. Сохраненный ключ в виде same_mask (так их переписала миграция 0158), подходящий к обеим,
+    не держит ни одну и остается на месте; подходящий к одной (вторую убрали) - держит ее."""
+    from app.secret_masks import same_mask
+    ages = [3600, 3540, 3480, 3420, 3360]
+    rep = _rep([_job(a, ages), _job(b, ages)])
+    s = _srv(rep)
+    assert [j["key"] for j in cw.view(s, NOW)["jobs"]] == [f"на хосте|{a}", f"на хосте|{b}"]
+    assert len(cw.problems(s, NOW)) == 2
+    s = _srv(rep, mutes=[f"cron:на хосте|{a}"])
+    assert [x["key"] for x in cw.problems(s, NOW)] == [f"на хосте|{b}"]
+    rows = cw.view(s, NOW)["jobs"]
+    assert rows[0]["mute"] == {"perm": True} and "mute" not in rows[1]
+    s.alert_mutes, s.alert_snoozes = [], {f"cron:на хосте|{b}": "2027-01-01T00:00:00+00:00"}
+    assert [x["key"] for x in cw.problems(s, NOW)] == [f"на хосте|{a}"]
+    old = f"cron:на хосте|{same_mask(a)}"
+    assert same_mask(a) == same_mask(b) and old not in (f"cron:на хосте|{a}", f"cron:на хосте|{b}")
+    s = _srv(rep, mutes=[old])
+    assert len(cw.problems(s, NOW)) == 2 and cw.mute_alias(s) == {}
+    assert not any("mute" in r for r in cw.view(s, NOW)["jobs"]) and s.alert_mutes == [old]
+    held = _srv(rep, state={"cron_stuck_sig": [same_mask(a)]})
+    assert cw._held(held) == {same_mask(a)}
+    one = _srv(_rep([_job(b, ages)]), mutes=[old])
+    assert cw.problems(one, NOW) == [] and cw.view(one, NOW)["jobs"][0]["mute"] == {
+        "perm": True, "key": old[len("cron:"):]}
+    assert cw.mute_alias(one) == {old: f"cron:на хосте|{b}"}
+
+
+def test_same_key_twice_in_a_report_gets_its_own_key():
+    """Две строки отчета с одним ключом (старый helper склеивал по своей маске, а панель скрыла
+    больше): у второй "#2", заглушка первой ее не держит."""
+    cmd = "mysqldump -p*** app"
+    ages = [3600, 3540, 3480, 3420, 3360]
+    s = _srv(_rep([_job(cmd, ages), _job(cmd, ages)]), mutes=[f"cron:на хосте|{cmd}"])
+    keys = [j["key"] for j in cw.view(s, NOW)["jobs"]]
+    assert keys == [f"на хосте|{cmd}", f"на хосте|{cmd} #2"]
+    assert [x["key"] for x in cw.problems(s, NOW)] == [f"на хосте|{cmd} #2"]
+
+
+def test_legacy_mute_is_judged_by_the_job_it_holds():
+    """Заглушка в виде same_mask (миграция 0158) держит задачу с другим точным ключом: mute_watch
+    судит ее по беде этой задачи ("есть", текст задачи), а не считает тихой."""
+    from app.secret_masks import same_mask
+    a = 'echo "a  b"'
+    old = "cron:на хосте|" + same_mask(a)
+    s = _srv(_rep([_job(a, [3600, 3540, 3480, 3420, 3360])]), mutes=[old])
+    live = collector.mute_life(s, NOW, {}, True)[0]
+    assert live[old]["on"] == 1 and "наслаивается" in live[old]["w"]
+
+
+@pytest.mark.parametrize("awk", ["mawk", "gawk", "busybox"])
+def test_helper_keeps_commands_the_mask_makes_the_same_apart(awk, tmp_path):
+    """cron-setup 0.10: две команды, которые маска делает одинаковыми (разные пароли), - две задачи,
+    у второй " #2", и каждая считает свои копии и запуски по журналу; одна и та же строка дважды -
+    одна задача."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    import sys
+    if sys.platform != "linux" or not shutil.which(awk):
+        pytest.skip(f"нужны Linux и {awk}")
+    src = (Path(__file__).resolve().parents[2] / "agent" / "cron-setup.sh").read_text(encoding="utf-8")
+    body = re.search(r"<<'HELPER_EOF'\n(.*?)\nHELPER_EOF\n", src, re.S).group(1)
+    fn = re.search(r"\nAWKFN='\n(.*?)\n'\n", body, re.S).group(1)
+    prog = re.search(r'''"\$AWKFN"'\n(.*?)\n  }' t=cache''', body, re.S).group(1) + "\n  }"
+    (tmp_path / "prog.awk").write_text(fn + "\n" + prog + "\n", encoding="utf-8")
+    pa, pb = "s3cr3t-" "example-a", "s3cr3t-" "example-b"
+    rows = ["M\t10\tcron\thost\t0"] + [f"T\t10\t/etc/cron.d/app\troot\t* * * * *\tnone\tmysqldump -p{p} app > /dev/null"
+                                       for p in (pa, pb, pa)]
+    tree = [f"J\t10\t{100 + i}\t1000\t0\t1\tmysqldump -p{p} app > /dev/null" for i, p in enumerate((pa, pb, pb))]
+    journal = [f"{TS - 60}.0 h CRON[1]: (root) CMD (mysqldump -p{pb} app > /dev/null)"]
+    for name, lines in (("cache", []), ("rows", rows), ("tree", tree), ("j", journal)):
+        (tmp_path / name).write_text("".join(x + "\n" for x in lines), encoding="utf-8")
+    cmd = ([awk] if awk != "busybox" else ["busybox", "awk"]) + [
+        "-F", "\t", "-v", "OFS=\t", "-v", f"now={TS}", "-v", "jran=0", "-v", "jreset=0", "-v", "jcap=0", "-v", "jfast=0",
+        "-v", "jmax=0", "-v", "maxrun=5", "-v", f"nc={tmp_path / 'nc'}", "-v", f"jout={tmp_path / 'jobs'}",
+        "-f", str(tmp_path / "prog.awk"), "t=cache", str(tmp_path / "cache"), "t=rows", str(tmp_path / "rows"),
+        "t=tree", str(tmp_path / "tree"), "t=j", str(tmp_path / "j")]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    assert r.returncode == 0, r.stderr
+    # строка - поля сортировки, SUBSEP (\034), JSON задачи (splitlines() режет и по \034)
+    jobs = [json.loads(x.split("\034", 1)[1]) for x in (tmp_path / "jobs").read_text().split("\n") if x]
+    got = sorted((j["cmd"], j["n"], j["last"] == TS - 60) for j in jobs)
+    assert got == [("mysqldump -p*** app > /dev/null", 1, False), ("mysqldump -p*** app > /dev/null #2", 2, True)], got
+    assert pa not in str(jobs) and pb not in str(jobs)
+
+
+def test_legacy_key_of_twin_commands_holds_neither():
+    """Команды, которые маска сделала одинаковыми ("<команда>" и "<команда> #2"), старый ключ в виде
+    same_mask держал обе: какую он значит, не узнать - не держит ни одну, а точный ключ - свою."""
+    live = ["на хосте|mysqldump -p*** app", "на хосте|mysqldump -p*** app #2", "на хосте|bash -c './x'"]
+    legacy = "на хосте|mysqldump -p***  app"
+    got = cw.resolve([legacy, live[0], live[1], "на хосте|bash -c ./x"], live)
+    assert got == {live[0]: live[0], live[1]: live[1], "на хосте|bash -c ./x": live[2]}

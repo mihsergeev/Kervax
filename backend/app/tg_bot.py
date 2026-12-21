@@ -551,8 +551,11 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
             message = alerts.Msg(text, row.section, row.grp, row.kind, row.target,
                                  ref=row.ref, mutes=_repeat_mutes(row))
             # учетке - только про ее разделы и группы, как и личные алерты (alerts.wants): повтор
-            # не повод показать ей сервер или монитор, которого она не видит в панели
-            chats = list(dict.fromkeys(c for c in base + [u.tg_chat_id for u in users if alerts.wants(u, message)]
+            # не повод показать ей сервер или монитор, которого она не видит в панели. Повтор один
+            # на всех: в нем строки логов с ноды - учетке без галки "может читать логи" его нет
+            logs = alerts.without_log_text(message) is not message
+            chats = list(dict.fromkeys(c for c in base + [u.tg_chat_id for u in users if alerts.wants(u, message)
+                                                          and not (logs and alerts.logs_closed(u))]
                                        if c))
             if chats:
                 pending.append((row.id, row.esc_level + 1, chats, alerts.short_message(message, 'HTML')))

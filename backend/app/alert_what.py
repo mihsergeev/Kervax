@@ -28,12 +28,13 @@ _PCT = re.compile(r"^(.+?) (\d+(?:\.\d+)?)% ≥ (\d+(?:\.\d+)?)%(?:\s*-\s*(.*))?
 _NGINX_TS = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\w+\] \d+#\d+: ")
 _KEYPRINT = re.compile(r":? *(?:ssh-)?[A-Z0-9-]+ SHA256:\S+")
 
-# Виды, у которых строка "↳ ..." - текст с ноды: строка лога (log_errors, workers), ошибка упавшей
-# задачи (queue_failed). Учетка только для просмотра без галки "может читать логи" их не видит -
-# ни в "Что сломано", ни в истории алертов, ни в отчете. У кронов "↳" - команда, она видна
-LOG_LINE_KINDS = frozenset({"log_errors", "queue_failed", "workers"})
+# Виды, у которых строка "↳ ..." - текст с ноды: строка лога (log_errors, workers, журнал юнита у
+# units, slowlog и таймаут у fpm), ошибка упавшей задачи (queue_failed). Учетка только для
+# просмотра без галки "может читать логи" их не видит - ни в "Что сломано", ни в истории алертов,
+# ни в отчете, ни в личном чате Telegram. У кронов "↳" - команда, она видна
+LOG_LINE_KINDS = frozenset({"log_errors", "queue_failed", "workers", "fpm", "units"})
 # поштучные заглушки этих видов: mute_live "w" - тексты их бед
-LOG_LINE_MUTES = ("logerr:", "qfail:", "worker:")
+LOG_LINE_MUTES = ("logerr:", "qfail:", "worker:", "fpm:", "unit:")
 
 
 def without_log_lines(text):

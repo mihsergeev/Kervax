@@ -317,7 +317,8 @@ def _agent_advice(server: Server) -> tuple[list[str], str | None]:
 # пароли (`mysql -p...`, `--requirepass`, токены в URL), ради этого и есть галка "может читать
 # логи". Учетке только для просмотра без галки эти поля не отдаем: раньше она читала их в
 # last_report и разборах карточки, обходя галку
-_LOG_KEYS = frozenset({"cmdline", "log", "pmsg", "msg", "crash_last", "lines"})
+# (slow_last, tout_last, crash_last - строки slowlog, таймаута и падения у пулов PHP-FPM)
+_LOG_KEYS = frozenset({"cmdline", "log", "pmsg", "msg", "crash_last", "slow_last", "tout_last", "lines"})
 
 
 def _strip_logs(v, depth: int = 0):

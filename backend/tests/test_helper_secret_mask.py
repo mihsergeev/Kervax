@@ -151,6 +151,24 @@ MASKED = [
      'openssl enc -aes-256-cbc -pass "pass:***" -in a.tar -out a.enc'),
     (f"openssl enc -aes-256-cbc -pass 'pass:{S} two' -in a.tar -out a.enc",
      "openssl enc -aes-256-cbc -pass 'pass:***' -in a.tar -out a.enc"),
+    # vault login <токен>, echo <пароль> | sudo -S, response= у Digest, auth: похожее на токен
+    (f"vault login {S} && vault kv get secret/app", "vault login *** && vault kv get secret/app"),
+    (f"/usr/local/bin/vault login -no-print {OPQ}", "/usr/local/bin/vault login -no-print ***"),
+    (f"vault login -method=userpass username=bob password={S}", "vault login -method=userpass username=bob password=***"),
+    (f"vault login -method=token token={S}", "vault login -method=token token=***"),
+    (f"echo {S} | sudo -S apt-get -y upgrade", "echo *** | sudo -S apt-get -y upgrade"),
+    (f'echo "{S} two" | sudo -S -u postgres psql -c vacuum', "echo *** | sudo -S -u postgres psql -c vacuum"),
+    (f"echo -n '{S}' |sudo -u root -k -S id", "echo -n *** |sudo -u root -k -S id"),
+    (f"echo {S} | sudo --stdin systemctl restart app", "echo *** | sudo --stdin systemctl restart app"),
+    ('curl -s -H \'Authorization: Digest username="bob", realm="api", nonce="n1", uri="/x", '
+     'response="a1b2c3d4e5f6a7b8"\' https://api.example.test/x',
+     'curl -s -H \'Authorization: Digest username="bob", realm="api", nonce="n1", uri="/x", '
+     'response="***"\' https://api.example.test/x'),
+    ("Authorization: Digest username=bob, realm=api, response=a1b2c3d4e5f6a7b8, opaque=x",
+     "Authorization: Digest username=bob, realm=api, response=***, opaque=x"),
+    (f"auth: {OPQ}", "auth: ***"),
+    (f"proxy_auth: {S}2", "proxy_auth: ***"),
+    (f"auth={S}", "auth=***"),
 ]
 # ложные срабатывания: пути, имена, числа, обычные ошибки - как есть
 KEPT = [
@@ -216,6 +234,18 @@ KEPT = [
     "mysql --skip-password app",
     "openssl enc -k env:ENC_KEY -in a.tar",
     "ldapsearch -x -W -D cn=admin,dc=example,dc=test",
+    # vault без токена в строке, echo в sudo без -S, response= не в Digest, auth: не токен
+    "vault login -method=oidc role=admin",
+    "vault login",
+    "vault status -address=https://vault.example.test",
+    "echo hello | sudo tee /etc/motd",
+    "echo 3 | sudo sysctl -w vm.drop_caches=3",
+    'level=info msg="request done" response="ok" status=200',
+    "upstream response=502 in 0.3s",
+    "auth: failed for user bob from 192.0.2.7",
+    "auth: none",
+    "smtp auth: login",
+    "auth: /etc/app/htpasswd",
 ]
 
 
@@ -291,8 +321,8 @@ def test_mask_names_are_not_taken_by_the_helpers():
         assert not used, (n, used)
 
 
-@pytest.mark.parametrize("name,ver", [("cron-setup.sh", "0.9"), ("logerr-setup.sh", "0.6"),
-                                      ("queues-setup.sh", "0.15"), ("workers-setup.sh", "0.14")])
+@pytest.mark.parametrize("name,ver", [("cron-setup.sh", "0.10"), ("logerr-setup.sh", "0.7"),
+                                      ("queues-setup.sh", "0.16"), ("workers-setup.sh", "0.15")])
 def test_versions_raised(name, ver):
     src = _src(name)
     assert re.search(r"^KERVAX_SETUP_VERSION=%s\b" % re.escape(ver), src, re.M)
@@ -475,9 +505,10 @@ def test_awk_mask_drops_the_word_cut_at_2000(tmp_path, awk):
 # ---- злая нода: прием не разбирает лишнего ----
 
 def test_clean_helper_report_caps_the_lists_and_the_time():
-    """Маской не больше 500 строк с текстом на блок и 200 000 символов на отчет: у лишних текст
-    стирается, сами строки остаются - упавший воркер за пределом все равно даст алерт. Худшая
-    строка (одни "eyj") - за миллисекунды: прием отчета синхронный."""
+    """Маской не больше 500 строк с текстом и 100 000 символов на блок: у лишних текст стирается,
+    сами строки остаются - упавший воркер за пределом все равно даст алерт. Бюджет у каждого блока
+    свой: длинные строки логов не стирают тексты воркеров. Худшая строка (одни "eyj") - за
+    миллисекунды: прием отчета синхронный."""
     worst = "eyj" * 667
     t = time.perf_counter()
     assert mask_secrets(worst) == "***"  # одно слово длиннее предела без знаков - целиком ***
@@ -493,11 +524,11 @@ def test_clean_helper_report_caps_the_lists_and_the_time():
     ex = rep["extras"]
     progs = [p for d in ex["workers"]["daemons"] for p in d["progs"]]
     assert len(ex["logerr"]["sources"]) == 4000 and len(ex["workers"]["daemons"]) == 2000 and len(progs) == 6000
-    # блоки по порядку: cron (10 строк), logerr - пока не кончатся 200 000 символов, дальше тексты
-    # пустые, строки на месте
+    # у каждого блока 100 000 символов: тексты, пока они не кончились, дальше пустые, строки на месте
     assert all(j["cmd"] for j in ex["cron"]["jobs"])
-    assert sum(bool(x["last"]) for x in ex["logerr"]["sources"]) == 200_000 // 597 - 10
-    assert not any(p["log"] or p["desc"] for p in progs)
+    assert sum(bool(x["last"]) for x in ex["logerr"]["sources"]) == 100_000 // 597
+    assert sum(bool(p["log"]) + bool(p["desc"]) for p in progs) == 100_000 // 597
+    assert all(p["log"] and p["desc"] for p in progs[:83]) and not any(p["log"] or p["desc"] for p in progs[84:])
     assert one < 0.1 and took < 2, (one, took)
 
 

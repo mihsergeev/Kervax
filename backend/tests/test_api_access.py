@@ -514,8 +514,36 @@ async def test_viewer_without_logs_gets_no_job_errors(client, auth_headers):
         assert any("↳ spawn error: werr-marker" in p["text"] for p in json.loads(body)["problems"])
 
 
+async def test_viewer_without_logs_gets_no_fpm_log_lines(client, auth_headers):
+    """Строки slowlog и таймаута пула PHP-FPM - текст с ноды: учетке только для просмотра без галки
+    "может читать логи" их нет ни в разделе (slow_last, tout_last), ни в строке "↳" беды."""
+    sid, ah = await _server(client, auth_headers, "node-a")
+    ts = int(time.time())
+    pool = {"where": "host", "pool": "www", "listen": "9000", "pm": "dynamic", "max": 5, "children": 3, "conns": 0,
+            "queue": 0, "sat": 20, "span": 86400, "reached": 80, "reached_d": 800, "slow": 3, "slow_d": 30, "tout": 25,
+            "tout_d": 250, "slowlog": 1, "terminate": 30, "status": 0,
+            "tout_last": "script '/srv/fpmt-marker.php' execution timed out",
+            "slow_last": "script '/srv/fpms-marker.php' executing too slow"}
+    extras = {"fpm": {"v": 1, "ts": ts, "skipped": [], "pools": [pool]}}
+    r = await client.post("/api/agent/report", json=_report(clock_unix=ts, extras=extras), headers=ah)
+    assert r.status_code == 200, r.text
+    vh = await _user(client, auth_headers, "watcher", role="viewer")
+    lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
+    for path in (f"/api/servers/{sid}", "/api/servers"):
+        body = (await client.get(path, headers=vh)).text
+        assert "fpmt-marker" not in body and "fpms-marker" not in body, path
+    srv = (await client.get(f"/api/servers/{sid}", headers=vh)).json()
+    fpm = [p for p in srv["problems"] if p["kind"] == "fpm"]
+    assert fpm and all("↳" not in p["text"] for p in fpm), srv["problems"]
+    assert srv["fpm"]["pools"] and "tout_last" not in srv["fpm"]["pools"][0]
+    for h in (lv, auth_headers):
+        got = (await client.get(f"/api/servers/{sid}", headers=h)).json()
+        assert got["fpm"]["pools"][0]["tout_last"].startswith("script '/srv/fpmt-marker.php'")
+        assert any("↳ script '/srv/fpmt-marker.php'" in p["text"] for p in got["problems"] if p["kind"] == "fpm")
+
+
 async def test_viewer_without_logs_gets_no_log_lines_in_mutes_and_history(client, auth_headers):
-    """Строка "↳" у ошибок в логах, упавших задач и воркеров - текст с ноды: учетке без галки "может
+    """Строка "↳" у ошибок в логах, упавших задач, воркеров, юнитов и PHP-FPM - текст с ноды: учетке без галки "может
     читать логи" ее не отдаем ни в "что сейчас под заглушкой" (mute_live), ни в истории алертов
     (в поиске тоже), ни в отчете "что шумело". У крона "↳" - команда, она видна."""
     from app.models import AlertEvent, Server
@@ -528,18 +556,23 @@ async def test_viewer_without_logs_gets_no_log_lines_in_mutes_and_history(client
         srv.alert_state = {"mute_live": {
             "worker:host|listen": {"on": 1, "t": "x", "w": "воркер listen упал\n↳ spawn error: live-marker"},
             "": {"on": 1, "t": "x", "w": "ошибки в логе: app\n↳ ERROR live2-marker"},
+            "unit:app.service": {"on": 1, "t": "x", "w": "упал app.service: код 1\n↳ boom live3-marker"},
             "cron:на хосте|/usr/local/bin/cron-live.sh": {"on": 1, "t": "x", "w": "крон висит\n↳ /usr/local/bin/cron-live.sh"}}}
         s.add_all([
             AlertEvent(ts=now, kind="workers", target="node-a", section="servers", grp="",
                        text="🔴 node-a — воркер listen (на хосте) упал\n↳ spawn error: hist-marker"),
             AlertEvent(ts=now, kind="log_errors", target="node-a", section="servers", grp="",
                        text="🔴 node-a — ошибки в логе: app, 120 за час\n↳ ERROR hist2-marker"),
+            AlertEvent(ts=now, kind="units", target="node-a", section="servers", grp="",
+                       text="🔴 node-a — упал app.service: код 1\n↳ boom hist3-marker"),
+            AlertEvent(ts=now, kind="fpm", target="node-a", section="servers", grp="",
+                       text="🔴 node-a — PHP-FPM www: таймауты\n↳ script /x.php timed out hist4-marker"),
             AlertEvent(ts=now, kind="cron_stuck", target="node-a", section="servers", grp="",
                        text="🔴 node-a — крон на хосте висит\n↳ /usr/local/bin/cron-hist.sh")])
         await s.commit()
     vh = await _user(client, auth_headers, "watcher", role="viewer")
     lv = await _user(client, auth_headers, "reader", role="viewer", can_read_logs=True)
-    markers = ("live-marker", "live2-marker", "hist-marker", "hist2-marker")
+    markers = ("live-marker", "live2-marker", "live3-marker", "hist-marker", "hist2-marker", "hist3-marker", "hist4-marker")
     body = (await client.get(f"/api/servers/{sid}", headers=vh)).text
     assert not any(m in body for m in markers) and "cron-live.sh" in body
     hist = (await client.get("/api/alert-history", headers=vh)).text
