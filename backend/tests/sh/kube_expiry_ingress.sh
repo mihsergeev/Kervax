@@ -2,8 +2,8 @@
 # Scenario test of kubeexpiry-setup.sh (helper 0.4): TLS secrets get a certificate fingerprint and
 # a mark whether something points at them - Ingress spec.tls[].secretName, Gateway certificateRefs,
 # Traefik IngressRoute tls.secretName, pod volumes and env. A cluster without Gateway API or Traefik
-# is not a failed read; when any read fails the mark is left out ("unknown", not "unused"). Runs
-# the real helper in a scratch directory with a fake kubectl. Usage: kube_expiry_ingress.sh <repo
+# is not a failed read; when any read fails the mark of the same certificate stays as it was, and is
+# left out for a new one ("unknown", not "unused"). Runs the real helper in a scratch directory with a fake kubectl. Usage: kube_expiry_ingress.sh <repo
 # root>. Prints PASS or the failures.
 set -uo pipefail
 ROOT="${1:?repo root}"
@@ -103,10 +103,13 @@ check "no leftovers" '[ -z "$(ls -d $T/kube-expiry.tmp.* 2>/dev/null)" ]'
 touch "$T/pods-fail"
 "$T/helper"
 O=$(item default/old-ssl)
-check "failed pod read leaves usage unknown: $O" '[[ "$O" != *ingress* && "$O" == *"\"fp\""* ]]'
+check "failed pod read keeps what was known: $O" '[[ "$O" == *"\"ingress\": false"* ]]'
+U=$(item default/used-ssl)
+check "failed pod read keeps what was known: $U" '[[ "$U" == *"\"ingress\": true"* ]]'
 rm -f "$T/pods-fail"
 
 touch "$T/ing-fail"
+rm -f "$T/var/kube-expiry.json"
 "$T/helper"
 O=$(item default/old-ssl)
 check "failed Ingress read leaves usage unknown: $O" '[[ "$O" != *ingress* && "$O" == *"\"fp\""* ]]'

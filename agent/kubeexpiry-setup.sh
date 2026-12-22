@@ -365,8 +365,9 @@ KNOWN_EOF
 # the kind is named as lost, so that the panel does not take their absence for "all is well".
 # state of secret-cert, state of flux-token (ok | err | wait - read, but a new token has no date yet)
 # -> kept.json, read.json and "<time of the oldest good read or 0> <dates kept> <kinds lost>"
+# A worker names a lost kind once: it may have been a control plane node, and will never read it again
 carry() {
-  python3 - "$OUT" "$RDIR" "$(date +%s)" "$DROP_MAX" "$1" "$2" <<'CARRY_EOF'
+  python3 - "$OUT" "$RDIR" "$(date +%s)" "$DROP_MAX" "$CP" "$1" "$2" <<'CARRY_EOF'
 import io, json, sys
 out, rdir, now, drop = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 try:
@@ -378,7 +379,13 @@ except Exception:
 was_read = doc.get("read") if isinstance(doc.get("read"), dict) else {}
 was_lost = doc.get("lost") if isinstance(doc.get("lost"), list) else []
 kept, read, lost, since = [], {}, [], []
-for kind, state in zip(("secret-cert", "flux-token"), sys.argv[5:]):
+try:
+    with open(rdir + "/use") as f:
+        read["use"] = int(f.read())
+except Exception:   # secrets were not read: the time of the last answer about their usage stays
+    if isinstance(was_read.get("use"), int):
+        read["use"] = was_read["use"]
+for kind, state in zip(("secret-cert", "flux-token"), sys.argv[6:]):
     if state != "err":
         read[kind] = now
         if state == "wait":
@@ -395,7 +402,8 @@ for kind, state in zip(("secret-cert", "flux-token"), sys.argv[5:]):
         lost.append(kind)
     else:
         kept += mine
-for name, data in (("kept.json", kept), ("read.json", {"read": read, "lost": lost})):
+named = lost if sys.argv[5] == "1" or not since else []
+for name, data in (("kept.json", kept), ("read.json", {"read": read, "lost": named})):
     with open(rdir + "/" + name, "w") as f:
         f.write(json.dumps(data)[1:-1])
 print(min(since) if since else 0, len(kept), ",".join(lost))
@@ -545,9 +553,10 @@ known = load(KNOWN)
 salt = str(known.get("salt") or "") or os.urandom(16).hex()
 dates = known.get("tokens") if isinstance(known.get("tokens"), dict) else {}
 dates_new = {}
-# the first run with this file: the dates of the last result, for whatever token is there
+# the first run with this file, or a damaged one: the dates of the last result, for whatever token
+# is there
 last = {}
-if not known:
+if not isinstance(known.get("tokens"), dict):
     for i in load(OUT).get("items") or []:
         if isinstance(i, dict) and i.get("kind") == "flux-token":
             last[i.get("where")] = i.get("expires")
@@ -719,9 +728,10 @@ if known_new != known:
   # certificate, no network call needed. The fingerprint tells a renewed certificate from the old
   # one: the panel's "do not watch" mark holds only for the certificate it was set on.
   [ -n "$CERT_ERR" ] || printf '%s\n---\n%s%s\n' "$SEC" "$ING" "$USE" | timeout $SLOW python3 -c '
-import base64, json, subprocess, sys
+import base64, io, json, subprocess, sys, time
 raw = sys.stdin.read().split("\n---\n")
 data = json.loads(raw[0])
+OUT, RDIR, DROP = sys.argv[1], sys.argv[2], int(sys.argv[3])
 
 
 def items(text):
@@ -760,6 +770,20 @@ for kind, i in [] if used is None else [(k, i) for k, x in zip(KINDS, lists) for
             names += [(e.get("secretRef") or {}).get("name") for e in c.get("envFrom") or []]
             names += [((e.get("valueFrom") or {}).get("secretKeyRef") or {}).get("name") for e in c.get("env") or []]
     used.update(ns + "/" + n for n in names if n)
+# Usage unknown now: what was known of the same certificate stays, or an expired secret nobody uses
+# would raise an alert each time. For as long as the dates themselves, then it is unknown
+was, use_ts = {}, int(time.time())
+if used is None:
+    try:
+        with io.open(OUT, encoding="utf-8", errors="replace") as f:
+            doc = json.load(f)
+        at = (doc.get("read") or {}).get("use") or doc["ts"]
+        if 0 <= use_ts - at <= DROP:
+            was = {(i.get("where"), i["fp"]): i["ingress"] for i in doc["items"]
+                   if i.get("kind") == "secret-cert" and i.get("fp") and "ingress" in i}
+        use_ts = int(at)
+    except Exception:
+        was, use_ts = {}, 0
 rows = []
 for s in data["items"]:
     if s.get("type") != "kubernetes.io/tls":
@@ -784,10 +808,13 @@ for s in data["items"]:
     if ts:
         where = m.get("namespace", "") + "/" + m.get("name", "")
         fp = fp.replace(":", "").lower()[:16]
-        ing = "" if used is None else "1" if where in used else "0"
+        ing = was.get((where, fp)) if used is None else where in used
+        ing = "" if ing is None else "1" if ing else "0"
         rows.append(("secret-cert", where, ts, "tls.crt", fp, ing))
 print("\n".join("\t".join(map(str, r)) for r in rows))
-' >> "$ROWS" 2>/dev/null || CERT_ERR="the check failed or took over $SLOW seconds"
+with open(RDIR + "/use", "w") as f:
+    f.write(str(use_ts))
+' "$OUT" "$RDIR" "$DROP_MAX" >> "$ROWS" 2>/dev/null || CERT_ERR="the check failed or took over $SLOW seconds"
   fi   # /FLUX_ONLY = 0: secrets and the forge
 elif [ -z "$KC" ] && have k0s; then
   FLUX_ERR="k0s is not running"
@@ -891,9 +918,12 @@ if [ "$FLUX_ONLY" = 0 ]; then
   if [ "$SINCE" -gt 0 ] || [ -n "$LOST" ]; then
     lost=""
     [ -z "$LOST" ] || lost="\"${LOST//,/\",\"}\""
-    printf '{"v":1,"since":%s,"lost":[%s]}\n' "$SINCE" "$lost" > "$DATES.tmp.$$" && chmod 0644 "$DATES.tmp.$$" \
-      && mv -f "$DATES.tmp.$$" "$DATES" || die "cannot write $DATES"
-  else rm -f "$DATES"
+    printf '{"v":1,"ts":%s,"since":%s,"lost":[%s]}\n' "$(date +%s)" "$SINCE" "$lost" > "$DATES.tmp.$$" \
+      && chmod 0644 "$DATES.tmp.$$" && mv -f "$DATES.tmp.$$" "$DATES" || die "cannot write $DATES"
+  elif { [ -n "$KC" ] && [ -z "$CERT_ERR$TOKEN_ERR" ]; } || [ -n "$(find "$DATES" -mmin +2880 2>/dev/null)" ]; then
+    # Nothing is lost any more. Without a good read the last block stays for two days: the panel stops
+    # trusting it after one and closes the alert without calling it a recovery
+    rm -f "$DATES"
   fi
 fi
 finish

@@ -296,7 +296,7 @@ def test_long_read_failure_fails_the_unit_but_not_right_after_boot(node):
 
 @linux
 def test_full_pass_keeps_the_last_flux_state_when_the_read_fails(node):
-    ts = node.seed(3 * 3600)
+    ts = node.seed(3 * 3600 - 60)  # не ровно порог сроков из секретов: возраст растет, пока идет проход
     node.cluster(mode="down")
     r = node.run()
     doc = node.doc()
@@ -594,7 +594,9 @@ def test_dates_from_unreadable_secrets_have_a_limit(node):
     for _ in range(2):  # время в файле уже новое, а возраст чтения считается от настоящего
         r = node.run()
         assert r.returncode == 1 and "kept: 2" in r.stderr, r.stderr
-        assert node.dates() == {"v": 1, "since": ts, "lost": []}
+        d = node.dates()
+        assert abs(d.pop("ts") - time.time()) < 60
+        assert d == {"v": 1, "since": ts, "lost": []}
         node.quick()
     (node.t / "uptime").write_text("400.00 1.00\n")
     assert node.run().returncode == 75  # узел был выключен
@@ -604,7 +606,9 @@ def test_dates_from_unreadable_secrets_have_a_limit(node):
     for _ in range(2):
         assert node.run().returncode == 1
         assert node.doc()["items"] == []
-        assert node.dates() == {"v": 1, "since": ts, "lost": ["secret-cert", "flux-token"]}
+        d = node.dates()
+        assert abs(d.pop("ts") - time.time()) < 60
+        assert d == {"v": 1, "since": ts, "lost": ["secret-cert", "flux-token"]}
     node.cluster(mode="ok")
     assert node.run().returncode == 0 and not (node.t / "var/report.d/kube-dates.json").exists()
 
@@ -656,3 +660,74 @@ def test_not_ready_names_the_reason(node):
     node.cluster(mode="cold")
     r = node.quick()
     assert "not ready: kubectl: Error from server (InternalError)" in r.stderr
+
+
+@linux
+def test_worker_that_was_a_control_plane_gives_the_dates_up_once(node):
+    node.worker()
+    node.cluster(mode="down")
+    node.seed(4 * 86400, flux=[], items=[*ITEMS, TOKEN])
+    node.run()
+    first = node.dates()
+    assert first["lost"] == ["secret-cert", "flux-token"] and node.doc()["lost"] == []
+    # дальше блок не обновляется: через сутки панель перестает ему верить
+    f = node.t / "var/report.d/kube-dates.json"
+    os.utime(f, (time.time() - 3600,) * 2)
+    r = node.run()
+    assert (r.returncode, r.stderr) == (0, "") and node.dates() == first
+    os.utime(f, (time.time() - 3 * 86400,) * 2)
+    assert node.run().returncode == 0 and not f.exists()
+
+
+@linux
+@pytest.mark.parametrize("body", ['{"salt": "ab", "tokens": []}', '{"salt": "ab"}', '{"tokens": "x"}'])
+def test_damaged_file_of_known_tokens_does_not_lose_the_date(node, body):
+    node.seed(3000, items=[TOKEN])
+    (node.t / "var/kubeexpiry-tokens.json").write_text(body)
+    node.forge({"git": ("git.example.com", GITLAB)}, {})
+    r = node.run()
+    assert _tokens(node) == [("flux-system/git", TOKEN["expires"], "GitRepository src-git")]
+    assert r.returncode == 75 and "was not checked" in r.stderr
+
+
+def _tls(node, days):
+    """TLS-секрет apps/old в кластере; его отпечаток, как его пишет helper."""
+    pem = node.t / f"c{days}.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", str(days), "-subj", "/CN=x",
+                    "-keyout", "/dev/null", "-out", str(pem)], check=True, capture_output=True)
+    (node.t / "fake/secrets.json").write_text(json.dumps({"items": [
+        {"type": "kubernetes.io/tls", "metadata": {"namespace": "apps", "name": "old"},
+         "data": {"tls.crt": base64.b64encode(pem.read_bytes()).decode()}}]}))
+
+
+def _use(node):
+    return [i.get("ingress") for i in node.doc()["items"] if i["kind"] == "secret-cert"]
+
+
+@linux
+@pytest.mark.skipif(not shutil.which("openssl"), reason="нужен openssl")
+def test_unused_secret_stays_unused_while_usage_is_unknown(node):
+    # Gateway API и Traefik в кластере нет: нет такого типа
+    kubectl = node.t / "bin/kubectl"
+    kubectl.write_text(kubectl.read_text(encoding="utf-8").replace(
+        'elif mode == "cold" and "." in what:', 'elif "." in what:'), encoding="utf-8")
+    _tls(node, 1)
+    node.run()
+    assert _use(node) == [False]
+    node.cluster(mode="unready")  # /readyz запрещен: "нет типа" ждет второго прохода
+    r = node.run()
+    assert r.returncode == 0 and _use(node) == [False]
+    _tls(node, 2)  # другой сертификат: о нем ничего не известно
+    node.run()
+    assert _use(node) == [None]
+    node.later(300)
+    node.run()
+    assert _use(node) == [False]
+    # трое суток без ответа: прежнему ответу больше не верим
+    (node.t / "run/kube-expiry.seen-use").unlink()
+    doc = node.doc()
+    assert abs(doc["read"]["use"] - time.time()) < 60
+    doc["read"]["use"] -= 4 * 86400
+    node.out.write_text(json.dumps(doc))
+    node.run()
+    assert _use(node) == [None]
