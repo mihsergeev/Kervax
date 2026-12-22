@@ -606,7 +606,7 @@ async def scan_server(srv: Server, proxy: str | None, via: str, now: datetime,
         return {"ip": ip, "port": port, "state": st, "what": ports[port], **label(port, ports[port])}
 
     rows = list(await asyncio.gather(*(one(ip, p) for ip in ips for p in ports))) if ips and ports else []
-    ssh_ports = {int(p) for p in _ssh_block(srv).get("ports") or [] if str(p).isdigit()} or {22}
+    ssh_ports = {int(p) for p in _ssh_block(srv).get("ports") or [] if re.fullmatch(r"[0-9]{1,5}", str(p))} or {22}
     banners = {}
     for x in rows:
         if x["state"] == "open" and x["port"] in ssh_ports:

@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import access_audit, collector, db_health, ssh_audit
+from app import access_audit, collector, db_health, open_ports, ssh_audit
+from app.models import Server
 from tests.root_sh import run
 
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
@@ -33,6 +34,15 @@ def test_ssh_port_is_a_number(bad):
     # одни негодные порты - как будто блока нет
     assert ssh_audit.block({"extras": {"changes": {"ssh": {"ports": [bad]}}}}) is None
     assert ssh_audit.block({"extras": {"changes": {"ssh": {"ports": "22"}}}}) is None
+
+
+@pytest.mark.parametrize("bad", ["²", "9" * 5000, None])
+async def test_ssh_port_does_not_break_the_outside_check(monkeypatch, bad):
+    """int() от такого порта ронял бы проверку портов этой ноды снаружи"""
+    srv = Server(id=1, name="n1", last_report={"extras": {"changes": {"ssh": {"ports": [bad, 2221]}}}}, exposure={})
+    monkeypatch.setattr(open_ports, "targets", lambda srv: ([], {}))
+    out = await open_ports.scan_server(srv, None, "", NOW)
+    assert out["ts"] == NOW.isoformat()
 
 
 def test_key_is_added_by_the_account_itself():
