@@ -603,3 +603,40 @@ async def test_one_failed_run_is_not_an_alert(tmp_path, monkeypatch):
         await tick([])
     assert len(sent) == 2 and sent[1] == "✅ node: упавших юнитов нет"
     await engine.dispose()
+
+
+def test_flux_quick_pass_failure_does_not_blink():
+    """Быстрый проход Flux падает каждые 5 минут, и каждый запуск обновляет since: юнит моложе двух
+    минут скрыт, а пока он выполняется, его нет среди упавших. Строка мигала и всегда была новой."""
+    from app import collector
+    from app.collector import _parse_iso
+    from tests.test_reboot_access import NOW, _srv
+
+    base = int(NOW.timestamp())
+    unit = dict(CERTBOT, unit="kervax-kube-flux.service")
+
+    def seen(minute, read_at, failed=True, uptime=900_000, flux=1, mutes=()):
+        ts = base + minute * 60
+        units = [dict(unit, since=ts - minute % 5 * 60 - 1)] if failed else []
+        flux = [{"kind": "Kustomization", "where": "apps/a", "ready": True}] * flux
+        srv = _srv({"clock_unix": ts, "uptime_seconds": uptime, "flux": flux,
+                    "extras": {"units": {"v": 1, "ts": ts - 5, "units": units, "fix": True},
+                               "kube-flux": {"v": 1, "ts": read_at}}})
+        srv.alert_mutes = list(mutes)
+        now = NOW + timedelta(minutes=minute)
+        srv.last_seen = now
+        assert "kervax-kube-flux" not in str(collector._server_conditions(srv, now).get("units"))  # алерта нет
+        return [(p["level"], _parse_iso(p["since"]).timestamp()) for p in collector.server_problems(srv, now)
+                if "kervax-kube-flux" in p["text"]]
+
+    # API не отвечает третий час: во всех минутах одна и та же строка, и пока юнит выполняется
+    old = base - 2 * 3600
+    assert [seen(m, old) for m in range(10)] == [[(1, old)]] * 10
+    assert seen(3, old, failed=False) == [(1, old)]
+    assert seen(3, old, mutes=["unit:kervax-kube-flux.service"]) == []
+    # сломался сам helper, состояние еще свежее
+    assert [seen(m, base - 600) for m in range(5)] == [[(1, base - 600)]] * 5
+    # все читается; сервер только что поднялся; объектов Flux на узле нет
+    assert seen(3, base - 60, failed=False) == []
+    assert seen(3, old, failed=False, uptime=300) == []
+    assert seen(3, old, failed=False, flux=0) == []

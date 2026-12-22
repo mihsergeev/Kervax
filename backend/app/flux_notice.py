@@ -14,6 +14,8 @@ MAX_GAP = 120
 BLOCK = "kube-flux"  # extras block with the time of the last good read (helper 0.7+)
 SAMPLE_GAP = 15 * 60  # snapshots this close are continuous observation: two missed passes
 MAX_SOURCE_AGE = 150 * 60  # even the hourly pass has missed two reads: nothing is known now
+LOST = 60 * 60  # not read for longer: the quick unit fails too (LOST_MAX of the helper)
+UNIT = "kervax-kube-flux.service"
 TRANSIENT = frozenset({"Progressing", "Reconciling", "ProgressingWithRetry", "Unknown"})
 
 
@@ -50,6 +52,20 @@ def snapshot_at(report: dict) -> float | None:
     if not isinstance(block, dict) or block.get("v") != 1:
         return None
     return _timestamp(block.get("ts"))
+
+
+def lost_since(report: dict, ref: float) -> float | None:
+    """Time of the last good read when it was over an hour ago, by the node's clock ``ref``.
+
+    The unit of the quick pass is "failed" only between two runs, and every run moves the time of
+    its failure: the time of the last read stays put. Not for a node that saw no Flux objects, nor
+    right after a boot, when the state is old because the node was off.
+    """
+    stamp = snapshot_at(report)
+    up = _timestamp(report.get("uptime_seconds"))
+    if stamp is None or not report.get("flux") or up is None:
+        return None
+    return stamp if ref - stamp > LOST and up > LOST else None
 
 
 def _credit(gap: float, hold: float) -> float:

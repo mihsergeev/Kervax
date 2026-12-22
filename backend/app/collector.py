@@ -4966,11 +4966,23 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         oom_eps = oom_mod.episodes(oom_mod.records(oom_b))
         # упавший сервис бэкапа - это упавший прогон, про него пункт бэкапа с причиной (как и в алерте)
         covered = backup_units(s, rep)
+        # быстрый проход Flux запускается каждые 5 минут, и каждый запуск обновляет since: с выдержкой
+        # строка мигала бы. Больше часа без состояния - строка по времени последнего чтения
+        flux_lost = flux_notice.lost_since(rep, ref)
+        if flux_lost is not None and flux_notice.UNIT not in muted:
+            add("units", 1, f"{flux_notice.UNIT}: состояние Flux не читается", "units", f"unit:{flux_notice.UNIT}",
+                datetime.fromtimestamp(flux_lost, timezone.utc).isoformat())
         for u in ub.get("units") or []:
             if not isinstance(u, dict) or not u.get("unit") or u["unit"] in muted or benign_unit(str(u["unit"])) \
                     or u["unit"] in covered:
                 continue
-            if ref - float(u.get("since") or 0) < _UNIT_MIN_AGE or oom_mod.unit_pending(u, oom_b, ref):
+            if u["unit"] == flux_notice.UNIT:
+                if flux_lost is not None:
+                    continue
+                u = {**u, "since": flux_notice.snapshot_at(rep) or u.get("since")}
+            elif ref - float(u.get("since") or 0) < _UNIT_MIN_AGE:
+                continue
+            if oom_mod.unit_pending(u, oom_b, ref):
                 continue
             # убит OOM: про это пункт OOM, менеджер сессии пользователя не служба вовсе
             oom_lk = oom_mod.unit_link(u, oom_eps)
