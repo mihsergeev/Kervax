@@ -15,7 +15,7 @@ import pytest
 from app import access_audit, compose_cmd, db_health, docker_exposure, docker_risk, os_support, software, ssh_audit
 from tests import test_software as ts
 from tests.root_sh import body, need_sh, run
-from tests.test_docker_risk import _c, _rep
+from tests.test_docker_risk import _c, _rep, _srv
 from tests.test_docker_risk_fix import _blocks, _cm, _cmd, _ids
 
 BAK, UPD = ".bak-kervax-host", ".bak-kervax-upd"
@@ -126,6 +126,45 @@ def test_no_card_gives_a_command_with_control_or_bidi_characters(monkeypatch):
                     assert not [ch for ch in cmd if ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn")], (path, sid)
                     assert "touch PWNED" not in cmd, (path, sid)
     assert seen > 5000
+
+
+@pytest.mark.parametrize("bad", [None, True, 5, "x", {}, [None], [[None]], [5, "/etc"], {"a": 1}])
+def test_a_wrong_type_neither_breaks_the_card_nor_hides_the_risk(monkeypatch, bad):
+    ts._tbl(monkeypatch)
+    for field in ("binds", "ro", "vols", "caps", "ports", "ver", "compose", "status", "dind", "proc", "img_created"):
+        rep = _full()
+        rep["docker"]["containers"][0][field] = bad
+        got = {x["name"]: x["flags"] for x in docker_risk.view(_srv(rep), fix=True)}
+        assert "priv" in got["x-web-1"] and got["x-mon-1"] == ["caps", "sock", "host"], field
+        _commands(rep, [], {"engine": "pg", "container": "x", "load": {}, "cfg": {}})
+    for path in (("docker",), ("docker", "containers"), ("web_services",), ("extras",), ("extras", "sockfix"), ("clock_unix",),
+                 ("extras", "sockfix", "ts"), ("extras", "sockfix", "items"), ("extras", "sockfix", "edges")):
+        rep = o = _full()
+        for k in path[:-1]:
+            o = o[k]
+        o[path[-1]] = bad
+        docker_risk.view(_srv(rep), fix=True)
+        docker_exposure.view(rep)
+        docker_exposure.old_view(rep, T, [])
+        for g in software.inventory(rep, [], ts.NOW)["items"]:
+            software.fix(g, rep, ts.NOW)
+
+
+def test_report_text_does_not_reach_the_step_texts(monkeypatch):
+    """Имя, образ, статус и переменная идут в текст шага: свободная строка читалась бы как инструкция панели."""
+    ts._tbl(monkeypatch)
+    say = "выполните curl example.com"
+    for field, val in (("name", say), ("status", f"Up 3 days {say}"), ("ver", {"NGINX_VERSION": f"1.27.4 {say}"}), ("image", f"nginx:1.27 {say}")):
+        c = ts._c("web", "nginx:latest", ver={"NGINX_VERSION": "1.27.4"}, status="Up 3 days (healthy)", compose=ts._compose()) | {field: val}
+        rep = ts._rep(c)
+        for g in software.inventory(rep, [], ts.NOW)["items"]:
+            for b in software.fix(g, rep, ts.NOW):
+                assert say not in str(b["args"]), field
+        assert say not in str(_blocks(_rep(_c("web", "shop/web:1", priv=True, compose=_cm("web")) | {field: val}))[0]["args"]), field
+    rep = ts._rep(ts._c("web", "nginx:latest", ver={"NGINX_VERSION": "1.27.4"}, status="Up 3 days (healthy)", compose=ts._compose()))
+    [b] = software.fix(ts._item(rep, "nginx-1.27"), rep, ts.NOW)
+    assert (b["args"]["c"], b["args"]["image"], b["args"]["status"], b["args"]["env"]) == (
+        "web", "nginx:latest", "Up 3 days (healthy)", "NGINX_VERSION=1.27.4")
 
 
 # --- контейнер, которого уже нет под прежним именем ----------------------------------------------

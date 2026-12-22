@@ -27,9 +27,9 @@ import time
 
 from app import tg_fmt
 from app.compose_cmd import (
-    COMPOSE_NAME, CONTAINER, IMAGE_REF, Cmd, guard, image_is, label_files, sed_find, sed_repl,
+    COMPOSE_NAME, CONTAINER, IMAGE_REF, Cmd, containers, guard, image_is, label_files, sed_find, sed_repl,
 )
-from app.disk_fix import bad_chars, safe_path
+from app.disk_fix import bad_chars, bad_line, safe_path
 
 _SOCK = frozenset({"/var/run/docker.sock", "/run/docker.sock", "/var/run", "/run"})
 
@@ -86,17 +86,25 @@ def _project_ok(proj: object) -> bool:
     return isinstance(proj, str) and bool(COMPOSE_NAME.fullmatch(proj)) and not bad_chars(proj)
 
 
+def _ts(v: object) -> float:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+
+
+def _sockfix(rep: dict) -> dict:
+    """Свежий снимок helper'а sockfix-setup, {} - его нет, он устарел или не разобрать."""
+    ex = (rep or {}).get("extras")
+    b = ex.get("sockfix") if isinstance(ex, dict) else None
+    if not isinstance(b, dict) or b.get("v") != 1:
+        return {}
+    return b if (_ts(rep.get("clock_unix")) or time.time()) - _ts(b.get("ts")) <= FIX_MAX_AGE else {}
+
+
 def fixes(rep: dict) -> dict[str, dict]:
     """Готовые исправления helper'а sockfix-setup по имени контейнера; у готового (ok) - команды
     "apply", "check", "rollback"."""
-    b = ((rep or {}).get("extras") or {}).get("sockfix")
-    if not isinstance(b, dict) or b.get("v") != 1:
-        return {}
-    ref = float((rep or {}).get("clock_unix") or 0) or time.time()
-    if ref - float(b.get("ts") or 0) > FIX_MAX_AGE:
-        return {}
+    b = _sockfix(rep)
     out: dict[str, dict] = {}
-    for it in b.get("items") or []:
+    for it in b["items"] if isinstance(b.get("items"), list) else []:
         if not isinstance(it, dict) or not it.get("container"):
             continue
         fx = {k: it[k] for k in _FIX_KEYS if it.get(k) not in (None, "", [])}
@@ -109,6 +117,8 @@ def fixes(rep: dict) -> dict[str, dict]:
             fx["nets"] = [n for n in nets if isinstance(n, str) and COMPOSE_NAME.fullmatch(n)]
             if not fx["nets"]:
                 fx.pop("nets")
+        if not isinstance(fx.get("why_detail", ""), str) or bad_line(fx.get("why_detail", "")) or len(fx.get("why_detail", "")) > 200:
+            fx.pop("why_detail")
         for k in ("fixed", "file", "dir"):  # их показывает и текст ручной правки
             if k in fx and safe_path(fx[k]) is None:
                 fx.pop(k)
@@ -169,9 +179,8 @@ def helper_state(rep: dict, fresh: bool = False) -> str:
 def exposed(rep: dict) -> list[dict]:
     """Работающие внешние прокси ноды с docker-сокетом: [{"name", "image", "kind"}]."""
     out: list[dict] = []
-    cs = ((rep or {}).get("docker") or {}).get("containers")
-    for c in cs if isinstance(cs, list) else []:
-        if not isinstance(c, dict) or c.get("state") != "running":
+    for c in containers(rep):
+        if c.get("state") != "running":
             continue
         if not _SOCK.intersection(c.get("binds") or []):
             continue
@@ -205,9 +214,8 @@ def outdated(rep: dict, now: float) -> list[dict]:
     (latest бывает и вчерашним, и пятилетним), а на ноде может стоять агент постарше или прокси
     агента, который не пускает к списку образов."""
     out: list[dict] = []
-    cs = ((rep or {}).get("docker") or {}).get("containers")
-    for c in cs if isinstance(cs, list) else []:
-        if not isinstance(c, dict) or c.get("state") != "running":
+    for c in containers(rep):
+        if c.get("state") != "running":
             continue
         kind = proxy_kind(str(c.get("image") or ""))
         try:
@@ -339,11 +347,8 @@ def _edge_safe(ed: dict) -> bool:
 def edges(rep: dict) -> dict[str, dict]:
     """Где compose-файл задает образ внешнего прокси (helper sockfix-setup 0.2), по имени контейнера:
     файл, строка и значение image как написано; cli - чем звать compose на этой ноде."""
-    b = ((rep or {}).get("extras") or {}).get("sockfix")
-    if not isinstance(b, dict) or b.get("v") != 1 or not isinstance(b.get("edges"), list):
-        return {}
-    ref = float((rep or {}).get("clock_unix") or 0) or time.time()
-    if ref - float(b.get("ts") or 0) > FIX_MAX_AGE:
+    b = _sockfix(rep)
+    if not isinstance(b.get("edges"), list):
         return {}
     cli = "docker-compose" if b.get("compose1") and not b.get("compose") else "docker compose"
     out: dict[str, dict] = {}
@@ -380,21 +385,22 @@ def _ipv4(s: str) -> bool:
 def _codes(p: dict, rep: dict) -> str:
     """Цикл "домен код" по доменам прокси, "" - доменов не знаем."""
     web = _WEB_KIND.get(p["kind"])
-    sites = sorted({str(s).lower() for w in rep.get("web_services") or []
+    webs = rep.get("web_services")
+    sites = sorted({str(s).lower() for w in (webs if isinstance(webs, list) else [])
                     if isinstance(w, dict) and w.get("kind") == web
                     for s in (w.get("sites") if isinstance(w.get("sites"), list) else [])
                     if _HOST.match(str(s).lower())})
     if not sites:
         return ""
-    c = next((c for c in (rep.get("docker") or {}).get("containers") or []
-              if isinstance(c, dict) and c.get("name") == p["name"]), {})
-    ports = [x for x in c.get("ports") or [] if isinstance(x, dict) and (x.get("proto") or "tcp") == "tcp"]
+    c = next((c for c in containers(rep) if c.get("name") == p["name"]), {})
+    ports = [x for x in (c["ports"] if isinstance(c.get("ports"), list) else []) if isinstance(x, dict) and (x.get("proto") or "tcp") == "tcp"]
     tls = next((x for x in ports if x.get("priv") == 443), None)
     pp = tls or next((x for x in ports if x.get("priv") == 80), None)
     ip, port, scheme = "127.0.0.1", 443, "https"  # сеть хоста или порты не опубликованы
     if pp:
         scheme = "https" if pp is tls else "http"
-        port = int(pp.get("pub") or 0) or (443 if pp is tls else 80)
+        pub = pp.get("pub")
+        port = pub if type(pub) is int and 0 < pub < 65536 else 443 if pp is tls else 80
         ip = str(pp.get("ip") or "")
         # адрес идет в команду как есть: только IPv4 из отчета, прочее (IPv6, мусор) - 127.0.0.1
         if ip == "0.0.0.0" or not _ipv4(ip):

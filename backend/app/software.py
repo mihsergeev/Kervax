@@ -300,9 +300,8 @@ def inventory(rep: dict, sw_host, now: datetime, mutes: list[str] | None = None)
                                       "ver": ver, "eol": eol, "state": st, "left": left, "where": []}
         g["where"].append(where)
 
-    dk = rep.get("docker") if isinstance(rep.get("docker"), dict) else {}
-    for c in dk.get("containers") or []:
-        if not isinstance(c, dict) or c.get("state") != "running":
+    for c in compose_cmd.containers(rep):
+        if c.get("state") != "running":
             continue
         vers, missing = container_versions(c, dbs)
         cp = c.get("compose") if isinstance(c.get("compose"), dict) else {}
@@ -416,6 +415,10 @@ _MKDIR = f"sudo mkdir -p -m 700 {_BAK}"
 _SYS_PATH = re.compile(r"^/(proc|sys|dev|run|var/run)(/|$)")
 # версия пакета из отчета: идет в apt install nginx=<версия>
 _PKG_VER = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+:~_-]{0,199}")
+# статус, как его пишет docker ps: Up 3 days (healthy), Exited (137) 2 hours ago
+_STATUS = re.compile(r"(?:Up|Created|Dead|Exited \(\d+\)|Restarting \(\d+\))"
+                     r"(?: (?:Less than a second|About an? (?:minute|hour)|\d+ (?:second|minute|hour|day|week|month|year)s?))?(?: ago)?"
+                     r"(?: \((?:healthy|unhealthy|health: starting|Paused)\))?")
 # строка image: в compose вокруг образа: отступ (пробелы или таб), необязательная кавычка, после
 # образа - кавычка, пробелы, комментарий или конец строки. Закомментированные "#image: ..." не
 # подходят, как и 12.3.10 или 12.3.1-ubuntu вместо 12.3.1. Шаблон с " *$" молча не находил строку с
@@ -480,9 +483,9 @@ def _env_of(p: str, c: dict) -> str:
     env = c.get("ver") if isinstance(c.get("ver"), dict) else {}
     for k, pp in _ENV.items():
         if pp == p and env.get(k):
-            return f"{k}={env[k]}"
+            return f"{k}={norm(env[k])}"
     if _BITNAMI.get(str(env.get("BITNAMI_APP_NAME") or "").lower()) == p and env.get("APP_VERSION"):
-        return f"APP_VERSION={env['APP_VERSION']}"
+        return f"APP_VERSION={norm(env['APP_VERSION'])}"
     return ""
 
 
@@ -492,8 +495,7 @@ def compose_of(c: dict, rep: dict) -> dict | None:
     w = compose_cmd.where(c)
     if not w or w.get("bad"):
         return w
-    dk = rep.get("docker") if isinstance(rep.get("docker"), dict) else {}
-    same = [x for x in dk.get("containers") or [] if isinstance(x, dict) and isinstance(x.get("compose"), dict)
+    same = [x for x in compose_cmd.containers(rep) if isinstance(x.get("compose"), dict)
             and str(x["compose"].get("project") or "") == w["project"] and str(x["compose"].get("dir") or "") == w["dir"]]
     return w | {"alone": len(same) <= 1}
 
@@ -683,8 +685,7 @@ def fix(g: dict, rep: dict, now: datetime) -> list[dict]:
     to, more = target(g["p"], g["cycle"], today)
     base = {"name": g["name"], "from": g["cycle"], "to": to or "", "more": ", ".join(more)}
     rep = rep or {}
-    dk = rep.get("docker") if isinstance(rep.get("docker"), dict) else {}
-    conts = {str(c.get("name") or ""): c for c in dk.get("containers") or [] if isinstance(c, dict)}
+    conts = {str(c.get("name") or ""): c for c in compose_cmd.containers(rep)}
     blocks: dict[tuple, dict] = {}
     for w in g["where"]:
         if w["kind"] == "container":
@@ -696,11 +697,12 @@ def fix(g: dict, rep: dict, now: datetime) -> list[dict]:
                 blocks[k]["others"].append(w["name"])
                 continue
             cm = compose_of(c, rep)
-            a = base | {"c": w["name"], "image": image, "env": _env_of(g["p"], c),
+            # в текст шагов - только проверенное: свободная строка из отчета читалась бы как инструкция панели
+            a = base | {"c": compose_cmd.shown(w["name"]), "image": image if IMAGE_REF.fullmatch(image) else "", "env": _env_of(g["p"], c),
                         "dir": (cm or {}).get("dir", ""), "files": ", ".join((cm or {}).get("files", [])),
                         "svc": (cm or {}).get("service", ""), "compose": "unknown" if cm is None else "yes" if cm else "no",
-                        "status": str(c.get("status") or "")}
-            if mode == "image" and to:
+                        "status": st if _STATUS.fullmatch(st := str(c.get("status") or "")) else ""}
+            if mode == "image" and to and a["image"]:
                 a["new"] = _retag(image, new_tag(g["p"], split_image(image)[2], to) or to)
             try:
                 steps = _container_steps(g["p"], mode, c, a, rep)
@@ -708,7 +710,7 @@ def fix(g: dict, rep: dict, now: datetime) -> list[dict]:
                 steps = [{"id": "unsafe"}]
             blocks[k] = {"name": w["name"], "kind": "container", "mode": mode, "others": [], "args": a, "steps": steps}
         else:
-            a = base | {"pkg": w["name"], "full": str(w.get("full") or "")}
+            a = base | {k: v if _PKG_VER.fullmatch(v) else "" for k, v in (("pkg", w["name"]), ("full", str(w.get("full") or "")))}
             blocks[("h", w["name"])] = {"name": w["name"], "kind": "host", "mode": "host", "others": [], "args": a,
                                        "steps": _host_steps(g["p"], w, rep, a)}
     return list(blocks.values())[:FIX_MAX]

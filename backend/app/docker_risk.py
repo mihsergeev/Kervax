@@ -172,7 +172,7 @@ def start_only(c: dict) -> bool:
 
 def flags(c: dict, new_agent: bool) -> list[str]:
     """Ключи от хоста у контейнера, без учета назначения."""
-    binds = [str(b) for b in c.get("binds") or [] if isinstance(b, str)]
+    binds = c.get("binds") or []
     out = []
     if c.get("priv"):
         out.append(PRIV)
@@ -181,14 +181,14 @@ def flags(c: dict, new_agent: bool) -> list[str]:
     if any(b.endswith(_SOCK_FILES) or b in _SOCK_DIRS for b in binds):
         out.append(SOCK)
     if new_agent:
-        ro = set(str(x) for x in c.get("ro") or [])
+        ro = set(c.get("ro") or [])
         if any(b in _HOST_RW and b not in ro for b in binds):
             out.append(HOST)
     return out
 
 
 def _caps_text(c: dict) -> str:
-    return ", ".join(str(x) for x in c.get("caps") or [])
+    return ", ".join(_cap_names(c)) or "?"
 
 
 def describe(c: dict, fl: list[str]) -> str:
@@ -234,9 +234,9 @@ def _view(rep: dict, mutes: list[str], fix: bool = False) -> list[dict]:
             # svc - сервис compose (агент 2.41): короче имени контейнера, по нему алерт в чате
             cp = c.get("compose") if isinstance(c.get("compose"), dict) else {}
             out.append({"name": name, "image": str(c.get("image") or ""), "flags": fl,
-                        "caps": [str(x) for x in c.get("caps") or []] if CAPS in fl else [],
+                        "caps": _cap_names(c) if CAPS in fl else [],
                         "text": describe(c, fl), "muted": MUTE_PREFIX + name in mutes,
-                        "svc": str(cp.get("service") or "")})
+                        "svc": str(cp.get("service") or "") if compose_cmd.COMPOSE_NAME.fullmatch(str(cp.get("service") or "")) else ""})
             if dd:
                 out[-1]["dind"] = dd
             if note:
@@ -268,9 +268,7 @@ def _inventory(rep: dict) -> list[dict] | None:
 
 
 def _containers(rep: dict) -> dict[str, dict]:
-    dk = rep.get("docker")
-    raw = dk.get("containers") if isinstance(dk, dict) else None
-    return {str(c.get("name") or ""): c for c in raw if isinstance(c, dict)} if isinstance(raw, list) else {}
+    return {str(c.get("name") or ""): c for c in compose_cmd.containers(rep)}
 
 
 def signature(item: dict) -> str:
@@ -445,18 +443,18 @@ def start_caps(srv: Server) -> list[dict]:
     """Заметка вместо ключей: работающие контейнеры, у которых опасные caps только на старт
     (start_only), сверх положенного по назначению: [{"name", "image", "caps", "uid"}]."""
     rep = srv.last_report or {}
-    dk = rep.get("docker") or {}
-    if not dk.get("access"):
+    dk = rep.get("docker")
+    if not isinstance(dk, dict) or not dk.get("access"):
         return []
     out = []
-    for c in dk.get("containers") or []:
-        if not isinstance(c, dict) or c.get("state") != "running" or c.get("priv") or not c.get("caps"):
+    for c in compose_cmd.containers(rep):
+        if c.get("state") != "running" or c.get("priv") or not c.get("caps"):
             continue
         name = str(c.get("name") or "")
         if CAPS in allowed(name, str(c.get("image") or "")) or not start_only(c):
             continue
         out.append({"name": name, "image": str(c.get("image") or ""),
-                    "caps": [str(x) for x in c.get("caps") or []], "uid": c["proc"]["uid"]})
+                    "caps": _cap_names(c), "uid": c["proc"]["uid"]})
     return out
 
 
@@ -547,16 +545,16 @@ def _re(s: str) -> str:
 
 
 def _sock_bind(c: dict) -> str:
-    return next((b for b in (str(x) for x in c.get("binds") or []) if b.endswith(_SOCK_FILES) or b in _SOCK_DIRS), "")
+    return next((b for b in c.get("binds") or [] if b.endswith(_SOCK_FILES) or b in _SOCK_DIRS), "")
 
 
 def _cap_names(c: dict) -> list[str]:
-    return [x for x in (str(x) for x in c.get("caps") or []) if _CAP.fullmatch(x)]
+    return [x for x in c.get("caps") or [] if _CAP.fullmatch(x)]
 
 
 def _host_binds(c: dict) -> list[str]:
-    ro = set(str(x) for x in c.get("ro") or [])
-    return [b for b in (str(x) for x in c.get("binds") or []) if b in _HOST_RW and b not in ro]
+    ro = set(c.get("ro") or [])
+    return [b for b in c.get("binds") or [] if b in _HOST_RW and b not in ro]
 
 
 def sock_snippet(svcs: list[str]) -> str:
@@ -660,7 +658,7 @@ def _block(items: list[dict], cs: dict[str, dict], w: dict | None, occupied_prox
     st = dd["state"] if dd else ""
     cap_add, devices = needs(image) if PRIV in fl else ("", "")
     args = {k: v for k, v in {
-        "names": ", ".join(names), "flags": ",".join(fl), "cap_add": cap_add, "devices": devices,
+        "names": ", ".join(map(compose_cmd.shown, names)), "flags": ",".join(fl), "cap_add": cap_add, "devices": devices,
         "caps": ", ".join(_cap_names(c0)) if CAPS in fl else "",
         "paths": ", ".join(_host_binds(c0)) if HOST in fl else "",
         # агент TeamCity поднимает docker внутри по DOCKER_IN_DOCKER=start: без privileged он не нужен

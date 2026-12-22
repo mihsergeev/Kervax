@@ -33,6 +33,21 @@ KUBE_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
 LABEL = "{{index .Config.Labels \"com.docker.compose.%s\"}}"
 
 
+def containers(rep: dict) -> list[dict]:
+    """Контейнеры из отчета. Списки строк в них - точно списки строк: одно кривое поле (ro: true, binds:
+    [[null]]) не должно ронять карточку и прятать остальные риски ноды."""
+    dk = (rep or {}).get("docker")
+    cs = dk.get("containers") if isinstance(dk, dict) else None
+    return [c | {k: [x for x in c[k] if isinstance(x, str)] if isinstance(c[k], list) else []
+                 for k in ("binds", "ro", "vols", "caps") if k in c}
+            for c in (cs if isinstance(cs, list) else []) if isinstance(c, dict)]
+
+
+def shown(name: object) -> str:
+    """Имя контейнера в тексте шага. Негодное - "?": иначе отчет дописал бы в инструкцию свою фразу."""
+    return name if isinstance(name, str) and CONTAINER.fullmatch(name) else "?"
+
+
 # относительный файл в метке config_files (compose v1): имя или путь внутри каталога проекта
 _REL_FILE = re.compile(r"[A-Za-z0-9_./-]+")
 
