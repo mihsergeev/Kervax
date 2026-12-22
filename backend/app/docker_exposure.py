@@ -518,7 +518,7 @@ def _upgrade(p: dict, rep: dict, eds: dict[str, dict]) -> dict:
         apply = cm.edit(bak, [f"sed -i {q(sed)} {fv}"], fv) + [
                  line,
                  guard(f"{line} | grep -qF -- {q(tgt)}", "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"),
-                 'echo "образ заменен"'] + pull_up
+                 'echo "образ заменен"', *cm.adopt(bak, fv)] + pull_up
         steps += [{"id": "apply", "arg": at, "cmd": root(apply)}, on_new,
                   {"id": "rollback", "cmd": root(cm.restore(bak, fv) + [pull_up[1]], bak, only=fv)}]
     return out

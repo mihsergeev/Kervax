@@ -635,10 +635,8 @@ def _compose_steps(fl: list[str], c0: dict, image: str, svcs: list[str], cm: com
                 q(n), q(s), f"! docker inspect -f '{{{{range .Mounts}}}}{{{{println .Source}}}}{{{{end}}}}' \"$c\" | grep -qxF -- {q(sock)}",
                 f"{n}: docker-сокета у контейнера нет", f"{n}: НЕ УБРАН: docker-сокет все еще у контейнера"))
     # up не вышел - дальше все равно ps и проверка: они скажут, что контейнер прежний
-    # сокет, права и папки хоста правятся руками между шагами: откат должен считать это той же правкой
-    adopt = cm.adopt(bak) if {SOCK, CAPS, HOST} & set(fl) else []
     steps.append({"id": "up", "cmd": cm.root([
-        f"{cm.dc} config -q", *adopt, f"{cm.dc} up -d {ups} || true", f"{cm.dc} ps {ups} || true",
+        f"{cm.dc} config -q", *cm.adopt(bak), f"{cm.dc} up -d {ups} || true", f"{cm.dc} ps {ups} || true",
         f"{cm.dc} logs --tail 20 {only} || true"] + after)})
     orphans = " --remove-orphans" if SOCK in fl else ""
     steps.append({"id": "undo", "undo": True, "cmd": cm.root(cm.restore(bak) + [f"{cm.dc} up -d{orphans} {only}"], bak)})

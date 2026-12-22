@@ -368,7 +368,7 @@ def test_pgss_in_container_command_edits_compose():
         'diff "$f1".bak-kervax-pgss-db "$f1" || true',
         "grepin db 'shared_preload_libraries=[^[:space:]]*pg_stat_statements' \"$f1\""
         ' && echo "pg_stat_statements добавлен" || echo "НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками"']
-    assert body(fix[2]["cmd"]) == [up]
+    assert body(fix[2]["cmd"]) == ['adopt "$f1" "$f1".bak-kervax-pgss-db', up]
     drop, undo = fix[4]["cmd"].split("\n", 1)
     assert drop.startswith("sudo docker exec app-db-1 psql -U app -d postgres -c ") and '&& own "$f1".bak-kervax-pgss-db && ' in undo
     assert body(undo) == [*back(".bak-kervax-pgss-db"), up]

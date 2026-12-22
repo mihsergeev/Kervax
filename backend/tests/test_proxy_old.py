@@ -88,7 +88,7 @@ def test_ready_commands_for_this_node():
         # не заменилось - стоп до pull и up (sh -e), иначе они поднимут прежний образ
         'sed -n 5p "$f1" | grep -qF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine'
         ' || { echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"; exit 1; }',
-        'echo "образ заменен"', "dc pull caddy", "dc up -d --no-deps caddy"]
+        'echo "образ заменен"', 'adopt "$f1" "$f1".bak-kervax-image-caddy', "dc pull caddy", "dc up -d --no-deps caddy"]
     assert st["check"]["cmd"].split("\n")[-1] == loop + " | diff " + saved + " - && echo OK"
     # и на новом ли образе прокси, а не только Up
     chk = body(st["check"]["cmd"].rsplit("\n", 1)[0])

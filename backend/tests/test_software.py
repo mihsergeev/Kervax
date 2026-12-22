@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app import compose_cmd, software
 from app.db import Base, create_engine_and_factory
 from app.models import Server, ServerPackages
-from tests.root_sh import back, body, dc
+from tests.root_sh import back_image, body, dc
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc)
 TBL = {"built": "2026-10-18", "source": "endoflife.date", "products": {
@@ -339,11 +339,11 @@ def test_fix_php_in_compose(monkeypatch):
                    "([^[:alnum:]._@-]|$)' \"$f1\""
                    ' && echo "образ заменен" || echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"',
         # не просто Up: контейнер на том образе, на который меняли
-        "c_up": "dc up -d web-a || true\ndc ps web-a || true\ndc logs --tail 20 web-a || true\n"
+        "c_up": 'adopt "$f1" "$f1".bak-kervax-upd-web-a\n' "dc up -d web-a || true\ndc ps web-a || true\ndc logs --tail 20 web-a || true\n"
                 "if at web-a web-a && docker inspect -f \"{{.State.Running}}\" \"$c\" | grep -qx true; then docker inspect -f '{{.Config.Image}}' \"$c\" | grep -qxF -- yiisoftware/yii2-php:8.4-fpm"
                 ' && echo "контейнер на новом образе" || echo "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше"'
                 f'; else echo "{compose_cmd.GONE}"; fi',
-        "c_undo": "\n".join([*back(".bak-kervax-upd-web-a"), "dc up -d web-a"]),
+        "c_undo": "\n".join([*back_image(".bak-kervax-upd-web-a", "web-a", "yiisoftware/yii2-php:5.6-fpm"), "dc up -d web-a"]),
         # один контейнер в проекте: не нужен - down всего проекта
         "c_down": '[ "$(docker ps -aq --filter "label=com.docker.compose.project=$proj" | wc -l)" -le 1 ]'
                   f' || {{ echo "{compose_cmd.STOP_DOWN}"; exit 1; }}\ndc down',
@@ -435,7 +435,7 @@ def test_fix_compose_files_and_rm(monkeypatch):
     [b] = software.fix(_item(rep, "nginx-1.27"), rep, NOW)
     cmd = _cmd(b)
     assert body(cmd["c_rm"]) == ["dc rm -s -f gw"] and "c_down" not in cmd
-    assert body(cmd["c_up"])[0] == "dc up -d gw || true"
+    assert body(cmd["c_up"])[:2] == ['adopt "$f1" "$f1".bak-kervax-upd-gw', "dc up -d gw || true"]
     rep = _rep(_c("gw", "nginx:1.27-alpine", compose=_compose(svc="gw", proj="shop", files="/app/site/compose.prod.yml")))
     [b] = software.fix(_item(rep, "nginx-1.27"), rep, NOW)
     cmd = _cmd(b)
@@ -457,7 +457,7 @@ def test_fix_old_agent_and_docker_run(monkeypatch):
     assert body(cmd["c_bak"]) == ['copy "$f1" "$f1".bak-kervax-upd-"$svc"']
     assert "\nrd=$(l project.working_dir)\nf1=$(l project.config_files)\n" in cmd["c_bak"]
     assert '\nown "$rd" && own "$f1" && ' in cmd["c_bak"] and '&& own "$f1".bak-kervax-upd-"$svc" && ' in cmd["c_undo"]
-    assert body(cmd["c_up"])[0] == 'dc up -d "$svc" || true'
+    assert body(cmd["c_up"])[1] == 'dc up -d "$svc" || true'
     # в проекте могут быть и другие сервисы: убрать только этот
     assert body(cmd["c_rm"]) == ['dc rm -s -f "$svc"']
     # не из compose: скачать образ, пересоздать тем же docker run; не нужен - stop и rm
@@ -486,9 +486,10 @@ def test_fix_image_with_data(monkeypatch):
     undo = body(cmd["c_undo_data"])
     # нет копии данных, снятой на прежнем образе, - стоп до первой записи; владелец архива проверен
     assert undo[0] == compose_cmd.guard(f"arc {arc} grafana/grafana:13.1.0", compose_cmd.STOP_NOARC)
-    assert undo[1].startswith('own "$x1" || ') and undo[2] == compose_cmd.guard('arcok "$x1"', compose_cmd.STOP_ARC) and undo[4] == 'ls -lh "$x1"'
-    assert undo[5:8] == [*back(".bak-kervax-upd-grafana"), 'docker stop "$c"']
-    assert undo[8].startswith('untar "$x1" || { echo "НЕ ВОССТАНОВЛЕНО: ') and undo[9:] == ["dc up -d grafana"]
+    assert undo[1].startswith('own "$x1" || ') and undo[2].startswith('have "$x1" || ')
+    assert undo[3] == compose_cmd.guard('arcok "$x1"', compose_cmd.STOP_ARC) and undo[5] == 'ls -lh "$x1"'
+    assert undo[6:-2] == [*back_image(".bak-kervax-upd-grafana", "grafana", "grafana/grafana:13.1.0"), 'docker stop "$c"']
+    assert undo[-2].startswith('untar "$x1" || { echo "НЕ ВОССТАНОВЛЕНО: ') and undo[-1:] == ["dc up -d grafana"]
     # старый агент томов не присылает: копия та же, только без меток для поиска
     rep = _rep(_c("mon-grafana", "grafana/grafana:13.1.0"))
     [b] = software.fix(_item(rep, "grafana-13.1"), rep, NOW)
@@ -541,7 +542,7 @@ def test_fix_app_images(monkeypatch):
     assert _ids(pull) == ["pull_keep", "pull_up", "pull_undo", "c_rm"]
     assert body(_cmd(pull)["pull_keep"])[-1] == "keep nginx:latest nginx:kervax-old"
     assert body(_cmd(pull)["pull_up"])[:2] == ["dc pull web || true", "dc up -d web || true"]
-    assert body(_cmd(pull)["pull_undo"]) == ["docker tag nginx:kervax-old nginx:latest", "dc up -d web"]
+    assert body(_cmd(pull)["pull_undo"]) == [compose_cmd.guard("uses web nginx:latest", compose_cmd.STOP_IMAGE), "docker tag nginx:kervax-old nginx:latest", "dc up -d web"]
     assert _ids(rebuild) == ["rb_from", "rb_build", "rb_undo", "c_rm"]
     assert body(_cmd(rebuild)["rb_from"]) == ["grep -rn --include='Dockerfile*' '^FROM' . || true"]
     assert "dc build --pull app" in _cmd(rebuild)["rb_build"]

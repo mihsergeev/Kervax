@@ -888,12 +888,12 @@ def pgss_fix(x: dict, rep: dict) -> list[dict]:
             # sed, не нашедший строку, молчит: без этой строки перезапускали бы с прежним списком
             verdict(f"grepin {q(svc)} '{_SPL}=[^[:space:]]*{PGSS}' {f}", "pg_stat_statements добавлен",
                     "НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками")])}
-        undo = cm.root([*cm.restore(bak), up], bak)
+        adopt, undo = cm.adopt(bak), cm.root([*cm.restore(bak), up], bak)
     else:
         edit = {"id": "pgss_compose_grep", "arg": ",".join(new),
                 "cmd": cm.root([f"grep -n -- {_SPL} {' '.join(cm.files)} || true"])}
-        undo = cm.root([up])
-    return [create, edit, {"id": "pgss_compose_up", "cmd": cm.root([up])}, check,
+        adopt, undo = [], cm.root([up])
+    return [create, edit, {"id": "pgss_compose_up", "cmd": cm.root([*adopt, up])}, check,
             {"id": "pgss_undo_compose", "undo": True, "cmd": f"{drop}\n{undo}"}]
 
 

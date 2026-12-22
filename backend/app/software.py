@@ -574,6 +574,8 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
     if p in _DATAFUL and data:
         copy = [{"id": "c_data", "cmd": compose_cmd.save_data(name, cm, arc)}]
         test, restore = compose_cmd.load_data(arc, f"\"$(docker image inspect -f '{{{{.Id}}}}' {old})\"" if old else q(image))
+        if old:
+            test = [compose_cmd.guard(f"docker image inspect {old} >/dev/null 2>&1", compose_cmd.STOP_NOOLD), *test]
     files = " ".join(w.files)
     if mode == "image":
         bak = w.suffix("upd")
@@ -585,10 +587,10 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
             {"id": "img_set", "cmd": w.root(w.edit(bak, [f"sed -i -E {sed} {files}"]) + [
                 f"grep -n 'image:' {files} || true",
                 verdict(has_new, "образ заменен", "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками")])},
-            {"id": "c_up", "cmd": w.root(up_check + [w.check(
+            {"id": "c_up", "cmd": w.root(w.adopt(bak) + up_check + [w.check(
                 cn, w.svc, image_is(new), "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")])},
             {"id": "c_undo_data" if restore else "c_undo", "undo": True,
-             "cmd": w.root(test + w.restore(bak) + restore + up, bak)},
+             "cmd": w.root(test + w.restore_image(bak, image) + restore + up, bak)},
             down]
     if mode == "pull":
         return notes + find + copy + [
@@ -597,7 +599,7 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
                 cn, w.svc, f"o=$(docker image inspect -f '{{{{.Id}}}}' {old}) && [ \"$(docker inspect -f '{{{{.Image}}}}' \"$c\")\" != \"$o\" ]",
                 "контейнер на свежем образе", "ОБРАЗ ТОТ ЖЕ: автор образа его еще не пересобрал")])},
             {"id": "pull_undo_data" if restore else "pull_undo", "undo": True,
-             "cmd": w.root(test + [f"docker tag {old} {q(image)}"] + restore + up)},
+             "cmd": w.root(test + [w.on_image(image), f"docker tag {old} {q(image)}"] + restore + up)},
             down]
     return notes + find + copy + [
         {"id": "rb_from", "cmd": w.root(["grep -rn --include='Dockerfile*' '^FROM' . || true"])},

@@ -19,7 +19,7 @@ case "$1 $*" in
   "ps "*) printf '%s\\n' $PS; exit 0 ;;
   "inspect "*" --type container $n") case " $GONE " in *" $n "*) exit 1 ;; esac; exit 0 ;;
   "image "*kervax-old) [ -n "$OLD" ] || exit 1; case "$*" in *LastTag*) echo "$OLD_TS" ;; *) echo "$OLD" ;; esac; exit 0 ;;
-  "image "*) echo "$NEW"; exit 0 ;;
+  "image "*) case " $NOIMG " in *" $n "*) exit 1 ;; esac; echo "$NEW"; exit 0 ;;
 esac
 case "$*" in
   *environment_file*) echo "$L_ENV" ;;
@@ -39,6 +39,8 @@ case "$*" in
   "run "*" -czf "*) case $TAR_FAIL in 1) exit 1 ;; cut) echo cut; exit 0 ;; esac; echo data | gzip ;;
   "run "*" -tzf "*) [ -z "$TAR_FAIL" ] || exit 1; gzip -t ;;
   "run "*" -xzpf "*) [ -z "$UNTAR_FAIL" ] || exit 1; gzip -dc >> "$LOG" ;;
+  # как config у compose: файлы из -f, подстановки со значением по умолчанию раскрыты
+  "compose "*" config") while [ $# -gt 0 ]; do [ "$1" != -f ] || sed 's/\${[A-Z]*:-\\([^}]*\\)}/\\1/' "$2"; shift; done ;;
   "compose "*" up "*) exit ${UP:-0} ;;
   "compose "*" pull "*) exit ${PULL:-0} ;;
 esac
@@ -51,7 +53,8 @@ case "$2" in %u) echo "${o%% *}" ;; "%u %A") set -- $o; echo "$1 $3" ;; *) echo 
 """,
     "id": 'for n; do :; done\ncase "$1 $n" in "-u kervax") echo 999 ;; -u*) echo "$ACC_UID" ;; *) echo "999 990" ;; esac\n',
     "getfacl": '[ -z "$ACL" ] || echo user:kervax:rwx\n',
-    "getent": 'echo "$2:x:$ACC_UID:$ACC_UID::$L_DIR:/bin/sh"\n',
+    # без имени - все учетки: PASSWD
+    "getent": '[ -n "$2" ] || { printf "%s\\n" "$PASSWD"; exit 0; }\necho "$2:x:$ACC_UID:$ACC_UID::$L_DIR:/bin/sh"\n',
     # KEYS - общий AuthorizedKeysFile, KEYS_C - что sshd ответит для учетки (Match), NO_SSHD - молчит
     "sshd": """[ -z "$NO_SSHD" ] || exit 255
 echo "port 22"
@@ -77,7 +80,14 @@ def body(cmd: str) -> list[str]:
 
 def back(bak: str, f: str = '"$f1"') -> list[str]:
     """Откат файла f из копии: сперва не менял ли его кто-то после правки."""
-    return [compose_cmd.guard(f"undoable {f} {f}{bak}", compose_cmd.STOP_LATE, f"late {f} {f}{bak}"), f"restore {f} {f}{bak}"]
+    return [compose_cmd.guard(f"ours {bak} {f}", compose_cmd.STOP_HAND, f"cmp -s {f} {f}{bak} || late {f} {f}{bak}"),
+            compose_cmd.guard(f"undoable {f} {f}{bak}", compose_cmd.STOP_LATE, f"late {f} {f}{bak}"), f"restore {f} {f}{bak}"]
+
+
+def back_image(bak: str, svc: str, image: str) -> list[str]:
+    """То же для смены образа: файл уже с прежним - не трогаем, в конце compose должен быть на прежнем."""
+    return [f"if uses {svc} {image} 2>/dev/null; then", 'echo "в compose уже прежний образ, файлы не тронуты"', "else",
+            *("  " + x for x in back(bak)), "fi", compose_cmd.guard(f"uses {svc} {image}", compose_cmd.STOP_IMAGE)]
 
 
 def dc(cmd: str) -> str:
@@ -105,7 +115,7 @@ def run(root: Path, cmd: str, d: str = "/app/stack", real: tuple[str, ...] = (),
     (root / "stack").mkdir(exist_ok=True)
     vals = {"L_DIR": d, "L_PROJECT": "stack", "L_FILES": f"{d}/docker-compose.yml", "L_SERVICE": "web", "IMG": "",
             "PRIV": "", "MOUNTS": "", "MNT": "", "DESTS": "", "NOTAR": "", "GONE": "", "PS": "", "NAMED": "", "RUNNING": "true", "L_ENV": "", "ACL": "", "OLD": "", "OLD_TS": "", "NEW": "", "RUNS": "",
-            "OWN_PATH": "", "OWNED": "", "ACC_UID": "1000", "KEYS": "", "KEYS_C": "", "NO_SSHD": "", **env}
+            "OWN_PATH": "", "OWNED": "", "ACC_UID": "1000", "KEYS": "", "KEYS_C": "", "NO_SSHD": "", "PASSWD": "", "NOIMG": "", **env}
     text = "".join(f"export {k}='{v}'\n" for k, v in vals.items()) + cmd + "\n"
     head = 'cd "$1"; R=$(pwd); export PATH="$R/bin:$PATH" LOG="$R/log" HOME="$R"\n'
     # каталог проекта в тексте шага - настоящий: posix-путь знает только сам sh

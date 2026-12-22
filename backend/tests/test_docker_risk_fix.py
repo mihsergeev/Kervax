@@ -64,7 +64,7 @@ def test_ci_agents_of_one_project_get_one_block():
     # после пересоздания - по каждому контейнеру, снят ли privileged на деле
     priv = "docker inspect -f '{{.HostConfig.Privileged}}' \"$c\" | grep -qx false"
     assert body(_cmd(b, "up")) == [
-        "dc config -q", "dc up -d agent-1 agent-2 agent-3 || true", "dc ps agent-1 agent-2 agent-3 || true",
+        "dc config -q", f'adopt "$f1" "$f1"{BAK}', "dc up -d agent-1 agent-2 agent-3 || true", "dc ps agent-1 agent-2 agent-3 || true",
         "dc logs --tail 20 agent-1 agent-2 agent-3 || true"] + [
         f'if at ci-agent-{i}-1 agent-{i} && docker inspect -f "{{{{.State.Running}}}}" "$c" | grep -qx true; then {priv} && echo "ci-agent-{i}-1: privileged снят"'
         f' || echo "ci-agent-{i}-1: НЕ СНЯТ: контейнер все еще privileged"; else echo "{compose_cmd.GONE}"; fi'

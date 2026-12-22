@@ -2903,6 +2903,9 @@ const EN: Record<string, string> = {
   'sudo без пароля': 'sudo without password',
   'вход {d}': 'login {d}',
   'не входили': 'never logged in',
+  'Не закрывайте это окно терминала, пока не вошли на сервер в новом.':
+    'Do not close this terminal window until you have logged in to the server in a new one.',
+  'неизвестен': 'unknown',
   'вход неизвестен': 'last login unknown',
   // диск: плитки мест, прогноза и здоровья
   'Заполнено больше всего': 'Fullest',
@@ -7590,6 +7593,20 @@ const EN: Record<string, string> = {
     'done: the password is locked',
   'сделано: пароль разблокирован':
     'done: the password is unlocked',
+  'СТОП: ничего не изменено, этот шаг файл не правил, его меняли руками или другим шагом (разница ниже): верните прежние строки сами':
+    'STOP: nothing was changed, this step did not edit the file, it was changed by hand or by another step (difference below): put the old lines back yourself',
+  'СТОП: в compose сейчас не тот образ, к которому откат, контейнер и данные не тронуты: верните строку image руками и повторите':
+    'STOP: compose now has another image than the one to go back to, the container and data were not touched: put the old image line back by hand and repeat',
+  'СТОП: прежнего образа на сервере уже нет, ничего не изменено: без него архив не прочитать, скачайте образ и повторите':
+    'STOP: the previous image is no longer on the server, nothing was changed: the archive cannot be read without it, pull the image and repeat',
+  'СТОП: прежнего образа (тег kervax-old) на сервере уже нет, вернуться не к чему, ничего не изменено':
+    'STOP: the previous image (tag kervax-old) is no longer on the server, there is nothing to go back to, nothing was changed',
+  'эта ссылка ведет через другую ссылку, замените ее прямой и повторите шаг:':
+    'this link leads through another link, replace it with a direct one and repeat the step:',
+  'владелец этого пути не root и не владелец проекта: разберитесь, чей он':
+    'the owner of this path is neither root nor the project owner: find out whose it is',
+  'в compose уже прежний образ, файлы не тронуты':
+    'compose already has the previous image, the files were not touched',
   'образ заменен':
     'image replaced',
   'НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками':

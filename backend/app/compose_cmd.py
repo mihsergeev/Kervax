@@ -118,9 +118,13 @@ STOP_OWNER = ("СТОП: ничего не изменено, этот путь �
 STOP_MANY = "СТОП: у проекта несколько compose-файлов, ничего не изменено: обновите агента, с новым команды будут под них"
 STOP_ENV = "СТОП: проект запущен с несколькими env-файлами, ничего не изменено, поправьте руками"
 STOP_LATE = "СТОП: после этой правки файл менялся еще раз (разница ниже), ничего не изменено: сначала откатите то, что сделано позже, или поправьте руками"
+STOP_HAND = "СТОП: ничего не изменено, этот шаг файл не правил, его меняли руками или другим шагом (разница ниже): верните прежние строки сами"
+STOP_IMAGE = "СТОП: в compose сейчас не тот образ, к которому откат, контейнер и данные не тронуты: верните строку image руками и повторите"
 STOP_COPY = "СТОП: копии для отката или готового файла на месте нет, ничего не изменено"
 STOP_DOWN = "СТОП: в проекте не один контейнер, ничего не изменено: уберите только свой сервис, docker compose rm -s"
 STOP_ARC = "СТОП: архив данных не читается или его томов у контейнера уже нет, ничего не изменено, данные верните руками"
+STOP_NOIMG = "СТОП: прежнего образа на сервере уже нет, ничего не изменено: без него архив не прочитать, скачайте образ и повторите"
+STOP_NOOLD = "СТОП: прежнего образа (тег kervax-old) на сервере уже нет, вернуться не к чему, ничего не изменено"
 STOP_NOARC = "СТОП: архива данных, снятого на прежнем образе, нет, ничего не изменено"
 GONE = "НЕ ЗАПУЩЕН: контейнера нет или он не стартовал, смотрите вывод выше"
 
@@ -194,23 +198,38 @@ envok() {
 # того, каким он был перед этой правкой. chain - правка из нескольких шагов, копия одна на все
 # adopt ФАЙЛ КОПИЯ - между шагом и up админ правил файл руками, это та же правка. Но если после копии файл
 # менял другой шаг панели, .after не двигаем: откат остановится и покажет разницу
+# ours СУФФИКС ФАЙЛ... - правил ли файлы сам шаг. Не правил, а файл уже не тот, что в копии, - возвращать
+# нечего, но и "оставлен как есть" не откат: дальше up поднял бы новую версию
+# uses СЕРВИС ОБРАЗ - какой образ у сервиса сейчас, говорит сам compose (подстановки, .env)
 # undoable, late - можно ли откатить; если нет, что изменилось и как вернуть копию все равно
 # restore ФАЙЛ КОПИЯ - вернуть, текущий файл остается рядом
 # sedin СЕРВИС ВЫРАЖЕНИЕ ФАЙЛ... - sed только в строках своего сервиса внутри services: (blk - их номера)
 # keep ОБРАЗ ТЕГ - прежний образ под своим тегом, по тому же правилу суток
 # save ОСНОВА - тома контейнера $c в архив, untar АРХИВ - вернуть их
 # hint ПУТЬ - чем закрыть путь, на котором остановился own. Каталоги со sticky (/tmp) и файлы самого агента
-# не чиним: первые так и задуманы, вторые сначала смотрят
+# не чиним: первые так и задуманы, вторые сначала смотрят. Сменить владельца советуем только файлу проекта и
+# его каталогу: каталог выше или чей-то домашний - чужой, chown отдал бы его другой учетке
 _FUNCS = {
     "hint": r"""hint() (
   LC_ALL=C
+  qt() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
   ls -ld -- "$1"
   set -- "$1" $(stat -c '%u %A' -- "$1")
   if [ "$2" = "$ku" ]; then echo "этот путь принадлежит агенту kervax, так быть не должно: проверьте, откуда он"; exit 0; fi
   case $1 in *[!\ -~]*) exit 0 ;; esac
-  q="'$(printf %s "$1" | sed "s/'/'\\\\''/g")'" o= m=
+  if [ -L "$1" ]; then
+    t=$(readlink -f -- "$1" || true)
+    case $t in ''|*[!\ -~]*) exit 0 ;; esac
+    echo "эта ссылка ведет через другую ссылку, замените ее прямой и повторите шаг:"
+    echo "sudo ln -sfT -- $(qt "$t") $(qt "$1")"
+    exit 0
+  fi
+  q=$(qt "$1") o= m=
   [ "$2" = 0 ] || [ "$2" = "$po" ] || o=$po
   [ "$o" != 0 ] || o=root
+  if [ -n "$o" ] && { [ "$1" = "${x1-}" ] || { [ -d "$1" ] && [ "$1" != "$rd" ]; } ||
+    { getent passwd || cat /etc/passwd; } 2>/dev/null | cut -d: -f6 | grep -qxF -- "$1"; }
+  then echo "владелец этого пути не root и не владелец проекта: разберитесь, чей он"; exit 0; fi
   case $3 in ?????????[tT]*) ;; ?????w??w*) m=go ;; ?????w*) m=g ;; ????????w*) m=o ;; esac
   [ -n "$o$m" ] || exit 0
   echo "если с этим путем все в порядке, закройте его и повторите шаг:"
@@ -253,6 +272,20 @@ _FUNCS = {
   done
   rm -f "$2.after"
   cp -p "$1" "$2.after"
+}""",
+    "ours": """ours() {
+  b=$1 y=0
+  shift
+  for f; do
+    cmp -s "$f$b" "$f$b.after" || return 0
+    cmp -s "$f" "$f$b" || y=1
+  done
+  [ "$y" = 0 ]
+}""",
+    "uses": """uses() {
+  y=$(dc --profile '*' config) || return 1
+  r=$(printf '%s\\n' "$y" | blk "$1" /dev/stdin)
+  [ -n "$r" ] && printf '%s\\n' "$y" | sed -n "${r}p" | grep -qxF -- "    image: $2"
 }""",
     "undoable": """undoable() { cmp -s "$1" "$2" || cmp -s "$1" "$2.after" || cmp -s "$2" "$2.after"; }""",
     "late": """late() {
@@ -360,8 +393,16 @@ _FUNCS = {
     D=$1 awk 'BEGIN { d = ENVIRON["D"] " -> " } index($0, d) == 1 { print substr($0, length(d) + 1); exit }')
   [ -n "$v" ]
 }""",
+    # have АРХИВ - образ с tar, на котором его читать, в $t: по id, а если тег с тех пор скачали заново - по имени
+    "have": """have() {
+  t=$(sed -n 1p "$1.info")
+  ! docker image inspect "$t" >/dev/null 2>&1 || return 0
+  t=$(sed -n 2p "$1.info")
+  case $t in ''|sha256:*|[!A-Za-z0-9]*|*[!A-Za-z0-9._/:@-]*) t=; return 1 ;; esac
+  docker image inspect "$t" >/dev/null 2>&1
+}""",
     "arcok": """arcok() {
-  docker run --rm -i --network none --user 0 --entrypoint tar "$(sed -n 1p "$1.info")" -tzf - < "$1" >/dev/null || return 1
+  docker run --rm -i --network none --user 0 --entrypoint tar "$t" -tzf - < "$1" >/dev/null || return 1
   tail -n +3 "$1.info" | while IFS= read -r d; do mnt "${d#.}" || exit 1; done
 }""",
     # вложенные тома (/data и /data/sub) вернутся каждый своим проходом, в чужой их не пишем
@@ -373,7 +414,7 @@ _FUNCS = {
     set -f
     IFS='
 '
-    docker run --rm -i --network none --user 0 --mount "$v" --entrypoint tar "$(sed -n 1p "$1.info")" -xzpf - -C / $e "$d" < "$1" || exit 1
+    docker run --rm -i --network none --user 0 --mount "$v" --entrypoint tar "$t" -xzpf - -C / $e "$d" < "$1" || exit 1
     unset IFS
   done
 }""",
@@ -470,13 +511,25 @@ class Cmd:
         return ([f"copy {f} {f}{suffix} step" for f in fs] + lines
                 + [f"mark {f} {f}{suffix}" + (" chain" if chain else "") for f in fs])
 
-    def adopt(self, suffix: str) -> list[str]:
-        return [f"adopt {f} {f}{suffix}" for f in self.files]
+    def adopt(self, suffix: str, only: str = "") -> list[str]:
+        """Перед up: шаг сказал "поправьте руками", и админ поправил - это та же правка, откат ее снимет."""
+        return [f"adopt {f} {f}{suffix}" for f in ([only] if only else self.files)]
 
     def restore(self, suffix: str, only: str = "") -> list[str]:
         fs = [only] if only else self.files
-        return ([guard(f"undoable {f} {f}{suffix}", STOP_LATE, f"late {f} {f}{suffix}") for f in fs]
+        return ([guard(f"ours {suffix} {' '.join(fs)}", STOP_HAND,
+                       "; ".join(f"cmp -s {f} {f}{suffix} || late {f} {f}{suffix}" for f in fs))]
+                + [guard(f"undoable {f} {f}{suffix}", STOP_LATE, f"late {f} {f}{suffix}") for f in fs]
                 + [f"restore {f} {f}{suffix}" for f in fs])
+
+    def on_image(self, image: str) -> str:
+        """Дальше - только если сервис в compose на этом образе: на новом нельзя ни up, ни прежние данные."""
+        return guard(f"uses {self.svc} {_q(image)}", STOP_IMAGE)
+
+    def restore_image(self, suffix: str, image: str) -> list[str]:
+        """restore для смены образа. Прежний образ в compose уже есть (вернули руками, повтор) - файлы не трогаем."""
+        return ([f"if uses {self.svc} {_q(image)} 2>/dev/null; then", 'echo "в compose уже прежний образ, файлы не тронуты"', "else"]
+                + ["  " + x for x in self.restore(suffix)] + ["fi", self.on_image(image)])
 
     def diff(self, suffix: str) -> list[str]:
         return [f"diff {f}{suffix} {f} || true" for f in self.files]
@@ -536,6 +589,7 @@ def load_data(base: str, image: str) -> tuple[list[str], list[str]]:
     """(найти и проверить архив, пока ничего не изменено; остановить контейнер и вернуть из него данные).
     image - образ, к которому откат, строкой скрипта: имя в кавычках или $(...) с его id."""
     return ([guard(f"arc {_q(base)} {image}", STOP_NOARC), guard('own "$x1"', STOP_OWNER, 'hint "$bad"'),
+             guard('have "$x1"', STOP_NOIMG, '[ -z "$t" ] || echo "sudo docker pull $t"'),
              guard('arcok "$x1"', STOP_ARC), 'echo "данные вернутся к этому архиву, все записанное после него пропадет:"', 'ls -lh "$x1"'],
             ['docker stop "$c"', guard('untar "$x1"',
                                        "НЕ ВОССТАНОВЛЕНО: архив распаковался не целиком, контейнер остановлен, ошибка выше")])

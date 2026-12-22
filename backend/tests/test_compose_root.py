@@ -671,3 +671,141 @@ def test_script_uses_only_the_resolved_paths():
             use = [x for x in s["cmd"].split("\n") if "/app/stack" in x and "readlink -f" not in x and "$(l project.working_dir)" not in x]
             assert not use, s["id"]
             assert '\nown "$rd" && ' in s["cmd"] and '\ncd -- "$rd"\n' in s["cmd"]
+
+
+# --- правка руками и чужое ------------------------------------------------------------------------
+VAR = YML.replace(OLD.encode(), b"${IMG:-" + OLD.encode() + b"}")
+RC = "\necho rc=$?"
+
+
+def test_image_fixed_by_hand_is_undone_too(monkeypatch, tmp_path):
+    """НЕ ЗАМЕНЕНО, админ поправил сам, up прошел: откат возвращал данные, а compose оставлял на новом образе."""
+    y = _project(tmp_path, VAR)
+    cmd = _soft(monkeypatch, vols=["/v"])
+    run(tmp_path, _arc(tmp_path, cmd["c_data"]), **DATA, RUNS=A, IMG=OLD)
+    run(tmp_path, cmd["c_bak"])
+    assert run(tmp_path, cmd["img_set"])[-1].startswith("НЕ ЗАМЕНЕНО")
+    y.write_bytes(VAR.replace(OLD.encode(), NEW.encode()))
+    run(tmp_path, cmd["c_up"], IMG=NEW)
+    _log(tmp_path, clear=True)
+    assert run(tmp_path, _arc(tmp_path, cmd["c_undo_data"]) + RC, **DATA)[-1] == "rc=0"
+    log = _log(tmp_path)
+    assert y.read_bytes() == VAR and log.index("stop stack_web_1") < log.index(" up -d web")
+
+
+def test_data_is_not_restored_while_compose_is_on_the_new_image(monkeypatch, tmp_path):
+    y = _project(tmp_path, VAR)
+    cmd = _soft(monkeypatch, vols=["/v"])
+    undo = _arc(tmp_path, cmd["c_undo_data"]) + RC
+    run(tmp_path, _arc(tmp_path, cmd["c_data"]), **DATA, RUNS=A, IMG=OLD)
+    run(tmp_path, cmd["img_set"])
+    hand = VAR.replace(OLD.encode(), NEW.encode())
+    y.write_bytes(hand)  # и up руками, мимо шага
+    _log(tmp_path, clear=True)
+    out = run(tmp_path, undo, **DATA)
+    assert compose_cmd.STOP_HAND in out and out[-1] == "rc=1" and y.read_bytes() == hand
+    # копию сняли уже с нового вида: возвращать нечего, и это не повод вернуть старые данные под новый образ
+    for p in _files(y, ".bak-kervax"):
+        p.unlink()
+    run(tmp_path, cmd["c_bak"])
+    out = run(tmp_path, undo, **DATA)
+    assert out[-2:] == [compose_cmd.STOP_IMAGE, "rc=1"]
+    log = _log(tmp_path, clear=True)
+    assert "\nstop " not in log and "DATA" not in log and " up " not in log
+    # вернули строку руками - дальше откат идет сам
+    y.write_bytes(VAR)
+    assert run(tmp_path, undo, **DATA)[-1] == "rc=0"
+    assert "\nstop stack_web_1\n" in _log(tmp_path) and y.read_bytes() == VAR
+
+
+def test_undo_without_data_does_not_leave_the_new_image(monkeypatch, tmp_path):
+    y = _project(tmp_path, VAR)
+    cmd = _soft(monkeypatch)
+    run(tmp_path, cmd["img_set"])
+    y.write_bytes(VAR.replace(OLD.encode(), NEW.encode()))
+    out = run(tmp_path, cmd["c_undo"] + RC)
+    assert compose_cmd.STOP_HAND in out and out[-1] == "rc=1" and " up -d " not in _log(tmp_path)
+
+
+def test_privileged_and_preload_list_fixed_by_hand_are_undone(tmp_path):
+    yml = YML.replace(b"privileged: true\n  db", b"privileged: yes\n  db")
+    y = _project(tmp_path, yml)
+    b = _risk()
+    assert run(tmp_path, _cmd(b, "priv_off"))[-1].startswith("НЕ ИЗМЕНЕНО")
+    y.write_bytes(yml.replace(b"yes", b"no"))
+    run(tmp_path, _cmd(b, "up"))
+    run(tmp_path, _cmd(b, "undo"))
+    assert y.read_bytes() == yml
+    yml = b"services:\n  web:\n    command: postgres -c shared_preload_libraries=${LIBS}\n"
+    y.write_bytes(yml)
+    cfg = {"role": "app", "su": "on", "spl_src": "command line", "spl": "timescaledb", "cproj": "stack", "csvc": "web",
+           "cfiles": "/app/stack/docker-compose.yml", "cdir": "/app/stack"}
+    st = {s["id"]: s["cmd"] for s in db_health.pgss_fix({"engine": "pg", "container": "stack_web_1", "load": {"pss": "off"}, "cfg": cfg}, {})}
+    assert run(tmp_path, st["pgss_compose"])[-1].startswith("НЕ ДОБАВЛЕНО")
+    y.write_bytes(yml.replace(b"${LIBS}", b"timescaledb,pg_stat_statements"))
+    run(tmp_path, st["pgss_compose_up"])
+    run(tmp_path, st["pgss_undo_compose"])
+    assert y.read_bytes() == yml
+
+
+def test_undo_names_the_missing_image(monkeypatch, tmp_path):
+    """После docker image prune архив цел, но читать его нечем: скрипт говорил "архив не читается"."""
+    y = _project(tmp_path)
+    cmd = _soft(monkeypatch, vols=["/v"])
+    run(tmp_path, _arc(tmp_path, cmd["c_data"]), **DATA, RUNS=A, IMG=OLD)
+    run(tmp_path, cmd["img_set"])
+    undo, new = _arc(tmp_path, cmd["c_undo_data"]), y.read_bytes()
+    assert run(tmp_path, undo, **DATA, NOIMG=f"{A} {OLD}")[-2:] == [compose_cmd.STOP_NOIMG, f"sudo docker pull {OLD}"]
+    assert y.read_bytes() == new
+    # имя из .info - только похожее на образ
+    info = Path(f"{_tgz(tmp_path)}.info")
+    good = info.read_bytes()
+    for evil in ("x;id", "$(id)", "-v", "a b", "sha256:aa"):
+        info.write_bytes(f"{A}\n{evil}\n./data\n".encode())
+        by_id = undo.replace(f"arc /app/stack/../arc/stack_web_1 {OLD}", f"arc /app/stack/../arc/stack_web_1 {A}")
+        assert run(tmp_path, by_id, **DATA, NOIMG=f"{A} {evil}")[-1] == compose_cmd.STOP_NOIMG, evil
+    # тег скачали заново, id другой: tar берем из него
+    info.write_bytes(good)
+    _log(tmp_path, clear=True)
+    run(tmp_path, undo, **DATA, NOIMG=A)
+    assert f"--entrypoint tar {OLD} -xzpf" in _log(tmp_path) and y.read_bytes() == YML
+
+
+def test_undo_of_a_pull_names_the_missing_tag(monkeypatch, tmp_path):
+    _project(tmp_path)
+    monkeypatch.setattr(software, "_DATAFUL", frozenset({"nginx"}))
+    cmd = _soft(monkeypatch, "nginx:latest", "nginx-1.27", ver={"NGINX_VERSION": "1.27.4"}, vols=["/v"])
+    assert run(tmp_path, _arc(tmp_path, cmd["pull_undo_data"]), **DATA)[-1] == compose_cmd.STOP_NOOLD
+
+
+def test_tip_never_gives_away_a_directory_of_others(tmp_path):
+    """/home/bob, внутри проект alice: скрипт советовал отдать ей весь дом bob."""
+    need_sh()
+    fn = compose_cmd._FUNCS["hint"]
+    whose = "владелец этого пути не root и не владелец проекта: разберитесь, чей он"
+    (tmp_path / "stack" / "app").mkdir(parents=True)
+    (tmp_path / "stack" / "app" / "f.yml").write_bytes(b"x")
+
+    def tips(path, owned, rd="/app/stack/app", home=""):
+        out = run(tmp_path, f"po=1003 ku=999 rd={rd}\n{fn}\nhint {path}", OWN_PATH="*", OWNED=owned,
+                  PASSWD=":".join(["carl", "x", "1010", "1010", "", home, "/bin/sh"]))
+        return [x.split(" -- ")[0] for x in out if x.startswith("sudo ")], whose in out
+
+    other = "1000 1000 drwxr-xr-x bob bob"
+    assert tips("/app/stack", other) == ([], True)
+    assert tips("/app/stack", "0 0 drwxrwxrwx root root") == (["sudo chmod go-w"], False)
+    assert tips("/app/stack/app", other) == (["sudo chown 1003"], False)
+    assert tips("/app/stack/app/f.yml", other) == (["sudo chown 1003"], False)
+    assert tips("/app/stack/app", other, home="/app/stack/app") == ([], True)
+
+
+def test_env_link_through_a_link_is_replaced_not_chmodded(tmp_path):
+    y = _project(tmp_path)
+    (y.parent / "real.env").write_bytes(b"A=1\n")
+    _link(y.parent / "mid", "real.env")
+    _link(y.parent / ".env", "mid")
+    out = run(tmp_path, _cmd(_risk(), "bak"))
+    [tip] = [x for x in out if x.startswith("sudo ")]
+    assert tip.startswith("sudo ln -sfT -- '/") and tip.endswith("/stack/.env'") and "/stack/real.env' '/" in tip
+    run(tmp_path, tip)
+    assert compose_cmd.STOP_OWNER not in run(tmp_path, _cmd(_risk(), "bak"))
