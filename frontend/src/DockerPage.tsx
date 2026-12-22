@@ -31,7 +31,7 @@ import { CountryFlag } from './CountryFlag'
 import { FixSteps, useFixDone } from './FixSteps'
 import { dockRiskText, memLimChip, proxyBuilt, quietMode, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
 import { fmtRel } from './ServersPage'
-import { shq } from './shell'
+import { CONTAINER_RE, shq } from './shell'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
@@ -605,7 +605,7 @@ function NoBootWarning({ server: s, canAct, onChanged }: { server: Server; canAc
   const items = s.noboot?.docker ?? []
   const live = items.filter((x) => !x.muted)
   const muted = items.filter((x) => x.muted)
-  const plain = live.filter((x) => !x.autorm)
+  const plain = live.filter((x) => !x.autorm && CONTAINER_RE.test(x.name))
   const cmd = `docker update --restart unless-stopped ${plain.map((x) => shq(x.name)).join(' ')}`
   const toggle = (name: string, on: boolean) => {
     const key = NOBOOT_MUTE + name

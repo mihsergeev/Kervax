@@ -11,14 +11,14 @@
 """
 from __future__ import annotations
 
-import posixpath
 import re
 import shlex
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from app import tg_fmt
-from app.compose_cmd import verdict
+from app.compose_cmd import CONTAINER, KUBE_NAME, UNIT, Cmd, find_cmd, verdict, where
+from app.disk_fix import bad_chars
 
 LAG_WARN = 300  # реплика отстает на 5 минут - предупреждение
 LAG_CRIT = 1800  # на полчаса - проблема
@@ -797,17 +797,17 @@ def _psql(c: str, role: str, db: str, *sql: str, pod: tuple[str, str] | None = N
     return f'sudo docker exec {qc} psql -U "$(sudo docker exec {qc} printenv POSTGRES_USER)" {args}'
 
 
-def _compose(cf: dict) -> tuple[str, list[str], str] | None:
-    """(cd в каталог проекта, файлы относительно него, docker compose ... up) по меткам контейнера"""
-    d, proj, svc = str(cf.get("cdir") or ""), str(cf.get("cproj") or ""), str(cf.get("csvc") or "")
-    files = [f for f in str(cf.get("cfiles") or "").split(",") if f]
-    if not (d and proj and svc and files):
-        return None
-    q = shlex.quote
-    names = [posixpath.basename(f) if posixpath.dirname(f) == d.rstrip("/") else f for f in files]
-    up = (f"sudo docker compose -p {q(proj)} " + " ".join(f"-f {q(n)}" for n in names)
-          + f" up -d --no-deps -t {RESTART_WAIT} {q(svc)}")
-    return f"cd {q(d)}", names, up
+def _compose(c: str, cf: dict) -> Cmd | dict | None:
+    """Команды compose-проекта контейнера c по его меткам в отчете: скрипт root сверит их на ноде
+    (compose_cmd.root_script). None - не из compose, {"bad": True} - метки не прошли проверку"""
+    w = where({"compose": {"dir": cf.get("cdir"), "files": cf.get("cfiles"), "project": cf.get("cproj"),
+                           "service": cf.get("csvc")}})
+    return (w or None) if not w or w.get("bad") else Cmd(w, [(c, w["service"])])
+
+
+def _db_ok(name: str) -> bool:
+    """Имя базы для psql -d: "=" и "://" он принял бы за строку подключения к чужому серверу"""
+    return bool(name) and name[0] != "-" and not bad_chars(name) and "=" not in name and "://" not in name
 
 
 def pgss_fix(x: dict, rep: dict) -> list[dict]:
@@ -821,7 +821,7 @@ def pgss_fix(x: dict, rep: dict) -> list[dict]:
     c = str(x.get("container") or "")
     inv = next((d for d in (rep or {}).get("db_stats") or [] if isinstance(d, dict) and d.get("engine") == "pg"
                 and (d.get("container") or "") == c), {})
-    names = [str(d.get("name") or "") for d in inv.get("dbs") or [] if isinstance(d, dict)]
+    names = [n for d in inv.get("dbs") or [] if isinstance(d, dict) and _db_ok(n := str(d.get("name") or ""))]
     db = "postgres" if "postgres" in names or not names else names[0]
     role = str(cf.get("role") or "")
     if not role:
@@ -830,9 +830,14 @@ def pgss_fix(x: dict, rep: dict) -> list[dict]:
         role = "postgres" if "postgres" in users else users[0] if len(users) == 1 else ""
 
     pod = _pod(c, cf)
+    kc = str(cf.get("kc") or "")
+    if bad_chars(role) or (not all(KUBE_NAME.fullmatch(x) for x in (*pod, *([kc] if kc else []))) if pod
+                           else c and not CONTAINER.fullmatch(c)):
+        # значение из отчета не прошло проверку: команд нет, что сделать - словами
+        return [{"id": "pgss_unsafe"}]
 
     def sql(*s: str) -> str:
-        return _psql(c, role, db, *s, pod=pod, kc=str(cf.get("kc") or ""))
+        return _psql(c, role, db, *s, pod=pod, kc=kc)
 
     create = {"id": "pgss_create", "arg": db, "cmd": sql(f"CREATE EXTENSION IF NOT EXISTS {PGSS}")}
     check = {"id": "pgss_check", "cmd": sql(f"SHOW {_SPL}", f"SELECT count(*) FROM {PGSS}")}
@@ -842,6 +847,7 @@ def pgss_fix(x: dict, rep: dict) -> list[dict]:
     if pod:
         return _pgss_pod(cf, pod, sql, create, check)
     unit = str(cf.get("unit") or "")
+    unit = unit if UNIT.fullmatch(unit) else ""
     restart = ({"id": "pgss_restart", "cmd": f"sudo docker restart -t {RESTART_WAIT} {q(c)}"} if c else
                {"id": "pgss_restart_host", "arg": unit, "cmd": f"sudo systemctl restart {q(unit or 'postgresql')}"})
     drop = sql(f"DROP EXTENSION IF EXISTS {PGSS}")
@@ -866,28 +872,29 @@ def pgss_fix(x: dict, rep: dict) -> list[dict]:
                 {"id": "pgss_undo", "undo": True, "arg": ", ".join(libs),
                  "cmd": sql(f"DROP EXTENSION IF EXISTS {PGSS}", _spl_sql(libs)) + "\n" + restart["cmd"]}]
     # задан в команде запуска: ALTER SYSTEM его не перебьет
-    cmp = _compose(cf) if c else None
-    if cmp is None:
+    cm = _compose(c, cf) if c else None
+    if isinstance(cm, dict):
+        return [create, {"id": "pgss_unsafe", "arg": ",".join(new), "cmd": find_cmd([c])}, check]
+    if cm is None:
         look = (f"sudo docker inspect -f '{{{{json .Config.Cmd}}}}' {q(c)}" if c else f"systemctl cat {q(unit or 'postgresql')}")
         return [create, {"id": "pgss_cmdline", "arg": ",".join(new), "cmd": look}, *([] if c else [restart]), check]
-    cd, files, up = cmp
-    svc = str(cf.get("csvc") or "")
-    if len(files) == 1 and libs and _SPL_RAW_RX.match(spl):
-        f, bak = q(files[0]), q(files[0] + ".bak-kervax")
+    up = f"{cm.dc} up -d --no-deps -t {RESTART_WAIT} {cm.svc}"
+    if len(cm.files) == 1 and libs and _SPL_RAW_RX.match(spl):
+        f, bak = cm.files[0], ".bak-kervax"
         rx = spl.replace(".", "\\.")
-        edit = {"id": "pgss_compose", "arg": svc, "cmd": "\n".join([
-            cd, f"sudo cp -p {f} {bak}",
-            f"sudo sed -i -E 's/({_SPL}=[^A-Za-z0-9_]?{rx})([^A-Za-z0-9_,]|$)/\\1,{PGSS}\\2/' {f}", f"diff {bak} {f}",
+        edit = {"id": "pgss_compose", "arg": cm.w["service"], "cmd": cm.root([
+            *cm.backup(bak),
+            f"sed -i -E 's/({_SPL}=[^A-Za-z0-9_]?{rx})([^A-Za-z0-9_,]|$)/\\1,{PGSS}\\2/' {f}", *cm.diff(bak),
             # sed, не нашедший строку, молчит: без этой строки перезапускали бы с прежним списком
             verdict(f"grep -qE '{_SPL}=[^[:space:]]*{PGSS}' {f}", "pg_stat_statements добавлен",
                     "НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками")])}
-        undo = "\n".join([drop, cd, f"sudo cp -p {bak} {f}", up])
+        undo = cm.root([*cm.restore(bak), up], bak)
     else:
         edit = {"id": "pgss_compose_grep", "arg": ",".join(new),
-                "cmd": "\n".join([cd, f"grep -n {_SPL} " + " ".join(q(n) for n in files)])}
-        undo = "\n".join([drop, cd, up])
-    return [create, edit, {"id": "pgss_compose_up", "cmd": "\n".join([cd, up])}, check,
-            {"id": "pgss_undo_compose", "undo": True, "cmd": undo}]
+                "cmd": f"cd {q(cm.w['dir'])}\ngrep -n -- {_SPL} {' '.join(cm.files)}"}
+        undo = cm.root([up])
+    return [create, edit, {"id": "pgss_compose_up", "cmd": cm.root([up])}, check,
+            {"id": "pgss_undo_compose", "undo": True, "cmd": f"{drop}\n{undo}"}]
 
 
 def _pgss_pod(cf: dict, pod: tuple[str, str], sql, create: dict, check: dict) -> list[dict]:

@@ -1,0 +1,198 @@
+"""Значения из отчета ноды в командах от root вне compose: порты SSH, файлы ключей учеток, база и юнит
+PostgreSQL, имена Kubernetes. Отчет пишет агент без root, команду админ копирует в свой shell: чужое
+значение не должно дать ни своей команды, ни записи от root по чужому пути."""
+import json
+import re
+import shlex
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app import access_audit, collector, db_health, ssh_audit
+from tests.root_sh import run
+
+NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
+EVIL = ["x\nid", "x;id", "$(id)", "`id`", "x' id '", "-x", "--privileged", "/tmp/x", "x y", "x\u202ey"]
+
+
+# -- SSH: порты и ключ --
+@pytest.mark.parametrize("bad", ["22'; id > /root/x; echo '", "22\n", "0", "65536", "-22", "2²", "22 23", True, None, [22], 22.5])
+def test_ssh_port_is_a_number(bad):
+    srv = SimpleNamespace(last_report={"os": "Ubuntu 24.04", "extras": {"changes": {"ssh": {"ports": [bad, 2221, "22"]}}}},
+                          changes={}, alert_mutes=[], exposure=None)
+    ssh = ssh_audit.block(srv.last_report)
+    assert ssh["ports"] == [2221, 22]
+    # и там, где блок берут не через block()
+    raw = srv.last_report["extras"]["changes"]["ssh"]
+    guard = next(x for x in ssh_audit.password_fix(srv, raw, NOW) if x["id"] == "ssh_guard")
+    assert guard["arg"] == "2221,22" and "port = 2221,22\\n" in guard["cmd"]
+    # одни негодные порты - как будто блока нет
+    assert ssh_audit.block({"extras": {"changes": {"ssh": {"ports": [bad]}}}}) is None
+    assert ssh_audit.block({"extras": {"changes": {"ssh": {"ports": "22"}}}}) is None
+
+
+def test_key_is_added_by_the_account_itself():
+    cmd = ssh_audit._add_key("deploy")
+    assert "chown" not in cmd and "tee" not in cmd and "| sudo runuser -u deploy -- sh -c " in cmd
+    assert all(ssh_audit._add_key(x) is None for x in [*EVIL, "bob\n"])
+
+
+# -- учетки: файлы ключей --
+def _acc(files, uid=1000):
+    a = {"name": "bob" if uid else "toor", "uid": uid, "pw": "L"}
+    return {s["id"]: s.get("cmd", "") for s in access_audit.disable_fix(a, files, False, False)}
+
+
+def test_key_paths_of_the_report_never_reach_the_command():
+    for path in ("/etc/shadow", "/home/kervax/x", "/x\nid", "/x'; id; '"):
+        assert _acc([path]) == _acc(["/home/bob/.ssh/authorized_keys"])
+
+
+def _home(tmp_path, *names):
+    d = tmp_path / "stack" / ".ssh"
+    d.mkdir(parents=True)
+    for n in names:
+        (d / n).write_bytes(n.encode())
+    return d
+
+
+def test_account_renames_its_own_keys_and_back(tmp_path):
+    """Каталог учетки: переименовывает она сама (runuser), а не root. Список файлов - из sshd"""
+    d = _home(tmp_path, "authorized_keys", "authorized_keys2", "id_ed25519")
+    st = _acc(["/any"])
+    own = {"OWN_PATH": "*/stack*", "OWNED": "1000 1000 drwx------ bob bob"}
+    run(tmp_path, st["acc_off"], **own)
+    assert sorted(x.name for x in d.iterdir()) == ["authorized_keys.disabled", "authorized_keys2.disabled", "id_ed25519"]
+    log = (tmp_path / "log").read_text(encoding="utf-8").split("\n")
+    assert log[:3] == ["usermod -e 1 bob", "runuser bob: mv", "runuser bob: mv"]
+    run(tmp_path, st["acc_undo"], USERMOD="3", **own)  # -U отказал - ключи все равно на месте
+    assert sorted(x.name for x in d.iterdir()) == ["authorized_keys", "authorized_keys2", "id_ed25519"]
+    # свой AuthorizedKeysFile: %h, %u, %U и %%
+    (d / "k-bob-1000%").write_bytes(b"k")
+    out = run(tmp_path, st["acc_off"], KEYS="none .ssh/nope %h/.ssh/k-%u-%U%%", **own)
+    assert (d / "k-bob-1000%.disabled").exists() and (d / "authorized_keys").exists() and "k-bob-1000% -> " in out[-1]
+    # ключей нет - сказать; блокировка не прошла - ключи не трогать
+    assert run(tmp_path, st["acc_off"], KEYS=".ssh/nope", **own)[-1] == access_audit.NO_KEYS
+    run(tmp_path, st["acc_off"], USERMOD="3", **own)
+    assert (d / "authorized_keys").exists()
+
+
+def test_root_renames_only_where_nobody_else_can_write(tmp_path):
+    d = _home(tmp_path, "authorized_keys")
+    toor = _acc(["/any"], uid=0)["acc_root_keys"]
+    # второй root с каталогом чужого пользователя: runuser был бы тем же root, поэтому стоп
+    for owned in ("1000 1000 drwx------ bob bob", "0 0 drwxrwxr-x root root", "0 0 drwxrwxrwt root root"):
+        out = run(tmp_path, toor, ACC_UID="0", OWN_PATH="*/stack*", OWNED=owned)
+        assert out[-1] == access_audit.STOP_KEYS and (d / "authorized_keys").exists(), owned
+    # все каталоги только root - переименовывает root
+    (tmp_path / "log").write_bytes(b"")
+    run(tmp_path, toor, ACC_UID="0")
+    assert (d / "authorized_keys.disabled").exists() and "runuser" not in (tmp_path / "log").read_text(encoding="utf-8")
+
+
+def test_root_does_not_follow_a_symlinked_key_directory(tmp_path):
+    """~/.ssh - симлинк в чужой каталог: сам каталог root-овый, но путь ведет через симлинк"""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "authorized_keys").write_bytes(b"k")
+    (tmp_path / "stack").mkdir()
+    try:
+        (tmp_path / "stack" / ".ssh").symlink_to(victim, target_is_directory=True)
+    except OSError:
+        pytest.skip("симлинки недоступны")
+    assert run(tmp_path, _acc(["/any"], uid=0)["acc_root_keys"], ACC_UID="0")[-1] == access_audit.STOP_KEYS
+    assert (victim / "authorized_keys").exists()
+    # у обычной учетки - от ее имени: чужой каталог ее не пустит
+    run(tmp_path, _acc(["/any"])["acc_off"])
+    assert "runuser bob: mv" in (tmp_path / "log").read_text(encoding="utf-8")
+
+
+# -- PostgreSQL --
+CF = {"role": "app", "su": "on", "spl_src": "command line", "spl": "timescaledb", "cproj": "app", "csvc": "db",
+      "cfiles": "/srv/app/compose.yml", "cdir": "/srv/app"}
+
+
+def _pg(container="app-db-1", dbs=("postgres",), **cf):
+    x = {"engine": "pg", "container": container, "load": {"pss": "off"}, "cfg": CF | cf}
+    rep = {"db_stats": [{"engine": "pg", "container": container, "dbs": [{"name": d} for d in dbs], "users": ["app"]}]}
+    return db_health.pgss_fix(x, rep)
+
+
+@pytest.mark.parametrize("field", ["cproj", "csvc", "cdir", "cfiles"])
+def test_pg_compose_labels_are_checked(field):
+    for bad in EVIL:
+        v = {"cdir": f"/srv/{bad}\nid", "cfiles": f"/srv/app/{bad}\n.yml"}.get(field, bad)
+        fix = _pg(**{field: v})
+        assert [s["id"] for s in fix] == ["pgss_create", "pgss_unsafe", "pgss_check"], bad
+        assert not any(v.strip() in s["cmd"] for s in fix) and "sed" not in str(fix), bad
+
+
+def test_pg_container_pod_unit_and_database_names():
+    for bad in EVIL:
+        assert _pg(container=bad) == [{"id": "pgss_unsafe"}], bad
+        assert _pg(container=f"ns/{bad}", rt="pod") == [{"id": "pgss_unsafe"}], bad
+        assert _pg(container="ns/pg-0", rt="pod", kc=bad) == [{"id": "pgss_unsafe"}], bad
+        steps = _pg(container="", spl_src="default", unit=bad)
+        assert next(s for s in steps if s["id"] == "pgss_restart_host")["cmd"] == "sudo systemctl restart postgresql"
+    assert len(_pg(container="ns/pg-0", rt="pod", kc="pg", spl_src="default")) == 5
+    # "база" со строкой подключения увела бы psql на чужой сервер
+    for bad in ("host=192.0.2.1 user=x", "postgresql://192.0.2.1/x", "-c", "x\ny"):
+        assert " -d shop " in _pg(dbs=(bad, "shop"))[0]["cmd"]
+
+
+def test_pg_shared_directory_is_checked_on_the_node(tmp_path):
+    (tmp_path / "stack").mkdir()
+    y = tmp_path / "stack" / "compose.yml"
+    y.write_bytes(b"services:\n  db:\n    command: -c shared_preload_libraries=timescaledb\n")
+    cmd = {s["id"]: s["cmd"] for s in _pg(cproj="stack", cdir="/app/stack", cfiles="/app/stack/compose.yml")}
+    lab = {"L_SERVICE": "db", "L_FILES": "/app/stack/compose.yml"}
+    assert "СТОП: метки" in run(tmp_path, cmd["pgss_compose"], **lab | {"L_DIR": "/app/other"})[-1]
+    assert any("СТОП: путь" in x for x in run(tmp_path, cmd["pgss_compose"], OWN_PATH="*/stack", OWNED="999 999 drwxr-xr-x kervax kervax", **lab))
+    assert b"pg_stat" not in y.read_bytes()
+    assert run(tmp_path, cmd["pgss_compose"], **lab)[-1] == "pg_stat_statements добавлен"
+    assert b"=timescaledb,pg_stat_statements\n" in y.read_bytes()
+    run(tmp_path, cmd["pgss_undo_compose"], **lab)
+    assert b"pg_stat" not in y.read_bytes()
+
+
+# -- Kubernetes --
+def test_flux_hint_takes_only_kubernetes_names():
+    def text(where):
+        return str(collector.flux_state({"flux": [{"ready": False, "reason": "HealthCheckFailed", "kind": "Kustomization", "where": where}]}))
+    assert "kubectl -n apps describe kustomization web" in text("apps/web")
+    for bad in ("x;id", "$(id)", "-x", "a b"):
+        assert f"-n {bad}" not in text(f"{bad}/web") and f"kustomization {bad}" not in text(f"apps/{bad}")
+
+
+# -- команды, которые собирает фронт --
+FRONT = Path(__file__).resolve().parents[2] / "frontend"
+
+
+def test_front_commands_use_name_lists():
+    if not (FRONT / "src").is_dir():
+        pytest.skip("нет исходников фронта")
+    src = {n: (FRONT / "src" / n).read_text(encoding="utf-8") for n in ("VulnsCard.tsx", "KubeRestarts.tsx", "DockerPage.tsx", "shell.ts")}
+    assert ".filter((p) => DEB_PKG_RE.test(p))" in src["VulnsCard.tsx"]
+    assert ".every((x) => KUBE_NAME_RE.test(x))" in src["KubeRestarts.tsx"] and "named ? <CopyCmd" in src["KubeRestarts.tsx"]
+    assert "!x.autorm && CONTAINER_RE.test(x.name)" in src["DockerPage.tsx"]
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("нет node")
+    pkg = re.search(r"DEB_PKG_RE = (/.*/)\n", src["shell.ts"]).group(1)
+    names = ["libstdc++6", "openssl", "libc6:amd64", "g++", "-oDPkg::Pre-Invoke::=id", "openssh-server-", "bash=1", "./x.deb", "x y"]
+    out = subprocess.run([node, "-e", f"console.log(JSON.stringify({json.dumps(names)}.filter((x) => {pkg}.test(x))))"],
+                         capture_output=True, text=True, timeout=60, check=True).stdout
+    assert json.loads(out) == names[:4]
+
+
+def test_add_key_script_writes_into_the_given_home(tmp_path):
+    cmd = ssh_audit._add_key("deploy").replace("~deploy", "/app/stack")
+    (tmp_path / "stack").mkdir()
+    run(tmp_path, cmd)
+    run(tmp_path, cmd)
+    assert (tmp_path / "stack" / ".ssh" / "authorized_keys").read_text() == "<public-key>\n" * 2
+    assert shlex.split(cmd)[:4] == ["echo", "<public-key>", "|", "sudo"]

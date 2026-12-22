@@ -3,6 +3,7 @@ import { muteServerKeys, type KubeLast, type KubeRestartPod, type KubeRestarts, 
 import { useI18n } from './i18n'
 import { LockedLogs } from './LogsLocked'
 import { shortList } from './serverUtils'
+import { KUBE_NAME_RE } from './shell'
 
 // Раздел "Перезапуски" окна кластера: сюда ведет алерт kube_restarts. У каждого пода, который
 // перезапускался за сутки, - когда, как кончился прошлый запуск (OOMKilled при лимите, убит по
@@ -82,6 +83,8 @@ function RestartRow({
   const times = p.times.slice().reverse()
   const kc = kubectlOf(flavor)
   const c = p.last?.c ? ` -c ${p.last.c}` : ''
+  // имена с ноды: команду даем, только если они похожи на имена Kubernetes
+  const named = [p.ns, p.name, ...(p.last?.c ? [p.last.c] : [])].every((x) => KUBE_NAME_RE.test(x))
   const cmds = `${kc} -n ${p.ns} logs ${p.name}${c} --previous --tail 100\n${kc} -n ${p.ns} describe pod ${p.name}`
   const prevOk = verAtLeast(s.agent_version, PREV_LOGS_AGENT)
   return (
@@ -150,7 +153,7 @@ function RestartRow({
             </button>
           )}
         </div>
-        <CopyCmd text={cmds} />
+        {named ? <CopyCmd text={cmds} /> : <div className="muted small">{t('Имя пода, контейнера или namespace не похоже на имя Kubernetes, команды не показаны.')}</div>}
       </div>
     </div>
   )

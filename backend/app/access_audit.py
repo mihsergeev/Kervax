@@ -33,7 +33,7 @@ import shlex
 from datetime import datetime, timedelta
 
 from app import changes as srv_changes
-from app import ssh_audit, tg_fmt
+from app import compose_cmd, ssh_audit, tg_fmt
 from app.models import Server
 
 MUTE_PREFIX = "access:"
@@ -159,40 +159,88 @@ def _key_files(snap: dict) -> dict[str, list[str]]:
     return out
 
 
+# Файлы ключей учетки $u: их список скрипт берет на ноде из sshd (AuthorizedKeysFile, как helper), а не
+# из отчета - путь из отчета увел бы mv от root в чужой файл. Каталог ключей обычно принадлежит самой
+# учетке, и между проверкой и mv она может подменить его симлинком. Поэтому переименовывает сама
+# учетка (runuser): дальше ее же прав симлинк не уведет. От root - только если каталог и все его предки
+# без симлинков и доступны на запись одному root (/root/.ssh, /etc/ssh/keys): подменить там некому
+STOP_KEYS = "СТОП: файл ключей не переименован, каталог открыт не только root или не пускает учетку, поправьте руками"
+NO_KEYS = "НЕ НАЙДЕНО: файлов ключей этой учетки нет"
+_KEYS_FN = """i=$(id -u -- "$u")
+h=$(getent passwd "$u" | cut -d: -f6)
+set -f
+full() {
+  s=$1 r=
+  while :; do
+    case $s in *"%"*) ;; *) break ;; esac
+    r=$r${s%%"%"*}
+    s=${s#*"%"}
+    case $s in h*) r=$r$h ;; u*) r=$r$u ;; U*) r=$r$i ;; "%"*) r=$r% ;; esac
+    s=${s#?}
+  done
+  case $r$s in /*) printf '%s\\n' "$r$s" ;; *) printf '%s\\n' "$h/$r$s" ;; esac
+}
+only_root() {
+  [ "$(readlink -f -- "$1")" = "$1" ] || return 1
+  d=$1
+  while :; do
+    case "$(stat -c '%u %A' -- "$d")" in "0 d"????w*|"0 d"???????w*) return 1 ;; "0 d"*) ;; *) return 1 ;; esac
+    [ "$d" = / ] && return 0
+    d=$(dirname -- "$d")
+  done
+}
+move() {
+  if only_root "$(dirname -- "$1")"; then mv -T -- "$1" "$2"
+  elif [ "$i" != 0 ]; then runuser -u "$u" -- mv -T -- "$1" "$2"
+  else return 1; fi
+}
+pat=$(sshd -T 2>/dev/null | sed -n 's/^authorizedkeysfile //p' | head -n 1 || true)
+n=0"""
+
+
+def _keys_cmd(name: str, back: bool, before: str) -> str:
+    """Скрипт root: before (блокировка или ее снятие), потом ключи учетки в *.disabled (back - обратно)."""
+    src, dst = ('"$f.disabled"', '"$f"') if back else ('"$f"', '"$f.disabled"')
+    stop = compose_cmd.guard(f"move {src} {dst}", STOP_KEYS)
+    return compose_cmd.as_root([
+        f"u={shlex.quote(name)}", *_KEYS_FN.split("\n"), *([before] if before else []),
+        "for p in ${pat:-.ssh/authorized_keys .ssh/authorized_keys2}; do",
+        '  f=$(full "$p")', f"  [ -f {src} ] || continue", f"  {stop}", f"  echo {src} '->' {dst}", "  n=$((n+1))", "done",
+        compose_cmd.guard('[ "$n" -gt 0 ]', NO_KEYS)])
+
+
 def disable_fix(a: dict, files: list[str], root_pass: bool, alone: bool) -> list[dict]:
     """Как отключить заброшенную учетку a (из accounts): [{"id", "arg", "cmd"?, "alt"?, "undo"?}].
-    files - ее файлы ключей, root_pass - пускает ли SSH root по паролю, alone - больше входить некем.
-    Отключение - один шаг acc_off*/acc_root_*: блокировка и ключи одной командой через &&, перед ним
+    files - ее файлы ключей из отчета (есть ли что переименовать; сами пути скрипт находит на ноде),
+    root_pass - пускает ли SSH root по паролю, alone - больше входить некем.
+    Отключение - один шаг acc_off*/acc_root_*: блокировка и ключи одной командой, перед ним
     у обычной учетки проверка acc_check; откат (undo) и удаление (alt) фронт прячет под свертку."""
     name = a["name"]
     if alone:
         return [{"id": "acc_alone", "arg": name}]
     if not ssh_audit.NAME_OK.match(name):
         return []
-    # ключи переименовываются, а не удаляются: вернуть - mv обратно
-    hide = [f"sudo mv {shlex.quote(f)} {shlex.quote(f + '.disabled')}" for f in files]
-    back = [f"sudo mv {shlex.quote(f + '.disabled')} {shlex.quote(f)}" for f in files]
     lock = a["pw"] == "P"
     steps = []
     if a["uid"] == 0:
         # пароль root для консоли не трогаем, если по SSH паролем root и так не пускают
         lock = lock and root_pass
-        off = ([f"sudo passwd -l {name}"] if lock else []) + hide
-        undo = ([f"sudo passwd -u {name}"] if lock else []) + back
+        off, undo = (f"passwd -l {name}", f"passwd -u {name}") if lock else ("", "")
         sid = "acc_root_off" if lock and files else "acc_root_lock" if lock else "acc_root_keys"
     else:
         steps.append({"id": "acc_check", "arg": name, "cmd": (
             f"ps -u {name} -o pid,lstart,args\nsudo crontab -l -u {name}\nls /var/lib/systemd/linger/\n"
             f"grep -rlxF 'User={name}' /etc/systemd/system /lib/systemd/system")})
         # -L только у заданного пароля: у заблокированного -U потом не снимется
-        off = [f"sudo usermod {'-L ' if lock else ''}-e 1 {name}"] + hide
-        undo = [f"sudo usermod {'-U ' if lock else ''}-e '' {name}"] + back
+        off, undo = f"usermod {'-L ' if lock else ''}-e 1 {name}", f"usermod {'-U ' if lock else ''}-e '' {name}"
         sid = "acc_off" if files else "acc_off_nokeys"
-    if not off:
+    if not off and not files:
         return steps
-    # && в конце строки: shell ждет продолжения, ключи не трогаются, если блокировка не прошла
-    steps.append({"id": sid, "arg": name, "cmd": " &&\n".join(off)})
-    steps.append({"id": "acc_undo", "undo": True, "arg": name, "cmd": "\n".join(undo)})
+    # ключи переименовываются, а не удаляются: вернуть - mv обратно. Скрипт под set -e: ключи не
+    # трогаются, если блокировка не прошла, а при откате возвращаются и тогда, когда -U отказал
+    steps.append({"id": sid, "arg": name, "cmd": _keys_cmd(name, False, off) if files else f"sudo {off}"})
+    steps.append({"id": "acc_undo", "undo": True, "arg": name,
+                  "cmd": _keys_cmd(name, True, undo and f"{undo} || true") if files else f"sudo {undo}"})
     if a["uid"] != 0:
         steps.append({"id": "acc_delete", "alt": True, "arg": name, "cmd": f"sudo userdel {name}"})
     return steps

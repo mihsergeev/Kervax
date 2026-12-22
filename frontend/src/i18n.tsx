@@ -7555,6 +7555,18 @@ const EN: Record<string, string> = {
     'NOT REMOVED: the container still has the docker socket',
   'СТОП: метки контейнера не совпали с тем, что показывает панель, ничего не изменено':
     'STOP: the container labels do not match what the panel shows, nothing changed',
+  'СТОП: файл ключей не переименован, каталог открыт не только root или не пускает учетку, поправьте руками':
+    'STOP: the key file was not renamed, its directory is open to someone other than root or refuses the account, fix it by hand',
+  'НЕ НАЙДЕНО: файлов ключей этой учетки нет':
+    'NOT FOUND: this account has no key files',
+  'СТОП: этот tar пишет по симлинкам, ничего не изменено, распакуйте архив руками':
+    'STOP: this tar writes through symlinks, nothing changed, unpack the archive by hand',
+  'Имена части контейнеров или сервисов в отчете агента не прошли проверку панели, в командах их нет: сверить на ноде, что еще не поднимется после перезагрузки.':
+    'Some container or service names in the agent report did not pass the panel check and are left out of the commands: check on the node what else will not come back after a reboot.',
+  'Значения экземпляра в отчете агента не прошли проверку панели, готовых команд для правки нет. Контейнер, папку и файлы compose сверить на ноде, shared_preload_libraries дописать руками.':
+    'The values of this instance in the agent report did not pass the panel check, so there are no ready commands for the change. Check the container, the compose directory and files on the node and add to shared_preload_libraries by hand.',
+  'Имя пода, контейнера или namespace не похоже на имя Kubernetes, команды не показаны.':
+    'The pod, container or namespace name does not look like a Kubernetes name, commands are not shown.',
   'СТОП: путь проекта доступен на запись не только владельцу проекта и root, ничего не изменено, поправьте руками':
     'STOP: the project path is writable by someone other than the project owner and root, nothing changed, fix it by hand',
   'pg_stat_statements добавлен':

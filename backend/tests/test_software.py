@@ -484,7 +484,9 @@ def test_fix_image_with_data(monkeypatch):
         "printf '%s\\n' \"$m\" | tar -czpf /var/backups/kervax-upgrade/mon-grafana.tgz -T - || true",
         "docker start mon-grafana", "ls -lh /var/backups/kervax-upgrade"]
     assert "/srv/mon" not in cmd["c_data"] and "mon_plugins" not in cmd["c_data"]
-    assert body(cmd["c_undo_data"]) == [
+    # busybox tar пошел бы по симлинку внутри тома: стоп до первой записи
+    assert body(cmd["c_undo_data"])[0].startswith("tar --version 2>/dev/null | grep -q 'GNU tar' || { echo \"СТОП: ")
+    assert body(cmd["c_undo_data"])[1:] == [
         "cp docker-compose.yml.bak docker-compose.yml", "docker compose -p mon stop grafana",
         "tar -xzpf /var/backups/kervax-upgrade/mon-grafana.tgz -C / || true", "docker compose -p mon up -d grafana"]
     # нет копии данных - стоп до первой записи

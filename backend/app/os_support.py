@@ -40,7 +40,7 @@ import re
 import shlex
 from datetime import date, datetime, timezone
 
-from app import reboot_survive
+from app import compose_cmd, reboot_survive
 
 MUTE_PREFIX = "osupd:"
 # заглушка перезагрузки до нового: osupd:reboot@<отпечаток>; у других видов так же, osupd:<вид>@
@@ -296,12 +296,17 @@ def _fix(kind: str, rep: dict, now: datetime, mutes: set[str]) -> list[dict]:
             dc = [c["name"] for c in reboot_survive.containers(rep)
                   if reboot_survive.MUTE_PREFIX + c["name"] not in mutes and not c["autorm"]]
             un = [x["unit"] for x in reboot_survive.units(rep, now) if reboot_survive.MUTE_PREFIX + x["unit"] not in mutes]
-            # имена - из отчета агента, а команду человек копирует в root-шелл: "x;curl ..|sh" в
-            # имени контейнера стал бы его командой. shlex.quote обычные имена оставляет как есть
-            if dc:
-                steps.append({"id": "noboot_docker", "cmd": "sudo docker update --restart unless-stopped " + _args(dc)})
-            if un:
-                steps.append({"id": "noboot_units", "cmd": "sudo systemctl enable " + _args(un)})
+            # имена - из отчета агента, а команду человек копирует в root-шелл: "x;curl ..|sh" в имени
+            # контейнера стал бы его командой, а systemctl enable /tmp/x.service подключил бы чужой
+            # юнит. Только имена по белому списку, про остальные - словами
+            ok_dc = [n for n in dc if compose_cmd.CONTAINER.fullmatch(n)]
+            ok_un = [n for n in un if compose_cmd.UNIT.fullmatch(n)]
+            if ok_dc:
+                steps.append({"id": "noboot_docker", "cmd": "sudo docker update --restart unless-stopped " + _args(ok_dc)})
+            if ok_un:
+                steps.append({"id": "noboot_units", "cmd": "sudo systemctl enable " + _args(ok_un)})
+            if len(ok_dc) + len(ok_un) < len(dc) + len(un):
+                steps.append({"id": "noboot_bad"})
         return steps + [{"id": "reboot", "cmd": "sudo reboot"}]
     if kind == "eol":
         os_name = str(rep.get("os") or "")

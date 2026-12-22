@@ -580,6 +580,7 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
     if p in _DATAFUL and data:
         copy = [{"id": "c_data", "cmd": _copy_data(name, tgz)}]
         restore, arc = [f"{w.dc} stop {w.svc}", f"tar -xzpf {tgz} -C / || true"], (f"{_BAK}/{name}.tgz",)
+    tar = [compose_cmd.tar_guard()] if restore else []
     files = " ".join(w.files)
     if mode == "image":
         new = a["new"]
@@ -593,7 +594,7 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
             {"id": "c_up", "cmd": w.root(up_check + [verdict(
                 image_is(name, new), "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")])},
             {"id": "c_undo_data" if restore else "c_undo", "undo": True,
-             "cmd": w.root(w.restore(".bak") + restore + up, ".bak", arc)},
+             "cmd": w.root(tar + w.restore(".bak") + restore + up, ".bak", arc)},
             down]
     if mode == "pull":
         old = q(_retag(image, "kervax-old"))
@@ -603,7 +604,7 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
                 f"[ \"$(docker inspect -f '{{{{.Image}}}}' {cn})\" != \"$(docker image inspect -f '{{{{.Id}}}}' {old})\" ]",
                 "контейнер на свежем образе", "ОБРАЗ ТОТ ЖЕ: автор образа его еще не пересобрал")])},
             {"id": "pull_undo_data" if restore else "pull_undo", "undo": True,
-             "cmd": w.root([f"docker tag {old} {q(image)}"] + restore + up, "", arc)},
+             "cmd": w.root(tar + [f"docker tag {old} {q(image)}"] + restore + up, "", arc)},
             down]
     return notes + find + copy + [
         {"id": "rb_from", "cmd": w.root(["grep -rn --include='Dockerfile*' '^FROM' . || true"])},

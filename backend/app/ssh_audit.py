@@ -60,7 +60,16 @@ NAME_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*\$?\Z")  # \Z: $ пропуск�
 def block(rep: dict) -> dict | None:
     ch = ((rep or {}).get("extras") or {}).get("changes")
     ssh = ch.get("ssh") if isinstance(ch, dict) else None
-    return ssh if isinstance(ssh, dict) and ssh.get("ports") else None
+    ports = port_list(ssh) if isinstance(ssh, dict) else []
+    return ssh | {"ports": ports} if ports else None
+
+
+def port_list(ssh: dict) -> list[int]:
+    """Порты SSH из отчета: только целые 1..65535 (числом или строкой цифр). Они идут в команду
+    fail2ban, и "22'; ..." вместо порта стал бы командой в shell админа."""
+    raw = ssh.get("ports")
+    return [int(p) for p in (raw if isinstance(raw, list) else [])
+            if re.fullmatch(r"[0-9]{1,5}", str(p)) and 1 <= int(p) <= 65535]
 
 
 def _password_path(pw: str, kbd: str, pam: str, methods: str) -> bool:
@@ -98,7 +107,7 @@ def internet_open(srv: Server, ssh: dict, now: datetime) -> bool | None:
     ts = open_ports.scanned_at(srv)
     if not ex or ts is None or now - ts > open_ports.FRESH or open_ports.from_panel(srv):
         return None
-    ports = {int(p) for p in ssh.get("ports") or [] if str(p).isdigit()}
+    ports = set(port_list(ssh))
     alien = open_ports.foreign(srv)  # там отвечает другой сервер
     rows = [x for x in open_ports.marked_rows(srv, ex.get("ports") or []) if x.get("port") in ports
             and x.get("ip") not in alien]
@@ -111,7 +120,7 @@ def internet_open(srv: Server, ssh: dict, now: datetime) -> bool | None:
 def allowlisted(srv: Server, ssh: dict) -> bool:
     """Файрвол ноды пускает на все порты SSH только с конкретных сетей (или никого), остальным
     отказ - по свежему отчету helper'а (changes-setup 0.7, open_ports.allow_nets)."""
-    ports = [int(p) for p in ssh.get("ports") or [] if str(p).isdigit()]
+    ports = port_list(ssh)
     return bool(ports) and all(open_ports.allow_nets(srv, p, fam) is not None
                                for p in ports for fam in open_ports.own_families(srv))
 
@@ -196,7 +205,7 @@ def _brute_text(srv: Server, ssh: dict) -> str:
 
 
 def _ports(ssh: dict) -> str:
-    return ", ".join(str(p) for p in ssh.get("ports") or [])
+    return ", ".join(str(p) for p in port_list(ssh))
 
 
 def problems(srv: Server, now: datetime) -> list[tuple[int, str]]:
@@ -261,10 +270,10 @@ def _day(v) -> str:
 def _add_key(name: str) -> str | None:
     if not NAME_OK.match(name):
         return None
-    # от root и chown: sudo -u другой учетки бывает запрещен и спрашивает пароль
-    return (f"sudo mkdir -p -m 700 ~{name}/.ssh\n"
-            f"echo '<public-key>' | sudo tee -a ~{name}/.ssh/authorized_keys\n"
-            f"sudo chown -R {name}: ~{name}/.ssh")
+    # пишет сама учетка, а не root: ее каталог - в ее руках, и симлинк на месте .ssh увел бы запись и
+    # chown от root в чужой файл. runuser от root, а не sudo -u: тот бывает запрещен и спрашивает пароль
+    return (f"echo '<public-key>' | sudo runuser -u {name} -- sh -c"
+            f" 'umask 077; mkdir -p \"$1/.ssh\" && cat >> \"$1/.ssh/authorized_keys\"' sh ~{name}")
 
 
 def need_key(srv: Server, ssh: dict, now: datetime) -> list[dict]:

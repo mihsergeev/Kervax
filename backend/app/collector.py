@@ -44,6 +44,7 @@ from app import job_logs, kube_cron
 from app import retention as retention_mod
 from app import db_health
 from app import access_audit
+from app.compose_cmd import KUBE_NAME
 from app import docker_risk
 from app import gpu as gpu_mod
 from app import windows_services
@@ -7118,7 +7119,8 @@ def flux_state(rep: dict) -> tuple[str, dict] | None:
     # текст ошибки точнее reason: "проверьте секрет" при недоступном адресе увел бы не туда
     hint = _flux_msg_hint(f.get("message") or "") or hint
     if hint:
-        hint = hint.format(ns=ns or "namespace", name=name or "имя")
+        # имена из отчета идут в команду kubectl: не похоже на имя Kubernetes - вместо него подсказка
+        hint = hint.format(ns=ns if KUBE_NAME.fullmatch(ns) else "namespace", name=name if KUBE_NAME.fullmatch(name) else "имя")
     tail = []
     if len(pool) > 1:
         tail.append(f"ещё {len(pool) - 1} сломано")

@@ -32,6 +32,13 @@ export const HELPER_UPDATE_CMD = 'ansible-playbook playbooks/kervax_helpers.yml 
 // имя объекта Kubernetes (namespace, секрет): DNS-метка или поддомен
 export const KUBE_NAME_RE = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/
 
+// имя контейнера docker, как CONTAINER в backend/app/compose_cmd.py
+export const CONTAINER_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/
+
+// имя пакета deb (с архитектурой). shq тут мало: "-oDPkg::Pre-Invoke::=id" для shell безопасно, а apt
+// принял бы это за ключ и выполнил от root; имя с "-" в конце apt удаляет
+export const DEB_PKG_RE = /^[a-z0-9][a-z0-9+.-]*[a-z0-9+](:[a-z0-9]+)?$/
+
 // PEM-сертификат целиком: только блоки BEGIN/END и base64 между ними. Иначе в heredoc могла бы
 // оказаться строка-ограничитель, после которой остальное выполнилось бы командами (сам
 // ограничитель берется с "_", которого в base64 нет)

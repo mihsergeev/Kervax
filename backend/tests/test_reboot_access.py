@@ -177,14 +177,15 @@ def test_disable_stale_root():
     """root: только passwd -l (срок учетки ломает cron root и su), ключи переименовать одной командой, вернуть - обратно"""
     rk = {**_k("root"), "f": "/root/.ssh/authorized_keys"}
     fix = _fix(_root_snap("yes", [rk]), "root")
-    assert [(x["id"], x.get("cmd")) for x in fix] == [
-        ("acc_root_off", "sudo passwd -l root &&\nsudo mv /root/.ssh/authorized_keys /root/.ssh/authorized_keys.disabled"),
-        ("acc_undo", "sudo passwd -u root\nsudo mv /root/.ssh/authorized_keys.disabled /root/.ssh/authorized_keys")]
+    assert [x["id"] for x in fix] == ["acc_root_off", "acc_undo"]
+    # пути ключей скрипт находит на ноде: из отчета в команде только имя учетки
+    assert all("\nu=root\n" in x["cmd"] and "/root/.ssh" not in x["cmd"] for x in fix)
+    assert "\npasswd -l root\nfor p in " in fix[0]["cmd"] and 'move "$f" "$f.disabled"' in fix[0]["cmd"]
+    assert "\npasswd -u root || true\nfor p in " in fix[1]["cmd"] and 'move "$f.disabled" "$f"' in fix[1]["cmd"]
     assert not any("usermod" in (x.get("cmd") or "") for x in fix)
     # пускают только по ключу: пароль root (вход в консоль) не трогаем
-    assert [(x["id"], x["cmd"]) for x in _fix(_root_snap("prohibit-password", [rk]), "root")] == [
-        ("acc_root_keys", "sudo mv /root/.ssh/authorized_keys /root/.ssh/authorized_keys.disabled"),
-        ("acc_undo", "sudo mv /root/.ssh/authorized_keys.disabled /root/.ssh/authorized_keys")]
+    keys = _fix(_root_snap("prohibit-password", [rk]), "root")
+    assert [x["id"] for x in keys] == ["acc_root_keys", "acc_undo"] and not any("passwd -" in x["cmd"] for x in keys)
     # ключей нет, пускают по паролю: только блокировка пароля
     assert [(x["id"], x["cmd"]) for x in _fix(_root_snap("yes"), "root")] == [
         ("acc_root_lock", "sudo passwd -l root"), ("acc_undo", "sudo passwd -u root")]
@@ -208,20 +209,12 @@ def test_disable_stale_account():
         "ps -u olduser -o pid,lstart,args", "sudo crontab -l -u olduser", "ls /var/lib/systemd/linger/",
         "grep -rlxF 'User=olduser' /etc/systemd/system /lib/systemd/system"]
     # блокировка и ключи одной командой: ключи не трогаются, если usermod не прошел
-    assert st["acc_off"].splitlines() == [
-        "sudo usermod -L -e 1 olduser &&",
-        "sudo mv /home/olduser/.ssh/authorized_keys /home/olduser/.ssh/authorized_keys.disabled &&",
-        "sudo mv /home/olduser/.ssh/authorized_keys2 /home/olduser/.ssh/authorized_keys2.disabled"]
-    assert st["acc_undo"].splitlines() == [
-        "sudo usermod -U -e '' olduser",
-        "sudo mv /home/olduser/.ssh/authorized_keys.disabled /home/olduser/.ssh/authorized_keys",
-        "sudo mv /home/olduser/.ssh/authorized_keys2.disabled /home/olduser/.ssh/authorized_keys2"]
+    assert "\nusermod -L -e 1 olduser\nfor p in " in st["acc_off"] and "/home/olduser" not in st["acc_off"]
+    assert "\nusermod -U -e '' olduser || true\nfor p in " in st["acc_undo"]
     assert st["acc_delete"] == "sudo userdel olduser"
-    # пароль и так заблокирован: без -L, иначе возврат через -U не сработает; путь с пробелом - в кавычках
+    # пароль и так заблокирован: без -L, иначе возврат через -U не сработает
     st = {x["id"]: x["cmd"] for x in _fix(rep, "svc")}
-    assert st["acc_off"] == ("sudo usermod -e 1 svc &&\n"
-                             "sudo mv '/srv/svc home/.ssh/authorized_keys' '/srv/svc home/.ssh/authorized_keys.disabled'")
-    assert st["acc_undo"].splitlines()[0] == "sudo usermod -e '' svc"
+    assert "\nusermod -e 1 svc\n" in st["acc_off"] and "\nusermod -e '' svc || true\n" in st["acc_undo"]
     # без ключей (вход по паролю): только блокировка, шаг со своим текстом
     pw = _snap([_u("ops", last=TS - DAY), _u("olduser", pw="P", last=TS - 400 * DAY)], [_k("ops")], ssh_pass="yes")
     st = {x["id"]: x["cmd"] for x in _fix(pw, "olduser")}

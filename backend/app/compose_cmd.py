@@ -25,6 +25,12 @@ CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
 COMPOSE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # образ: в compose - как его записали, имя без подстановок ${...}
 IMAGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}")
+# юнит systemd: имя, а не путь (enable /tmp/x.service подключил бы чужой файл), не ключ и не шаблон;
+# то же правило во фронте - shell.ts, systemdUnitArg
+UNIT = re.compile(r"(?=.{1,255}\Z)[A-Za-z0-9@._:\\][-A-Za-z0-9@._:\\]*\.(?:service|socket|timer|mount|automount|swap|path|target"
+                  r"|device|slice|scope|busname|snapshot)")
+# имя объекта Kubernetes (namespace, под, контейнер), как KUBE_NAME_RE во фронте
+KUBE_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
 # файлы, которые compose находит в папке сам: с ними -f в командах не нужен
 DEFAULT_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 LABEL = "{{index .Config.Labels \"com.docker.compose.%s\"}}"
@@ -269,6 +275,13 @@ def guard(test: str, bad: str, then: str = "") -> str:
 def image_is(name: str, image: str) -> str:
     """Контейнер name сейчас на образе image (как он записан в compose), для скрипта root."""
     return f"docker inspect -f '{{{{.Config.Image}}}}' {shlex.quote(name)} | grep -qxF -- {shlex.quote(image)}"
+
+
+def tar_guard() -> str:
+    """Перед распаковкой: GNU tar (проверены 1.26-1.35) меняет симлинк на месте каталога на каталог из
+    архива, а busybox пишет по нему, куда бы его ни вело. Данные тома пишет приложение, а распаковывает root."""
+    return guard("tar --version 2>/dev/null | grep -q 'GNU tar'",
+                 "СТОП: этот tar пишет по симлинкам, ничего не изменено, распакуйте архив руками")
 
 
 def find_cmd(names: list[str]) -> str:
