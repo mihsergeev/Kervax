@@ -955,8 +955,9 @@ class Server(Base):
     # на основном: чем кончилась последняя рассылка настроек копий, {"<id резервного>": {"allow":
     # {ok, out, ts}, "set": {...}}} - ответ helper'а основного (заметки про sshd) и резервного
     backup_mirror_sync: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    # сервер разработки (app/dev_mode.py): поведение приложений не будит алертами, в панели серым
-    is_dev: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # о чем будят алерты сервера (app/alert_mode.py): prod - обо всем, dev - кроме поведения приложений
+    # (app/dev_mode.py), critical - только аварии. Остальное в панели серым
+    alert_mode: Mapped[str] = mapped_column(String(16), default="prod", server_default="prod")
     # сервисные алерты молчат (app/alert_category.py): {"until": ISO или None - бессрочно, "by", "at"};
     # None - заглушки нет. Devops-алерты сервера идут как обычно
     services_mute: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -964,6 +965,11 @@ class Server(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+    @property
+    def is_dev(self) -> bool:
+        """Прежнее поле API: режим "разработка"."""
+        return self.alert_mode == "dev"
 
 
 class ServerLink(Base):

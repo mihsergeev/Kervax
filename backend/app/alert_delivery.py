@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import exists, or_, select, update
 from sqlalchemy.orm import aliased
 
-from app import alert_category
+from app import alert_category, alert_mode
 from app import notification_store as store
 from app.models import AlertEvent, AppSetting, Check, CheckIncident, NotificationDelivery, NotificationEvent, NotificationStream, NotificationTransport, Server, TgAlert, User
 
@@ -316,6 +316,9 @@ async def _source_policy(session, row, message, now):
         return False
     keys = set(getattr(message, "mutes", None) or [])
     notice = getattr(message, "notice", None) or {}
+    # сервер перевели в тихий режим, пока сообщение ждало очереди (повторы сверяет бот, _srv_wanted)
+    if isinstance(source, Server) and not (row.get("payload") or {}).get("action") and alert_mode.quiet_message(alert_mode.of(source), kind, notice):
+        return False
     if isinstance(source, Server) and notice.get("instance"):
         prefix = {"unit_loop": "unit:", "queue": "qstuck:"}.get(kind)
         if prefix:

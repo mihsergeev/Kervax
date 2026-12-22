@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from app import alert_category, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
+from app import alert_category, alert_mode, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
 from app import kube_expiry as kube_expiry_mod
 from app.config import Settings, get_settings
 from app.db import LIKE_ESCAPE, like_escape
@@ -458,6 +458,8 @@ async def _srv_wanted(session, row: TgAlert, sid: int, now: datetime,
     if (s.snooze_until is not None and _aware(s.snooze_until) > now) or row.kind in _server_mutes(
             s, now, services=not infra):
         return False
+    if alert_mode.quiet_message(alert_mode.of(s), row.kind, row.undo):
+        return False  # тихий режим сервера (app/alert_mode.py)
     if keys:
         # глушили поштучно (кнопкой или в панели): все вещи алерта заглушены - не повторять
         cur = set(s.alert_mutes or []) | {k for k, v in (s.alert_snoozes or {}).items()
@@ -721,7 +723,7 @@ async def status_text(session, user: User | None, now: datetime) -> str:
               if isinstance(e, dict) and not e.get("worse") and not known.expired(e, now)}
         parts = []
         for k in sorted(active, key=lambda k: (k != "offline", -int(st.get(k) or 0), k)):
-            mark = "🔕 " if (snoozed or k in mutes) else ("📌 " if k in kn else "")
+            mark = "🔕 " if (snoozed or k in mutes or alert_mode.quiet_now(s, k, int(st[k]))) else ("📌 " if k in kn else "")
             parts.append(mark + _label(k))
         lines.append(("🚧 " if s.id in m_srv else "") + f"<b>{html.escape(s.name)}</b>: {html.escape(', '.join(parts))}")
     down = [c for c in checks if c.last_status == "down"]
@@ -749,6 +751,9 @@ async def mutes_text(session, user: User | None, now: datetime, tz: str) -> str:
         parts = []
         if s.snooze_until is not None and _aware(s.snooze_until) > now:
             parts.append(f"весь сервер до {tg_buttons.hhmm(_aware(s.snooze_until), tz, now)}")
+        if alert_mode.of(s) != alert_mode.PROD:
+            parts.append("режим " + ("\"разработка\": без алертов приложений" if alert_mode.of(s) == alert_mode.DEV
+                                     else "\"только аварии\""))
         svc_on, svc_until = alert_category.mute(s, now)
         if svc_on:
             parts.append("сервисные алерты " + (f"до {tg_buttons.hhmm(svc_until, tz, now)}" if svc_until else "бессрочно")

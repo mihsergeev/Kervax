@@ -1,0 +1,530 @@
+"""Режимы алертов сервера (app/alert_mode.py): "только аварии" пропускает короткий белый список, отбой
+уходит только о том, о чем был алерт, смена режима не дает ни залпа, ни потерянных отбоев."""
+import copy
+import importlib.util
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import select
+
+from app import (
+    alert_delivery, alert_mode, alerts, autoban, backup, collector, dev_mode, mute_watch, oom, request_watch,
+    settings_store, tg_bot, tg_buttons,
+)
+from app.config import Settings
+from app.db import Base, create_engine_and_factory
+from app.models import AlertEvent, AutobanBan, Check, MaintenanceWindow, Server, TgAlert
+
+T0 = datetime(2026, 12, 18, 9, tzinfo=timezone.utc)
+GB = 1024**3
+
+
+# --- что считается аварией ---
+
+def test_white_list_covers_known_kinds_only():
+    """В белом списке только существующие виды, и только они могут прийти: новый вид молчит сам."""
+    kinds = set(settings_store.SERVER_ALERT_KINDS) | set(mute_watch.PROBLEM_KINDS)
+    assert alert_mode.CRITICAL_KINDS <= kinds
+    worst = {"res": "thrash", "host": True}
+    assert {k for k in kinds | {"brand_new_kind"} if alert_mode.loud(k, 3, worst)} == alert_mode.CRITICAL_KINDS
+    assert alert_mode.CRITICAL_KINDS.isdisjoint(dev_mode.APP)
+
+
+@pytest.mark.parametrize("kind, level, ctx, comes", [
+    ("offline", 2, {}, True),
+    ("disk", 3, {}, True), ("disk", 2, {"fast": True}, False), ("disk", 1, {}, False),
+    ("inode", 3, {}, True), ("inode", 2, {}, False),
+    ("disk_health", 3, {}, True), ("disk_health", 2, {}, False),
+    ("pressure", 2, {"res": "thrash"}, True), ("pressure", 2, {"res": "dstate"}, False), ("pressure", 1, {"res": "io"}, False),
+    ("oom", 2, {"host": True}, True), ("oom", 2, {"host": False}, False), ("oom", 2, {}, False),
+    ("mem", 2, {}, False), ("cpu", 2, {}, False), ("docker_sock", 2, {}, False), ("docker_risk", 3, {}, False),
+    ("docker_down", 2, {}, False), ("backup_failed", 3, {}, False), ("web_cert", 3, {}, False), ("units", 3, {}, False),
+    ("kube_node", 3, {}, False), ("reboot", 1, {}, False), ("access_change", 2, {}, False), ("temp", 2, {}, False),
+])
+def test_what_is_an_outage(kind, level, ctx, comes):
+    assert alert_mode.loud(kind, level, ctx) is comes
+    assert alert_mode.quiet("critical", kind, level, ctx) is not comes
+    assert not alert_mode.quiet("prod", kind, level, ctx)
+
+
+def test_second_dead_disk_is_news_but_growing_errors_are_not():
+    items = [(3, "raid:md0", ""), (3, "dead:B", "диск sdb не отвечает"), (1, "crc:C", "диск sdc: CRC")]
+    assert alert_mode.loud("disk_health", 3, {"items": items, "_news": True, "fresh": {"dead:B"}})
+    assert not alert_mode.loud("disk_health", 3, {"items": items, "_news": True, "fresh": {"crc:C"}})
+
+
+# --- сборщик по тикам ---
+
+class Node:
+    """Один сервер: его отчет собирается из полей, сборщик идет по тикам."""
+
+    def __init__(self, factory, sent):
+        self.factory, self.sent, self.at = factory, sent, T0
+        self.cfg = Settings(alert_webhook="http://hook")
+        self.disk, self.online, self.ps, self.kills, self.unit, self.oom = 40, True, {}, [], False, True
+        self.raid, self.disks, self.loops, self.queue = 2, [], 0, 0
+        self.docker = "running"
+        self.psi: dict = {}
+
+    def report(self) -> dict:
+        ts = int(self.at.timestamp())
+        units = [{"unit": "app-worker.service", "type": "simple", "result": "exit-code", "status": 1, "since": ts - 600,
+                  "log": ["app-worker.service: Main process exited, code=exited, status=1/FAILURE"]}] if self.unit else []
+        extras = {
+            "units": {"v": 1, "ts": ts - 30, "units": units, "fix": True},
+            "disk-health": {"v": 1, "ts": ts - 30, "disks": self.disks,
+                            "raid": [{"dev": "md0", "level": "raid1", "total": 2, "active": self.raid, "state": "active"}]},
+        }
+        if self.oom:
+            extras["oom"] = {"v": 1, "ts": ts - 5, "kills": copy.deepcopy(self.kills), "units": []}
+        return {
+            "clock_unix": ts, "agent_version": "2.90.0", "disks": [{"mount": "/", "used": self.disk, "total": 100}],
+            "mem_total": 8 * GB, "mem_used": 4 * GB, "swap_total": 0, "extras": extras, **self.psi,
+            "docker": {"access": True, "containers": [{"name": "app", "state": self.docker, "restarts": 0,
+                                                       "policy": "unless-stopped"}]},
+            "services": [{"kind": "rabbitmq", "source": "rabbitmq", "queues": [{"name": "jobs", "vhost": "/", "ready": self.queue}]}],
+        }
+
+    def kill(self, kind: str, name: str = "java") -> None:
+        ts = self.at.timestamp() - 120
+        self.kills.append({"ts": ts, "kind": kind, "pid": int(ts) % 100000, "name": name, "uid": 1001, "user": "web",
+                           "anon": 900000, "memcg": "/docker/" + "ab" * 32 if kind == "memcg" else "/system.slice/app.service",
+                           "top": [], "mem": {"limit": 262144} if kind == "memcg" else {"ram": 8388068, "swap_total": 0}})
+
+    async def tick(self, minutes: int = 3, **fields) -> list[str]:
+        """Один проход. Возвращает, что ушло."""
+        self.at += timedelta(minutes=minutes)
+        start = len(self.sent)
+        async with self.factory() as s:
+            srv = await s.get(Server, 1)
+            if self.online:
+                srv.last_seen, srv.last_report = self.at, self.report()
+            for k, v in fields.items():
+                setattr(srv, k, v)
+            await s.commit()
+        await collector.evaluate_servers(self.factory, self.cfg, self.at)
+        async with self.factory() as s:
+            dcfg = await settings_store.get_alert_config(s, self.cfg)
+        await alert_delivery.drain(self.factory, dcfg, self.at)
+        return self.sent[start:]
+
+    async def run(self, minutes: int, **fields) -> list[str]:
+        out = await self.tick(**fields)
+        for _ in range(minutes // 3):
+            out += await self.tick()
+        return out
+
+    async def state(self) -> dict:
+        async with self.factory() as s:
+            return dict((await s.get(Server, 1)).alert_state or {})
+
+
+@pytest.fixture
+async def node(tmp_path, monkeypatch):
+    engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 'k.db').as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with factory() as s:
+        s.add(Server(
+            name="web-a", token_hash="x", enabled=True, backup_not_required=True, last_seen=T0,
+            cpu_alert_percent=0, mem_alert_percent=0, disk_warn_percent=80, disk_alert_percent=88, disk_crit_percent=95,
+            alert_sustain_seconds=0, offline_after_seconds=120, queue_alert_depth=100,
+            created_at=T0 - timedelta(days=10), first_report_at=T0 - timedelta(days=10)))
+        await s.commit()
+    sent: list[str] = []
+
+    async def send(cfg, text, parse_mode=None):
+        sent.append(text)
+        return []
+
+    async def nobody(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr("app.alerts.send_alert", send)
+    monkeypatch.setattr("app.liveness.check", nobody)
+    monkeypatch.setattr(collector, "_PANEL_STARTED", T0 - timedelta(days=1))  # часы теста свои
+    yield Node(factory, sent)
+    await engine.dispose()
+
+
+async def test_noise_from_the_request_is_silent_and_outages_come(node):
+    """Поток, из-за которого режим просили (OOM контейнера в своем лимите), молчит; кончилась память
+    хоста - приходит сразу, промолчанный OOM контейнера ее не задерживает."""
+    await node.run(6, alert_mode="critical")
+    node.kill("memcg")
+    node.unit, node.docker = True, "exited"
+    assert await node.run(60) == []
+    st = await node.state()
+    assert st["units"] and st["docker"]["app"]["alerted_down"]  # записано, как будто ушло
+    node.kill("memcg")
+    assert await node.run(3) == []
+    node.kill("global")
+    got = await node.run(6)
+    assert len(got) == 1 and "web-a" in got[0], got
+    node.online = False
+    got = await node.run(21)
+    assert len(got) == 1 and "Не на связи" in got[0], got
+    node.online = True
+    got = await node.run(6)
+    assert len(got) == 1 and "✅" in got[0], got
+
+
+async def test_counter_without_helper_is_silent(node):
+    """Без журнала ядра не видно, чья память кончилась: счетчик молчит."""
+    node.oom = False
+    await node.run(3, alert_mode="critical")
+    assert await node.run(9, oom_total=5, oom_victim="java") == []
+    assert await node.run(9, alert_mode="prod") == []
+    assert len(await node.run(9, oom_total=6)) == 1
+
+
+async def test_disk_warns_silently_and_alerts_at_critical(node):
+    await node.run(3, alert_mode="critical")
+    node.disk = 90
+    assert await node.run(60) == []
+    node.disk = 97
+    got = await node.run(6)
+    assert len(got) == 1 and "97%" in got[0], got
+    assert not [k for k in await node.state() if k.startswith(alert_mode.MARK)]
+    node.disk = 40
+    got = await node.run(120)
+    assert len(got) == 1 and "✅" in got[0], got
+
+
+async def test_silent_problem_recovers_silently(node):
+    await node.run(3, alert_mode="critical")
+    node.disk, node.unit, node.docker = 90, True, "exited"
+    assert await node.run(60) == []
+    node.disk, node.unit, node.docker = 40, False, "running"
+    assert await node.run(150) == []
+    st = await node.state()
+    assert not st.get("disk") and not st.get("units") and not [k for k in st if k.startswith(alert_mode.MARK)]
+
+
+@pytest.mark.parametrize("quiet_mode", ["critical", "dev"])
+async def test_back_to_prod_without_a_burst(node, quiet_mode):
+    """Старое после возврата на прод не приходит, и отбоя о нем нет; следующая такая же беда - новая."""
+    await node.run(3, alert_mode=quiet_mode)
+    node.unit, node.docker, node.queue = True, "exited", 500
+    assert await node.run(60) == []
+    assert await node.run(60, alert_mode="prod") == []
+    node.unit, node.docker, node.queue = False, "running", 0
+    assert await node.run(90) == []
+    node.unit, node.docker, node.queue = True, "exited", 500
+    got = "\n".join(await node.run(30))
+    assert "app-worker" in got and "app" in got and "jobs" in got, got
+    node.unit, node.docker, node.queue = False, "running", 0
+    got = await node.run(90)
+    assert sum(x.count("✅") for x in got) >= 3, got
+
+
+@pytest.mark.parametrize("quiet_mode", ["critical", "dev"])
+async def test_recovery_of_announced_survives_the_switch(node, quiet_mode):
+    """О беде сказали на проде - отбой придет и в тихом режиме."""
+    node.unit, node.docker, node.queue, node.disk = True, "exited", 500, 90
+    said = "\n".join(await node.run(60))
+    assert "app-worker" in said and "jobs" in said and "90%" in said, said
+    assert await node.run(30, alert_mode=quiet_mode) == []
+    node.unit, node.docker, node.queue, node.disk = False, "running", 0, 40
+    got = "\n".join(await node.run(150))
+    assert got.count("✅") >= 4, got
+
+
+async def test_outage_after_silent_warning_in_prod_too(node):
+    """Промолчали о 90%, вернули на прод, стало 97% - обычный алерт и обычный отбой."""
+    await node.run(3, alert_mode="critical")
+    node.disk = 90
+    await node.run(60)
+    assert await node.run(6, alert_mode="prod") == []
+    node.disk = 97
+    assert len(await node.run(6)) == 1
+    node.disk = 40
+    assert len(await node.run(120)) == 1
+
+
+async def test_raid_failure_comes_and_disk_errors_do_not(node):
+    await node.run(3, alert_mode="critical")
+    grow = {"dev": "sdc", "serial": "C1", "ok": True, "health": "PASSED", "grow": {"crc": 5}}
+    node.disks = [{**grow, "grow": {"realloc": 3, "pending": 3}}]
+    assert await node.run(30) == []
+    node.raid = 1
+    got = await node.run(6)
+    assert len(got) == 1 and "md0" in got[0], got
+    node.disks = [*node.disks, {**grow, "dev": "sdd", "serial": "D1"}]  # растут ошибки еще у одного
+    assert await node.run(30) == []
+    node.disks = [*node.disks, {"dev": "sde", "serial": "E1", "ok": False, "err": "dead"}]
+    got = await node.run(6)
+    assert len(got) == 1 and "sde" in got[0], got
+    node.raid, node.disks = 2, []
+    got = await node.run(60)
+    assert len(got) == 1 and "✅" in got[0], got
+
+
+_STUCK = {"dstate": {"stuck": [{"comm": "nfsd", "pid": 7, "sec": 900}]}, "psi": {"io_full_60": 0.1}}
+_THRASH = {"mem_used": int(7.95 * GB), "majflt": 9000.0,
+           "psi": {"mem_some_10": 90.0, "mem_some_60": 90.0, "mem_full_10": 80.0, "mem_full_60": 80.0}}
+
+
+@pytest.mark.parametrize("announced", [False, True])
+async def test_host_out_of_memory_after_stuck_processes(node, announced):
+    """Зависшие процессы того же уровня, что и кончившаяся память: молчание о них (или прежний алерт
+    на проде) не прячет аварию."""
+    if not announced:
+        await node.run(3, alert_mode="critical")
+    node.psi = {**_STUCK}
+    assert bool(await node.run(30)) is announced
+    assert (await node.state()).get("pressure"), "зависшие процессы должны быть видны панели"
+    assert await node.run(3, alert_mode="critical") == []
+    node.psi = {**_STUCK, **_THRASH}
+    got = await node.run(12)
+    assert len(got) == 1 and "памят" in got[0].lower(), got
+
+
+async def test_delivery_failure_keeps_silence_and_retries_outage(node, monkeypatch):
+    """Прием в очередь упал: авария повторится, промолчанное останется промолчанным."""
+    await node.run(3, alert_mode="critical")
+    node.unit, node.disk = True, 97
+    real = alerts.dispatch
+
+    async def broken(*_a, **_kw):
+        return False
+
+    monkeypatch.setattr("app.alerts.dispatch", broken)
+    assert await node.run(3) == []
+    monkeypatch.setattr("app.alerts.dispatch", real)
+    got = await node.run(6)
+    assert len(got) == 1 and "97%" in got[0], got
+    node.unit, node.disk = False, 40
+    got = await node.run(150)
+    assert len(got) == 1 and "app-worker" not in got[0], got
+
+
+async def test_queued_noise_is_cancelled_by_the_switch(node):
+    """Сервер перевели в режим, пока сообщение ждало очереди: шум не уходит, авария и отбой уходят."""
+    async with node.factory() as s:
+        srv = await s.get(Server, 1)
+        srv.alert_mode = "critical"
+
+        def msg(kind, critical=False):
+            m = alerts.Msg("x", "servers", "", kind=kind, ref="srv:1")
+            m.notice = {"source_id": 1, **({"critical": True} if critical else {})}
+            return m
+
+        async def goes(m, phase="fire"):
+            row = {"phase": phase, "level": 2, "payload": {}}
+            return await alert_delivery._source_policy(s, row, m, T0)
+
+        assert await goes(msg("docker_sock")) is False
+        assert await goes(msg("disk")) is False
+        assert await goes(msg("disk", critical=True)) is True
+        assert await goes(msg("offline")) is True
+        assert await goes(msg("docker_sock"), "recovery") is True
+        srv.alert_mode = "prod"
+        assert await goes(msg("docker_sock")) is True
+
+
+async def test_repeats_only_for_outages(node):
+    async with node.factory() as s:
+        srv = await s.get(Server, 1)
+        srv.alert_mode, srv.alert_state = "critical", {"disk": 2, "offline": 2, "docker_sock": 2}
+        await s.commit()
+    hot = alerts.Msg("x", "servers", "", kind="disk", ref="srv:1")
+    hot.notice = {"critical": True}
+    ids = await tg_buttons.prepare(node.factory, [
+        hot, alerts.Msg("x", "servers", "", kind="disk", ref="srv:1"),
+        alerts.Msg("x", "servers", "", kind="docker_sock", ref="srv:1"),
+        alerts.Msg("x", "servers", "", kind="offline", ref="srv:1")])
+    async with node.factory() as s:
+        got = [await tg_bot._still_wanted(s, await s.get(TgAlert, ids[i]), T0) for i in range(4)]
+    assert got == [True, False, False, True]
+
+
+# --- сводки, /status, обслуживание ---
+
+async def test_bot_status_and_mutes(node):
+    async with node.factory() as s:
+        srv = await s.get(Server, 1)
+        srv.alert_mode, srv.alert_state = "critical", {"disk": 3, "units": 2}
+        await s.commit()
+        text = await tg_bot.status_text(s, None, T0)
+        assert "🔕 " + tg_bot._label("units") in text and "🔕 " + tg_bot._label("disk") not in text
+        assert "только аварии" in await tg_bot.mutes_text(s, None, T0, "UTC")
+
+
+async def test_maintenance_check_names_only_outages(node, monkeypatch):
+    async with node.factory() as s:
+        srv = await s.get(Server, 1)
+        srv.alert_mode, srv.last_seen, srv.alert_state = "critical", T0, {"units": 2, "cpu_since": T0.isoformat()}
+        s.add(MaintenanceWindow(title="Плановое", server_ids=[1], check_ids=[], verify=True,
+                                starts_at=T0 - timedelta(hours=2), ends_at=T0 - timedelta(minutes=30)))
+        await s.commit()
+    await collector.maintenance_tick(node.factory, node.cfg, T0)
+    assert len(node.sent) == 1 and "web-a" not in node.sent[0], node.sent
+
+
+async def test_autoban_digest_and_request_flood(node):
+    async with node.factory() as s:
+        (await s.get(Server, 1)).alert_mode = "critical"
+        s.add(AutobanBan(server_id=1, ip="192.0.2.10", since=T0 - timedelta(hours=2), until=T0 + timedelta(hours=9), watch=False, digested=False))
+        await s.commit()
+        assert request_watch._silenced([await s.get(Server, 1)], T0)
+        assert not request_watch._silenced([Server(name="b", alert_mode="dev")], T0)
+    at = T0.replace(hour=20)
+    assert not await autoban.send_digest(node.factory, node.cfg, at)
+    assert node.sent == []
+
+
+async def test_site_monitor_on_a_quiet_server_still_alerts(node):
+    """Режим сервера не касается мониторов сайтов, даже привязанных к нему."""
+    m = alerts.Msg("x", "sites", "", kind="down", ref="chk:1")
+    async with node.factory() as s:
+        (await s.get(Server, 1)).alert_mode = "critical"
+        s.add(Check(name="site", type="http", target="site.example.test", parent_server_id=1))
+        await s.commit()
+        assert await alert_delivery._source_policy(s, {"phase": "fire", "level": 2, "payload": {}}, m, T0) is True
+
+
+# --- панель ---
+
+def test_panel_marks_everything_but_outages():
+    probs = [{"kind": "docker_risk", "level": 3}, {"kind": "oom", "level": 2, "host": False}, {"kind": "oom", "level": 2, "host": True},
+             {"kind": "disk_health", "level": 2}, {"kind": "disk_health", "level": 3}, {"kind": "pressure", "level": 2, "res": "thrash"},
+             {"kind": "report_data", "level": 2}]
+    alert_mode.mark(Server(alert_mode="critical"), probs)
+    assert [bool(p.get("dev")) for p in probs] == [True, True, False, True, False, False, False]
+    alert_mode.mark(Server(alert_mode="prod"), fresh := [{"kind": "docker_risk", "level": 3}])
+    assert "dev" not in fresh[0]
+
+
+async def test_mode_api_audit_and_old_clients(client, auth_headers):
+    sid = (await client.post("/api/servers", json={"name": "web-9"}, headers=auth_headers)).json()["server"]["id"]
+
+    async def put(**body):
+        r = await client.patch(f"/api/servers/{sid}", json=body, headers=auth_headers)
+        assert r.status_code == 200, r.text
+        return r.json()["alert_mode"], r.json()["is_dev"]
+
+    assert await put(name="web-9") == ("prod", False)
+    assert await put(alert_mode="critical") == ("critical", False)
+    # старый клиент присылает форму целиком: is_dev=false, который он видел, режим не меняет
+    assert await put(is_dev=False) == ("critical", False)
+    assert await put(is_dev=True) == ("dev", True)
+    assert await put(is_dev=False) == ("prod", False)
+    assert await put(alert_mode="critical", is_dev=True) == ("critical", False)
+    assert await put(alert_mode=None, is_dev=None) == ("critical", False)
+    assert await put(alert_mode="prod") == ("prod", False)
+    r = await client.patch(f"/api/servers/{sid}", json={"alert_mode": "loud"}, headers=auth_headers)
+    assert r.status_code == 422
+    acts = [a["action"] for a in (await client.get("/api/audit", headers=auth_headers)).json()
+            if a["target"] == "web-9" and a["action"].startswith(("server_dev", "server_critical"))]
+    assert acts[::-1] == ["server_critical_on", "server_dev_on", "server_dev_off", "server_critical_on", "server_critical_off"]
+
+
+def test_old_backup_file_keeps_dev_servers():
+    assert backup._deserialize({"name": "a", "is_dev": True}, Server)["alert_mode"] == "dev"
+    assert "alert_mode" not in backup._deserialize({"name": "a", "is_dev": False}, Server)
+    assert backup._deserialize({"name": "a", "alert_mode": "critical"}, Server)["alert_mode"] == "critical"
+
+
+def test_oom_host_flag():
+    now = T0
+    ts = now.timestamp()
+    kill = {"ts": ts - 200, "kind": "memcg", "pid": 1, "name": "java", "uid": 0, "user": "root", "anon": 1,
+            "memcg": "/docker/" + "ab" * 32, "top": [], "mem": {"limit": 262144}}
+    rep = {"clock_unix": ts, "extras": {"oom": {"v": 1, "ts": ts - 5, "kills": [kill], "units": []}}}
+    s = Server(name="a", last_report=rep, oom_total=1, alert_mutes=[])
+    st = {"oom_end": ts - 3600, "oom_seen": 0}
+    fire, done, _ = oom.alert_step(s, st, rep, now, timezone.utc)
+    assert fire is not None and done["oom_host"] is False and oom.problem_on_host(s, now) is False
+    fire, _done, upd = oom.alert_step(s, st, rep, now, timezone.utc, host_only=True)
+    assert fire is None and upd["oom_end"] == ts - 200  # учтен молча: после возврата на прод не придет
+    # отложенное до конца часа с прода тоже не всплывает
+    fire, _done, upd = oom.alert_step(s, {**st, "oom_end": ts, "oom_held": ["c5"]}, rep, now, timezone.utc, host_only=True)
+    assert fire is None and upd["oom_held"] == []
+
+
+# --- миграция ---
+
+def _migration():
+    p = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0160_alert_mode.py"
+    spec = importlib.util.spec_from_file_location("m0160", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_migration_kinds_match_dev_mode():
+    assert set(_migration()._APP) | {"docker_down", "docker_loop", "unit_loop", "queue", "kube_job"} == dev_mode.APP
+
+
+def _check_migration(conn) -> None:
+    def step(name: str) -> None:
+        with Operations.context(MigrationContext.configure(conn)):
+            getattr(_migration(), name)()
+
+    state = {"units": 2, "disk": 2, "docker": {"app": {"alerted_down": True}, "ok": {"alerted_down": False}},
+             "unit_loops": {"w.service": {"alerted": True}}, "queues": {"q|//jobs": True, "q|//ok": False}}
+    add = sa.text("INSERT INTO servers (id, name, is_dev, alert_state) VALUES (:i, :n, :d, :s)")
+    for i, n, d, s in ((1, "prod-a", False, state), (2, "dev-a", True, state), (3, "dev-b", True, None)):
+        conn.execute(add, {"i": i, "n": n, "d": d, "s": None if s is None else json.dumps(s)})
+    step("upgrade")
+    rows = {i: (m, json.loads(s) if isinstance(s, str) else s) for i, m, s in conn.execute(
+        sa.text("SELECT id, alert_mode, alert_state FROM servers"))}
+    assert {i: m for i, (m, _s) in rows.items()} == {1: "prod", 2: "dev", 3: "dev"}
+    assert rows[1][1] == state
+    assert {k for k in rows[2][1] if k.startswith("mq:")} == {
+        "mq:units", "mq:docker_down:app", "mq:unit_loop:w.service", "mq:queue:q|//jobs"}
+    assert all(alert_mode.is_open(state, k[3:]) for k in rows[2][1] if k.startswith("mq:"))
+    assert "is_dev" not in {c["name"] for c in sa.inspect(conn).get_columns("servers")}
+    conn.execute(sa.text("INSERT INTO servers (id, name) VALUES (4, 'new-a')"))
+    conn.execute(sa.text("UPDATE servers SET alert_mode = 'critical' WHERE id = 1"))
+    step("downgrade")
+    back = {i: bool(d) for i, d in conn.execute(sa.text("SELECT id, is_dev FROM servers"))}
+    assert back == {1: True, 2: True, 3: True, 4: False}  # "только аварии" -> ближайший тихий режим
+    step("upgrade")
+    assert conn.execute(sa.text("SELECT alert_mode FROM servers WHERE id = 4")).scalar() == "prod"
+
+
+def test_migration_sqlite():
+    eng = sa.create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE servers (id INTEGER PRIMARY KEY, name VARCHAR(128), "
+                             "is_dev BOOLEAN NOT NULL DEFAULT 0, alert_state JSON)"))
+        _check_migration(conn)
+
+
+@pytest.mark.pg
+@pytest.mark.skipif(not os.getenv("KERVAX_TEST_PG"), reason="PostgreSQL: KERVAX_TEST_PG")
+async def test_migration_postgresql():
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    eng = create_async_engine(os.environ["KERVAX_TEST_PG"])
+    try:
+        async with eng.begin() as conn:
+            await conn.exec_driver_sql("DROP SCHEMA IF EXISTS mig0160 CASCADE")
+            await conn.exec_driver_sql("CREATE SCHEMA mig0160")
+            await conn.exec_driver_sql("SET LOCAL search_path TO mig0160")
+            await conn.exec_driver_sql("CREATE TABLE servers (id integer PRIMARY KEY, name varchar(128), "
+                                       "is_dev boolean NOT NULL DEFAULT false, alert_state json)")
+            await conn.run_sync(_check_migration)
+            await conn.exec_driver_sql("DROP SCHEMA mig0160 CASCADE")
+    finally:
+        await eng.dispose()
+
+
+async def test_history_has_no_silent_events(node):
+    """В истории алертов только то, о чем говорили."""
+    await node.run(3, alert_mode="critical")
+    node.unit, node.docker = True, "exited"
+    await node.run(30)
+    await node.run(6, alert_mutes=["units"])
+    node.unit = False
+    await node.run(60)
+    async with node.factory() as s:
+        assert list(await s.scalars(select(AlertEvent))) == []

@@ -34,7 +34,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from zoneinfo import ZoneInfo
 
-from app import alerts, geoip, settings_store, tg_fmt
+from app import alert_mode, alerts, geoip, settings_store, tg_fmt
 from app.models import AppSetting, AutobanBan, BackupCommand, Location, Server
 from app.report_data import count
 
@@ -741,7 +741,8 @@ async def send_digest(session_factory, settings, now: datetime) -> bool:
         muted = await settings_store.get_muted(s)
         by: dict[int, list[AutobanBan]] = {}
         for r in rows:
-            if r.server_id in servers:
+            # сервер "только аварии": бан отмечен и виден в панели, в сводку не идет
+            if r.server_id in servers and not alert_mode.quiet_now(servers[r.server_id], "autoban", 1):
                 by.setdefault(r.server_id, []).append(r)
         groups = sorted(((servers[k], v) for k, v in by.items()), key=lambda x: (-len(x[1]), x[0].name))
         text = digest_text(groups, mode, (settings.panel_url or "").rstrip("/"), tz) if groups else ""

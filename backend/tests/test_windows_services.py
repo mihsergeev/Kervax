@@ -147,7 +147,7 @@ async def test_multiple_selected_services_only_new_identity_alerts_and_all_recov
     assert [e.recovery for e in events] == [False, False, True]
 
 
-@pytest.mark.parametrize("fields", [{"is_dev": True}, {"alert_mutes": ["windows_service"]}, {"alert_mutes": ["winsvc:spooler"]}, {"snooze_until": datetime.now(timezone.utc) + timedelta(days=3)}])
+@pytest.mark.parametrize("fields", [{"alert_mode": "dev"}, {"alert_mode": "critical"}, {"alert_mutes": ["windows_service"]}, {"alert_mutes": ["winsvc:spooler"]}, {"snooze_until": datetime.now(timezone.utc) + timedelta(days=3)}])
 async def test_muted_dev_and_quiet_do_not_notify(env, fields):
     tick, sent, _ = env
     at = datetime.now(timezone.utc) + timedelta(days=1)

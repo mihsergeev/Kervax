@@ -174,6 +174,8 @@ def _deserialize(row: dict, model) -> dict:
         if v is not None and isinstance(col.type, DateTime):
             v = datetime.fromisoformat(v)
         out[k] = v
+    if model is Server and row.get("is_dev") and "alert_mode" not in row:
+        out["alert_mode"] = "dev"  # файл до режимов алертов (app/alert_mode.py)
     return out
 
 

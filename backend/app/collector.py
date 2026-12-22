@@ -68,7 +68,7 @@ from app import fixed as fixed_mod
 from app import restarts as srv_restarts
 from app import ssh_audit
 from app import known as known_mod
-from app import alert_category, dev_mode
+from app import alert_category, alert_mode
 from app import onboard as onboard_mod
 from app import liveness
 from app import disk_wear
@@ -4980,7 +4980,7 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
             add("units", unit_level(u), f"{u['unit']}: {why}", "units", f"unit:{u['unit']}", u_since)
     oom_p = oom_mod.problem(s, now, pod_names)
     if oom_p is not None:
-        add("oom", oom_p[0], oom_p[1], "oom", oom_p[2])
+        add("oom", oom_p[0], oom_p[1], "oom", oom_p[2], host=oom_mod.problem_on_host(s, now, pod_names))
     # Юниты в цикле перезапусков: приросты счетчика ведет цикл алертов (alert_state unit_loops)
     rs = units_restarting(rep)
     loops = state.get("unit_loops") if isinstance(state.get("unit_loops"), dict) else {}
@@ -5246,7 +5246,7 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     if pr and _held_long(s, state, "pressure", now, pr_hold):
         add("pressure", pr[0][0], "; ".join(t for _l, _r, t in pr[:3])
             + (f" ({bsrv_io_note(pr_hold, rep)})" if pr_hold and pr[0][1] != "thrash" else "") + _routine_tail(state, "pressure", now),
-            "pressure", "pressure", state.get("pressure_since"))
+            "pressure", "pressure", state.get("pressure_since"), res=pr[0][1])
     nets = net_problems(rep)
     if nets and _held_long(s, state, "net_health", now):
         add("net_health", nets[0][0], "; ".join(t for _l, _r, t in nets[:3]),
@@ -8412,6 +8412,8 @@ async def _evaluate_servers_serial(
                       "members": [f"{member}|level:{level}" for member in members], "level": level}
         if instance is not None:
             out.notice["instance"] = instance
+        if alert_mode.loud(key, level, ctx):
+            out.notice["critical"] = True  # уходит и в режиме "только аварии" (app/alert_mode.py)
         if key == "pressure":
             out.notice["members"] = sorted({f"{cause}|level:{own_level}" for own_level, cause, _detail
                                              in ctx.get("items") or []})
@@ -8469,8 +8471,9 @@ async def _evaluate_servers_serial(
     # отправляется только офлайн и критичный диск (onboard_mod.split)
     marks: list[tuple[int | None, int, int, int, int]] = []
     onboarding: set[int] = set()
-    # серверы разработки (app/dev_mode.py): после цикла виды приложений не отправляются
-    dev_srv: set[int] = set()
+    # режим не "прод" (app/alert_mode.py) или остались отметки о промолчанном: после цикла тихое не
+    # отправляется, как и отбой того, о чем не говорили
+    modes: dict[int, str] = {}
     probes_left = _LIVENESS_PER_TICK
     live_common = liveness.shared(servers)  # адреса, общие для нескольких серверов: там только SSH
 
@@ -8509,9 +8512,11 @@ async def _evaluate_servers_serial(
             onboarding.add(s.id)
             if not st.get("onboard"):
                 apply(s.id, "onboard", 1)
-        dev = dev_mode.active(s)
-        if dev:
-            dev_srv.add(s.id)
+        mode = alert_mode.of(s)
+        if alert_mode.sweep(st):
+            changed_ids.add(s.id)
+        if mode != alert_mode.PROD or any(k.startswith(alert_mode.MARK) for k in st):
+            modes[s.id] = mode
         # заглушённые типы: постоянные мьюты + точечный ВРЕМЕННЫЙ снуз отдельных
         # типов (напр. приглушить OOM на день, но продолжать слать offline/CPU)
         mutes = set(s.alert_mutes or [])
@@ -8941,8 +8946,8 @@ async def _evaluate_servers_serial(
             observed_entry = {k: v for k, v in ent.items() if k != "gone_at"} if report_epoch else ent
             new_k, what = known_mod.step(observed_entry, int(k_ctx["raw"]) if "raw" in k_ctx else k_lvl, k_ctx.get("sig"), now,
                                         confirmed=confirmed)
-            # сервер разработки и молчащие сервисные алерты: про приложение не напоминаем, отметка пишется сразу
-            k_dev = what == "remind" and ((dev and dev_mode.quiet(kk)) or kk in svc_mute)
+            # тихий режим сервера и молчащие сервисные алерты: не напоминаем, отметка пишется сразу
+            k_dev = what == "remind" and (alert_mode.quiet(mode, kk, k_lvl, k_ctx) or kk in svc_mute)
             if new_k != ent:
                 # отметку напоминания - только когда напоминание дошло (как fire_apply): иначе сбой
                 # отправки откладывал следующее на неделю
@@ -9060,6 +9065,12 @@ async def _evaluate_servers_serial(
                     for k2, v2 in tail:
                         apply(s.id, k2, v2)
                 continue
+            # о чем молчали из-за режима сервера, стало аварией, или при зависших процессах кончилась
+            # память всего сервера в режиме "только аварии": это новая тревога, а не продолжение
+            unsaid = bool(st.get(alert_mode.MARK + key))
+            if prev and alert_mode.loud(key, level, ctx) and (unsaid or (
+                    mode == alert_mode.CRITICAL and key == "pressure" and "thrash" not in (st.get("pressure_told") or []))):
+                prev = 0
             if key not in _NO_SETTLE:
                 # дребезг тревога-отбой (см. _SETTLE_S): отбой после устойчивой нормы, повтор после
                 # отбоя - продолжение прежней тревоги
@@ -9086,6 +9097,8 @@ async def _evaluate_servers_serial(
                     was = _again_of(st, key, level, _who(ctx), now)
                     if was is not None:
                         apply(s.id, key, level)
+                        if unsaid:
+                            apply(s.id, alert_mode.MARK + key, None)  # дальше молчит как повтор сказанного
                         apply(s.id, f"{key}_hush", now.isoformat())
                         apply(s.id, f"{key}_told_lvl", int(was.get("lvl") or level))
                         if "sig" not in ctx and _who(ctx):
@@ -9207,7 +9220,8 @@ async def _evaluate_servers_serial(
                                 apply(s.id, tk, sorted(told | new_sig))
                         else:
                             ctx["_lvl"] = ctx.get("_notice_level", level)
-                            fires.append(srv_fire(s, key, rule, _news_first(ctx, fresh)))
+                            # о прежнем молчали (режим сервера) - "о них уже сообщали" было бы неправдой
+                            fires.append(srv_fire(s, key, rule, ctx if unsaid else {**_news_first(ctx, fresh), "_news": True}))
                             if key == "disk_forecast":
                                 fire_apply.append((s.id, forecast_notice.STATE,
                                                    forecast_notice.mark_announced(ctx["notice"])))
@@ -9233,7 +9247,7 @@ async def _evaluate_servers_serial(
                     apply(s.id, tk, sorted(told | new_sig))
                     continue
                 if level > prev:
-                    if prev:
+                    if prev and not unsaid:
                         ctx = _news_first(ctx, fresh)
                     fire_apply.append((s.id, sk, sorted(new_sig)))
                     fire_apply.append((s.id, tk, sorted(told | new_sig)))
@@ -9612,16 +9626,19 @@ async def _evaluate_servers_serial(
             for k, v in (("oom_sent", None), ("oom_held", []), ("oom_end", max(float(st.get("oom_end") or 0), o_at))):
                 if st.get(k) != v:
                     apply(s.id, k, v)
-        # заглушенное (весь OOM или виновник, app/oom.py) учитывается молча: после мьюта старое не придет
+        # заглушенное (весь OOM или виновник, app/oom.py) учитывается молча: после мьюта старое не придет.
+        # Так же OOM в лимите контейнера в режиме "только аварии": отсев здесь, а не после цикла, иначе
+        # промолчанный занял бы час повторов и задержал OOM всего хоста
         o_fire, o_done, o_now = oom_mod.alert_step(s, st, s.last_report or {}, now,
                                                    tg_buttons.zone(cfg.get("tz") or "Europe/Moscow"), mutes,
-                                                   pod_names=pod_names)
+                                                   pod_names=pod_names, host_only=mode == alert_mode.CRITICAL)
         for k, v in o_now.items():
             apply(s.id, k, v)
         o_ep = o_done.pop("oom_ep", None)
         o_short = o_done.pop("oom_short", None)  # короткий текст (app/oom.py), не в alert_state
+        o_host = o_done.pop("oom_host", False)
         if o_fire is not None and "oom" not in mutes and om and om["enabled"] and _rule_scope_ok(om, s):
-            fires.append(srv_fire(s, "oom", om, {"detail": o_fire[1], "level": o_fire[0], "value": 1, "victim": "",
+            fires.append(srv_fire(s, "oom", om, {"detail": o_fire[1], "level": o_fire[0], "value": 1, "victim": "", "host": o_host,
                                                  "url_tail": f"&oom={o_ep}" if o_ep else "", "items": o_short,
                                                  "_occurrence": f"oom:{o_ep}" if o_ep else
                                                      f"oom-total:{s.oom_total}:{o_done.get('oom_seen', '')}"}))
@@ -9650,7 +9667,8 @@ async def _evaluate_servers_serial(
                 cs = dict(dstate.get(name) or {})
                 for kind, flag in (("docker_down", "alerted_down"), ("docker_loop", "alerted_loop")):
                     canonical = instance_phases.get((s.id, kind, name))
-                    if canonical is not None:
+                    # промолчанного из-за режима в ленте сообщений нет: верим состоянию
+                    if canonical is not None and not st.get(f"{alert_mode.MARK}{kind}:{name}"):
                         if kind == "docker_down" and not canonical and cs.get(flag):
                             cs["down_since"] = None
                         cs[flag] = canonical
@@ -9743,7 +9761,8 @@ async def _evaluate_servers_serial(
             muted_u = units_muted(s, now)
             ustate = dict(st.get("unit_loops") or {})
             for (sid, kind, name), phase in instance_phases.items():
-                if sid == s.id and kind == "unit_loop" and (phase or name in ustate):
+                if sid == s.id and kind == "unit_loop" and (phase or name in ustate) \
+                        and not st.get(f"{alert_mode.MARK}unit_loop:{name}"):
                     ustate[name] = {**(ustate.get(name) or {}), "alerted": phase}
             seen_u: set[str] = set()
             for u in rs:
@@ -9865,7 +9884,7 @@ async def _evaluate_servers_serial(
                     depth = queue_depth(q)
                     was = bool(qstate.get(key))
                     canonical = instance_phases.get((s.id, "queue", key))
-                    if canonical is not None:
+                    if canonical is not None and not st.get(f"{alert_mode.MARK}queue:{key}"):
                         if not canonical and was:
                             qsince.pop(key, None)
                         was = canonical
@@ -10176,10 +10195,11 @@ async def _evaluate_servers_serial(
         for m in (*fires[f0:f1], *recoveries[r0:r1])
         if m.kind != "ingest_gap"
     }
-    if onboarding or dev_srv:
-        # У серверов на подключении уходит только офлайн и критичный диск, у серверов разработки -
-        # все, кроме видов приложений. Отметки придержанных событий пишутся сразу, как будто
-        # сообщение дошло: после закрытия подключения или снятия пометки старое не придет
+    if onboarding or modes:
+        # У серверов на подключении уходит только офлайн и критичный диск, у остальных - по режиму
+        # (app/alert_mode.py). Отметки придержанных событий пишутся сразу, как будто сообщение
+        # дошло: после закрытия подключения или смены режима старое не придет
+        quiet_closed[:] = [x for x in quiet_closed if not cur_by_id[x[0].id].get(alert_mode.MARK + x[1])]
         marks.append(end)
         now_apply: list[tuple[int, str, object]] = []
         nf, nfa, nr, nra = [], [], [], []
@@ -10189,9 +10209,9 @@ async def _evaluate_servers_serial(
                 kr, kra = onboard_mod.split(sid, recoveries[r0:r1], rec_apply[ra0:ra1], now_apply)
             else:
                 kf, kfa, kr, kra = fires[f0:f1], fire_apply[a0:a1], recoveries[r0:r1], rec_apply[ra0:ra1]
-            if sid in dev_srv:
-                kf, kfa = dev_mode.split(kf, kfa, now_apply)
-                kr, kra = dev_mode.split(kr, kra, now_apply)
+            if sid in modes:
+                kf, kfa = alert_mode.split_fires(sid, modes[sid], before_by_id[sid], cur_by_id[sid], kf, kfa, now_apply)
+                kr, kra = alert_mode.split_recoveries(sid, cur_by_id[sid], kr, kra, now_apply)
             nf += kf
             nfa += kfa
             nr += kr
@@ -10237,7 +10257,9 @@ async def _evaluate_servers_serial(
                 return True
             complete = sent.get(sid, set())
             kind = state_kinds.get(key, key)
-            if key.startswith(("offline_", "oom_")):
+            if key.startswith(alert_mode.MARK):
+                kind = key.split(":")[1]
+            elif key.startswith(("offline_", "oom_")):
                 kind = key.partition("_")[0]
             elif kind == key and key not in settings_store.SERVER_ALERT_KINDS and key not in complete | unfinished:
                 kind = next((key.removesuffix(suffix) for suffix in state_suffixes if key.endswith(suffix)), key)
@@ -10401,8 +10423,8 @@ def _since_gone_hold(s: Server) -> float:
 def _would_alert(s: Server, key: str, rules: dict, now: datetime) -> bool:
     """Дойдет ли до алерта вид, который еще ждет выдержки: давно не виден в условиях (источник
     выключен), правило включено и про этот сервер, вид не заглушен (мьют, снуз кнопкой), не отмечен
-    известной проблемой, не придержан подключением и не вид приложения у сервера разработки - как
-    решает основной цикл. Уровень будущего алерта неизвестен: берем 2"""
+    известной проблемой, не придержан подключением и не молчит в режиме сервера - как решает
+    основной цикл. Уровень будущего алерта неизвестен: берем 2"""
     st = s.alert_state or {}
     since = _parse_iso(str(st.get(f"{key}_since") or ""))
     if key in (st.get(_SINCE_GONE) or {}) and since is not None \
@@ -10421,7 +10443,7 @@ def _would_alert(s: Server, key: str, rules: dict, now: datetime) -> bool:
         return False
     if onboard_mod.active(s, now) and not onboard_mod.cond_ok(key, level):
         return False
-    if dev_mode.active(s) and dev_mode.quiet(key):
+    if alert_mode.quiet_now(s, key, level):
         return False
     return not known_mod.covers((s.known_issues or {}).get(key), level, st.get(f"{key}_sig"))
 
@@ -10474,7 +10496,8 @@ async def maintenance_tick(
                 # и то, что уже видно, но еще не дождалось выдержки срабатывания (<вид>_since): к сверке
                 # выдержки CPU, памяти, подов не прошли, и "все в норме" было бы неправдой
                 kinds = sorted(k for k in settings_store.SERVER_ALERT_KINDS if (
-                    isinstance(st.get(k), int) and not isinstance(st.get(k), bool) and st[k] > 0) or (
+                    isinstance(st.get(k), int) and not isinstance(st.get(k), bool) and st[k] > 0
+                    and not alert_mode.quiet_now(s, k, st[k])) or (
                     st.get(f"{k}_since") and _would_alert(s, k, rules, now)))
                 if kinds:
                     bad.append(f"{s.name} - " + ", ".join(settings_store.SERVER_ALERT_KINDS[k][0] for k in kinds))
@@ -10780,8 +10803,8 @@ async def send_autofix_note(session_factory: async_sessionmaker[AsyncSession],
     async with session_factory() as session:
         s = await session.get(Server, server_id)
         c = await session.get(BackupCommand, cmd_id)
-        if s is None or c is None:
-            return
+        if s is None or c is None or alert_mode.of(s) == alert_mode.CRITICAL:
+            return  # "только аварии": запуск есть в журнале, а диск, который не спасли, придет сам
         cfg = await settings_store.get_alert_config(session, settings)
         if await settings_store.get_muted(session) or not alerts.alerts_enabled(cfg):
             return
@@ -11095,7 +11118,7 @@ async def _daily_uncovered(session_factory, settings: Settings) -> None:
             continue
         if srv.snooze_until is not None and _aware(srv.snooze_until) > now:
             continue
-        if "uncovered" in set(srv.alert_mutes or []):
+        if "uncovered" in set(srv.alert_mutes or []) or alert_mode.quiet_now(srv, "uncovered", 1):
             continue
         # Только то, что держится: см. _UNCOVERED_SUSTAIN. Свежую дыру пропускаем —
         # она попадёт в следующую сводку, если и правда никуда не денется.

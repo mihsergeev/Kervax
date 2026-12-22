@@ -63,7 +63,7 @@ from app import webfiles as webfiles_mod
 from app import changes as srv_changes
 from app import fixed, known, listen_watch, podnames
 from app import kube_expiry
-from app import alert_category, alert_what, dev_mode
+from app import alert_category, alert_mode, alert_what, dev_mode
 from app import onboard
 from app import parents as parents_mod
 from app import probe_scope
@@ -393,6 +393,7 @@ def _out(
             o.problems = [*o.problems, report_data.ingest_problem(bad)]
         if report_mutes:
             o.problems = _report_unmuted(server, o.problems)
+        alert_mode.mark(server, o.problems)
         return o
     except Exception as exc:  # noqa: BLE001
         o = ServerOut.model_validate(server)
@@ -519,9 +520,7 @@ def _out_full(
     o.problems = server_problems(server, now, pod_names, web_err)
     # какой бэкап идет на сервере: карточка "Давление" объясняет, почему ожидание диска без алерта
     o.backup_busy = backup_busy(server.last_report or {}) or None
-    if dev_mode.active(server):
-        dev_mode.mark(o.problems)
-    else:
+    if alert_mode.of(server) == alert_mode.PROD:
         o.dev_hint = dev_mode.looks_dev(server.name) or dev_mode.looks_dev(server.group_name or "")
     o.services_muted = alert_category.view(server, now)
     if ((server.last_report or {}).get("kube") or {}).get("access"):
@@ -854,7 +853,7 @@ async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut
             p = report_data.problem(s, exc)
             if not any(x.get("kind") == report_data.KIND for x in o.problems):
                 o.problems = [*o.problems, p]
-        o.problems = _report_unmuted(s, o.problems)
+        o.problems = alert_mode.mark(s, _report_unmuted(s, o.problems))
         outs.append(_logs_for(o, user))
     return outs
 
@@ -1964,7 +1963,7 @@ async def get_server(server_id: int, user: CurrentUser, session: SessionDep) -> 
     o = _out(server, datetime.now(timezone.utc))
     bogus = (await request_watch.server_issues(session)).get(server.id)
     if bogus:
-        o.problems = [*o.problems, bogus]
+        o.problems = alert_mode.mark(server, [*o.problems, bogus])
     return _logs_for(o, user)
 
 
@@ -2305,9 +2304,8 @@ async def update_server(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Авто-очистку диска включает только админ")
     if autofix_changed:
         fields["disk_autofix"] = autofix
-    dev_changed = fields.get("is_dev") is not None and fields["is_dev"] != server.is_dev
-    if fields.get("is_dev", False) is None:
-        fields.pop("is_dev")
+    mode_was = alert_mode.of(server)
+    fields["alert_mode"] = alert_mode.asked(server, fields.pop("alert_mode", None), fields.pop("is_dev", None))
     if "group_name" in fields and fields["group_name"] != server.group_name and (
             not group_allowed(user, fields["group_name"])):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Группа недоступна для этой учётной записи")
@@ -2344,8 +2342,10 @@ async def update_server(
     if autofix_changed:
         await audit.record(session, user.username,
                            "disk_autofix_on" if autofix else "disk_autofix_off", server.name)
-    if dev_changed:
-        await audit.record(session, user.username, "server_dev_on" if server.is_dev else "server_dev_off", server.name)
+    if (mode := alert_mode.of(server)) != mode_was:
+        act = {alert_mode.DEV: "server_dev_on", alert_mode.CRITICAL: "server_critical_on"}.get(
+            mode, "server_critical_off" if mode_was == alert_mode.CRITICAL else "server_dev_off")
+        await audit.record(session, user.username, act, server.name)
     return _out(server, datetime.now(timezone.utc))
 
 

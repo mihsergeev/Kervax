@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
-from app import agent_auth, alerts, client_ip, settings_store, tg_fmt
+from app import agent_auth, alert_mode, alerts, client_ip, settings_store, tg_fmt
 from app.models import AppSetting, RequestStat, Server
 
 log = logging.getLogger(__name__)
@@ -287,11 +287,11 @@ def _aware(ts: datetime) -> datetime:
 
 
 def _silenced(srvs: list[Server], now: datetime) -> bool:
-    """Все серверы за адресом приглушили этот алерт или заглушены целиком."""
+    """Все серверы за адресом приглушили этот алерт, заглушены целиком или в режиме "только аварии"."""
     def quiet(s: Server) -> bool:
         if s.snooze_until is not None and _aware(s.snooze_until) > now:
             return True
-        return KIND in set(s.alert_mutes or [])
+        return KIND in set(s.alert_mutes or []) or alert_mode.quiet_now(s, KIND, 1)
     return bool(srvs) and all(quiet(s) for s in srvs)
 
 

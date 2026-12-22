@@ -901,17 +901,26 @@ def view(s: Server, now: datetime, pod_names: dict[str, str] | None = None) -> d
 
 # -- алерт --
 
+def on_host(e: dict) -> bool:
+    """Память кончилась у всего хоста, а не в лимите контейнера, пода или юнита."""
+    return e["kind"] == "global"
+
+
 def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
                mutes: set[str] | None = None,
-               pod_names: dict[str, str] | None = None) -> tuple[tuple[int, str] | None, dict, dict]:
+               pod_names: dict[str, str] | None = None,
+               host_only: bool = False) -> tuple[tuple[int, str] | None, dict, dict]:
     """Что делать с алертом OOM на этом тике: (уровень и текст или None, что записать в состояние
     после доставки, что записать сразу; "oom_ep" в первом - эпизод для ссылки, "oom_short" - короткий
-    текст для Telegram (что случилось, конкретика), оба в состояние не идут). pod_names - имена подов
+    текст для Telegram (что случилось, конкретика), "oom_host" - среди них память кончилась у всего
+    хоста; в состояние они не идут). pod_names - имена подов
     по uid (collector.pod_uid_names): OOM в лимите пода называет под по имени, а не по uid. Состояние:
     oom_end - конец последнего учтенного эпизода, oom_seen - учтенный счетчик ядра, oom_sent и
     oom_sent_lvl - когда и с каким уровнем ушло сообщение, oom_held - эпизоды, отложенные до
     конца часа после сообщения, oom_wait - когда вырос счетчик, а эпизода в журнале еще нет.
-    mutes - заглушенное у сервера сейчас (mutes_now): заглушенные эпизоды учитываются молча."""
+    mutes - заглушенное у сервера сейчас (mutes_now): заглушенные эпизоды учитываются молча.
+    host_only - режим "только аварии" (app/alert_mode.py): так же молча учитывается все, кроме
+    нехватки памяти всего хоста; рост счетчика без журнала - тоже, чья это память, он не говорит."""
     now_ts = now.timestamp()
     ref = _f(rep.get("clock_unix")) or now_ts
     total = int(s.oom_total or 0)
@@ -936,7 +945,7 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
     ready = [e for e in fresh if ref - e["end"] >= SETTLE]
     if ready:
         upd = {"oom_end": max(e["end"] for e in ready), "oom_seen": max(seen, total), "oom_wait": None}
-        ready = [e for e in ready if not episode_muted(e, mutes, failed, conts)]
+        ready = [e for e in ready if not episode_muted(e, mutes, failed, conts) and (not host_only or on_host(e))]
         if not ready:
             return None, {}, {**now_apply, **upd}
         lvl = max(level(e, failed) for e in ready)
@@ -946,12 +955,14 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
         text = episode_text(ready[-1], tz, failed, week, conts, more=len(held) + len(ready) - 1, late=late)
         short = episode_short(ready[-1], tz, failed, conts, pod_names, late=bool(late))
         return (lvl, text), {**upd, "oom_held": [], "oom_sent": now_ts, "oom_sent_lvl": lvl,
-                             "oom_ep": ready[-1]["id"], "oom_short": short}, now_apply
+                             "oom_ep": ready[-1]["id"], "oom_short": short,
+                             "oom_host": any(map(on_host, ready))}, now_apply
     if held and not recent:
         # час после сообщения прошел, а отложенное не сказано: одно сообщение про все (что не
         # заглушили, пока оно ждало)
         by_id = {e["id"]: e for e in eps}
-        held = [i for i in held if not ("oom" in mutes or (i in by_id and episode_muted(by_id[i], mutes, failed, conts)))]
+        held = [i for i in held if not ("oom" in mutes or (i in by_id and episode_muted(by_id[i], mutes, failed, conts)))
+                and (not host_only or (i in by_id and on_host(by_id[i])))]
         if not held:
             return None, {}, {**now_apply, "oom_held": []}
         last = next((by_id[i] for i in reversed(held) if i in by_id), None)
@@ -965,7 +976,8 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
             lvl = 1
             text = f"нехватка памяти (OOM) повторялась: с прошлого сообщения еще {len(held)} раз"
             link = {"oom_short": ("Отложенное уведомление: повторы OOM", ["Время событий неизвестно"])}
-        return (lvl, text), {"oom_held": [], "oom_sent": now_ts, "oom_sent_lvl": lvl, **link}, now_apply
+        return (lvl, text), {"oom_held": [], "oom_sent": now_ts, "oom_sent_lvl": lvl, **link,
+                             "oom_host": any(on_host(by_id[i]) for i in held if i in by_id)}, now_apply
     if total > seen and not fresh:
         wait = _f(st.get("oom_wait"))
         if any(e["end"] >= (wait or now_ts) - 600 for e in eps):
@@ -977,7 +989,7 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
             return None, {}, now_apply
         # helper'а нет (или журнал молчит): по счетчику, без подробностей
         upd = {"oom_seen": total, "oom_wait": None}
-        if "oom" in mutes:
+        if "oom" in mutes or host_only:
             return None, {}, {**now_apply, **upd}
         if recent:
             return None, {}, {**now_apply, **upd, "oom_held": held + [f"c{total}"]}
@@ -988,26 +1000,36 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
     return None, {}, now_apply
 
 
+def _today(s: Server, now: datetime, pod_names: dict[str, str] | None) -> list[dict]:
+    """Эпизоды за сутки без заглушенных."""
+    mutes = mutes_now(s, now)
+    rep = s.last_report or {}
+    b = block(rep, now.timestamp())
+    if "oom" in mutes or b is None:
+        return []
+    failed, conts = units_failed_now(rep), names_of(rep, pod_names)
+    # отметили "починили" (app/fixed.py): эпизоды до отметки не в счет
+    since = max(now.timestamp() - 86400, fixed.after_ts(s, "oom"))
+    return [e for e in episodes(records(b)) if e["start"] >= since
+            and not episode_muted(e, mutes, failed, conts)]
+
+
+def problem_on_host(s: Server, now: datetime, pod_names: dict[str, str] | None = None) -> bool:
+    """Есть ли среди эпизодов строки problem() нехватка памяти всего хоста."""
+    return any(map(on_host, _today(s, now, pod_names)))
+
+
 def problem(s: Server, now: datetime, pod_names: dict[str, str] | None = None) -> tuple[int, str, str] | None:
     """Для "Что сломано": OOM за сутки без заглушенных - из-за кого, сколько раз, когда последний и
     кого убили, и ключ мьюта по виновнику последнего ("oom", если виновника не понять). Виновник в
     тексте - то, что глушит 🔕 строки. Единичный OOM, после которого все поднялось, - событие, а не
     поломка: на главной HOME_ONE_S после него. Повторы за сутки и служба, которая после OOM лежит, -
     пока они есть."""
-    mutes = mutes_now(s, now)
-    if "oom" in mutes:
-        return None
-    rep = s.last_report or {}
-    b = block(rep, now.timestamp())
-    if b is None:
-        return None
-    failed, conts = units_failed_now(rep), names_of(rep, pod_names)
-    # отметили "починили" (app/fixed.py): эпизоды до отметки не в счет
-    since = max(now.timestamp() - 86400, fixed.after_ts(s, "oom"))
-    day = [e for e in episodes(records(b)) if e["start"] >= since
-           and not episode_muted(e, mutes, failed, conts)]
+    day = _today(s, now, pod_names)
     if not day:
         return None
+    rep = s.last_report or {}
+    failed, conts = units_failed_now(rep), names_of(rep, pod_names)
     if (len(day) == 1 and now.timestamp() - day[0]["end"] >= HOME_ONE_S
             and not any(down for _u, down in failed_units(day[0], failed))):
         return None

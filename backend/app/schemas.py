@@ -1576,7 +1576,8 @@ class ServerUpdate(BaseModel):
     traffic_limit_gb: int | None = Field(default=None, ge=0, le=10_000_000)
     traffic_count: str | None = Field(default=None, pattern=r"^(out|both)$")
     traffic_cycle_day: int | None = Field(default=None, ge=1, le=28)
-    is_dev: bool | None = None  # сервер разработки (app/dev_mode.py)
+    alert_mode: Literal["prod", "dev", "critical"] | None = None  # app/alert_mode.py
+    is_dev: bool | None = None  # прежнее поле, до alert_mode; прислали оба - решает alert_mode
 
     _kube_days = field_validator("kube_expiry_warn_days")(_clean_warn_days)
 
@@ -1938,7 +1939,9 @@ class ServerOut(BaseModel):
     backup_mirror: dict | None = None
     backup_mirror_role: bool = False
     backup_mirror_sync: dict | None = None
-    # сервер разработки (app/dev_mode.py); dev_hint - имя похоже на разработку, а пометки нет
+    # режим алертов (app/alert_mode.py): prod, dev, critical; is_dev - прежнее поле, то же, что dev;
+    # dev_hint - имя похоже на разработку, а режим "прод"
+    alert_mode: str = "prod"
     is_dev: bool = False
     dev_hint: bool = False
     # сервисные алерты молчат (app/alert_category.py): до (None - бессрочно), кто и когда включил и

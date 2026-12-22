@@ -2,7 +2,7 @@
 всех."""
 from datetime import datetime, timedelta, timezone
 
-from app import collector, dev_mode, mute_watch, settings_store
+from app import alert_mode, collector, dev_mode, mute_watch, settings_store
 from app.config import Settings
 from app.db import Base, create_engine_and_factory
 from app.models import Server
@@ -37,7 +37,7 @@ def test_looks_dev():
 
 def test_mark():
     probs = [{"kind": "kube_restarts", "level": 2}, {"kind": "disk", "level": 3}]
-    dev_mode.mark(probs)
+    alert_mode.mark(Server(alert_mode="dev"), probs)
     assert probs[0].get("dev") is True and "dev" not in probs[1]
 
 
@@ -72,7 +72,7 @@ async def test_dev_server_sends_only_infra(tmp_path, monkeypatch):
     now = datetime.now(timezone.utc)
     async with factory() as s:
         # у обоих упал юнит приложения, у обоих диск 97%
-        s.add(_srv("app-dev", now, is_dev=True, last_report=_rep(now, True, 97)))
+        s.add(_srv("app-dev", now, alert_mode="dev", last_report=_rep(now, True, 97)))
         s.add(_srv("app-prod", now, last_report=_rep(now, True, 97)))
         await s.commit()
     sent: list[str] = []

@@ -196,6 +196,9 @@ async def prepare(session_factory, messages: list) -> dict[int, int]:
                 # сервисных. Отдельно от keys - кнопка "заглушить" глушит только вещи из keys
                 if infra := alert_category.infra_keys(getattr(m, "kind", ""), keys, getattr(m, "notice", None)):
                     undo["infra"] = infra
+                # авария (app/alert_mode.py): повторы идут и в режиме "только аварии"
+                if (getattr(m, "notice", None) or {}).get("critical"):
+                    undo["critical"] = True
                 if (episodes := getattr(m, "listen_episodes", None)) and m.ref[4:].isdigit():
                     srv = servers.get(int(m.ref[4:]))
                     if not listen_watch.can_notify(srv, episodes, now):
