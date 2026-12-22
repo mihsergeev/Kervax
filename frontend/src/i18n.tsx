@@ -2577,8 +2577,10 @@ const EN: Record<string, string> = {
     'This is an OS base image: packages installed at start may have other names in {name} {to}.',
   'Поддерживаемой версии {name} новее {from} в таблице сроков нет: выбрать по сайту вендора.':
     'The support table has no supported {name} version newer than {from}: pick one on the vendor site.',
-  'Узнать папку, compose-файл и сервис контейнера {c}, дальше все в этом же окне. Пусто - контейнер запущен не из compose.':
-    'Find the directory, compose file and service of container {c}, then do everything in the same window. Empty means the container was not started by compose.',
+  'Значения контейнера {c} в отчете агента не прошли проверку панели, готовых команд нет. Папку, файлы, сервис и образ сверить на ноде, копию, замену на {name} {to} и перезапуск сделать руками.':
+    'The values of container {c} in the agent report did not pass the panel check, so there are no ready commands. Check the directory, files, service and image on the node, then do the backup, the change to {name} {to} and the restart by hand.',
+  'Узнать папку, compose-файл и сервис контейнера {c}. Пусто - контейнер запущен не из compose.':
+    'Find the directory, compose file and service of container {c}. Empty means the container was not started by compose.',
   'Копия compose-файла для отката.': 'A copy of the compose file for rollback.',
   'Копия данных контейнера для отката, на это время он остановлен.': 'A copy of the container data for rollback, the container is stopped meanwhile.',
   'Поменять образ на {new}. Последняя строка скажет, вышло ли: НЕ ЗАМЕНЕНО - строка image в compose другая (образ из переменной или .env), ее поправить руками, grep выше показывает все строки image.':
@@ -2632,8 +2634,8 @@ const EN: Record<string, string> = {
     'RabbitMQ goes through intermediate versions by the upgrade path, rabbitmqctl enable_feature_flag all before each. Going back only from a copy.',
   'ZooKeeper обновляется на месте по одному узлу, с 3.4 без снапшота нужен snapshot.trust.empty=true.':
     'ZooKeeper upgrades in place one node at a time, from 3.4 without a snapshot snapshot.trust.empty=true is needed.',
-  'Поставить PHP {to} рядом с {from} с теми же расширениями, старый продолжает работать. Какого-то пакета нет - убрать его из списка в /tmp и повторить последнюю строку.':
-    'Install PHP {to} next to {from} with the same extensions, the old one keeps running. If some package does not exist, remove it from the list in /tmp and repeat the last line.',
+  'Поставить PHP {to} рядом с {from} с теми же расширениями, старый продолжает работать. Какого-то пакета нет - убрать его из списка ~/kervax-php{to}.txt и повторить последнюю строку.':
+    'Install PHP {to} next to {from} with the same extensions, the old one keeps running. If some package does not exist, remove it from the list ~/kervax-php{to}.txt and repeat the last line.',
   'Перевести сайты на {to}: пулы из /etc/php/{from}/fpm/pool.d/ в /etc/php/{to}/fpm/pool.d/, у сайтов сокет php{to}-fpm.sock, CLI - update-alternatives --set php /usr/bin/php{to}.':
     'Move the sites to {to}: pools from /etc/php/{from}/fpm/pool.d/ to /etc/php/{to}/fpm/pool.d/, the php{to}-fpm.sock socket for the sites, CLI with update-alternatives --set php /usr/bin/php{to}.',
   'Проверить версию и конфиг FPM, перезагрузить веб-сервер и открыть сайты.': 'Check the version and the FPM config, reload the web server and open the sites.',
@@ -3153,6 +3155,8 @@ const EN: Record<string, string> = {
     'Copy the file, then in the service replace privileged: true with {need}',
   'Найти compose прокси: каталог, файлы, проект, сервис':
     'Find the proxy compose: directory, files, project, service',
+  'Значения из отчета агента не прошли проверку панели, готовых команд нет: папку, файлы и сервис сверить на ноде':
+    'The values in the agent report did not pass the panel check, so there are no ready commands: check the directory, files and service on the node',
   'Найти compose: папка, файлы, сервис (с новым агентом тут будут готовые команды)':
     'Find the compose: directory, files, service (a newer agent gives ready commands here)',
   'Не из compose: docker pull {target} и пересоздать контейнер той же командой docker run':

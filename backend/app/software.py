@@ -17,7 +17,9 @@
 У пункта в карточке готовые шаги (fix): команды под эту ноду, после которых этой версии на ноде не
 остается и пункт уходит сам. Тексты шагов - во фронте по id (одна фраза), здесь команды - одна-две
 простые строки на шаг. Папку, compose-файлы и сервис контейнера агент 2.41 присылает из меток
-compose, и они стоят в командах готовыми; у старого агента их находит первая команда на самой ноде.
+compose, и они стоят в командах готовыми; у старого агента их находит на ноде сам скрипт. Шаги с
+файлами проекта - скрипт root со сверкой меток и владельца путей (compose_cmd.Cmd), тома для копии он
+берет из docker inspect: отчет пишет агент без root, верить ему на слово нельзя.
 Кроме обновления у контейнера всегда есть другой путь: он не нужен - убрать (down или rm). Базы
 командой не обновляем: новая версия переводит данные на свой формат, а PostgreSQL нового major
 старые файлы не читает вовсе, - только копия, дамп и путь словами.
@@ -37,7 +39,8 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from app.compose_cmd import ere, image_is, verdict
+from app import compose_cmd
+from app.compose_cmd import CONTAINER, IMAGE_REF, as_root, ere, image_is, sed_repl, verdict
 
 WARN_DAYS = 180  # как у ОС: за полгода пора планировать переезд
 OLD_IMAGE_DAYS = 365
@@ -408,10 +411,9 @@ _HINT = {"grafana": "hint_grafana", "traefik": "hint_traefik", "redis": "hint_re
 _TAG_VER = re.compile(r"^(v?)(\d+(?:\.\d+)*)(.*)$")
 _BAK = "/var/backups/kervax-upgrade"
 _MKDIR = f"sudo mkdir -p -m 700 {_BAK}"
-# файлы, которые compose находит в папке сам: с ними -f в командах не нужен
-_DEFAULT_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 _SYS_PATH = re.compile(r"^/(proc|sys|dev|run|var/run)(/|$)")
-_LABEL = "{{index .Config.Labels \"com.docker.compose.%s\"}}"
+# версия пакета из отчета: идет в apt install nginx=<версия>
+_PKG_VER = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+:~_-]{0,199}")
 # строка image: в compose вокруг образа: отступ (пробелы или таб), необязательная кавычка, после
 # образа - кавычка, пробелы, комментарий или конец строки. Закомментированные "#image: ..." не
 # подходят, как и 12.3.10 или 12.3.1-ubuntu вместо 12.3.1. Шаблон с " *$" молча не находил строку с
@@ -482,77 +484,35 @@ def _env_of(p: str, c: dict) -> str:
     return ""
 
 
-def _project_name(d: str) -> str:
-    """Имя проекта, которое compose берет по папке сам (как его normalize: маленькие буквы, цифры, - и _)."""
-    return re.sub(r"[^a-z0-9_-]", "", d.rstrip("/").rsplit("/", 1)[-1].lower()).lstrip("_-")
-
-
 def compose_of(c: dict, rep: dict) -> dict | None:
-    """Откуда запущен контейнер, по меткам compose из отчета (агент 2.41): {"dir", "files", "service",
-    "project", "flags", "alone"}. files - имена относительно папки; flags - -p и -f, только если без них
-    compose в этой папке проект не найдет; alone - в проекте один этот контейнер (тогда "не нужен" -
-    это down всего проекта). {} - контейнер запущен не из compose (docker run), None - агент меток не
-    присылает (старый): тогда их находит первая команда на ноде."""
-    cp = c.get("compose")
-    if not isinstance(cp, dict):
-        return None
-    d, svc, proj = (str(cp.get(k) or "").strip() for k in ("dir", "service", "project"))
-    files = [f.strip() for f in str(cp.get("files") or "").split(",") if f.strip()]
-    if not (d.startswith("/") and svc and files):
-        return {}
-    d = d.rstrip("/") or "/"
-    names = [f[len(d) + 1:] if f.startswith(d + "/") else f for f in files]
-    first = names[0]
-    plain = first in _DEFAULT_FILES and (len(names) == 1 or (
-        len(names) == 2 and names[1] == first.rsplit(".", 1)[0] + ".override." + first.rsplit(".", 1)[1]))
-    flags = ([f"-p {shlex.quote(proj)}"] if proj and proj != _project_name(d) else []) + (
-        [] if plain else [f"-f {shlex.quote(n)}" for n in names])
+    """Откуда запущен контейнер (compose_cmd.where) и alone - в проекте один этот контейнер (тогда "не
+    нужен" - это down всего проекта)."""
+    w = compose_cmd.where(c)
+    if not w or w.get("bad"):
+        return w
     dk = rep.get("docker") if isinstance(rep.get("docker"), dict) else {}
     same = [x for x in dk.get("containers") or [] if isinstance(x, dict) and isinstance(x.get("compose"), dict)
-            and str(x["compose"].get("project") or "") == proj and str(x["compose"].get("dir") or "").rstrip("/") == d]
-    return {"dir": d, "files": names, "service": svc, "project": proj, "flags": " ".join(flags),
-            "alone": len(same) <= 1}
+            and str(x["compose"].get("project") or "") == w["project"] and str(x["compose"].get("dir") or "") == w["dir"]]
+    return w | {"alone": len(same) <= 1}
 
 
-def _data_paths(c: dict) -> str | None:
-    """Что копировать перед обновлением: bind-монтирования на запись и named volumes (агент 2.41,
-    vols). None - агент старый и named volumes не присылает: каталоги найдет docker inspect на ноде."""
-    if "compose" not in c:
-        return None
+def _has_data(c: dict) -> bool:
+    """Есть ли что копировать перед обновлением: bind-монтирования на запись и named volumes (агент 2.41,
+    vols). Агент старый и named volumes не присылает - шаг нужен: каталоги найдет docker inspect."""
     ro = set(c.get("ro") or [])
-    paths = [b for b in c.get("binds") or [] if b not in ro and not _SYS_PATH.match(b)] + list(c.get("vols") or [])
-    return " ".join(shlex.quote(x) for x in dict.fromkeys(paths))
+    return "compose" not in c or bool(c.get("vols")) or any(
+        b not in ro and not _SYS_PATH.match(b) for b in c.get("binds") or [])
 
 
-class _Where:
-    """Как в командах назвать папку, compose-файлы и сервис: готовыми значениями из меток или,
-    если агент их не прислал, переменными $D, $F и $S из первой команды (c_find)."""
-
-    def __init__(self, cm: dict | None):
-        q = shlex.quote
-        self.find = cm is None
-        if cm is None:
-            self.cd, self.svc, self.files = 'cd "$D"', '"$S"', [('"$F"', '"$F.bak"')]
-            self.dc, self.alone = "sudo docker compose", False
-        else:
-            self.cd, self.svc = f"cd {q(cm['dir'])}", q(cm["service"])
-            self.files = [(q(n), q(n + ".bak")) for n in cm["files"]]
-            self.dc, self.alone = " ".join(x for x in ("sudo docker compose", cm["flags"]) if x), cm["alone"]
-
-    def names(self) -> str:
-        return " ".join(f for f, _b in self.files)
-
-    def up_check(self, then: str = "") -> list[str]:
-        """Перезапуск, ps, лог и then - строка-проверка, что контейнер на том, на что меняли."""
-        return [f"{self.dc} up -d {self.svc}", f"{self.dc} ps {self.svc}", f"{self.dc} logs --tail 20 {self.svc}"] + (
-            [then] if then else [])
-
-
-def _find_cmd(name: str) -> str:
+def _copy_data(name: str, tgz: str, stop: str = "") -> str:
+    """Копия томов контейнера на запись в архив; какие они, говорит docker inspect на ноде, а не отчет.
+    Не вышла - tar скажет, а контейнер запустится в любом случае."""
     n = shlex.quote(name)
-    return "\n".join([f"{v}=$(sudo docker inspect -f '{_LABEL % k}' {n})" for v, k in
-                      (("D", "project.working_dir"), ("F", "project.config_files"), ("S", "service"))]
-                     + ['echo "dir=$D file=$F service=$S"'])
+    return as_root([
+        "m=$(docker inspect --type container -f '{{range .Mounts}}{{if .RW}}{{println .Source}}{{end}}{{end}}' " + n
+        + f" | grep '^/' | grep -vE '{_SYS_PATH.pattern}' || true)",
+        f"mkdir -p -m 700 {_BAK}", f"docker stop {stop}{n}",
+        f"printf '%s\\n' \"$m\" | tar -czpf {tgz} -T - || true", f"docker start {n}", f"ls -lh {_BAK}"])
 
 
 def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dict]:
@@ -563,10 +523,17 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
         return [{"id": "no_target"}]
     q = shlex.quote
     name = str(c.get("name") or "")
+    image = str(c.get("image") or "")
     cn = q(name)
-    data = _data_paths(c)
-    if data is None:
-        data = f"$(sudo docker inspect -f '{{{{range .Mounts}}}}{{{{if .RW}}}}{{{{.Source}}}} {{{{end}}}}{{{{end}}}}' {cn})"
+    cm = compose_of(c, rep)
+    path = [{"id": "path_" + p}] + ([] if p == "postgresql" else [{"id": "db_inplace"}])
+    named = bool(CONTAINER.fullmatch(name))
+    if not named or (mode != "db" and ((cm or {}).get("bad") or (mode in ("image", "pull") and not (
+            IMAGE_REF.fullmatch(image) and IMAGE_REF.fullmatch(a.get("new") or image))))):
+        # значение из отчета не прошло проверку: команд нет, что сделать - словами
+        return {"db": path, "ci": [{"id": "c_ci"}], "dangling": [{"id": "c_dangling"}]}.get(mode, []) + [
+            {"id": "unsafe"} | ({"cmd": compose_cmd.find_cmd([name])} if named else {})]
+    data = _has_data(c)
     tgz = q(f"{_BAK}/{name}.tgz")
     if mode == "db":
         steps = []
@@ -576,20 +543,18 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
                 _MKDIR, f"sudo docker exec {cn} sh -c 'pg_dumpall -U \"${{POSTGRES_USER:-postgres}}\"' | gzip"
                         f" | sudo tee {dump} >/dev/null", f"sudo ls -lh {_BAK}"])})
         if data:
-            steps.append({"id": "db_copy", "cmd": "\n".join([
-                _MKDIR, f"sudo docker stop -t 120 {cn}", f"sudo tar -czpf {tgz} {data}", f"sudo docker start {cn}",
-                f"sudo ls -lh {_BAK}"])})
-        return steps + [{"id": "path_" + p}] + ([] if p == "postgresql" else [{"id": "db_inplace"}])
+            steps.append({"id": "db_copy", "cmd": _copy_data(name, tgz, "-t 120 ")})
+        return steps + path
 
-    cm = compose_of(c, rep)
-    w = _Where(cm) if cm != {} else None
+    w = None if cm == {} else compose_cmd.Cmd(cm, [(name, cm["service"])]) if cm else compose_cmd.FoundCmd(name)
     if w is None:
         down = {"id": "run_down", "alt": True, "cmd": f"sudo docker stop {cn}\nsudo docker rm {cn}"}
-    elif w.alone:
-        down = {"id": "c_down", "alt": True, "cmd": f"{w.cd}\n{w.dc} down"}
+    elif cm and cm["alone"]:
+        down = {"id": "c_down", "alt": True, "cmd": w.root([f"{w.dc} down"])}
     else:
-        down = {"id": "c_rm", "alt": True, "cmd": f"{w.cd}\n{w.dc} rm -s -f {w.svc}"}
-    find = [{"id": "c_find", "cmd": _find_cmd(name)}] if w is not None and w.find else []
+        down = {"id": "c_rm", "alt": True, "cmd": w.root([f"{w.dc} rm -s -f {w.svc}"])}
+    # старый агент: скрипты найдут папку сами, но человеку показать, что они нашли
+    find = [{"id": "c_find", "cmd": compose_cmd.find_cmd([name])}] if cm is None else []
     if mode == "dangling":
         return [{"id": "c_dangling"}, down]
     major = _num(a["to"])[:1] != _num(a["from"])[:1]
@@ -601,45 +566,48 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
         notes += [{"id": _HINT[p]}] if p in _HINT and (major or p != "traefik") else []
     if mode == "ci":
         return notes + [{"id": "c_ci"}, down]
-    image = str(c.get("image") or "")
     if w is None:
         # docker run: команды запуска панель не знает, пересоздать тем же docker run с новым образом
         pull = a.get("new") if mode == "image" else image
         if mode == "rebuild":
             return notes + [{"id": "run_rebuild"}, down]
         return notes + [{"id": "run_pull", "cmd": f"sudo docker pull {q(pull)}"}, {"id": "run_recreate"}, down]
-    copy, restore = [], []
+    # перезапуск, ps, лог и строка-проверка, что контейнер на том, на что меняли: up не вышел - она
+    # все равно нужна, скажет, что контейнер прежний
+    up_check = [f"{w.dc} up -d {w.svc} || true", f"{w.dc} ps {w.svc} || true", f"{w.dc} logs --tail 20 {w.svc} || true"]
+    up = [f"{w.dc} up -d {w.svc}"]
+    copy, restore, arc = [], [], ()
     if p in _DATAFUL and data:
-        copy = [{"id": "c_data", "cmd": "\n".join([
-            _MKDIR, f"sudo docker stop {cn}", f"sudo tar -czpf {tgz} {data}", f"sudo docker start {cn}"])}]
-        restore = [f"{w.dc} stop {w.svc}", f"sudo tar -xzpf {tgz} -C /"]
+        copy = [{"id": "c_data", "cmd": _copy_data(name, tgz)}]
+        restore, arc = [f"{w.dc} stop {w.svc}", f"tar -xzpf {tgz} -C / || true"], (f"{_BAK}/{name}.tgz",)
+    files = " ".join(w.files)
     if mode == "image":
         new = a["new"]
-        sed = q(f"s|{_IMG_PRE}{ere(image)}{_IMG_POST}|\\1{new}\\2|")
-        has_new = f"grep -qE {q(_IMG_PRE + ere(new) + '([^[:alnum:]._@-]|$)')} {w.names()}"
+        sed = q(f"s|{_IMG_PRE}{ere(image)}{_IMG_POST}|\\1{sed_repl(new)}\\2|")
+        has_new = f"grep -qE {q(_IMG_PRE + ere(new) + '([^[:alnum:]._@-]|$)')} {files}"
         return notes + find + copy + [
-            {"id": "c_bak", "cmd": "\n".join([w.cd] + [f"sudo cp {f} {b}" for f, b in w.files])},
-            {"id": "img_set", "cmd": "\n".join([
-                w.cd, f"sudo sed -i -E {sed} {w.names()}", f"grep -n 'image:' {w.names()}",
+            {"id": "c_bak", "cmd": w.root(w.backup(".bak"))},
+            {"id": "img_set", "cmd": w.root([
+                f"sed -i -E {sed} {files}", f"grep -n 'image:' {files} || true",
                 verdict(has_new, "образ заменен", "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками")])},
-            {"id": "c_up", "cmd": "\n".join([w.cd] + w.up_check(verdict(
-                image_is(name, new), "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")))},
-            {"id": "c_undo_data" if restore else "c_undo", "undo": True, "cmd": "\n".join(
-                [w.cd] + [f"sudo cp {b} {f}" for f, b in w.files] + restore + [f"{w.dc} up -d {w.svc}"])},
+            {"id": "c_up", "cmd": w.root(up_check + [verdict(
+                image_is(name, new), "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")])},
+            {"id": "c_undo_data" if restore else "c_undo", "undo": True,
+             "cmd": w.root(w.restore(".bak") + restore + up, ".bak", arc)},
             down]
     if mode == "pull":
         old = q(_retag(image, "kervax-old"))
         return notes + find + copy + [
             {"id": "pull_keep", "cmd": f"sudo docker tag {q(image)} {old}"},
-            {"id": "pull_up", "cmd": "\n".join([w.cd, f"{w.dc} pull {w.svc}"] + w.up_check(verdict(
-                f"[ \"$(sudo docker inspect -f '{{{{.Image}}}}' {cn})\" != \"$(sudo docker image inspect -f '{{{{.Id}}}}' {old})\" ]",
-                "контейнер на свежем образе", "ОБРАЗ ТОТ ЖЕ: автор образа его еще не пересобрал")))},
-            {"id": "pull_undo_data" if restore else "pull_undo", "undo": True, "cmd": "\n".join(
-                [f"sudo docker tag {old} {q(image)}", w.cd] + restore + [f"{w.dc} up -d {w.svc}"])},
+            {"id": "pull_up", "cmd": w.root([f"{w.dc} pull {w.svc} || true"] + up_check + [verdict(
+                f"[ \"$(docker inspect -f '{{{{.Image}}}}' {cn})\" != \"$(docker image inspect -f '{{{{.Id}}}}' {old})\" ]",
+                "контейнер на свежем образе", "ОБРАЗ ТОТ ЖЕ: автор образа его еще не пересобрал")])},
+            {"id": "pull_undo_data" if restore else "pull_undo", "undo": True,
+             "cmd": w.root([f"docker tag {old} {q(image)}"] + restore + up, "", arc)},
             down]
     return notes + find + copy + [
-        {"id": "rb_from", "cmd": f"{w.cd}\nsudo grep -rn --include='Dockerfile*' '^FROM' ."},
-        {"id": "rb_build", "cmd": "\n".join([w.cd, f"{w.dc} build --pull {w.svc}"] + w.up_check())},
+        {"id": "rb_from", "cmd": w.root(["grep -rn --include='Dockerfile*' '^FROM' . || true"])},
+        {"id": "rb_build", "cmd": w.root([f"{w.dc} build --pull {w.svc}"] + up_check)},
         {"id": "rb_undo", "undo": True},
         down]
 
@@ -657,10 +625,13 @@ def _host_steps(p: str, w: dict, rep: dict, a: dict) -> list[dict]:
     if not re.match(r"(Ubuntu|Debian)\b", str(rep.get("os") or "")):
         return [{"id": "h_rpm"}] + path
     old, new, full = a["from"], a["to"], str(w.get("full") or "")
+    full = full if _PKG_VER.fullmatch(full) else ""
     stamp = "$(date +%F-%H%M)"
     note = [{"id": "runtime_major" if _num(new)[:1] != _num(old)[:1] else "hint_runtime"}] if p in _RUNTIME else []
     if p == "php":
-        lst = f"/tmp/php{new}.txt"
+        # в домашней папке того, кто выполняет: файл в /tmp с известным именем любой пользователь ноды
+        # подменил бы между шагами, и apt поставил бы его список
+        lst = f'"$HOME/kervax-php{new}.txt"'
         steps = note + [{"id": "h_php_install", "cmd": "\n".join([
                      "sudo apt update", f"{_php_list(old)} | sed 's/^php{old}-/php{new}-/' > {lst}", f"cat {lst}",
                      f"sudo apt install -y $(cat {lst})"])},
@@ -739,8 +710,11 @@ def fix(g: dict, rep: dict, now: datetime) -> list[dict]:
                         "status": str(c.get("status") or "")}
             if mode == "image" and to:
                 a["new"] = _retag(image, new_tag(g["p"], split_image(image)[2], to) or to)
-            blocks[k] = {"name": w["name"], "kind": "container", "mode": mode, "others": [], "args": a,
-                         "steps": _container_steps(g["p"], mode, c, a, rep)}
+            try:
+                steps = _container_steps(g["p"], mode, c, a, rep)
+            except ValueError:  # значение, которого проверка не ждала: карточка на месте, шаг словами
+                steps = [{"id": "unsafe"}]
+            blocks[k] = {"name": w["name"], "kind": "container", "mode": mode, "others": [], "args": a, "steps": steps}
         else:
             a = base | {"pkg": w["name"], "full": str(w.get("full") or "")}
             blocks[("h", w["name"])] = {"name": w["name"], "kind": "host", "mode": "host", "others": [], "args": a,

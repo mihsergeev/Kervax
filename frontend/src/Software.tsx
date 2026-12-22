@@ -33,7 +33,8 @@ function swFixText(id: string, a: Record<string, string>, t: TFn): string {
     case 'hint_valkey': return t('Новый Valkey читает старые данные, обратно только из копии.', p)
     case 'hint_os': return t('Это базовый образ ОС: пакеты, которые ставятся при запуске, в {name} {to} могут называться иначе.', p)
     case 'no_target': return t('Поддерживаемой версии {name} новее {from} в таблице сроков нет: выбрать по сайту вендора.', p)
-    case 'c_find': return t('Узнать папку, compose-файл и сервис контейнера {c}, дальше все в этом же окне. Пусто - контейнер запущен не из compose.', p)
+    case 'unsafe': return t('Значения контейнера {c} в отчете агента не прошли проверку панели, готовых команд нет. Папку, файлы, сервис и образ сверить на ноде, копию, замену на {name} {to} и перезапуск сделать руками.', p)
+    case 'c_find': return t('Узнать папку, compose-файл и сервис контейнера {c}. Пусто - контейнер запущен не из compose.', p)
     case 'c_bak': return t('Копия compose-файла для отката.', p)
     case 'c_data': return t('Копия данных контейнера для отката, на это время он остановлен.', p)
     case 'img_set': return t('Поменять образ на {new}. Последняя строка скажет, вышло ли: НЕ ЗАМЕНЕНО - строка image в compose другая (образ из переменной или .env), ее поправить руками, grep выше показывает все строки image.', p)
@@ -66,7 +67,7 @@ function swFixText(id: string, a: Record<string, string>, t: TFn): string {
     case 'path_clickhouse': return t('ClickHouse обновляется на месте, лучше на LTS (X.3, X.8), сначала прочитать Backward Incompatible Changes в changelog. Обратно только из копии.', p)
     case 'path_rabbitmq': return t('RabbitMQ - через промежуточные версии по upgrade path, перед каждой rabbitmqctl enable_feature_flag all. Обратно только из копии.', p)
     case 'path_zookeeper': return t('ZooKeeper обновляется на месте по одному узлу, с 3.4 без снапшота нужен snapshot.trust.empty=true.', p)
-    case 'h_php_install': return t('Поставить PHP {to} рядом с {from} с теми же расширениями, старый продолжает работать. Какого-то пакета нет - убрать его из списка в /tmp и повторить последнюю строку.', p)
+    case 'h_php_install': return t('Поставить PHP {to} рядом с {from} с теми же расширениями, старый продолжает работать. Какого-то пакета нет - убрать его из списка ~/kervax-php{to}.txt и повторить последнюю строку.', p)
     case 'h_php_switch': return t('Перевести сайты на {to}: пулы из /etc/php/{from}/fpm/pool.d/ в /etc/php/{to}/fpm/pool.d/, у сайтов сокет php{to}-fpm.sock, CLI - update-alternatives --set php /usr/bin/php{to}.', p)
     case 'h_php_check': return t('Проверить версию и конфиг FPM, перезагрузить веб-сервер и открыть сайты.', p)
     case 'h_php_remove': return t('Когда сайты и кроны на {to} - удалить {from} (apt спросит, конфиги останутся).', p)
@@ -201,7 +202,9 @@ function headline(g: SoftwareItem, t: TFn): string[] {
     const cmds = acts.some((s) => s.cmd)
     const p = { name: g.name, to: a.to ?? '', names: bs.map((b) => b.name).join(', '), pkg: a.pkg ?? bs[0].name,
       tag: (a.new ?? '').split(':').pop() ?? '' }
-    if (!a.to || (!cmds && acts.length === 1 && mode !== 'ci')) out.push(lowerFirst(acts.length ? swFixText(acts[0].id, a, t) : ''))
+    // команд для этого контейнера нет: сказать это, а не обещать их ниже
+    if (acts.some((s) => s.id === 'unsafe')) out.push(lowerFirst(swFixText('unsafe', a, t)))
+    else if (!a.to || (!cmds && acts.length === 1 && mode !== 'ci')) out.push(lowerFirst(acts.length ? swFixText(acts[0].id, a, t) : ''))
     else if (mode === 'ci') out.push(bs.length > 1
       ? t('поменять FROM на {name} {to} в сборке образов {names} и выкатить. Образы собирают не здесь, на ноде делать ничего не надо', p)
       : t('поменять FROM на {name} {to} в сборке образа {names} и выкатить. Образ собирают не здесь, на ноде делать ничего не надо', p))

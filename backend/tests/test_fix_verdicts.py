@@ -1,16 +1,15 @@
 """Шаги "как исправить" сами говорят, вышло ли: sed, не нашедший строку, молчит, и дальше up -d
 перезапускал прежний образ. Последняя строка правки и перезапуска - проверка с echo (compose_cmd.verdict).
 Здесь: фразы проверок знает английская панель, и проверки на деле отличают удачу от неудачи (в sh с
-заглушкой docker)."""
+заглушкой docker, tests/root_sh.py)."""
 import ast
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from app import compose_cmd
+from tests.root_sh import run
 from tests.test_docker_risk import _c, _rep
 from tests.test_docker_risk_fix import _blocks, _cm, _cmd
 from tests.test_software import _grafana
@@ -57,78 +56,48 @@ def test_frontend_translates_every_verdict_phrase():
     assert not [p for p in phrases if re.search(r'["$`!\\]', p)]
 
 
-def _sh() -> str | None:
-    sh = shutil.which("sh")
-    return sh if sh and shutil.which("md5sum") and shutil.which("grep") else None
-
-
-STUB = """sudo() { "$@"; }
-docker() {
-  case "$1" in
-    inspect)
-      case "$3" in
-        *Config.Image*) echo "$IMG" ;;
-        *Privileged*) echo "$PRIV" ;;
-        *Mounts*) printf '%s\\n' $MOUNTS ;;
-      esac ;;
-  esac
-}
-"""
-
-
-def _run(tmp_path: Path, cmd: str, **env: str) -> list[str]:
-    sh = _sh()
-    if not sh:
-        pytest.skip("нет sh")
-    head = "".join(f"{k}='{v}'\n" for k, v in env.items())
-    f = tmp_path / "step.sh"
-    f.write_bytes((head + STUB + cmd + "\n").encode())
-    out = subprocess.run([sh, str(f)], capture_output=True, timeout=30, cwd=tmp_path).stdout.decode()
-    return out.strip().split("\n")
-
-
 def test_restart_says_whether_the_container_is_on_the_new_image(monkeypatch, tmp_path):
-    cmd = _grafana(monkeypatch)["c_up"].replace("cd /app/stack\n", "")
-    assert _run(tmp_path, cmd, IMG="grafana/grafana:12.4")[-1] == "контейнер на новом образе"
+    (tmp_path / "stack").mkdir()
+    (tmp_path / "stack" / "docker-compose.yml").write_bytes(b"services: {}\n")
+    cmd = _grafana(monkeypatch)["c_up"]
+    assert run(tmp_path, cmd, L_SERVICE="grafana", IMG="grafana/grafana:12.4")[-1] == "контейнер на новом образе"
     # compose не поменяли - up -d оставил прежний, просто Up
-    assert _run(tmp_path, cmd, IMG="grafana/grafana:12.3.1")[-1] == (
+    assert run(tmp_path, cmd, L_SERVICE="grafana", IMG="grafana/grafana:12.3.1")[-1] == (
         "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")
 
 
 def test_image_change_says_not_replaced(monkeypatch, tmp_path):
     """Шаг замены целиком в sh: строка с комментарием меняется, вариант из переменной - нет."""
-    if not _sh() or not shutil.which("sed"):
-        pytest.skip("нет sh или sed")
-    cmd = _grafana(monkeypatch)["img_set"].replace("cd /app/stack\n", "")
-    y = tmp_path / "docker-compose.yml"
+    cmd = _grafana(monkeypatch)["img_set"]
+    y = tmp_path / "stack" / "docker-compose.yml"
+    y.parent.mkdir()
     y.write_bytes(b"services:\n  grafana:\n    #image: grafana/grafana:10.2.3\n"
                   b"    image: grafana/grafana:12.3.1 # https://hub.docker.com/r/grafana/grafana/tags\n")
-    assert _run(tmp_path, cmd)[-1] == "образ заменен"
+    assert run(tmp_path, cmd, L_SERVICE="grafana")[-1] == "образ заменен"
     assert b"    image: grafana/grafana:12.4 # https" in y.read_bytes() and b"#image: grafana/grafana:10.2.3" in y.read_bytes()
     y.write_bytes(b"services:\n  grafana:\n    image: ${IMG:-grafana/grafana:12.3.1}\n")
-    assert _run(tmp_path, cmd)[-1] == "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"
+    assert run(tmp_path, cmd, L_SERVICE="grafana")[-1] == "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"
 
 
 def test_host_access_edit_and_restart_check(tmp_path):
-    if not _sh() or not shutil.which("sed"):
-        pytest.skip("нет sh или sed")
     rep = _rep(_c("web-a", "shop/web:1", priv=True, binds=["/var/run/docker.sock", "/srv/web"],
                   compose=_cm("web", d="/app/stack")))
     [b] = _blocks(rep)
-    y = tmp_path / "docker-compose.yml"
-    sock_rm = _cmd(b, "sock_rm").replace("cd /app/stack\n", "")
-    priv = next(s["cmd"] for s in b["steps"] if s["id"].startswith("priv_")).replace("cd /app/stack\n", "")
+    y = tmp_path / "stack" / "docker-compose.yml"
+    y.parent.mkdir()
+    sock_rm = _cmd(b, "sock_rm")
+    priv = next(s["cmd"] for s in b["steps"] if s["id"].startswith("priv_"))
     y.write_bytes(b"services:\n  web:\n    image: shop/web:1\n    privileged: true\n    volumes:\n"
                   b"      - /var/run/docker.sock:/var/run/docker.sock\n      - /srv/web:/srv/web\n")
-    assert _run(tmp_path, priv)[-1] == "файл изменен"
-    assert _run(tmp_path, sock_rm)[-1] == "файл изменен"
+    assert run(tmp_path, priv)[-1] == "файл изменен"
+    assert run(tmp_path, sock_rm)[-1] == "файл изменен"
     assert b"privileged: false" in y.read_bytes() and b"docker.sock" not in y.read_bytes()
     # второй раз менять нечего: громко, а не молча
-    assert _run(tmp_path, priv)[-1] == "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"
-    up = _cmd(b, "up").replace("cd /app/stack\n", "")
-    assert _run(tmp_path, up, PRIV="false", MOUNTS="/srv/web")[-2:] == [
+    assert run(tmp_path, priv)[-1] == "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"
+    up = _cmd(b, "up")
+    assert run(tmp_path, up, PRIV="false", MOUNTS="/srv/web")[-2:] == [
         "web-a: privileged снят", "web-a: docker-сокета у контейнера нет"]
-    assert _run(tmp_path, up, PRIV="true", MOUNTS="/var/run/docker.sock /srv/web")[-2:] == [
+    assert run(tmp_path, up, PRIV="true", MOUNTS="/var/run/docker.sock /srv/web")[-2:] == [
         "web-a: НЕ СНЯТ: контейнер все еще privileged", "web-a: НЕ УБРАН: docker-сокет все еще у контейнера"]
 
 

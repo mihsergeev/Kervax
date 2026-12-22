@@ -423,6 +423,7 @@ function riskFixText(st: RiskStep, a: Record<string, string>, t: (k: string, p?:
         : f === 'caps' ? `--cap-add ${a.caps ?? ''}` : t('{paths} на запись в -v', a)).join(', '),
     })
     case 'find': return t('Найти compose: папка, файлы, сервис (с новым агентом тут будут готовые команды)')
+    case 'unsafe': return t('Значения из отчета агента не прошли проверку панели, готовых команд нет: папку, файлы и сервис сверить на ноде')
     case 'hand_priv': return need
       ? t('Копия файла, потом в сервисе заменить privileged: true на {need}', { need })
       : t('Копия файла, потом в сервисе заменить privileged: true на privileged: false')

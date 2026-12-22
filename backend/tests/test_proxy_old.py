@@ -74,8 +74,9 @@ def test_ready_commands_for_this_node():
     assert st["apply"]["arg"] == "docker-compose.yml:5"
     # под root, но сначала сверка с метками самого контейнера и владельцем файлов (root_script)
     head = st["apply"]["cmd"].split('\ncd -- "$rd"\n')[0]
-    assert head.startswith("sudo sh -eu <<'KERVAX'\n{\nc=caddy-proxy-caddy-1\n")
-    assert ('[ "$(l project.config_files)" = /app/caddy-proxy/docker-compose.yml ] || { echo "СТОП: ') in head
+    assert head.startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nc=caddy-proxy-caddy-1\n" in head
+    assert ('case "$(l project.config_files)" in /app/caddy-proxy/docker-compose.yml|"$rd"/docker-compose.yml) ;; *) false ;; esac'
+            ' || { echo "СТОП: ') in head
     assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f || { echo" in head
     assert st["apply"]["cmd"].endswith(
         'cd -- "$rd"\n'

@@ -9,9 +9,10 @@ from datetime import date, datetime, timezone
 import pytest
 from sqlalchemy import select
 
-from app import software
+from app import compose_cmd, software
 from app.db import Base, create_engine_and_factory
 from app.models import Server, ServerPackages
+from tests.root_sh import body
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc)
 TBL = {"built": "2026-10-18", "source": "endoflife.date", "products": {
@@ -252,8 +253,8 @@ def _posix(rx: str) -> str:
 
 
 def _sed_expr(cmd: str) -> str:
-    line = next(x for x in cmd.split("\n") if x.startswith("sudo sed -i -E "))
-    return shlex.split(line)[4]
+    line = next(x for x in cmd.split("\n") if x.startswith("sed -i -E "))
+    return shlex.split(line)[3]
 
 
 def _sed(cmd: str, text: str) -> str:
@@ -326,29 +327,29 @@ def test_fix_php_in_compose(monkeypatch):
     assert [(s["id"], s.get("undo", False), s.get("alt", False)) for s in b["steps"][-2:]] == [
         ("c_undo", True, False), ("c_down", False, True)]
     cmd = _cmd(b)
-    assert cmd == {
+    assert {k: "\n".join(body(v)) if v else "" for k, v in cmd.items()} == {
         "runtime_major": "",
-        "c_bak": "cd /app/site\nsudo cp docker-compose.yml docker-compose.yml.bak",
-        "img_set": "cd /app/site\n"
-                   "sudo sed -i -E 's|^([[:space:]]*image:[[:space:]]*[^[:alnum:][:space:]#]?)yiisoftware/yii2-php:5\\.6-fpm"
+        "c_bak": "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak",
+        "img_set": "sed -i -E 's|^([[:space:]]*image:[[:space:]]*[^[:alnum:][:space:]#]?)yiisoftware/yii2-php:5\\.6-fpm"
                    "([^[:alnum:]._@-].*)?$|\\1yiisoftware/yii2-php:8.4-fpm\\2|' docker-compose.yml\n"
-                   "grep -n 'image:' docker-compose.yml\n"
+                   "grep -n 'image:' docker-compose.yml || true\n"
                    "grep -qE '^([[:space:]]*image:[[:space:]]*[^[:alnum:][:space:]#]?)yiisoftware/yii2-php:8\\.4-fpm"
                    "([^[:alnum:]._@-]|$)' docker-compose.yml"
                    ' && echo "образ заменен" || echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"',
         # не просто Up: контейнер на том образе, на который меняли
-        "c_up": "cd /app/site\nsudo docker compose up -d web-a\nsudo docker compose ps web-a\n"
-                "sudo docker compose logs --tail 20 web-a\n"
-                "sudo docker inspect -f '{{.Config.Image}}' web-a | grep -qxF -- yiisoftware/yii2-php:8.4-fpm"
+        "c_up": "docker compose -p site up -d web-a || true\ndocker compose -p site ps web-a || true\n"
+                "docker compose -p site logs --tail 20 web-a || true\n"
+                "docker inspect -f '{{.Config.Image}}' web-a | grep -qxF -- yiisoftware/yii2-php:8.4-fpm"
                 ' && echo "контейнер на новом образе" || echo "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше"',
-        "c_undo": "cd /app/site\nsudo cp docker-compose.yml.bak docker-compose.yml\nsudo docker compose up -d web-a",
+        "c_undo": "cp docker-compose.yml.bak docker-compose.yml\ndocker compose -p site up -d web-a",
         # один контейнер в проекте: не нужен - down всего проекта
-        "c_down": "cd /app/site\nsudo docker compose down",
+        "c_down": "docker compose -p site down",
     }
-    # без магии на ноде: ни inspect, ни переменных, ни read
-    # inspect - только в проверке, на новом ли образе контейнер
-    assert not re.search(r"IFS|\$[A-Z]\b|read -r", "\n".join(cmd.values()))
-    assert [x for x in "\n".join(cmd.values()).split("\n") if "inspect" in x] == [cmd["c_up"].split("\n")[-1]]
+    # каждая команда сперва сверяет метки контейнера и владельца файлов
+    for sid, c in cmd.items():
+        assert not c or ('\nc=web-a\n[ "$(l project)" = site ] && [ "$(l service)" = web-a ] && case ' in c
+                         and "\nown /app/site d && own /app/site/docker-compose.yml f" in c), sid
+    assert "own /app/site/docker-compose.yml.bak f || " in cmd["c_undo"]
     # меняется только строка image с этим образом: другой тег, метка и комментарий не задеваются
     yml = ("services:\n  web-a:\n    image: yiisoftware/yii2-php:5.6-fpm\n  cron:\n"
            "    image: yiisoftware/yii2-php:5.6-fpm-min\n    labels: [yiisoftware/yii2-php:5.6-fpm]\n")
@@ -379,9 +380,9 @@ def test_image_line_variants(monkeypatch):
     out = _sed(cmd["img_set"], GRAFANA_YML)
     assert out == GRAFANA_YML.replace("image: grafana/grafana:12.3.1 #", "image: grafana/grafana:12.4 #")
     assert "    #image: grafana/grafana:10.2.3\n    # image: grafana/grafana:12.3.1\n" in out
-    assert cmd["img_set"].endswith('&& echo "образ заменен" || echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"')
-    assert cmd["c_up"].split("\n")[-1].startswith(
-        "sudo docker inspect -f '{{.Config.Image}}' web-a | grep -qxF -- grafana/grafana:12.4 && ")
+    assert body(cmd["img_set"])[-1].endswith('&& echo "образ заменен" || echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"')
+    assert body(cmd["c_up"])[-1].startswith(
+        "docker inspect -f '{{.Config.Image}}' web-a | grep -qxF -- grafana/grafana:12.4 && ")
 
 
 def _gnu_sed() -> str | None:
@@ -416,48 +417,47 @@ def test_image_line_variants_real_sed(monkeypatch, tmp_path):
 
 
 def test_fix_compose_flags_and_rm(monkeypatch):
-    """-p и -f - только когда без них compose проект в папке не найдет; в проекте не один контейнер -
+    """-f - только когда без него compose файлы в папке не найдет; в проекте не один контейнер -
     "не нужен" убирает только этот сервис."""
     _tbl(monkeypatch)
     co = software.compose_of
     assert co(_c("x", "nginx:1.27"), {}) is None  # агент меток не присылает
     assert co(_c("x", "nginx:1.27", compose={}), {}) == {}  # docker run
     cm = co(_c("x", "nginx:1.27", compose=_compose(files="/app/site/docker-compose.yml,/app/site/docker-compose.override.yml")), {})
-    assert cm["flags"] == "" and cm["files"] == ["docker-compose.yml", "docker-compose.override.yml"]
+    assert cm["flags"] == "-p site" and cm["files"] == ["docker-compose.yml", "docker-compose.override.yml"]
     cm = co(_c("x", "nginx:1.27", compose=_compose(proj="shop", files="/app/site/compose.prod.yml,/srv/common.yml")), {})
     assert cm["flags"] == "-p shop -f compose.prod.yml -f /srv/common.yml"
-    # имя проекта по папке compose берет сам, как его normalize
-    assert co(_c("x", "nginx:1.27", compose=_compose(d="/app/My.Site", proj="mysite")), {})["flags"] == ""
     rep = _rep(_c("gw", "nginx:1.27-alpine", compose=_compose(svc="gw", proj="edge", d="/app/edge")),
                _c("edge-app-1", "app-a-web", compose=_compose(svc="app", proj="edge", d="/app/edge")))
     [b] = software.fix(_item(rep, "nginx-1.27"), rep, NOW)
     cmd = _cmd(b)
-    assert cmd["c_rm"] == "cd /app/edge\nsudo docker compose rm -s -f gw" and "c_down" not in cmd
-    assert cmd["c_up"].startswith("cd /app/edge\nsudo docker compose up -d gw\n")
+    assert body(cmd["c_rm"]) == ["docker compose -p edge rm -s -f gw"] and "c_down" not in cmd
+    assert body(cmd["c_up"])[0] == "docker compose -p edge up -d gw || true"
     rep = _rep(_c("gw", "nginx:1.27-alpine", compose=_compose(svc="gw", proj="shop", files="/app/site/compose.prod.yml")))
     [b] = software.fix(_item(rep, "nginx-1.27"), rep, NOW)
     cmd = _cmd(b)
-    assert "sudo docker compose -p shop -f compose.prod.yml up -d gw" in cmd["c_up"]
-    assert cmd["c_bak"] == "cd /app/site\nsudo cp compose.prod.yml compose.prod.yml.bak"
-    assert cmd["c_down"] == "cd /app/site\nsudo docker compose -p shop -f compose.prod.yml down"
+    assert "docker compose -p shop -f compose.prod.yml up -d gw" in cmd["c_up"]
+    assert body(cmd["c_bak"]) == ["cp -p --remove-destination compose.prod.yml compose.prod.yml.bak"]
+    assert body(cmd["c_down"]) == ["docker compose -p shop -f compose.prod.yml down"]
 
 
 def test_fix_old_agent_and_docker_run(monkeypatch):
     _tbl(monkeypatch)
-    # агент без меток compose: первая команда находит папку, файл и сервис, остальные берут их оттуда
+    # агент без меток compose: папку, файл и сервис каждый скрипт берет из меток на ноде и проверяет их
+    # владельца так же; первая команда только показывает, что найдется
     rep = _rep(_c("web-a", "nginx:1.27-alpine"))
     [b] = software.fix(_item(rep, "nginx-1.27"), rep, NOW)
     assert b["args"]["compose"] == "unknown" and _ids(b) == ["c_find", "c_bak", "img_set", "c_up", "c_undo", "c_rm"]
     cmd = _cmd(b)
-    assert cmd["c_find"].split("\n") == [
-        "D=$(sudo docker inspect -f '{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}' web-a)",
-        "F=$(sudo docker inspect -f '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}' web-a)",
-        "S=$(sudo docker inspect -f '{{index .Config.Labels \"com.docker.compose.service\"}}' web-a)",
-        'echo "dir=$D file=$F service=$S"']
-    assert cmd["c_bak"] == 'cd "$D"\nsudo cp "$F" "$F.bak"'
-    assert cmd["c_up"].startswith('cd "$D"\nsudo docker compose up -d "$S"')
+    assert cmd["c_find"] == compose_cmd.find_cmd(["web-a"])
+    assert body(cmd["c_bak"]) == ['cp -p --remove-destination "$file" "$file".bak']
+    assert "\ndir=$(l project.working_dir)\nfile=$(l project.config_files)\n" in cmd["c_bak"]
+    assert '\nown "$dir" d && own "$(dirname -- "$file")" d && own "$file" f || { ' in cmd["c_bak"]
+    assert 'own "$file" f && own "$file".bak f || { ' in cmd["c_undo"]
+    dc = 'docker compose -p "$proj" --project-directory . -f "$file"'
+    assert body(cmd["c_up"])[0] == f'{dc} up -d "$svc" || true'
     # в проекте могут быть и другие сервисы: убрать только этот
-    assert cmd["c_rm"] == 'cd "$D"\nsudo docker compose rm -s -f "$S"'
+    assert body(cmd["c_rm"]) == [f'{dc} rm -s -f "$svc"']
     # не из compose: скачать образ, пересоздать тем же docker run; не нужен - stop и rm
     rep = _rep(_c("web-a", "nginx:1.27-alpine", compose={}))
     [b] = software.fix(_item(rep, "nginx-1.27"), rep, NOW)
@@ -476,17 +476,23 @@ def test_fix_image_with_data(monkeypatch):
     assert b["args"]["new"] == "grafana/grafana:13.2"
     assert _ids(b) == ["hint_grafana", "c_data", "c_bak", "img_set", "c_up", "c_undo_data", "c_down"]
     cmd = _cmd(b)
-    assert cmd["c_data"].split("\n") == [
-        "sudo mkdir -p -m 700 /var/backups/kervax-upgrade", "sudo docker stop mon-grafana",
-        "sudo tar -czpf /var/backups/kervax-upgrade/mon-grafana.tgz /srv/mon/data /var/lib/docker/volumes/mon_plugins/_data",
-        "sudo docker start mon-grafana"]
-    assert cmd["c_undo_data"].split("\n") == [
-        "cd /srv/mon", "sudo cp docker-compose.yml.bak docker-compose.yml", "sudo docker compose stop grafana",
-        "sudo tar -xzpf /var/backups/kervax-upgrade/mon-grafana.tgz -C /", "sudo docker compose up -d grafana"]
-    # старый агент: какие каталоги копировать, находит docker inspect на ноде
+    # какие тома копировать, скрипт спрашивает у docker: путей из отчета в нем нет
+    mounts = ("m=$(docker inspect --type container -f '{{range .Mounts}}{{if .RW}}{{println .Source}}{{end}}{{end}}' mon-grafana"
+              " | grep '^/' | grep -vE '^/(proc|sys|dev|run|var/run)(/|$)' || true)")
+    assert body(cmd["c_data"]) == [
+        mounts, "mkdir -p -m 700 /var/backups/kervax-upgrade", "docker stop mon-grafana",
+        "printf '%s\\n' \"$m\" | tar -czpf /var/backups/kervax-upgrade/mon-grafana.tgz -T - || true",
+        "docker start mon-grafana", "ls -lh /var/backups/kervax-upgrade"]
+    assert "/srv/mon" not in cmd["c_data"] and "mon_plugins" not in cmd["c_data"]
+    assert body(cmd["c_undo_data"]) == [
+        "cp docker-compose.yml.bak docker-compose.yml", "docker compose -p mon stop grafana",
+        "tar -xzpf /var/backups/kervax-upgrade/mon-grafana.tgz -C / || true", "docker compose -p mon up -d grafana"]
+    # нет копии данных - стоп до первой записи
+    assert "own /var/backups/kervax-upgrade/mon-grafana.tgz f || " in cmd["c_undo_data"]
+    # старый агент томов не присылает: копия та же
     rep = _rep(_c("mon-grafana", "grafana/grafana:13.1.0"))
     [b] = software.fix(_item(rep, "grafana-13.1"), rep, NOW)
-    assert "$(sudo docker inspect -f '{{range .Mounts}}{{if .RW}}{{.Source}} {{end}}{{end}}' mon-grafana)" in _cmd(b)["c_data"]
+    assert _cmd(b)["c_data"] == cmd["c_data"]
     # смена основной версии - заметка; у Traefik подсказка про переход 2 на 3
     rep = _rep(_c("edge", "traefik:v2.11.57", compose=_compose(d="/app/edge", svc="traefik")))
     monkeypatch.setattr(software, "table", lambda: TBL | {"products": TBL["products"] | {
@@ -506,9 +512,9 @@ def test_fix_db_without_upgrade_commands(monkeypatch):
     assert cmd["db_dump_pg"].split("\n")[1] == (
         "sudo docker exec db-1 sh -c 'pg_dumpall -U \"${POSTGRES_USER:-postgres}\"' | gzip"
         " | sudo tee /var/backups/kervax-upgrade/db-1.sql.gz >/dev/null")
-    assert cmd["db_copy"].split("\n")[1:4] == [
-        "sudo docker stop -t 120 db-1", "sudo tar -czpf /var/backups/kervax-upgrade/db-1.tgz /app/site/pg",
-        "sudo docker start db-1"]
+    assert body(cmd["db_copy"])[2:5] == [
+        "docker stop -t 120 db-1",
+        "printf '%s\\n' \"$m\" | tar -czpf /var/backups/kervax-upgrade/db-1.tgz -T - || true", "docker start db-1"]
     for key in ("postgresql-12", "mariadb-10.6", "rabbitmq-3.8"):
         cmds = _cmds(software.fix(_item(rep, key), rep, NOW))
         # базу командой не обновляем: ни нового образа, ни правки compose, ни пересоздания, ни down
@@ -536,11 +542,11 @@ def test_fix_app_images(monkeypatch):
     # тег без версии: прежний образ под тегом kervax-old, откат - он же под старым именем
     assert _ids(pull) == ["pull_keep", "pull_up", "pull_undo", "c_rm"]
     assert _cmd(pull)["pull_keep"] == "sudo docker tag nginx:latest nginx:kervax-old"
-    assert _cmd(pull)["pull_up"].split("\n")[:3] == ["cd /app/site", "sudo docker compose pull web", "sudo docker compose up -d web"]
-    assert _cmd(pull)["pull_undo"].startswith("sudo docker tag nginx:kervax-old nginx:latest\ncd /app/site\n")
+    assert body(_cmd(pull)["pull_up"])[:2] == ["docker compose -p site pull web || true", "docker compose -p site up -d web || true"]
+    assert body(_cmd(pull)["pull_undo"]) == ["docker tag nginx:kervax-old nginx:latest", "docker compose -p site up -d web"]
     assert _ids(rebuild) == ["rb_from", "rb_build", "rb_undo", "c_rm"]
-    assert _cmd(rebuild)["rb_from"] == "cd /app/site\nsudo grep -rn --include='Dockerfile*' '^FROM' ."
-    assert "sudo docker compose build --pull app" in _cmd(rebuild)["rb_build"]
+    assert body(_cmd(rebuild)["rb_from"]) == ["grep -rn --include='Dockerfile*' '^FROM' . || true"]
+    assert "docker compose -p site build --pull app" in _cmd(rebuild)["rb_build"]
     # собран не здесь - слова, откуда версия, и другой путь: не нужен
     assert _ids(ci) == ["c_ci", "c_rm"] and ci["args"]["env"] == "NGINX_VERSION=1.27.4"
     assert _ids(dangling) == ["c_dangling", "c_rm"]
@@ -566,11 +572,12 @@ def test_fix_host(monkeypatch):
     b, cmd = one("php-7.4")
     assert _ids(b) == ["runtime_major", "h_php_install", "h_php_switch", "h_php_check", "h_php_remove"]
     assert b["args"]["to"] == "8.4"
-    # рядом со старой, с теми же расширениями: список в файле, его видно и можно поправить
+    # рядом со старой, с теми же расширениями: список в файле, его видно и можно поправить. Файл не в
+    # /tmp: там его между шагами подменил бы любой пользователь ноды
     lst = "dpkg-query -W -f='${db:Status-Abbrev} ${Package}\\n' 'php7.4-*' | awk '/^ii/ {print $2}'"
     assert cmd["h_php_install"].split("\n") == [
-        "sudo apt update", lst + " | sed 's/^php7.4-/php8.4-/' > /tmp/php8.4.txt", "cat /tmp/php8.4.txt",
-        "sudo apt install -y $(cat /tmp/php8.4.txt)"]
+        "sudo apt update", lst + " | sed 's/^php7.4-/php8.4-/' > \"$HOME/kervax-php8.4.txt\"",
+        'cat "$HOME/kervax-php8.4.txt"', 'sudo apt install -y $(cat "$HOME/kervax-php8.4.txt")']
     assert cmd["h_php_check"].split("\n") == ["php8.4 -v | head -1", "sudo php-fpm8.4 -t", "systemctl is-active php8.4-fpm"]
     assert cmd["h_php_remove"] == f"sudo apt remove $({lst})"
     b, cmd = one("nodejs-18")

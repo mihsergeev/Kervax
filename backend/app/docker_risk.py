@@ -35,6 +35,8 @@ cgroup контейнера, containerd-shim - контейнеры внутри
 Как исправить (fix): копия compose, правка строки в блоке сервиса, пересоздать сервис, откат. Папка,
 файлы и сервис - из меток compose (агент 2.41, compose_cmd); контейнеры одного проекта с одними
 ключами чинятся одним блоком шагов. Панель ничего не применяет: у агента к Docker только чтение.
+Шаги, которые меняют файлы и поднимают проект, - скрипт root со сверкой меток каждого контейнера и
+владельца путей (compose_cmd.root_script): отчет пишет агент без root, верить ему на слово нельзя.
 """
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ import shlex
 from datetime import datetime, timezone
 
 from app import compose_cmd, docker_exposure, docker_origin, report_progress, tg_fmt
+from app.disk_fix import safe_path
 from app.models import Server
 
 MUTE_PREFIX = "dockrisk:"
@@ -523,6 +526,7 @@ _NEEDS: dict[str, tuple[str, str]] = {
     "openvpn": ("NET_ADMIN", "/dev/net/tun"), "kylemanna/openvpn": ("NET_ADMIN", "/dev/net/tun"),
 }
 BAK = ".bak-kervax-host"
+_CAP = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
 SOCK_PROXY_IMAGE = "wollomatic/socket-proxy:1.13.1"
 
 
@@ -544,6 +548,10 @@ def _re(s: str) -> str:
 
 def _sock_bind(c: dict) -> str:
     return next((b for b in (str(x) for x in c.get("binds") or []) if b.endswith(_SOCK_FILES) or b in _SOCK_DIRS), "")
+
+
+def _cap_names(c: dict) -> list[str]:
+    return [x for x in (str(x) for x in c.get("caps") or []) if _CAP.fullmatch(x)]
 
 
 def _host_binds(c: dict) -> list[str]:
@@ -590,9 +598,9 @@ def _compose_steps(fl: list[str], c0: dict, image: str, names: list[str], svcs: 
     """Копия compose, правка в блоке каждого сервиса, пересоздать, откат. Правка и перезапуск сами
     говорят, вышло ли: sed, не нашедший строку, молчит, а up -d тогда пересоздает прежнее."""
     q = shlex.quote
-    files = " ".join(cm.files)
+    look = f"cd {q(cm.w['dir'])}\ngrep -nE -- %s {' '.join(cm.files)}"  # только посмотреть: без root
     hand = "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"
-    steps: list[dict] = [{"id": "bak", "cmd": "\n".join([cm.cd] + cm.backup(BAK))}]
+    steps: list[dict] = [{"id": "bak", "cmd": cm.root(cm.backup(BAK))}]
     if PRIV in fl:
         cap_add, devices = needs(image)
         if cap_add or devices:
@@ -601,44 +609,45 @@ def _compose_steps(fl: list[str], c0: dict, image: str, names: list[str], svcs: 
             sid, expr = "priv_set", r"s#^\( *\)privileged: *true#\1" + rep + "#"
         else:
             sid, expr = "priv_off", "s/privileged: *true/privileged: false/"
-        steps.append({"id": sid, "cmd": "\n".join([cm.cd] + cm.changed(
+        steps.append({"id": sid, "cmd": cm.root(cm.changed(
             [cm.sed_in(s, "privileged:", expr) for s in svcs] + cm.diff(BAK), hand))})
     sock = _sock_bind(c0) if SOCK in fl else ""
     if SOCK in fl:
         pat = _re(sock.rsplit("/", 1)[-1] if sock.endswith(_SOCK_FILES) else sock + ":")
-        steps.append({"id": "sock_rm", "cmd": "\n".join([cm.cd] + cm.changed(
+        steps.append({"id": "sock_rm", "cmd": cm.root(cm.changed(
             [cm.sed_in(s, pat, "{/%s/d}" % pat) for s in svcs] + cm.diff(BAK), hand))})
         steps.append({"id": "sock_add", "cmd": sock_snippet(svcs)})
     if CAPS in fl:
-        caps = [str(x) for x in c0.get("caps") or []]
-        steps.append({"id": "caps_edit", "cmd": "\n".join([cm.cd, f"grep -nE {q('|'.join(caps))} {files}"])})
+        steps.append({"id": "caps_edit", "cmd": look % q("|".join(_cap_names(c0)))})
     if HOST in fl:
-        paths = _host_binds(c0)
-        pat = '- *"?(' + "|".join(re.escape(p) for p in paths) + "):"
-        steps.append({"id": "host_edit", "cmd": "\n".join([cm.cd, f"grep -nE -- {q(pat)} {files}"])})
+        pat = '- *"?(' + "|".join(re.escape(p) for p in _host_binds(c0)) + "):"
+        steps.append({"id": "host_edit", "cmd": look % q(pat)})
     ups = " ".join(q(s) for s in (["docker-api"] if SOCK in fl else []) + svcs)
     only = " ".join(q(s) for s in svcs)
     # не просто Up: у пересозданного контейнера ключа больше нет (по docker inspect)
     after = []
     for n in names:
         if PRIV in fl:
-            after.append(compose_cmd.verdict(f"sudo docker inspect -f '{{{{.HostConfig.Privileged}}}}' {q(n)} | grep -qx false",
+            after.append(compose_cmd.verdict(f"docker inspect -f '{{{{.HostConfig.Privileged}}}}' {q(n)} | grep -qx false",
                                              f"{n}: privileged снят", f"{n}: НЕ СНЯТ: контейнер все еще privileged"))
         if sock:
             after.append(compose_cmd.verdict(
-                f"! sudo docker inspect -f '{{{{range .Mounts}}}}{{{{println .Source}}}}{{{{end}}}}' {q(n)} | grep -qxF -- {q(sock)}",
+                f"! docker inspect -f '{{{{range .Mounts}}}}{{{{println .Source}}}}{{{{end}}}}' {q(n)} | grep -qxF -- {q(sock)}",
                 f"{n}: docker-сокета у контейнера нет", f"{n}: НЕ УБРАН: docker-сокет все еще у контейнера"))
-    steps.append({"id": "up", "cmd": "\n".join([
-        cm.cd, f"{cm.dc} config -q && {cm.dc} up -d {ups}", f"{cm.dc} ps {ups}", f"{cm.dc} logs --tail 20 {only}"] + after)})
+    # up не вышел - дальше все равно ps и проверка: они скажут, что контейнер прежний
+    steps.append({"id": "up", "cmd": cm.root([
+        f"{cm.dc} config -q", f"{cm.dc} up -d {ups} || true", f"{cm.dc} ps {ups} || true",
+        f"{cm.dc} logs --tail 20 {only} || true"] + after)})
     orphans = " --remove-orphans" if SOCK in fl else ""
-    steps.append({"id": "undo", "undo": True, "cmd": "\n".join([cm.cd] + cm.restore(BAK) + [f"{cm.dc} up -d{orphans} {only}"])})
+    steps.append({"id": "undo", "undo": True, "cmd": cm.root(cm.restore(BAK) + [f"{cm.dc} up -d{orphans} {only}"], BAK)})
     return steps
 
 
 def _block(items: list[dict], cs: dict[str, dict], w: dict | None, occupied_proxy: bool) -> dict:
     """Шаги для контейнеров одного проекта с одними ключами: {"key", "names", "args", "steps"}.
     Тексты во фронте по id шага, args - подстановки (names, flags, file, dir, svc, caps, paths, cap_add,
-    devices, dind_env, idle_days, idle_cpu). w - откуда запущены (compose_cmd.where): {} - docker run, None - старый агент."""
+    devices, dind_env, idle_days, idle_cpu). w - откуда запущены (compose_cmd.where): {} - docker run,
+    None - старый агент, bad - значения отчета не прошли проверку: что поменять - только словами."""
     q = shlex.quote
     names = [x["name"] for x in items]
     fl, image = items[0]["flags"], items[0]["image"]
@@ -650,18 +659,22 @@ def _block(items: list[dict], cs: dict[str, dict], w: dict | None, occupied_prox
     cap_add, devices = needs(image) if PRIV in fl else ("", "")
     args = {k: v for k, v in {
         "names": ", ".join(names), "flags": ",".join(fl), "cap_add": cap_add, "devices": devices,
-        "caps": ", ".join(str(x) for x in c0.get("caps") or []) if CAPS in fl else "",
+        "caps": ", ".join(_cap_names(c0)) if CAPS in fl else "",
         "paths": ", ".join(_host_binds(c0)) if HOST in fl else "",
         # агент TeamCity поднимает docker внутри по DOCKER_IN_DOCKER=start: без privileged он не нужен
         "dind_env": "DOCKER_IN_DOCKER=start" if ci and _image_keys(image)[0] == "teamcity-agent" else "",
         "idle_days": str(dd["up"] // 86400) if st == "idle" else "",
         "idle_cpu": str(dd["cpu"]) if st == "idle" else ""}.items() if v}
     steps: list[dict] = []
-    if ci and st != "none":
+    bad = bool(w and w.get("bad"))
+    if ci and st != "none" and not bad:
         steps.append({"id": "ci_idle" if st == "idle" else "ci_check", "cmd": "\n".join(f"sudo docker exec {q(n)} docker images -q | wc -l" for n in names)})
-    if w is None:
+    if w is None or bad:
         # агент не присылает метки compose: где файл, покажет команда, что поменять - словами
-        steps += [{"id": "find", "cmd": compose_cmd.find_cmd(names)}] + [{"id": "hand_" + f} for f in fl]
+        find: dict = {"id": "unsafe" if bad else "find"}
+        if all(compose_cmd.CONTAINER.fullmatch(n) for n in names):
+            find["cmd"] = compose_cmd.find_cmd(names)
+        steps += [find] + [{"id": "hand_" + f} for f in fl]
         steps.append({"id": "hand_up"})
     elif not w:
         steps.append({"id": "run"})
@@ -671,12 +684,22 @@ def _block(items: list[dict], cs: dict[str, dict], w: dict | None, occupied_prox
         if SOCK in fl and occupied_proxy:
             steps.append({"id": "sock_existing"})
             return {"key": names[0], "names": names, "args": args, "steps": steps}
-        steps += _compose_steps(fl, c0, image, names, svcs, compose_cmd.Cmd(w))
+        steps += _compose_steps(fl, c0, image, names, svcs, compose_cmd.Cmd(w, list(zip(names, svcs))))
     if ci and st != "none":
         steps.append({"id": "alt_ci", "alt": True})
     elif SOCK in fl:
         steps.append({"id": "alt_sock", "alt": True})
     return {"key": names[0], "names": names, "args": args, "steps": steps}
+
+
+def _where(x: dict, c: dict) -> dict | None:
+    """compose_cmd.where, где bad - еще и негодное имя контейнера (оно идет в echo "...", $(...) в нем
+    выполнил бы shell), путь сокета или ни одной настоящей capability."""
+    fl = x["flags"]
+    if not compose_cmd.CONTAINER.fullmatch(x["name"]) or (SOCK in fl and safe_path(_sock_bind(c)) is None) or (
+            CAPS in fl and not _cap_names(c)):
+        return {"bad": True, "dir": "", "service": "", "project": "", "label": ""}
+    return compose_cmd.where(c)
 
 
 def fixes(items: list[dict], cs: dict[str, dict]) -> list[dict]:
@@ -687,14 +710,16 @@ def fixes(items: list[dict], cs: dict[str, dict]) -> list[dict]:
     # Имя docker-api зарезервировано шаблоном. Учитываем и остановленный сервис, и другой
     # compose-файл того же проекта. Это проверка коллизии, а не исключение из алерта.
     proxy_projects = {
-        w["project"] or compose_cmd.project_name(w["dir"])
+        w["project"]
         for c in cs.values() if (w := compose_cmd.where(c)) and w["service"] == "docker-api"
     }
     for x in items:
         c = cs[x["name"]]
-        w = compose_cmd.where(c)
-        if w:
-            src: tuple = (w["dir"], tuple(w["files"]), w["flags"])
+        w = _where(x, c)
+        if w and w.get("bad"):
+            src: tuple = ("bad", x["name"])
+        elif w:
+            src = (w["dir"], w["label"], w["project"])
         else:
             src = ("old",) if w is None else ("run", x["name"])
         k = src + (tuple(x["flags"]), tuple(x["caps"]), _image_keys(x["image"])[1], (x.get("dind") or {}).get("state", ""),
@@ -704,6 +729,8 @@ def fixes(items: list[dict], cs: dict[str, dict]) -> list[dict]:
     blocks = []
     for key, group in groups.items():
         w = where[key]
-        project = (w["project"] or compose_cmd.project_name(w["dir"])) if w else None
-        blocks.append(_block(group, cs, w, project in proxy_projects))
+        try:
+            blocks.append(_block(group, cs, w, bool(w) and w["project"] in proxy_projects))
+        except ValueError:  # значение, которого проверка выше не ждала: шаги словами, карточка на месте
+            blocks.append(_block(group, cs, {"bad": True}, False))
     return blocks

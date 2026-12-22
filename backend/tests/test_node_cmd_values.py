@@ -159,9 +159,9 @@ def test_proxy_upgrade_never_puts_a_report_image_into_sed():
     fx = docker_exposure.upgrade(p, {}, {"caddy-proxy-caddy-1": ed})
     assert fx["target"] and any("sed -i '5s|" in s.get("cmd", "") for s in fx["steps"])
     # замена sed - буквально, перевода строки в ней быть не может
-    assert docker_exposure._sed_repl("a|b&c\\d") == "a\\|b\\&c\\\\d"
+    assert docker_exposure.sed_repl("a|b&c\\d") == "a\\|b\\&c\\\\d"
     with pytest.raises(ValueError):
-        docker_exposure._sed_repl("a\n1e id")
+        docker_exposure.sed_repl("a\n1e id")
 
 
 def test_proxy_upgrade_steps_check_labels_and_owner_first():
@@ -174,8 +174,8 @@ def test_proxy_upgrade_steps_check_labels_and_owner_first():
     for st in fx["steps"]:
         if st["id"] in ("apply", "rollback"):
             cmd = st["cmd"]
-            assert cmd.startswith("sudo sh -eu <<'KERVAX'\n{\nc=caddy-proxy-caddy-1\n") and cmd.endswith("\n}\nKERVAX")
-            assert '[ "$(l project.config_files)" = docker-compose.yml ]' in cmd
+            assert cmd.startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nc=caddy-proxy-caddy-1\n" in cmd and cmd.endswith("\n}\nKERVAX")
+            assert 'case "$(l project.config_files)" in docker-compose.yml|"$rd"/docker-compose.yml) ;;' in cmd
             assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f" in cmd
             # сверка - до любой записи
             assert cmd.index("own /app") < cmd.index('\ncd -- "$rd"\n')

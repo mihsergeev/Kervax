@@ -281,9 +281,11 @@ def test_card_gets_the_ready_fix_and_commands():
     fx = x["fix"]
     assert fx["ok"] and fx["diff"].startswith("--- a")
     # под root, но сначала сверка с метками контейнера и владельцем: пути из отчета - только показ
-    assert fx["apply"].startswith("sudo sh -eu <<'KERVAX'\n{\nc=caddy-proxy-caddy-1\n")
-    assert ('[ "$(l project)" = caddy-proxy ] && [ "$(l project.working_dir)" = /srv/caddy ]'
-            ' && [ "$(l project.config_files)" = /srv/caddy/docker-compose.yml ] || { echo "СТОП: ') in fx["apply"]
+    assert fx["apply"].startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nc=caddy-proxy-caddy-1\n" in fx["apply"]
+    # каталог - как в метке или его настоящий путь: после нашего up в метке уже он, откат должен пройти
+    assert ('[ "$(l project)" = caddy-proxy ] && case "$(l project.working_dir)" in /srv/caddy|"$rd") ;; *) false ;; esac'
+            ' && case "$(l project.config_files)" in /srv/caddy/docker-compose.yml|"$rd"/docker-compose.yml) ;;'
+            ' *) false ;; esac || { echo "СТОП: ') in fx["apply"]
     assert ("own /srv/caddy d && own /srv/caddy/docker-compose.yml f && own /var/lib/kervax/sockfix/caddy-proxy.yml f"
             " || { echo") in fx["apply"]
     # каталог - настоящий путь после readlink -f, его же проверил own
