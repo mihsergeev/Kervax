@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.219] - 2026-12-22
+
+- Servers have a third alert mode, "Outages only". You are alerted only when the server is offline, a disk or its inodes reach the critical threshold, a drive or RAID fails, or the whole server runs out of memory. Everything else is shown grey in the panel.
+- In this mode a disk alert closes when usage falls 3 points below the critical threshold, and a critical threshold of 0 counts as 95%. If the disk fills up again soon after that, you are alerted again after 30 minutes. Another disk that fills up is a separate alert.
+- Changing the alert mode does not send old alerts at once and keeps recoveries of alerts that were already sent. If an alert was still waiting to be sent and the new mode cancelled it, its recovery is not sent either.
+- API: servers have a new `alert_mode` field (`prod`, `dev`, `critical`). `is_dev` still works. Migration 0160 replaces the `is_dev` column; servers marked as development keep that mode.
+- Security: ready-made commands in the "how to fix" cards no longer trust values reported by the node. Before changing anything as root they check the project, folder and files against the container's own labels and check who owns the paths; names, images, ports, units and versions that do not look valid are never put into a command. A compromised agent could previously prepare a command that ran its own code as root when an administrator pasted it. This covers Docker host access, software updates, the Docker socket proxy, databases, OS services, SSH and accounts.
+- Undo in these cards is more reliable: every edit keeps its own copy, also when you had to edit the file by hand, repeating a step does not overwrite a good copy, and undo stops and shows the difference if the file was changed by something else. Data archives are kept per image version, and data is not restored until the compose file is back on the previous image.
+- Turning off SSH keys of an account handles every key file sshd really reads, including `Match` blocks, leaves key files shared with other accounts alone, and says so when a working key file is left or logins from other addresses could not be checked. Adding a key no longer glues it to an unfinished last line.
+- The cards show the actions of a long command first; the checks before them are folded, and Copy takes the whole script.
+- Malformed fields in a node report no longer hide safety findings or close the Docker socket alert.
+- Flux on large clusters: the five-minute check failed silently once the list of Flux objects exceeded 128 KB, so the panel saw Ready state only once an hour and could report a short failure as a long one. The list no longer has a size limit (kubeexpiry-setup 0.7).
+- Flux installed without its optional image controllers is now watched: one missing resource type used to hide all Flux objects of the cluster. Failures that were never reported before may show up after the update.
+- A failed read of the cluster no longer looks like a recovery. While the API server is away or still starting, the last known Flux state and the certificate and token dates found in secrets are kept. If Flux state cannot be read for over an hour, or the dates for over three hours, the check stays among the server's problems, without an alert.
+- Dates from secrets that could not be read for three days are no longer shown, since the certificate may have been renewed; an open expiry alert is not closed because of that.
+- An expired secret that nothing uses no longer raises an alert after a node reboot or an API server restart.
+- The expiry date of a Flux token no longer disappears when GitLab or GitHub does not answer or refuses an expired token: it is kept until the token is replaced.
+- Clusters with thousands of secrets: Helm release secrets are no longer read, which makes the hourly check several times faster.
+- A Flux failure is now counted between actual snapshots, and a jump of the node's clock no longer shortens the wait. Where only hourly snapshots are available, three failed ones in a row are needed for an alert.
+- The same size limit is removed from the web server, queue and database helpers on servers with many containers, domains or connections (webserver-setup 0.40, queues-setup 0.17, dbstat-setup 0.28).
+- False Flux alerts stop only after the helper on the node is updated to kubeexpiry-setup 0.7; updating the panel alone is not enough.
+- If you use compose.scale.yml, stop the scheduler container before upgrading: the previous version cannot work with the new database schema, and alerts are not evaluated until the new scheduler starts.
+
 ## [1.8.218] - 2026-12-22
 
 - Cron jobs: each job now has its own mute key (the exact masked command); jobs that only looked alike after masking no longer share a mute, snooze or known issue, and the cron list no longer shows duplicate rows. Mutes saved in the old form still apply when exactly one job on the node matches them.
