@@ -259,7 +259,7 @@ def test_disable_stale_root():
     assert [x["id"] for x in fix] == ["acc_root_off", "acc_undo"]
     # пути ключей скрипт находит на ноде: из отчета в команде только имя учетки
     assert all("\nu=root\n" in x["cmd"] and "/root/.ssh" not in x["cmd"] for x in fix)
-    assert body(fix[0]["cmd"])[0].startswith("passwd -l root || { ") and '  off "$f" || ' in fix[0]["cmd"]
+    assert body(fix[0]["cmd"])[2].startswith("passwd -l root || { ") and '  off "$f" || ' in fix[0]["cmd"]
     assert body(fix[1]["cmd"])[0].startswith("passwd -u root && ") and 'move "$f.disabled" "$f"' in fix[1]["cmd"]
     assert not any("usermod" in (x.get("cmd") or "") for x in fix)
     # пускают только по ключу: пароль root (вход в консоль) не трогаем
@@ -288,7 +288,7 @@ def test_disable_stale_account():
         "ps -u olduser -o pid,lstart,args", "sudo crontab -l -u olduser", "ls /var/lib/systemd/linger/",
         "grep -rlxF 'User=olduser' /etc/systemd/system /lib/systemd/system"]
     # блокировка и ключи одной командой: ключи не трогаются, если usermod не прошел
-    assert body(st["acc_off"])[0].startswith("usermod -L -e 1 olduser || { ") and "/home/olduser" not in st["acc_off"]
+    assert body(st["acc_off"])[2].startswith("usermod -L -e 1 olduser || { ") and "/home/olduser" not in st["acc_off"]
     assert body(st["acc_undo"])[0].startswith("usermod -U -e '' olduser && ")
     assert st["acc_delete"] == "sudo userdel olduser"
     # пароль и так заблокирован: без -L, иначе возврат через -U не сработает

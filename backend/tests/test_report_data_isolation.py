@@ -165,3 +165,16 @@ async def test_broken_block_does_not_hide_safety_findings(client, auth_headers, 
     c = await card()
     assert c["ssh"] is None and c["access"]["accounts"] and c["docker_risk"] + c["docker_risk_pending"]
     assert [p["kind"] for p in c["problems"]] == [report_data.KIND]  # место одно - пункт один
+
+
+@pytest.mark.parametrize("bad", ["x", 5, [], None, True])
+async def test_changes_block_of_a_wrong_type_is_named(client, auth_headers, bad):
+    """Снимок доступов пришел не объектом: учетки и SSH пустеют, и без пункта это выглядело как "замечаний нет"."""
+    sid, agent = await _enroll(client, auth_headers, "bad-c")
+    body = {"hostname": "h", "agent_version": "2.90", "uptime_seconds": 1000, "extras": {"changes": bad}}
+    assert (await client.post("/api/agent/report", json=body, headers=agent)).status_code == 200
+    for c in ((await client.get(f"/api/servers/{sid}", headers=auth_headers)).json(), (await client.get("/api/servers", headers=auth_headers)).json()[0]):
+        assert any(p["kind"] == report_data.KIND and "(changes)" in p["text"] for p in c["problems"])
+    body["extras"] = {}
+    assert (await client.post("/api/agent/report", json=body, headers=agent)).status_code == 200
+    assert not (await client.get(f"/api/servers/{sid}", headers=auth_headers)).json()["problems"]

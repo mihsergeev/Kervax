@@ -418,6 +418,10 @@ def _out(
         bad = (server.last_report or {}).get(report_data.INGEST_KEY)
         if bad:
             o.problems = [*o.problems, report_data.ingest_problem(bad)]
+        extras = (server.last_report or {}).get("extras")
+        if isinstance(extras, dict) and not isinstance(extras.get("changes", {}), dict):
+            # без снимка пустеют и доступы, и SSH: молча это выглядело бы как "замечаний нет"
+            o.problems = [*o.problems, report_data.block_problem("changes")]
         if report_mutes:
             o.problems = _report_unmuted(server, o.problems)
         alert_mode.mark(server, o.problems)

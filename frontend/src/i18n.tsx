@@ -7569,8 +7569,6 @@ const EN: Record<string, string> = {
     'STOP: the account is not locked, see the error above, the keys are untouched',
   'НЕ ЗАКРЫТО: sshd все еще берет ключи этой учетки из файлов ниже, уберите ее ключи оттуда руками':
     'NOT CLOSED: sshd still takes keys of this account from the files below, remove its keys there by hand',
-  'этот файл ключей общий для всех учеток, не тронут:':
-    'this key file is shared by all accounts, left untouched:',
   'НЕ ПРОВЕРЕНО: sshd -T не ответил, посмотрите сами, откуда sshd берет ключи этой учетки':
     'NOT CHECKED: sshd -T gave no answer, look yourself where sshd takes the keys of this account from',
   'СТОП: в key не открытый ключ, ничего не изменено: вставьте строку из своего файла .pub':
@@ -7607,6 +7605,12 @@ const EN: Record<string, string> = {
     'the owner of this path is neither root nor the project owner: find out whose it is',
   'в compose уже прежний образ, файлы не тронуты':
     'compose already has the previous image, the files were not touched',
+  'этот файл ключей может быть общим для нескольких учеток, не тронут:':
+    'this key file may be shared by several accounts, left as is:',
+  'СТОП: ничего не изменено, файл ключей ниже читают и другие учетки (их имена рядом), вход закрылся бы и им: уберите из него ключи этой учетки руками':
+    'STOP: nothing was changed, other accounts read the key file below too (their names are next to it) and would be locked out as well: remove the keys of this account from it by hand',
+  'НЕ ПРОВЕРЕНО для входа с других адресов: в настройках sshd есть Match по адресу, хосту или порту, проверьте там AuthorizedKeysFile сами':
+    'NOT CHECKED for logins from other addresses: the sshd settings have a Match by address, host or port, check AuthorizedKeysFile there yourself',
   'образ заменен':
     'image replaced',
   'НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками':

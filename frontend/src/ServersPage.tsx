@@ -4679,11 +4679,11 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
   }, { live: (a) => !a.muted })
   if (!v || v.accounts.length === 0) return null
   const probs = (s.problems ?? []).filter((p) => p.kind === 'access_risk')
-  const pw: Record<string, string> = { P: t('задан'), L: t('заблокирован'), NP: t('пустой') }
+  const pw: Record<string, string> = { P: t('задан'), L: t('заблокирован'), NP: t('пустой'), '?': t('неизвестен') }
   const root2 = (a: AccessAccount) => a.uid === 0 && a.name !== 'root'
   // красное - второй root и пустой пароль (алерт), желтое - заброшенная учетка и слабые ключи
   const tone = (a: AccessAccount) =>
-    root2(a) || a.pw === 'NP' ? 'bad' : (a.stale && !a.muted) || a.weak.length > 0 || a.uid === null || a.last === null ? 'warn' : a.access ? 'ok' : ''
+    root2(a) || a.pw === 'NP' ? 'bad' : (a.stale && !a.muted) || a.weak.length > 0 || a.uid === null || a.last === null || a.pw === '?' ? 'warn' : a.access ? 'ok' : ''
   const rank: Record<string, number> = { bad: 0, warn: 1, ok: 2, '': 3 }
   const rows = [...v.accounts].sort((a, b) => rank[tone(a)] - rank[tone(b)])
   const stale = v.accounts.filter((a) => a.stale && !a.muted).length

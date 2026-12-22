@@ -290,7 +290,7 @@ full() {
   done
   case $r$s in /*) printf '%s\\n' "$r$s" ;; *) printf '%s\\n' "$h/$r$s" ;; esac
 }
-ask() { sshd -T "$@" 2>/dev/null | sed -n 's/^authorizedkeysfile //p' | head -n 1; }
+ask() { sshd -T "$@" 2>/dev/null </dev/null | sed -n 's/^authorizedkeysfile //p' | head -n 1; }
 if sshd -T 2>&1 | grep -q 'separation directory: /run/sshd'; then mkdir -m 755 /run/sshd; fi
 all=$(ask)
 mine=$(ask -C "user=$u,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22")"""
@@ -334,7 +334,7 @@ def need_key(srv: Server, ssh: dict, now: datetime) -> list[dict]:
     cut = now.timestamp() - access_audit.STALE.total_seconds()
     out = []
     for a in acc[0]:
-        if a["pw"] != "P" or (a["uid"] == 0 and not root_password(ssh)):
+        if a["pw"] not in ("P", "?") or (a["uid"] == 0 and not root_password(ssh)):
             continue
         name = a["name"]
         if a["keys"] == 0 and (a["last"] is None or a["last"] >= cut):  # None - в отчете непонятно, когда

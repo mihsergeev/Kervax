@@ -61,6 +61,12 @@ def ingest_problem(where_list) -> dict:
             "text": f"часть отчета агента не принята ({at})" if at else "часть отчета агента не принята"}
 
 
+def block_problem(name: str) -> dict:
+    """Пункт "что не так" для блока отчета, который пришел не объектом: его разборы молчат."""
+    return {"kind": KIND, "level": 1, "sec": "", "mute": f"{KIND}:{name}", "since": None,
+            "text": f"часть данных отчета агента не разобралась ({name}) и не показана"}
+
+
 def fleet(fn, servers):
     """fn(servers) по всему парку; упал - без серверов, на которых он падает по отдельности."""
     servers = list(servers)

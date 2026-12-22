@@ -59,9 +59,18 @@ def _list(d: dict, k: str, odd: list[str], kind: type = dict, what: str = "") ->
     return out
 
 
+# тип ключа, как его пишет ssh-keygen -l: RSA, ED25519-SK, ECDSA-CERT. Не список: новый тип - не поломка
+_KEY_TYPE = re.compile(r"[A-Z][A-Z0-9-]{1,31}")
+
+
 def _weak(k: dict) -> bool:
     t, b = str(k.get("t") or "").upper(), _num(k.get("b", 0))
     return t == "DSA" or (t == "RSA" and (b is None or 0 < b < 2048))
+
+
+def _odd_type(k: dict) -> bool:
+    """Тип ключа непонятен: слабый он или нет, сказать нельзя."""
+    return "t" in k and not (isinstance(k["t"], str) and _KEY_TYPE.fullmatch(k["t"]))
 
 
 def _nopasswd(snap: dict, odd: list[str]) -> set[str]:
@@ -80,18 +89,22 @@ def _nopasswd(snap: dict, odd: list[str]) -> set[str]:
     return out
 
 
+# задан, заблокирован, пустой, helper не прочитал shadow
+_PW = ("P", "L", "NP", "")
+
+
 def _users(snap: dict, odd: list[str]) -> list[dict]:
     """Учетки из отчета. uid - None, если непонятный: такая учетка может быть и вторым root."""
     out = []
     for u in _list(snap, "users", odd):
-        name, uid, last, pw = u.get("n"), _num(u.get("uid")), _num(u.get("last", 0)), u.get("pw") or ""
+        name, uid, last, pw = u.get("n"), _num(u.get("uid")), _num(u.get("last", 0)), u.get("pw", "")
         if not isinstance(name, str) or not name:
             odd.append("users")
             continue
         odd += [f"{k} у {name[:40]}" for k, bad in (("uid", uid is None), ("last", last is None),
-                                                    ("pw", not isinstance(pw, str))) if bad]
-        # пароль непонятен - считаем, что задан: иначе учетка с доступом выглядела бы закрытой
-        out.append({"n": name, "uid": uid, "last": last, "pw": pw if isinstance(pw, str) else "P"})
+                                                    ("pw", pw not in _PW)) if bad]
+        # "?" - непонятен: для доступа считаем, что задан, иначе учетка с доступом выглядела бы закрытой
+        out.append({"n": name, "uid": uid, "last": last, "pw": pw if pw in _PW else "?"})
     return out
 
 
@@ -102,6 +115,7 @@ def _odd(snap: dict) -> list[str]:
     _nopasswd(snap, odd)
     if any(not isinstance(k.get("u"), str) for k in _list(snap, "keys", odd)):
         odd.append("keys")
+    odd += [f"тип ключа у {str(k.get('u'))[:40]}" for k in _list(snap, "keys", []) if _odd_type(k)]
     if _num(snap.get("seen_since", 0)) is None:
         odd.append("seen_since")
     ssh = snap.get("ssh")
@@ -142,8 +156,8 @@ def accounts(srv: Server, now: datetime) -> tuple[list[dict], int] | None:
         name, uid, last, pw = u["n"], u["uid"], u["last"], u["pw"]
         ks = keys.get(name, [])
         # uid непонятен - по обоим правилам: доступ скорее показать лишний, чем спрятать
-        access = (uid != 0 and (bool(ks) or (pw == "P" and pass_login))) or (
-            uid in (0, None) and ((bool(ks) and root_key) or (pw == "P" and root_pass)))
+        access = (uid != 0 and (bool(ks) or (pw in ("P", "?") and pass_login))) or (
+            uid in (0, None) and ((bool(ks) and root_key) or (pw in ("P", "?") and root_pass)))
         unused = last is not None and last < ts - STALE.total_seconds() and (
             look >= STALE.total_seconds()
             or (look >= SHORT_LOOK.total_seconds() and last < ts - OLD_TERMINAL.total_seconds()))
@@ -227,9 +241,15 @@ STOP_BUSY = "СТОП: файл ключей ниже уже есть, он но
 STOP_LOCK = "СТОП: учетка не заблокирована, ошибка выше, ключи не тронуты"
 NO_KEYS = "НЕ НАЙДЕНО: файлов ключей этой учетки нет"
 KEYS_LEFT = "НЕ ЗАКРЫТО: sshd все еще берет ключи этой учетки из файлов ниже, уберите ее ключи оттуда руками"
-KEYS_COMMON = "этот файл ключей общий для всех учеток, не тронут:"
+KEYS_COMMON = "этот файл ключей может быть общим для нескольких учеток, не тронут:"
+KEYS_SHARED = "СТОП: ничего не изменено, файл ключей ниже читают и другие учетки (их имена рядом), вход закрылся бы и им: уберите из него ключи этой учетки руками"
+KEYS_ADDR = "НЕ ПРОВЕРЕНО для входа с других адресов: в настройках sshd есть Match по адресу, хосту или порту, проверьте там AuthorizedKeysFile сами"
 # off ФАЙЛ - в .disabled. Прежний .disabled остается с датой в имени: откат возвращает последнее отключение
-# common ПУТЬ - путь без %u и %h из общих настроек sshd: в файле ключи всех, убрать его - закрыть вход всем
+# common ПУТЬ - путь без %u, %U и %h, хоть из общих настроек sshd, хоть из Match: в файле могут быть ключи
+# не одной учетки, убрать его - закрыть вход всем
+# rivals - у кого еще из учеток с shell sshd читает те же файлы (настоящие пути): два uid 0 с домом /root
+# byaddr - есть ли в настройках sshd (с Include) Match, который зависит не от учетки: ее вход мы спрашиваем
+# только с 127.0.0.1
 # left - что sshd читает для этой учетки сейчас, в $r
 _KEYS_FN = """only_root() {
   [ "$(readlink -f -- "$1")" = "$1" ] || return 1
@@ -250,10 +270,39 @@ off() {
   move "$1" "$1.disabled"
 }
 common() {
-  case $1 in *%[uUh]*) return 1 ;; /*) ;; *) return 1 ;; esac
-  [ -n "$all" ] || return 0
-  case " $all " in *" $1 "*) ;; *) return 1 ;; esac
+  case $(printf %s "$1" | sed 's/%%//g') in *%[uUh]*) return 1 ;; /*) return 0 ;; *) return 1 ;; esac
 }
+rivals() {
+  mv=$(for p in $list; do
+    ! common "$p" || continue
+    f=$(full "$p")
+    [ ! -f "$f" ] || readlink -f -- "$f"
+  done)
+  [ -n "$mv" ] || return 0
+  getent passwd | while IFS=: read -r a _ n _ _ d s; do
+    case $s in *nologin|*/false|*/sync|*/halt|*/shutdown) continue ;; esac
+    [ "$a" != "$1" ] || continue
+    u=$a i=$n h=$d k=$(ask -C "user=$a,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22")
+    for p in ${k:-.ssh/authorized_keys .ssh/authorized_keys2}; do
+      f=$(readlink -f -- "$(full "$p")" || true)
+      ! printf '%s\\n' "$mv" | grep -qxF -- "$f" || echo "$f: $a"
+    done
+  done
+}
+conf() {
+  [ -f "$1" ] || return 0
+  cat -- "$1"
+  echo
+  sed -n 's/^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][[:space:]=]*//p' "$1" | tr -d '"' | while read -r g; do
+    for g in $g; do
+      case $g in /*) ;; *) g=/etc/ssh/$g ;; esac
+      set +f
+      for x in $g; do conf "$x"; done
+      set -f
+    done
+  done
+}
+byaddr() { conf /etc/ssh/sshd_config | grep -qiE '^[[:space:]]*match[[:space:]=](.*[[:space:]"])?(address|host|localaddress|localport|rdomain)([[:space:]"=]|$)'; }
 left() {
   r=
   for p in $mine; do
@@ -282,12 +331,13 @@ def _keys_cmd(name: str, back: bool, before: str) -> str:
                 "  " + guard('move "$f.disabled" "$f"', STOP_BACK, show), """  echo "$f.disabled" '->' "$f\""""]
         last = [guard('[ "$n" -gt 0 ]', NO_KEYS)]
     else:
-        first = [guard(before, STOP_LOCK), 'echo "сделано: пароль заблокирован"' if pw else 'echo "сделано: учетка заблокирована"'] if before else []
+        shared = ["r=$(rivals \"$u\")", guard('[ -z "$r" ]', KEYS_SHARED, "printf '%s\\n' \"$r\"")]
+        first = shared + [guard(before, STOP_LOCK), 'echo "сделано: пароль заблокирован"' if pw else 'echo "сделано: учетка заблокирована"'] if before else shared
         loop = ['  [ -f "$f" ] || continue', f'  if common "$p"; then echo "{KEYS_COMMON}"; {show}; continue; fi',
                 "  " + guard('off "$f"', STOP_KEYS, show), """  echo "$f" '->' "$f.disabled\""""]
         # Match в настройках sshd дает учетке свои файлы: успех - только когда ни одного действующего не осталось
         last = [guard('[ -n "$mine" ]', ssh_audit.KEYS_UNKNOWN), guard("left", KEYS_LEFT, 'printf "%s" "$r"'),
-                guard('[ "$n" -gt 0 ]', NO_KEYS), 'echo "готово: рабочих файлов ключей у учетки не осталось"']
+                guard('[ "$n" -gt 0 ]', NO_KEYS), guard("! byaddr", KEYS_ADDR), 'echo "готово: рабочих файлов ключей у учетки не осталось"']
     return compose_cmd.as_root([*first, "for p in $list; do", '  f=$(full "$p")', *loop, "  n=$((n+1))", "done", *last], checks)
 
 
@@ -300,8 +350,8 @@ def disable_fix(a: dict, files: list[str], root_pass: bool, alone: bool) -> list
     name = a["name"]
     if alone:
         return [{"id": "acc_alone", "arg": name}]
-    if not ssh_audit.NAME_OK.match(name) or a["uid"] is None:
-        return []  # uid непонятен: шаги для root и для обычной учетки разные
+    if not ssh_audit.NAME_OK.match(name) or a["uid"] is None or a["pw"] == "?":
+        return []  # uid непонятен: шаги для root и для обычной учетки разные. Пароль - откат снял бы чужую блокировку
     lock = a["pw"] == "P"
     steps = []
     if a["uid"] == 0:

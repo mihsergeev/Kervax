@@ -201,11 +201,11 @@ def test_front_commands_use_name_lists():
 
 def test_match_user_keys_are_disabled_too(tmp_path):
     """Match User root со своим AuthorizedKeysFile: общий ответ sshd -T его не показывает, и шаг писал успех
-    при рабочем ключе."""
-    d = _home(tmp_path, "authorized_keys", "root-extra")
+    при рабочем ключе. Путь с %u - только этой учетки, без него файл может быть и чужим."""
+    d = _home(tmp_path, "authorized_keys", "toor-extra")
     toor = _acc(["/any"], uid=0)["acc_root_keys"]
-    out = run(tmp_path, toor, ACC_UID="0", KEYS_C="/app/stack/.ssh/root-extra")
-    assert sorted(x.name for x in d.iterdir()) == ["authorized_keys.disabled", "root-extra.disabled"]
+    out = run(tmp_path, toor, ACC_UID="0", KEYS_C="/app/stack/.ssh/%u-extra")
+    assert sorted(x.name for x in d.iterdir()) == ["authorized_keys.disabled", "toor-extra.disabled"]
     assert out[-1] == "готово: рабочих файлов ключей у учетки не осталось"
     # файл из общих настроек без %u - ключи всех: не трогаем, но и успеха нет
     (d / "all").write_bytes(b"k")
@@ -261,3 +261,67 @@ def test_key_is_not_added_where_sshd_does_not_look(tmp_path):
     assert not (tmp_path / "stack" / ".ssh").exists()
     assert run(tmp_path, add, KEYS_C="/etc/ssh/keys/%u %h/.ssh/authorized_keys")[-1] == "ключ добавлен и читается"
     assert ssh_audit.KEYS_UNKNOWN in run(tmp_path, add, NO_SSHD="1")
+
+
+def test_key_file_of_a_group_is_not_moved(tmp_path):
+    """Match Group admins + AuthorizedKeysFile без %u: отключали одного, не входила вся группа."""
+    d = _home(tmp_path, "admins")
+    for keys in ("/app/stack/.ssh/admins", "/app/stack/.ssh/admins%%u"):
+        (d / keys.rsplit("/", 1)[1].replace("%%", "%")).write_bytes(b"k")
+        out = run(tmp_path, _acc(["/any"])["acc_off"] + "\necho rc=$?", KEYS_C=keys)
+        assert access_audit.KEYS_COMMON in out and access_audit.KEYS_LEFT in out and out[-1] == "rc=1", keys
+        assert not list(d.glob("*.disabled"))
+
+
+def test_key_file_read_by_another_account_stops_the_step(tmp_path):
+    """Второй uid 0 с домом /root: файл ключей у них один. До блокировки - стоп и чьи это ключи."""
+    d = _home(tmp_path, "authorized_keys")
+    passwd = "root:x:0:0::/app/stack:/bin/bash\ntoor:x:0:0::/app/stack:/bin/sh\noperator:x:11:0::/app/stack:/sbin/nologin\nops:x:1001:1001::/home/ops:/bin/sh"
+    st = {s["id"]: s.get("cmd", "") for s in access_audit.disable_fix({"name": "toor", "uid": 0, "pw": "P"}, ["/any"], True, False)}
+    out = run(tmp_path, st["acc_root_off"] + "\necho rc=$?", ACC_UID="0", PASSWD=passwd)
+    assert out[0] == access_audit.KEYS_SHARED and out[-1] == "rc=1" and (d / "authorized_keys").exists()
+    assert [x.rsplit("/", 1)[1] for x in out[1:-1]] == ["authorized_keys: root"]
+    # ни одного общего файла - обычный порядок
+    out = run(tmp_path, _acc(["/any"], uid=0)["acc_root_keys"], ACC_UID="0", PASSWD=passwd.split("\n", 1)[1])
+    assert out[-1].startswith("готово") and (d / "authorized_keys.disabled").exists()
+
+
+@pytest.mark.parametrize("conf,sure", [
+    ("Match Address 10.0.0.0/8\n", False), ("match user bob localport 2222\n", False), ("Match Host *.example.com\n", False),
+    ("Include sub/*.conf\n", False), ("#Match Address 10.0.0.0/8\nMatch User bob\nMatch Group hosts\nInclude nope/*.conf\n", True)])
+def test_match_by_address_is_not_called_checked(tmp_path, conf, sure):
+    """Вход мы спрашиваем у sshd только с 127.0.0.1: для офисного адреса файл ключей может быть другим."""
+    _home(tmp_path, "authorized_keys")
+    etc = tmp_path / "stack" / "etc"
+    (etc / "sub").mkdir(parents=True)
+    (etc / "sshd_config").write_text("Port 22\n" + conf, encoding="utf-8", newline="\n")
+    (etc / "sub" / "a.conf").write_bytes(b"  MATCH user bob Address 192.0.2.0/24")
+    out = run(tmp_path, _acc(["/any"])["acc_off"].replace("/etc/ssh", "/app/stack/etc") + "\necho rc=$?")
+    assert out[-1] == ("rc=0" if sure else "rc=1") and out[-2] == (
+        "готово: рабочих файлов ключей у учетки не осталось" if sure else access_audit.KEYS_ADDR)
+
+
+@pytest.mark.parametrize("field,bad,what", [("pw", "x", "pw у bob"), ("pw", None, "pw у bob"), ("pw", [], "pw у bob"),
+                                            ("t", None, "тип ключа у bob"), ("t", "x", "тип ключа у bob"), ("t", 5, "тип ключа у bob")])
+def test_unknown_password_state_and_key_type_are_named(field, bad, what):
+    now = int(NOW.timestamp())
+    user, key = {"n": "bob", "uid": 1000, "pw": "P", "last": 0}, {"u": "bob", "t": "RSA", "b": 1024, "f": "/x"}
+    (user if field == "pw" else key)[field] = bad
+    snap = {"v": 1, "ts": now, "seen_since": now - 400 * 86400, "users": [user, {"n": "ops", "uid": 1001, "pw": "L", "last": now}],
+            "keys": [key, {"u": "ops", "t": "ED25519-SK", "b": 256, "f": "/y"}], "ssh": {"pass": "yes", "root": "no", "ports": [22]}}
+    srv = Server(id=1, name="n1", last_report={"extras": {"changes": snap}}, changes={}, alert_mutes=[])
+    [(level, text)] = access_audit.problems(srv)
+    assert level == 1 and what in text and "непонятны" in text
+    bob = access_audit.view(srv, NOW)["accounts"][0]
+    assert bob["access"] and bob["stale"]
+    if field == "pw":  # откат снял бы блокировку, которая могла быть и до нас: команд нет
+        assert bob["pw"] == "?" and not bob["fix"]
+
+
+def test_front_tells_to_keep_the_window_open():
+    src = Path(__file__).resolve().parents[2] / "frontend" / "src"
+    if not src.is_dir():
+        pytest.skip("нет исходников фронта")
+    text = "Не закрывайте это окно терминала, пока не вошли на сервер в новом."
+    assert f"main.cmd && <div className=\"fix-b-foot\">{{t('{text}')}}" in (src / "AccessFix.tsx").read_text(encoding="utf-8")
+    assert f"\n  '{text}':" in (src / "i18n.tsx").read_text(encoding="utf-8")

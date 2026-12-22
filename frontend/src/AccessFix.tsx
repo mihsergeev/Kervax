@@ -55,7 +55,7 @@ export function AccessFix({ steps }: { steps: OsFixStep[] }) {
           {head && <div className="accfix-main-head">{head}</div>}
           {note && <div className="fix-b-note">{note}</div>}
           {main.cmd && <FixCmd cmd={main.cmd} />}
-          {main.cmd && <div className="fix-b-foot">{t('Учетка уйдет из заброшенных в течение 10 минут.')}</div>}
+          {main.cmd && <div className="fix-b-foot">{t('Не закрывайте это окно терминала, пока не вошли на сервер в новом.')} {t('Учетка уйдет из заброшенных в течение 10 минут.')}</div>}
         </div>
       )}
       {undo?.cmd && (
