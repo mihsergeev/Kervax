@@ -33,7 +33,7 @@ def _inert(steps, field) -> bool:
     for cmd in (s.get("cmd", "") for s in steps):
         if field in PATHS:
             cmd = re.sub(r"'[^'\n]*'", "", cmd)
-            if "touch" in cmd or cmd.count("KERVAX") > 1:  # открывающий KERVAX - в кавычках
+            if "touch PWNED" in cmd or cmd.count("KERVAX") > 1:  # открывающий KERVAX - в кавычках
                 return False
         elif "PWNED" in cmd:
             return False
@@ -69,7 +69,7 @@ def test_docker_risk_gives_no_command_for_a_hostile_value(field, evil):
 def test_docker_risk_caps_only_names_reach_grep():
     [b] = _blocks(_rep(_c("a-1", "shop/web:1", caps=["SYS_ADMIN", "X|.*", "a\nid"], compose=_cm("web", d="/srv/x"))))
     assert b["args"]["caps"] == "SYS_ADMIN"
-    assert _cmd(b, "caps_edit").splitlines()[1] == "grep -nE -- SYS_ADMIN docker-compose.yml"
+    assert body(_cmd(b, "caps_edit")) == ['grep -nE -- SYS_ADMIN "$f1" || true']
     [b] = _blocks(_rep(_c("a-1", "shop/web:1", caps=["$(id)"], compose=_cm("web", d="/srv/x"))))
     assert _ids(b) == ["unsafe", "hand_caps", "hand_up"]
 
@@ -173,12 +173,17 @@ def test_full_cycle_in_sh(tmp_path):
     run(tmp_path, _cmd(b, "undo"), **env)
     assert y.read_bytes() == YML
     log = (tmp_path / "log").read_text(encoding="utf-8")
-    assert "compose -p stack config -q\ncompose -p stack up -d web db\n" in log and log.endswith("compose -p stack up -d web db\n")
+    calls = [x.split("docker-compose.yml ")[-1] for x in log.split("\n") if x.startswith("compose ")]
+    assert calls[:2] == ["config -q", "up -d web db"] and calls[-1] == "up -d web db"
+    assert len(list(y.parent.glob("docker-compose.yml.before-undo-*"))) == 1  # правка не потеряна
 
 
 @pytest.mark.parametrize("env,why", [
     ({"L_DIR": "/srv/other"}, STOP_L), ({"L_PROJECT": "other"}, STOP_L), ({"L_FILES": "/app/stack/other.yml"}, STOP_L),
     ({"L_SERVICE": "other"}, STOP_L), ({"L_SERVICE2": "other"}, STOP_L), ({"L_DIR": "", "L_FILES": ""}, STOP_L),
+    ({"GONE": "a-1"}, compose_cmd.STOP_NONE), ({"GONE": "a-1", "PS": "0a1 0b2"}, compose_cmd.STOP_NONE),
+    ({"L_ENV": "/app/stack/a.env,/app/stack/b.env"}, compose_cmd.STOP_ENV),
+    ({"L_ENV": "/app/stack/none.env"}, compose_cmd.STOP_FILES),
     ({"OWN_PATH": "*/stack", "OWNED": "999 990 drwxr-xr-x kervax kervax"}, STOP_O),
     ({"OWN_PATH": "*/docker-compose.yml", "OWNED": "999 990 -rw-r--r-- kervax kervax"}, STOP_O),
     ({"OWN_PATH": "*/stack", "OWNED": "0 0 drwxrwxrwx root root"}, STOP_O),      # открыт всем
@@ -187,6 +192,9 @@ def test_full_cycle_in_sh(tmp_path):
     ({"OWN_PATH": "*/stack", "OWNED": "1000 990 drwxrwxr-x bob bob"}, STOP_O),   # в личной группе bob - kervax
     ({"OWN_PATH": "*/docker-compose.yml", "OWNED": "1000 1000 -rw-r--r-- bob bob"}, STOP_O),  # не владелец каталога
     ({"OWN_PATH": "*/stack*", "OWNED": "1000 33 drwxrwxr-x UNKNOWN UNKNOWN"}, STOP_O),
+    ({"OWN_PATH": "*/stack", "OWNED": "0 0 drwxrwxr-x root root", "ACL": "1"}, STOP_O),  # setfacl u:kervax:rwx
+    ({"OWN_PATH": "/", "OWNED": "0 0 drwxrwxrwx root root"}, STOP_O),            # родитель, а не сам каталог
+    ({"OWN_PATH": "/", "OWNED": "999 990 drwxr-xr-x kervax kervax"}, STOP_O),
 ])
 def test_script_stops_before_any_change(tmp_path, env, why):
     y = _project(tmp_path)
@@ -236,7 +244,7 @@ def test_symlinked_project_dir(tmp_path):
     run(tmp_path, _cmd(b, "bak"))
     assert run(tmp_path, _cmd(b, "priv_off"))[-1] == "файл изменен"
     undo = _cmd(b, "undo")
-    assert run(tmp_path, undo, L_DIR="/app/stack/../real") == [STOP_L]  # просто другая строка не подходит
+    assert run(tmp_path, undo, L_DIR="/app/stack/../real")[-1] == STOP_L  # просто другая строка не подходит
     # вместо /app/stack в метках - настоящий путь
     after = 'L_DIR=$(readlink -f /app/stack) L_FILES=$(readlink -f /app/stack)/docker-compose.yml; export L_DIR L_FILES\n'
     run(tmp_path, after + undo)
@@ -253,27 +261,16 @@ def test_old_agent_script_takes_labels_on_the_node(monkeypatch, tmp_path):
     assert _ids(b) == ["hint_grafana", "c_find", "c_data", "c_bak", "img_set", "c_up", "c_undo_data", "c_rm"]
     for files in ("/app/stack/docker-compose.yml", "docker-compose.yml"):  # compose v1 пишет имя без пути
         y.write_bytes(YML)
+        (y.parent / "docker-compose.yml.bak-kervax-upd").unlink(missing_ok=True)
         run(tmp_path, cmd["c_bak"], L_FILES=files)
-        assert (y.parent / "docker-compose.yml.bak").read_bytes() == YML
+        assert (y.parent / "docker-compose.yml.bak-kervax-upd").read_bytes() == YML
         assert run(tmp_path, cmd["img_set"], L_FILES=files)[-1] == "образ заменен"
         assert b"grafana/grafana:13.2\n" in y.read_bytes()
     assert run(tmp_path, cmd["c_up"], IMG="grafana/grafana:13.2")[-1] == "контейнер на новом образе"
-    assert 'compose -p stack --project-directory . -f ' in (tmp_path / "log").read_text(encoding="utf-8")
+    assert 'compose -p stack --project-directory ' in (tmp_path / "log").read_text(encoding="utf-8")
     y.write_bytes(YML)
-    # не из compose, каталог kervax - стоп, файл цел
+    # не из compose, каталог kervax - стоп, файл цел. Файлов несколько - своя фраза, а не "метки не совпали"
+    assert compose_cmd.STOP_MANY in run(tmp_path, cmd["img_set"], L_FILES="/app/stack/docker-compose.yml,/app/stack/b.yml")
     assert STOP_L in run(tmp_path, cmd["img_set"], L_DIR="", L_FILES="", L_SERVICE="", L_PROJECT="")
     assert STOP_O in run(tmp_path, cmd["img_set"], OWN_PATH="*/stack", OWNED="999 990 drwxr-xr-x kervax kervax")
     assert y.read_bytes() == YML
-
-
-def test_data_copy_restarts_the_container(tmp_path):
-    """tar не вышел - контейнер все равно запущен; копируется то, что назвал docker, без системных путей."""
-    need_sh()
-    cmd = software._copy_data("mon", "mon.tgz").replace(f"-m 700 {software._BAK}", "bak").replace(software._BAK, "bak")
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "f").write_bytes(b"1")
-    run(tmp_path, cmd.replace("tar -czpf mon.tgz -T -", "cat > list; false"), MOUNTS="/srv/data /var/run/docker.sock /proc /srv/v")
-    assert (tmp_path / "list").read_text(encoding="utf-8").split() == ["/srv/data", "/srv/v"]
-    log = (tmp_path / "log").read_text(encoding="utf-8")
-    assert log.endswith("stop mon\nstart mon\n")
-    assert body(cmd)[-2] == "docker start mon"

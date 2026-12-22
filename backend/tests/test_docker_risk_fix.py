@@ -1,7 +1,7 @@
 """Готовые шаги "как исправить" для контейнеров с ключами от хоста: копия compose, правка в блоке
 сервиса, пересоздать, откат; пути и сервис - из меток compose агента."""
 from app import compose_cmd, docker_risk
-from tests.root_sh import body
+from tests.root_sh import body, dc
 from tests.test_docker_risk import _c, _confirmed, _rep, _srv
 
 
@@ -39,35 +39,37 @@ def test_ci_agents_of_one_project_get_one_block():
                          "dind_env": "DOCKER_IN_DOCKER=start", "file": "docker-compose.yml", "dir": "/srv/ci",
                          "svc": "agent-1, agent-2, agent-3"}
     assert _cmd(b, "ci_check").splitlines()[0] == "sudo docker exec ci-agent-1-1 docker images -q | wc -l"
-    assert body(_cmd(b, "bak")) == ["cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax-host"]
+    assert body(_cmd(b, "bak")) == ['copy "$f1" "$f1".bak-kervax-host']
     # до cd - сверка меток каждого контейнера группы с сервисом и владельца файлов
     for sid in ("bak", "priv_off", "up", "undo"):
         for i in (1, 2, 3):
-            assert f'\nc=ci-agent-{i}-1\n[ "$(l project)" = ci ] && [ "$(l service)" = agent-{i} ] && case ' in _cmd(b, sid)
-        assert "\nown /srv/ci d && own /srv/ci/docker-compose.yml f" in _cmd(b, sid)
-    assert "&& own /srv/ci/docker-compose.yml.bak-kervax-host f ||" in _cmd(b, "undo")
-    # sed только в блоке своего сервиса: от "  agent-1:" до первой строки privileged после него
-    # правка сама говорит, изменилось ли что-то в файле: sed без совпадения молчит
+            assert f"\nat ci-agent-{i}-1 agent-{i} || {{ echo " in _cmd(b, sid)
+            assert f'\n[ "$(l project)" = "$proj" ] && [ "$(l service)" = agent-{i} ] && case ' in _cmd(b, sid)
+        assert '\nf1=$(readlink -f -- /srv/ci/docker-compose.yml || true)\n' in _cmd(b, sid)
+        assert '\nown "$rd" && own "$f1" && ' in _cmd(b, sid)
+        # проект и файл всегда явно: COMPOSE_FILE из .env не подсунет другой
+        assert dc(_cmd(b, sid)) == 'docker compose -p "$proj" --project-directory "$rd" -f "$f1" ${ef:+--env-file "$ef"} "$@"'
+    assert '\n[ -f "$f1".bak-kervax-host ] || { echo ' in _cmd(b, "undo") and '&& own "$f1".bak-kervax-host &&' in _cmd(b, "undo")
+    # sed только в строках своего сервиса, правка сама говорит, изменилось ли что-то в файле: sed без совпадения молчит
     assert body(_cmd(b, "priv_off")) == [
-        "H=$(cat docker-compose.yml | md5sum)",
-        "sed -i '/^ *agent-1:/,/privileged:/ s/privileged: *true/privileged: false/' docker-compose.yml",
-        "sed -i '/^ *agent-2:/,/privileged:/ s/privileged: *true/privileged: false/' docker-compose.yml",
-        "sed -i '/^ *agent-3:/,/privileged:/ s/privileged: *true/privileged: false/' docker-compose.yml",
-        "diff docker-compose.yml.bak-kervax-host docker-compose.yml || true",
-        '[ "$(cat docker-compose.yml | md5sum)" != "$H" ] && echo "файл изменен" || echo "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"']
+        'copy "$f1" "$f1".bak-kervax-host',  # шаг с копией пропустили - откат все равно будет
+        'H=$(cat "$f1" | md5sum)',
+        "sedin agent-1 's/privileged: *true/privileged: false/' " + '"$f1"',
+        "sedin agent-2 's/privileged: *true/privileged: false/' " + '"$f1"',
+        "sedin agent-3 's/privileged: *true/privileged: false/' " + '"$f1"',
+        'diff "$f1".bak-kervax-host "$f1" || true',
+        '[ "$(cat "$f1" | md5sum)" != "$H" ] && echo "файл изменен" || echo "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"']
     # после пересоздания - по каждому контейнеру, снят ли privileged на деле
-    priv = "docker inspect -f '{{{{.HostConfig.Privileged}}}}' ci-agent-{0}-1 | grep -qx false"
+    priv = "docker inspect -f '{{.HostConfig.Privileged}}' \"$c\" | grep -qx false"
     assert body(_cmd(b, "up")) == [
-        "docker compose -p ci config -q",
-        "docker compose -p ci up -d agent-1 agent-2 agent-3 || true",
-        "docker compose -p ci ps agent-1 agent-2 agent-3 || true",
-        "docker compose -p ci logs --tail 20 agent-1 agent-2 agent-3 || true"] + [
-        priv.format(i) + f' && echo "ci-agent-{i}-1: privileged снят" || echo "ci-agent-{i}-1: НЕ СНЯТ: контейнер все еще privileged"'
+        "dc config -q", "dc up -d agent-1 agent-2 agent-3 || true", "dc ps agent-1 agent-2 agent-3 || true",
+        "dc logs --tail 20 agent-1 agent-2 agent-3 || true"] + [
+        f'if at ci-agent-{i}-1 agent-{i} && docker inspect -f "{{{{.State.Running}}}}" "$c" | grep -qx true; then {priv} && echo "ci-agent-{i}-1: privileged снят"'
+        f' || echo "ci-agent-{i}-1: НЕ СНЯТ: контейнер все еще privileged"; else echo "{compose_cmd.GONE}"; fi'
         for i in (1, 2, 3)]
     undo = next(s for s in b["steps"] if s["id"] == "undo")
     assert undo["undo"] and body(undo["cmd"]) == [
-        "cp docker-compose.yml.bak-kervax-host docker-compose.yml",
-        "docker compose -p ci up -d agent-1 agent-2 agent-3"]
+        'restore "$f1" "$f1".bak-kervax-host', "dc up -d agent-1 agent-2 agent-3"]
     # у всех трех один и тот же блок
     assert {x["fix"]["key"] for x in docker_risk.view(_srv(rep), fix=True)} == {"ci-agent-1-1"}
 
@@ -85,26 +87,23 @@ def test_privileged_replaced_by_what_the_image_needs():
     vpn, tun = _blocks(rep)
     assert _ids(vpn) == ["bak", "priv_set", "up", "undo"]
     assert vpn["args"]["cap_add"] == "NET_ADMIN, SYS_MODULE" and "devices" not in vpn["args"]
-    assert body(_cmd(vpn, "priv_set"))[1] == (
-        r"sed -i '/^ *vpn:/,/privileged:/ s#^\( *\)privileged: *true#\1cap_add: [NET_ADMIN, SYS_MODULE]#' "
-        "docker-compose.yml")
-    assert body(_cmd(tun, "priv_set"))[1] == (
-        r"sed -i '/^ *tun:/,/privileged:/ s#^\( *\)privileged: *true#\1cap_add: [NET_ADMIN]\n\1devices: "
-        r"[/dev/net/tun]#' docker-compose.yml")
+    assert body(_cmd(vpn, "priv_set"))[2] == (
+        r"sedin vpn 's#^\( *\)privileged: *true#\1cap_add: [NET_ADMIN, SYS_MODULE]#' " + '"$f1"')
+    assert body(_cmd(tun, "priv_set"))[2] == (
+        r"sedin tun 's#^\( *\)privileged: *true#\1cap_add: [NET_ADMIN]\n\1devices: [/dev/net/tun]#' " + '"$f1"')
 
 
 def test_socket_goes_through_read_only_proxy():
     rep = _rep(_c("web-a", "shop/web:1", binds=["/var/run/docker.sock", "/srv/web"], compose=_cm("web", d="/srv/web")))
     [b] = _blocks(rep)
     assert _ids(b) == ["bak", "sock_rm", "sock_add", "up", "undo", "alt_sock"]
-    assert body(_cmd(b, "sock_rm"))[1] == (
-        r"sed -i '/^ *web:/,/docker\.sock/ {/docker\.sock/d}' docker-compose.yml")
+    assert body(_cmd(b, "sock_rm"))[2] == r"sedin web '{/docker\.sock/d}' " + '"$f1"'
     add = _cmd(b, "sock_add")
     assert "      - -allowfrom=web" in add.splitlines() and "image: wollomatic/socket-proxy:1.13.1" in add
     assert "internal: true" in add and "/var/run/docker.sock:/var/run/docker.sock:ro" in add
-    assert body(_cmd(b, "up"))[:2] == ["docker compose -p web config -q", "docker compose -p web up -d docker-api web || true"]
+    assert body(_cmd(b, "up"))[:2] == ["dc config -q", "dc up -d docker-api web || true"]
     # откат убирает и прокси: его нет в прежнем файле
-    assert body(_cmd(b, "undo"))[-1] == "docker compose -p web up -d --remove-orphans web"
+    assert body(_cmd(b, "undo"))[-1] == "dc up -d --remove-orphans web"
 
 
 def test_run_dir_socket_caps_and_host_root():
@@ -114,15 +113,13 @@ def test_run_dir_socket_caps_and_host_root():
     [b] = _blocks(rep)
     assert _ids(b) == ["bak", "sock_rm", "sock_add", "caps_edit", "host_edit", "up", "undo", "alt_sock"]
     assert b["args"]["caps"] == "SYS_ADMIN, SYS_PTRACE" and b["args"]["paths"] == "/"
-    assert body(_cmd(b, "bak")) == ["cp -p --remove-destination stack.yml stack.yml.bak-kervax-host",
-                                    "cp -p --remove-destination stack.prod.yml stack.prod.yml.bak-kervax-host"]
-    assert body(_cmd(b, "sock_rm"))[1] == (
-        r"sed -i '/^ *tool:/,/\/run:/ {/\/run:/d}' stack.yml stack.prod.yml")
-    # только посмотреть строки: без root
-    assert _cmd(b, "caps_edit").splitlines() == ["cd /srv/tool", "grep -nE -- 'SYS_ADMIN|SYS_PTRACE' stack.yml stack.prod.yml"]
-    assert _cmd(b, "host_edit").splitlines()[1] == "grep -nE -- '- *\"?(/):' stack.yml stack.prod.yml"
-    # свои имена файлов и проект не по папке - compose не найдет их сам
-    assert "docker compose -p tools -f stack.yml -f stack.prod.yml up -d docker-api tool" in _cmd(b, "up")
+    assert body(_cmd(b, "bak")) == ['copy "$f1" "$f1".bak-kervax-host', 'copy "$f2" "$f2".bak-kervax-host']
+    assert body(_cmd(b, "sock_rm"))[3] == r"sedin tool '{/\/run:/d}' " + '"$f1" "$f2"'
+    # посмотреть строки: в скрипте со сверкой, shell админа в чужом каталоге не остается
+    assert body(_cmd(b, "caps_edit")) == ["grep -nE -- 'SYS_ADMIN|SYS_PTRACE' \"$f1\" \"$f2\" || true"]
+    assert body(_cmd(b, "host_edit")) == ["grep -nE -- '- *\"?(/):' \"$f1\" \"$f2\" || true"]
+    assert "\nproj=tools\n" in _cmd(b, "up") and ' -f "$f1" -f "$f2" ' in dc(_cmd(b, "up"))
+    assert "\ndc up -d docker-api tool || true\n" in _cmd(b, "up")
 
 
 def test_existing_docker_api_keeps_the_warning_without_a_self_proxy_recipe():
@@ -166,16 +163,11 @@ def test_compose_where():
     w = compose_cmd.where({"compose": _cm("web", d="/srv/web", files="/srv/web/compose.yml,/srv/web/compose.override.yml",
                                           project="web")})
     assert w == {"dir": "/srv/web", "files": ["compose.yml", "compose.override.yml"], "service": "web",
-                 "project": "web", "flags": "-p web", "label": "/srv/web/compose.yml,/srv/web/compose.override.yml",
+                 "project": "web", "label": "/srv/web/compose.yml,/srv/web/compose.override.yml",
                  "paths": ["/srv/web/compose.yml", "/srv/web/compose.override.yml"]}
     w = compose_cmd.where({"compose": _cm("web", d="/srv/My App", files="/opt/other.yml", project="shop")})
-    # файл не в папке проекта: compose взял бы за нее каталог файла
-    assert w["flags"] == "-p shop --project-directory . -f /opt/other.yml"
     cm = compose_cmd.Cmd(w, [("web-1", "web")])
-    assert "\nown '/srv/My App' d && own /opt d && own /opt/other.yml f || " in cm.root(["true"])
-    # имя сервиса в адресе sed - буквально
-    assert cm.sed_in("web.v2", "x:", "d") == r"sed -i '/^ *web\.v2:/,/x:/ d' /opt/other.yml"
-    assert cm.sed_in("a/b*", "x:", "d").startswith(r"sed -i '/^ *a\/b\*:/,/x:/ d'")
+    assert "\nrd=$(readlink -f -- '/srv/My App' || true)\nf1=$(readlink -f -- /opt/other.yml || true)\n" in cm.root(["true"])
     # метки, которые нельзя подставить в команду
     for bad in ({"svc": "web\nx"}, {"svc": "-web"}, {"project": "Shop 1"}, {"d": "/srv/a/../web"}, {"d": "/srv/web/"},
                 {"files": "/srv/web/a.yml\nKERVAX"}, {"files": "/srv/web/-i.yml"}, {"files": "../web/a.yml"},

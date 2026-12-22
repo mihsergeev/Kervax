@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from app import access_audit, bsrv_cleanup, db_health, docker_exposure, ssh_audit
+from app import access_audit, bsrv_cleanup, compose_cmd, db_health, docker_exposure, ssh_audit
 
 VER = (0, 50)
 
@@ -85,7 +85,7 @@ def _sock(*items):
 
 def test_sockfix_apply_only_with_the_file_the_helper_writes():
     fx = docker_exposure.fixes(_sock(READY))["caddy-proxy-caddy-1"]
-    assert fx["ok"] and "cp /var/lib/kervax/sockfix/caddy-proxy.yml docker-compose.yml" in fx["apply"]
+    assert fx["ok"] and "x1=$(readlink -f -- /var/lib/kervax/sockfix/caddy-proxy.yml || true)" in fx["apply"]
     bad = [
         {"fixed": "/tmp/evil.yml"},                                   # не каталог helper'а
         {"fixed": "/var/lib/kervax/sockfix/other.yml"},               # чужой проект
@@ -174,12 +174,12 @@ def test_proxy_upgrade_steps_check_labels_and_owner_first():
     for st in fx["steps"]:
         if st["id"] in ("apply", "rollback"):
             cmd = st["cmd"]
-            assert cmd.startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nc=caddy-proxy-caddy-1\n" in cmd and cmd.endswith("\n}\nKERVAX")
-            assert 'case "$(l project.config_files)" in docker-compose.yml|"$rd"/docker-compose.yml) ;;' in cmd
-            assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f" in cmd
+            assert cmd.startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nat caddy-proxy-caddy-1 caddy || { echo" in cmd and cmd.endswith("\n}\nKERVAX")
+            assert 'case "$(l project.config_files)" in docker-compose.yml|"$f1") ;;' in cmd
+            assert "\nf1=$(readlink -f -- /app/caddy-proxy/docker-compose.yml || true)\n" in cmd
             # сверка - до любой записи
-            assert cmd.index("own /app") < cmd.index('\ncd -- "$rd"\n')
-    assert "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax-image" in fx["steps"][0]["cmd"]
+            assert cmd.index('\nown "$rd" && own "$f1"') < cmd.index('\ncd -- "$rd"\n')
+    assert '\ncopy "$f1" "$f1".bak-kervax-image\n' in fx["steps"][0]["cmd"]
 
 
 NL = "x\nKERVAX\nid > /tmp/kervax-poc-owned\n/../../../docker-compose.yml"   # normpath(join(dir, NL)) = file
@@ -203,12 +203,13 @@ def test_newline_in_compose_label_files_gives_no_root_script():
 
 
 def test_root_script_refuses_line_breaks():
-    ok = ("c", "p", "/srv/a", "compose.yml", ["/srv/a/compose.yml"], [], ["true"])
-    assert docker_exposure.root_script(*ok).endswith("\ntrue\n}\nKERVAX")
-    for i, bad in ((0, "c\nid"), (1, "p\rx"), (2, "/srv/a\nKERVAX"), (3, "compose.yml\nKERVAX\nid"),
-                   (4, ["/srv/a/x\u2028y.yml"]), (5, ["/srv/a/x'y"]), (6, ["KERVAX"]), (6, ["true\nid"]),
-                   (6, ["echo \u202eevil"])):
-        args = list(ok)
-        args[i] = bad
+    def script(name="c", proj="p", d="/srv/a", label="compose.yml", path="/srv/a/compose.yml", extra=(), line="true"):
+        w = {"dir": d, "project": proj, "label": label, "paths": [path]}
+        return compose_cmd.Cmd(w, [(name, "web")]).root([line], extra=extra)
+
+    assert script().endswith("\ntrue\n}\nKERVAX")
+    for bad in ({"name": "c\nid"}, {"proj": "p\rx"}, {"d": "/srv/a\nKERVAX"}, {"label": "compose.yml\nKERVAX\nid"},
+                {"path": "/srv/a/x\u2028y.yml"}, {"extra": ("/srv/a/x'y",)}, {"line": "KERVAX"}, {"line": "true\nid"},
+                {"line": "echo \u202eevil"}):
         with pytest.raises(ValueError):
-            docker_exposure.root_script(*args)
+            script(**bad)

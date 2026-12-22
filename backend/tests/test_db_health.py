@@ -14,7 +14,7 @@ from sqlalchemy import text
 from app import collector, db_health
 from app.db import create_engine_and_factory
 from app.models import Server
-from tests.root_sh import body
+from tests.root_sh import body, dc
 
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
 T = int(NOW.timestamp())
@@ -356,27 +356,27 @@ def test_pgss_in_container_command_edits_compose():
               cfiles="/srv/app/compose.yml", cdir="/srv/app")
     fix = _fix(_pgss(**cf))
     assert [s["id"] for s in fix] == ["pgss_create", "pgss_compose", "pgss_compose_up", "pgss_check", "pgss_undo_compose"]
-    up = "docker compose -p app up -d --no-deps -t 120 db"
+    up = "dc up -d --no-deps -t 120 db"
     # файлы меняет и проект поднимает скрипт root: сперва сверка меток контейнера и владельца путей
     for i in (1, 2, 4):
-        assert '\nc=app-db-1\n[ "$(l project)" = app ] && [ "$(l service)" = db ] && case ' in fix[i]["cmd"]
-        assert "\nown /srv/app d && own /srv/app/compose.yml f" in fix[i]["cmd"]
+        assert '\nat app-db-1 db || ' in fix[i]["cmd"] and '\n[ "$(l project)" = "$proj" ] && [ "$(l service)" = db ] && case ' in fix[i]["cmd"]
+        assert "\nf1=$(readlink -f -- /srv/app/compose.yml || true)\n" in fix[i]["cmd"] and '\nown "$rd" && own "$f1"' in fix[i]["cmd"]
     assert fix[1]["arg"] == "db" and body(fix[1]["cmd"]) == [
-        "cp -p --remove-destination compose.yml compose.yml.bak-kervax",
-        "sed -i -E 's/(shared_preload_libraries=[^A-Za-z0-9_]?timescaledb)([^A-Za-z0-9_,]|$)/\\1,pg_stat_statements\\2/' compose.yml",
-        "diff compose.yml.bak-kervax compose.yml || true",
-        "grep -qE 'shared_preload_libraries=[^[:space:]]*pg_stat_statements' compose.yml"
+        'copy "$f1" "$f1".bak-kervax',
+        "sed -i -E 's/(shared_preload_libraries=[^A-Za-z0-9_]?timescaledb)([^A-Za-z0-9_,]|$)/\\1,pg_stat_statements\\2/' \"$f1\"",
+        'diff "$f1".bak-kervax "$f1" || true',
+        "grep -qE 'shared_preload_libraries=[^[:space:]]*pg_stat_statements' \"$f1\""
         ' && echo "pg_stat_statements добавлен" || echo "НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками"']
     assert body(fix[2]["cmd"]) == [up]
     drop, undo = fix[4]["cmd"].split("\n", 1)
-    assert drop.startswith("sudo docker exec app-db-1 psql -U app -d postgres -c ") and "own /srv/app/compose.yml.bak-kervax f" in undo
-    assert body(undo) == ["cp compose.yml.bak-kervax compose.yml", up]
+    assert drop.startswith("sudo docker exec app-db-1 psql -U app -d postgres -c ") and '&& own "$f1".bak-kervax && ' in undo
+    assert body(undo) == ['restore "$f1" "$f1".bak-kervax', up]
     assert "ALTER SYSTEM" not in " ".join(s["cmd"] for s in fix)
     # несколько файлов (или имя, которое в sed не подставить) - найти строку и поправить руками
     fix = _fix(_pgss(**{**cf, "cfiles": "/srv/app/compose.yml,/srv/app/compose.prod.yml"}))
-    assert fix[1] == {"id": "pgss_compose_grep", "arg": "timescaledb,pg_stat_statements",
-                      "cmd": "cd /srv/app\ngrep -n -- shared_preload_libraries compose.yml compose.prod.yml"}
-    assert body(fix[2]["cmd"]) == ["docker compose -p app -f compose.yml -f compose.prod.yml up -d --no-deps -t 120 db"]
+    assert (fix[1]["id"], fix[1]["arg"]) == ("pgss_compose_grep", "timescaledb,pg_stat_statements")
+    assert body(fix[1]["cmd"]) == ['grep -n -- shared_preload_libraries "$f1" "$f2" || true']
+    assert body(fix[2]["cmd"]) == [up] and ' -f "$f1" -f "$f2" ' in dc(fix[2]["cmd"])
     # не из compose: только показать команду контейнера, пересоздать его панель не подскажет
     fix = _fix(_pgss(**{**cf, "cproj": "", "cfiles": "", "cdir": "", "csvc": ""}))
     assert [s["id"] for s in fix] == ["pgss_create", "pgss_cmdline", "pgss_check"]

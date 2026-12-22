@@ -1,5 +1,5 @@
-"""Шаги под root (compose_cmd.root_script) в тестах: тело скрипта и прогон целиком в настоящем sh.
-sudo, docker, stat, id, getent, sshd, runuser и usermod - заглушки в PATH: метки контейнера и владельца путей задает тест."""
+"""Шаги под root (compose_cmd.Cmd.root) в тестах: тело скрипта и прогон целиком в настоящем sh.
+sudo, docker, stat, id, getfacl, getent, sshd, runuser и usermod - заглушки в PATH: метки контейнера и владельца путей задает тест."""
 import shutil
 import subprocess
 from pathlib import Path
@@ -8,17 +8,34 @@ import pytest
 
 _STUBS = {
     "sudo": 'exec "$@"\n',
-    # имя контейнера - последний аргумент: метка service у каждого своя
+    # имя контейнера - последний аргумент: метка service у каждого своя. GONE - имен больше нет, PS - кого
+    # docker ps найдет по меткам, NAMED - прежнее имя из меток. inspect без шаблона - только "есть ли такой"
     "docker": """echo "$*" >> "$LOG"
 for n; do :; done
+case "$1 $*" in
+  *" --format "*_*) echo "0a1b $NAMED"; exit 0 ;;
+  "ps "*) printf '%s\\n' $PS; exit 0 ;;
+  "inspect "*" --type container $n") case " $GONE " in *" $n "*) exit 1 ;; esac; exit 0 ;;
+  "image "*kervax-old) [ -n "$OLD" ] || exit 1; case "$*" in *LastTag*) echo "$OLD_TS" ;; *) echo "$OLD" ;; esac; exit 0 ;;
+  "image "*) echo "$NEW"; exit 0 ;;
+esac
 case "$*" in
+  *environment_file*) echo "$L_ENV" ;;
   *compose.project.working_dir*) echo "$L_DIR" ;;
   *compose.project.config_files*) echo "$L_FILES" ;;
   *compose.project*) echo "$L_PROJECT" ;;
   *compose.service*) case $n in *-2) echo "${L_SERVICE2-$L_SERVICE}" ;; *) echo "$L_SERVICE" ;; esac ;;
   *Config.Image*) echo "$IMG" ;;
+  *State.Running*) echo "$RUNNING" ;;
   *Privileged*) echo "$PRIV" ;;
-  *Mounts*) printf '%s\\n' $MOUNTS ;;
+  *Mounts*) printf '%s\\n' "$MOUNTS" ;;
+  *{{.Image}}*) echo "$RUNS" ;;
+  *" --version "*) ;;
+  "run "*" -czf "*) [ -z "$TAR_FAIL" ] || exit 1; echo data | gzip ;;
+  "run "*" -tzf "*) [ -z "$TAR_FAIL" ] || exit 1; gzip -t ;;
+  "run "*" -xzpf "*) [ -z "$UNTAR_FAIL" ] || exit 1; gzip -dc >> "$LOG" ;;
+  "compose "*" up "*) exit ${UP:-0} ;;
+  "compose "*" pull "*) exit ${PULL:-0} ;;
 esac
 """,
     # OWNED - "uid gid права владелец группа" для путей по шаблону OWN_PATH, остальное - root
@@ -28,6 +45,7 @@ case $n in $OWN_PATH) o=$OWNED ;; esac
 case "$2" in %u) echo "${o%% *}" ;; "%u %A") set -- $o; echo "$1 $3" ;; *) echo "$o" ;; esac
 """,
     "id": 'for n; do :; done\ncase "$1 $n" in "-u kervax") echo 999 ;; -u*) echo "$ACC_UID" ;; *) echo "999 990" ;; esac\n',
+    "getfacl": '[ -z "$ACL" ] || echo user:kervax:rwx\n',
     "getent": 'echo "$2:x:$ACC_UID:$ACC_UID::$L_DIR:/bin/sh"\n',
     "sshd": 'echo "port 22"; [ -z "$KEYS" ] || echo "authorizedkeysfile $KEYS"\n',
     # runuser -u ИМЯ -- команда: от чьего имени выполнено, видно в log
@@ -37,31 +55,39 @@ case "$2" in %u) echo "${o%% *}" ;; "%u %A") set -- $o; echo "$1 $3" ;; *) echo 
 
 
 def body(cmd: str) -> list[str]:
-    """Строки скрипта root после всех проверок (после cd в проект; без проекта - весь скрипт)."""
+    """Строки скрипта root после всех проверок (после cd в проект и функции dc; без проекта - весь скрипт)."""
     head, tail = "sudo sh -eu <<'KERVAX'\n{\n", "\n}\nKERVAX"
     assert cmd.startswith(head) and cmd.endswith(tail), cmd
-    return cmd[len(head):-len(tail)].split('cd -- "$rd"\n')[-1].split("\n")
+    out = cmd[len(head):-len(tail)].split('\ncd -- "$rd"\n')[-1].split("\n")
+    return out[1:] if out[0].startswith("dc() {") else out
+
+
+def dc(cmd: str) -> str:
+    """Что скрипт зовет как dc."""
+    return next(x for x in cmd.split("\n") if x.startswith("dc() {"))[7:-3]
 
 
 def need_sh() -> str:
     sh = shutil.which("sh")
-    if not sh or not all(shutil.which(x) for x in ("md5sum", "grep", "sed", "readlink")):
+    if not sh or not all(shutil.which(x) for x in ("md5sum", "grep", "sed", "readlink", "awk", "find", "cmp")):
         pytest.skip("нет sh или sed")
     return sh
 
 
-def run(root: Path, cmd: str, d: str = "/app/stack", **env: str) -> list[str]:
-    """Выполнить шаг; каталог проекта d в команде и метках - это root/stack. Возвращает строки вывода."""
+def run(root: Path, cmd: str, d: str = "/app/stack", real: tuple[str, ...] = (), **env: str) -> list[str]:
+    """Выполнить шаг; каталог проекта d в команде и метках - это root/stack. Возвращает строки вывода.
+    real - команды без заглушки."""
     sh = need_sh()
     stubs = root / "bin"
     if not stubs.is_dir():
         stubs.mkdir()
-        for name, text in _STUBS.items():
+        for name, text in ((n, t) for n, t in _STUBS.items() if n not in real):
             (stubs / name).write_bytes(("#!/bin/sh\n" + text).encode())
             (stubs / name).chmod(0o755)
     (root / "stack").mkdir(exist_ok=True)
     vals = {"L_DIR": d, "L_PROJECT": "stack", "L_FILES": f"{d}/docker-compose.yml", "L_SERVICE": "web", "IMG": "",
-            "PRIV": "", "MOUNTS": "", "OWN_PATH": "", "OWNED": "", "ACC_UID": "1000", "KEYS": "", **env}
+            "PRIV": "", "MOUNTS": "", "GONE": "", "PS": "", "NAMED": "", "RUNNING": "true", "L_ENV": "", "ACL": "", "OLD": "", "OLD_TS": "", "NEW": "", "RUNS": "",
+            "OWN_PATH": "", "OWNED": "", "ACC_UID": "1000", "KEYS": "", **env}
     text = "".join(f"export {k}='{v}'\n" for k, v in vals.items()) + cmd + "\n"
     head = 'cd "$1"; R=$(pwd); export PATH="$R/bin:$PATH" LOG="$R/log" HOME="$R"\n'
     # каталог проекта в тексте шага - настоящий: posix-путь знает только сам sh

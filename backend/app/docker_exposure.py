@@ -27,7 +27,7 @@ import time
 
 from app import tg_fmt
 from app.compose_cmd import (
-    COMPOSE_NAME, CONTAINER, IMAGE_REF, guard, label_files, root_script, sed_find, sed_repl, verdict,
+    COMPOSE_NAME, CONTAINER, IMAGE_REF, Cmd, guard, image_is, label_files, sed_find, sed_repl,
 )
 from app.disk_fix import bad_chars, safe_path
 
@@ -134,21 +134,14 @@ def fixes(rep: dict) -> dict[str, dict]:
 
 
 def commands(fx: dict, container: str, files_label: str) -> dict[str, str]:
-    """Применить готовый файл, проверить, вернуть как было (root_script: сверка с метками контейнера
-    и владельцем). Файл проекта - по имени, если лежит в его каталоге, иначе полным путем; проект -
-    явно (-p), как его запустили. Копия для отката - cp --remove-destination: симлинк на ее месте
-    заменяется, а не ведет запись в свою мишень."""
-    d, f, proj, fixed = str(fx["dir"]), str(fx["file"]), str(fx["project"]), str(fx["fixed"])
-    name = os.path.basename(f) if os.path.dirname(f) == d.rstrip("/") else f
-    q = shlex.quote
-    up = f"docker compose -p {q(proj)} -f {q(name)} up -d"
-    bak = f + ".bak-kervax"
+    """Применить готовый файл, проверить, вернуть как было (Cmd.root: сверка с метками контейнера и
+    владельцем)."""
+    proj, q, bak = str(fx["project"]), shlex.quote, ".bak-kervax"
+    cm = Cmd({"dir": str(fx["dir"]), "project": proj, "label": files_label, "paths": [str(fx["file"])]}, [(container, str(fx.get("service") or ""))])
     return {
-        "apply": root_script(container, proj, d, files_label, [f], [fixed], [
-            f"cp -p --remove-destination {q(name)} {q(name + '.bak-kervax')}", f"cp {q(fixed)} {q(name)}", up]),
+        "apply": cm.root(cm.backup(bak) + ['cp "$x1" "$f1"', "dc up -d"], extra=(str(fx["fixed"]),)),
         "check": "\n".join([f"docker compose -p {q(proj)} ps", f"docker compose -p {q(proj)} logs --since 10m docker-api | grep -c blocked"]),
-        "rollback": root_script(container, proj, d, files_label, [f], [bak], [
-            f"cp {q(name + '.bak-kervax')} {q(name)}", up + " --remove-orphans"]),
+        "rollback": cm.root(cm.restore(bak) + ["dc up -d --remove-orphans"], bak),
     }
 
 
@@ -431,7 +424,7 @@ def _upgrade(p: dict, rep: dict, eds: dict[str, dict]) -> dict:
     "cmd"?, "arg"?}], тексты во фронте по id. Команды - под ноду: каталог, compose-файлы, проект,
     сервис и строка image из отчета helper'а; после них пункт уходит сам. Панель ничего не применяет:
     у агента к Docker только чтение и перезапуск. Все, что меняет файлы проекта или поднимает его, -
-    root_script: каталог и файлы сверяются с метками контейнера на ноде, а образ из отчета (ref и
+    Cmd.root: каталог и файлы сверяются с метками контейнера на ноде, а образ из отчета (ref и
     image контейнера) и новый тег - только по IMAGE_REF."""
     q = shlex.quote
     ed = eds.get(p["name"]) or {}
@@ -450,25 +443,26 @@ def _upgrade(p: dict, rep: dict, eds: dict[str, dict]) -> dict:
     proj, svc, d = str(ed.get("project") or ""), str(ed.get("service") or ""), str(ed.get("dir") or "")
     lf = label_files(ed.get("files"), d)
     label, full = (",".join(lf[0]), lf[1]) if lf else ("", [])
-    names = [_rel(f, d) for f in full]
-    dc = f"{ed.get('cli') or 'docker compose'} -p {q(proj)} " + " ".join(f"-f {q(n)}" for n in names)
-    pull_up = [f"{dc} pull {q(svc)}", f"{dc} up -d --no-deps {q(svc)}"]
+    pull_up = [f"dc pull {q(svc)}", f"dc up -d --no-deps {q(svc)}"]
     # компоуз-проект известен и имя контейнера годится: команды под root со сверкой меток
     known = bool(proj and svc and d and full and CONTAINER.fullmatch(name))
+    # имя контейнера не прошло - ни одной команды с ним: и в кавычках управляющий символ (Ctrl-C) при
+    # вставке в терминал оборвал бы строку, а остальное выполнил бы shell админа
+    named = bool(CONTAINER.fullmatch(name))
+    cm = Cmd({"dir": d, "project": proj, "label": label, "paths": full}, [(name, svc)], str(ed.get("cli") or "docker compose"))
+    root = cm.root
 
-    def root(body: list[str], extra: list[str] | None = None) -> str:
-        return root_script(name, proj, d, label, full, extra or [], body)
-
-    lbl = "label=com.docker.compose."
-    check = {"id": "check", "cmd": "\n".join(
-        ([f"docker ps -a --filter {q(lbl + 'project=' + proj)} --filter {q(lbl + 'service=' + svc)}"] if known else [])
-        + [f"docker logs --since 5m {q(name)} 2>&1 | tail -n 20"]
-        + ([f"{loop} | diff {saved} - && echo OK"] if loop else []))}
     # где тег меняют в файле (sed или руками): проверка заодно скажет, на новом ли образе прокси, а не
     # только Up - sed, не нашедший строку, молчит, и up -d поднимал прежний образ
-    on_new = {**check, "cmd": check["cmd"] + "\n" + verdict(
-        f"docker inspect -f '{{{{.Config.Image}}}}' {q(name)} | grep -qxF -- {q(tgt)}",
-        "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")} if tgt else check
+    def look(new: bool) -> dict:
+        cmds = [f"docker logs --since 5m {q(name)} 2>&1 | tail -n 20"] if named else []
+        if known:
+            cmds = [root([f"dc ps -a {q(svc)} || true", f"dc logs --since 5m {q(svc)} 2>&1 | tail -n 20"] + ([cm.check(
+                q(name), q(svc), image_is(tgt), "контейнер на новом образе",
+                "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")] if new and tgt else []))]
+        return {"id": "check", "cmd": "\n".join(cmds + ([f"{loop} | diff {saved} - && echo OK"] if loop else []))}
+
+    check, on_new = look(False), look(True)
     if not ed.get("ok"):
         # helper не прислал, где образ (не стоит, старый, не разобрал файл): что знаем - руками
         out["why"] = str(ed.get("why") or "nohelper")
@@ -479,7 +473,7 @@ def _upgrade(p: dict, rep: dict, eds: dict[str, dict]) -> dict:
         else:
             labels = " ".join("{{index .Config.Labels \"com.docker.compose.%s\"}}" % k
                               for k in ("project.working_dir", "project.config_files", "project", "service"))
-            steps += [{"id": "find", "cmd": f"docker inspect -f {q(labels)} {q(name)}"},
+            steps += [{"id": "find", "cmd": f"docker inspect -f {q(labels)} {q(name)}" if named else None},
                       {"id": "manual", "arg": tgt}]
         out["steps"] = [{k: v for k, v in s.items() if v not in (None, "")} for s in steps]
         return out
@@ -490,27 +484,27 @@ def _upgrade(p: dict, rep: dict, eds: dict[str, dict]) -> dict:
         steps += [{"id": "custom", "arg": at}]
     elif ed.get("build"):
         # образ собирается здесь же: тег не поменять, только FROM в Dockerfile и пересборка
-        steps += [{"id": "build", "arg": tgt, "cmd": root([f"{dc} build --pull {q(svc)}", pull_up[1]])}, check]
+        steps += [{"id": "build", "arg": tgt, "cmd": root([f"dc build --pull {q(svc)}", pull_up[1]])}, check]
     elif not tgt:
         steps += [{"id": "custom", "arg": at}]
     elif tgt.lower() == ref.lower():
         # тег тот же (traefik:v2.11 скачан год назад): прежний образ - под тегом kervax-old для отката
         old = tgt.rsplit(":", 1)[0] + ":kervax-old"
-        steps += [{"id": "apply_same", "cmd": root([f"docker tag {q(tgt)} {q(old)}"] + pull_up)}, check,
+        steps += [{"id": "apply_same", "cmd": root([f"keep {q(tgt)} {q(old)}"] + pull_up)}, check,
                   {"id": "rollback_same", "cmd": root([f"docker tag {q(old)} {q(tgt)}", pull_up[1]])}]
     else:
         # sed меняет значение только в той строке, где helper нашел image: прочие сервисы с тем же
         # образом и закомментированные строки не трогает; точки и прочее в старом теге - буквально.
-        # Копия для отката - cp --remove-destination: симлинк на ее месте не ведет запись в мишень
-        bak = fr + ".bak-kervax-image"
+        bak, i = ".bak-kervax-image", full.index(f)
+        fv = cm.files[i]
         sed = "%ss|%s|%s|" % (int(ed["line"]), sed_find(ref), sed_repl(tgt))
-        line = f"sed -n {q(str(int(ed['line'])) + 'p')} {q(fr)}"
+        line = f"sed -n {q(str(int(ed['line'])) + 'p')} {fv}"
         # не заменилось - стоп до pull и up: иначе они поднимут прежний образ
-        apply = [f"cp -p --remove-destination {q(fr)} {q(bak)}", f"sed -i {q(sed)} {q(fr)}", line,
+        apply = [f"copy {fv} {fv}{bak}", f"sed -i {q(sed)} {fv}", line,
                  guard(f"{line} | grep -qF -- {q(tgt)}", "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"),
                  'echo "образ заменен"'] + pull_up
         steps += [{"id": "apply", "arg": at, "cmd": root(apply)}, on_new,
-                  {"id": "rollback", "cmd": root([f"cp {q(bak)} {q(fr)}", pull_up[1]], [f + ".bak-kervax-image"])}]
+                  {"id": "rollback", "cmd": root([f"restore {fv} {fv}{bak}", pull_up[1]], bak, only=fv)}]
     return out
 
 

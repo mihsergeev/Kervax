@@ -799,7 +799,7 @@ def _psql(c: str, role: str, db: str, *sql: str, pod: tuple[str, str] | None = N
 
 def _compose(c: str, cf: dict) -> Cmd | dict | None:
     """Команды compose-проекта контейнера c по его меткам в отчете: скрипт root сверит их на ноде
-    (compose_cmd.root_script). None - не из compose, {"bad": True} - метки не прошли проверку"""
+    (compose_cmd.Cmd.root). None - не из compose, {"bad": True} - метки не прошли проверку"""
     w = where({"compose": {"dir": cf.get("cdir"), "files": cf.get("cfiles"), "project": cf.get("cproj"),
                            "service": cf.get("csvc")}})
     return (w or None) if not w or w.get("bad") else Cmd(w, [(c, w["service"])])
@@ -891,7 +891,7 @@ def pgss_fix(x: dict, rep: dict) -> list[dict]:
         undo = cm.root([*cm.restore(bak), up], bak)
     else:
         edit = {"id": "pgss_compose_grep", "arg": ",".join(new),
-                "cmd": f"cd {q(cm.w['dir'])}\ngrep -n -- {_SPL} {' '.join(cm.files)}"}
+                "cmd": cm.root([f"grep -n -- {_SPL} {' '.join(cm.files)} || true"])}
         undo = cm.root([up])
     return [create, edit, {"id": "pgss_compose_up", "cmd": cm.root([up])}, check,
             {"id": "pgss_undo_compose", "undo": True, "cmd": f"{drop}\n{undo}"}]

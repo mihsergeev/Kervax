@@ -18,8 +18,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _phrases() -> set[str]:
-    """Все фразы verdict(...) в коде бэкенда; у f"{n}: ..." - часть после имени контейнера."""
-    out = set()
+    """Все фразы verdict(...) в коде бэкенда, у f"{n}: ..." - часть после имени контейнера, и echo внутри
+    общих функций скрипта."""
+    out = {compose_cmd.GONE, *re.findall(r'echo "([^"$]*)"', "\n".join(compose_cmd._FUNCS.values()))}
     for f in (ROOT / "backend" / "app").rglob("*.py"):
         tree = ast.parse(f.read_text(encoding="utf-8"))
         # фраза в переменной (hand = "НЕ ИЗМЕНЕНО: ..." для Cmd.changed)
@@ -29,9 +30,9 @@ def _phrases() -> set[str]:
         for node in ast.walk(tree):
             fn = getattr(node, "func", None)
             name = getattr(fn, "id", getattr(fn, "attr", ""))
-            if not isinstance(node, ast.Call) or name not in ("verdict", "changed", "guard"):
+            if not isinstance(node, ast.Call) or name not in ("verdict", "check", "changed", "guard"):
                 continue
-            for a in node.args[1:3] if name == "verdict" else node.args[1:2]:
+            for a in node.args[1:3] if name == "verdict" else node.args[3:5] if name == "check" else node.args[1:2]:
                 if isinstance(a, ast.Name) and a.id in names:
                     out.add(names[a.id])
                 elif isinstance(a, ast.Constant) and isinstance(a.value, str):
@@ -95,9 +96,11 @@ def test_host_access_edit_and_restart_check(tmp_path):
     # второй раз менять нечего: громко, а не молча
     assert run(tmp_path, priv)[-1] == "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"
     up = _cmd(b, "up")
+    # контейнера нет - пустой docker inspect не сойдет за "снято"
+    assert run(tmp_path, up.replace("at web-a web ||", "at x-1 web ||"), GONE="web-a")[-2:] == [compose_cmd.GONE] * 2
     assert run(tmp_path, up, PRIV="false", MOUNTS="/srv/web")[-2:] == [
         "web-a: privileged снят", "web-a: docker-сокета у контейнера нет"]
-    assert run(tmp_path, up, PRIV="true", MOUNTS="/var/run/docker.sock /srv/web")[-2:] == [
+    assert run(tmp_path, up, PRIV="true", MOUNTS="/var/run/docker.sock\n/srv/web")[-2:] == [
         "web-a: НЕ СНЯТ: контейнер все еще privileged", "web-a: НЕ УБРАН: docker-сокет все еще у контейнера"]
 
 

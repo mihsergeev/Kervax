@@ -7555,20 +7555,50 @@ const EN: Record<string, string> = {
     'NOT REMOVED: the container still has the docker socket',
   'СТОП: метки контейнера не совпали с тем, что показывает панель, ничего не изменено':
     'STOP: the container labels do not match what the panel shows, nothing changed',
+  'СТОП: контейнера с таким именем нет, а по меткам compose подходит не ровно один, ничего не изменено':
+    'STOP: there is no container with this name, and not exactly one matches by compose labels, nothing changed',
+  'СТОП: папки проекта, compose-файла или env-файла на месте нет, ничего не изменено':
+    'STOP: the project directory, the compose file or the env file is not there, nothing changed',
+  'СТОП: ничего не изменено, этот путь может менять не только root и владелец проекта (его права, владелец и группа ниже), поправьте файлы руками':
+    'STOP: nothing changed, someone other than root and the project owner can change this path (its mode, owner and group are below), edit the files by hand',
+  'СТОП: у проекта несколько compose-файлов, ничего не изменено: обновите агента, с новым команды будут под них':
+    'STOP: the project has several compose files, nothing changed: update the agent, then the commands will cover them',
+  'СТОП: проект запущен с несколькими env-файлами, ничего не изменено, поправьте руками':
+    'STOP: the project was started with several env files, nothing changed, edit by hand',
+  'СТОП: копии для отката или готового файла на месте нет, ничего не изменено':
+    'STOP: the copy to roll back to or the prepared file is not there, nothing changed',
+  'СТОП: в проекте не один контейнер, ничего не изменено: уберите только свой сервис, docker compose rm -s':
+    'STOP: the project has more than one container, nothing changed: remove only your service, docker compose rm -s',
+  'СТОП: архив данных не читается или в образе нет tar, ничего не изменено, данные верните руками':
+    'STOP: the data archive is unreadable or the image has no tar, nothing changed, restore the data by hand',
+  'НЕ ВОССТАНОВЛЕНО: архив распаковался не целиком, контейнер остановлен, ошибка выше':
+    'NOT RESTORED: the archive was not fully unpacked, the container is stopped, the error is above',
+  'НЕ ЗАПУЩЕН: контейнера нет или он не стартовал, смотрите вывод выше':
+    'NOT RUNNING: the container is missing or did not start, see the output above',
+  'копия уже есть, оставлена прежняя: файл с тех пор менялся':
+    'a copy already exists and is kept: the file has changed since',
+  'старая копия оставлена с датой в имени':
+    'the old copy is kept with a date in its name',
+  'прежний образ уже сохранен, оставлен как есть':
+    'the previous image is already saved, left as is',
+  'архив уже есть, оставлен прежний: ему меньше суток':
+    'an archive already exists and is kept: it is less than a day old',
+  'НЕ СОХРАНЕНО: у контейнера нет папок и томов с данными':
+    'NOT SAVED: the container has no directories or volumes with data',
+  'архив данных готов':
+    'the data archive is ready',
+  'НЕ СОХРАНЕНО: tar в контейнере не сработал, прежний архив на месте, данные скопируйте руками':
+    'NOT SAVED: tar in the container did not work, the previous archive is untouched, copy the data by hand',
   'СТОП: файл ключей не переименован, каталог открыт не только root или не пускает учетку, поправьте руками':
     'STOP: the key file was not renamed, its directory is open to someone other than root or refuses the account, fix it by hand',
   'НЕ НАЙДЕНО: файлов ключей этой учетки нет':
     'NOT FOUND: this account has no key files',
-  'СТОП: этот tar пишет по симлинкам, ничего не изменено, распакуйте архив руками':
-    'STOP: this tar writes through symlinks, nothing changed, unpack the archive by hand',
   'Имена части контейнеров или сервисов в отчете агента не прошли проверку панели, в командах их нет: сверить на ноде, что еще не поднимется после перезагрузки.':
     'Some container or service names in the agent report did not pass the panel check and are left out of the commands: check on the node what else will not come back after a reboot.',
   'Значения экземпляра в отчете агента не прошли проверку панели, готовых команд для правки нет. Контейнер, папку и файлы compose сверить на ноде, shared_preload_libraries дописать руками.':
     'The values of this instance in the agent report did not pass the panel check, so there are no ready commands for the change. Check the container, the compose directory and files on the node and add to shared_preload_libraries by hand.',
   'Имя пода, контейнера или namespace не похоже на имя Kubernetes, команды не показаны.':
     'The pod, container or namespace name does not look like a Kubernetes name, commands are not shown.',
-  'СТОП: путь проекта доступен на запись не только владельцу проекта и root, ничего не изменено, поправьте руками':
-    'STOP: the project path is writable by someone other than the project owner and root, nothing changed, fix it by hand',
   'pg_stat_statements добавлен':
     'pg_stat_statements added',
   'НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками':

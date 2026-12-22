@@ -6,6 +6,7 @@ import pytest
 
 from app import docker_exposure as de
 from app import setup_scripts
+from tests.root_sh import body, dc
 
 DAY = 86400
 NOW = time.time()
@@ -72,35 +73,29 @@ def test_ready_commands_for_this_node():
     saved = '"$HOME/kervax-codes-caddy-proxy-caddy-1.txt"'
     assert st["codes"]["cmd"] == loop + " | tee " + saved
     assert st["apply"]["arg"] == "docker-compose.yml:5"
-    # под root, но сначала сверка с метками самого контейнера и владельцем файлов (root_script)
+    # под root, но сначала сверка с метками самого контейнера и владельцем файлов (Cmd.root)
     head = st["apply"]["cmd"].split('\ncd -- "$rd"\n')[0]
-    assert head.startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nc=caddy-proxy-caddy-1\n" in head
-    assert ('case "$(l project.config_files)" in /app/caddy-proxy/docker-compose.yml|"$rd"/docker-compose.yml) ;; *) false ;; esac'
+    assert head.startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nat caddy-proxy-caddy-1 caddy || { echo" in head
+    assert ('case "$(l project.config_files)" in /app/caddy-proxy/docker-compose.yml|"$f1") ;; *) false ;; esac'
             ' || { echo "СТОП: ') in head
-    assert "own /app/caddy-proxy d && own /app/caddy-proxy/docker-compose.yml f || { echo" in head
-    assert st["apply"]["cmd"].endswith(
-        'cd -- "$rd"\n'
-        "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax-image\n"
-        "sed -i '5s|lucaslorentz/caddy-docker-proxy:alpine|lucaslorentz/caddy-docker-proxy:2.13.1-alpine|' docker-compose.yml\n"
+    assert '\nown "$rd" && own "$f1" && ' in head
+    assert body(st["apply"]["cmd"]) == [
+        'copy "$f1" "$f1".bak-kervax-image',
+        "sed -i '5s|lucaslorentz/caddy-docker-proxy:alpine|lucaslorentz/caddy-docker-proxy:2.13.1-alpine|' \"$f1\"",
         # строка после правки и вывод, вышло ли: sed, не нашедший тег в этой строке, молчит
-        "sed -n 5p docker-compose.yml\n"
+        'sed -n 5p "$f1"',
         # не заменилось - стоп до pull и up (sh -e), иначе они поднимут прежний образ
-        "sed -n 5p docker-compose.yml | grep -qF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine"
-        ' || { echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"; exit 1; }\n'
-        'echo "образ заменен"\n'
-        "docker compose -p caddy-proxy -f docker-compose.yml pull caddy\n"
-        "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy\n}\nKERVAX")
-    assert st["check"]["cmd"].split("\n")[-2] == loop + " | diff " + saved + " - && echo OK"
-    # и последней строкой - на новом ли образе прокси, а не только Up
-    assert st["check"]["cmd"].split("\n")[-1] == (
-        "docker inspect -f '{{.Config.Image}}' caddy-proxy-caddy-1 | grep -qxF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine"
-        ' && echo "контейнер на новом образе" || echo "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше"')
-    assert ("docker ps -a --filter label=com.docker.compose.project=caddy-proxy"
-            " --filter label=com.docker.compose.service=caddy") in st["check"]["cmd"]
-    assert "own /app/caddy-proxy/docker-compose.yml.bak-kervax-image f" in st["rollback"]["cmd"]
-    assert st["rollback"]["cmd"].endswith(
-        'cd -- "$rd"\ncp docker-compose.yml.bak-kervax-image docker-compose.yml\n'
-        "docker compose -p caddy-proxy -f docker-compose.yml up -d --no-deps caddy\n}\nKERVAX")
+        'sed -n 5p "$f1" | grep -qF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine'
+        ' || { echo "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"; exit 1; }',
+        'echo "образ заменен"', "dc pull caddy", "dc up -d --no-deps caddy"]
+    assert st["check"]["cmd"].split("\n")[-1] == loop + " | diff " + saved + " - && echo OK"
+    # и на новом ли образе прокси, а не только Up
+    chk = body(st["check"]["cmd"].rsplit("\n", 1)[0])
+    assert chk[:2] == ["dc ps -a caddy || true", "dc logs --since 5m caddy 2>&1 | tail -n 20"]
+    assert chk[2].startswith("if at caddy-proxy-caddy-1 caddy && docker inspect -f \"{{.State.Running}}\" \"$c\" | grep -qx true; then docker inspect -f '{{.Config.Image}}' \"$c\""
+                             " | grep -qxF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine && echo \"контейнер на новом образе\"")
+    assert '&& own "$f1".bak-kervax-image && ' in st["rollback"]["cmd"]
+    assert body(st["rollback"]["cmd"]) == ['restore "$f1" "$f1".bak-kervax-image', "dc up -d --no-deps caddy"]
 
 
 def test_sed_takes_the_old_tag_literally_and_ports_from_the_container():
@@ -110,8 +105,9 @@ def test_sed_takes_the_old_tag_literally_and_ports_from_the_container():
     rep = _rep(ed, image="traefik:v2.5.5", ports=[{"ip": "203.0.113.5", "pub": 8443, "priv": 443, "proto": "tcp"}])
     rep["web_services"] = [{"kind": "Traefik", "sites": ["app.example.com"]}]
     x, st = _fix(rep)
-    assert "sed -i '5s|traefik:v2\\.5\\.5|traefik:v2.11|' compose.prod.yml" in st["apply"]["cmd"]
-    assert "docker compose -p edge -f compose.yml -f compose.prod.yml pull traefik" in st["apply"]["cmd"]
+    assert "sed -i '5s|traefik:v2\\.5\\.5|traefik:v2.11|' \"$f2\"" in st["apply"]["cmd"]
+    assert "\ncopy \"$f2\" \"$f2\".bak-kervax-image\n" in st["apply"]["cmd"] and "copy \"$f1\"" not in st["apply"]["cmd"]
+    assert ' -f "$f1" -f "$f2" ' in dc(st["apply"]["cmd"]) and "\ndc pull traefik\n" in st["apply"]["cmd"]
     assert "--resolve $d:8443:203.0.113.5 https://$d:8443/" in st["codes"]["cmd"]
 
 
@@ -120,11 +116,11 @@ def test_same_tag_build_custom_and_old_compose():
     ed = {**EDGE, "ref": "caddy:2.11", "image": "caddy:2.11"}
     x, st = _fix(_rep(ed, image="caddy:2.11"))
     assert list(st) == ["codes", "apply_same", "check", "rollback_same"]
-    assert "docker tag caddy:2.11 caddy:kervax-old" in st["apply_same"]["cmd"]
+    assert "\nkeep caddy:2.11 caddy:kervax-old\n" in st["apply_same"]["cmd"]
     assert "docker tag caddy:kervax-old caddy:2.11" in st["rollback_same"]["cmd"]
     # образ собирается из Dockerfile: только пересборка
     x, st = _fix(_rep({**EDGE, "build": True}))
-    assert "docker compose -p caddy-proxy -f docker-compose.yml build --pull caddy" in st["build"]["cmd"]
+    assert "\ndc build --pull caddy\n" in st["build"]["cmd"]
     # своя сборка: ни sed, ни команд
     ed = {**EDGE, "ref": "ghcr.io/acme/caddy:latest", "image": "ghcr.io/acme/caddy:latest"}
     x, st = _fix(_rep(ed, image="ghcr.io/acme/caddy:latest"))
@@ -132,7 +128,7 @@ def test_same_tag_build_custom_and_old_compose():
     assert "apply" not in st and "rollback" not in st
     # на ноде только docker-compose v1
     x, st = _fix(_rep(EDGE, compose="", compose1="1.29.2"))
-    assert "docker-compose -p caddy-proxy -f docker-compose.yml pull caddy" in st["apply"]["cmd"]
+    assert dc(st["apply"]["cmd"]).startswith('docker-compose -p "$proj" ')
 
 
 def test_without_ready_data():

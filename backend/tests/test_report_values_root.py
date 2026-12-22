@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import access_audit, collector, db_health, open_ports, ssh_audit
+from app import access_audit, collector, compose_cmd, db_health, open_ports, ssh_audit
 from app.models import Server
 from tests.root_sh import run
 
@@ -161,7 +161,7 @@ def test_pg_shared_directory_is_checked_on_the_node(tmp_path):
     cmd = {s["id"]: s["cmd"] for s in _pg(cproj="stack", cdir="/app/stack", cfiles="/app/stack/compose.yml")}
     lab = {"L_SERVICE": "db", "L_FILES": "/app/stack/compose.yml"}
     assert "СТОП: метки" in run(tmp_path, cmd["pgss_compose"], **lab | {"L_DIR": "/app/other"})[-1]
-    assert any("СТОП: путь" in x for x in run(tmp_path, cmd["pgss_compose"], OWN_PATH="*/stack", OWNED="999 999 drwxr-xr-x kervax kervax", **lab))
+    assert compose_cmd.STOP_OWNER in run(tmp_path, cmd["pgss_compose"], OWN_PATH="*/stack", OWNED="999 999 drwxr-xr-x kervax kervax", **lab)
     assert b"pg_stat" not in y.read_bytes()
     assert run(tmp_path, cmd["pgss_compose"], **lab)[-1] == "pg_stat_statements добавлен"
     assert b"=timescaledb,pg_stat_statements\n" in y.read_bytes()

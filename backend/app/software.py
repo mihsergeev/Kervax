@@ -410,6 +410,8 @@ _HINT = {"grafana": "hint_grafana", "traefik": "hint_traefik", "redis": "hint_re
          "alpine-linux": "hint_os", "debian": "hint_os", "ubuntu": "hint_os", "centos": "hint_os"}
 _TAG_VER = re.compile(r"^(v?)(\d+(?:\.\d+)*)(.*)$")
 _BAK = "/var/backups/kervax-upgrade"
+# копия compose рядом с ним: свое имя, просто .bak бывает личной копией админа
+_COPY = ".bak-kervax-upd"
 _MKDIR = f"sudo mkdir -p -m 700 {_BAK}"
 _SYS_PATH = re.compile(r"^/(proc|sys|dev|run|var/run)(/|$)")
 # версия пакета из отчета: идет в apt install nginx=<версия>
@@ -504,17 +506,6 @@ def _has_data(c: dict) -> bool:
         b not in ro and not _SYS_PATH.match(b) for b in c.get("binds") or [])
 
 
-def _copy_data(name: str, tgz: str, stop: str = "") -> str:
-    """Копия томов контейнера на запись в архив; какие они, говорит docker inspect на ноде, а не отчет.
-    Не вышла - tar скажет, а контейнер запустится в любом случае."""
-    n = shlex.quote(name)
-    return as_root([
-        "m=$(docker inspect --type container -f '{{range .Mounts}}{{if .RW}}{{println .Source}}{{end}}{{end}}' " + n
-        + f" | grep '^/' | grep -vE '{_SYS_PATH.pattern}' || true)",
-        f"mkdir -p -m 700 {_BAK}", f"docker stop {stop}{n}",
-        f"printf '%s\\n' \"$m\" | tar -czpf {tgz} -T - || true", f"docker start {n}", f"ls -lh {_BAK}"])
-
-
 def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dict]:
     """Шаги для контейнера: что сделать, одной фразой во фронте, и одна-две простые команды с готовыми
     путями. Порядок: заметка про смену версии, копия, замена, перезапуск с проверкой; откат (undo) и
@@ -534,7 +525,8 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
         return {"db": path, "ci": [{"id": "c_ci"}], "dangling": [{"id": "c_dangling"}]}.get(mode, []) + [
             {"id": "unsafe"} | ({"cmd": compose_cmd.find_cmd([name])} if named else {})]
     data = _has_data(c)
-    tgz = q(f"{_BAK}/{name}.tgz")
+    # .data.tgz: в архивах прежних версий панели (.tgz) пути хоста, а не контейнера
+    tgz = f"{_BAK}/{name}.data.tgz"
     if mode == "db":
         steps = []
         if p == "postgresql":
@@ -543,14 +535,14 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
                 _MKDIR, f"sudo docker exec {cn} sh -c 'pg_dumpall -U \"${{POSTGRES_USER:-postgres}}\"' | gzip"
                         f" | sudo tee {dump} >/dev/null", f"sudo ls -lh {_BAK}"])})
         if data:
-            steps.append({"id": "db_copy", "cmd": _copy_data(name, tgz, "-t 120 ")})
+            steps.append({"id": "db_copy", "cmd": compose_cmd.save_data(name, cm, tgz)})
         return steps + path
 
     w = None if cm == {} else compose_cmd.Cmd(cm, [(name, cm["service"])]) if cm else compose_cmd.FoundCmd(name)
     if w is None:
         down = {"id": "run_down", "alt": True, "cmd": f"sudo docker stop {cn}\nsudo docker rm {cn}"}
     elif cm and cm["alone"]:
-        down = {"id": "c_down", "alt": True, "cmd": w.root([f"{w.dc} down"])}
+        down = {"id": "c_down", "alt": True, "cmd": w.root([w.alone(), "dc down"])}
     else:
         down = {"id": "c_rm", "alt": True, "cmd": w.root([f"{w.dc} rm -s -f {w.svc}"])}
     # старый агент: скрипты найдут папку сами, но человеку показать, что они нашли
@@ -576,35 +568,34 @@ def _container_steps(p: str, mode: str, c: dict, a: dict, rep: dict) -> list[dic
     # все равно нужна, скажет, что контейнер прежний
     up_check = [f"{w.dc} up -d {w.svc} || true", f"{w.dc} ps {w.svc} || true", f"{w.dc} logs --tail 20 {w.svc} || true"]
     up = [f"{w.dc} up -d {w.svc}"]
-    copy, restore, arc = [], [], ()
+    copy, test, restore, arc = [], [], [], ()
     if p in _DATAFUL and data:
-        copy = [{"id": "c_data", "cmd": _copy_data(name, tgz)}]
-        restore, arc = [f"{w.dc} stop {w.svc}", f"tar -xzpf {tgz} -C / || true"], (f"{_BAK}/{name}.tgz",)
-    tar = [compose_cmd.tar_guard()] if restore else []
+        copy = [{"id": "c_data", "cmd": compose_cmd.save_data(name, cm, tgz)}]
+        (test, restore), arc = compose_cmd.load_data(), (tgz,)
     files = " ".join(w.files)
     if mode == "image":
         new = a["new"]
         sed = q(f"s|{_IMG_PRE}{ere(image)}{_IMG_POST}|\\1{sed_repl(new)}\\2|")
         has_new = f"grep -qE {q(_IMG_PRE + ere(new) + '([^[:alnum:]._@-]|$)')} {files}"
         return notes + find + copy + [
-            {"id": "c_bak", "cmd": w.root(w.backup(".bak"))},
-            {"id": "img_set", "cmd": w.root([
+            {"id": "c_bak", "cmd": w.root(w.backup(_COPY))},
+            {"id": "img_set", "cmd": w.root(w.backup(_COPY) + [
                 f"sed -i -E {sed} {files}", f"grep -n 'image:' {files} || true",
                 verdict(has_new, "образ заменен", "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками")])},
-            {"id": "c_up", "cmd": w.root(up_check + [verdict(
-                image_is(name, new), "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")])},
+            {"id": "c_up", "cmd": w.root(up_check + [w.check(
+                cn, w.svc, image_is(new), "контейнер на новом образе", "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше")])},
             {"id": "c_undo_data" if restore else "c_undo", "undo": True,
-             "cmd": w.root(tar + w.restore(".bak") + restore + up, ".bak", arc)},
+             "cmd": w.root(test + w.restore(_COPY) + restore + up, _COPY, arc)},
             down]
     if mode == "pull":
         old = q(_retag(image, "kervax-old"))
         return notes + find + copy + [
-            {"id": "pull_keep", "cmd": f"sudo docker tag {q(image)} {old}"},
-            {"id": "pull_up", "cmd": w.root([f"{w.dc} pull {w.svc} || true"] + up_check + [verdict(
-                f"[ \"$(docker inspect -f '{{{{.Image}}}}' {cn})\" != \"$(docker image inspect -f '{{{{.Id}}}}' {old})\" ]",
+            {"id": "pull_keep", "cmd": as_root([f"keep {q(image)} {old}"])},
+            {"id": "pull_up", "cmd": w.root([f"{w.dc} pull {w.svc} || true"] + up_check + [w.check(
+                cn, w.svc, f"o=$(docker image inspect -f '{{{{.Id}}}}' {old}) && [ \"$(docker inspect -f '{{{{.Image}}}}' \"$c\")\" != \"$o\" ]",
                 "контейнер на свежем образе", "ОБРАЗ ТОТ ЖЕ: автор образа его еще не пересобрал")])},
             {"id": "pull_undo_data" if restore else "pull_undo", "undo": True,
-             "cmd": w.root(tar + [f"docker tag {old} {q(image)}"] + restore + up, "", arc)},
+             "cmd": w.root(test + [f"docker tag {old} {q(image)}"] + restore + up, "", arc)},
             down]
     return notes + find + copy + [
         {"id": "rb_from", "cmd": w.root(["grep -rn --include='Dockerfile*' '^FROM' . || true"])},

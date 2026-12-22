@@ -36,7 +36,7 @@ cgroup контейнера, containerd-shim - контейнеры внутри
 файлы и сервис - из меток compose (агент 2.41, compose_cmd); контейнеры одного проекта с одними
 ключами чинятся одним блоком шагов. Панель ничего не применяет: у агента к Docker только чтение.
 Шаги, которые меняют файлы и поднимают проект, - скрипт root со сверкой меток каждого контейнера и
-владельца путей (compose_cmd.root_script): отчет пишет агент без root, верить ему на слово нельзя.
+владельца путей (compose_cmd.Cmd.root): отчет пишет агент без root, верить ему на слово нельзя.
 """
 from __future__ import annotations
 
@@ -594,11 +594,13 @@ def sock_snippet(svcs: list[str]) -> str:
     ])
 
 
-def _compose_steps(fl: list[str], c0: dict, image: str, names: list[str], svcs: list[str], cm: compose_cmd.Cmd) -> list[dict]:
+def _compose_steps(fl: list[str], c0: dict, image: str, svcs: list[str], cm: compose_cmd.Cmd) -> list[dict]:
     """Копия compose, правка в блоке каждого сервиса, пересоздать, откат. Правка и перезапуск сами
     говорят, вышло ли: sed, не нашедший строку, молчит, а up -d тогда пересоздает прежнее."""
     q = shlex.quote
-    look = f"cd {q(cm.w['dir'])}\ngrep -nE -- %s {' '.join(cm.files)}"  # только посмотреть: без root
+    def look(pat: str) -> str:
+        return cm.root([f"grep -nE -- {q(pat)} {' '.join(cm.files)} || true"])
+
     hand = "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"
     steps: list[dict] = [{"id": "bak", "cmd": cm.root(cm.backup(BAK))}]
     if PRIV in fl:
@@ -609,30 +611,30 @@ def _compose_steps(fl: list[str], c0: dict, image: str, names: list[str], svcs: 
             sid, expr = "priv_set", r"s#^\( *\)privileged: *true#\1" + rep + "#"
         else:
             sid, expr = "priv_off", "s/privileged: *true/privileged: false/"
-        steps.append({"id": sid, "cmd": cm.root(cm.changed(
-            [cm.sed_in(s, "privileged:", expr) for s in svcs] + cm.diff(BAK), hand))})
+        steps.append({"id": sid, "cmd": cm.root(cm.backup(BAK) + cm.changed(
+            [cm.sed_in(s, expr) for s in svcs] + cm.diff(BAK), hand))})
     sock = _sock_bind(c0) if SOCK in fl else ""
     if SOCK in fl:
         pat = _re(sock.rsplit("/", 1)[-1] if sock.endswith(_SOCK_FILES) else sock + ":")
-        steps.append({"id": "sock_rm", "cmd": cm.root(cm.changed(
-            [cm.sed_in(s, pat, "{/%s/d}" % pat) for s in svcs] + cm.diff(BAK), hand))})
+        steps.append({"id": "sock_rm", "cmd": cm.root(cm.backup(BAK) + cm.changed(
+            [cm.sed_in(s, "{/%s/d}" % pat) for s in svcs] + cm.diff(BAK), hand))})
         steps.append({"id": "sock_add", "cmd": sock_snippet(svcs)})
     if CAPS in fl:
-        steps.append({"id": "caps_edit", "cmd": look % q("|".join(_cap_names(c0)))})
+        steps.append({"id": "caps_edit", "cmd": look("|".join(_cap_names(c0)))})
     if HOST in fl:
         pat = '- *"?(' + "|".join(re.escape(p) for p in _host_binds(c0)) + "):"
-        steps.append({"id": "host_edit", "cmd": look % q(pat)})
+        steps.append({"id": "host_edit", "cmd": look(pat)})
     ups = " ".join(q(s) for s in (["docker-api"] if SOCK in fl else []) + svcs)
     only = " ".join(q(s) for s in svcs)
     # не просто Up: у пересозданного контейнера ключа больше нет (по docker inspect)
     after = []
-    for n in names:
+    for n, s in cm.containers:
         if PRIV in fl:
-            after.append(compose_cmd.verdict(f"docker inspect -f '{{{{.HostConfig.Privileged}}}}' {q(n)} | grep -qx false",
-                                             f"{n}: privileged снят", f"{n}: НЕ СНЯТ: контейнер все еще privileged"))
+            after.append(cm.check(q(n), q(s), "docker inspect -f '{{.HostConfig.Privileged}}' \"$c\" | grep -qx false",
+                                  f"{n}: privileged снят", f"{n}: НЕ СНЯТ: контейнер все еще privileged"))
         if sock:
-            after.append(compose_cmd.verdict(
-                f"! docker inspect -f '{{{{range .Mounts}}}}{{{{println .Source}}}}{{{{end}}}}' {q(n)} | grep -qxF -- {q(sock)}",
+            after.append(cm.check(
+                q(n), q(s), f"! docker inspect -f '{{{{range .Mounts}}}}{{{{println .Source}}}}{{{{end}}}}' \"$c\" | grep -qxF -- {q(sock)}",
                 f"{n}: docker-сокета у контейнера нет", f"{n}: НЕ УБРАН: docker-сокет все еще у контейнера"))
     # up не вышел - дальше все равно ps и проверка: они скажут, что контейнер прежний
     steps.append({"id": "up", "cmd": cm.root([
@@ -684,7 +686,7 @@ def _block(items: list[dict], cs: dict[str, dict], w: dict | None, occupied_prox
         if SOCK in fl and occupied_proxy:
             steps.append({"id": "sock_existing"})
             return {"key": names[0], "names": names, "args": args, "steps": steps}
-        steps += _compose_steps(fl, c0, image, names, svcs, compose_cmd.Cmd(w, list(zip(names, svcs))))
+        steps += _compose_steps(fl, c0, image, svcs, compose_cmd.Cmd(w, list(zip(names, svcs))))
     if ci and st != "none":
         steps.append({"id": "alt_ci", "alt": True})
     elif SOCK in fl:

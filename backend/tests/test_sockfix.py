@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from app import docker_exposure, setup_scripts
+from tests.root_sh import body, dc
 
 SRC = (Path(__file__).resolve().parents[2] / "agent" / "sockfix-setup.sh").read_text(encoding="utf-8")
 
@@ -281,28 +282,24 @@ def test_card_gets_the_ready_fix_and_commands():
     fx = x["fix"]
     assert fx["ok"] and fx["diff"].startswith("--- a")
     # под root, но сначала сверка с метками контейнера и владельцем: пути из отчета - только показ
-    assert fx["apply"].startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nc=caddy-proxy-caddy-1\n" in fx["apply"]
+    assert fx["apply"].startswith("sudo sh -eu <<'KERVAX'\n{\n") and "\nat caddy-proxy-caddy-1 caddy || { echo" in fx["apply"]
     # каталог - как в метке или его настоящий путь: после нашего up в метке уже он, откат должен пройти
-    assert ('[ "$(l project)" = caddy-proxy ] && case "$(l project.working_dir)" in /srv/caddy|"$rd") ;; *) false ;; esac'
-            ' && case "$(l project.config_files)" in /srv/caddy/docker-compose.yml|"$rd"/docker-compose.yml) ;;'
+    assert ('[ "$(l project)" = "$proj" ] && [ "$(l service)" = caddy ] && case "$(l project.working_dir)" in /srv/caddy|"$rd") ;; *) false ;; esac'
+            ' && case "$(l project.config_files)" in /srv/caddy/docker-compose.yml|"$f1") ;;'
             ' *) false ;; esac || { echo "СТОП: ') in fx["apply"]
-    assert ("own /srv/caddy d && own /srv/caddy/docker-compose.yml f && own /var/lib/kervax/sockfix/caddy-proxy.yml f"
-            " || { echo") in fx["apply"]
+    assert "\nx1=$(readlink -f -- /var/lib/kervax/sockfix/caddy-proxy.yml || true)\n" in fx["apply"]
+    assert '\nown "$rd" && own "$f1" && own "$x1" && ' in fx["apply"]
     # каталог - настоящий путь после readlink -f, его же проверил own
     assert "\nrd=$(readlink -f -- /srv/caddy || true)\n" in fx["apply"]
-    assert fx["apply"].endswith('cd -- "$rd"\n'
-                                "cp -p --remove-destination docker-compose.yml docker-compose.yml.bak-kervax\n"
-                                "cp /var/lib/kervax/sockfix/caddy-proxy.yml docker-compose.yml\n"
-                                "docker compose -p caddy-proxy -f docker-compose.yml up -d\n}\nKERVAX")
-    assert "own /srv/caddy/docker-compose.yml.bak-kervax f" in fx["rollback"]
-    assert fx["rollback"].endswith("cp docker-compose.yml.bak-kervax docker-compose.yml\n"
-                                   "docker compose -p caddy-proxy -f docker-compose.yml up -d --remove-orphans\n}\nKERVAX")
+    assert body(fx["apply"]) == ['copy "$f1" "$f1".bak-kervax', 'cp "$x1" "$f1"', "dc up -d"]
+    assert dc(fx["apply"]).startswith('docker compose -p "$proj" --project-directory "$rd" -f "$f1" ')
+    assert '&& own "$f1".bak-kervax && ' in fx["rollback"]
+    assert body(fx["rollback"]) == ['restore "$f1" "$f1".bak-kervax', "dc up -d --remove-orphans"]
     assert "logs --since 10m docker-api | grep -c blocked" in fx["check"]
     # файл вне каталога проекта - полным путем, имена с пробелами в кавычках
     odd = {**READY, "dir": "/srv/my caddy", "file": "/opt/caddy/compose.yml", "files": ["/opt/caddy/compose.yml"]}
     cmd = docker_exposure.view(_rep([odd]))[0]["fix"]["apply"]
-    assert "cp -p --remove-destination /opt/caddy/compose.yml /opt/caddy/compose.yml.bak-kervax" in cmd
-    assert "\nrd=$(readlink -f -- '/srv/my caddy' || true)\n" in cmd and "own '/srv/my caddy' d && own /opt/caddy d && " in cmd
+    assert "\nrd=$(readlink -f -- '/srv/my caddy' || true)\nf1=$(readlink -f -- /opt/caddy/compose.yml || true)\n" in cmd
     # алерт и "Что сломано" видят только имена: exposed без fix
     assert "fix" not in docker_exposure.exposed(_rep([READY]))[0]
 
