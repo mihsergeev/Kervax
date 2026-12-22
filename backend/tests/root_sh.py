@@ -1,5 +1,5 @@
 """Шаги под root (compose_cmd.Cmd.root) в тестах: тело скрипта и прогон целиком в настоящем sh.
-sudo, docker, stat, id, getfacl, getent, sshd, runuser и usermod - заглушки в PATH: метки контейнера и владельца путей задает тест."""
+sudo, docker, stat, id, getfacl, getent, sshd, ssh-keygen, runuser и usermod - заглушки в PATH: метки контейнера и владельца путей задает тест."""
 import shutil
 import subprocess
 from pathlib import Path
@@ -52,7 +52,16 @@ case "$2" in %u) echo "${o%% *}" ;; "%u %A") set -- $o; echo "$1 $3" ;; *) echo 
     "id": 'for n; do :; done\ncase "$1 $n" in "-u kervax") echo 999 ;; -u*) echo "$ACC_UID" ;; *) echo "999 990" ;; esac\n',
     "getfacl": '[ -z "$ACL" ] || echo user:kervax:rwx\n',
     "getent": 'echo "$2:x:$ACC_UID:$ACC_UID::$L_DIR:/bin/sh"\n',
-    "sshd": 'echo "port 22"; [ -z "$KEYS" ] || echo "authorizedkeysfile $KEYS"\n',
+    # KEYS - общий AuthorizedKeysFile, KEYS_C - что sshd ответит для учетки (Match), NO_SSHD - молчит
+    "sshd": """[ -z "$NO_SSHD" ] || exit 255
+echo "port 22"
+case "$*" in *" -C "*) k=${KEYS_C:-$KEYS} ;; *) k=$KEYS ;; esac
+echo "authorizedkeysfile ${k:-.ssh/authorized_keys .ssh/authorized_keys2}"
+""",
+    # строка без ssh- не ключ; две склеенных читаются как одна
+    "ssh-keygen": """for n; do :; done
+grep -o '^ssh-[^ ]* [^ ]*' "$n" | while read -r _ k; do echo "256 SHA256:$k c (ED25519)"; done
+""",
     # runuser -u ИМЯ -- команда: от чьего имени выполнено, видно в log
     "runuser": 'echo "runuser $2: $4" >> "$LOG"; shift 3; exec "$@"\n',
     "usermod": 'echo "usermod $*" >> "$LOG"; exit ${USERMOD:-0}\n',
@@ -96,7 +105,7 @@ def run(root: Path, cmd: str, d: str = "/app/stack", real: tuple[str, ...] = (),
     (root / "stack").mkdir(exist_ok=True)
     vals = {"L_DIR": d, "L_PROJECT": "stack", "L_FILES": f"{d}/docker-compose.yml", "L_SERVICE": "web", "IMG": "",
             "PRIV": "", "MOUNTS": "", "MNT": "", "DESTS": "", "NOTAR": "", "GONE": "", "PS": "", "NAMED": "", "RUNNING": "true", "L_ENV": "", "ACL": "", "OLD": "", "OLD_TS": "", "NEW": "", "RUNS": "",
-            "OWN_PATH": "", "OWNED": "", "ACC_UID": "1000", "KEYS": "", **env}
+            "OWN_PATH": "", "OWNED": "", "ACC_UID": "1000", "KEYS": "", "KEYS_C": "", "NO_SSHD": "", **env}
     text = "".join(f"export {k}='{v}'\n" for k, v in vals.items()) + cmd + "\n"
     head = 'cd "$1"; R=$(pwd); export PATH="$R/bin:$PATH" LOG="$R/log" HOME="$R"\n'
     # каталог проекта в тексте шага - настоящий: posix-путь знает только сам sh

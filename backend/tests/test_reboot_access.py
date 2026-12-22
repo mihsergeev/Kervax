@@ -6,6 +6,7 @@ import pytest
 
 from app import access_audit, collector, os_support, reboot_survive, ssh_audit
 from app.models import Server
+from tests.root_sh import body
 
 NOW = datetime(2026, 10, 13, 12, 0, tzinfo=timezone.utc)
 TS = int(NOW.timestamp())
@@ -258,8 +259,8 @@ def test_disable_stale_root():
     assert [x["id"] for x in fix] == ["acc_root_off", "acc_undo"]
     # пути ключей скрипт находит на ноде: из отчета в команде только имя учетки
     assert all("\nu=root\n" in x["cmd"] and "/root/.ssh" not in x["cmd"] for x in fix)
-    assert "\npasswd -l root\nfor p in " in fix[0]["cmd"] and 'move "$f" "$f.disabled"' in fix[0]["cmd"]
-    assert "\npasswd -u root || true\nfor p in " in fix[1]["cmd"] and 'move "$f.disabled" "$f"' in fix[1]["cmd"]
+    assert body(fix[0]["cmd"])[0].startswith("passwd -l root || { ") and '  off "$f" || ' in fix[0]["cmd"]
+    assert body(fix[1]["cmd"])[0].startswith("passwd -u root && ") and 'move "$f.disabled" "$f"' in fix[1]["cmd"]
     assert not any("usermod" in (x.get("cmd") or "") for x in fix)
     # пускают только по ключу: пароль root (вход в консоль) не трогаем
     keys = _fix(_root_snap("prohibit-password", [rk]), "root")
@@ -287,12 +288,12 @@ def test_disable_stale_account():
         "ps -u olduser -o pid,lstart,args", "sudo crontab -l -u olduser", "ls /var/lib/systemd/linger/",
         "grep -rlxF 'User=olduser' /etc/systemd/system /lib/systemd/system"]
     # блокировка и ключи одной командой: ключи не трогаются, если usermod не прошел
-    assert "\nusermod -L -e 1 olduser\nfor p in " in st["acc_off"] and "/home/olduser" not in st["acc_off"]
-    assert "\nusermod -U -e '' olduser || true\nfor p in " in st["acc_undo"]
+    assert body(st["acc_off"])[0].startswith("usermod -L -e 1 olduser || { ") and "/home/olduser" not in st["acc_off"]
+    assert body(st["acc_undo"])[0].startswith("usermod -U -e '' olduser && ")
     assert st["acc_delete"] == "sudo userdel olduser"
     # пароль и так заблокирован: без -L, иначе возврат через -U не сработает
     st = {x["id"]: x["cmd"] for x in _fix(rep, "svc")}
-    assert "\nusermod -e 1 svc\n" in st["acc_off"] and "\nusermod -e '' svc || true\n" in st["acc_undo"]
+    assert "\nusermod -e 1 svc || " in st["acc_off"] and "\nusermod -e '' svc && " in st["acc_undo"]
     # без ключей (вход по паролю): только блокировка, шаг со своим текстом
     pw = _snap([_u("ops", last=TS - DAY), _u("olduser", pw="P", last=TS - 400 * DAY)], [_k("ops")], ssh_pass="yes")
     st = {x["id"]: x["cmd"] for x in _fix(pw, "olduser")}

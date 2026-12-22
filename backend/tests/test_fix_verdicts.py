@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app import compose_cmd
+from app import access_audit, compose_cmd, ssh_audit
 from tests.root_sh import run
 from tests.test_docker_risk import _c, _rep
 from tests.test_docker_risk_fix import _blocks, _cm, _cmd
@@ -21,6 +21,8 @@ def _phrases() -> set[str]:
     """Все фразы verdict(...) в коде бэкенда, у f"{n}: ..." - часть после имени контейнера, и echo внутри
     общих функций скрипта и отдельной строкой."""
     out = {compose_cmd.GONE, *re.findall(r'echo "([^"$]*)"', "\n".join(compose_cmd._FUNCS.values()))}
+    for mod in (access_audit, compose_cmd, ssh_audit):
+        out |= {v for k, v in vars(mod).items() if re.match(r"(STOP|KEYS|NO)_[A-Z]+\Z", k) and isinstance(v, str) and "\n" not in v}
     for f in (ROOT / "backend" / "app").rglob("*.py"):
         tree = ast.parse(f.read_text(encoding="utf-8"))
         # фраза в переменной (hand = "НЕ ИЗМЕНЕНО: ..." для Cmd.changed)

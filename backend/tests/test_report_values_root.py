@@ -3,7 +3,6 @@ PostgreSQL, имена Kubernetes. Отчет пишет агент без root,
 значение не должно дать ни своей команды, ни записи от root по чужому пути."""
 import json
 import re
-import shlex
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -47,7 +46,7 @@ async def test_ssh_port_does_not_break_the_outside_check(monkeypatch, bad):
 
 def test_key_is_added_by_the_account_itself():
     cmd = ssh_audit._add_key("deploy")
-    assert "chown" not in cmd and "tee" not in cmd and "| sudo runuser -u deploy -- sh -c " in cmd
+    assert "chown" not in cmd and "tee" not in cmd and "\nu=deploy\n" in cmd and '| runuser -u "$u" -- sh -c ' in cmd
     assert all(ssh_audit._add_key(x) is None for x in [*EVIL, "bob\n"])
 
 
@@ -84,7 +83,8 @@ def test_account_renames_its_own_keys_and_back(tmp_path):
     # свой AuthorizedKeysFile: %h, %u, %U и %%
     (d / "k-bob-1000%").write_bytes(b"k")
     out = run(tmp_path, st["acc_off"], KEYS="none .ssh/nope %h/.ssh/k-%u-%U%%", **own)
-    assert (d / "k-bob-1000%.disabled").exists() and (d / "authorized_keys").exists() and "k-bob-1000% -> " in out[-1]
+    assert (d / "k-bob-1000%.disabled").exists() and (d / "authorized_keys").exists() and any("k-bob-1000% -> " in x for x in out)
+    assert out[0] == "сделано: учетка заблокирована" and out[-1] == "готово: рабочих файлов ключей у учетки не осталось"
     # ключей нет - сказать; блокировка не прошла - ключи не трогать
     assert run(tmp_path, st["acc_off"], KEYS=".ssh/nope", **own)[-1] == access_audit.NO_KEYS
     run(tmp_path, st["acc_off"], USERMOD="3", **own)
@@ -97,7 +97,7 @@ def test_root_renames_only_where_nobody_else_can_write(tmp_path):
     # второй root с каталогом чужого пользователя: runuser был бы тем же root, поэтому стоп
     for owned in ("1000 1000 drwx------ bob bob", "0 0 drwxrwxr-x root root", "0 0 drwxrwxrwt root root"):
         out = run(tmp_path, toor, ACC_UID="0", OWN_PATH="*/stack*", OWNED=owned)
-        assert out[-1] == access_audit.STOP_KEYS and (d / "authorized_keys").exists(), owned
+        assert out[-2] == access_audit.STOP_KEYS and out[-1].endswith("/.ssh/authorized_keys") and (d / "authorized_keys").exists(), owned
     # все каталоги только root - переименовывает root
     (tmp_path / "log").write_bytes(b"")
     run(tmp_path, toor, ACC_UID="0")
@@ -114,7 +114,7 @@ def test_root_does_not_follow_a_symlinked_key_directory(tmp_path):
         (tmp_path / "stack" / ".ssh").symlink_to(victim, target_is_directory=True)
     except OSError:
         pytest.skip("симлинки недоступны")
-    assert run(tmp_path, _acc(["/any"], uid=0)["acc_root_keys"], ACC_UID="0")[-1] == access_audit.STOP_KEYS
+    assert run(tmp_path, _acc(["/any"], uid=0)["acc_root_keys"], ACC_UID="0")[-2] == access_audit.STOP_KEYS
     assert (victim / "authorized_keys").exists()
     # у обычной учетки - от ее имени: чужой каталог ее не пустит
     run(tmp_path, _acc(["/any"])["acc_off"])
@@ -199,10 +199,65 @@ def test_front_commands_use_name_lists():
     assert json.loads(out) == names[:4]
 
 
-def test_add_key_script_writes_into_the_given_home(tmp_path):
-    cmd = ssh_audit._add_key("deploy").replace("~deploy", "/app/stack")
-    (tmp_path / "stack").mkdir()
-    run(tmp_path, cmd)
-    run(tmp_path, cmd)
-    assert (tmp_path / "stack" / ".ssh" / "authorized_keys").read_text() == "<public-key>\n" * 2
-    assert shlex.split(cmd)[:4] == ["echo", "<public-key>", "|", "sudo"]
+def test_match_user_keys_are_disabled_too(tmp_path):
+    """Match User root со своим AuthorizedKeysFile: общий ответ sshd -T его не показывает, и шаг писал успех
+    при рабочем ключе."""
+    d = _home(tmp_path, "authorized_keys", "root-extra")
+    toor = _acc(["/any"], uid=0)["acc_root_keys"]
+    out = run(tmp_path, toor, ACC_UID="0", KEYS_C="/app/stack/.ssh/root-extra")
+    assert sorted(x.name for x in d.iterdir()) == ["authorized_keys.disabled", "root-extra.disabled"]
+    assert out[-1] == "готово: рабочих файлов ключей у учетки не осталось"
+    # файл из общих настроек без %u - ключи всех: не трогаем, но и успеха нет
+    (d / "all").write_bytes(b"k")
+    out = run(tmp_path, toor, ACC_UID="0", KEYS="/app/stack/.ssh/all")
+    assert (d / "all").exists() and access_audit.KEYS_COMMON in out and out[-2] == access_audit.KEYS_LEFT and out[-1].endswith("/all")
+    # sshd молчит: обычные места закрыты, но это не проверка
+    (d / "authorized_keys").write_bytes(b"k")
+    assert run(tmp_path, toor, ACC_UID="0", NO_SSHD="1")[-1] == ssh_audit.KEYS_UNKNOWN and not (d / "authorized_keys").exists()
+
+
+def test_stop_on_keys_says_what_is_already_done(tmp_path):
+    _home(tmp_path, "authorized_keys")
+    a = {"name": "root", "uid": 0, "pw": "P"}
+    st = {s["id"]: s.get("cmd", "") for s in access_audit.disable_fix(a, ["/any"], True, False)}
+    run(tmp_path, "true")
+    (tmp_path / "bin" / "passwd").write_bytes(b"#!/bin/sh\nexit ${USERMOD:-0}\n")
+    (tmp_path / "bin" / "passwd").chmod(0o755)
+    open_dir = {"ACC_UID": "0", "OWN_PATH": "*/stack*", "OWNED": "0 0 drwxrwxr-x root root"}
+    assert run(tmp_path, st["acc_root_off"], **open_dir)[:2] == ["сделано: учетка заблокирована", access_audit.STOP_KEYS]
+    assert run(tmp_path, st["acc_root_off"], USERMOD="1", **open_dir) == [access_audit.STOP_LOCK]
+
+
+def test_second_disable_keeps_the_first_copy(tmp_path):
+    d = _home(tmp_path, "authorized_keys")
+    st = _acc(["/any"])
+    (d / "authorized_keys").write_bytes(b"A")
+    run(tmp_path, st["acc_off"])
+    (d / "authorized_keys").write_bytes(b"B")
+    # новый файл ключей откат не затирает
+    out = run(tmp_path, st["acc_undo"])
+    assert access_audit.STOP_BUSY in out and (d / "authorized_keys").read_bytes() == b"B"
+    run(tmp_path, st["acc_off"])
+    assert [x.read_bytes() for x in d.glob("authorized_keys.disabled.20*")] == [b"A"]
+    run(tmp_path, st["acc_undo"])
+    assert (d / "authorized_keys").read_bytes() == b"B"
+
+
+def test_added_key_is_readable(tmp_path):
+    add = ssh_audit._add_key("deploy")
+    assert run(tmp_path, add)[-1] == ssh_audit.STOP_PUB and not (tmp_path / "stack" / ".ssh").exists()  # забыли заменить
+    add, f = add.replace("<public-key>", "ssh-ed25519 NEW me"), tmp_path / "stack" / ".ssh" / "authorized_keys"
+    ok = "ключ добавлен и читается"
+    assert run(tmp_path, add)[-1] == ok and run(tmp_path, add)[-1] == ok
+    assert f.read_bytes() == b"ssh-ed25519 NEW me\n"  # повтор не дописывает второй раз
+    f.write_bytes(b"ssh-ed25519 OLD x")  # без перевода строки ключи склеились бы
+    assert run(tmp_path, add)[-1] == ok and f.read_bytes() == b"ssh-ed25519 OLD x\nssh-ed25519 NEW me\n"
+
+
+def test_key_is_not_added_where_sshd_does_not_look(tmp_path):
+    add = ssh_audit._add_key("deploy").replace("<public-key>", "ssh-ed25519 NEW me")
+    out = run(tmp_path, add, KEYS_C="/etc/ssh/keys/%u .ssh/other")
+    assert out[0] == ssh_audit.STOP_ELSE and out[1] == "/etc/ssh/keys/deploy" and out[2].endswith("/stack/.ssh/other")
+    assert not (tmp_path / "stack" / ".ssh").exists()
+    assert run(tmp_path, add, KEYS_C="/etc/ssh/keys/%u %h/.ssh/authorized_keys")[-1] == "ключ добавлен и читается"
+    assert ssh_audit.KEYS_UNKNOWN in run(tmp_path, add, NO_SSHD="1")

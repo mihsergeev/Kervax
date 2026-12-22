@@ -273,13 +273,52 @@ def _day(v) -> str:
     return d.strftime("%d.%m.%Y")
 
 
+# Файлы ключей учетки $u, какими их видит sshd: $i - uid, $h - домашний каталог, $mine - пути именно для нее
+# (sshd -T -C учитывает Match User и Match Group), $all - без Match, пусто - sshd не ответил. full ПУТЬ -
+# развернуть %h, %u, %U. На Ubuntu с ssh.socket /run/sshd без открытых сессий нет, и sshd -T без него молчит
+KEYS_FN = """i=$(id -u -- "$u")
+h=$(getent passwd "$u" | cut -d: -f6)
+set -f
+full() {
+  s=$1 r=
+  while :; do
+    case $s in *"%"*) ;; *) break ;; esac
+    r=$r${s%%"%"*}
+    s=${s#*"%"}
+    case $s in h*) r=$r$h ;; u*) r=$r$u ;; U*) r=$r$i ;; "%"*) r=$r% ;; esac
+    s=${s#?}
+  done
+  case $r$s in /*) printf '%s\\n' "$r$s" ;; *) printf '%s\\n' "$h/$r$s" ;; esac
+}
+ask() { sshd -T "$@" 2>/dev/null | sed -n 's/^authorizedkeysfile //p' | head -n 1; }
+if sshd -T 2>&1 | grep -q 'separation directory: /run/sshd'; then mkdir -m 755 /run/sshd; fi
+all=$(ask)
+mine=$(ask -C "user=$u,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22")"""
+KEYS_UNKNOWN = "НЕ ПРОВЕРЕНО: sshd -T не ответил, посмотрите сами, откуда sshd берет ключи этой учетки"
+STOP_PUB = "СТОП: в key не открытый ключ, ничего не изменено: вставьте строку из своего файла .pub"
+STOP_ELSE = "СТОП: ничего не изменено, sshd берет ключи этой учетки не из ее .ssh/authorized_keys, а из файлов ниже: добавьте ключ туда"
+
+
 def _add_key(name: str) -> str | None:
     if not NAME_OK.match(name):
         return None
+    from app.compose_cmd import as_root, guard, verdict
     # пишет сама учетка, а не root: ее каталог - в ее руках, и симлинк на месте .ssh увел бы запись и
-    # chown от root в чужой файл. runuser от root, а не sudo -u: тот бывает запрещен и спрашивает пароль
-    return (f"echo '<public-key>' | sudo runuser -u {name} -- sh -c"
-            f" 'umask 077; mkdir -p \"$1/.ssh\" && cat >> \"$1/.ssh/authorized_keys\"' sh ~{name}")
+    # chown от root в чужой файл. runuser от root, а не sudo -u: тот бывает запрещен и спрашивает пароль.
+    # Файл без перевода строки в конце склеил бы ключи, поэтому после записи ключ ищется в файле
+    # через ssh-keygen: дальше админ выключит пароли
+    write = ('umask 077; f=$1/.ssh/authorized_keys k=$(cat); mkdir -p "$1/.ssh" && touch "$f" || exit 1; '
+             'if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi; '
+             'grep -qxF -- "$k" "$f" || printf "%s\\n" "$k" >> "$f"; ssh-keygen -lf "$f" | grep -qF -- " $2 "')
+    return as_root([
+        "key='<public-key>'",
+        "fp=$(printf '%s\\n' \"$key\" | ssh-keygen -lf /dev/stdin 2>/dev/null | cut -d' ' -f2)", guard('[ -n "$fp" ]', STOP_PUB),
+        f'[ -n "$mine" ] || echo "{KEYS_UNKNOWN}"',
+        guard('reads "$h/.ssh/authorized_keys"', STOP_ELSE, 'for p in $mine; do full "$p"; done'),
+        verdict(f"printf '%s\\n' \"$key\" | runuser -u \"$u\" -- sh -c '{write}' sh \"$h\" \"$fp\"",
+                "ключ добавлен и читается", "НЕ ДОБАВЛЕН: ключ в файле не читается, ошибка выше, пароли пока не выключайте"),
+    ], [f"u={name}", *KEYS_FN.split("\n"),
+        'reads() { [ -n "$mine" ] || return 0; for p in $mine; do [ "$(full "$p")" != "$1" ] || return 0; done; return 1; }'])
 
 
 def need_key(srv: Server, ssh: dict, now: datetime) -> list[dict]:

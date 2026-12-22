@@ -7552,6 +7552,36 @@ const EN: Record<string, string> = {
     'older archives of this container take up space, delete the ones you do not need:',
   'данные вернутся к этому архиву, все записанное после него пропадет:':
     'the data goes back to this archive, everything written after it is lost:',
+  'СТОП: файл ключей ниже не переименован и работает, каталог открыт не только root или не пускает учетку, уберите его руками':
+    'STOP: the key file below is not renamed and still works, its directory is open to others than root or does not let the account in, remove it by hand',
+  'СТОП: файл ключей ниже не возвращен, каталог открыт не только root или не пускает учетку, верните его руками':
+    'STOP: the key file below is not restored, its directory is open to others than root or does not let the account in, restore it by hand',
+  'СТОП: файл ключей ниже уже есть, он новее отключенного: сведите их руками, отключенный остался рядом с .disabled в имени':
+    'STOP: the key file below already exists and is newer than the disabled one: merge them by hand, the disabled one is next to it with .disabled in its name',
+  'СТОП: учетка не заблокирована, ошибка выше, ключи не тронуты':
+    'STOP: the account is not locked, see the error above, the keys are untouched',
+  'НЕ ЗАКРЫТО: sshd все еще берет ключи этой учетки из файлов ниже, уберите ее ключи оттуда руками':
+    'NOT CLOSED: sshd still takes keys of this account from the files below, remove its keys there by hand',
+  'этот файл ключей общий для всех учеток, не тронут:':
+    'this key file is shared by all accounts, left untouched:',
+  'НЕ ПРОВЕРЕНО: sshd -T не ответил, посмотрите сами, откуда sshd берет ключи этой учетки':
+    'NOT CHECKED: sshd -T gave no answer, look yourself where sshd takes the keys of this account from',
+  'СТОП: в key не открытый ключ, ничего не изменено: вставьте строку из своего файла .pub':
+    'STOP: key is not a public key, nothing changed: paste the line from your .pub file',
+  'СТОП: ничего не изменено, sshd берет ключи этой учетки не из ее .ssh/authorized_keys, а из файлов ниже: добавьте ключ туда':
+    'STOP: nothing changed, sshd takes the keys of this account not from its .ssh/authorized_keys but from the files below: add the key there',
+  'ключ добавлен и читается':
+    'the key is added and can be read',
+  'НЕ ДОБАВЛЕН: ключ в файле не читается, ошибка выше, пароли пока не выключайте':
+    'NOT ADDED: the key in the file cannot be read, see the error above, do not turn passwords off yet',
+  'сделано: учетка заблокирована':
+    'done: the account is locked',
+  'сделано: учетка разблокирована':
+    'done: the account is unlocked',
+  'НЕ СДЕЛАНО: учетка не разблокирована, ошибка выше':
+    'NOT DONE: the account is not unlocked, see the error above',
+  'готово: рабочих файлов ключей у учетки не осталось':
+    'ready: the account has no working key files left',
   'образ заменен':
     'image replaced',
   'НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками':
@@ -7616,8 +7646,6 @@ const EN: Record<string, string> = {
     'the data archive is ready',
   'НЕ СОХРАНЕНО: tar в контейнере не сработал, прежний архив на месте, данные скопируйте руками':
     'NOT SAVED: tar in the container did not work, the previous archive is untouched, copy the data by hand',
-  'СТОП: файл ключей не переименован, каталог открыт не только root или не пускает учетку, поправьте руками':
-    'STOP: the key file was not renamed, its directory is open to someone other than root or refuses the account, fix it by hand',
   'НЕ НАЙДЕНО: файлов ключей этой учетки нет':
     'NOT FOUND: this account has no key files',
   'Имена части контейнеров или сервисов в отчете агента не прошли проверку панели, в командах их нет: сверить на ноде, что еще не поднимется после перезагрузки.':

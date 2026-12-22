@@ -221,23 +221,17 @@ def _key_files(snap: dict) -> dict[str, list[str]]:
 # учетке, и между проверкой и mv она может подменить его симлинком. Поэтому переименовывает сама
 # учетка (runuser): дальше ее же прав симлинк не уведет. От root - только если каталог и все его предки
 # без симлинков и доступны на запись одному root (/root/.ssh, /etc/ssh/keys): подменить там некому
-STOP_KEYS = "СТОП: файл ключей не переименован, каталог открыт не только root или не пускает учетку, поправьте руками"
+STOP_KEYS = "СТОП: файл ключей ниже не переименован и работает, каталог открыт не только root или не пускает учетку, уберите его руками"
+STOP_BACK = "СТОП: файл ключей ниже не возвращен, каталог открыт не только root или не пускает учетку, верните его руками"
+STOP_BUSY = "СТОП: файл ключей ниже уже есть, он новее отключенного: сведите их руками, отключенный остался рядом с .disabled в имени"
+STOP_LOCK = "СТОП: учетка не заблокирована, ошибка выше, ключи не тронуты"
 NO_KEYS = "НЕ НАЙДЕНО: файлов ключей этой учетки нет"
-_KEYS_FN = """i=$(id -u -- "$u")
-h=$(getent passwd "$u" | cut -d: -f6)
-set -f
-full() {
-  s=$1 r=
-  while :; do
-    case $s in *"%"*) ;; *) break ;; esac
-    r=$r${s%%"%"*}
-    s=${s#*"%"}
-    case $s in h*) r=$r$h ;; u*) r=$r$u ;; U*) r=$r$i ;; "%"*) r=$r% ;; esac
-    s=${s#?}
-  done
-  case $r$s in /*) printf '%s\\n' "$r$s" ;; *) printf '%s\\n' "$h/$r$s" ;; esac
-}
-only_root() {
+KEYS_LEFT = "НЕ ЗАКРЫТО: sshd все еще берет ключи этой учетки из файлов ниже, уберите ее ключи оттуда руками"
+KEYS_COMMON = "этот файл ключей общий для всех учеток, не тронут:"
+# off ФАЙЛ - в .disabled. Прежний .disabled остается с датой в имени: откат возвращает последнее отключение
+# common ПУТЬ - путь без %u и %h из общих настроек sshd: в файле ключи всех, убрать его - закрыть вход всем
+# left - что sshd читает для этой учетки сейчас, в $r
+_KEYS_FN = """only_root() {
   [ "$(readlink -f -- "$1")" = "$1" ] || return 1
   d=$1
   while :; do
@@ -251,19 +245,48 @@ move() {
   elif [ "$i" != 0 ]; then runuser -u "$u" -- mv -T -- "$1" "$2"
   else return 1; fi
 }
-pat=$(sshd -T 2>/dev/null | sed -n 's/^authorizedkeysfile //p' | head -n 1 || true)
+off() {
+  if [ -e "$1.disabled" ]; then move "$1.disabled" "$1.disabled.$(date +%F-%H%M%S)" || return 1; fi
+  move "$1" "$1.disabled"
+}
+common() {
+  case $1 in *%[uUh]*) return 1 ;; /*) ;; *) return 1 ;; esac
+  [ -n "$all" ] || return 0
+  case " $all " in *" $1 "*) ;; *) return 1 ;; esac
+}
+left() {
+  r=
+  for p in $mine; do
+    f=$(full "$p")
+    [ ! -s "$f" ] || r="$r$f
+"
+  done
+  [ -z "$r" ]
+}
+list="$all $mine"
+[ -n "$all$mine" ] || list=".ssh/authorized_keys .ssh/authorized_keys2"
 n=0"""
 
 
 def _keys_cmd(name: str, back: bool, before: str) -> str:
-    """Скрипт root: before (блокировка или ее снятие), потом ключи учетки в *.disabled (back - обратно)."""
-    src, dst = ('"$f.disabled"', '"$f"') if back else ('"$f"', '"$f.disabled"')
-    stop = compose_cmd.guard(f"move {src} {dst}", STOP_KEYS)
-    return compose_cmd.as_root([
-        f"u={shlex.quote(name)}", *_KEYS_FN.split("\n"), *([before] if before else []),
-        "for p in ${pat:-.ssh/authorized_keys .ssh/authorized_keys2}; do",
-        '  f=$(full "$p")', f"  [ -f {src} ] || continue", f"  {stop}", f"  echo {src} '->' {dst}", "  n=$((n+1))", "done",
-        compose_cmd.guard('[ "$n" -gt 0 ]', NO_KEYS)])
+    """Скрипт root: before (блокировка или ее снятие), потом ключи учетки в *.disabled (back - обратно). Что
+    уже сделано, скрипт пишет сразу: на СТОП дальше должно быть видно, что учетка уже заблокирована."""
+    guard, verdict = compose_cmd.guard, compose_cmd.verdict
+    show = 'echo "$f"'
+    checks = [f"u={shlex.quote(name)}", *ssh_audit.KEYS_FN.split("\n"), *_KEYS_FN.split("\n")]
+    if back:
+        first = [verdict(before, "сделано: учетка разблокирована", "НЕ СДЕЛАНО: учетка не разблокирована, ошибка выше")] if before else []
+        loop = ['  [ -f "$f.disabled" ] || continue', "  " + guard('[ ! -e "$f" ]', STOP_BUSY, show),
+                "  " + guard('move "$f.disabled" "$f"', STOP_BACK, show), """  echo "$f.disabled" '->' "$f\""""]
+        last = [guard('[ "$n" -gt 0 ]', NO_KEYS)]
+    else:
+        first = [guard(before, STOP_LOCK), 'echo "сделано: учетка заблокирована"'] if before else []
+        loop = ['  [ -f "$f" ] || continue', f'  if common "$p"; then echo "{KEYS_COMMON}"; {show}; continue; fi',
+                "  " + guard('off "$f"', STOP_KEYS, show), """  echo "$f" '->' "$f.disabled\""""]
+        # Match в настройках sshd дает учетке свои файлы: успех - только когда ни одного действующего не осталось
+        last = [guard('[ -n "$mine" ]', ssh_audit.KEYS_UNKNOWN), guard("left", KEYS_LEFT, 'printf "%s" "$r"'),
+                guard('[ "$n" -gt 0 ]', NO_KEYS), 'echo "готово: рабочих файлов ключей у учетки не осталось"']
+    return compose_cmd.as_root([*first, "for p in $list; do", '  f=$(full "$p")', *loop, "  n=$((n+1))", "done", *last], checks)
 
 
 def disable_fix(a: dict, files: list[str], root_pass: bool, alone: bool) -> list[dict]:
@@ -297,7 +320,7 @@ def disable_fix(a: dict, files: list[str], root_pass: bool, alone: bool) -> list
     # трогаются, если блокировка не прошла, а при откате возвращаются и тогда, когда -U отказал
     steps.append({"id": sid, "arg": name, "cmd": _keys_cmd(name, False, off) if files else f"sudo {off}"})
     steps.append({"id": "acc_undo", "undo": True, "arg": name,
-                  "cmd": _keys_cmd(name, True, undo and f"{undo} || true") if files else f"sudo {undo}"})
+                  "cmd": _keys_cmd(name, True, undo) if files else f"sudo {undo}"})
     if a["uid"] != 0:
         steps.append({"id": "acc_delete", "alt": True, "arg": name, "cmd": f"sudo userdel {name}"})
     return steps

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from app import collector, ssh_audit
 from app.models import Server
+from tests.root_sh import body
 
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
 
@@ -171,10 +172,8 @@ def test_password_fix_names_who_would_be_locked_out():
         ("ssh_check", None, False), ("ssh_reload", None, False), ("ssh_undo", None, False),
         ("ssh_match", None, True), ("ssh_guard", "2221", True)]
     st = {x["id"]: x for x in fix}
-    assert st["ssh_key_add"]["on"] == "11.10.2026" and st["ssh_key_add"]["cmd"] == (
-        # пишет сама учетка: симлинк на месте ее .ssh не уведет запись root в чужой файл
-        "echo '<public-key>' | sudo runuser -u deploy -- sh -c"
-        " 'umask 077; mkdir -p \"$1/.ssh\" && cat >> \"$1/.ssh/authorized_keys\"' sh ~deploy")
+    assert st["ssh_key_add"]["on"] == "11.10.2026" and "\nu=deploy\n" in st["ssh_key_add"]["cmd"]
+    assert body(st["ssh_key_add"]["cmd"])[0] == "key='<public-key>'"  # что заменить, видно сразу
     assert st["ssh_dropin"]["cmd"] == "echo 'PasswordAuthentication no' | sudo tee /etc/ssh/sshd_config.d/00-no-password.conf"
     assert st["ssh_reload"]["cmd"] == "sudo systemctl reload ssh"
     assert st["ssh_undo"]["cmd"] == "sudo rm /etc/ssh/sshd_config.d/00-no-password.conf\nsudo systemctl reload ssh"
