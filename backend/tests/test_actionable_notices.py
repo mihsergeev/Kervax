@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app import collector, forecast_notice
 from app.config import Settings
 from app.db import Base, create_engine_and_factory
-from app.models import Server
+from app.models import AlertEvent, Server
 
 START = datetime(2026, 11, 14, 6, tzinfo=timezone.utc)
 pytestmark = pytest.mark.calm
@@ -228,34 +228,96 @@ async def test_new_warning_keeps_its_severity_and_delivery_state(tmp_path, monke
     await engine.dispose()
 
 
+async def _dates_tick(factory, minute, items, dates=None, **srv_fields):
+    """Отчет со сроками кластера; dates - блок kube-dates, его ts - минута записи."""
+    now = START + timedelta(minutes=minute)
+    extras = {}
+    if dates is not None:
+        ts = dates.get("ts", minute)
+        ts = int((START + timedelta(minutes=ts)).timestamp()) if type(ts) is int else ts
+        extras["kube-dates"] = {"v": 1, "since": int(START.timestamp()) - 4 * 86400, **dates, "ts": ts}
+    async with factory() as session:
+        srv = await session.scalar(select(Server))
+        srv.kube_expiry_warn_days = [7, 1]
+        for k, v in srv_fields.items():
+            setattr(srv, k, v)
+        srv.last_seen = now
+        srv.last_report = {"clock_unix": now.timestamp(), "uptime_seconds": 1_000_000, "kube_expiry": items,
+                           "flux": [], "extras": extras}
+        await session.commit()
+    await collector.evaluate_servers(factory, Settings(alert_webhook="https://hook.example"), now)
+
+
+def _date(kind, where, days):
+    return {"kind": kind, "where": where, "note": "", "expires": int((START + timedelta(days=days)).timestamp())}
+
+
+async def _closed(factory):
+    async with factory() as session:
+        srv = await session.scalar(select(Server))
+        texts = [e.text for e in await session.scalars(select(AlertEvent)) if e.recovery]
+        return int(srv.alert_state.get("kube_expiry") or 0) == 0, texts
+
+
 @pytest.mark.parametrize("lost", [True, False])
 async def test_cluster_date_that_could_not_be_read_is_not_a_recovery(tmp_path, monkeypatch, lost):
     engine, factory, sent = await _panel(tmp_path, monkeypatch)
-    cert = {"kind": "secret-cert", "where": "apps/web-tls", "note": "tls.crt"}
-
-    async def tick(minute, items, extras):
-        now = START + timedelta(minutes=minute)
-        async with factory() as session:
-            srv = await session.scalar(select(Server))
-            srv.kube_expiry_warn_days = [7, 1]
-            srv.last_seen = now
-            srv.last_report = {"clock_unix": now.timestamp(), "uptime_seconds": 1_000_000, "kube_expiry": items,
-                               "flux": [], "extras": extras}
-            await session.commit()
-        await collector.evaluate_servers(factory, Settings(alert_webhook="https://hook.example"), now)
-
-    cert["expires"] = int((START + timedelta(days=5)).timestamp())
+    cert = _date("secret-cert", "apps/web-tls", 5)
     for minute in range(3):
-        await tick(minute, [cert], {})
+        await _dates_tick(factory, minute, [cert])
     assert len(sent) == 1 and "apps/web-tls" in sent[0]
     # helper убрал срок, который не может перечитать, или секрет и правда удалили
-    extras = {"kube-dates": {"v": 1, "since": int(START.timestamp()) - 4 * 86400, "lost": ["secret-cert"]}}
     for minute in range(3, 60):
-        await tick(minute, [], extras if lost else {})
+        await _dates_tick(factory, minute, [], {"lost": ["secret-cert"]} if lost else None)
     assert len(sent) == (1 if lost else 2), sent
     if lost:  # секреты снова читаются: сертификат обновлен, теперь отбой настоящий
-        cert["expires"] = int((START + timedelta(days=80)).timestamp())
         for minute in range(60, 90):
-            await tick(minute, [cert], {})
+            await _dates_tick(factory, minute, [_date("secret-cert", "apps/web-tls", 80)])
         assert len(sent) == 2
+    await engine.dispose()
+
+
+@pytest.mark.parametrize("snoozed", [False, True])
+@pytest.mark.parametrize("ts", [-1500, 600, "x", None])
+async def test_alert_about_dates_nobody_reads_any_more_closes_without_a_recovery(tmp_path, monkeypatch, ts, snoozed):
+    """helper остановлен или удален, а блок остался: вечно алерт не держим, но и "в порядке" не пишем."""
+    engine, factory, sent = await _panel(tmp_path, monkeypatch)
+    for minute in range(3):
+        await _dates_tick(factory, minute, [_date("secret-cert", "apps/web-tls", 5)])
+    for minute in range(3, 30):
+        await _dates_tick(factory, minute, [], {"lost": ["secret-cert"]})
+    assert not (await _closed(factory))[0]
+    until = {"snooze_until": START + timedelta(days=1)} if snoozed else {}
+    for minute in range(30, 60):
+        await _dates_tick(factory, minute, [], {"lost": ["secret-cert"], "ts": ts}, **until)
+    closed, texts = await _closed(factory)
+    assert closed and len(sent) == 1, sent
+    assert len(texts) == 1 and "без отбоя" in texts[0] and "никто не проверяет" in texts[0]
+    await engine.dispose()
+
+
+async def test_lost_kind_does_not_hold_the_alert_of_another(tmp_path, monkeypatch):
+    engine, factory, sent = await _panel(tmp_path, monkeypatch)
+    lost = {"lost": ["flux-token"]}
+    pki = "/etc/kubernetes/pki/apiserver.crt"
+    for minute in range(3):
+        await _dates_tick(factory, minute, [_date("cluster-cert", pki, 5)], lost)
+    assert len(sent) == 1
+    for minute in range(3, 30):
+        await _dates_tick(factory, minute, [_date("cluster-cert", pki, 300)], lost)
+    assert len(sent) == 2 and (await _closed(factory))[0]
+    await engine.dispose()
+
+
+async def test_lost_kind_holds_the_alert_it_was_part_of(tmp_path, monkeypatch):
+    """Алерт о двух сроках: один обновили, второй перестали читать - "все в порядке" неизвестно."""
+    engine, factory, sent = await _panel(tmp_path, monkeypatch)
+    pki, token = "/etc/kubernetes/pki/apiserver.crt", _date("flux-token", "flux-system/git", 6)
+    for minute in range(3):
+        await _dates_tick(factory, minute, [_date("cluster-cert", pki, 5), token])
+    for minute in range(3, 6):
+        await _dates_tick(factory, minute, [_date("cluster-cert", pki, 5)], {"lost": ["flux-token"]})
+    for minute in range(6, 40):
+        await _dates_tick(factory, minute, [_date("cluster-cert", pki, 300)], {"lost": ["flux-token"]})
+    assert len(sent) == 1 and not (await _closed(factory))[0]
     await engine.dispose()

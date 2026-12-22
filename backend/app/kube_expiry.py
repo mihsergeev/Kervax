@@ -25,9 +25,11 @@ Ingress и пропустил бы секреты подов (hubble, вебху
 
 Секреты кластера не читаются (helper 0.7): прежние сроки остаются в отчете трое суток, потом
 helper их убирает - сертификат за это время могли обновить, и "истек" было бы неправдой. Что срок
-исчез, а не стал хорошим, говорит блок отчета kube-dates: {v, since - последнее удачное чтение,
-lost - виды пунктов, о которых ничего не известно}. Пока вид в lost, отбоя по срокам нет и отметки
-"не следить" этого вида не убираются."""
+исчез, а не стал хорошим, говорит блок отчета kube-dates: {v, ts - когда записан, since - последнее
+удачное чтение, lost - виды пунктов, о которых ничего не известно}. Пока в lost вид, о котором открыт
+алерт, отбоя нет, и отметки "не следить" этого вида не убираются. Блок старше суток писать некому:
+helper остановлен, удален или узел больше не управляет кластером. Ждать нечего, но и "все в порядке"
+неизвестно - алерт закрывается без сообщения, с причиной в истории."""
 
 from datetime import datetime
 
@@ -35,6 +37,8 @@ GONE_S = 86400
 MAX_ITEMS = 500
 BLOCK = "kube-dates"
 UNIT = "kervax-kube-expiry.service"
+BLOCK_MAX = 86400  # helper пишет блок каждый час; старше - писать его некому
+UNREAD_WHY = "сроки из секретов кластера больше суток никто не проверяет"
 STALE = 3 * 3600  # старше - часовой проход helper'а завершается ошибкой (DATES_MAX в нем)
 USE_FROM = (0, 4)  # с этой версии helper'а ingress=false значит "ссылок нет совсем"
 
@@ -88,10 +92,33 @@ def _block(rep: dict) -> dict:
     return b if isinstance(b, dict) and b.get("v") == 1 else {}
 
 
-def lost(rep: dict) -> set[str]:
-    """Виды пунктов, которых нет в отчете потому, что их не удалось прочитать."""
+def _named(rep: dict) -> set[str]:
     v = _block(rep).get("lost")
     return {x for x in v if isinstance(x, str)} if isinstance(v, list) else set()
+
+
+def lost(rep: dict, now: datetime) -> set[str]:
+    """Виды пунктов, которых нет в отчете потому, что их не удалось прочитать. Время блока судим по
+    часам узла; кривое или из будущего - как давнее."""
+    ts, clock = _block(rep).get("ts"), rep.get("clock_unix")
+    ref = clock if type(clock) in (int, float) and clock > 0 else now.timestamp()
+    return _named(rep) if type(ts) in (int, float) and -300 <= ref - ts <= BLOCK_MAX else set()
+
+
+def near_kinds(s, rep: dict, edge: float, before: list | None) -> list[str]:
+    """Виды пунктов, о которых открыт алерт: срок не позже edge. Вид, который перестали читать, пока
+    алерт держали другие, остается."""
+    near = {str(it.get("kind") or "") for it in live(s, rep) if 0 < (it.get("expires") or 0) <= edge}
+    return sorted(near | set(before or []) & _named(rep))
+
+
+def quiet_ctx(rep: dict, kinds: list | None, now: datetime) -> dict:
+    """Близких сроков в отчете нет: это отбой, неизвестность (отбоя не слать) или закрыть молча.
+    kinds - near_kinds открытого алерта; пусто - алерт открыт до их учета."""
+    gone = _named(rep) & set(kinds) if kinds else _named(rep)
+    if not gone:
+        return {}
+    return {"_complete": False} if gone & lost(rep, now) else {"_unknown": UNREAD_WHY}
 
 
 def stale_since(rep: dict, ref: float) -> float | None:
@@ -140,7 +167,7 @@ def step(ign: dict | None, rep: dict, now: datetime) -> dict[str, dict | None]:
     items = {key(it): it for it in rep.get("kube_expiry") or []}
     if not items:
         return {}
-    unknown = lost(rep)
+    unknown = lost(rep, now)
     out: dict[str, dict | None] = {}
     for k, e in ign.items():
         if not isinstance(e, dict):

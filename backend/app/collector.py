@@ -5807,6 +5807,11 @@ def _own_backup_gone(s: Server, key: str, st: dict, now: datetime) -> bool:
     return key == "backup_custom" and custom_backups.gone(s, now, st.get(f"{key}_who"), st.get(f"{key}_ver"))
 
 
+def _gone_why(s: Server, key: str, st: dict, ctx: dict, now: datetime) -> str:
+    """Уровень упал не потому, что починилось: причина закрыть алерт без отбоя или пусто."""
+    return ctx.get("_unknown") or (_OWN_GONE_WHY if _own_backup_gone(s, key, st, now) else "")
+
+
 def units_hold(s: Server, bad: list[dict], now: datetime, muted: set[str]) -> dict[str, list]:
     """Юниты для алерта с выдержкой отбоя: {юнит: [с какого момента его нет среди упавших
     или None, уровень]}. Пропавший держится, пока не прошла выдержка; держим только те, про
@@ -7512,12 +7517,16 @@ def _server_conditions(s: Server, now: datetime,
             # 1 день и в день истечения - по сообщению. Раньше было одно, за две недели,
             # и к сроку о нем успевали забыть.
             lvl, ctx = out["kube_expiry"]
+            ctx["kinds"] = kube_expiry_mod.near_kinds(
+                s, rep, now.timestamp() + warn_days[0] * 86400, state.get("kube_expiry_kinds"))
             if lvl:
                 ctx["level"] = sum(1 for d in warn_days if days <= d) + (1 if days < 0 else 0)
                 out["kube_expiry"] = (ctx["level"], ctx)
-        else:
+        elif state.get("kube_expiry"):
             # срок пропал, потому что секреты не читаются, - это не "все в порядке"
-            sustain("kube_expiry", False, {"_complete": not kube_expiry_mod.lost(rep)})
+            sustain("kube_expiry", False, kube_expiry_mod.quiet_ctx(rep, state.get("kube_expiry_kinds"), now))
+        else:
+            sustain("kube_expiry", False, {"kinds": []})
 
     # В чат попадает устойчивый отказ конкретного ресурса, а не короткий retry.
     # Unknown прерывает pending, но не доказывает восстановление объявленного.
@@ -8852,6 +8861,9 @@ async def _evaluate_servers_serial(
             # выдержка отбоя упавших юнитов: с какого момента юнита нет среди упавших
             if "hold" in cx and (st.get(f"{k}_hold") or {}) != cx["hold"]:
                 apply(s.id, f"{k}_hold", cx["hold"] or None)
+            # виды сроков кластера, о которых открыт алерт (kube_expiry.near_kinds)
+            if "kinds" in cx and (st.get(f"{k}_kinds") or []) != cx["kinds"]:
+                apply(s.id, f"{k}_kinds", cx["kinds"] or None)
             # эпизоды упавших юнитов до алерта: с какого момента лежит и сколько раз упал подряд
             if "eps" in cx and (st.get(f"{k}_eps") or {}) != cx["eps"]:
                 apply(s.id, f"{k}_eps", None if quiet_srv and k in ("flux_down", "flux_stale") else cx["eps"] or None)
@@ -8908,7 +8920,7 @@ async def _evaluate_servers_serial(
                     continue
                 if key != "offline" and (not report_fresh or report_epoch or not ctx.get("_complete", True)):
                     continue
-                if not level and _own_backup_gone(s, key, st, now):
+                if not level and (gone_why := _gone_why(s, key, st, ctx, now)):
                     # та же выдержка, что вне снуза: одного скана мало
                     calm = _parse_iso(str(st.get(f"{key}_calm") or ""))
                     if calm is None:
@@ -8916,7 +8928,7 @@ async def _evaluate_servers_serial(
                         continue
                     if (now - calm).total_seconds() < _SETTLE_S:
                         continue
-                    quiet_closed.append((s, key, _OWN_GONE_WHY))
+                    quiet_closed.append((s, key, gone_why))
                     rec_apply.extend((s.id, k2, v2) for k2, v2 in _closed_tail(key, st))
                     continue
                 if level or key in _SILENT_RECOVERY or (key in _FLAP_METRIC_KINDS and st.get(f"flap_{key}_muted")):
@@ -9209,8 +9221,8 @@ async def _evaluate_servers_serial(
                     # повтор держится часами: это уже не волна, говорим как о новой тревоге
                     prev = 0
                     ctx["_note"] = f"после отбоя вернулось и держится уже {tg_fmt.dur((now - hush).total_seconds())}"
-            if prev and not level and _own_backup_gone(s, key, st, now):
-                quiet_closed.append((s, key, _OWN_GONE_WHY))
+            if prev and not level and (gone_why := _gone_why(s, key, st, ctx, now)):
+                quiet_closed.append((s, key, gone_why))
                 rec_apply.extend((s.id, k2, v2) for k2, v2 in _closed_tail(key, st))
                 continue
             notice_level = level

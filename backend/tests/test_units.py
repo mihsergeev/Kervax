@@ -655,7 +655,7 @@ def test_unread_cluster_dates_are_a_steady_line_without_an_alert():
         extras = {"units": {"v": 1, "ts": ts - 5, "fix": True,
                             "units": [dict(unit, since=ts - minute % 60 * 60 - 1)] if failed else []}}
         if read_at:
-            extras["kube-dates"] = {"v": 1, "since": read_at, "lost": []}
+            extras["kube-dates"] = {"v": 1, "ts": ts, "since": read_at, "lost": []}
         srv = _srv({"clock_unix": ts, "uptime_seconds": uptime, "extras": extras})
         srv.last_seen = now = NOW + timedelta(minutes=minute)
         assert "kervax-kube-expiry" not in str(collector._server_conditions(srv, now).get("units"))

@@ -8,6 +8,7 @@
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from app import collector, kube_expiry
@@ -233,7 +234,23 @@ def test_mark_waits_while_secrets_are_not_read():
     ign = {k: {"by": "u", "at": "", "expires": 1, "fp": "", "gone_at": (now - timedelta(days=5)).isoformat()}
            for k in ("secret-cert|apps/old", "kubeconfig|/root/.kube/config")}
     rep = {"kube_expiry": [{"kind": "cluster-cert", "where": "/a.crt", "expires": 5}],
-           "extras": {"kube-dates": {"v": 1, "since": 1, "lost": ["secret-cert", "flux-token"]}}}
+           "extras": {"kube-dates": {"v": 1, "ts": now.timestamp() - 3600, "since": 1,
+                                     "lost": ["secret-cert", "flux-token"]}}}
     assert kube_expiry.step(ign, rep, now) == {"kubeconfig|/root/.kube/config": None}
     rep["extras"] = {}
     assert set(kube_expiry.step(ign, rep, now)) == set(ign)
+
+
+@pytest.mark.parametrize("ts", [-2 * 86400, 7200, "x", True, None])
+def test_mark_does_not_wait_for_a_block_nobody_writes(ts):
+    from datetime import datetime, timedelta, timezone
+
+    from app import kube_expiry
+
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    ign = {"secret-cert|apps/old": {"by": "u", "at": "", "expires": 1, "fp": "",
+                                    "gone_at": (now - timedelta(days=5)).isoformat()}}
+    at = now.timestamp() + ts if type(ts) is int else ts
+    rep = {"kube_expiry": [{"kind": "cluster-cert", "where": "/a.crt", "expires": 5}],
+           "extras": {"kube-dates": {"v": 1, "ts": at, "since": 1, "lost": ["secret-cert"]}}}
+    assert kube_expiry.step(ign, rep, now) == {"secret-cert|apps/old": None}
