@@ -57,6 +57,6 @@ export function safeHref(v: string | null | undefined, local = false): string | 
 
 // Имя или образ с ноды для показа: управляющие и bidi-символы переставили бы текст карточки, на их
 // месте видно, что они были. Как clean в backend/app/disk_fix.py
-export function shown(v: string): string {
+export function cleanText(v: string): string {
   return v.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu, '\uFFFD')
 }

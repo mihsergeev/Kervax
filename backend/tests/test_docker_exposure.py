@@ -55,7 +55,7 @@ def test_name_does_not_reorder_the_text():
     if src.is_dir():
         page = (src / "DockerPage.tsx").read_text(encoding="utf-8")
         assert '<span className="mono">{x.name}</span> <span className="muted small">({x.image})' not in page
-        assert "names: b.names.map(shown).join" in page and "\\p{Cf}" in (src / "shell.ts").read_text(encoding="utf-8")
+        assert "names: b.names.map(cleanText).join" in page and "\\p{Cf}" in (src / "shell.ts").read_text(encoding="utf-8")
 
 
 async def test_alert_fires_once_and_recovers(tmp_path, monkeypatch):
