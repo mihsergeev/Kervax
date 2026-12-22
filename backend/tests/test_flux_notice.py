@@ -209,3 +209,28 @@ def test_helper_without_a_snapshot_time_keeps_the_old_contract(report):
 
 def test_snapshot_time_comes_from_the_block_of_the_helper():
     assert flux.snapshot_at({"extras": {"kube-flux": {"v": 1, "ts": 1766400000}}}) == 1766400000
+
+
+@pytest.mark.parametrize("jump", [10, 60, 100])
+def test_node_clock_jump_adds_no_hold(jump):
+    """Часы узла ушли вперед: разрыв между снимками больше, чем панель на самом деле ждала."""
+    state, first = None, None
+    for minute in range(90):
+        taken = minute // 5 * 5 + (jump if minute >= 35 else 0)
+        stamp = (START + timedelta(minutes=taken)).timestamp()
+        clock = (START + timedelta(minutes=minute + (jump if minute >= 35 else 0))).timestamp()
+        result = run(minute, previous=state, sample_at=stamp, clock=clock)
+        state = result["eps"]
+        if result["items"] and first is None:
+            first = minute
+    assert first == 60
+
+
+def test_late_reports_do_not_slow_the_count_down():
+    # снимки каждые 5 минут, отчеты о них приходят то сразу, то через полторы минуты
+    state = None
+    for n in range(13):
+        result = flux.step(state, [resource()], START + timedelta(minutes=5 * n, seconds=90 * (n % 2)),
+                           sample_at=(START + timedelta(minutes=5 * n)).timestamp())
+        state = result["eps"]
+    assert result["items"] == [resource()]

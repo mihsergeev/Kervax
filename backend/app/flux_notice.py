@@ -40,7 +40,11 @@ def _timestamp(value) -> float | None:
 
 
 def snapshot_at(report: dict) -> float | None:
-    """When the helper read Flux on the node, by the node's clock. None: a helper before 0.7."""
+    """When the helper read Flux on the node, by the node's clock. None: a helper before 0.7.
+
+    Known limitation: the agent reads this block a moment before the Flux list, so one report may
+    carry a new list with the time of the previous one. The next report puts it right.
+    """
     extras = report.get("extras")
     block = extras.get(BLOCK) if isinstance(extras, dict) else None
     if not isinstance(block, dict) or block.get("v") != 1:
@@ -74,8 +78,9 @@ def step(previous, items, now: datetime, *, hold_seconds: float = DOWN_HOLD,
     snapshot, pass ``sample_at`` (and ``clock``, the node's time in the same report):
     fresh transport cannot refresh stale data. The hold is then counted over snapshots,
     see ``_credit``, not over reports, so a gap in reports or evaluations neither adds
-    to it nor discards it. Without ``sample_at`` the legacy contract only proves report
-    freshness.
+    to it nor discards it. The node's clock may jump: a snapshot counts for no longer
+    than the panel itself waited for it. Without ``sample_at`` the legacy contract only
+    proves report freshness.
     """
     stamp = _timestamp(sample_at) if sample_at is not None else None
     old = previous if isinstance(previous, dict) and (stamp is not None or not reset) else {}
@@ -130,9 +135,15 @@ def step(previous, items, now: datetime, *, hold_seconds: float = DOWN_HOLD,
         episode = {"since": since.isoformat(), "last": now.isoformat()}
         held = (now - since).total_seconds()
         if stamp is not None:
-            held = ((_timestamp(prior.get("held")) or 0) + _credit(stamp - prior_stamp, hold_seconds)
-                    if continuous else 0)
-            episode |= {"sample": stamp, "held": held}
+            held, seen = 0, now  # seen: when the panel first got this snapshot
+            if continuous:
+                seen = _date(prior.get("seen")) or since
+                gap, waited = stamp - prior_stamp, (now - seen).total_seconds()
+                if gap > waited + MAX_GAP:  # more than a late report explains
+                    gap = max(waited, 0)
+                held = (_timestamp(prior.get("held")) or 0) + _credit(gap, hold_seconds)
+                seen = seen if stamp == prior_stamp else now
+            episode |= {"sample": stamp, "held": held, "seen": seen.isoformat()}
         ctx["eps"][key] = episode
         starts.append(since)
         if held >= max(hold_seconds, 0):
