@@ -2733,6 +2733,8 @@ def _recovery_short(key: str, st: dict, ctx: dict, s=None) -> str:
         what = "поды" if key == "kube_restarts" else "контейнеры"
         return f"{what} больше не перезапускаются" + (f" (за сутки было {n})" if n else "")
     rec = srv_short.RECOVERY.get(key) or f"{_SRV_LABEL.get(key, key)} снова в норме"
+    if ctx.get("_below_crit"):
+        rec = f"{_SRV_LABEL.get(key, key)} ниже критичного порога"  # до нормы еще далеко
     unit, val = _SRV_UNIT.get(key), ctx.get("value")
     return f"{rec}, {val}{unit}" if unit and val is not None else rec
 
@@ -3975,9 +3977,24 @@ def _with_fast(fast: dict | None, cause: str) -> str:
     return f" - {ft}" + (f"; {cause[3:]}" if cause.startswith(" - ") else cause)
 
 
+_DISK_CRIT_DEFAULT = 95  # критичный порог в режиме "только аварии", когда свой выключен
+
+
+def _disk_crit(s: Server) -> int:
+    """Критичный порог места и inode, 0 - выключен. В режиме "только аварии" он единственный, о котором
+    приходит алерт: с нулем о кончившемся диске не узнал бы никто, поэтому там вместо нуля 95%."""
+    return s.disk_crit_percent or (_DISK_CRIT_DEFAULT if alert_mode.of(s) == alert_mode.CRITICAL else 0)
+
+
+def _fill_raw(s: Server, value: float) -> int:
+    """Уровень по порогам прямо сейчас, без выдержки: 0-3."""
+    crit, prob, warn = _disk_crit(s), s.disk_alert_percent, s.disk_warn_percent
+    return 3 if crit and value >= crit else 2 if prob and value >= prob else 1 if warn and value >= warn else 0
+
+
 def _fill_low(s: Server) -> float | None:
     """Нижний из включенных порогов диска: от него считается выдержка и линия отбоя."""
-    on = [x for x in (s.disk_warn_percent, s.disk_alert_percent, s.disk_crit_percent) if x]
+    on = [x for x in (s.disk_warn_percent, s.disk_alert_percent, _disk_crit(s)) if x]
     return float(min(on)) if on else None
 
 
@@ -4014,8 +4031,9 @@ def _backup_disk_space(s: Server, disks: list[dict], now: datetime) -> dict[str,
     return out
 
 
-def _disk_fill_sample(s: Server, now: datetime) -> tuple[float, str | None, bool]:
-    """Заполнение худшего подходящего раздела. Для томов бэкапов важны оба порога."""
+def _disk_fill_samples(s: Server, now: datetime) -> list[tuple[float, str | None, bool]]:
+    """Заполнение подходящих разделов: (%, точка монтирования, том бэкапов). Для томов бэкапов важны
+    оба порога."""
     rep = s.last_report or {}
     disks = list(dfc.disk_inventory(rep.get("disks")))
     storage = _backup_disk_space(s, disks, now)
@@ -4023,7 +4041,18 @@ def _disk_fill_sample(s: Server, now: datetime) -> tuple[float, str | None, bool
                for d in disks if d.get("mount") not in storage]
     samples.extend((100 - max(free, 0) / total * 100, mount, True) for mount, (total, free) in storage.items()
                    if free * 10 < total and free < _BACKUP_DISK_FREE_LIMIT)
-    return max(samples, key=lambda x: x[0], default=(0.0, None, False))
+    return samples
+
+
+def _disk_fill_sample(s: Server, now: datetime) -> tuple[float, str | None, bool]:
+    """Худший из подходящих разделов."""
+    return max(_disk_fill_samples(s, now), key=lambda x: x[0], default=(0.0, None, False))
+
+
+def _inode_samples(rep: dict) -> list[tuple[float, str]]:
+    """Занятые inode по разделам: (%, точка монтирования)."""
+    return [((d.get("inodes_used") or 0) / d["inodes"] * 100, d.get("mount") or "?")
+            for d in dfc.disk_inventory(rep.get("disks")) if d.get("inodes")]
 
 
 def _fmt_files(n: float) -> str:
@@ -5023,10 +5052,9 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     # образа, о котором алерта не будет, зажигал строку на главной. Объявленный держится до отбоя.
     # Выдержку судим по "<вид>_since", а не по уровню алерта: тот у заглушенного не растет, а
     # заглушенное тоже должно быть видно (в "Заглушено")
-    crit, prob, warn = s.disk_crit_percent, s.disk_alert_percent, s.disk_warn_percent
 
     def fill_lvl(key: str, value: float, *, hold: bool = True) -> int:
-        raw = 3 if crit and value >= crit else 2 if prob and value >= prob else 1 if warn and value >= warn else 0
+        raw = _fill_raw(s, value)
         told = int(state.get(key, 0) or 0) if hold else 0
         if told:
             return max(told, raw)
@@ -5040,13 +5068,11 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     if lvl and (dpct or mount):
         add("disk", lvl, f"Диск {round(dpct)}%" + (" 🚨" if lvl >= 3 else ""), "diskfill",
             "disk" if lvl >= 3 else f"disk@{lvl}")
-    ino = [d for d in dfc.disk_inventory(rep.get("disks")) if d.get("inodes")]
-    if ino:
-        wi = max(ino, key=lambda d: (d.get("inodes_used") or 0) / d["inodes"])
-        ipct = (wi.get("inodes_used") or 0) / wi["inodes"] * 100
+    if ino := _inode_samples(rep):
+        ipct, imount = max(ino, key=lambda x: x[0])
         lvl = fill_lvl("inode", ipct)
         if lvl:
-            add("inode", lvl, f"inode {wi.get('mount') or '?'} {round(ipct)}%", "diskfill",
+            add("inode", lvl, f"inode {imount} {round(ipct)}%", "diskfill",
                 f"inode@{lvl}" if lvl < 3 else "inode")
     # CPU, RAM, температуры, conntrack и троттлинг - по уровню алерта (его выдержка, гистерезис и
     # отбой после затишья), а не по последнему отчету: минутный всплеск, о котором алерта не будет,
@@ -7323,20 +7349,34 @@ def _server_conditions(s: Server, now: datetime,
     worst, worst_mount, backup_storage = _disk_fill_sample(s, now)
     disks = list(dfc.disk_inventory(rep.get("disks")))
     if disks or worst_mount or (state.get("disk") and backup_host):
-        crit, prob, warn = s.disk_crit_percent, s.disk_alert_percent, s.disk_warn_percent
-        low = _fill_low(s)
+        crit, prob, warn = _disk_crit(s), s.disk_alert_percent, s.disk_warn_percent
+        only_crit = alert_mode.of(s) == alert_mode.CRITICAL
 
-        def fill(key: str, value: float, ctx: dict, *, storage: bool = False) -> None:
+        def fill(key: str, value: float, ctx: dict, *, storage: bool = False,
+                 mounts: list[tuple[float, str | None]] = ()) -> None:
             """Уровень по порогам сейчас -> уровень алерта: выдержка, гистерезис отбоя, критичное и
             быстрое заполнение без выдержки (app/fill_alert.py). Пока алерт висит, уровень не
-            снижается, поэтому порог в тексте - по уровню алерта, а не по текущему значению."""
-            raw = 3 if crit and value >= crit else 2 if prob and value >= prob else 1 if warn and value >= warn else 0
+            снижается, поэтому порог в тексте - по уровню алерта, а не по текущему значению.
+            В режиме "только аварии" алерт был о критичном пороге, по нему и закрывается: иначе
+            почистили с 97% до 85%, эпизод висел открытым, и о следующих 98% никто бы не узнал.
+            mounts - все разделы: там же критичный раздел, о котором еще не говорили, - новая авария."""
+            raw = _fill_raw(s, value)
+            told = only_crit and int(state.get(key, 0) or 0) >= fill_alert.CRIT
+            who = state.get(f"{key}_who") or []
+            new = [(p, m) for p, m in mounts if told and who and p >= crit and m and m not in who]
+            if new:
+                value, ctx["mount"] = max(new, key=lambda x: x[0])
+                ctx.update(value=round(value), _new_mount=True, _notice_sig=[ctx["mount"]])
+            low = float(crit) if told else _fill_low(s)
             step_value = value
             if (key == "disk" and backup_host and not raw
                     and state.get("disk_who") and ctx.get("mount") not in state["disk_who"]):
                 step_value = 0
                 ctx["value"] = None  # процент другого тома нельзя сравнивать с объявленным
             lvl, extra = fill_alert.step(state, key, step_value, raw, low, now, (fill_hist or {}).get(key))
+            if told and not lvl and raw:
+                # ниже критичного, но выше других порогов: в панели остается, выдержка для нее уже прошла
+                extra["since"], ctx["_below_crit"] = state.get(f"{key}_since") or now.isoformat(), True
             thr = {3: crit, 2: prob, 1: warn}.get(lvl) or 0
             # raw - что на диске прямо сейчас: известным проблемам и закрытию подключения нужна
             # сама беда, а не алерт с выдержкой, иначе в выдержке отметка решила бы, что беда ушла
@@ -7347,15 +7387,14 @@ def _server_conditions(s: Server, now: datetime,
                 ctx["severity"] = {3: "критично", 2: "проблема", 1: "предупреждение"}.get(lvl, "")
             out[key] = (lvl, ctx)
 
-        fill("disk", worst, {"value": round(worst), "cause": "", "mount": worst_mount}, storage=backup_storage)
+        fill("disk", worst, {"value": round(worst), "cause": "", "mount": worst_mount}, storage=backup_storage,
+             mounts=[(p, m) for p, m, _b in _disk_fill_samples(s, now)])
         # Inode кончаются отдельно от места: миллионы мелких файлов (сессии PHP, кэш) забивают
         # ФС, когда df показывает свободные гигабайты, и ничего нового не создать. Пороги те
         # же, что у места. Считают агенты 2.15+, у btrfs inode нет вовсе.
-        ino = [d for d in disks if d.get("inodes")]
-        if ino:
-            wi = max(ino, key=lambda d: (d.get("inodes_used") or 0) / d["inodes"])
-            ipct = (wi.get("inodes_used") or 0) / wi["inodes"] * 100
-            fill("inode", ipct, {"value": round(ipct), "mount": wi.get("mount") or "?", "cause": ""})
+        if ino := _inode_samples(rep):
+            ipct, imount = max(ino, key=lambda x: x[0])
+            fill("inode", ipct, {"value": round(ipct), "mount": imount, "cause": ""}, mounts=ino)
     temp = rep.get("cpu_temp")
     if s.temp_alert_c and temp is not None:
         sustain("temp", temp >= s.temp_alert_c,
@@ -8426,8 +8465,8 @@ async def _evaluate_servers_serial(
                       "members": [f"{member}|level:{level}" for member in members], "level": level}
         if instance is not None:
             out.notice["instance"] = instance
-        if alert_mode.loud(key, level, ctx):
-            out.notice["critical"] = True  # уходит и в режиме "только аварии" (app/alert_mode.py)
+        # уходит ли и в режиме "только аварии" (app/alert_mode.py)
+        out.notice["critical"] = alert_mode.loud(key, level, ctx)
         if key == "pressure":
             out.notice["members"] = sorted({f"{cause}|level:{own_level}" for own_level, cause, _detail
                                              in ctx.get("items") or []})
@@ -9079,11 +9118,13 @@ async def _evaluate_servers_serial(
                     for k2, v2 in tail:
                         apply(s.id, k2, v2)
                 continue
-            # о чем молчали из-за режима сервера, стало аварией, или при зависших процессах кончилась
-            # память всего сервера в режиме "только аварии": это новая тревога, а не продолжение
+            # о чем молчали из-за режима сервера, стало аварией, или в режиме "только аварии" при
+            # зависших процессах кончилась память всего сервера, при заполненном разделе заполнился
+            # еще один: это новая тревога, а не продолжение
             unsaid = bool(st.get(alert_mode.MARK + key))
-            if prev and alert_mode.loud(key, level, ctx) and (unsaid or (
-                    mode == alert_mode.CRITICAL and key == "pressure" and "thrash" not in (st.get("pressure_told") or []))):
+            only_crit = mode == alert_mode.CRITICAL
+            if prev and alert_mode.loud(key, level, ctx) and (unsaid or ctx.get("_new_mount") or (
+                    only_crit and key == "pressure" and "thrash" not in (st.get("pressure_told") or []))):
                 prev = 0
             if key not in _NO_SETTLE:
                 # дребезг тревога-отбой (см. _SETTLE_S): отбой после устойчивой нормы, повтор после
@@ -9108,8 +9149,16 @@ async def _evaluate_servers_serial(
                         apply(s.id, f"{key}_was", _was_after(st, key, prev, now))
                         continue
                 elif level and not prev:
-                    was = _again_of(st, key, level, _who(ctx), now)
+                    # В режиме "только аварии" повтор - лишь та же авария: неаварийное там молчит и так
+                    # (с отметкой), о новом разделе и о памяти после зависших процессов не говорили
+                    again = _who(ctx) or (["thrash"] if only_crit and key == "pressure" else [])
+                    was = None if ctx.get("_new_mount") or (only_crit and alert_mode.quiet(mode, key, level, ctx)) \
+                        else _again_of(st, key, level, again, now)
                     if was is not None:
+                        if only_crit and key == "pressure":
+                            # о чем говорили в прошлый раз: иначе каждый тик был бы новой тревогой, и
+                            # отсчет до "держится уже 3 ч" начинался бы заново
+                            apply(s.id, "pressure_told", sorted(was.get("sig") or []))
                         apply(s.id, key, level)
                         if unsaid:
                             apply(s.id, alert_mode.MARK + key, None)  # дальше молчит как повтор сказанного
@@ -9454,7 +9503,7 @@ async def _evaluate_servers_serial(
                     fire_apply.append((s.id, f"{key}_hush", None))
                 if "sig" not in ctx and key not in _NO_SETTLE and _who(ctx):
                     # о ком сказали - для повтора после отбоя (_again_of)
-                    fire_apply.append((s.id, f"{key}_who", sorted(set(st.get(f"{key}_who") or [] if prev else [])
+                    fire_apply.append((s.id, f"{key}_who", sorted(set(st.get(f"{key}_who") or [] if prev or ctx.get("_new_mount") else [])
                                                                   | set(_who(ctx)))))
                 if key == "backup_custom" and not prev:
                     # с какой версией helper'а открыт алерт: сменилась - пропажа задания может быть
@@ -10453,6 +10502,10 @@ def _would_alert(s: Server, key: str, rules: dict, now: datetime) -> bool:
         if u is not None and u > now:
             mutes.add(k)
     level = int(st.get(key) or 0) or 2
+    if alert_mode.of(s) == alert_mode.CRITICAL and key in ("disk", "inode"):
+        # здесь от уровня зависит, придет ли алерт вообще: берем нынешний
+        level = _fill_raw(s, max((x[0] for x in (_disk_fill_samples(s, now) if key == "disk"
+                                                 else _inode_samples(s.last_report or {}))), default=0.0))
     if _muted(key, level, mutes):
         return False
     if onboard_mod.active(s, now) and not onboard_mod.cond_ok(key, level):

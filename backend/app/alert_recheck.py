@@ -68,7 +68,9 @@ def identity(obj) -> str:
               "port", "timeout_ms", "degraded_ms", "retries", "check_all_ips", "extra_paths",
               "check_ssl", "check_domain", "dns_type", "dns_expect", "dns_match", "dns_server") if isinstance(obj, Check) else (
                   "token_hash", "enabled", "created_at", "alert_mutes", "db_dumps_ok", "known_issues",
-                  *[c.key for c in Server.__table__.columns if "alert_" in c.key and c.key not in {"alert_state", "alert_fixed", "alert_mutes"}],
+                  *[c.key for c in Server.__table__.columns if "alert_" in c.key and c.key not in {
+                      # режим алертов решает, слать ли, а не что проверять: смена не мешает перепроверке
+                      "alert_state", "alert_fixed", "alert_mutes", "alert_mode"}],
                   "kube_expiry_warn_days", "disk_warn_percent", "disk_crit_percent", "offline_after_seconds",
                   "backup_audit_mutes", "backup_not_required", "kube_node_ignored", "kube_expiry_ignored",
                   "queue_alert_over", "backup_repo_mutes", "backup_repo_archive")

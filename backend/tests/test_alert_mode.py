@@ -14,8 +14,8 @@ from alembic.operations import Operations
 from sqlalchemy import select
 
 from app import (
-    alert_delivery, alert_mode, alerts, autoban, backup, collector, dev_mode, mute_watch, oom, request_watch,
-    settings_store, tg_bot, tg_buttons,
+    alert_delivery, alert_mode, alert_recheck, alerts, autoban, backup, collector, dev_mode, mem_starve, mute_watch,
+    oom, request_watch, settings_store, tg_bot, tg_buttons,
 )
 from app.config import Settings
 from app.db import Base, create_engine_and_factory
@@ -71,6 +71,8 @@ class Node:
         self.raid, self.disks, self.loops, self.queue = 2, [], 0, 0
         self.docker = "running"
         self.psi: dict = {}
+        self.mounts: dict[str, int] = {}  # еще разделы: точка монтирования -> %
+        self.inodes = 0
 
     def report(self) -> dict:
         ts = int(self.at.timestamp())
@@ -84,18 +86,21 @@ class Node:
         if self.oom:
             extras["oom"] = {"v": 1, "ts": ts - 5, "kills": copy.deepcopy(self.kills), "units": []}
         return {
-            "clock_unix": ts, "agent_version": "2.90.0", "disks": [{"mount": "/", "used": self.disk, "total": 100}],
+            "clock_unix": ts, "agent_version": "2.90.0", "disks": [
+                {"mount": m, "used": u, "total": 100, "inodes": 1000, "inodes_used": self.inodes * 10}
+                for m, u in {"/": self.disk, **self.mounts}.items()],
             "mem_total": 8 * GB, "mem_used": 4 * GB, "swap_total": 0, "extras": extras, **self.psi,
             "docker": {"access": True, "containers": [{"name": "app", "state": self.docker, "restarts": 0,
                                                        "policy": "unless-stopped"}]},
             "services": [{"kind": "rabbitmq", "source": "rabbitmq", "queues": [{"name": "jobs", "vhost": "/", "ready": self.queue}]}],
         }
 
-    def kill(self, kind: str, name: str = "java") -> None:
+    def kill(self, kind: str, name: str = "java", **extra) -> None:
         ts = self.at.timestamp() - 120
         self.kills.append({"ts": ts, "kind": kind, "pid": int(ts) % 100000, "name": name, "uid": 1001, "user": "web",
                            "anon": 900000, "memcg": "/docker/" + "ab" * 32 if kind == "memcg" else "/system.slice/app.service",
-                           "top": [], "mem": {"limit": 262144} if kind == "memcg" else {"ram": 8388068, "swap_total": 0}})
+                           "top": [], "mem": {"limit": 262144} if kind == "memcg" else {"ram": 8388068, "swap_total": 0},
+                           **extra})
 
     async def tick(self, minutes: int = 3, **fields) -> list[str]:
         """Один проход. Возвращает, что ушло."""
@@ -487,6 +492,9 @@ def _check_migration(conn) -> None:
     step("downgrade")
     back = {i: bool(d) for i, d in conn.execute(sa.text("SELECT id, is_dev FROM servers"))}
     assert back == {1: True, 2: True, 3: True, 4: False}  # "только аварии" -> ближайший тихий режим
+    left = [json.loads(s) if isinstance(s, str) else s for s in conn.execute(
+        sa.text("SELECT alert_state FROM servers WHERE id IN (1, 2) ORDER BY id")).scalars()]
+    assert left == [state, state]  # отметок "mq:" прежняя версия не знает
     step("upgrade")
     assert conn.execute(sa.text("SELECT alert_mode FROM servers WHERE id = 4")).scalar() == "prod"
 
@@ -528,3 +536,292 @@ async def test_history_has_no_silent_events(node):
     await node.run(60)
     async with node.factory() as s:
         assert list(await s.scalars(select(AlertEvent))) == []
+
+
+# --- находки ревью ---
+
+@pytest.mark.parametrize("kind", ["disk", "disk_health", "pressure", "oom"])
+async def test_outage_on_many_servers_is_repeated(node, kind):
+    """Авария сразу на трех серверах уходит одним сообщением: повторы и эскалация идут и о нем."""
+    async with node.factory() as s:
+        (await s.get(Server, 1)).alert_mode = "critical"
+        s.add_all([Server(name=f"web-{x}", token_hash=x, enabled=True, alert_mode="critical") for x in "bc"])
+        await s.commit()
+
+    def storm(critical: bool):
+        parts = []
+        for i, x in enumerate("abc", 1):
+            m = collector._server_alert_text(kind, f"web-{x}", "что-то случилось", "http://p/", ref=f"srv:{i}")
+            m.notice = {"source_id": i, "critical": critical}
+            parts.append(m)
+        out = alerts.merge_storm(parts)
+        assert len(out) == 1 and len(out[0].parts) == 3
+        return out[0]
+
+    ids = await tg_buttons.prepare(node.factory, [storm(True), storm(False)])
+    async with node.factory() as s:
+        got = [await tg_bot._still_wanted(s, await s.get(TgAlert, ids[i]), T0) for i in range(2)]
+    assert got == [True, False]
+
+
+@pytest.mark.calm
+async def test_disk_episode_closes_at_the_critical_threshold(node):
+    """97% -> алерт, почистили до 85% -> отбой, через двое суток 98% -> снова алерт."""
+    await node.run(3, alert_mode="critical")
+    node.disk = 97
+    assert len(await node.run(6)) == 1
+    node.disk = 93  # гистерезис: ниже порога, но не ниже 92%
+    assert await node.run(90) == []
+    node.disk = 85
+    got = await node.run(90)
+    assert len(got) == 1 and "✅" in got[0] and "ниже критичного порога, 85%" in got[0], got
+    st = await node.state()
+    assert st["disk"] == 1 and st[alert_mode.MARK + "disk"]  # в панели остается, серым
+    assert await node.tick(24 * 60) + await node.tick(24 * 60) + await node.run(9) == []
+    node.disk = 98
+    got = await node.run(6)
+    assert len(got) == 1 and "98%" in got[0], got
+    node.disk = 85
+    assert len(await node.run(90)) == 1
+    assert await node.run(240, alert_mode="prod") == []  # о 85% промолчали: на проде не залп
+
+
+@pytest.mark.parametrize("field", ["disk", "inode"])
+async def test_second_full_mount_is_news(node, field, monkeypatch):
+    """/data давно на 96%, потом заполнился /: о нем говорили бы впервые."""
+    await node.run(3, alert_mode="critical")
+    node.mounts = {"/data": 40}
+    if field == "inode":
+        fill = {"/": 40, "/data": 40}
+        real = node.report
+
+        def report():
+            rep = real()
+            for d in rep["disks"]:
+                d["inodes_used"] = fill[d["mount"]] * 10
+            return rep
+        monkeypatch.setattr(node, "report", report)
+
+        def put(mount, pct):
+            fill[mount] = pct
+    else:
+        def put(mount, pct):
+            if mount == "/":
+                node.disk = pct
+            else:
+                node.mounts[mount] = pct
+    put("/data", 96)
+    assert len(await node.run(30)) == 1
+    put("/", 99)
+    got = await node.run(30)
+    assert len(got) == 1 and ("99%" if field == "disk" else "inode на /<") in got[0], got
+    put("/", 40)
+    assert await node.run(60) == []  # /data все еще полон
+    put("/", 97)
+    assert await node.run(30) == []  # тот же эпизод, об обоих сказали
+    put("/", 40)
+    put("/data", 40)
+    got = await node.run(60)
+    assert len(got) == 1 and "✅" in got[0], got
+
+
+async def test_less_full_new_mount_is_news_too(node):
+    await node.run(3, alert_mode="critical")
+    node.mounts = {"/data": 99}
+    assert len(await node.run(6)) == 1
+    node.disk = 96
+    got = await node.run(30)
+    assert len(got) == 1 and "96%" in got[0], got
+
+
+async def test_prod_disk_episode_is_unchanged(node):
+    """На проде эпизод держится до нижнего порога и второй раздел не новость - как было."""
+    node.disk = 97
+    assert len(await node.run(6)) == 1
+    node.disk = 85
+    assert await node.run(90) == []
+    node.mounts = {"/data": 98}
+    assert await node.run(30) == []
+
+
+@pytest.mark.calm
+async def test_repeated_out_of_memory_waits_three_hours(node):
+    """Память кончилась снова вскоре после отбоя: повтор молчит 3 часа, а не почти 6."""
+    await node.run(3, alert_mode="critical")
+    node.psi = {**_THRASH}
+    assert len(await node.run(15)) == 1
+    node.psi = {"psi": {"io_full_60": 0.1}}
+    got = await node.run(100)
+    assert len(got) == 1 and "✅" in got[0], got
+    node.psi = {**_THRASH}
+    assert await node.run(165) == []
+    got = await node.run(30)
+    assert len(got) == 1 and "памят" in got[0].lower(), got
+    assert await node.run(60) == []
+
+
+@pytest.mark.calm
+async def test_out_of_memory_is_not_a_repeat_of_stuck_processes(node):
+    """На проде сказали о зависших процессах и об отбое: кончившаяся память - не повтор."""
+    node.psi = {**_STUCK}
+    assert len(await node.run(30)) == 1
+    node.psi = {"psi": {"io_full_60": 0.1}}
+    assert len(await node.run(100)) == 1
+    node.psi = {**_THRASH}
+    got = await node.run(15, alert_mode="critical")
+    assert len(got) == 1 and "памят" in got[0].lower(), got
+
+
+async def test_host_oom_is_not_held_by_container_oom(node):
+    """OOM контейнера на проде, перевели в "только аварии", кончилась память хоста: ждать час нечего."""
+    await node.run(3)
+    node.kill("memcg")
+    assert len(await node.run(6)) == 1
+    await node.run(3, alert_mode="critical")
+    node.kill("global")
+    assert len(await node.run(6)) == 1
+    node.kill("global")
+    assert await node.run(15) == []  # а повтор о хосте, как и раньше, собирается за час
+
+
+async def test_disk_alert_with_critical_level_switched_off(node):
+    """disk_crit_percent=0: в "только аварии" вместо него 95%, иначе о диске не узнать совсем."""
+    await node.run(3, alert_mode="critical", disk_crit_percent=0)
+    node.disk = 94
+    assert await node.run(60) == []
+    node.disk = 96
+    got = await node.run(6)
+    assert len(got) == 1 and "96%" in got[0], got
+    node.inodes = 97
+    got = await node.run(6)
+    assert len(got) == 1 and "inode" in got[0], got
+    off = {"disk_warn_percent": 0, "disk_alert_percent": 0, "disk_crit_percent": 0}
+    assert collector._fill_raw(Server(alert_mode="critical", **off), 95) == 3
+    assert collector._fill_raw(Server(alert_mode="prod", **off), 99) == 0
+    assert collector._fill_low(Server(alert_mode="dev", **off)) is None
+
+
+async def test_limit_of_all_pods_is_the_host(node):
+    """Лимит /kubepods.slice почти на всю память ноды: кончилась память сервера, а не пода."""
+    await node.run(3, alert_mode="critical")
+    node.kill("memcg", oom_memcg="/kubepods.slice", mem={"limit": 4 * 1024**2})
+    assert await node.run(6) == []
+    node.kill("memcg", oom_memcg="/kubepods.slice", mem={"limit": int(7.5 * 1024**2)})
+    assert len(await node.run(6)) == 1
+    async with node.factory() as s:
+        assert oom.problem_on_host(await s.get(Server, 1), node.at)
+
+
+@pytest.mark.parametrize("pct, named", [(99, True), (85, False)])
+async def test_maintenance_check_names_waiting_critical_disk(node, pct, named):
+    async with node.factory() as s:
+        srv = await s.get(Server, 1)
+        srv.alert_mode, srv.last_seen, srv.alert_state = "critical", T0, {"disk_since": T0.isoformat()}
+        srv.last_report = {"disks": [{"mount": "/", "used": pct, "total": 100}]}
+        s.add(MaintenanceWindow(title="Плановое", server_ids=[1], check_ids=[], verify=True,
+                                starts_at=T0 - timedelta(hours=2), ends_at=T0 - timedelta(minutes=30)))
+        await s.commit()
+    await collector.maintenance_tick(node.factory, node.cfg, T0)
+    assert len(node.sent) == 1 and ("web-a" in node.sent[0]) is named, node.sent
+
+
+@pytest.fixture
+def channel(node, monkeypatch):
+    """Канал, который можно выключить: пока выключен, сообщения ждут в очереди."""
+    state = {"up": True}
+
+    async def send(cfg, text, parse_mode=None):
+        if not state["up"]:
+            return alerts.SendErrors(["канал недоступен"])
+        node.sent.append(text)
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", send)
+    return state
+
+
+@pytest.mark.parametrize("quiet_mode", ["critical", "dev"])
+async def test_cancelled_in_queue_is_marked_unsaid(node, channel, quiet_mode):
+    """Сообщение ждало канала, сервер перевели в тихий режим: оно отменено, и отбоя без алерта нет."""
+    await node.run(3)
+    channel["up"], node.unit = False, True
+    assert await node.run(3) == []
+    assert (await node.state())["units"]
+    channel["up"] = True
+    assert await node.run(60, alert_mode=quiet_mode) == []
+    assert (await node.state())[alert_mode.MARK + "units"]
+    node.unit = False
+    assert await node.run(60, alert_mode="prod") == []
+
+
+async def test_cancelled_update_keeps_recovery_of_what_was_said(node, channel):
+    """О 82% сказали, 90% отменены в очереди: отбой нужен, о беде человек знает."""
+    node.disk = 82
+    assert len(await node.run(40)) == 1
+    channel["up"], node.disk = False, 90
+    assert await node.run(6) == []
+    channel["up"] = True
+    assert await node.run(60, alert_mode="critical") == []
+    node.disk = 40
+    got = await node.run(90)
+    assert len(got) == 1 and "✅" in got[0], got
+
+
+async def test_queued_recovery_of_unsaid_is_dropped(node, channel):
+    """Беда и отбой оба ждали канала, сервер перевели в "только аварии": не приходит ни то, ни другое."""
+    await node.run(3)
+    channel["up"], node.unit = False, True
+    await node.run(30)
+    node.unit = False
+    await node.run(60)
+    channel["up"] = True
+    assert await node.run(60, alert_mode="critical") == []
+
+
+async def test_queued_outage_and_its_recovery_come(node, channel):
+    """А об аварии, которую держал канал, человек узнает и в этом режиме."""
+    await node.run(3)
+    channel["up"], node.online = False, False
+    await node.run(9)
+    node.online = True
+    await node.run(6)
+    channel["up"] = True
+    got = await node.run(60, alert_mode="critical")
+    assert len(got) == 1 and "✅" in got[0] and "не на связи" in got[0], got
+
+
+async def test_repeats_of_alerts_sent_before_the_update(node):
+    """У отправленных до обновления нет признака аварии: решает текст."""
+    texts = [("disk", "🚨💽 web-a", None), ("disk", "🔴💽 web-a", None), ("pressure", "🔴🫁 web-a\nКончилась память", None),
+             ("pressure", "🔴🫁 web-a\nПроцессы зависли", None), ("disk_health", "🚨💽 web-a", {"critical": False})]
+    async with node.factory() as s:
+        srv = await s.get(Server, 1)
+        srv.alert_mode, srv.alert_state = "critical", {"disk": 3, "pressure": 2, "disk_health": 3}
+        rows = [TgAlert(ref="srv:1", kind=k, target="web-a", text=t, undo=u) for k, t, u in texts]
+        s.add_all(rows)
+        await s.commit()
+        assert [await tg_bot._still_wanted(s, r, T0) for r in rows] == [True, False, True, False, False]
+
+
+def test_outage_words_are_the_real_ones():
+    assert alert_mode.said_outage("pressure", mem_starve.what({}))
+    assert alert_mode.said_outage("oom", oom.WHAT_HOST) and not alert_mode.said_outage("oom", oom.WHAT_LIMIT[0])
+    assert alert_mode.said_outage("disk", str(collector._server_alert_text("disk", "a", "x", level=3)))
+
+
+async def test_news_about_growing_errors_is_not_repeated(node):
+    """Уровень вида критичный из-за RAID, а новость - о растущих ошибках: в режиме она не повторяется."""
+    m = collector._server_alert_text("disk_health", "web-a", "растут ошибки", ref="srv:1", level=3)
+    m.notice = {"critical": False}
+    ids = await tg_buttons.prepare(node.factory, [m])
+    async with node.factory() as s:
+        srv = await s.get(Server, 1)
+        srv.alert_mode, srv.alert_state = "critical", {"disk_health": 3}
+        assert await tg_bot._still_wanted(s, await s.get(TgAlert, ids[0]), T0) is False
+
+
+def test_mode_change_does_not_break_recheck():
+    a, b = (Server(name="a", token_hash="x", alert_mode=m) for m in ("prod", "critical"))
+    assert alert_recheck.identity(a) == alert_recheck.identity(b)
+    b.disk_crit_percent = 90
+    assert alert_recheck.identity(a) != alert_recheck.identity(b)

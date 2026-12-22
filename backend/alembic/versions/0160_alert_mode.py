@@ -5,7 +5,7 @@
 не нужен (раньше отбои там молчали все, теперь - только о промолчанном).
 
 Откат: "critical" становится сервером разработки - ближайшим тихим режимом: с "prod" на человека
-пошло бы все, от чего он отписался."""
+пошло бы все, от чего он отписался. Отметки "mq:" прежняя версия не знает - убираем."""
 
 import sqlalchemy as sa
 from alembic import op
@@ -49,5 +49,10 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.add_column("servers", sa.Column("is_dev", sa.Boolean(), nullable=False, server_default="0"))
-    op.get_bind().execute(sa.update(_srv).where(_srv.c.alert_mode != "prod").values(is_dev=True))
+    conn = op.get_bind()
+    conn.execute(sa.update(_srv).where(_srv.c.alert_mode != "prod").values(is_dev=True))
+    for sid, st in conn.execute(sa.select(_srv.c.id, _srv.c.alert_state)).all():
+        if isinstance(st, dict) and any(k.startswith("mq:") for k in st):
+            conn.execute(sa.update(_srv).where(_srv.c.id == sid).values(
+                alert_state={k: v for k, v in st.items() if not k.startswith("mq:")}))
     op.drop_column("servers", "alert_mode")

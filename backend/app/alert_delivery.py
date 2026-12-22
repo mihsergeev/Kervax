@@ -278,6 +278,44 @@ def _active_until(value, now):
     return value if value is not None and value > now else None
 
 
+async def _episode_fires(session, row) -> tuple[list, bool]:
+    """События беды в эпизоде этой строки и могло ли хоть одно дойти до человека ("attention" без
+    неясных попыток - канал отказал, не дошло)."""
+    fires = list(await session.scalars(select(NotificationEvent).where(
+        NotificationEvent.stream_key == row["stream_key"], NotificationEvent.episode == row["episode"],
+        NotificationEvent.phase != "recovery").order_by(NotificationEvent.seq)))
+    said = bool(fires) and bool(await session.scalar(select(NotificationDelivery.id).where(
+        NotificationDelivery.event_id.in_([event.id for event in fires]),
+        or_(NotificationDelivery.status.in_(("confirmed", "uncertain")),
+            NotificationDelivery.uncertain_count > 0)).limit(1)))
+    return fires, said
+
+
+async def _unsaid_recovery(session, row, message, source) -> bool:
+    """Отбой в режиме "только аварии", а сама беда до чата не дошла: пока ждала очереди, сервер
+    перевели в этот режим и ее отменили. Отбой об аварии уходит."""
+    if alert_mode.of(source) != alert_mode.CRITICAL or not row.get("stream_key"):
+        return False
+    fires, said = await _episode_fires(session, row)
+    return bool(fires) and not said and all(
+        alert_mode.quiet_message(alert_mode.CRITICAL, m.kind, getattr(m, "notice", None), str(m))
+        for m in (unpack(event.payload["message"]) for event in fires))
+
+
+async def _mark_unsaid(factory, cancelled) -> None:
+    """Отметить промолчанным то, что отменил режим сервера (app/alert_mode.py). Без отметки ушел бы
+    отбой без алерта. О прежнем в этом эпизоде сказали или после строки есть новое событие - не
+    трогаем: отбой нужен, а решает последнее событие."""
+    for row, message in cancelled:
+        async with factory() as session, session.begin():
+            fires, said = await _episode_fires(session, row)
+            _known, server = await _source(session, message)
+            if said or not fires or fires[-1].id != row["event_id"] or not isinstance(server, Server):
+                continue
+            await session.refresh(server, with_for_update=True)  # состояние тем временем пишет и сборщик
+            server.alert_state = alert_mode.cancelled(server.alert_state or {}, message)
+
+
 async def _source_policy(session, row, message, now):
     """True sends, False cancels, a timestamp defers without a POST attempt.
 
@@ -308,8 +346,10 @@ async def _source_policy(session, row, message, now):
             # cannot cancel that fact; current source/item policy handles it.
             if verified and (button.undo or {}).get("mute") and _utc(button.ts) >= occurred:
                 return False
-    if source is None or recovery:
+    if source is None:
         return True
+    if recovery:
+        return not (isinstance(source, Server) and await _unsaid_recovery(session, row, message, source))
     kind, level = message.kind, int(row.get("level") or 0)
     permanent = set(source.alert_mutes or [])
     if collector._muted(kind, level, permanent):
@@ -317,7 +357,9 @@ async def _source_policy(session, row, message, now):
     keys = set(getattr(message, "mutes", None) or [])
     notice = getattr(message, "notice", None) or {}
     # сервер перевели в тихий режим, пока сообщение ждало очереди (повторы сверяет бот, _srv_wanted)
-    if isinstance(source, Server) and not (row.get("payload") or {}).get("action") and alert_mode.quiet_message(alert_mode.of(source), kind, notice):
+    if isinstance(source, Server) and not (row.get("payload") or {}).get("action") and alert_mode.quiet_message(
+            alert_mode.of(source), kind, notice, str(message)):
+        row["mode_cancelled"] = True  # об этом не сказали: _mark_unsaid
         return False
     if isinstance(source, Server) and notice.get("instance"):
         prefix = {"unit_loop": "unit:", "queue": "qstuck:"}.get(kind)
@@ -905,7 +947,7 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
     claimed.sort(key=lambda row: (row["occurred_at"], row["payload"].get("batch_order", 0), row["id"]))
     if not claimed:
         return
-    allowed, rejected, obsolete, broken, unavailable = [], [], [], [], []
+    allowed, rejected, obsolete, broken, unavailable, unsaid = [], [], [], [], [], []
     deferred = defaultdict(list)
     for row in claimed:
         try:
@@ -916,6 +958,8 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
                 continue
             if not wanted:
                 obsolete.append(row["id"])
+                if row.get("mode_cancelled"):
+                    unsaid.append((row, message))
                 continue
             message = getattr(message, "delivery_replacement", message)
             configuration = await _configuration(factory, cfg, row, message)
@@ -938,6 +982,8 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
     if rejected:
         await store.finish(factory, [row["id"] for row, _, _ in rejected], owner, "rejected", checked_at,
                            error="DestinationChanged")
+    if unsaid:
+        await _mark_unsaid(factory, unsaid)  # до закрытия строк: оборвется - отмена повторится
     if obsolete:
         await store.finish(factory, obsolete, owner, "superseded", checked_at)
     if not allowed:

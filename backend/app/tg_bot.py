@@ -458,7 +458,7 @@ async def _srv_wanted(session, row: TgAlert, sid: int, now: datetime,
     if (s.snooze_until is not None and _aware(s.snooze_until) > now) or row.kind in _server_mutes(
             s, now, services=not infra):
         return False
-    if alert_mode.quiet_message(alert_mode.of(s), row.kind, row.undo):
+    if alert_mode.quiet_message(alert_mode.of(s), row.kind, row.undo, row.text or ""):
         return False  # тихий режим сервера (app/alert_mode.py)
     if keys:
         # глушили поштучно (кнопкой или в панели): все вещи алерта заглушены - не повторять

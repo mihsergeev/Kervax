@@ -901,9 +901,16 @@ def view(s: Server, now: datetime, pod_names: dict[str, str] | None = None) -> d
 
 # -- алерт --
 
-def on_host(e: dict) -> bool:
-    """Память кончилась у всего хоста, а не в лимите контейнера, пода или юнита."""
-    return e["kind"] == "global"
+_HOST_LIMIT = 0.9  # лимит cgroup от этой доли памяти сервера - это уже весь сервер
+
+
+def on_host(e: dict, ram: int | float | None = None) -> bool:
+    """Память кончилась у всего хоста, а не в лимите контейнера, пода или юнита. ram - память сервера в
+    байтах: у ноды кластера лимит стоит на /kubepods.slice, почти на всю память, и кончается он."""
+    if e["kind"] == "global":
+        return True
+    return bool(ram) and any(k["kind"] == "memcg" and ((k.get("mem") or {}).get("limit") or 0) * 1024 >= _HOST_LIMIT * ram
+                             for k in e["kills"])
 
 
 def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
@@ -915,12 +922,13 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
     текст для Telegram (что случилось, конкретика), "oom_host" - среди них память кончилась у всего
     хоста; в состояние они не идут). pod_names - имена подов
     по uid (collector.pod_uid_names): OOM в лимите пода называет под по имени, а не по uid. Состояние:
-    oom_end - конец последнего учтенного эпизода, oom_seen - учтенный счетчик ядра, oom_sent и
-    oom_sent_lvl - когда и с каким уровнем ушло сообщение, oom_held - эпизоды, отложенные до
-    конца часа после сообщения, oom_wait - когда вырос счетчик, а эпизода в журнале еще нет.
+    oom_end - конец последнего учтенного эпизода, oom_seen - учтенный счетчик ядра, oom_sent,
+    oom_sent_lvl и oom_sent_host - когда, с каким уровнем и о памяти ли всего хоста ушло
+    сообщение, oom_held - эпизоды, отложенные до конца часа после сообщения, oom_wait - когда вырос счетчик, а эпизода в журнале еще нет.
     mutes - заглушенное у сервера сейчас (mutes_now): заглушенные эпизоды учитываются молча.
     host_only - режим "только аварии" (app/alert_mode.py): так же молча учитывается все, кроме
-    нехватки памяти всего хоста; рост счетчика без журнала - тоже, чья это память, он не говорит."""
+    нехватки памяти всего хоста; рост счетчика без журнала - тоже, чья это память, он не говорит.
+    Сообщение не о хосте (до смены режима) час повторов не занимает."""
     now_ts = now.timestamp()
     ref = _f(rep.get("clock_unix")) or now_ts
     total = int(s.oom_total or 0)
@@ -939,13 +947,14 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
     sent_lvl = int(st.get("oom_sent_lvl") or 0)
     held = [str(x) for x in (st.get("oom_held") or [])]
     week = len([e for e in eps if e["start"] >= ref - 7 * 86400])
-    recent = bool(sent) and now_ts - sent < REPEAT_S
+    recent = bool(sent) and now_ts - sent < REPEAT_S and (not host_only or bool(st.get("oom_sent_host")))
+    ram = _f(rep.get("mem_total"))
     mutes = mutes or set()
     fresh = [e for e in eps if e["end"] > done]
     ready = [e for e in fresh if ref - e["end"] >= SETTLE]
     if ready:
         upd = {"oom_end": max(e["end"] for e in ready), "oom_seen": max(seen, total), "oom_wait": None}
-        ready = [e for e in ready if not episode_muted(e, mutes, failed, conts) and (not host_only or on_host(e))]
+        ready = [e for e in ready if not episode_muted(e, mutes, failed, conts) and (not host_only or on_host(e, ram))]
         if not ready:
             return None, {}, {**now_apply, **upd}
         lvl = max(level(e, failed) for e in ready)
@@ -956,13 +965,13 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
         short = episode_short(ready[-1], tz, failed, conts, pod_names, late=bool(late))
         return (lvl, text), {**upd, "oom_held": [], "oom_sent": now_ts, "oom_sent_lvl": lvl,
                              "oom_ep": ready[-1]["id"], "oom_short": short,
-                             "oom_host": any(map(on_host, ready))}, now_apply
+                             "oom_host": (host := any(on_host(e, ram) for e in ready)), "oom_sent_host": host}, now_apply
     if held and not recent:
         # час после сообщения прошел, а отложенное не сказано: одно сообщение про все (что не
         # заглушили, пока оно ждало)
         by_id = {e["id"]: e for e in eps}
         held = [i for i in held if not ("oom" in mutes or (i in by_id and episode_muted(by_id[i], mutes, failed, conts)))
-                and (not host_only or (i in by_id and on_host(by_id[i])))]
+                and (not host_only or (i in by_id and on_host(by_id[i], ram)))]
         if not held:
             return None, {}, {**now_apply, "oom_held": []}
         last = next((by_id[i] for i in reversed(held) if i in by_id), None)
@@ -977,7 +986,8 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
             text = f"нехватка памяти (OOM) повторялась: с прошлого сообщения еще {len(held)} раз"
             link = {"oom_short": ("Отложенное уведомление: повторы OOM", ["Время событий неизвестно"])}
         return (lvl, text), {"oom_held": [], "oom_sent": now_ts, "oom_sent_lvl": lvl, **link,
-                             "oom_host": any(on_host(by_id[i]) for i in held if i in by_id)}, now_apply
+                             "oom_host": (host := any(on_host(by_id[i], ram) for i in held if i in by_id)),
+                             "oom_sent_host": host}, now_apply
     if total > seen and not fresh:
         wait = _f(st.get("oom_wait"))
         if any(e["end"] >= (wait or now_ts) - 600 for e in eps):
@@ -995,7 +1005,7 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
             return None, {}, {**now_apply, **upd, "oom_held": held + [f"c{total}"]}
         victim = (s.oom_victim or "").strip()
         text = f"нехватка памяти (OOM): ядро убило {total - seen} процесс(ов)" + (f", последний {victim}" if victim else "")
-        return (1, text), {**upd, "oom_held": [], "oom_sent": now_ts, "oom_sent_lvl": 1,
+        return (1, text), {**upd, "oom_held": [], "oom_sent": now_ts, "oom_sent_lvl": 1, "oom_sent_host": False,
                            "oom_short": counter_short(victim)}, now_apply
     return None, {}, now_apply
 
@@ -1016,7 +1026,8 @@ def _today(s: Server, now: datetime, pod_names: dict[str, str] | None) -> list[d
 
 def problem_on_host(s: Server, now: datetime, pod_names: dict[str, str] | None = None) -> bool:
     """Есть ли среди эпизодов строки problem() нехватка памяти всего хоста."""
-    return any(map(on_host, _today(s, now, pod_names)))
+    ram = _f((s.last_report or {}).get("mem_total"))
+    return any(on_host(e, ram) for e in _today(s, now, pod_names))
 
 
 def problem(s: Server, now: datetime, pod_names: dict[str, str] | None = None) -> tuple[int, str, str] | None:

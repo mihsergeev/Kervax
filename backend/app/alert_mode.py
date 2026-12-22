@@ -7,12 +7,14 @@
 
 Только аварии (loud): список белый - вид, которого в нем нет, молчит, новые виды тоже.
 - offline - сервер не на связи, в том числе "связь то есть, то нет";
-- disk, inode - только критичный порог: дальше писать некуда, и сервер встает;
+- disk, inode - только критичный порог (выключен - 95%): дальше писать некуда, и сервер встает. По
+  нему эпизод и закрывается, а еще один заполненный раздел - новая авария;
 - disk_health - только отказ: развалился массив, диск пропал, не отвечает или сам считает себя
   неисправным. Растущие ошибки и износ молчат;
 - pressure - только когда память кончилась на всем сервере (thrash). Нагрузка на диск и зависшие
   процессы молчат;
-- oom - только когда память кончилась у всего хоста. Контейнер, уперевшийся в свой лимит, молчит.
+- oom - только когда память кончилась у всего хоста или в лимите почти на всю его память (поды ноды
+  кластера вместе). Контейнер, уперевшийся в свой лимит, молчит.
 До остального (температура, сеть, службы, бэкапы) дело доходит само: стало совсем плохо - сервер
 перестает отвечать, и об этом придет offline.
 
@@ -26,7 +28,7 @@
 - промолчанное, которое стало аварией (диск 85% -> 95%), - новый алерт, а не продолжение."""
 from __future__ import annotations
 
-from app import dev_mode, report_data
+from app import dev_mode, report_data, tg_fmt
 
 PROD, DEV, CRITICAL = "prod", "dev", "critical"
 MODES = (PROD, DEV, CRITICAL)
@@ -77,11 +79,21 @@ def quiet_now(s, kind: str, level: int) -> bool:
     return quiet(of(s), kind, level, {"res": (s.alert_state or {}).get("pressure_res")})
 
 
-def quiet_message(mode: str, kind: str, notice: dict | None) -> bool:
+def said_outage(kind: str, text: str) -> bool:
+    """Авария ли это, по тексту сообщения: для отправленных до появления notice["critical"]. Критичный
+    уровень - первым эмодзи, кончившаяся память - своими словами (mem_starve.what, oom.WHAT_HOST)."""
+    if kind in ("disk", "inode", "disk_health"):
+        return text.startswith(tg_fmt.LEVEL[_FAIL])
+    return kind in ("pressure", "oom") and "Кончилась память" in text
+
+
+def quiet_message(mode: str, kind: str, notice: dict | None, text: str = "") -> bool:
     """Сообщение о беде не уходит. Авария ли это, записал srv_fire (notice["critical"]): к отправке
-    условия вида уже нет. "known" - напоминание, сборщик отобрал его по видам сам."""
+    условия вида уже нет. Не записано (алерт старой версии) - решает текст, если он дан. "known" -
+    напоминание, сборщик отобрал его по видам сам."""
     if mode == CRITICAL:
-        return kind not in ("offline", "known") and not (notice or {}).get("critical")
+        hot = (notice or {}).get("critical")
+        return kind not in ("offline", "known") and not (said_outage(kind, text) if hot is None else hot)
     return mode == DEV and dev_mode.quiet(kind)
 
 
@@ -113,6 +125,15 @@ def sweep(st: dict) -> bool:
     for k in gone:
         del st[k]
     return bool(gone)
+
+
+def cancelled(st: dict, message) -> dict:
+    """Состояние после отмены сообщения в очереди: сервер перевели в тихий режим, пока оно ждало. Алерт
+    записан открытым, как будто сообщение ушло, поэтому нужна та же отметка, что у промолчанного сразу."""
+    key, notice = _key(message), getattr(message, "notice", None) or {}
+    if notice.get("phase") == "event" and not str(notice.get("occurrence")).startswith("flap:"):
+        return st
+    return {**st, MARK + key: 1} if is_open(st, key) or st.get(f"flap_{key}_muted") else st
 
 
 def _key(message) -> str:
