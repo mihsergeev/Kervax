@@ -18,7 +18,7 @@ from tests.root_sh import body, need_sh, run
 from tests.test_docker_risk import _c, _rep, _srv
 from tests.test_docker_risk_fix import _blocks, _cm, _cmd, _ids
 
-BAK, UPD = ".bak-kervax-host", ".bak-kervax-upd"
+BAK, UPD = ".bak-kervax-host-web", ".bak-kervax-upd-web"
 YML = b"services:\n  web:\n    image: grafana/grafana:13.1.0\n    privileged: true\n  db:\n    privileged: true\n"
 KEPT = "копия уже есть, оставлена прежняя: файл с тех пор менялся"
 
@@ -243,13 +243,13 @@ def test_old_copy_is_not_used_for_a_new_change(tmp_path):
     old.write_bytes(b"month ago\n")
     os.utime(old, (time.time() - 30 * 86400,) * 2)
     assert "старая копия оставлена с датой в имени" in run(tmp_path, _cmd(_risk(), "priv_off"))
-    assert old.read_bytes() == YML and [p.read_bytes() for p in _files(y, BAK + ".")] == [b"month ago\n"]
+    assert old.read_bytes() == YML and [p.read_bytes() for p in _files(y, BAK + ".20")] == [b"month ago\n"]
     # копия с тем же содержимым, но старым временем файла: она свежая, раз файл с ней совпал
     y.write_bytes(YML)
     os.utime(old, (time.time() - 30 * 86400,) * 2)
     run(tmp_path, _cmd(_risk(), "priv_off"))
     run(tmp_path, _cmd(_risk(), "bak"))
-    assert old.read_bytes() == YML and len(_files(y, BAK + ".")) == 1
+    assert old.read_bytes() == YML and len(_files(y, BAK + ".20")) == 1
 
 
 def test_undo_leaves_the_admins_own_copy_and_the_current_file(monkeypatch, tmp_path):
@@ -262,9 +262,138 @@ def test_undo_leaves_the_admins_own_copy_and_the_current_file(monkeypatch, tmp_p
     assert y.read_bytes() == YML
     assert run(tmp_path, cmd["img_set"])[-1] == "образ заменен"
     y.write_bytes(y.read_bytes() + b"# later\n")
-    run(tmp_path, cmd["c_undo"])
+    # после правки файл меняли еще: чужое не снимаем, показываем его и команду, если вернуть все равно
+    out = run(tmp_path, cmd["c_undo"])
+    assert compose_cmd.STOP_LATE in out and "> # later" in out and y.read_bytes().endswith(b"# later\n")
+    assert out[-1].startswith("sudo cp -- '") and out[-1].endswith(f"{UPD}' '{out[-1].split(chr(39))[1][:-len(UPD)]}'")
+    assert "up -d" not in (tmp_path / "log").read_text(encoding="utf-8")
+    y.write_bytes(y.read_bytes()[:-8])
+    now = y.read_bytes()
+    assert "<     image: grafana/grafana:13.2" in run(tmp_path, cmd["c_undo"])  # что откат меняет, видно
     assert y.read_bytes() == YML and mine.read_bytes() == b"mine\n"
-    assert [p.read_bytes().endswith(b"# later\n") for p in _files(y, ".before-undo-")] == [True]
+    assert [p.read_bytes() for p in _files(y, ".before-undo-")] == [now]
+
+
+TWO = b"services:\n  web:\n    image: a\n    privileged: true\n  app:\n    image: b\n    privileged: true\n"
+
+
+def _app(sid):
+    [b] = _blocks(_rep(_c("stack_app_1", "shop/app:1", priv=True, compose=_cm("app", d="/app/stack"))))
+    return _cmd(b, sid)
+
+
+def test_two_edits_of_one_file_are_undone_one_by_one(tmp_path):
+    """privileged снят у web, через час у app: откат app не возвращает его web, откат web не снимает правку
+    app молча, а останавливается, пока ее не откатят."""
+    y = _project(tmp_path, TWO)
+    web, app = _risk(), {"L_SERVICE": "app"}
+    for sid in ("bak", "priv_off"):
+        run(tmp_path, _cmd(web, sid))
+    first = y.read_bytes()
+    for sid in ("bak", "priv_off"):
+        run(tmp_path, _app(sid), **app)
+    both = y.read_bytes()
+    assert first.count(b"true") == 1 and both.count(b"true") == 0
+    out = run(tmp_path, _cmd(web, "undo"))
+    assert compose_cmd.STOP_LATE in out and ">     privileged: false" in out and y.read_bytes() == both
+    run(tmp_path, _app("undo"), **app)
+    assert y.read_bytes() == first
+    run(tmp_path, _cmd(web, "undo"))
+    assert y.read_bytes() == TWO
+
+
+def test_second_edit_of_the_same_kind_takes_a_new_copy(monkeypatch, tmp_path):
+    """Обновили 13.1 на 13.2, админ дописал свое, в тот же день обновили еще раз: откат - к виду перед вторым."""
+    y = _project(tmp_path)
+    cmd = _soft(monkeypatch)
+    run(tmp_path, cmd["img_set"])
+    y.write_bytes(YML.replace(b"services:", b"# mine\nservices:"))
+    mine = y.read_bytes()
+    assert run(tmp_path, cmd["c_bak"]) == [KEPT]
+    assert "копия снята заново перед этой правкой, прежняя оставлена с датой в имени" in run(tmp_path, cmd["img_set"])
+    assert Path(f"{y}{UPD}").read_bytes() == mine and [p.read_bytes() for p in _files(y, UPD + ".20")] == [YML]
+    run(tmp_path, cmd["c_undo"])
+    assert y.read_bytes() == mine
+    assert not _files(y, ".new")
+
+
+def test_undo_covers_the_manual_part_of_the_fix(tmp_path):
+    """Сокет: строку убирает sed, прокси админ вписывает руками, up принимает это за ту же правку. Но если
+    после копии файл менял другой шаг панели, up его себе не присваивает."""
+    sock = b"    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"
+    yml = TWO.replace(b"    image: a\n    privileged: true\n", b"    image: a\n" + sock)
+    y = _project(tmp_path, yml)
+    b = _risk(priv=False, binds=["/var/run/docker.sock"])
+    assert run(tmp_path, _cmd(b, "sock_rm"))[-1] == "файл изменен"
+    y.write_bytes(y.read_bytes() + b"  docker-api:\n    image: proxy\n")
+    assert compose_cmd.STOP_LATE in run(tmp_path, _cmd(b, "undo"))
+    run(tmp_path, _cmd(b, "up"))
+    out = run(tmp_path, _cmd(b, "undo"))
+    assert y.read_bytes() == yml and "<   docker-api:" in out
+    run(tmp_path, _cmd(b, "sock_rm"))
+    time.sleep(1.1)
+    run(tmp_path, _app("priv_off"), L_SERVICE="app")
+    run(tmp_path, _cmd(b, "up"))
+    now = y.read_bytes()
+    assert compose_cmd.STOP_LATE in run(tmp_path, _cmd(b, "undo")) and y.read_bytes() == now
+
+
+def test_other_file_of_the_project_is_left_alone(tmp_path):
+    """Файлов два, правка тронула один: второй, который потом меняли, откат не трогает и не мешает ему."""
+    y = _project(tmp_path)
+    y2 = y.parent / "b.yml"
+    y2.write_bytes(b"services:\n  web:\n    environment: [A=1]\n")
+    files = "/app/stack/docker-compose.yml,/app/stack/b.yml"
+    b = _risk(compose=_cm("web", d="/app/stack", files=files))
+    run(tmp_path, _cmd(b, "priv_off"), L_FILES=files)
+    y2.write_bytes(b"other\n")
+    assert "эта правка файл не меняла, он оставлен как есть" in run(tmp_path, _cmd(b, "undo"), L_FILES=files)
+    assert y.read_bytes() == YML and y2.read_bytes() == b"other\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sed из Git for Windows сам меняет CRLF")
+def test_windows_line_ends_are_named(tmp_path):
+    y = _project(tmp_path, YML.replace(b"privileged: true", b"privileged: 'true'").replace(b"\n", b"\r\n"))
+    out = run(tmp_path, _cmd(_risk(), "priv_off"))
+    assert out[-1].startswith("НЕ ИЗМЕНЕНО") and any("CRLF" in x for x in out)
+    y.write_bytes(YML)
+    assert not any("CRLF" in x for x in run(tmp_path, _cmd(_risk(), "priv_off")))
+
+
+def test_preload_list_is_changed_only_in_its_service(tmp_path):
+    line = b"    command: postgres -c shared_preload_libraries=timescaledb\n"
+    yml = b"services:\n  other:\n" + line + b"  web:\n" + line
+    y = _project(tmp_path, yml)
+    cfg = {"role": "app", "su": "on", "spl_src": "command line", "spl": "timescaledb", "cproj": "stack", "csvc": "web",
+           "cfiles": "/app/stack/docker-compose.yml", "cdir": "/app/stack"}
+    st = {s["id"]: s["cmd"] for s in db_health.pgss_fix({"engine": "pg", "container": "stack_web_1", "load": {"pss": "off"}, "cfg": cfg}, {})}
+    assert run(tmp_path, st["pgss_compose"])[-1] == "pg_stat_statements добавлен"
+    assert y.read_bytes() == yml[:-1] + b",pg_stat_statements\n"
+    # у соседа есть, у своего строки нет - не успех
+    y.write_bytes(b"services:\n  other:\n" + line[:-1] + b",pg_stat_statements\n  web:\n    image: a\n")
+    assert run(tmp_path, st["pgss_compose"])[-1].startswith("НЕ ДОБАВЛЕНО")
+
+
+@pytest.mark.parametrize("owned,want", [
+    ("1000 1000 -rw-r--r-- bob bob", ["chown 0"]), ("1000 1000 -rw-rw-r-- bob bob", ["chown 0", "chmod g-w"]),
+    ("0 990 -rwxrwsr-x root docker", ["chmod g-w"]), ("0 0 -rw-rw-rw- root root", ["chmod go-w"]), ("0 0 -rw-r--rw- root root", ["chmod o-w"]),
+    ("0 0 -rwxrwxrwt root root", []), ("999 990 -rw-r--r-- kervax kervax", [])])
+def test_owner_stop_says_how_to_close_the_path(tmp_path, owned, want):
+    y = _project(tmp_path)
+    out = run(tmp_path, _cmd(_risk(), "bak"), OWN_PATH="*/docker-compose.yml", OWNED=owned)
+    tips = [x for x in out if x.startswith("sudo ")]
+    assert compose_cmd.STOP_OWNER in out and [x[5:].split(" -- ")[0] for x in tips] == want
+    assert all(x.endswith("/stack/docker-compose.yml'") and " -- '/" in x for x in tips)
+    assert ("этот путь принадлежит агенту kervax, так быть не должно: проверьте, откуда он" in out) is owned.startswith("999")
+    assert y.read_bytes() == YML
+
+
+def test_path_in_the_tip_is_quoted(tmp_path):
+    need_sh()
+    fn = compose_cmd._FUNCS["hint"]
+    for name, want in (("it's $(id) x", "'it'\\''s $(id) x'"), ("a\tb", None), ("имя", None)):
+        out = run(tmp_path, f"po=0 ku=999\n{fn}\nhint '" + name.replace("'", "'\\''") + "'", OWN_PATH="*", OWNED="1000 1000 -rw-r--r-- bob bob")
+        assert [x for x in out if x.startswith("sudo ")] == ([f"sudo chown 0 -- {want}"] if want else [])
 
 
 def test_proxy_steps_repeat_after_a_failure(tmp_path):
@@ -299,31 +428,76 @@ def test_previous_image_is_tagged_once(monkeypatch, tmp_path):
 # --- данные томов --------------------------------------------------------------------------------
 def _arc(tmp_path, cmd):
     (tmp_path / "arc").mkdir(exist_ok=True)
-    return cmd.replace("/var/backups/kervax-upgrade", "/app/stack/../arc"), tmp_path / "arc" / "stack_web_1.data.tgz"
+    return cmd.replace("/var/backups/kervax-upgrade", "/app/stack/../arc").replace('[ ! -d "${x%% -> *}" ]', "false")  # каталогов хоста нет
 
 
-MNT = "/srv/data -> /data\n/var/run/docker.sock -> /var/run/docker.sock\n/proc -> /host/proc\n/ -> /rootfs"
+A, B = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+OLD, NEW = "grafana/grafana:13.1.0", "grafana/grafana:13.2"
+MOUNTS = "/srv/data -> /data\n/var/run/docker.sock -> /var/run/docker.sock\n/proc -> /host/proc\n/ -> /rootfs"
+MNT = '/data -> "target=/data",type=bind,"source=/srv/data"'
+DATA = {"MOUNTS": MOUNTS, "MNT": MNT, "DESTS": "/data\n/data/sub\n/etc/other"}
+
+
+def _tgz(tmp_path, image=A):
+    return tmp_path / "arc" / f"stack_web_1.{image[7:19]}.data.tgz"
+
+
+def _log(tmp_path, clear=False):
+    p = tmp_path / "log"
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    if clear:
+        p.unlink(missing_ok=True)
+    return text
 
 
 def test_data_archive_is_never_replaced_by_a_bad_one(monkeypatch, tmp_path):
     _project(tmp_path)
-    save, tgz = _arc(tmp_path, _soft(monkeypatch, vols=["/var/lib/docker/volumes/a/_data"])["c_data"])
-    save = save.replace('[ ! -d "${x%% -> *}" ]', "false")  # каталогов хоста в тесте нет
-    env = {"MOUNTS": MNT, "RUNS": "sha256:a"}
+    save, tgz = _arc(tmp_path, _soft(monkeypatch, vols=["/var/lib/docker/volumes/a/_data"])["c_data"]), _tgz(tmp_path)
+    env = {**DATA, "RUNS": A, "IMG": OLD}
     for fail in ("1", "cut"):  # ошибка tar и оборванный архив при коде 0
         assert "НЕ СОХРАНЕНО: tar в контейнере не сработал, прежний архив на месте, данные скопируйте руками" in run(tmp_path, save, TAR_FAIL=fail, **env)
-    log = (tmp_path / "log").read_text(encoding="utf-8")
-    assert not tgz.exists() and log.endswith("start stack_web_1\n")  # контейнер запущен и после сбоя
+    assert not tgz.exists() and _log(tmp_path).endswith("start stack_web_1\n")  # контейнер запущен и после сбоя
     assert "архив данных готов" in run(tmp_path, save, **env)
     good = tgz.read_bytes()
-    log = (tmp_path / "log").read_text(encoding="utf-8")
     # tar - внутри контейнера, папки - как он их видит, без системных
-    assert ("run --rm --network none --user 0 --volumes-from stack_web_1:ro --entrypoint tar sha256:a -czf - -C / ./data\n") in log
-    assert "архив уже есть, оставлен прежний: ему меньше суток" in run(tmp_path, save, **env)
-    os.utime(tgz, (time.time() - 30 * 86400,) * 2)
+    assert f"run --rm --network none --user 0 --volumes-from stack_web_1:ro --entrypoint tar {A} -czf - -C / ./data\n" in _log(tmp_path)
+    assert Path(f"{tgz}.info").read_text(encoding="utf-8").split("\n") == [A, OLD, "./data", ""]
     run(tmp_path, save, TAR_FAIL="1", **env)
     assert tgz.read_bytes() == good
-    assert "НЕ СОХРАНЕНО: у контейнера нет папок и томов с данными" in run(tmp_path, save, RUNS="sha256:a")
+    assert "НЕ СОХРАНЕНО: у контейнера нет папок и томов с данными" in run(tmp_path, save, RUNS=A)
+
+
+def test_image_without_tar_does_not_stop_the_container(monkeypatch, tmp_path):
+    _project(tmp_path)
+    save = _arc(tmp_path, _soft(monkeypatch, vols=["/v"])["c_data"])
+    out = run(tmp_path, save, **DATA, RUNS=A, IMG=OLD, NOTAR="1")
+    assert out[-1] == "НЕ СОХРАНЕНО: в образе нет tar или gzip, контейнер не останавливали, данные скопируйте руками"
+    assert "\nstop " not in _log(tmp_path) and not list((tmp_path / "arc").iterdir())
+
+
+def test_archive_belongs_to_the_image_it_was_taken_on(monkeypatch, tmp_path):
+    """Образ тот же - архив свежий, прежний с датой в имени. Образ уже другой - прежний не тронут, и откат
+    берет его, а не архив уже обновленных данных. О старых архивах скрипт напоминает."""
+    y = _project(tmp_path)
+    cmd = _soft(monkeypatch, vols=["/v"])
+    save, undo = _arc(tmp_path, cmd["c_data"]), _arc(tmp_path, cmd["c_undo_data"])
+    warn = "прежние архивы этого контейнера занимают место, ненужные удалите:"
+    assert warn not in run(tmp_path, save, **DATA, RUNS=A, IMG=OLD)
+    _tgz(tmp_path).write_bytes(b"morning")
+    out = run(tmp_path, save, **DATA, RUNS=A, IMG=OLD)
+    old = [p for p in (tmp_path / "arc").glob("*.data.tgz.20*") if not p.name.endswith(".info")]
+    assert _tgz(tmp_path).read_bytes() != b"morning" and [p.read_bytes() for p in old] == [b"morning"]
+    assert "прежний архив этого же образа оставлен с датой в имени" in out and old[0].name in out[out.index(warn) + 1]
+    run(tmp_path, cmd["img_set"])
+    before = _tgz(tmp_path).read_bytes()
+    assert _tgz(tmp_path).name in "".join(run(tmp_path, save, **DATA, RUNS=B, IMG=NEW))
+    assert _tgz(tmp_path).read_bytes() == before and _tgz(tmp_path, B).exists()
+    os.utime(_tgz(tmp_path), (time.time() - 9 * 86400,) * 2)
+    out = run(tmp_path, undo, **DATA, RUNS=B)
+    i = out.index("данные вернутся к этому архиву, все записанное после него пропадет:")
+    assert _tgz(tmp_path).name in out[i + 1] and y.read_bytes() == YML  # дата и размер - в ls -lh
+    _tgz(tmp_path).unlink()
+    assert run(tmp_path, undo, **DATA, RUNS=B)[-1] == compose_cmd.STOP_NOARC
 
 
 def test_data_is_restored_inside_the_container(monkeypatch, tmp_path):
@@ -331,21 +505,37 @@ def test_data_is_restored_inside_the_container(monkeypatch, tmp_path):
     cmd = _soft(monkeypatch, vols=["/var/lib/docker/volumes/a/_data"])
     run(tmp_path, cmd["img_set"])
     new = y.read_bytes()
-    undo, tgz = _arc(tmp_path, cmd["c_undo_data"])
+    undo, tgz = _arc(tmp_path, cmd["c_undo_data"]), _tgz(tmp_path)
     assert not [x for x in body(cmd["c_undo_data"]) if x.startswith("tar ")]  # от root по папкам хоста - никогда
-    assert compose_cmd.STOP_COPY in run(tmp_path, undo)
+    assert run(tmp_path, undo, **DATA)[-1] == compose_cmd.STOP_NOARC
     tgz.write_bytes(b"not gzip")
-    assert run(tmp_path, undo)[-1] == compose_cmd.STOP_ARC and y.read_bytes() == new
+    Path(f"{tgz}.info").write_bytes(f"{A}\n{OLD}\n./data\n".encode())
+    assert run(tmp_path, undo, **DATA)[-1] == compose_cmd.STOP_ARC and y.read_bytes() == new
     import gzip
     tgz.write_bytes(gzip.compress(b"DATA\n"))
-    run(tmp_path, undo, RUNS="sha256:a")
-    log = (tmp_path / "log").read_text(encoding="utf-8")
+    # тома из архива у контейнера уже нет
+    assert run(tmp_path, undo, MNT='/data2 -> "target=/data2",type=bind,"source=/x"')[-1] == compose_cmd.STOP_ARC and y.read_bytes() == new
+    assert compose_cmd.STOP_OWNER in run(tmp_path, undo, **DATA, OWN_PATH="*/arc", OWNED="999 990 drwxr-xr-x kervax kervax") and y.read_bytes() == new
+    run(tmp_path, undo, **DATA)
+    log = _log(tmp_path, clear=True)
     assert y.read_bytes() == YML and log.index("\nstop stack_web_1\n") < log.index("DATA")
-    assert "run --rm -i --network none --user 0 --volumes-from stack_web_1 --entrypoint tar sha256:a -xzpf - -C /\n" in log
+    # том - только тот, что возвращаем: через --volumes-from симлинк в нем вел бы в соседний
+    assert (f'run --rm -i --network none --user 0 --mount "target=/data",type=bind,"source=/srv/data" --entrypoint tar {A}'
+            " -xzpf - -C / --exclude=./data/sub ./data\n") in log and "--volumes-from" not in log
     # распаковалось не все - контейнер не поднимаем и говорим
-    (tmp_path / "log").unlink()
-    assert run(tmp_path, undo, UNTAR_FAIL="1")[-1].startswith("НЕ ВОССТАНОВЛЕНО")
-    assert " up -d " not in (tmp_path / "log").read_text(encoding="utf-8")
+    assert run(tmp_path, undo, **DATA, UNTAR_FAIL="1")[-1].startswith("НЕ ВОССТАНОВЛЕНО")
+    assert " up -d " not in _log(tmp_path)
+
+
+def test_undo_of_a_pull_takes_the_archive_by_image_id(monkeypatch, tmp_path):
+    """latest до и после pull - одно имя: архив прежнего образа узнаем по id под kervax-old."""
+    _project(tmp_path)
+    monkeypatch.setattr(software, "_DATAFUL", frozenset({"nginx"}))
+    cmd = _soft(monkeypatch, "nginx:latest", "nginx-1.27", ver={"NGINX_VERSION": "1.27.4"}, vols=["/v"])
+    for image in (A, B):
+        run(tmp_path, _arc(tmp_path, cmd["c_data"]), **DATA, RUNS=image, IMG="nginx:latest")
+    out = run(tmp_path, _arc(tmp_path, cmd["pull_undo_data"]), **DATA, OLD=A)
+    assert _tgz(tmp_path).name in out[out.index("данные вернутся к этому архиву, все записанное после него пропадет:") + 1]
 
 
 # --- правка файла --------------------------------------------------------------------------------
@@ -407,7 +597,8 @@ def test_env_file_of_the_project(tmp_path):
     env.write_bytes(b"COMPOSE_FILE=/tmp/evil.yml\n")
     kervax = "999 990 -rw-r--r-- kervax kervax"
     out = run(tmp_path, _cmd(b, "up"), OWN_PATH="*/.env", OWNED=kervax)
-    assert out[-2] == compose_cmd.STOP_OWNER and out[-1].endswith("/stack/.env")  # какой путь помешал
+    i = out.index(compose_cmd.STOP_OWNER)
+    assert out[i + 1].endswith("/stack/.env")  # какой путь помешал
     # проект запускали с --env-file: он же и передается, владелец проверяется
     env.rename(y.parent / "prod.env")
     run(tmp_path, _cmd(b, "up"), L_ENV="/app/stack/prod.env")
@@ -423,7 +614,7 @@ def test_root_project_in_the_home_of_a_user(tmp_path):
     assert Path(f"{y}{BAK}").exists()
     for owned in ("999 990 drwxr-xr-x kervax kervax", "1000 33 drwxrwxr-x bob www", "1000 1000 drwxrwxrwx bob bob"):
         out = run(tmp_path, _cmd(_risk(), "priv_off"), OWN_PATH=f"*/{tmp_path.name}", OWNED=owned)
-        assert out[-2] == compose_cmd.STOP_OWNER and out[-1].endswith(tmp_path.name) and y.read_bytes() == YML, owned
+        assert out[out.index(compose_cmd.STOP_OWNER) + 1].endswith(tmp_path.name) and y.read_bytes() == YML, owned
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="нужен root: настоящие chown и stat")

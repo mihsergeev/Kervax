@@ -2784,8 +2784,8 @@ const EN: Record<string, string> = {
     'Restart PostgreSQL ({unit}) so the library loads: the database is down for a few seconds, applications lose their connections and have to reconnect, better at a quiet time.',
   'Перезапустить PostgreSQL, чтобы библиотека загрузилась: база недоступна несколько секунд, приложения теряют соединения и должны переподключиться. На Debian и Ubuntu postgresql перезапускает все кластеры, один - postgresql@<версия>-<кластер> (systemctl list-units postgresql*), на RHEL юнит бывает postgresql-<версия>.':
     'Restart PostgreSQL so the library loads: the database is down for a few seconds, applications lose their connections and have to reconnect. On Debian and Ubuntu postgresql restarts every cluster, a single one is postgresql@<version>-<cluster> (systemctl list-units postgresql*), on RHEL the unit may be postgresql-<version>.',
-  'Параметр задан в command сервиса {svc} в compose, и ALTER SYSTEM его не перебьет: правится compose. Копия файла рядом (.bak-kervax), sed дописывает pg_stat_statements к shared_preload_libraries, diff показывает измененные строки. Должна поменяться одна, у {svc}: если поменялись и чужие или последняя строка - НЕ ДОБАВЛЕНО (значение задано иначе, через переменную), верните копию и поправьте руками.':
-    'The parameter is set in the command of the {svc} service in compose, and ALTER SYSTEM does not override it: compose is edited. A copy of the file next to it (.bak-kervax), sed adds pg_stat_statements to shared_preload_libraries, diff shows the changed lines. Exactly one must change, in {svc}: if others changed too or the last line says NOT ADDED (the value is set another way, through a variable), restore the copy and edit by hand.',
+  'Параметр задан в command сервиса {svc} в compose, и ALTER SYSTEM его не перебьет: правится compose. Копия файла рядом (.bak-kervax-pgss-{svc}), sed дописывает pg_stat_statements к shared_preload_libraries, diff показывает измененные строки. Должна поменяться одна, у {svc}: если поменялись и чужие или последняя строка - НЕ ДОБАВЛЕНО (значение задано иначе, через переменную), верните копию и поправьте руками.':
+    'The parameter is set in the command of the {svc} service in compose, and ALTER SYSTEM does not override it: compose is edited. A copy of the file next to it (.bak-kervax-pgss-{svc}), sed adds pg_stat_statements to shared_preload_libraries, diff shows the changed lines. Exactly one must change, in {svc}: if others changed too or the last line says NOT ADDED (the value is set another way, through a variable), restore the copy and edit by hand.',
   'Параметр задан в command сервиса в compose, и ALTER SYSTEM его не перебьет: правится compose. Найдите строку и поставьте shared_preload_libraries={v}, файл перед правкой скопируйте.':
     'The parameter is set in the service command in compose, and ALTER SYSTEM does not override it: compose is edited. Find the line and set shared_preload_libraries={v}, copy the file before editing.',
   'Пересоздать контейнер с новой командой: данные в томе остаются, база недоступна несколько секунд, приложения теряют соединения и должны переподключиться. --no-deps не трогает остальные сервисы проекта.':
@@ -7524,6 +7524,34 @@ const EN: Record<string, string> = {
     'cleanup turned off by hand',
   'Включить: вкладка "Чистка", или на сервере бэкапов kervax-backupserver-helper prune-on {name}':
     'To turn it on: the "Cleanup" tab, or kervax-backupserver-helper prune-on {name} on the backup server',
+  'СТОП: после этой правки файл менялся еще раз (разница ниже), ничего не изменено: сначала откатите то, что сделано позже, или поправьте руками':
+    'STOP: the file was changed again after this edit (difference below), nothing changed: first undo what was done later, or edit by hand',
+  'СТОП: архив данных не читается или его томов у контейнера уже нет, ничего не изменено, данные верните руками':
+    'STOP: the data archive cannot be read or the container no longer has its volumes, nothing changed, restore the data by hand',
+  'СТОП: архива данных, снятого на прежнем образе, нет, ничего не изменено':
+    'STOP: there is no data archive taken on the previous image, nothing changed',
+  'этот путь принадлежит агенту kervax, так быть не должно: проверьте, откуда он':
+    'this path belongs to the kervax agent, which is not expected: check where it came from',
+  'если с этим путем все в порядке, закройте его и повторите шаг:':
+    'if this path is fine, close it and repeat the step:',
+  'В ФАЙЛЕ ПЕРЕВОДЫ СТРОК WINDOWS (CRLF): правка могла из-за них не найти строку, уберите их и повторите':
+    'THE FILE HAS WINDOWS LINE ENDS (CRLF): the edit may have missed its line because of them, remove them and repeat',
+  'копия снята заново перед этой правкой, прежняя оставлена с датой в имени':
+    'a new copy was taken before this edit, the previous one is kept with a date in its name',
+  'вернуть копию целиком, вместе с этими изменениями:':
+    'to restore the whole copy and drop these changes too:',
+  'эта правка файл не меняла, он оставлен как есть':
+    'this edit did not change the file, it is left as is',
+  'откат меняет в файле:':
+    'the undo changes in the file:',
+  'НЕ СОХРАНЕНО: в образе нет tar или gzip, контейнер не останавливали, данные скопируйте руками':
+    'NOT SAVED: the image has no tar or gzip, the container was not stopped, copy the data by hand',
+  'прежний архив этого же образа оставлен с датой в имени':
+    'the previous archive of the same image is kept with a date in its name',
+  'прежние архивы этого контейнера занимают место, ненужные удалите:':
+    'older archives of this container take up space, delete the ones you do not need:',
+  'данные вернутся к этому архиву, все записанное после него пропадет:':
+    'the data goes back to this archive, everything written after it is lost:',
   'образ заменен':
     'image replaced',
   'НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками':
@@ -7572,8 +7600,6 @@ const EN: Record<string, string> = {
     'STOP: the copy to roll back to or the prepared file is not there, nothing changed',
   'СТОП: в проекте не один контейнер, ничего не изменено: уберите только свой сервис, docker compose rm -s':
     'STOP: the project has more than one container, nothing changed: remove only your service, docker compose rm -s',
-  'СТОП: архив данных не читается или в образе нет tar, ничего не изменено, данные верните руками':
-    'STOP: the data archive is unreadable or the image has no tar, nothing changed, restore the data by hand',
   'НЕ ВОССТАНОВЛЕНО: архив распаковался не целиком, контейнер остановлен, ошибка выше':
     'NOT RESTORED: the archive was not fully unpacked, the container is stopped, the error is above',
   'НЕ ЗАПУЩЕН: контейнера нет или он не стартовал, смотрите вывод выше':
@@ -7584,8 +7610,6 @@ const EN: Record<string, string> = {
     'the old copy is kept with a date in its name',
   'прежний образ уже сохранен, оставлен как есть':
     'the previous image is already saved, left as is',
-  'архив уже есть, оставлен прежний: ему меньше суток':
-    'an archive already exists and is kept: it is less than a day old',
   'НЕ СОХРАНЕНО: у контейнера нет папок и томов с данными':
     'NOT SAVED: the container has no directories or volumes with data',
   'архив данных готов':

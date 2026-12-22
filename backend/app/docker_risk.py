@@ -523,7 +523,6 @@ _NEEDS: dict[str, tuple[str, str]] = {
     "tailscale": ("NET_ADMIN", "/dev/net/tun"), "gluetun": ("NET_ADMIN", "/dev/net/tun"),
     "openvpn": ("NET_ADMIN", "/dev/net/tun"), "kylemanna/openvpn": ("NET_ADMIN", "/dev/net/tun"),
 }
-BAK = ".bak-kervax-host"
 _CAP = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
 SOCK_PROXY_IMAGE = "wollomatic/socket-proxy:1.13.1"
 
@@ -599,8 +598,9 @@ def _compose_steps(fl: list[str], c0: dict, image: str, svcs: list[str], cm: com
     def look(pat: str) -> str:
         return cm.root([f"grep -nE -- {q(pat)} {' '.join(cm.files)} || true"])
 
+    bak = cm.suffix("host", svcs)
     hand = "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"
-    steps: list[dict] = [{"id": "bak", "cmd": cm.root(cm.backup(BAK))}]
+    steps: list[dict] = [{"id": "bak", "cmd": cm.root(cm.backup(bak))}]
     if PRIV in fl:
         cap_add, devices = needs(image)
         if cap_add or devices:
@@ -609,13 +609,13 @@ def _compose_steps(fl: list[str], c0: dict, image: str, svcs: list[str], cm: com
             sid, expr = "priv_set", r"s#^\( *\)privileged: *true#\1" + rep + "#"
         else:
             sid, expr = "priv_off", "s/privileged: *true/privileged: false/"
-        steps.append({"id": sid, "cmd": cm.root(cm.backup(BAK) + cm.changed(
-            [cm.sed_in(s, expr) for s in svcs] + cm.diff(BAK), hand))})
+        steps.append({"id": sid, "cmd": cm.root(cm.changed(
+            cm.edit(bak, [cm.sed_in(s, expr) for s in svcs], chain=True) + cm.diff(bak), hand))})
     sock = _sock_bind(c0) if SOCK in fl else ""
     if SOCK in fl:
         pat = _re(sock.rsplit("/", 1)[-1] if sock.endswith(_SOCK_FILES) else sock + ":")
-        steps.append({"id": "sock_rm", "cmd": cm.root(cm.backup(BAK) + cm.changed(
-            [cm.sed_in(s, "{/%s/d}" % pat) for s in svcs] + cm.diff(BAK), hand))})
+        steps.append({"id": "sock_rm", "cmd": cm.root(cm.changed(
+            cm.edit(bak, [cm.sed_in(s, "{/%s/d}" % pat) for s in svcs], chain=True) + cm.diff(bak), hand))})
         steps.append({"id": "sock_add", "cmd": sock_snippet(svcs)})
     if CAPS in fl:
         steps.append({"id": "caps_edit", "cmd": look("|".join(_cap_names(c0)))})
@@ -635,11 +635,13 @@ def _compose_steps(fl: list[str], c0: dict, image: str, svcs: list[str], cm: com
                 q(n), q(s), f"! docker inspect -f '{{{{range .Mounts}}}}{{{{println .Source}}}}{{{{end}}}}' \"$c\" | grep -qxF -- {q(sock)}",
                 f"{n}: docker-сокета у контейнера нет", f"{n}: НЕ УБРАН: docker-сокет все еще у контейнера"))
     # up не вышел - дальше все равно ps и проверка: они скажут, что контейнер прежний
+    # сокет, права и папки хоста правятся руками между шагами: откат должен считать это той же правкой
+    adopt = cm.adopt(bak) if {SOCK, CAPS, HOST} & set(fl) else []
     steps.append({"id": "up", "cmd": cm.root([
-        f"{cm.dc} config -q", f"{cm.dc} up -d {ups} || true", f"{cm.dc} ps {ups} || true",
+        f"{cm.dc} config -q", *adopt, f"{cm.dc} up -d {ups} || true", f"{cm.dc} ps {ups} || true",
         f"{cm.dc} logs --tail 20 {only} || true"] + after)})
     orphans = " --remove-orphans" if SOCK in fl else ""
-    steps.append({"id": "undo", "undo": True, "cmd": cm.root(cm.restore(BAK) + [f"{cm.dc} up -d{orphans} {only}"], BAK)})
+    steps.append({"id": "undo", "undo": True, "cmd": cm.root(cm.restore(bak) + [f"{cm.dc} up -d{orphans} {only}"], bak)})
     return steps
 
 

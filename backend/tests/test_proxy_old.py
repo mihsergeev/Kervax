@@ -6,7 +6,7 @@ import pytest
 
 from app import docker_exposure as de
 from app import setup_scripts
-from tests.root_sh import body, dc
+from tests.root_sh import back, body, dc
 
 DAY = 86400
 NOW = time.time()
@@ -80,8 +80,9 @@ def test_ready_commands_for_this_node():
             ' || { echo "СТОП: ') in head
     assert '\nown "$rd" && own "$f1" && ' in head
     assert body(st["apply"]["cmd"]) == [
-        'copy "$f1" "$f1".bak-kervax-image',
+        'copy "$f1" "$f1".bak-kervax-image-caddy step',
         "sed -i '5s|lucaslorentz/caddy-docker-proxy:alpine|lucaslorentz/caddy-docker-proxy:2.13.1-alpine|' \"$f1\"",
+        'mark "$f1" "$f1".bak-kervax-image-caddy',
         # строка после правки и вывод, вышло ли: sed, не нашедший тег в этой строке, молчит
         'sed -n 5p "$f1"',
         # не заменилось - стоп до pull и up (sh -e), иначе они поднимут прежний образ
@@ -94,8 +95,8 @@ def test_ready_commands_for_this_node():
     assert chk[:2] == ["dc ps -a caddy || true", "dc logs --since 5m caddy 2>&1 | tail -n 20"]
     assert chk[2].startswith("if at caddy-proxy-caddy-1 caddy && docker inspect -f \"{{.State.Running}}\" \"$c\" | grep -qx true; then docker inspect -f '{{.Config.Image}}' \"$c\""
                              " | grep -qxF -- lucaslorentz/caddy-docker-proxy:2.13.1-alpine && echo \"контейнер на новом образе\"")
-    assert '&& own "$f1".bak-kervax-image && ' in st["rollback"]["cmd"]
-    assert body(st["rollback"]["cmd"]) == ['restore "$f1" "$f1".bak-kervax-image', "dc up -d --no-deps caddy"]
+    assert '&& own "$f1".bak-kervax-image-caddy && ' in st["rollback"]["cmd"]
+    assert body(st["rollback"]["cmd"]) == [*back(".bak-kervax-image-caddy"), "dc up -d --no-deps caddy"]
 
 
 def test_sed_takes_the_old_tag_literally_and_ports_from_the_container():
@@ -106,7 +107,7 @@ def test_sed_takes_the_old_tag_literally_and_ports_from_the_container():
     rep["web_services"] = [{"kind": "Traefik", "sites": ["app.example.com"]}]
     x, st = _fix(rep)
     assert "sed -i '5s|traefik:v2\\.5\\.5|traefik:v2.11|' \"$f2\"" in st["apply"]["cmd"]
-    assert "\ncopy \"$f2\" \"$f2\".bak-kervax-image\n" in st["apply"]["cmd"] and "copy \"$f1\"" not in st["apply"]["cmd"]
+    assert "\ncopy \"$f2\" \"$f2\".bak-kervax-image-traefik step\n" in st["apply"]["cmd"] and "copy \"$f1\"" not in st["apply"]["cmd"]
     assert ' -f "$f1" -f "$f2" ' in dc(st["apply"]["cmd"]) and "\ndc pull traefik\n" in st["apply"]["cmd"]
     assert "--resolve $d:8443:203.0.113.5 https://$d:8443/" in st["codes"]["cmd"]
 

@@ -880,13 +880,13 @@ def pgss_fix(x: dict, rep: dict) -> list[dict]:
         return [create, {"id": "pgss_cmdline", "arg": ",".join(new), "cmd": look}, *([] if c else [restart]), check]
     up = f"{cm.dc} up -d --no-deps -t {RESTART_WAIT} {cm.svc}"
     if len(cm.files) == 1 and libs and _SPL_RAW_RX.match(spl):
-        f, bak = cm.files[0], ".bak-kervax"
+        f, bak, svc = cm.files[0], cm.suffix("pgss"), cm.w["service"]
         rx = spl.replace(".", "\\.")
         edit = {"id": "pgss_compose", "arg": cm.w["service"], "cmd": cm.root([
-            *cm.backup(bak),
-            f"sed -i -E 's/({_SPL}=[^A-Za-z0-9_]?{rx})([^A-Za-z0-9_,]|$)/\\1,{PGSS}\\2/' {f}", *cm.diff(bak),
+            # только в блоке своего сервиса: у соседней базы список бывает таким же
+            *cm.edit(bak, [cm.sed_in(svc, rf"s/\({_SPL}=[^A-Za-z0-9_]\{{0,1\}}{rx}\)\([^A-Za-z0-9_,]\|$\)/\1,{PGSS}\2/")]), *cm.diff(bak),
             # sed, не нашедший строку, молчит: без этой строки перезапускали бы с прежним списком
-            verdict(f"grep -qE '{_SPL}=[^[:space:]]*{PGSS}' {f}", "pg_stat_statements добавлен",
+            verdict(f"grepin {q(svc)} '{_SPL}=[^[:space:]]*{PGSS}' {f}", "pg_stat_statements добавлен",
                     "НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками")])}
         undo = cm.root([*cm.restore(bak), up], bak)
     else:

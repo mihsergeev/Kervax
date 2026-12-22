@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from app import compose_cmd
+
 _STUBS = {
     "sudo": 'exec "$@"\n',
     # имя контейнера - последний аргумент: метка service у каждого своя. GONE - имен больше нет, PS - кого
@@ -28,9 +30,12 @@ case "$*" in
   *Config.Image*) echo "$IMG" ;;
   *State.Running*) echo "$RUNNING" ;;
   *Privileged*) echo "$PRIV" ;;
+  *type=volume*) printf '%s\\n' "$MNT" ;;
+  *"println .Destination}}{{end}}"*) printf '%s\\n' "$DESTS" ;;
   *Mounts*) printf '%s\\n' "$MOUNTS" ;;
   *{{.Image}}*) echo "$RUNS" ;;
   *" --version "*) ;;
+  "run "*" -czf - /etc/hostname") [ -z "$NOTAR" ] || exit 127 ;;
   "run "*" -czf "*) case $TAR_FAIL in 1) exit 1 ;; cut) echo cut; exit 0 ;; esac; echo data | gzip ;;
   "run "*" -tzf "*) [ -z "$TAR_FAIL" ] || exit 1; gzip -t ;;
   "run "*" -xzpf "*) [ -z "$UNTAR_FAIL" ] || exit 1; gzip -dc >> "$LOG" ;;
@@ -55,11 +60,15 @@ case "$2" in %u) echo "${o%% *}" ;; "%u %A") set -- $o; echo "$1 $3" ;; *) echo 
 
 
 def body(cmd: str) -> list[str]:
-    """Строки скрипта root после всех проверок (после cd в проект и функции dc; без проекта - весь скрипт)."""
+    """Строки скрипта root после всех проверок: сами действия."""
     head, tail = "sudo sh -eu <<'KERVAX'\n{\n", "\n}\nKERVAX"
     assert cmd.startswith(head) and cmd.endswith(tail), cmd
-    out = cmd[len(head):-len(tail)].split('\ncd -- "$rd"\n')[-1].split("\n")
-    return out[1:] if out[0].startswith("dc() {") else out
+    return ("\n" + cmd[len(head):-len(tail)]).split(f"\n{compose_cmd.MARK}\n")[1].split("\n")
+
+
+def back(bak: str, f: str = '"$f1"') -> list[str]:
+    """Откат файла f из копии: сперва не менял ли его кто-то после правки."""
+    return [compose_cmd.guard(f"undoable {f} {f}{bak}", compose_cmd.STOP_LATE, f"late {f} {f}{bak}"), f"restore {f} {f}{bak}"]
 
 
 def dc(cmd: str) -> str:
@@ -86,12 +95,12 @@ def run(root: Path, cmd: str, d: str = "/app/stack", real: tuple[str, ...] = (),
             (stubs / name).chmod(0o755)
     (root / "stack").mkdir(exist_ok=True)
     vals = {"L_DIR": d, "L_PROJECT": "stack", "L_FILES": f"{d}/docker-compose.yml", "L_SERVICE": "web", "IMG": "",
-            "PRIV": "", "MOUNTS": "", "GONE": "", "PS": "", "NAMED": "", "RUNNING": "true", "L_ENV": "", "ACL": "", "OLD": "", "OLD_TS": "", "NEW": "", "RUNS": "",
+            "PRIV": "", "MOUNTS": "", "MNT": "", "DESTS": "", "NOTAR": "", "GONE": "", "PS": "", "NAMED": "", "RUNNING": "true", "L_ENV": "", "ACL": "", "OLD": "", "OLD_TS": "", "NEW": "", "RUNS": "",
             "OWN_PATH": "", "OWNED": "", "ACC_UID": "1000", "KEYS": "", **env}
     text = "".join(f"export {k}='{v}'\n" for k, v in vals.items()) + cmd + "\n"
     head = 'cd "$1"; R=$(pwd); export PATH="$R/bin:$PATH" LOG="$R/log" HOME="$R"\n'
     # каталог проекта в тексте шага - настоящий: posix-путь знает только сам sh
     (root / "step.in").write_bytes(text.encode())
     (root / "run.sh").write_bytes((head + f'sed "s#{d}#$R/stack#g" step.in > step.sh; sh step.sh 2>&1\n').encode())
-    out = subprocess.run([sh, str(root / "run.sh"), str(root)], capture_output=True, timeout=60).stdout.decode()
+    out = subprocess.run([sh, str(root / "run.sh"), str(root)], capture_output=True, timeout=60).stdout.decode(errors="replace")
     return out.strip().split("\n")

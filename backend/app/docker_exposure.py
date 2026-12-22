@@ -146,10 +146,11 @@ def fixes(rep: dict) -> dict[str, dict]:
 def commands(fx: dict, container: str, files_label: str) -> dict[str, str]:
     """Применить готовый файл, проверить, вернуть как было (Cmd.root: сверка с метками контейнера и
     владельцем)."""
-    proj, q, bak = str(fx["project"]), shlex.quote, ".bak-kervax"
+    proj, q = str(fx["project"]), shlex.quote
     cm = Cmd({"dir": str(fx["dir"]), "project": proj, "label": files_label, "paths": [str(fx["file"])]}, [(container, str(fx.get("service") or ""))])
+    bak = cm.suffix("sock")
     return {
-        "apply": cm.root(cm.backup(bak) + ['cp "$x1" "$f1"', "dc up -d"], extra=(str(fx["fixed"]),)),
+        "apply": cm.root(cm.edit(bak, ['cp "$x1" "$f1"']) + ["dc up -d"], extra=(str(fx["fixed"]),)),
         "check": "\n".join([f"docker compose -p {q(proj)} ps", f"docker compose -p {q(proj)} logs --since 10m docker-api | grep -c blocked"]),
         "rollback": cm.root(cm.restore(bak) + ["dc up -d --remove-orphans"], bak),
     }
@@ -501,16 +502,16 @@ def _upgrade(p: dict, rep: dict, eds: dict[str, dict]) -> dict:
     else:
         # sed меняет значение только в той строке, где helper нашел image: прочие сервисы с тем же
         # образом и закомментированные строки не трогает; точки и прочее в старом теге - буквально.
-        bak, i = ".bak-kervax-image", full.index(f)
-        fv = cm.files[i]
+        bak, fv = cm.suffix("image"), cm.files[full.index(f)]
         sed = "%ss|%s|%s|" % (int(ed["line"]), sed_find(ref), sed_repl(tgt))
         line = f"sed -n {q(str(int(ed['line'])) + 'p')} {fv}"
         # не заменилось - стоп до pull и up: иначе они поднимут прежний образ
-        apply = [f"copy {fv} {fv}{bak}", f"sed -i {q(sed)} {fv}", line,
+        apply = cm.edit(bak, [f"sed -i {q(sed)} {fv}"], fv) + [
+                 line,
                  guard(f"{line} | grep -qF -- {q(tgt)}", "НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками"),
                  'echo "образ заменен"'] + pull_up
         steps += [{"id": "apply", "arg": at, "cmd": root(apply)}, on_new,
-                  {"id": "rollback", "cmd": root([f"restore {fv} {fv}{bak}", pull_up[1]], bak, only=fv)}]
+                  {"id": "rollback", "cmd": root(cm.restore(bak, fv) + [pull_up[1]], bak, only=fv)}]
     return out
 
 

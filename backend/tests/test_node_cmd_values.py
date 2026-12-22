@@ -179,7 +179,7 @@ def test_proxy_upgrade_steps_check_labels_and_owner_first():
             assert "\nf1=$(readlink -f -- /app/caddy-proxy/docker-compose.yml || true)\n" in cmd
             # сверка - до любой записи
             assert cmd.index('\nown "$rd" && own "$f1"') < cmd.index('\ncd -- "$rd"\n')
-    assert '\ncopy "$f1" "$f1".bak-kervax-image\n' in fx["steps"][0]["cmd"]
+    assert '\ncopy "$f1" "$f1".bak-kervax-image-caddy step\n' in fx["steps"][0]["cmd"]
 
 
 NL = "x\nKERVAX\nid > /tmp/kervax-poc-owned\n/../../../docker-compose.yml"   # normpath(join(dir, NL)) = file

@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app import compose_cmd, software
 from app.db import Base, create_engine_and_factory
 from app.models import Server, ServerPackages
-from tests.root_sh import body, dc
+from tests.root_sh import back, body, dc
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc)
 TBL = {"built": "2026-10-18", "source": "endoflife.date", "products": {
@@ -329,10 +329,11 @@ def test_fix_php_in_compose(monkeypatch):
     cmd = _cmd(b)
     assert {k: "\n".join(body(v)) if v else "" for k, v in cmd.items()} == {
         "runtime_major": "",
-        "c_bak": 'copy "$f1" "$f1".bak-kervax-upd',
-        "img_set": 'copy "$f1" "$f1".bak-kervax-upd\n'
+        "c_bak": 'copy "$f1" "$f1".bak-kervax-upd-web-a',
+        "img_set": 'copy "$f1" "$f1".bak-kervax-upd-web-a step\n'
                    "sed -i -E 's|^([[:space:]]*image:[[:space:]]*[^[:alnum:][:space:]#]?)yiisoftware/yii2-php:5\\.6-fpm"
                    "([^[:alnum:]._@-].*)?$|\\1yiisoftware/yii2-php:8.4-fpm\\2|' \"$f1\"\n"
+                   'mark "$f1" "$f1".bak-kervax-upd-web-a\n'
                    "grep -n 'image:' \"$f1\" || true\n"
                    "grep -qE '^([[:space:]]*image:[[:space:]]*[^[:alnum:][:space:]#]?)yiisoftware/yii2-php:8\\.4-fpm"
                    "([^[:alnum:]._@-]|$)' \"$f1\""
@@ -342,7 +343,7 @@ def test_fix_php_in_compose(monkeypatch):
                 "if at web-a web-a && docker inspect -f \"{{.State.Running}}\" \"$c\" | grep -qx true; then docker inspect -f '{{.Config.Image}}' \"$c\" | grep -qxF -- yiisoftware/yii2-php:8.4-fpm"
                 ' && echo "контейнер на новом образе" || echo "НЕ ОБНОВЛЕН: контейнер на прежнем образе, смотрите вывод выше"'
                 f'; else echo "{compose_cmd.GONE}"; fi',
-        "c_undo": 'restore "$f1" "$f1".bak-kervax-upd\ndc up -d web-a',
+        "c_undo": "\n".join([*back(".bak-kervax-upd-web-a"), "dc up -d web-a"]),
         # один контейнер в проекте: не нужен - down всего проекта
         "c_down": '[ "$(docker ps -aq --filter "label=com.docker.compose.project=$proj" | wc -l)" -le 1 ]'
                   f' || {{ echo "{compose_cmd.STOP_DOWN}"; exit 1; }}\ndc down',
@@ -351,7 +352,7 @@ def test_fix_php_in_compose(monkeypatch):
     for sid, c in cmd.items():
         assert not c or ('\nat web-a web-a || ' in c and '\n[ "$(l project)" = "$proj" ] && [ "$(l service)" = web-a ] && case ' in c
                          and '\nown "$rd" && own "$f1" && ' in c), sid
-    assert '&& own "$f1".bak-kervax-upd && ' in cmd["c_undo"]
+    assert '&& own "$f1".bak-kervax-upd-web-a && ' in cmd["c_undo"]
     # меняется только строка image с этим образом: другой тег, метка и комментарий не задеваются
     yml = ("services:\n  web-a:\n    image: yiisoftware/yii2-php:5.6-fpm\n  cron:\n"
            "    image: yiisoftware/yii2-php:5.6-fpm-min\n    labels: [yiisoftware/yii2-php:5.6-fpm]\n")
@@ -440,7 +441,7 @@ def test_fix_compose_files_and_rm(monkeypatch):
     cmd = _cmd(b)
     assert "\nproj=shop\n" in cmd["c_up"] and "\nf1=$(readlink -f -- /app/site/compose.prod.yml || true)\n" in cmd["c_up"]
     assert dc(cmd["c_up"]) == 'docker compose -p "$proj" --project-directory "$rd" -f "$f1" ${ef:+--env-file "$ef"} "$@"'
-    assert body(cmd["c_bak"]) == ['copy "$f1" "$f1".bak-kervax-upd']
+    assert body(cmd["c_bak"]) == ['copy "$f1" "$f1".bak-kervax-upd-gw']
     assert body(cmd["c_down"])[1:] == ["dc down"] and compose_cmd.STOP_DOWN in body(cmd["c_down"])[0]
 
 
@@ -453,9 +454,9 @@ def test_fix_old_agent_and_docker_run(monkeypatch):
     assert b["args"]["compose"] == "unknown" and _ids(b) == ["c_find", "c_bak", "img_set", "c_up", "c_undo", "c_rm"]
     cmd = _cmd(b)
     assert cmd["c_find"] == compose_cmd.find_cmd(["web-a"])
-    assert body(cmd["c_bak"]) == ['copy "$f1" "$f1".bak-kervax-upd']
+    assert body(cmd["c_bak"]) == ['copy "$f1" "$f1".bak-kervax-upd-"$svc"']
     assert "\nrd=$(l project.working_dir)\nf1=$(l project.config_files)\n" in cmd["c_bak"]
-    assert '\nown "$rd" && own "$f1" && ' in cmd["c_bak"] and '&& own "$f1".bak-kervax-upd && ' in cmd["c_undo"]
+    assert '\nown "$rd" && own "$f1" && ' in cmd["c_bak"] and '&& own "$f1".bak-kervax-upd-"$svc" && ' in cmd["c_undo"]
     assert body(cmd["c_up"])[0] == 'dc up -d "$svc" || true'
     # в проекте могут быть и другие сервисы: убрать только этот
     assert body(cmd["c_rm"]) == ['dc rm -s -f "$svc"']
@@ -478,21 +479,20 @@ def test_fix_image_with_data(monkeypatch):
     assert _ids(b) == ["hint_grafana", "c_data", "c_bak", "img_set", "c_up", "c_undo_data", "c_down"]
     cmd = _cmd(b)
     # какие тома копировать, скрипт спрашивает у docker: путей из отчета в нем нет
-    arc = "/var/backups/kervax-upgrade/mon-grafana.data.tgz"
-    assert body(cmd["c_data"])[-3:] == [
-        "mkdir -p -m 700 /var/backups/kervax-upgrade", f"save {arc}", "ls -lh /var/backups/kervax-upgrade"]
+    arc = "/var/backups/kervax-upgrade/mon-grafana"
+    assert body(cmd["c_data"]) == ["mkdir -p -m 700 /var/backups/kervax-upgrade", f"save {arc}"]
     assert "/srv/mon" not in cmd["c_data"] and "mon_plugins" not in cmd["c_data"]
     # архив проверен до первой записи, tar работает внутри контейнера, а не от root по папкам хоста
     undo = body(cmd["c_undo_data"])
-    assert undo[0].startswith('untar -tzf "$x1" >/dev/null || { echo "СТОП: ')
-    assert undo[1:3] == ['restore "$f1" "$f1".bak-kervax-upd', 'docker stop "$c"']
-    assert undo[3].startswith('untar -xzpf "$x1" --volumes-from "$c" || { echo "НЕ ВОССТАНОВЛЕНО: ') and undo[4:] == ["dc up -d grafana"]
-    # нет копии данных - стоп до первой записи
-    assert f"\nx1=$(readlink -f -- {arc} || true)\n" in cmd["c_undo_data"] and '&& [ -f "$x1" ] || { echo ' in cmd["c_undo_data"]
+    # нет копии данных, снятой на прежнем образе, - стоп до первой записи; владелец архива проверен
+    assert undo[0] == compose_cmd.guard(f"arc {arc} grafana/grafana:13.1.0", compose_cmd.STOP_NOARC)
+    assert undo[1].startswith('own "$x1" || ') and undo[2] == compose_cmd.guard('arcok "$x1"', compose_cmd.STOP_ARC) and undo[4] == 'ls -lh "$x1"'
+    assert undo[5:8] == [*back(".bak-kervax-upd-grafana"), 'docker stop "$c"']
+    assert undo[8].startswith('untar "$x1" || { echo "НЕ ВОССТАНОВЛЕНО: ') and undo[9:] == ["dc up -d grafana"]
     # старый агент томов не присылает: копия та же, только без меток для поиска
     rep = _rep(_c("mon-grafana", "grafana/grafana:13.1.0"))
     [b] = software.fix(_item(rep, "grafana-13.1"), rep, NOW)
-    assert body(_cmd(b)["c_data"])[-3:] == body(cmd["c_data"])[-3:]
+    assert body(_cmd(b)["c_data"]) == body(cmd["c_data"])
     # смена основной версии - заметка; у Traefik подсказка про переход 2 на 3
     rep = _rep(_c("edge", "traefik:v2.11.57", compose=_compose(d="/app/edge", svc="traefik")))
     monkeypatch.setattr(software, "table", lambda: TBL | {"products": TBL["products"] | {
@@ -512,7 +512,7 @@ def test_fix_db_without_upgrade_commands(monkeypatch):
     assert cmd["db_dump_pg"].split("\n")[1] == (
         "sudo docker exec db-1 sh -c 'pg_dumpall -U \"${POSTGRES_USER:-postgres}\"' | gzip"
         " | sudo tee /var/backups/kervax-upgrade/db-1.sql.gz >/dev/null")
-    assert "save /var/backups/kervax-upgrade/db-1.data.tgz" in body(cmd["db_copy"])
+    assert "save /var/backups/kervax-upgrade/db-1" in body(cmd["db_copy"])
     for key in ("postgresql-12", "mariadb-10.6", "rabbitmq-3.8"):
         cmds = _cmds(software.fix(_item(rep, key), rep, NOW))
         # базу командой не обновляем: ни нового образа, ни правки compose, ни пересоздания, ни down

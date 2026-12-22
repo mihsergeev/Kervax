@@ -1,7 +1,7 @@
 """Готовые шаги "как исправить" для контейнеров с ключами от хоста: копия compose, правка в блоке
 сервиса, пересоздать, откат; пути и сервис - из меток compose агента."""
 from app import compose_cmd, docker_risk
-from tests.root_sh import body, dc
+from tests.root_sh import back, body, dc
 from tests.test_docker_risk import _c, _confirmed, _rep, _srv
 
 
@@ -26,6 +26,7 @@ def _cmd(b, sid):
     return next(s["cmd"] for s in b["steps"] if s["id"] == sid)
 
 
+BAK = ".bak-kervax-host-agent-1+agent-2+agent-3"
 AGENT = "jetbrains/teamcity-agent:2023.11.1-linux-sudo"
 
 
@@ -39,7 +40,7 @@ def test_ci_agents_of_one_project_get_one_block():
                          "dind_env": "DOCKER_IN_DOCKER=start", "file": "docker-compose.yml", "dir": "/srv/ci",
                          "svc": "agent-1, agent-2, agent-3"}
     assert _cmd(b, "ci_check").splitlines()[0] == "sudo docker exec ci-agent-1-1 docker images -q | wc -l"
-    assert body(_cmd(b, "bak")) == ['copy "$f1" "$f1".bak-kervax-host']
+    assert body(_cmd(b, "bak")) == [f'copy "$f1" "$f1"{BAK}']
     # до cd - сверка меток каждого контейнера группы с сервисом и владельца файлов
     for sid in ("bak", "priv_off", "up", "undo"):
         for i in (1, 2, 3):
@@ -49,15 +50,16 @@ def test_ci_agents_of_one_project_get_one_block():
         assert '\nown "$rd" && own "$f1" && ' in _cmd(b, sid)
         # проект и файл всегда явно: COMPOSE_FILE из .env не подсунет другой
         assert dc(_cmd(b, sid)) == 'docker compose -p "$proj" --project-directory "$rd" -f "$f1" ${ef:+--env-file "$ef"} "$@"'
-    assert '\n[ -f "$f1".bak-kervax-host ] || { echo ' in _cmd(b, "undo") and '&& own "$f1".bak-kervax-host &&' in _cmd(b, "undo")
+    assert f'\n[ -f "$f1"{BAK} ] || {{ echo ' in _cmd(b, "undo") and f'&& own "$f1"{BAK} &&' in _cmd(b, "undo")
     # sed только в строках своего сервиса, правка сама говорит, изменилось ли что-то в файле: sed без совпадения молчит
     assert body(_cmd(b, "priv_off")) == [
-        'copy "$f1" "$f1".bak-kervax-host',  # шаг с копией пропустили - откат все равно будет
         'H=$(cat "$f1" | md5sum)',
+        f'copy "$f1" "$f1"{BAK} step',  # шаг с копией пропустили - откат все равно будет
         "sedin agent-1 's/privileged: *true/privileged: false/' " + '"$f1"',
         "sedin agent-2 's/privileged: *true/privileged: false/' " + '"$f1"',
         "sedin agent-3 's/privileged: *true/privileged: false/' " + '"$f1"',
-        'diff "$f1".bak-kervax-host "$f1" || true',
+        f'mark "$f1" "$f1"{BAK} chain',
+        f'diff "$f1"{BAK} "$f1" || true',
         '[ "$(cat "$f1" | md5sum)" != "$H" ] && echo "файл изменен" || echo "НЕ ИЗМЕНЕНО: нужной строки в блоке сервиса нет, поправьте руками"']
     # после пересоздания - по каждому контейнеру, снят ли privileged на деле
     priv = "docker inspect -f '{{.HostConfig.Privileged}}' \"$c\" | grep -qx false"
@@ -69,7 +71,7 @@ def test_ci_agents_of_one_project_get_one_block():
         for i in (1, 2, 3)]
     undo = next(s for s in b["steps"] if s["id"] == "undo")
     assert undo["undo"] and body(undo["cmd"]) == [
-        'restore "$f1" "$f1".bak-kervax-host', "dc up -d agent-1 agent-2 agent-3"]
+        *back(BAK), "dc up -d agent-1 agent-2 agent-3"]
     # у всех трех один и тот же блок
     assert {x["fix"]["key"] for x in docker_risk.view(_srv(rep), fix=True)} == {"ci-agent-1-1"}
 
@@ -101,7 +103,7 @@ def test_socket_goes_through_read_only_proxy():
     add = _cmd(b, "sock_add")
     assert "      - -allowfrom=web" in add.splitlines() and "image: wollomatic/socket-proxy:1.13.1" in add
     assert "internal: true" in add and "/var/run/docker.sock:/var/run/docker.sock:ro" in add
-    assert body(_cmd(b, "up"))[:2] == ["dc config -q", "dc up -d docker-api web || true"]
+    assert body(_cmd(b, "up"))[:3] == ["dc config -q", 'adopt "$f1" "$f1".bak-kervax-host-web', "dc up -d docker-api web || true"]
     # откат убирает и прокси: его нет в прежнем файле
     assert body(_cmd(b, "undo"))[-1] == "dc up -d --remove-orphans web"
 
@@ -113,7 +115,7 @@ def test_run_dir_socket_caps_and_host_root():
     [b] = _blocks(rep)
     assert _ids(b) == ["bak", "sock_rm", "sock_add", "caps_edit", "host_edit", "up", "undo", "alt_sock"]
     assert b["args"]["caps"] == "SYS_ADMIN, SYS_PTRACE" and b["args"]["paths"] == "/"
-    assert body(_cmd(b, "bak")) == ['copy "$f1" "$f1".bak-kervax-host', 'copy "$f2" "$f2".bak-kervax-host']
+    assert body(_cmd(b, "bak")) == ['copy "$f1" "$f1".bak-kervax-host-tool', 'copy "$f2" "$f2".bak-kervax-host-tool']
     assert body(_cmd(b, "sock_rm"))[3] == r"sedin tool '{/\/run:/d}' " + '"$f1" "$f2"'
     # посмотреть строки: в скрипте со сверкой, shell админа в чужом каталоге не остается
     assert body(_cmd(b, "caps_edit")) == ["grep -nE -- 'SYS_ADMIN|SYS_PTRACE' \"$f1\" \"$f2\" || true"]

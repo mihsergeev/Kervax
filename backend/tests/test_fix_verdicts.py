@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def _phrases() -> set[str]:
     """Все фразы verdict(...) в коде бэкенда, у f"{n}: ..." - часть после имени контейнера, и echo внутри
-    общих функций скрипта."""
+    общих функций скрипта и отдельной строкой."""
     out = {compose_cmd.GONE, *re.findall(r'echo "([^"$]*)"', "\n".join(compose_cmd._FUNCS.values()))}
     for f in (ROOT / "backend" / "app").rglob("*.py"):
         tree = ast.parse(f.read_text(encoding="utf-8"))
@@ -28,6 +28,8 @@ def _phrases() -> set[str]:
                  and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
                  for t in n.targets if isinstance(t, ast.Name)}
         for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                out.update(re.findall(r'\Aecho "([^"$]*[А-я][^"$]*)"\Z', node.value))
             fn = getattr(node, "func", None)
             name = getattr(fn, "id", getattr(fn, "attr", ""))
             if not isinstance(node, ast.Call) or name not in ("verdict", "check", "changed", "guard"):

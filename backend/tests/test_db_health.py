@@ -14,7 +14,7 @@ from sqlalchemy import text
 from app import collector, db_health
 from app.db import create_engine_and_factory
 from app.models import Server
-from tests.root_sh import body, dc
+from tests.root_sh import back, body, dc
 
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
 T = int(NOW.timestamp())
@@ -362,15 +362,16 @@ def test_pgss_in_container_command_edits_compose():
         assert '\nat app-db-1 db || ' in fix[i]["cmd"] and '\n[ "$(l project)" = "$proj" ] && [ "$(l service)" = db ] && case ' in fix[i]["cmd"]
         assert "\nf1=$(readlink -f -- /srv/app/compose.yml || true)\n" in fix[i]["cmd"] and '\nown "$rd" && own "$f1"' in fix[i]["cmd"]
     assert fix[1]["arg"] == "db" and body(fix[1]["cmd"]) == [
-        'copy "$f1" "$f1".bak-kervax',
-        "sed -i -E 's/(shared_preload_libraries=[^A-Za-z0-9_]?timescaledb)([^A-Za-z0-9_,]|$)/\\1,pg_stat_statements\\2/' \"$f1\"",
-        'diff "$f1".bak-kervax "$f1" || true',
-        "grep -qE 'shared_preload_libraries=[^[:space:]]*pg_stat_statements' \"$f1\""
+        'copy "$f1" "$f1".bak-kervax-pgss-db step',
+        r"""sedin db 's/\(shared_preload_libraries=[^A-Za-z0-9_]\{0,1\}timescaledb\)\([^A-Za-z0-9_,]\|$\)/\1,pg_stat_statements\2/' """ + '"$f1"',
+        'mark "$f1" "$f1".bak-kervax-pgss-db',
+        'diff "$f1".bak-kervax-pgss-db "$f1" || true',
+        "grepin db 'shared_preload_libraries=[^[:space:]]*pg_stat_statements' \"$f1\""
         ' && echo "pg_stat_statements добавлен" || echo "НЕ ДОБАВЛЕНО: строка shared_preload_libraries другая, поправьте руками"']
     assert body(fix[2]["cmd"]) == [up]
     drop, undo = fix[4]["cmd"].split("\n", 1)
-    assert drop.startswith("sudo docker exec app-db-1 psql -U app -d postgres -c ") and '&& own "$f1".bak-kervax && ' in undo
-    assert body(undo) == ['restore "$f1" "$f1".bak-kervax', up]
+    assert drop.startswith("sudo docker exec app-db-1 psql -U app -d postgres -c ") and '&& own "$f1".bak-kervax-pgss-db && ' in undo
+    assert body(undo) == [*back(".bak-kervax-pgss-db"), up]
     assert "ALTER SYSTEM" not in " ".join(s["cmd"] for s in fix)
     # несколько файлов (или имя, которое в sed не подставить) - найти строку и поправить руками
     fix = _fix(_pgss(**{**cf, "cfiles": "/srv/app/compose.yml,/srv/app/compose.prod.yml"}))

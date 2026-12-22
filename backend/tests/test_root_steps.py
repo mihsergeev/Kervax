@@ -166,7 +166,7 @@ def test_full_cycle_in_sh(tmp_path):
     b = _risk_block("a-1", "a-2")
     env = {"L_SERVICE2": "db"}
     run(tmp_path, _cmd(b, "bak"), **env)
-    assert (y.parent / "docker-compose.yml.bak-kervax-host").read_bytes() == YML
+    assert (y.parent / "docker-compose.yml.bak-kervax-host-web+db").read_bytes() == YML
     assert run(tmp_path, _cmd(b, "priv_off"), **env)[-1] == "файл изменен"
     assert y.read_bytes() == YML.replace(b"privileged: true", b"privileged: false")
     assert run(tmp_path, _cmd(b, "up"), PRIV="false", **env)[-2:] == ["a-1: privileged снят", "a-2: privileged снят"]
@@ -199,11 +199,11 @@ def test_full_cycle_in_sh(tmp_path):
 def test_script_stops_before_any_change(tmp_path, env, why):
     y = _project(tmp_path)
     b = _risk_block("a-1", "a-2")
-    (y.parent / "docker-compose.yml.bak-kervax-host").write_bytes(b"old\n")
+    (y.parent / "docker-compose.yml.bak-kervax-host-web+db").write_bytes(b"old\n")
     for sid in ("bak", "priv_off", "up", "undo"):
         out = run(tmp_path, _cmd(b, sid), **({"L_SERVICE2": "db"} | env))
         assert why in out, sid
-        assert y.read_bytes() == YML and (y.parent / "docker-compose.yml.bak-kervax-host").read_bytes() == b"old\n"
+        assert y.read_bytes() == YML and (y.parent / "docker-compose.yml.bak-kervax-host-web+db").read_bytes() == b"old\n"
     assert "up -d" not in (tmp_path / "log").read_text(encoding="utf-8")
 
 
@@ -213,7 +213,7 @@ def test_project_of_a_user_passes(tmp_path, owned):
     """Каталог и файлы одного владельца, в том числе без имени (UNKNOWN): сверка по uid."""
     y = _project(tmp_path)
     run(tmp_path, _cmd(_risk_block("a-1"), "bak"), OWN_PATH="*/stack*", OWNED=owned)
-    assert (y.parent / "docker-compose.yml.bak-kervax-host").read_bytes() == YML
+    assert (y.parent / "docker-compose.yml.bak-kervax-host-web").read_bytes() == YML
 
 
 def _link(at, to, is_dir=False):
@@ -226,10 +226,10 @@ def _link(at, to, is_dir=False):
 def test_symlink_in_place_of_the_backup_is_replaced(tmp_path):
     y = _project(tmp_path)
     (tmp_path / "target").write_bytes(b"secret\n")
-    _link(y.parent / "docker-compose.yml.bak-kervax-host", tmp_path / "target")
+    _link(y.parent / "docker-compose.yml.bak-kervax-host-web", tmp_path / "target")
     run(tmp_path, _cmd(_risk_block("a-1"), "bak"))
     assert (tmp_path / "target").read_bytes() == b"secret\n"
-    assert (y.parent / "docker-compose.yml.bak-kervax-host").read_bytes() == YML
+    assert (y.parent / "docker-compose.yml.bak-kervax-host-web").read_bytes() == YML
 
 
 def test_symlinked_project_dir(tmp_path):
@@ -261,9 +261,9 @@ def test_old_agent_script_takes_labels_on_the_node(monkeypatch, tmp_path):
     assert _ids(b) == ["hint_grafana", "c_find", "c_data", "c_bak", "img_set", "c_up", "c_undo_data", "c_rm"]
     for files in ("/app/stack/docker-compose.yml", "docker-compose.yml"):  # compose v1 пишет имя без пути
         y.write_bytes(YML)
-        (y.parent / "docker-compose.yml.bak-kervax-upd").unlink(missing_ok=True)
+        (y.parent / "docker-compose.yml.bak-kervax-upd-web").unlink(missing_ok=True)
         run(tmp_path, cmd["c_bak"], L_FILES=files)
-        assert (y.parent / "docker-compose.yml.bak-kervax-upd").read_bytes() == YML
+        assert (y.parent / "docker-compose.yml.bak-kervax-upd-web").read_bytes() == YML
         assert run(tmp_path, cmd["img_set"], L_FILES=files)[-1] == "образ заменен"
         assert b"grafana/grafana:13.2\n" in y.read_bytes()
     assert run(tmp_path, cmd["c_up"], IMG="grafana/grafana:13.2")[-1] == "контейнер на новом образе"

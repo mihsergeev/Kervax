@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 import shlex
@@ -116,9 +117,11 @@ STOP_OWNER = ("СТОП: ничего не изменено, этот путь �
               " (его права, владелец и группа ниже), поправьте файлы руками")
 STOP_MANY = "СТОП: у проекта несколько compose-файлов, ничего не изменено: обновите агента, с новым команды будут под них"
 STOP_ENV = "СТОП: проект запущен с несколькими env-файлами, ничего не изменено, поправьте руками"
+STOP_LATE = "СТОП: после этой правки файл менялся еще раз (разница ниже), ничего не изменено: сначала откатите то, что сделано позже, или поправьте руками"
 STOP_COPY = "СТОП: копии для отката или готового файла на месте нет, ничего не изменено"
 STOP_DOWN = "СТОП: в проекте не один контейнер, ничего не изменено: уберите только свой сервис, docker compose rm -s"
-STOP_ARC = "СТОП: архив данных не читается или в образе нет tar, ничего не изменено, данные верните руками"
+STOP_ARC = "СТОП: архив данных не читается или его томов у контейнера уже нет, ничего не изменено, данные верните руками"
+STOP_NOARC = "СТОП: архива данных, снятого на прежнем образе, нет, ничего не изменено"
 GONE = "НЕ ЗАПУЩЕН: контейнера нет или он не стартовал, смотрите вывод выше"
 
 _L = """l() { docker inspect --type container -f "{{with index .Config.Labels \\"com.docker.compose.$1\\"}}{{.}}{{end}}" "$c"; }"""
@@ -180,40 +183,110 @@ envok() {
   own "$t"
 }"""
 # Функции для тела: в скрипт попадают только те, что он зовет.
-# copy ФАЙЛ КОПИЯ - копия для отката одна на правку: повтор шага после правки не затрет ее уже
-# измененным файлом. Правка через месяц не должна откатываться к древней копии, а понять по файлу, та же
-# это правка или новая, нельзя, поэтому граница - сутки: старая копия остается с датой в имени
+# Копия для отката у каждой правки своя: вид правки и сервис в суффиксе (Cmd.suffix), рядом .after -
+# файл сразу после правки. По нему откат видит, что файл потом менял кто-то еще: вернуть копию целиком
+# значило бы молча снять и чужую правку.
+# copy ФАЙЛ КОПИЯ [step] - снять копию; step - дальше правка и mark, до него вид перед шагом лежит в .new.
+# Повтор шага копию не затирает уже измененным файлом. Правка через месяц не должна откатываться к
+# древней копии, а понять по файлу, та же это правка или новая, нельзя, поэтому граница - сутки: старая
+# копия остается с датой в имени
+# mark ФАЙЛ КОПИЯ [chain] - после правки. Файл перед ней уже не тот, что в копии: копия снимается заново с
+# того, каким он был перед этой правкой. chain - правка из нескольких шагов, копия одна на все
+# adopt ФАЙЛ КОПИЯ - между шагом и up админ правил файл руками, это та же правка. Но если после копии файл
+# менял другой шаг панели, .after не двигаем: откат остановится и покажет разницу
+# undoable, late - можно ли откатить; если нет, что изменилось и как вернуть копию все равно
 # restore ФАЙЛ КОПИЯ - вернуть, текущий файл остается рядом
-# sedin СЕРВИС ВЫРАЖЕНИЕ ФАЙЛ... - sed только в строках своего сервиса внутри services:
+# sedin СЕРВИС ВЫРАЖЕНИЕ ФАЙЛ... - sed только в строках своего сервиса внутри services: (blk - их номера)
 # keep ОБРАЗ ТЕГ - прежний образ под своим тегом, по тому же правилу суток
-# save АРХИВ - тома контейнера $c в архив, untar КЛЮЧ АРХИВ - прочитать его или вернуть в тома
+# save ОСНОВА - тома контейнера $c в архив, untar АРХИВ - вернуть их
+# hint ПУТЬ - чем закрыть путь, на котором остановился own. Каталоги со sticky (/tmp) и файлы самого агента
+# не чиним: первые так и задуманы, вторые сначала смотрят
 _FUNCS = {
+    "hint": r"""hint() (
+  LC_ALL=C
+  ls -ld -- "$1"
+  set -- "$1" $(stat -c '%u %A' -- "$1")
+  if [ "$2" = "$ku" ]; then echo "этот путь принадлежит агенту kervax, так быть не должно: проверьте, откуда он"; exit 0; fi
+  case $1 in *[!\ -~]*) exit 0 ;; esac
+  q="'$(printf %s "$1" | sed "s/'/'\\\\''/g")'" o= m=
+  [ "$2" = 0 ] || [ "$2" = "$po" ] || o=$po
+  case $3 in ?????????[tT]*) ;; ?????w??w*) m=go ;; ?????w*) m=g ;; ????????w*) m=o ;; esac
+  [ -n "$o$m" ] || exit 0
+  echo "если с этим путем все в порядке, закройте его и повторите шаг:"
+  [ -z "$o" ] || echo "sudo chown $o -- $q"
+  [ -z "$m" ] || echo "sudo chmod $m-w -- $q"
+)""",
     "copy": """copy() {
+  rm -f "$2.new"
+  cp -p "$1" "$2.new" && touch "$2.new"
   if [ -f "$2" ] && [ ! -L "$2" ]; then
-    if cmp -s "$1" "$2"; then touch "$2"; return 0; fi
-    if [ -n "$(find "$2" -prune -mmin -1440)" ]; then echo "копия уже есть, оставлена прежняя: файл с тех пор менялся"; return 0; fi
+    if cmp -s "$1" "$2"; then touch "$2"; rm -f "$2.after"; [ -n "${3-}" ] || rm -f "$2.new"; return 0; fi
+    if [ -n "$(find "$2" -prune -mmin -1440)" ]; then
+      [ -n "${3-}" ] || { rm -f "$2.new"; echo "копия уже есть, оставлена прежняя: файл с тех пор менялся"; }
+      return 0
+    fi
   fi
   if [ -e "$2" ] || [ -L "$2" ]; then mv -T "$2" "$2.$(date +%F-%H%M%S)"; echo "старая копия оставлена с датой в имени"; fi
-  cp -p "$1" "$2.new" && touch "$2.new" && mv -T "$2.new" "$2"
+  rm -f "$2.after"
+  if [ -n "${3-}" ]; then cp -p "$2.new" "$2"; else mv -T "$2.new" "$2"; fi
+}""",
+    "mark": """mark() {
+  if cmp -s "$1" "$2.new"; then
+    if cmp -s "$1" "$2"; then cp -p "$1" "$2.after"; else echo "копия уже есть, оставлена прежняя: файл с тех пор менялся"; fi
+    ! grep -q "$(printf '\\r')\\$" "$1" || echo "В ФАЙЛЕ ПЕРЕВОДЫ СТРОК WINDOWS (CRLF): правка могла из-за них не найти строку, уберите их и повторите"
+  else
+    if ! cmp -s "$2.new" "$2" && { [ -z "${3-}" ] || ! cmp -s "$2.new" "$2.after"; }; then
+      mv -T "$2" "$2.$(date +%F-%H%M%S)"
+      cp -p "$2.new" "$2"
+      echo "копия снята заново перед этой правкой, прежняя оставлена с датой в имени"
+    fi
+    rm -f "$2.after"
+    cp -p "$1" "$2.after"
+  fi
+  rm -f "$2.new"
+}""",
+    "adopt": """adopt() {
+  [ -f "$2" ] || return 0
+  for x in "$1".bak-kervax*; do
+    case $x in "$2"|"$2.after"|"$2".20[0-9][0-9]-*) ;; *) [ ! "$x" -nt "$2" ] || return 0 ;; esac
+  done
+  rm -f "$2.after"
+  cp -p "$1" "$2.after"
+}""",
+    "undoable": """undoable() { cmp -s "$1" "$2" || cmp -s "$1" "$2.after" || cmp -s "$2" "$2.after"; }""",
+    "late": """late() {
+  if [ -f "$2.after" ]; then diff "$2.after" "$1" || true; else diff "$2" "$1" || true; fi
+  echo "вернуть копию целиком, вместе с этими изменениями:"
+  printf "sudo cp -- '%s' '%s'\\\\n" "$(printf %s "$2" | sed "s/'/'\\\\\\\\''/g")" "$(printf %s "$1" | sed "s/'/'\\\\\\\\''/g")"
 }""",
     "restore": """restore() {
   ! cmp -s "$1" "$2" || return 0
+  if ! cmp -s "$1" "$2.after"; then echo "эта правка файл не меняла, он оставлен как есть"; return 0; fi
+  echo "откат меняет в файле:"
+  diff "$1" "$2" || true
   cp -p "$1" "$1.before-undo-$(date +%F-%H%M%S)" && cp "$2" "$1"
 }""",
-    "sedin": """sedin() {
-  s=$1 e=$2
-  shift 2
-  for f; do
-    r=$(awk -v s="$s" '
+    "blk": """blk() {
+  awk -v s="$1" '
       /^[ \\t]*(#|$)/ { next }
       { i = match($0, /[^ ]/) - 1 }
       b && i <= k { exit }
       !i { t = /^services:/; k = 0; next }
       t { if (!k) k = i; if (i == k) { x = $0; sub(/:.*/, "", x); gsub(/[ "\\047]/, "", x); if (x == s) b = NR } }
       b { e = NR }
-      END { if (b) print b "," e }' "$f")
+      END { if (b) print b "," e }' "$2"
+}""",
+    "sedin": """sedin() {
+  s=$1 e=$2
+  shift 2
+  for f; do
+    r=$(blk "$s" "$f")
     [ -z "$r" ] || sed -i "$r$e" "$f"
   done
+}""",
+    "grepin": """grepin() {
+  r=$(blk "$1" "$3")
+  [ -n "$r" ] && sed -n "${r}p" "$3" | grep -qE -- "$2"
 }""",
     "keep": """keep() {
   n=$(docker image inspect -f '{{.Id}}' "$1")
@@ -223,14 +296,18 @@ _FUNCS = {
   fi
   docker tag "$1" "$2"
 }""",
-    # Тома контейнера читает и пишет tar внутри контейнера из того же образа (--volumes-from), а не root по
-    # путям хоста: каталог тома принадлежит приложению, и симлинк, который оно подставит во время
-    # распаковки, внутри контейнера ведет в сам контейнер, а не в /etc хоста
+    # Тома контейнера читает и пишет tar внутри контейнера из того же образа, а не root по путям хоста:
+    # каталог тома принадлежит приложению, и симлинк, который оно подставит во время распаковки, внутри
+    # контейнера ведет в сам контейнер, а не в /etc хоста. Возвращая, монтируем только тот том, который
+    # возвращаем: через --volumes-from симлинк вел бы в соседний том того же контейнера.
+    # Архив - под id образа, на котором снят: данные уже обновленного контейнера никогда не займут место
+    # тех, что были до обновления. В .info - id и имя образа и что внутри. Есть tar или нет, проверяем до
+    # остановки контейнера
     "save": """save() {
-  if [ -n "$(find "$1" -prune -type f -mmin -1440 2>/dev/null)" ]; then echo "архив уже есть, оставлен прежний: ему меньше суток"; return 0; fi
   i=$(docker inspect --type container -f '{{.Image}}' "$c")
   m=$(docker inspect --type container -f '{{range .Mounts}}{{if .RW}}{{println .Source "->" .Destination}}{{end}}{{end}}' "$c" | grep '^/' | grep -vE '^/((proc|sys|dev|run|var/run)(/.*)?)? -> ' || true)
-  a=$1
+  b=$1 a=${i#sha256:}
+  a=$1.$(printf %.12s "$a").data.tgz
   shift
   set -f
   IFS='
@@ -239,31 +316,90 @@ _FUNCS = {
   unset IFS
   set +f
   if [ $# = 0 ]; then echo "НЕ СОХРАНЕНО: у контейнера нет папок и томов с данными"; return 0; fi
+  if ! docker run --rm --network none --user 0 --entrypoint tar "$i" -czf - /etc/hostname >/dev/null 2>&1
+  then echo "НЕ СОХРАНЕНО: в образе нет tar или gzip, контейнер не останавливали, данные скопируйте руками"; return 0; fi
   docker stop -t 120 "$c"
   if docker run --rm --network none --user 0 --volumes-from "$c:ro" --entrypoint tar "$i" -czf - -C / "$@" > "$a.new" && gzip -t "$a.new"
-  then mv -T "$a.new" "$a"; echo "архив данных готов"
+  then
+    if [ -f "$a" ]; then
+      x=$a.$(date -r "$a" +%F-%H%M%S)
+      mv -T "$a" "$x"
+      [ ! -f "$a.info" ] || mv -T "$a.info" "$x.info"
+      echo "прежний архив этого же образа оставлен с датой в имени"
+    fi
+    { echo "$i"; docker inspect --type container -f '{{.Config.Image}}' "$c"; printf '%s\\n' "$@"; } > "$a.info"
+    mv -T "$a.new" "$a"
+    echo "архив данных готов"
   else rm -f "$a.new"; echo "НЕ СОХРАНЕНО: tar в контейнере не сработал, прежний архив на месте, данные скопируйте руками"
   fi
   docker start "$c"
+  [ ! -f "$a" ] || ls -lh "$a"
+  o=
+  for x in "$b".????????????.data.tgz "$b".????????????.data.tgz.20*; do
+    case $x in "$a"|*.info) continue ;; esac
+    [ -f "$x" ] || continue
+    [ -n "$o" ] || echo "прежние архивы этого контейнера занимают место, ненужные удалите:"
+    o=1
+    ls -lh "$x"
+  done
+  [ -z "$o" ] || df -h "$a"
 }""",
+    # arc ОСНОВА ОБРАЗ - последний архив, снятый на этом образе (id или имя), в $x1; arcok - читается ли он и
+    # есть ли еще у контейнера его тома; mnt КУДА - монтирование $c на запись для docker run, в $v
+    "arc": """arc() {
+  x1=
+  for x in "$1".????????????.data.tgz; do
+    [ -f "$x" ] && [ -f "$x.info" ] || continue
+    case $2 in "$(sed -n 1p "$x.info")"|"$(sed -n 2p "$x.info")") [ -n "$x1" ] && [ "$x1" -nt "$x" ] || x1=$x ;; esac
+  done
+  [ -n "$x1" ] && x1=$(readlink -f -- "$x1")
+}""",
+    "mnt": """mnt() {
+  v=$(docker inspect --type container -f '{{range .Mounts}}{{if .RW}}{{.Destination}} -> "target={{.Destination}}",{{if eq .Type "volume"}}type=volume,volume-nocopy,"source={{.Name}}"{{else}}type=bind,"source={{.Source}}"{{end}}{{println}}{{end}}{{end}}' "$c" |
+    D=$1 awk 'BEGIN { d = ENVIRON["D"] " -> " } index($0, d) == 1 { print substr($0, length(d) + 1); exit }')
+  [ -n "$v" ]
+}""",
+    "arcok": """arcok() {
+  docker run --rm -i --network none --user 0 --entrypoint tar "$(sed -n 1p "$1.info")" -tzf - < "$1" >/dev/null || return 1
+  tail -n +3 "$1.info" | while IFS= read -r d; do mnt "${d#.}" || exit 1; done
+}""",
+    # вложенные тома (/data и /data/sub) вернутся каждый своим проходом, в чужой их не пишем
     "untar": """untar() {
-  k=$1 a=$2
-  shift 2
-  docker run --rm -i --network none --user 0 "$@" --entrypoint tar "$(docker inspect --type container -f '{{.Image}}' "$c")" "$k" - -C / < "$a"
+  tail -n +3 "$1.info" | while IFS= read -r d; do
+    mnt "${d#.}" || exit 1
+    e=$(docker inspect --type container -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$c" |
+      D=${d#.}/ awk 'index($0, ENVIRON["D"]) == 1 { print "--exclude=." $0 }')
+    set -f
+    IFS='
+'
+    docker run --rm -i --network none --user 0 --mount "$v" --entrypoint tar "$(sed -n 1p "$1.info")" -xzpf - -C / $e "$d" < "$1" || exit 1
+    unset IFS
+  done
 }""",
 }
 _CALL = {n: re.compile(rf"(?:^|[ (;!]){n} ") for n in _FUNCS}
 _HEREDOC = "KERVAX"
 
 
-def as_root(lines: list[str]) -> str:
-    """Строки одним скриптом sudo sh -eu, перед ними - функции из _FUNCS, которые они зовут. ValueError -
-    перевод строки или невидимый символ в строке: он закрыл бы heredoc, и остальное выполнил бы shell
-    админа."""
-    if any(bad_line(x) or x.strip() == _HEREDOC for x in lines):
+# выше - проверки, ниже - сами действия: по этой строке фронт (FixSteps.tsx) прячет проверки под свертку.
+# Без слов: в командах только нейтральный текст, фразы бывают лишь в echo
+MARK = "# ---"
+
+
+def as_root(lines: list[str], checks: list[str] | None = None) -> str:
+    """Строки одним скриптом sudo sh -eu, перед ними - функции из _FUNCS, которые они зовут, и проверки
+    checks. ValueError - перевод строки или невидимый символ в строке: он закрыл бы heredoc, и остальное
+    выполнил бы shell админа."""
+    checks = checks or []
+    if any(bad_line(x) or x.strip() == _HEREDOC for x in checks + lines):
         raise ValueError("unsafe line for a root script")
-    funcs = [f for n, f in _FUNCS.items() if any(_CALL[n].search(x) for x in lines)]
-    return f"sudo sh -eu <<'{_HEREDOC}'\n{{\n" + "\n".join(funcs + lines) + f"\n}}\n{_HEREDOC}"
+    names: set[str] = set()
+    text = checks + lines
+    while more := {n for n in _FUNCS if n not in names and any(_CALL[n].search(x) for x in text)}:
+        names |= more
+        text = [x for n in more for x in _FUNCS[n].split("\n")]
+    funcs = [f for n, f in _FUNCS.items() if n in names]
+    return f"sudo sh -eu <<'{_HEREDOC}'\n{{\n" + "\n".join(funcs + checks + [MARK] + lines) + f"\n}}\n{_HEREDOC}"
 
 
 def _q(x: object) -> str:
@@ -304,23 +440,42 @@ class Cmd:
         xs = [f'"$x{i + 1}"' for i in range(len(extra))]
         copies = [f + bak for f in ([only] if only else self.files) if bak]
         files = " ".join(f"-f {f}" for f in self.files)
-        return as_root(self._find() + [f"x{i + 1}=$(readlink -f -- {_q(x)} || true)" for i, x in enumerate(extra)] + [
+        return as_root(body, self._find() + [f"x{i + 1}=$(readlink -f -- {_q(x)} || true)" for i, x in enumerate(extra)] + [
             "ef=$(l project.environment_file)",
             guard('case $ef in *,*) false ;; esac', STOP_ENV),
             '[ -z "$ef" ] || ef=$(readlink -f -- "$ef" || echo /nonexistent)',
             guard(" && ".join(['[ -d "$rd" ]'] + [f"[ -f {f} ]" for f in self.files] + ['{ [ -z "$ef" ] || [ -f "$ef" ]; }']), STOP_FILES),
         ] + ([guard(" && ".join(f"[ -f {x} ]" for x in copies + xs), STOP_COPY)] if copies or xs else []) + _OWN.split("\n") + [
             guard(" && ".join(['own "$rd"'] + [f"own {x}" for x in self.files + copies + xs]
-                              + ['envok "$rd/.env"', '{ [ -z "$ef" ] || own "$ef"; }']), STOP_OWNER, 'ls -ld -- "$bad"'),
+                              + ['envok "$rd/.env"', '{ [ -z "$ef" ] || own "$ef"; }']), STOP_OWNER, 'hint "$bad"'),
             'cd -- "$rd"',
             f'dc() {{ {self.cli} -p "$proj" --project-directory "$rd" {files} ${{ef:+--env-file "$ef"}} "$@"; }}',
-        ] + body)
+        ])
+
+    def suffix(self, kind: str, svcs: list[str] | None = None) -> str:
+        """Суффикс копии для отката: вид правки и сервисы. Общая копия у двух правок одного файла - откат
+        второй молча снимал и первую."""
+        s = "+".join(svcs if svcs is not None else [self.containers[0][1]])
+        if s and (len(s) > 100 or not re.fullmatch(r"[A-Za-z0-9._+-]+", s)):
+            s = hashlib.sha256(s.encode()).hexdigest()[:12]
+        return f".bak-kervax-{kind}" + (f"-{s}" if s else "")
 
     def backup(self, suffix: str) -> list[str]:
         return [f"copy {f} {f}{suffix}" for f in self.files]
 
-    def restore(self, suffix: str) -> list[str]:
-        return [f"restore {f} {f}{suffix}" for f in self.files]
+    def edit(self, suffix: str, lines: list[str], only: str = "", chain: bool = False) -> list[str]:
+        """Правка файлов строками lines: копия для отката перед ней и вид файла после (mark)."""
+        fs = [only] if only else self.files
+        return ([f"copy {f} {f}{suffix} step" for f in fs] + lines
+                + [f"mark {f} {f}{suffix}" + (" chain" if chain else "") for f in fs])
+
+    def adopt(self, suffix: str) -> list[str]:
+        return [f"adopt {f} {f}{suffix}" for f in self.files]
+
+    def restore(self, suffix: str, only: str = "") -> list[str]:
+        fs = [only] if only else self.files
+        return ([guard(f"undoable {f} {f}{suffix}", STOP_LATE, f"late {f} {f}{suffix}") for f in fs]
+                + [f"restore {f} {f}{suffix}" for f in fs])
 
     def diff(self, suffix: str) -> list[str]:
         return [f"diff {f}{suffix} {f} || true" for f in self.files]
@@ -352,6 +507,9 @@ class FoundCmd(Cmd):
     def __init__(self, name: str):
         self.name, self.svc, self.files, self.cli = name, '"$svc"', ['"$f1"'], "docker compose"
 
+    def suffix(self, kind: str, svcs: list[str] | None = None) -> str:
+        return f'.bak-kervax-{kind}-"$svc"'
+
     def _find(self) -> list[str]:
         if not CONTAINER.fullmatch(self.name):
             raise ValueError("unsafe value for a root script")
@@ -364,20 +522,21 @@ class FoundCmd(Cmd):
             'f1=$(readlink -f -- "$f1" || true)', 'rd=$(readlink -f -- "$rd" || true)']
 
 
-def save_data(name: str, w: dict | None, tgz: str) -> str:
-    """Данные контейнера на запись - в архив tgz. Какие папки и тома, говорит docker inspect на ноде, а не
-    отчет; w (where) - чтобы найти контейнер, который compose v2 переименовал."""
+def save_data(name: str, w: dict | None, base: str) -> str:
+    """Данные контейнера на запись - в архив base.<id образа>.data.tgz. Какие папки и тома, говорит docker
+    inspect на ноде, а не отчет; w (where) - чтобы найти контейнер, который compose v2 переименовал."""
     known = bool(w and not w.get("bad"))
-    return as_root([f"proj={_q(w['project']) if known else ''}", *_AT.split("\n"),
-                    guard(f"at {_q(name)} {_q(w['service']) if known else chr(39) * 2}", STOP_NONE),
-                    f"mkdir -p -m 700 {_q(posixpath.dirname(tgz))}", f"save {_q(tgz)}",
-                    f"ls -lh {_q(posixpath.dirname(tgz))}"])
+    return as_root([f"mkdir -p -m 700 {_q(posixpath.dirname(base))}", f"save {_q(base)}"],
+                   [f"proj={_q(w['project']) if known else ''}", *_AT.split("\n"),
+                    guard(f"at {_q(name)} {_q(w['service']) if known else chr(39) * 2}", STOP_NONE)])
 
 
-def load_data() -> tuple[list[str], list[str]]:
-    """(проверить архив "$x1", пока ничего не изменено; остановить контейнер и вернуть из него данные)."""
-    return ([guard('untar -tzf "$x1" >/dev/null', STOP_ARC)],
-            ['docker stop "$c"', guard('untar -xzpf "$x1" --volumes-from "$c"',
+def load_data(base: str, image: str) -> tuple[list[str], list[str]]:
+    """(найти и проверить архив, пока ничего не изменено; остановить контейнер и вернуть из него данные).
+    image - образ, к которому откат, строкой скрипта: имя в кавычках или $(...) с его id."""
+    return ([guard(f"arc {_q(base)} {image}", STOP_NOARC), guard('own "$x1"', STOP_OWNER, 'hint "$bad"'),
+             guard('arcok "$x1"', STOP_ARC), 'echo "данные вернутся к этому архиву, все записанное после него пропадет:"', 'ls -lh "$x1"'],
+            ['docker stop "$c"', guard('untar "$x1"',
                                        "НЕ ВОССТАНОВЛЕНО: архив распаковался не целиком, контейнер остановлен, ошибка выше")])
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from app import docker_exposure, setup_scripts
-from tests.root_sh import body, dc
+from tests.root_sh import back, body, dc
 
 SRC = (Path(__file__).resolve().parents[2] / "agent" / "sockfix-setup.sh").read_text(encoding="utf-8")
 
@@ -291,10 +291,10 @@ def test_card_gets_the_ready_fix_and_commands():
     assert '\nown "$rd" && own "$f1" && own "$x1" && ' in fx["apply"]
     # каталог - настоящий путь после readlink -f, его же проверил own
     assert "\nrd=$(readlink -f -- /srv/caddy || true)\n" in fx["apply"]
-    assert body(fx["apply"]) == ['copy "$f1" "$f1".bak-kervax', 'cp "$x1" "$f1"', "dc up -d"]
+    assert body(fx["apply"]) == ['copy "$f1" "$f1".bak-kervax-sock-caddy step', 'cp "$x1" "$f1"', 'mark "$f1" "$f1".bak-kervax-sock-caddy', "dc up -d"]
     assert dc(fx["apply"]).startswith('docker compose -p "$proj" --project-directory "$rd" -f "$f1" ')
-    assert '&& own "$f1".bak-kervax && ' in fx["rollback"]
-    assert body(fx["rollback"]) == ['restore "$f1" "$f1".bak-kervax', "dc up -d --remove-orphans"]
+    assert '&& own "$f1".bak-kervax-sock-caddy && ' in fx["rollback"]
+    assert body(fx["rollback"]) == [*back(".bak-kervax-sock-caddy"), "dc up -d --remove-orphans"]
     assert "logs --since 10m docker-api | grep -c blocked" in fx["check"]
     # файл вне каталога проекта - полным путем, имена с пробелами в кавычках
     odd = {**READY, "dir": "/srv/my caddy", "file": "/opt/caddy/compose.yml", "files": ["/opt/caddy/compose.yml"]}
