@@ -283,8 +283,9 @@ def inventory(rep: dict, sw_host, now: datetime, mutes: list[str] | None = None)
     "where": [{"kind", "name", "src", "ver", "image"?, "dir"?}]},
     у кончившихся и скорых еще "mkey" и "muted" - решение человека (ключ в alert_mutes)."""
     today = now.astimezone(timezone.utc).date()
+    stats = rep.get("db_stats")
     dbs = {str(d.get("container") or ""): (str(d.get("engine") or ""), str(d.get("version") or ""))
-           for d in rep.get("db_stats") or [] if isinstance(d, dict) and d.get("container")}
+           for d in (stats if isinstance(stats, list) else []) if isinstance(d, dict) and d.get("container")}
     groups: dict[tuple[str, str], dict] = {}
     unknown, old = [], []
 

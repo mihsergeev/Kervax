@@ -136,7 +136,7 @@ def test_a_wrong_type_neither_breaks_the_card_nor_hides_the_risk(monkeypatch, ba
         got = {x["name"]: x["flags"] for x in docker_risk.view(_srv(rep), fix=True)}
         assert "priv" in got["x-web-1"] and got["x-mon-1"] == ["caps", "sock", "host"], field
         _commands(rep, [], {"engine": "pg", "container": "x", "load": {}, "cfg": {}})
-    for path in (("docker",), ("docker", "containers"), ("web_services",), ("extras",), ("extras", "sockfix"), ("clock_unix",),
+    for path in (("docker",), ("docker", "containers"), ("db_stats",), ("web_services",), ("extras",), ("extras", "sockfix"), ("clock_unix",),
                  ("extras", "sockfix", "ts"), ("extras", "sockfix", "items"), ("extras", "sockfix", "edges")):
         rep = o = _full()
         for k in path[:-1]:
