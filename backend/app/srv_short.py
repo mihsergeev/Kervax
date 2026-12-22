@@ -21,7 +21,7 @@ TOPIC = {
     "offline": "📡", "reboot": "🔄", "cpu": "⚡", "cpu_spin": "🌀", "mem": "🧠", "oom": "🧠",
     "mem_leak": "📈", "mem_limit": "🧠", "pressure": "🫁", "temp": "🌡", "throttle": "🌡", "cpu_cap": "🔌", "disktemp": "🌡",
     "gpu_heat": "🌡", "clock": "🕐", "dns": "🌐", "disk": "💽", "inode": "💽", "disk_forecast": "💽",
-    "disk_health": "💽", "disk_slow": "🐢", "backup_transfer": "💾", "net_health": "📶", "link": "🔗", "traffic": "📊",
+    "disk_health": "💽", "fs_readonly": "💽", "disk_slow": "🐢", "backup_transfer": "💾", "net_health": "📶", "link": "🔗", "traffic": "📊",
     "conntrack": "🔗", "listen_gone": "🔌", "exposed": "🔓", "port_new": "🚪", "cf_realip": "🎭", "access_change": "🔑",
     "windows_service": "⚙️",
     "access_risk": "🗝", "ssh_risk": "🔐", "docker_sock": "🐳", "docker_risk": "🐳", "units": "⚙️",
@@ -79,6 +79,7 @@ RECOVERY = {
     "cpu_cap": "частота CPU восстановилась",
     "clock": "часы снова точные", "dns": "DNS снова отвечает", "db_conn": "подключений к СУБД снова хватает",
     "web_5xx": "ошибок 5xx больше нет", "disk_health": "диски снова в порядке",
+    "fs_readonly": "раздел снова пишется",
     "gpu": "GPU снова в порядке", "gpu_heat": "GPU остыли", "llm": "LLM снова отвечает", "qdrant": "Qdrant снова в порядке",
     "queue_stuck": "очереди снова разбираются", "queue_failed": "задачи больше не падают",
     "workers": "воркеры снова работают", "cron_stuck": "кроны больше не висят",
@@ -136,7 +137,7 @@ _MODULE = {
     "web_cert": ("web_certs", "tg_short"), "web_config": ("web_config", "tg_short"),
     "webfiles": ("webfiles", "tg_short"), "qdrant": ("qdrant_watch", "tg_short"),
     "disk_forecast": ("disk_forecast", "tg_short"), "backup_growth": ("backup_growth", "tg_short"),
-    "oom": ("oom", "tg_short"),
+    "oom": ("oom", "tg_short"), "fs_readonly": ("fs_readonly", "tg_short"),
 }
 
 

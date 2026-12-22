@@ -2689,6 +2689,24 @@ type DkBulk =
   | { phase: 'run'; i: number; n: number; name: string; freed: number; errs: string[] }
   | { phase: 'done'; freed: number; errs: string[] }
 
+// Раздел только для чтения: err - запись закрыло ядро, boot - корень остался ro после загрузки, set -
+// так смонтирован. Другое значение (агент новее панели, испорченный отчет) - неизвестно, метки нет
+function RoChip({ ro }: { ro: unknown }) {
+  const { t } = useI18n()
+  if (ro !== 'err' && ro !== 'boot' && ro !== 'set') return null
+  const why =
+    ro === 'err'
+      ? t('Ядро закрыло запись после ошибки файловой системы или диска: базы и сервисы на этом разделе писать не могут. Причина - в журнале ядра (dmesg).')
+      : ro === 'boot'
+        ? t('Корень остался только для чтения после загрузки, хотя в /etc/fstab он с записью: сервисы писать на него не могут.')
+        : t('Раздел смонтирован только для чтения, алерта об этом нет.')
+  return (
+    <span className={`dh-chip dk-ro ${ro === 'set' ? 'dh-chip-mut' : 'dh-chip-bad'}`} title={why}>
+      {t('только чтение')}
+    </span>
+  )
+}
+
 function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerReport; onChanged: () => void }) {
   const { t } = useI18n()
   const { isAdmin, isViewer } = useAuth()
@@ -2848,8 +2866,10 @@ function DiskSpaceCard({ server: s, r, onChanged }: { server: Server; r: ServerR
         return (
           <div key={d.mount} className="dk-part">
             <div className="dk-line">
-              <span className={`lk-dot lk-dot-${lv}`} />
-              <span className="dk-mount mono">{d.mount}</span>
+              <span className={`lk-dot lk-dot-${d.ro === 'err' || d.ro === 'boot' ? 'bad' : lv}`} />
+              <span className="dk-mount mono">
+                {d.mount} <RoChip ro={d.ro} />
+              </span>
               <span className={`dk-pct dk-t-${dkLevel(p)}`}>{p}%</span>
               <span className="dk-bar">
                 <span className={`dk-fill-${dkLevel(p)}`} style={{ width: `${Math.min(100, p)}%` }} />

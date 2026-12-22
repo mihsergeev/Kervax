@@ -45,7 +45,7 @@ import (
 	"time"
 )
 
-const version = "2.81"
+const version = "2.82"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -126,6 +126,10 @@ type disk struct {
 	Avail      uint64 `json:"avail"`                 // доступно не-root процессам: без резерва ext4
 	Inodes     uint64 `json:"inodes,omitempty"`      // всего inode; 0 - у ФС их нет (btrfs)
 	InodesUsed uint64 `json:"inodes_used,omitempty"` // занято inode
+	// 2.82: только чтение (rofs.go): "" - пишется, err, boot, set; нет поля - неизвестно
+	RO  *string `json:"ro,omitempty"`
+	Dev string  `json:"dev,omitempty"` // чем смонтирован и какая ФС - только у ro
+	FS  string  `json:"fs,omitempty"`
 }
 
 type report struct {
@@ -4996,38 +5000,36 @@ var realFS = map[string]bool{
 }
 
 func disks() []disk {
-	f, err := os.Open("/proc/mounts")
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
+	host, fstab := readMounts("/proc/1/mountinfo"), readFstab()
 	// дедуп по УСТРОЙСТВУ ФС, а не по пути: bind-mount (напр. systemd ReadWritePaths
 	// /opt/kervax/bin) — та же ФС, что и /, и не должен показываться отдельным диском.
 	seenDev := map[uint64]bool{}
 	var out []disk
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 3 {
-			continue
-		}
-		mount, fstype := fields[1], fields[2]
-		if !realFS[fstype] {
+	for _, e := range readMounts("/proc/self/mountinfo") {
+		if !realFS[e.fs] {
 			continue
 		}
 		var meta syscall.Stat_t
-		if syscall.Stat(mount, &meta) != nil || seenDev[meta.Dev] {
+		err := syscall.Stat(e.mount, &meta)
+		dead := xfsDead(e.fs, err)
+		if dead {
+			meta.Dev = devNum(e.dev)
+		}
+		if (err != nil && !dead) || seenDev[meta.Dev] {
 			continue // недоступно или эта ФС уже учтена (bind-mount / повторный маунт)
 		}
 		var st syscall.Statfs_t
-		if syscall.Statfs(mount, &st) != nil || st.Blocks == 0 {
+		if syscall.Statfs(e.mount, &st) != nil || st.Blocks == 0 {
 			continue
 		}
-		d := diskOf(mount, &st)
+		d := diskOf(e.mount, &st)
 		if d.Total < minDiskBytes {
 			continue // мелкая системщина (/boot и т.п.) — пропускаем
 		}
 		seenDev[meta.Dev] = true
+		if d.RO = writeState("/", e, host, dead, fstab, time.Now()); d.RO != nil && *d.RO != roNone {
+			d.Dev, d.FS = e.src, e.fs
+		}
 		out = append(out, d)
 	}
 	return out

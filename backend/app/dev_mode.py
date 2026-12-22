@@ -44,7 +44,7 @@ INFRA = frozenset({
     # ресурсы ноды
     "cpu", "mem", "oom", "temp", "throttle", "cpu_cap", "conntrack",
     # диски
-    "disk", "inode", "disk_forecast", "disk_health", "disk_slow", "disktemp",
+    "disk", "inode", "disk_forecast", "disk_health", "fs_readonly", "disk_slow", "disktemp",
     # сеть
     "net_health", "link", "traffic",
     # GRE до панели: лежит туннель, отчеты сервера могут теряться

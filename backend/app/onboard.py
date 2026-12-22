@@ -7,7 +7,8 @@
 
 Пока подключение не закрыто (человеком в карточке или само через ONBOARD_MAX от первого отчета
 агента):
-- алертом уходят только офлайн и критичный диск: про них надо знать сразу;
+- алертом уходят только офлайн, критичный диск и раздел, который стал только для чтения: про них надо
+  знать сразу;
 - пороговые проблемы придерживаются без записи состояния: они видны в карточке и в "Что
   сломано", но в Telegram не идут; что починилось само за это время (шум установки), так и не
   придет;
@@ -21,10 +22,11 @@ from datetime import datetime, timedelta, timezone
 ONBOARD_MAX = timedelta(days=1)
 KNOWN_TEXT = "было при подключении"
 # виды, которые уходят алертом и во время подключения
-_SEND = frozenset({"offline", "disk", "inode"})
+_SEND = frozenset({"offline", "disk", "inode", "fs_readonly"})
 # их отметки в состоянии остаются в очереди вместе с сообщением (запишутся, когда дошло)
 _SEND_STATE = frozenset({"offline", "offline_said", "offline_probe", "offline_before",
-                         "disk", "disk_val", "inode", "inode_val"}) | frozenset(f"{kind}_told_lvl" for kind in _SEND)
+                         "disk", "disk_val", "inode", "inode_val", "fs_readonly", "fs_readonly_sig",
+                         "fs_readonly_told", "fs_readonly_said"}) | frozenset(f"{kind}_told_lvl" for kind in _SEND)
 
 
 def _aware(t: datetime | None) -> datetime | None:
@@ -54,8 +56,9 @@ def active(s, now: datetime) -> bool:
 
 
 def cond_ok(key: str, level: int) -> bool:
-    """Пороговое условие уходит алертом и во время подключения: недоступен и критичный диск."""
-    return key == "offline" or (key in ("disk", "inode") and level >= 3)
+    """Пороговое условие уходит алертом и во время подключения: недоступен, критичный диск,
+    раздел только для чтения."""
+    return key == "offline" or (key in ("disk", "inode", "fs_readonly") and level >= 3)
 
 
 def msg_ok(kind: str) -> bool:

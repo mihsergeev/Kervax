@@ -63,6 +63,7 @@ from app import listen_watch
 from app import podnames
 from app import mem_trend
 from app import mem_limit
+from app import fs_readonly
 from app import mem_starve
 from app import oom as oom_mod
 from app import fixed as fixed_mod
@@ -395,7 +396,7 @@ _SRV_SECTION = {
     "conntrack": "conntrack", "disk": "diskfill", "disktemp": "disktemp",
     "kube_expiry": "kube", "flux_down": "kube", "flux_stale": "kube", "kube_pod": "kube", "web_5xx": "web",
     "windows_service": "units",
-    "clock": "clock", "disk_health": "diskhealth", "inode": "diskfill", "disk_forecast": "diskfill", "units": "units",
+    "clock": "clock", "disk_health": "diskhealth", "inode": "diskfill", "fs_readonly": "diskfill", "disk_forecast": "diskfill", "units": "units",
     "unit_loop": "unitloop",
     "cpu_spin": "cpueat",
     "exposed": "exposure", "port_new": "exposure", "cf_realip": "exposure", "pressure": "pressure",
@@ -2517,6 +2518,7 @@ _SRV_LABEL = {
     "kube_cron": "CronJob kubernetes",
     "web_5xx": "ошибки 5xx",
     "disk_health": "диски",
+    "fs_readonly": "запись на раздел",
     "inode": "inode",
     "disk_forecast": "прогноз заполнения",
     "windows_service": "службы Windows",
@@ -2599,6 +2601,8 @@ def _recovery_detail(key: str, st: dict, ctx: dict) -> str:
         return "ошибок 5xx нет уже час, доля ниже порога"
     if key == "disk_health":
         return "диски снова в порядке: RAID собран, неисправных и пропавших дисков нет"
+    if key == fs_readonly.KIND:
+        return fs_readonly.recovery_text(ctx.get("back") or [])
     if key == "gpu":
         return "GPU снова в порядке: драйвер отвечает, все карты на месте, свежих ошибок Xid нет"
     if key == "gpu_heat":
@@ -4987,6 +4991,9 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         n = _int((hb.get("io") or {}).get("count"))
         if n >= _DISK_IO_MIN and fixed_mod.io_counts(s, now)[0]:
             add("disk_health", 2, f"ошибки ввода-вывода: {n} за 10 минут", "diskhealth", "disk_health")
+    ro = fs_readonly.look(rep, state, item_mutes(s, now, fs_readonly.MUTE_PREFIX), now)
+    for r in ro["rows"] if ro else ():
+        add("fs_readonly", fs_readonly.LEVEL, r["text"], "diskfill", fs_readonly.MUTE_PREFIX + r["key"])
     ub = units_block(rep)
     if ub is not None:
         ref = float(rep.get("clock_unix") or 0) or now.timestamp()
@@ -5537,7 +5544,8 @@ _AGAIN_TELL = 3 * 3600
 # В режиме "только аварии" отбой диска приходит уже ниже критичного порога, а до нормы еще далеко:
 # вернулось - последним человек видел хорошую новость, и трех часов у почти полного диска нет
 _AGAIN_TELL_CRIT = 30 * 60
-_NO_SETTLE = frozenset({"offline"}) | _SILENT_RECOVERY
+# раздел снова закрылся на запись через час после возврата - ФС или диск сыплются, а не та же волна
+_NO_SETTLE = frozenset({"offline", fs_readonly.KIND}) | _SILENT_RECOVERY
 # Своя выдержка отбоя по каждому объекту, которая держит его, пока он в <вид>_sig (units_hold,
 # restarts_hold): общая поверх нее перезапускала бы ее по кругу. Повтор после отбоя - общий
 _OWN_SETTLE = frozenset({"units", "docker_restarts", "kube_restarts"})
@@ -5725,6 +5733,9 @@ def _sig_all_quiet(s: Server, key: str, sig: set[str], now: datetime) -> bool:
         return all(k in log_errors.muted_keys(s, now) for k in sig)
     if key == "fpm":
         return all(k in fpm_pools.muted_keys(s, now) for k in sig)
+    if key == fs_readonly.KIND:
+        muted = item_mutes(s, now, fs_readonly.MUTE_PREFIX)
+        return bool(sig) and all(k in muted for k in sig)
     if key in ("kube_cron", "kube_pod"):
         muted = item_mutes(s, now, key + ":")
         return all(k in muted for k in sig)
@@ -7663,6 +7674,12 @@ def _server_conditions(s: Server, now: datetime,
             "drive": drv,
         })
 
+    # Раздел только для чтения (app/fs_readonly.py): агент о записи не говорит - ключа нет, ни алерта,
+    # ни отбоя. Выдержки нет: сама запись не вернется
+    ro = fs_readonly.condition(rep, state, item_mutes(s, now, fs_readonly.MUTE_PREFIX), now) if online else None
+    if ro is not None:
+        out[fs_readonly.KIND] = ro
+
     # Прогноз заполнения (планировщик, раз в полчаса по истории): место или inode кончатся
     # через пять суток - предупреждение, через сутки - проблема. Обычные пороги говорят,
     # насколько полно сейчас, прогноз - сколько осталось. Гистерезис по часам: прогноз
@@ -8225,6 +8242,8 @@ def mute_present(s: Server, now: datetime, cur: dict[str, str | None]) -> dict[s
         if hb is not None:
             drv = drive_mute.split(s.alert_mutes, st.get(drive_mute.STATE), hb, disk_health_problems(hb, short=True), now)
             out[drive_mute.PREFIX] = {ser: drive_mute.hidden_text(ps) for ser, ps in drv.hidden.items() if ps}
+    if fs_readonly.MUTE_PREFIX in need and (ro := fs_readonly.present(rep)) is not None:
+        out[fs_readonly.MUTE_PREFIX] = ro
     if (rep.get("docker") or {}).get("access") and need & {"docker_down:", "docker_loop:"}:
         ds = {n: cs for n, cs in (st.get("docker") or {}).items() if isinstance(cs, dict)}
         out["docker_down:"] = {n: f"контейнер {n} лежит" for n, cs in ds.items() if cs.get("down")}
@@ -8242,6 +8261,8 @@ def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talk
     st = s.alert_state or {}
     judged: dict[str, tuple[bool, str] | None] = {}
     unknown = mute_unknown(s.last_report or {}) if talking else set()
+    if talking and fs_readonly.states(s.last_report or {}) is None:
+        unknown = unknown | {fs_readonly.KIND}  # агент о записи на разделы не говорит
     if talking and cur:
         items = {k for k in cur if mute_watch.item(k)}
         probs = server_problems(s, now, pod_names, web_err)
@@ -9239,7 +9260,7 @@ async def _evaluate_servers_serial(
                 # Медленный признак (память растет день за днем, диск заполнится через дни): ждать
                 # он может до утра, в 3 ночи его не шлем. Состояние не трогаем - утром придет как есть
                 continue
-            tracks_members = key in ("windows_service", "disk_health", "units", "docker_restarts", "kube_restarts", "mem_leak", "mem_limit", "db_health",
+            tracks_members = key in ("windows_service", "disk_health", "fs_readonly", "units", "docker_restarts", "kube_restarts", "mem_leak", "mem_limit", "db_health",
                        "flux_down", "flux_stale", "disk_forecast",
                        "web_config", "web_cert", "webfiles", "listen_gone", "docker_risk", "access_risk", "link", "gpu",
                        "cf_realip", "kube_cron", "kube_pod", "kube_node", "backup_cron", "cpu_spin", "docker_sock",

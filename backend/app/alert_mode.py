@@ -11,6 +11,8 @@
   нему эпизод и закрывается, а еще один заполненный раздел - новая авария;
 - disk_health - только отказ: развалился массив, диск пропал, не отвечает или сам считает себя
   неисправным. Растущие ошибки и износ молчат;
+- fs_readonly - раздел стал только для чтения: базы и сервисы на нем стоят. Еще один раздел - новая
+  авария;
 - pressure - только когда память кончилась на всем сервере (thrash). Нагрузка на диск и зависшие
   процессы молчат;
 - oom - только когда память кончилась у всего хоста или в лимите почти на всю его память (поды ноды
@@ -34,7 +36,7 @@ PROD, DEV, CRITICAL = "prod", "dev", "critical"
 MODES = (PROD, DEV, CRITICAL)
 
 # виды, которые могут прийти в режиме "только аварии"; при каком условии - loud()
-CRITICAL_KINDS = frozenset({"offline", "disk", "inode", "disk_health", "pressure", "oom"})
+CRITICAL_KINDS = frozenset({"offline", "disk", "inode", "disk_health", "fs_readonly", "pressure", "oom"})
 _FAIL = 3  # критичный порог диска и отказ диска (fill_alert.CRIT, collector.disk_health_problems)
 
 MARK = "mq:"
@@ -55,7 +57,7 @@ def loud(kind: str, level: int, ctx: dict | None = None) -> bool:
     ctx = ctx or {}
     if kind == "offline":
         return True
-    if kind in ("disk", "inode"):
+    if kind in ("disk", "inode", "fs_readonly"):
         return level >= _FAIL
     if kind == "disk_health":
         if ctx.get("_news"):
@@ -84,7 +86,7 @@ def said_outage(kind: str, text: str) -> bool:
     """Авария ли это, по тексту сообщения: для отправленных до появления notice["critical"]. Критичный
     уровень - первым эмодзи, кончившаяся память - своими словами (mem_starve.what). У oom - только
     про весь сервер (oom.WHAT_HOST): лимит контейнера и счетчик ядра без журнала - не авария."""
-    if kind in ("disk", "inode", "disk_health"):
+    if kind in ("disk", "inode", "disk_health", "fs_readonly"):
         return text.startswith(tg_fmt.LEVEL[_FAIL])
     return (kind == "pressure" and "Кончилась память" in text) or (kind == "oom" and oom.WHAT_HOST in text)
 

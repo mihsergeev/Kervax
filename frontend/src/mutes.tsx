@@ -44,6 +44,7 @@ export const SRV_ALERT_KINDS: { k: string; label: string }[] = [
   { k: 'conntrack', label: 'Conntrack' },
   { k: 'disktemp', label: 'Температура диска' },
   { k: 'disk_health', label: 'Диск: поломка' },
+  { k: 'fs_readonly', label: 'Диск: раздел только для чтения' },
   { k: 'inode', label: 'Диск: inode' },
   { k: 'disk_forecast', label: 'Диск: скоро заполнится' },
   { k: 'windows_service', label: 'Windows: выбранная служба не работает' },
@@ -132,6 +133,8 @@ export const TORRENT_MUTE = 'torrent:'
 export const VPNHEAVY_MUTE = 'vpnheavy:'
 // Один диск сервера по серийнику: drive:<серийник> (app/drive_mute.py) - этот диск с тем, что у него есть
 export const DRIVE_MUTE = 'drive:'
+// Один раздел только для чтения: rofs:<точка монтирования> (app/fs_readonly.py)
+export const ROFS_MUTE = 'rofs:'
 // Один GitLab: gitlab:<хост из external_url или имя контейнера>
 export const GITLAB_MUTE = 'gitlab:'
 // Одна беда автобана: autoban:self:<адрес> | autoban:cant | autoban:noeffect | autoban:avalanche
@@ -272,6 +275,7 @@ export function muteKindLabel(k: string, t: TFn): string | null {
   }
   if (k.startsWith('winsvc:')) return `${t('Служба Windows')}: ${k.slice(7)}`
   if (k.startsWith(UNIT_MUTE)) return `${t('юнит')}: ${k.slice(UNIT_MUTE.length)}`
+  if (k.startsWith(ROFS_MUTE)) return `${t('раздел только для чтения')}: ${k.slice(ROFS_MUTE.length)}`
   if (k.startsWith(DRIVE_MUTE)) return `${t('диск с серийником')} ${k.slice(DRIVE_MUTE.length)}`
   // одна вещь кластера или Docker (кнопки Telegram глушат ее, а не вид целиком): kube_cron:<ns>/<имя>,
   // kube_job:<ns>/<имя>, kube_pod:<ns>/<ворклоад>, docker_down:<контейнер>, docker_loop:<контейнер>, kube_expiry:<что>

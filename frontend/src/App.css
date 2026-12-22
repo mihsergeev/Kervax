@@ -9301,6 +9301,7 @@ button.upd-go.upd-sure, button.upd-go.upd-sure:hover {
 }
 .dk-line .lk-dot { grid-area: dot; }
 .dk-mount { grid-area: mount; font-weight: 600; overflow-wrap: anywhere; }
+.dk-ro { font-family: system-ui, sans-serif; vertical-align: 0.05em; }
 .dk-pct { grid-area: pct; font-weight: 700; font-size: 1.05rem; text-align: right; font-variant-numeric: tabular-nums; }
 .dk-bar { grid-area: bar; position: relative; height: 8px; background: var(--border); border-radius: 2px; overflow: hidden; }
 .dk-bar > span { position: absolute; left: 0; top: 0; bottom: 0; }

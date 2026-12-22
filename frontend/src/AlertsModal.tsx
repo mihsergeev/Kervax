@@ -705,6 +705,7 @@ const ESC_KINDS: [string, string][] = [
   ['offline', 'Сервер недоступен'],
   ['disk', 'Диск'],
   ['disk_health', 'Диск: поломка'],
+  ['fs_readonly', 'Диск: раздел только для чтения'],
   ['units', 'Systemd: упал юнит'],
   ['ssl', 'Сертификат'],
   ['kube_node', 'Kubernetes: нода не готова или под давлением'],

@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from app import fs_readonly
+
 LIFE = 86400
 # отказ API, когда беда еще видна (ожидаемый, не ошибка панели: app/panel_errors.py)
 NOT_FIXED = "Еще не починено: {left}"
@@ -34,7 +36,7 @@ WINDOW = frozenset({
     "kube_job", "disk_health",
 })
 STATE = frozenset({
-    "cpu", "mem", "temp", "throttle", "cpu_cap", "conntrack", "db_conn", "disktemp", "disk", "inode", "pressure",
+    "cpu", "mem", "temp", "throttle", "cpu_cap", "conntrack", "db_conn", "disktemp", "disk", "inode", "fs_readonly", "pressure",
     "net_health", "link", "disk_slow", "dns", "clock", "units", "kube_pod", "kube_node", "flux_down",
     "flux_stale", "kube_cron", "listen_gone", "cron_stuck", "queue_stuck", "queue_failed", "workers", "fpm",
     "mem_limit", "gpu", "gpu_heat", "llm", "qdrant", "windows_service", "cpu_spin", "db_health", "web_config", "gre_down", "autoban",
@@ -136,6 +138,8 @@ def left(s, kind: str, now: datetime, web_err=None, pod_names=None) -> str:
     отбоя (диск, юниты), условие сборщика - выдержкой, поэтому судим без объявленного."""
     from app import collector
 
+    if kind == fs_readonly.KIND and fs_readonly.unsure(s):
+        return "не получилось проверить, попробуйте через минуту"
     saved = s.alert_state
     drop = {kind + suf for suf in _TOLD}
     s.alert_state = {k: v for k, v in (saved or {}).items() if k not in drop}

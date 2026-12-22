@@ -44,7 +44,7 @@ export type ServerEditForm = {
 const ALERT_MODES: [AlertMode, string, string][] = [
   ['prod', 'Прод', 'Приходят все алерты, кроме заглушенных.'],
   ['dev', 'Разработка', 'Перезапуски подов и контейнеров, воркеры, очереди, базы, ошибки в логах и 5xx не шлются, в панели серым. Недоступность, диск, память, бэкапы и безопасность - как обычно.'],
-  ['critical', 'Только аварии', 'Алерт придет, только если сервер не на связи, диск на критичном пороге, отказал диск или RAID, на сервере кончилась вся память. Остальное видно в панели серым.'],
+  ['critical', 'Только аварии', 'Алерт придет, только если сервер не на связи, диск на критичном пороге, отказал диск или RAID, раздел стал только для чтения, на сервере кончилась вся память. Остальное видно в панели серым.'],
 ]
 
 export const RELAY_DEFAULT_PORT = 8790
@@ -54,7 +54,7 @@ export const RELAY_DEFAULT_PORT = 8790
 const AREAS: { id: string; label: string; kinds: string[] }[] = [
   { id: 'srv', label: 'Сервер', kinds: ['offline', 'reboot', 'listen_gone'] },
   { id: 'load', label: 'Нагрузка и память', kinds: ['cpu', 'mem', 'temp', 'throttle', 'cpu_cap', 'pressure', 'cpu_spin', 'oom', 'mem_leak', 'mem_limit'] },
-  { id: 'disk', label: 'Диск', kinds: ['disk', 'disk_forecast', 'inode', 'disk_health', 'disk_slow', 'disktemp', 'backup_transfer'] },
+  { id: 'disk', label: 'Диск', kinds: ['disk', 'disk_forecast', 'inode', 'disk_health', 'fs_readonly', 'disk_slow', 'disktemp', 'backup_transfer'] },
   { id: 'net', label: 'Сеть', kinds: ['conntrack', 'net_health', 'link', 'traffic', 'vpn_torrent', 'vpn_heavy', 'gre_down', 'port_new', 'exposed', 'cf_realip'] },
   { id: 'svc', label: 'Службы и очереди', kinds: ['windows_service', 'units', 'unit_loop', 'workers', 'cron_stuck', 'queue_stuck', 'queue_failed', 'log_errors', 'fpm'] },
   { id: 'k8s', label: 'Docker и Kubernetes', kinds: ['docker_restarts', 'kube_restarts', 'kube_pod'] },
@@ -68,6 +68,7 @@ const AREA_OF = new Map(AREAS.flatMap((a) => a.kinds.map((k) => [k, a.id] as con
 // Остальное в alert_mutes: точечные заглушки (вид:что) и виды правил, заглушенные из карточки или
 // кнопкой в Telegram. В старой форме их не было видно вовсе. Область - по началу ключа
 const OTHER_AREA: [string, string][] = [
+  ['rofs:', 'disk'],
   ['leak:', 'load'], ['memlim:', 'load'], ['oom:', 'load'],
   ['exposed:', 'net'], ['cfip:', 'net'], ['dns', 'net'], ['torrent:', 'net'], ['vpnheavy:', 'net'],
   ['winsvc:', 'svc'], ['unit:', 'svc'], ['noboot', 'svc'], ['qstuck:', 'svc'], ['qfail:', 'svc'], ['worker:', 'svc'],

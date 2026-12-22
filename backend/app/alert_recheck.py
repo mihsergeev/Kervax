@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
-from app import docker_risk, fixed, home_mute, probe_scope, tamper
+from app import docker_risk, fixed, fs_readonly, home_mute, probe_scope, tamper
 from app.collector import _ALERT_SECTION, _aware, seen_online
 from app.models import AlertRecheck, Check, Server
 
@@ -33,7 +33,7 @@ SOURCES = {
     "home:d-acc": "docker", "home:d-old": "docker", "home:dockrisk": "docker",
     "home:noboot-d": "docker", "home:k-acc": "kube",
     "home:dbdump": "backup", "home:bk-http": "backup",
-    "mem": "mem", "disk": "disk", "inode": "disk", "conntrack": "conntrack", "temp": "temp",
+    "mem": "mem", "disk": "disk", "inode": "disk", "fs_readonly": "disk", "conntrack": "conntrack", "temp": "temp",
 }
 HOME_SECTION = {
     **{k: "servers" for k in home_mute.SIGS},
@@ -272,6 +272,8 @@ def server_left(server, kind: str, now: datetime) -> str | None:
     if kind.startswith("home:"):
         sig = home_mute._sig(kind[5:], server, now, {})
         return None if sig is None else ("Проблема осталась" if sig else "")
+    if kind == fs_readonly.KIND and (held := fs_readonly.not_back(server)) != "":
+        return held
     return fixed.left(server, kind, now)
 
 

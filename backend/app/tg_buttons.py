@@ -39,6 +39,7 @@ ITEM_MUTE: dict[str, tuple[str, bool]] = {
     "kube_restarts": ("restarts:", False), "docker_restarts": ("restarts:", False),
     "mem_limit": ("memlim:", False), "mem_leak": ("leak:", False), "listen_gone": ("listen:", False),
     "cf_realip": ("cfip:", False), "docker_risk": ("dockrisk:", False),
+    "fs_readonly": ("rofs:", True),
     # сроки кластера "насовсем" - отметка "не следить" у пункта (app/kube_expiry.py): снимется сама,
     # когда секрет обновят
     "kube_expiry": ("kube_expiry:", False),

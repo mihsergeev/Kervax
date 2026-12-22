@@ -284,10 +284,10 @@ const EN: Record<string, string> = {
   'Приходят все алерты, кроме заглушенных.': 'All alerts are sent except muted ones.',
   'В режиме "Только аварии" критичный уровень не выключается: при нуле алерт придет с 95%.':
     'In "Outages only" mode the critical level cannot be turned off: at zero the alert comes at 95%.',
-  'Алерт придет, только если сервер не на связи, диск на критичном пороге, отказал диск или RAID, на сервере кончилась вся память. Остальное видно в панели серым.':
-    'You are alerted only when the server is offline, a disk passes the critical threshold, a drive or RAID fails, or the whole server runs out of memory. Everything else is shown grey in the panel.',
-  'Алерты только об авариях: не на связи, диск на критичном пороге, отказ диска или RAID, кончилась память сервера':
-    'Alerts for outages only: offline, disk at the critical threshold, drive or RAID failure, server out of memory',
+  'Алерт придет, только если сервер не на связи, диск на критичном пороге, отказал диск или RAID, раздел стал только для чтения, на сервере кончилась вся память. Остальное видно в панели серым.':
+    'You are alerted only when the server is offline, a disk passes the critical threshold, a drive or RAID fails, a partition turns read-only, or the whole server runs out of memory. Everything else is shown grey in the panel.',
+  'Алерты только об авариях: не на связи, диск на критичном пороге, отказ диска или RAID, раздел только для чтения, кончилась память сервера':
+    'Alerts for outages only: offline, disk at the critical threshold, drive or RAID failure, read-only partition, server out of memory',
   'разработка': 'development',
   'разработка: {text}': 'development: {text}',
   'Перезапуски подов и контейнеров, воркеры, очереди, базы, ошибки в логах и 5xx не шлются, в панели серым. Недоступность, диск, память, бэкапы и безопасность - как обычно.':
@@ -1192,6 +1192,14 @@ const EN: Record<string, string> = {
   // здоровье дисков (helper diskhealth-setup)
   'Здоровье дисков': 'Disk health',
   'Диск: поломка': 'Disk: failure',
+  'Диск: раздел только для чтения': 'Disk: read-only partition',
+  'раздел только для чтения': 'read-only partition',
+  'только чтение': 'read-only',
+  'Ядро закрыло запись после ошибки файловой системы или диска: базы и сервисы на этом разделе писать не могут. Причина - в журнале ядра (dmesg).':
+    'The kernel stopped writes after a file system or disk error: databases and services on this partition cannot write. The reason is in the kernel log (dmesg).',
+  'Корень остался только для чтения после загрузки, хотя в /etc/fstab он с записью: сервисы писать на него не могут.':
+    'The root partition stayed read-only after boot although /etc/fstab mounts it read-write: services cannot write to it.',
+  'Раздел смонтирован только для чтения, алерта об этом нет.': 'The partition is mounted read-only, there is no alert about it.',
   'smartmontools не установлен, SMART не читается: его ставит helper diskhealth-setup.':
     'smartmontools is not installed, so SMART is not read: the diskhealth-setup helper installs it.',
   'переназначенные сектора': 'reallocated sectors',
