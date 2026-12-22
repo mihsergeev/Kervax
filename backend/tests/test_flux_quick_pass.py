@@ -187,11 +187,13 @@ class Node:
             (self.t / "fake/flux.json").write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
         (self.t / "fake/mode").write_text(mode)
 
-    def run(self, *args):
+    def env(self):
         # как из systemd: без локали
-        env = {"PATH": f"{self.t}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-               "FAKE": str(self.t / "fake")}
-        return subprocess.run(["bash", str(self.t / "helper"), *args], env=env, capture_output=True,
+        return {"PATH": f"{self.t}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "FAKE": str(self.t / "fake")}
+
+    def run(self, *args):
+        return subprocess.run(["bash", str(self.t / "helper"), *args], env=self.env(), capture_output=True,
                               text=True, timeout=120, stdin=subprocess.DEVNULL)
 
     def quick(self):
@@ -388,33 +390,33 @@ def test_timeout_is_named_as_the_reason(node):
 
 @linux
 def test_busy_lock_is_reported(node):
+    import fcntl  # на Windows его нет
+
     node.tune("flock -w 60 9", "flock -w 1 9")
-    lock = node.t / "run/kube-expiry.lock"
-    holder = subprocess.Popen(["flock", str(lock), "sleep", "20"])
-    try:
-        for _ in range(50):
-            if subprocess.run(["flock", "-n", str(lock), "true"]).returncode:
-                break
-            time.sleep(0.1)
+    with open(node.t / "run/kube-expiry.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         r = node.quick()
-    finally:
-        subprocess.run(["pkill", "-P", str(holder.pid)])
-        holder.wait()
     assert r.returncode == 75 and "skipped" in r.stderr
+    assert node.quick().returncode == 0  # lock свободен
 
 
 @linux
 def test_leftovers_of_a_killed_pass_are_removed(node):
     node.tune("\nTO=15 ", "\nTO=5 ")
     node.cluster(mode="hang")
-    env = {"PATH": f"{node.t}/bin:/usr/bin:/bin", "FAKE": str(node.t / "fake"), "TMPDIR": str(node.t / "run")}
-    p = subprocess.Popen(["bash", str(node.t / "helper"), "--flux-only"], env=env, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        if (node.t / "fake/asked").exists():
-            break
-        time.sleep(0.1)
-    p.kill()
-    p.wait()
+    env = {**node.env(), "TMPDIR": str(node.t / "run")}
+    with open(node.t / "stderr", "w") as err:
+        p = subprocess.Popen(["bash", str(node.t / "helper"), "--flux-only"], env=env, stderr=err)
+    try:
+        end = time.monotonic() + 60
+        while not (node.t / "fake/asked").exists():
+            said = (node.t / "stderr").read_text()
+            assert p.poll() is None, f"проход завершился с кодом {p.returncode}, не дойдя до kubectl: {said}"
+            assert time.monotonic() < end, f"проход за минуту не дошел до kubectl: {said}"
+            time.sleep(0.05)
+    finally:
+        p.kill()
+        p.wait()
     assert len(os.listdir(node.t / "run")) == 2, "lock и каталог убитого прохода"
     time.sleep(6)  # дочерний kubectl еще держит lock
     (node.t / "var/kube-expiry.json.tmp.1").write_text("")
