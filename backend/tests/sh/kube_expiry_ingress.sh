@@ -9,7 +9,7 @@ set -uo pipefail
 ROOT="${1:?repo root}"
 T="$(mktemp -d /tmp/kv-kexp.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin" "$T/var"
+mkdir -p "$T/bin" "$T/var/report.d"
 
 cert() { # name -> base64 of a fresh self-signed certificate
   openssl req -x509 -newkey rsa:2048 -nodes -days "$2" -subj "/CN=$1" \

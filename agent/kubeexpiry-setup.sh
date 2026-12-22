@@ -29,7 +29,8 @@
 # lightweight pass (--flux-only) every 5 minutes: it reads nothing but the Flux objects
 # themselves, touches no secrets, calls no forge, and refreshes that one field.
 #
-# Result: /var/lib/kervax/kube-expiry.json, world-readable; the agent only reads it.
+# Result: /var/lib/kervax/kube-expiry.json, world-readable; the agent only reads it. The time Flux
+# state was last read is in /var/lib/kervax/report.d/kube-flux.json, the agent sends it as is.
 #
 # 0.5: the Flux token went to curl on its command line (every user of the node saw it in ps)
 # and to whatever host the source's url named. It goes on curl's stdin now, and only to the host
@@ -41,9 +42,18 @@
 # from /var/lock, open to every user, to root's /run, 0600. The capture_output argument of
 # subprocess.run does not exist in Python 3.6 (CentOS 7): the certificates of Flux sources and
 # the forge were never read there.
+# 0.7: the quick pass handed the Flux list to python3 in an environment variable. Linux limits one
+# such string to 128 KB: with some 600 objects the pass died with "Argument list too long", "|| exit 0"
+# hid it, and Ready state was refreshed only once an hour by the full pass. Lists go through files
+# now. A read that failed (the API server is away, an answer cut short) was written as "no Flux
+# objects", which the panel took for a recovery: the last state stays now, with its own time. Such a
+# read ends with exit status 75, which the units take for a success; when Flux state could not be
+# read for over an hour, or the helper itself failed, the quick unit fails and the panel lists it
+# among the problems. The time of the last good read goes to report.d/kube-flux.json: the panel
+# judges by it how long a resource has really been seen broken.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.6  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
 # helper lands where it belongs without anyone editing the playbook.
@@ -62,7 +72,7 @@ if [ "$(id -u)" != 0 ]; then echo "Root required." >&2; exit 1; fi
 
 # The parent /var/lib/kervax is set to 0755 EXPLICITLY (under umask 077 the unprivileged agent
 # could not enter it and would never read the file).
-install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" "$STATE_DIR/versions"
+install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" "$STATE_DIR/versions" "$STATE_DIR/report.d"
 
 # Written next to the old one and swapped in with mv: bash reads a running script as it goes,
 # and rewriting it in place (cat >) made a run that was in progress continue from the same
@@ -74,6 +84,8 @@ cat > "$HELPER.new" <<'HELPER_EOF'
 set -u
 OUT=/var/lib/kervax/kube-expiry.json
 TMP="$OUT.tmp.$$"
+BLOCK=/var/lib/kervax/report.d/kube-flux.json   # {"v":1,"ts":<when Flux state was last read>}
+LOST_MAX=3600   # Flux state not read for longer than this: the quick unit fails
 TO=15   # per-command timeout: a hung API server must not hang the collection
 
 # --flux-only: refresh just the Ready state of Flux objects, keep the dates already collected.
@@ -93,6 +105,7 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 have() { command -v "$1" >/dev/null 2>&1; }
+die() { echo "kervax-kube-expiry: $*" >&2; exit 1; }
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\000-\037'; }
 
 ITEMS=""
@@ -163,12 +176,18 @@ elif have kubectl && [ -e /etc/kubernetes/admin.conf ]; then KC="kubectl --kubec
 elif have microk8s; then KC="microk8s kubectl"
 fi
 
-FLUX_STATE="[]"
 # rows and the stderr of kubectl in a directory of our own: "$ROWS.err" next to a mktemp file in
 # /tmp was a name anyone could guess and plant a symlink at between the two
-RDIR=$(mktemp -d) || exit 0
+RDIR=$(mktemp -d) || die "no temporary directory"
 ROWS=$RDIR/rows
-trap 'rm -rf "$RDIR"' EXIT
+trap 'rm -rf "$RDIR" "$TMP" "$BLOCK.tmp.$$"' EXIT
+
+# Ready state of the Flux objects. It travels in files, never in a variable given to a command: one
+# argument or environment string is limited to 128 KB, and a big cluster has more
+FLUX=$RDIR/flux.json
+FLUX_TS=""    # when the state in it was read, empty - never
+FLUX_ERR=""   # why it could not be read this time
+echo '[]' > "$FLUX" || die "cannot write to $RDIR"
 
 if [ -n "$KC" ] && have python3; then
   # Sources carry the URL and the name of the secret with the credentials; the secrets hold the
@@ -179,8 +198,14 @@ if [ -n "$KC" ] && have python3; then
   SEC='{}'
   ING=''
   USE=''
-  RES=$(timeout $TO $KC get gitrepositories,ocirepositories,helmrepositories,kustomizations,helmreleases,imagerepositories,imageupdateautomations \
-        -A -o json 2>/dev/null || echo '{}')
+  asked=$(date +%s)
+  if ! timeout $TO $KC get gitrepositories,ocirepositories,helmrepositories,kustomizations,helmreleases,imagerepositories,imageupdateautomations \
+       -A -o json > "$RDIR/flux.raw" 2> "$RDIR/flux.err"; then
+    # a cluster without these resource types has answered: there is nothing of Flux to watch
+    if grep -q "have a resource type" "$RDIR/flux.err"; then echo '{"items":[]}' > "$RDIR/flux.raw"
+    else FLUX_ERR="kubectl: $(tail -n 1 "$RDIR/flux.err" | head -c 300)"
+    fi
+  fi
   if [ "$FLUX_ONLY" = 0 ]; then
     SRC=$(timeout $TO $KC get gitrepositories,ocirepositories,helmrepositories,imagerepositories \
           -A -o json 2>/dev/null || echo '{}')
@@ -199,10 +224,14 @@ $(kget "$r")"
     done
   fi
 
-  FLUX_STATE=$(printf '%s' "$RES" | timeout $TO python3 -c '
-import json, sys
+  # ASCII on output and UTF-8 on input whatever the locale: a unit has none, and Python 3.6 then
+  # fails on any other character
+  if [ -z "$FLUX_ERR" ] && ! timeout $TO python3 - "$RDIR/flux.raw" > "$RDIR/flux.new" 2> "$RDIR/flux.err" <<'FLUX_EOF'
+import io, json, sys
+with io.open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    items = json.load(f)["items"]
 out = []
-for i in (json.load(sys.stdin) or {}).get("items", []):
+for i in items:
     m = i.get("metadata") or {}
     conds = (i.get("status") or {}).get("conditions") or []
     ready = next((c for c in conds if c.get("type") == "Ready"), None)
@@ -219,9 +248,14 @@ for i in (json.load(sys.stdin) or {}).get("items", []):
         "reason": str(ready.get("reason") or "")[:60],
         "message": str(ready.get("message") or "")[:200],
     })
-print(json.dumps(out, ensure_ascii=False))
-' 2>/dev/null || echo '[]')
-  [ -n "$FLUX_STATE" ] || FLUX_STATE="[]"
+print(json.dumps(out))
+FLUX_EOF
+  then FLUX_ERR="unreadable answer of kubectl: $(tail -n 1 "$RDIR/flux.err" | head -c 200)"
+  fi
+  if [ -z "$FLUX_ERR" ]; then
+    mv -f "$RDIR/flux.new" "$FLUX" || die "cannot write to $RDIR"
+    FLUX_TS=$asked
+  fi
 
   if [ "$FLUX_ONLY" = 0 ]; then
   printf '%s\n---\n%s\n' "$SRC" "$SEC" | timeout $TO python3 -c '
@@ -423,6 +457,8 @@ for s in data.get("items", []):
 print("\n".join("\t".join(map(str, r)) for r in rows))
 ' >> "$ROWS" 2>/dev/null || true
   fi   # /FLUX_ONLY = 0: secrets and the forge
+elif [ -z "$KC" ] && have k0s; then
+  FLUX_ERR="k0s is not running"
 fi
 
 if [ -s "$ROWS" ]; then
@@ -432,30 +468,76 @@ if [ -s "$ROWS" ]; then
 fi
 rm -f "$ROWS" "$ROWS.err"
 
-if [ "$FLUX_ONLY" = 1 ]; then
-  # Keep the dates from the last full pass, replace only the Ready state. If the API server was
-  # unreachable there is no state to write: changing nothing beats erasing a real report of a
-  # broken delivery because of one failed read.
-  [ -n "$KC" ] || exit 0
-  FLUX_STATE="$FLUX_STATE" python3 - "$OUT" "$TMP" <<'MERGE_EOF' || exit 0
-import json, os, sys, time
-out, tmp = sys.argv[1], sys.argv[2]
+# The read failed: the last state known stays, with the time it was read. Changing nothing beats
+# erasing a real report of a broken delivery because of one failed read. Where no Flux object was
+# ever seen (a worker node whose kubectl has no way into the cluster) there is nothing to keep and
+# nothing to report.
+if [ -n "$FLUX_ERR" ]; then
+  if have python3; then
+    FLUX_TS=$(python3 - "$OUT" "$FLUX" <<'KEEP_EOF'
+import io, json, sys
 try:
-    doc = json.load(open(out))
+    with io.open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+        doc = json.load(f)
+    flux, ts = doc["flux"], int(doc["flux_ts"])
 except Exception:
-    doc = {}
+    flux, ts = [], 0
+if flux and isinstance(flux, list) and ts > 0:
+    with open(sys.argv[2], "w") as f:
+        json.dump(flux, f)
+    print(ts)
+KEEP_EOF
+    ) || die "the last Flux state could not be read"
+  fi
+  [ -n "$FLUX_TS" ] || FLUX_ERR=""
+fi
+
+# 75 (EX_TEMPFAIL) is a success for the units: a restart of the API server is not a broken helper.
+# Not for the panel's "check again": it must not take the kept state for a fresh one. A long failure
+# is told by the quick unit alone, the hourly one would stay failed long after the API is back. Right
+# after a boot the state is old because the node was off
+flux_lost() {
+  local age up
+  age=$(( $(date +%s) - FLUX_TS ))
+  echo "kervax-kube-expiry: Flux state not read, the one from ${age}s ago is kept: $FLUX_ERR" >&2
+  up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  if [ "$FLUX_ONLY" = 1 ] && [ "$age" -gt "$LOST_MAX" ] && [ "${up:-0}" -gt "$LOST_MAX" ]; then exit 1; fi
+  exit 75
+}
+
+if [ "$FLUX_ONLY" = 1 ]; then
+  have python3 || exit 0   # Flux is never read on such a node, by either pass
+  [ -z "$FLUX_ERR" ] || flux_lost
+  # Keep the dates from the last full pass, replace only the Ready state
+  python3 - "$OUT" "$TMP" "$FLUX" "${FLUX_TS:-0}" <<'MERGE_EOF' || die "Flux state could not be merged into $OUT"
+import io, json, sys, time
+out, tmp, flux, ts = sys.argv[1:]
+try:
+    with io.open(out, encoding="utf-8", errors="replace") as f:
+        doc = json.load(f)
+    doc.setdefault("items", [])
+except Exception:
+    doc = {"items": []}
 doc.setdefault("ts", int(time.time()))
-doc.setdefault("items", [])
-doc["flux"] = json.loads(os.environ.get("FLUX_STATE") or "[]")
-doc["flux_ts"] = int(time.time())
-json.dump(doc, open(tmp, "w"), ensure_ascii=False)
+with open(flux) as f:
+    doc["flux"] = json.load(f)
+doc["flux_ts"] = int(ts)
+with open(tmp, "w") as f:
+    json.dump(doc, f)
 MERGE_EOF
 else
+  # printf is a builtin: its arguments have no limit
   printf '{"ts":%s,"items":[%s],"flux":%s,"flux_ts":%s}\n' \
-    "$(date +%s)" "$ITEMS" "$FLUX_STATE" "$(date +%s)" > "$TMP"
+    "$(date +%s)" "$ITEMS" "$(cat "$FLUX")" "${FLUX_TS:-0}" > "$TMP" || die "cannot write $TMP"
 fi
-mv -f "$TMP" "$OUT"
-chmod 0644 "$OUT"
+chmod 0644 "$TMP" && mv -f "$TMP" "$OUT" || die "cannot write $OUT"
+# no block where Flux state was never read: the panel then judges by the reports alone, as before
+if [ -n "$FLUX_TS" ]; then
+  printf '{"v":1,"ts":%s}\n' "$FLUX_TS" > "$BLOCK.tmp.$$" && chmod 0644 "$BLOCK.tmp.$$" \
+    && mv -f "$BLOCK.tmp.$$" "$BLOCK" || die "cannot write $BLOCK"
+fi
+[ -z "$FLUX_ERR" ] || flux_lost
+exit 0
 HELPER_EOF
 chmod 0755 "$HELPER.new" && mv -f "$HELPER.new" "$HELPER"
 chmod 0755 "$HELPER"; chown root:root "$HELPER"
@@ -466,6 +548,8 @@ Description=Kervax: collect Kubernetes and Flux expiry dates
 [Service]
 Type=oneshot
 ExecStart=$HELPER
+# the API server did not answer, the last Flux state is kept: not a failure of the unit
+SuccessExitStatus=75
 EOF
 cat > /etc/systemd/system/kervax-kube-expiry.timer <<'EOF'
 [Unit]
@@ -486,6 +570,8 @@ Description=Kervax: refresh Flux Ready state (quick pass)
 [Service]
 Type=oneshot
 ExecStart=$HELPER --flux-only
+# the API server did not answer, the last state is kept: a failure only when it lasts (exit 1)
+SuccessExitStatus=75
 EOF
 cat > /etc/systemd/system/kervax-kube-flux.timer <<'EOF'
 [Unit]
