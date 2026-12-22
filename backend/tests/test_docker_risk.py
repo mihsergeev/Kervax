@@ -1,5 +1,6 @@
 """Контейнер с ключами от хоста: privileged, опасные capabilities, docker-сокет, корень хоста на запись."""
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -52,6 +53,10 @@ def test_name_does_not_reorder_the_text():
     """Заголовок карточки: имя с bidi и управляющими не переворачивает фразу"""
     got = docker_risk.text([{"name": "shop\u202e\x1b-x", "text": "privileged"}])
     assert got.startswith("у контейнеров ключи от хоста: shop\ufffd\ufffd-x (privileged) - взлом")
+    home = Path(__file__).resolve().parents[2] / "frontend" / "src" / "HomePage.tsx"
+    if home.is_file():  # на главной строку собирает фронт
+        page = home.read_text(encoding="utf-8")
+        assert "`${cleanText(x.name)} (${dockRiskText" in page and "shortList(nb.docker, t)" not in page
 
 
 def test_tools_get_only_what_they_need():

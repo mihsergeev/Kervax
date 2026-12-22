@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { cleanText } from './shell'
 import {
   ApiError,
   checksOverview,
@@ -513,7 +514,7 @@ function actionItems(servers: Server[], relProblem: string, t: T): ActItem[] {
     // кнопка "по назначению"
     const risk = (s.docker_risk ?? []).filter((x) => !x.muted)
     if (risk.length > 0 && !(s.alert_mutes ?? []).includes('docker_risk')) {
-      const list = risk.map((x) => `${x.name} (${dockRiskText(x, t)})`).join(', ')
+      const list = risk.map((x) => `${cleanText(x.name)} (${dockRiskText(x, t)})`).join(', ')
       items.push({ key: `dockrisk-${s.id}`, icon: '🔑', section: 'docker', id: s.id, name: s.name, cc: s.country, sec: 'host',
         ...hm(s, 'dockrisk'), detail: list,
         text: t('{name}: у контейнеров ключи от хоста: {list} - взлом приложения в них даст root на сервере',
@@ -523,9 +524,9 @@ function actionItems(servers: Server[], relProblem: string, t: T): ActItem[] {
     const nb = s.noboot_advice
     if (nb && nb.docker.length > 0)
       items.push({ key: `noboot-d-${s.id}`, icon: '🔁', section: 'docker', id: s.id, name: s.name, cc: s.country, sec: 'boot',
-        ...hm(s, 'noboot-d'), detail: shortList(nb.docker, t),
+        ...hm(s, 'noboot-d'), detail: shortList(nb.docker.map(cleanText), t),
         text: t('{name}: после перезагрузки не поднимутся контейнеры без restart policy: {list}',
-          { name: s.name, list: shortList(nb.docker, t) }) })
+          { name: s.name, list: shortList(nb.docker.map(cleanText), t) }) })
     if (nb && nb.units.length > 0)
       items.push({ key: `noboot-u-${s.id}`, icon: '🔁', section: 'servers', id: s.id, name: s.name, cc: s.country,
         sec: 'noboot', ...hm(s, 'noboot-u'), detail: shortList(nb.units, t), text: t('{name}: после перезагрузки не запустятся {list}: работают, но не включены',
