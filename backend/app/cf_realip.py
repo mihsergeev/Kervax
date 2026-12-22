@@ -36,6 +36,7 @@ from datetime import datetime
 
 from app import open_ports, podnames, tg_fmt
 from app.models import Server
+from app.report_data import count
 
 STALE = 3600  # блок старше часа - helper не работает, не судим по старому
 MUTE_PREFIX = "cfip:"
@@ -130,15 +131,17 @@ def host_ports(srv: Server, x: dict) -> set[int]:
     """Порты ноды, на которых снаружи отвечает этот веб-сервер. Контейнер Docker - опубликованные
     порты на порты, что он слушает внутри; хост и под - как есть (балансировщик кластера отдает
     80 и 443 на те же порты пода). Не знаем портов - 80 и 443."""
-    ports = {int(p) for p in x.get("ports") or [] if isinstance(p, int) or str(p).isdigit()}
+    raw = x.get("ports")
+    ports = {n for p in (raw if isinstance(raw, list) else []) if isinstance(p, (int, str)) and 0 < (n := count(p)) < 65536}
     w = _where(x)
     if w != "host" and not w.startswith("pod "):
         for c in (((srv.last_report or {}).get("docker") or {}).get("containers") or []):
             if not isinstance(c, dict) or str(c.get("name") or "").lstrip("/") != w:
                 continue
-            pub = {int(p["pub"]) for p in c.get("ports") or [] if isinstance(p, dict) and p.get("pub")
-                   and (not ports or p.get("priv") in ports)}
-            return pub
+            raw = c.get("ports") or []
+            if not isinstance(raw, list) or not all(isinstance(p, dict) for p in raw):
+                break  # опубликованные порты непонятны: судим, как будто не знаем их
+            return {count(p["pub"]) for p in raw if p.get("pub") and (not ports or p.get("priv") in list(ports))}
     return ports or set(open_ports.CF_PORTS)
 
 
@@ -150,6 +153,12 @@ def decided(srv: Server) -> set[str]:
 def _hdr(x: dict) -> str:
     h = _strs(x.get("hdr"))
     return h[0] if h else "X-Forwarded-For"
+
+
+def _acl(x: dict) -> int:
+    """Сколько allow/deny. Непонятное число - есть: без них уровень находки ниже (level)."""
+    v = x.get("acl")
+    return count(v) or (1 if v and v != "0" else 0)
 
 
 def findings(srv: Server, now: datetime, with_decided: bool = False) -> list[dict]:
@@ -178,14 +187,14 @@ def findings(srv: Server, now: datetime, with_decided: bool = False) -> list[dic
         f = by.get(k)
         if f is None:
             by[k] = {"key": k, "label": label(x), "where": where_text(x, ctrls), "hdr": _hdr(x), "trust": trust,
-                     "ports": ports, "acl": int(x.get("acl") or 0), "names": _strs(x.get("names"))[:3],
+                     "ports": ports, "acl": _acl(x), "names": _strs(x.get("names"))[:3],
                      "decided": mark, "pods": 1 if _pod(x) else 0}
             continue
         # еще одна реплика того же ворклоада: конфиг у них общий, посреди выкладки может
         # отличаться - берем объединение
         f["pods"] += 1
         f["ports"] = sorted(set(f["ports"]) | set(ports))
-        f["acl"] = max(f["acl"], int(x.get("acl") or 0))
+        f["acl"] = max(f["acl"], _acl(x))
         f["names"] = list(dict.fromkeys(f["names"] + _strs(x.get("names"))))[:3]
     return list(by.values())
 

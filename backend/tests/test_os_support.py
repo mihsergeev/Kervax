@@ -283,3 +283,14 @@ def test_fix_commands_quote_names_from_report(monkeypatch):
     assert steps["noboot_docker"] == "sudo docker update --restart unless-stopped cadvisor"
     assert steps["noboot_units"] == "sudo systemctl enable ok@1.service"
     assert "noboot_bad" in steps and steps["noboot_bad"] is None
+
+
+def test_unreadable_os_fields_keep_the_other_items():
+    """Кривое поле не прячет ни перезагрузку, ни обновления безопасности"""
+    for bad in ("x", 5, True, [None], {"a": 1}, 1e300, "9" * 5000):
+        for field in ("reboot_pkgs", "reboot_ts", "apt_ts", "kernel_new", "kernel"):
+            rep = {"os": "Ubuntu 20.04.6 LTS", "os_upd": {**_upd(reboot=True, reboot_ts=T - 30 * DAY, security=4, unatt="off"), field: bad}}
+            # без времени перезагрузку ждем: срок ее ожидания неизвестен, как у старого агента
+            want = {"security"} if field == "reboot_ts" else {"reboot", "security"}
+            assert want <= {x["kind"] for x in os_support.advice(rep, NOW)}, (field, bad)
+            assert os_support.stale_mutes(rep, [os_support.REBOOT_NEW + "0"], NOW), (field, bad)

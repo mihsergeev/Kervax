@@ -43,6 +43,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from app import open_ports
+from app.report_data import count
 from app.models import Server
 
 BRUTE_MIN = 30  # неудачных входов за 10 минут: это уже перебор, а не опечатка
@@ -125,12 +126,17 @@ def allowlisted(srv: Server, ssh: dict) -> bool:
                                for p in ports for fam in open_ports.own_families(srv))
 
 
+def _tops(ssh: dict) -> list:
+    v = ssh.get("fail_top")
+    return v if isinstance(v, list) else []
+
+
 def brute_from_internet(ssh: dict) -> bool:
     """Идет перебор, и с внешних адресов (changes-setup 0.4 шлет, откуда больше всего попыток)."""
-    if int(ssh.get("fail") or 0) < BRUTE_MIN:
+    if count(ssh.get("fail")) < BRUTE_MIN:
         return False
     return any(open_ports.is_public(str(x.get("ip") or ""))
-               for x in ssh.get("fail_top") or [] if isinstance(x, dict))
+               for x in _tops(ssh) if isinstance(x, dict))
 
 
 def note_brute(state: dict, snap: dict, stamp: str, srv: Server | None = None) -> None:
@@ -149,9 +155,9 @@ def note_brute(state: dict, snap: dict, stamp: str, srv: Server | None = None) -
     else:
         state.pop("ssh_fw", None)
     if brute_from_internet(ssh):
-        top = [x for x in ssh.get("fail_top") or [] if isinstance(x, dict) and x.get("ip")][:1]
+        top = [x for x in _tops(ssh) if isinstance(x, dict) and x.get("ip")][:1]
         old = since is not None and _ts(stamp) - _ts(since) >= BRUTE_WINDOW
-        state["ssh_brute"] = {"ts": stamp, "n": int(ssh.get("fail") or 0), "top": top, "fw": old}
+        state["ssh_brute"] = {"ts": stamp, "n": count(ssh.get("fail")), "top": top, "fw": old}
 
 
 def _ts(v: str) -> datetime:
@@ -190,12 +196,12 @@ def reachable(srv: Server, ssh: dict, now: datetime) -> bool:
 
 def _top(ssh: dict) -> str:
     """' (больше всех с 203.0.113.9: 120)' - откуда перебор (changes-setup 0.4)"""
-    top = [x for x in ssh.get("fail_top") or [] if isinstance(x, dict) and x.get("ip")]
+    top = [x for x in _tops(ssh) if isinstance(x, dict) and x.get("ip")]
     return f" (больше всех с {top[0]['ip']}: {top[0].get('n')})" if top else ""
 
 
 def _brute_text(srv: Server, ssh: dict) -> str:
-    fail = int(ssh.get("fail") or 0)
+    fail = count(ssh.get("fail"))
     mem = _brute_mem(srv)
     if fail >= BRUTE_MIN or mem is None:
         return f"{fail} неудачных входов за 10 минут{_top(ssh)}"
@@ -217,7 +223,7 @@ def problems(srv: Server, now: datetime) -> list[tuple[int, str]]:
     if root_password(ssh):
         out.append((2, f"root может войти по SSH паролем, а порт {_ports(ssh)} открыт в интернет"))
     # порт открыт уже доказан: перебор сейчас - с любых адресов, после - по памяти о внешнем
-    brute = int(ssh.get("fail") or 0) >= BRUTE_MIN or brute_recent(srv, ssh, now, BRUTE_ON)
+    brute = count(ssh.get("fail")) >= BRUTE_MIN or brute_recent(srv, ssh, now, BRUTE_ON)
     if password_login(ssh) and not ssh.get("guard") and brute:
         out.append((1, f"идет перебор паролей SSH: {_brute_text(srv, ssh)}, вход по "
                        f"паролю включен, а fail2ban и подобного нет"))
@@ -292,8 +298,8 @@ def need_key(srv: Server, ssh: dict, now: datetime) -> list[dict]:
         if a["pw"] != "P" or (a["uid"] == 0 and not root_password(ssh)):
             continue
         name = a["name"]
-        if a["keys"] == 0 and a["last"] >= cut:
-            step = {"id": "ssh_key_add", "arg": name, "on": _day(a["last"])}
+        if a["keys"] == 0 and (a["last"] is None or a["last"] >= cut):  # None - в отчете непонятно, когда
+            step = {"id": "ssh_key_add", "arg": name, "on": "?" if a["last"] is None else _day(a["last"])}
         elif pw_seen.get(name):
             step = {"id": "ssh_key_check", "arg": name, "on": _day(pw_seen[name])}
         else:
@@ -361,7 +367,7 @@ def view(srv: Server, now: datetime) -> dict | None:
         return None
     return {"ports": ssh.get("ports") or [], "password": password_login(ssh), "root": str(ssh.get("root") or ""),
             "root_password": root_password(ssh), "guard": str(ssh.get("guard") or ""),
-            "fail": int(ssh.get("fail") or 0), "accepted_password": int(ssh.get("accp") or 0),
+            "fail": count(ssh.get("fail")), "accepted_password": count(ssh.get("accp")),
             "open": True if brute_recent(srv, ssh, now, BRUTE_HOLD) else internet_open(srv, ssh, now),
             "allowlist": allowlisted(srv, ssh),
-            "fail_top": [x for x in ssh.get("fail_top") or [] if isinstance(x, dict)][:5]}
+            "fail_top": [x for x in _tops(ssh) if isinstance(x, dict)][:5]}

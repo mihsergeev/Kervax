@@ -23,7 +23,7 @@ def _bad_blocks(now: int) -> list[dict]:
         # блок helper'а со списком вместо словаря
         {"extras": {"cron": {"ts": now, "v": 1, "jobs": 5}}},
         {"extras": {"disk-health": {"ts": now, "v": 1, "disks": 5, "io": 5}}},
-        {"os_upd": {"reboot": True, "reboot_pkgs": 5}},
+        {"db_stats": [{"engine": "pg", "dbs": 5}]},
     ]
 
 
@@ -128,3 +128,40 @@ async def test_report_problem_can_be_muted(client, auth_headers, monkeypatch):
         assert r.status_code == 200, r.text
         assert not [p for p in r.json()["problems"] if p["kind"] == report_data.KIND]
         assert await shown(sid) == ([], [])
+
+
+async def test_broken_block_does_not_hide_safety_findings(client, auth_headers, monkeypatch):
+    """Кривой блок бэкапов роняет разбор карточки, но второй root и privileged-контейнер в ней видны.
+    Упал и сам разбор безопасности - остальные на месте, о нем свой пункт"""
+    from app import ssh_audit
+
+    report_data._logged.clear()
+    now = int(time.time())
+    sid, agent = await _enroll(client, auth_headers, "bad-e")
+    snap = {"v": 1, "ts": now, "seen_since": now - 400 * 86400, "keys": [], "sudo": {},
+            "users": [{"n": "toor", "uid": 0, "pw": "P", "last": 0}],
+            "ssh": {"pass": "yes", "root": "yes", "rootpass": "yes", "ports": [22], "fail": 0}}
+    body = {"hostname": "h", "agent_version": "2.90", "uptime_seconds": 1000, "clock_unix": now,
+            "backup_server": {"present": True, "running": True, "repos": ["x", 1]}, "extras": {"changes": snap},
+            "docker": {"present": True, "access": True, "containers": [
+                {"name": "edge", "image": "shop/web:1", "state": "running", "status": "Up 3 days", "priv": True}]}}
+    assert (await client.post("/api/agent/report", json=body, headers=agent)).status_code == 200
+
+    async def card():
+        r = await client.get(f"/api/servers/{sid}", headers=auth_headers)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    c = await card()
+    assert [p["kind"] for p in c["problems"]] == [report_data.KIND]
+    assert [(a["name"], a["uid"]) for a in c["access"]["accounts"]] == [("toor", 0)] and c["ssh"]["root_password"]
+    assert [x["name"] for x in c["docker_risk"] + c["docker_risk_pending"]] == ["edge"]
+
+    def broken(*_a):
+        raise TypeError("x")
+
+    monkeypatch.setattr(ssh_audit, "view", broken)
+    monkeypatch.setattr(ssh_audit, "advice", broken)
+    c = await card()
+    assert c["ssh"] is None and c["access"]["accounts"] and c["docker_risk"] + c["docker_risk_pending"]
+    assert [p["kind"] for p in c["problems"]] == [report_data.KIND]  # место одно - пункт один

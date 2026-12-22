@@ -4683,7 +4683,7 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
   const root2 = (a: AccessAccount) => a.uid === 0 && a.name !== 'root'
   // красное - второй root и пустой пароль (алерт), желтое - заброшенная учетка и слабые ключи
   const tone = (a: AccessAccount) =>
-    root2(a) || a.pw === 'NP' ? 'bad' : (a.stale && !a.muted) || a.weak.length > 0 ? 'warn' : a.access ? 'ok' : ''
+    root2(a) || a.pw === 'NP' ? 'bad' : (a.stale && !a.muted) || a.weak.length > 0 || a.uid === null || a.last === null ? 'warn' : a.access ? 'ok' : ''
   const rank: Record<string, number> = { bad: 0, warn: 1, ok: 2, '': 3 }
   const rows = [...v.accounts].sort((a, b) => rank[tone(a)] - rank[tone(b)])
   const stale = v.accounts.filter((a) => a.stale && !a.muted).length
@@ -4723,6 +4723,7 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
               <div className="acc-main">
                 <span className="mono acc-name">{a.name}</span>
                 {root2(a) && <span className="acc-tag acc-tag-bad">uid 0</span>}
+                {a.uid === null && <span className="acc-tag acc-tag-warn">uid ?</span>}
                 <span className={`acc-tag${a.pw === 'NP' ? ' acc-tag-bad' : ''}`}>
                   {t('пароль')} {pw[a.pw] ?? '-'}
                 </span>
@@ -4736,7 +4737,7 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
               </div>
               <div className="acc-side">
                 <div className={`acc-last ${a.stale && !a.muted ? 't-degraded' : 'muted'}`}>
-                  {a.last ? t('вход {d}', { d: new Date(a.last * 1000).toLocaleDateString() }) : t('не входили')}
+                  {a.last ? t('вход {d}', { d: new Date(a.last * 1000).toLocaleDateString() }) : a.last === null ? t('вход неизвестен') : t('не входили')}
                 </div>
                 {fix.length > 0 && (
                   <button className="ghost small row-act acc-act" onClick={() => setOpen(open === a.name ? '' : a.name)}>

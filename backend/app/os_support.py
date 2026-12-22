@@ -140,11 +140,12 @@ def _upd(rep: dict) -> dict:
 
 
 def _pkgs(u: dict) -> list[str]:
-    return [str(p) for p in u.get("reboot_pkgs") or [] if p]
+    v = u.get("reboot_pkgs")
+    return [str(p) for p in (v if isinstance(v, list) else []) if p]
 
 
 def _ver(v: str) -> list[int]:
-    return [int(x) for x in re.findall(r"\d+", v)]
+    return [int(x[:9]) for x in re.findall(r"\d+", v)]
 
 
 def _kshort(v: str) -> str:
@@ -198,7 +199,7 @@ def reboot_sig(rep: dict) -> str:
     if u.get("reboot"):
         try:
             ts = int(float(u.get("reboot_ts") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             ts = 0
         base = f"r{ts}:" + ",".join(sorted(set(_pkgs(u))))
     elif u.get("kernel_new"):
@@ -366,7 +367,7 @@ def _advice(rep: dict, now: datetime) -> list[dict]:
             t = float(ts or 0)
         except (TypeError, ValueError):
             return None
-        return int((ts_now - t) // 86400) if t > 0 else None
+        return int((ts_now - t) // 86400) if 0 < t < 1e11 else None
 
     if u.get("reboot"):
         d = ago(u.get("reboot_ts"))
@@ -416,7 +417,7 @@ def reboot_why(prev: dict) -> str:
     if not isinstance(u, dict):
         return ""
     if u.get("reboot"):
-        pkgs = [str(p) for p in u.get("reboot_pkgs") or []][:3]
+        pkgs = _pkgs(u)[:3]
         return "после обновления ее ждали" + (f" ({', '.join(pkgs)})" if pkgs else "")
     if u.get("kernel_new"):
         return f"ждало новое ядро {u['kernel_new']}"

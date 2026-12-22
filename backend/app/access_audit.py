@@ -43,83 +43,138 @@ SHORT_LOOK = timedelta(days=14)
 OLD_TERMINAL = timedelta(days=365)
 
 
+def _num(v) -> int | None:
+    """Целое из отчета. None - непонятное: за 0 его принимать нельзя, это uid root и "не входили"."""
+    if isinstance(v, str) and re.fullmatch(r"[0-9]{1,10}", v):
+        v = int(v)
+    return v if type(v) is int and 0 <= v < 2**32 else None
+
+
+def _list(d: dict, k: str, odd: list[str], kind: type = dict, what: str = "") -> list:
+    """Список из отчета без чужих элементов. Что-то выброшено - имя поля в odd."""
+    v = d.get(k)
+    out = [x for x in v if isinstance(x, kind)] if isinstance(v, list) else []
+    if out != (v if v is not None else []):
+        odd.append(what or k)
+    return out
+
+
 def _weak(k: dict) -> bool:
-    t, b = str(k.get("t") or "").upper(), int(k.get("b") or 0)
-    return t == "DSA" or (t == "RSA" and 0 < b < 2048)
+    t, b = str(k.get("t") or "").upper(), _num(k.get("b", 0))
+    return t == "DSA" or (t == "RSA" and (b is None or 0 < b < 2048))
 
 
-def _nopasswd(snap: dict) -> set[str]:
+def _nopasswd(snap: dict, odd: list[str]) -> set[str]:
     """Пользователи с sudo без пароля: прямые правила и группы sudo/wheel/admin из правил %группа."""
-    sudo = snap.get("sudo") or {}
-    groups = sudo.get("groups") or {}
+    sudo = snap.get("sudo") if snap.get("sudo") is not None else {}
+    groups = sudo.get("groups") if isinstance(sudo, dict) and sudo.get("groups") is not None else {}
+    if not isinstance(sudo, dict) or not isinstance(groups, dict):
+        odd.append("sudo")
+        sudo, groups = sudo if isinstance(sudo, dict) else {}, {}
     out = set()
-    for who in sudo.get("nopasswd") or []:
-        who = str(who)
+    for who in _list(sudo, "nopasswd", odd, str, "sudo"):
         if who.startswith("%"):
-            out |= {str(m) for m in groups.get(who[1:]) or []}
+            out |= set(_list(groups, who[1:], odd, str, "sudo"))
         else:
             out.add(who)
     return out
 
 
+def _users(snap: dict, odd: list[str]) -> list[dict]:
+    """Учетки из отчета. uid - None, если непонятный: такая учетка может быть и вторым root."""
+    out = []
+    for u in _list(snap, "users", odd):
+        name, uid, last, pw = u.get("n"), _num(u.get("uid")), _num(u.get("last", 0)), u.get("pw") or ""
+        if not isinstance(name, str) or not name:
+            odd.append("users")
+            continue
+        odd += [f"{k} у {name[:40]}" for k, bad in (("uid", uid is None), ("last", last is None),
+                                                    ("pw", not isinstance(pw, str))) if bad]
+        # пароль непонятен - считаем, что задан: иначе учетка с доступом выглядела бы закрытой
+        out.append({"n": name, "uid": uid, "last": last, "pw": pw if isinstance(pw, str) else "P"})
+    return out
+
+
+def _odd(snap: dict) -> list[str]:
+    """Что в снимке о доступах непонятно: по этим полям панель судить не может."""
+    odd: list[str] = []
+    _users(snap, odd)
+    _nopasswd(snap, odd)
+    if any(not isinstance(k.get("u"), str) for k in _list(snap, "keys", odd)):
+        odd.append("keys")
+    if _num(snap.get("seen_since", 0)) is None:
+        odd.append("seen_since")
+    ssh = snap.get("ssh")
+    if isinstance(ssh, dict):
+        # по ним ssh_audit судит о входе по паролю и переборе: непонятное там читается как "нет"
+        odd += [f"ssh.{k}" for k in ("pass", "kbd", "pam", "methods", "root", "rootpass", "rootkbd", "guard")
+                if not isinstance(ssh.get(k, ""), str)]
+        odd += [f"ssh.{k}" for k in ("fail", "accp") if _num(ssh.get(k, 0)) is None]
+        _list(ssh, "fail_top", odd, dict, "ssh.fail_top")
+        ports = ssh.get("ports", [])
+        if not isinstance(ports, list) or len(ssh_audit.port_list(ssh)) != len(ports):
+            odd.append("ssh.ports")
+    elif ssh is not None:
+        odd.append("ssh")
+    return list(dict.fromkeys(odd))
+
+
 def accounts(srv: Server, now: datetime) -> tuple[list[dict], int] | None:
     """Учетки с shell: [{"name", "uid", "pw", "last", "keys", "weak", "nopasswd", "access", "stale"}]
-    и seen_since; None - helper старше 0.5."""
+    и seen_since; None - helper старше 0.5. uid и last - None, если в отчете они непонятны."""
     snap = srv_changes.snapshot(srv.last_report or {})
     if not snap or "seen_since" not in snap:
         return None
-    since = int(snap.get("seen_since") or 0)
+    since = _num(snap["seen_since"]) or 0
     ssh = ssh_audit.block(srv.last_report or {})
     pass_login = bool(ssh and ssh_audit.password_login(ssh))
     root_key = not ssh or str(ssh.get("root") or "") != "no"
     root_pass = bool(ssh and ssh_audit.root_password(ssh))
     keys: dict[str, list[dict]] = {}
-    for k in snap.get("keys") or []:
-        if isinstance(k, dict) and k.get("u"):
+    for k in _list(snap, "keys", []):
+        if k.get("u"):
             keys.setdefault(str(k["u"]), []).append(k)
-    nopw = _nopasswd(snap)
+    nopw = _nopasswd(snap, [])
     ts = now.timestamp()
     look = ts - since if since else 0
     out = []
-    for u in snap.get("users") or []:
-        if not isinstance(u, dict) or not u.get("n"):
-            continue
-        name = str(u["n"])
+    for u in _users(snap, []):
+        name, uid, last, pw = u["n"], u["uid"], u["last"], u["pw"]
         ks = keys.get(name, [])
-        pw = str(u.get("pw") or "")
-        last = int(u.get("last") or 0)
-        if str(u.get("uid")) == "0":
-            access = (bool(ks) and root_key) or (pw == "P" and root_pass)
-        else:
-            access = bool(ks) or (pw == "P" and pass_login)
-        unused = last < ts - STALE.total_seconds() and (
+        # uid непонятен - по обоим правилам: доступ скорее показать лишний, чем спрятать
+        access = (uid != 0 and (bool(ks) or (pw == "P" and pass_login))) or (
+            uid in (0, None) and ((bool(ks) and root_key) or (pw == "P" and root_pass)))
+        unused = last is not None and last < ts - STALE.total_seconds() and (
             look >= STALE.total_seconds()
             or (look >= SHORT_LOOK.total_seconds() and last < ts - OLD_TERMINAL.total_seconds()))
-        out.append({"name": name, "uid": int(u.get("uid") or 0), "pw": pw, "last": last, "keys": len(ks),
+        out.append({"name": name, "uid": uid, "pw": pw, "last": last, "keys": len(ks),
                     "weak": [f"{k.get('t')}-{k.get('b')}{' ' + str(k['c']) if k.get('c') else ''}" for k in ks if _weak(k)],
                     "nopasswd": name in nopw, "access": access, "stale": access and unused})
     return out, since
 
 
 def problems(srv: Server) -> list[tuple[int, str]]:
-    """(уровень, текст) для алерта access_risk: второй root, пустой пароль."""
+    """(уровень, текст) для алерта access_risk: второй root, пустой пароль, непонятные данные."""
     snap = srv_changes.snapshot(srv.last_report or {})
     if not snap:
         return []
     out = []
-    for u in snap.get("users") or []:
-        if not isinstance(u, dict) or not u.get("n"):
-            continue
-        name = str(u["n"])
-        if str(u.get("uid")) == "0" and name != "root":
+    for u in _users(snap, []):
+        name = u["n"]
+        if u["uid"] == 0 and name != "root":
             out.append((2, f"учетка {name} с uid 0 - это второй root"))
-        if u.get("pw") == "NP":
+        if u["pw"] == "NP":
             out.append((2, f"у учетки {name} пустой пароль: войти можно без пароля"))
+    if odd := _odd(snap):
+        more = f" и еще {len(odd) - 3}" if len(odd) > 3 else ""
+        out.append((1, f"данные о доступах в отчете непонятны ({', '.join(odd[:3])}{more}): второй root или "
+                       "лишний доступ мог не попасть в список, проверьте на сервере"))
     return out
 
 
 _ROOT_RE = re.compile(r"^учетка (\S+) с uid 0 ")
 _EMPTY_RE = re.compile(r"^у учетки (\S+) пустой пароль")
+_ODD_RE = re.compile(r"^данные о доступах в отчете непонятны \((.+)\): ")
 
 
 def tg_short(items: list[tuple[int, str]]) -> tuple[str, list[str]] | None:
@@ -133,6 +188,8 @@ def tg_short(items: list[tuple[int, str]]) -> tuple[str, list[str]] | None:
         return "Второй root", [fact]
     if empty:
         return ("Пустой пароль у учетки" if len(empty) == 1 else "Пустой пароль у учеток"), [tg_fmt.names(empty)]
+    if odd := next((m.group(1) for _l, t in items if (m := _ODD_RE.match(t))), None):
+        return "Данные о доступах непонятны", [odd]
     return "Опасный доступ", []
 
 
@@ -153,8 +210,8 @@ def advice(srv: Server, now: datetime) -> dict | None:
 
 def _key_files(snap: dict) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
-    for k in snap.get("keys") or []:
-        if isinstance(k, dict) and k.get("u") and k.get("f") and str(k["f"]) not in out.get(str(k["u"]), []):
+    for k in _list(snap, "keys", []):
+        if k.get("u") and k.get("f") and str(k["f"]) not in out.get(str(k["u"]), []):
             out.setdefault(str(k["u"]), []).append(str(k["f"]))
     return out
 
@@ -218,8 +275,8 @@ def disable_fix(a: dict, files: list[str], root_pass: bool, alone: bool) -> list
     name = a["name"]
     if alone:
         return [{"id": "acc_alone", "arg": name}]
-    if not ssh_audit.NAME_OK.match(name):
-        return []
+    if not ssh_audit.NAME_OK.match(name) or a["uid"] is None:
+        return []  # uid непонятен: шаги для root и для обычной учетки разные
     lock = a["pw"] == "P"
     steps = []
     if a["uid"] == 0:
@@ -261,7 +318,7 @@ def view(srv: Server, now: datetime) -> dict | None:
         row = {**a, "muted": MUTE_PREFIX + a["name"] in mutes}
         if a["stale"] and not row["muted"]:
             # последнюю учетку, через которую входят, отключать нельзя: не войдет никто
-            alone = not any(b["access"] and b["name"] != a["name"] and b["last"] >= cut for b in acc[0])
+            alone = not any(b["access"] and b["name"] != a["name"] and (b["last"] or 0) >= cut for b in acc[0])
             row["fix"] = disable_fix(a, files.get(a["name"], []), root_pass, alone)
         rows.append(row)
     return {"accounts": rows, "seen_since": acc[1]}

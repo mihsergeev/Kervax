@@ -645,3 +645,9 @@ async def test_sync_allow_keeps_unreported_addresses_after_start(tmp_path, monke
     assert autoban.panel_allow({"allow": []}, [old], [], frozenset(
         x.id for x in [old] if autoban._pending(x, NOW + autoban.SETTLE))) == []
     await engine.dispose()
+
+
+@pytest.mark.parametrize("bad", [pytest.param("9" * 5000, id="huge"), "x", [None], 1e308, None])
+def test_unreadable_ban_count_does_not_break_problems(bad):
+    b = _block(hour=bad, can=False, err="nft: not found", err_since=T - 86400)
+    assert "cant" in [x["key"] for x in autoban.problems(_srv(b), NOW)]

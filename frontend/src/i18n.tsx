@@ -2899,6 +2899,7 @@ const EN: Record<string, string> = {
   'sudo без пароля': 'sudo without password',
   'вход {d}': 'login {d}',
   'не входили': 'never logged in',
+  'вход неизвестен': 'last login unknown',
   // диск: плитки мест, прогноза и здоровья
   'Заполнено больше всего': 'Fullest',
   'свободно {n}': '{n} free',

@@ -2,7 +2,9 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app import access_audit, collector, os_support, reboot_survive
+import pytest
+
+from app import access_audit, collector, os_support, reboot_survive, ssh_audit
 from app.models import Server
 
 NOW = datetime(2026, 10, 13, 12, 0, tzinfo=timezone.utc)
@@ -149,6 +151,82 @@ def test_second_root_and_empty_password_alert():
     rows = [r for r in collector.server_problems(_srv(rep), NOW) if r["kind"] == "access_risk"]
     assert len(rows) == 2 and rows[0]["sec"] == "access"
     assert collector._server_conditions(_srv(_snap([_u("root", uid=0)])), NOW)["access_risk"][0] == 0
+
+
+@pytest.mark.parametrize("bad", ["x", [], {"a": 1}, True, -1, 1e300, 10**30, pytest.param("9" * 5000, id="huge")])
+def test_unreadable_values_do_not_hide_an_account(bad):
+    """Кривое поле одной учетки: остальные видны, а сама она не выглядит ни закрытой, ни обычной"""
+    users = [_u("ops", last=TS - DAY), _u("toor", uid=0), _u("bob", uid=bad, pw="P"), _u("ann", pw="P", last=bad)]
+    rep = _snap(users, [_k("ops", "RSA", bad)], ssh_pass="yes")
+    s = _srv(rep)
+    acc = {a["name"]: a for a in access_audit.view(s, NOW)["accounts"]}
+    assert set(acc) == {"ops", "toor", "bob", "ann"}
+    assert acc["bob"]["uid"] is None and acc["bob"]["access"] and not acc["bob"].get("fix")
+    assert acc["ann"]["last"] is None and acc["ann"]["access"] and not acc["ann"]["stale"]
+    assert access_audit.advice(s, NOW) == {"stale": ["bob"], "weak": ["ops"]}  # длина RSA непонятна - слабый
+    # второй root не потерялся, о непонятном сказано
+    probs = access_audit.problems(s)
+    assert [lvl for lvl, _ in probs] == [2, 1] and "toor" in probs[0][1]
+    assert "uid у bob, last у ann" in probs[1][1]
+    assert access_audit.tg_short(probs[1:]) == ("Данные о доступах непонятны", ["uid у bob, last у ann"])
+    # пароль выключать рано: когда ann входила, неизвестно
+    ssh = rep["extras"]["changes"]["ssh"]
+    assert {"ann"} <= {x["arg"] for x in ssh_audit.need_key(s, ssh, NOW)}
+
+
+@pytest.mark.parametrize("field,what", [
+    ("users", "users"), ("keys", "keys"), ("seen_since", "seen_since"), ("sudo", "sudo"),
+    ("sudo.groups", "sudo"), ("sudo.nopasswd", "sudo")])
+@pytest.mark.parametrize("bad", ["x", 5.5, True, [None], [[None]], {"sudo": 5}])
+def test_unreadable_access_blocks_are_reported(field, what, bad):
+    rep = _snap([_u("ops", last=TS - DAY)], [_k("ops")], nopasswd=["%sudo"], groups={"sudo": ["ops"]})
+    o = rep["extras"]["changes"]
+    *path, last = field.split(".")
+    for k in path:
+        o = o[k]
+    o[last] = bad
+    s = _srv(rep)
+    assert access_audit.view(s, NOW) is not None
+    access_audit.advice(s, NOW)
+    if field == "sudo" and bad == {"sudo": 5}:
+        return  # словарь без знакомых полей: правил sudo нет
+    assert [(lvl, f"({what})" in t) for lvl, t in access_audit.problems(s)] == [(1, True)]
+
+
+@pytest.mark.parametrize("bad", ["x", 5.5, True, [None], {"a": 1}, pytest.param("9" * 5000, id="huge")])
+@pytest.mark.parametrize("field", ["fail", "accp", "fail_top", "ports", "pass", "root", "guard"])
+def test_unreadable_ssh_values(field, bad):
+    rep = _snap([_u("ops", last=TS - DAY)], [_k("ops")], ssh_pass="yes")
+    ssh = rep["extras"]["changes"]["ssh"]
+    ssh["guard"] = ""
+    ssh[field] = bad
+    s = _srv(rep)
+    ssh_audit.view(s, NOW), ssh_audit.advice(s, NOW), ssh_audit.problems(s, NOW)
+    if isinstance(bad, str) and field in ("pass", "root", "guard"):
+        return  # строка там и ждется
+    assert [(lvl, f"(ssh.{field})" in t) for lvl, t in access_audit.problems(s)] == [(1, True)]
+
+
+@pytest.mark.parametrize("bad", ["x", True, [None], {"a": 1}, 1e300, pytest.param("9" * 5000, id="huge")])
+def test_unreadable_unit_time_does_not_hide_units(bad):
+    rep = {"clock_unix": TS, **_units({"unit": "app.service", "started": bad})}
+    assert [u["unit"] for u in reboot_survive.units(rep, NOW)] == ["app.service"]
+    rep = {"clock_unix": TS, **_units({"unit": "app.service", "started": 0})}
+    rep["extras"]["units"]["ts"] = bad
+    assert [u["unit"] for u in reboot_survive.units(rep, NOW)] == ["app.service"]
+    rep["extras"]["units"]["noboot"] = bad
+    assert reboot_survive.units(rep, NOW) == []
+    assert [u["unit"] for u in reboot_survive.units({**rep, **_units({"unit": "app.service", "started": 0}),
+                                                     "docker": {"access": True, "containers": bad}}, NOW)] == ["app.service"]
+
+
+def test_honest_snapshot_has_no_unreadable_values():
+    """Старый helper без last и pw, пустые списки и null от него - не повод для алерта"""
+    users = [{"n": "root", "uid": 0, "sh": "/bin/bash"}, {**_u("ops"), "pw": ""}]
+    rep = _snap(users)
+    assert access_audit.problems(_srv(rep)) == []
+    rep["extras"]["changes"].update(keys=None, users=None, sudo=None)
+    assert access_audit.problems(_srv(rep)) == []
 
 
 def _root_snap(permit, keys=(), ssh_pass="yes"):

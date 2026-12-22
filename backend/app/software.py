@@ -131,7 +131,7 @@ def norm(v) -> str:
 
 
 def _num(v: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in v.split(".") if x.isdigit())
+    return tuple(int(x[:9]) for x in v.split(".") if x.isdecimal())
 
 
 def cycle_of(p: str, ver: str) -> tuple[str, str | bool] | None:

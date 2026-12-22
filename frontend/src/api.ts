@@ -3541,9 +3541,9 @@ export interface NoBoot {
 // вход по SSH, unix-секунды, 0 - не было; stale - доступ есть, а входов давно нет
 export interface AccessAccount {
   name: string
-  uid: number
+  uid: number | null // null - в отчете непонятный: может быть и вторым root
   pw: string
-  last: number
+  last: number | null // 0 - не входили, null - в отчете непонятно
   keys: number
   weak: string[]
   nopasswd: boolean

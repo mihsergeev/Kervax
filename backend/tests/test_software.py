@@ -618,3 +618,12 @@ def test_fix_commands_are_neutral(monkeypatch):
         if g["state"] != "ok":
             cmds = re.sub(r'echo "[^"]*"', "", _cmds(software.fix(g, rep, NOW)))
             assert not re.search("[а-яА-Я]", cmds), g["key"]
+
+
+def test_version_of_five_thousand_digits():
+    """int() от такой строки - ошибка, а не число: версия остается непонятной, карточка цела"""
+    rep = {"docker": {"access": True, "containers": [
+        {"name": "web", "image": "nginx:latest", "state": "running", "ver": {"NGINX_VERSION": "9" * 5000}},
+        {"name": "old", "image": "postgres:12", "state": "running"}]}}
+    now = datetime(2026, 10, 13, tzinfo=timezone.utc)
+    assert "postgresql-12" in [g["key"] for g in software.inventory(rep, None, now)["items"]]

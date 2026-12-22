@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from app import cf_realip, collector, open_ports, srv_short
 from app.models import Server
 
@@ -228,3 +230,12 @@ def test_helper_collects_trust():
     for part in ("extract_realip()", "caddy_realip()", "collect_realip_traefik()", "report.d/web-realip.json"):
         assert part in src, part
     assert collector._recovery_detail("cf_realip", {}, {}).startswith("белые списки больше не обходятся")
+
+
+@pytest.mark.parametrize("bad", ["x", 5.5, True, [None], {"a": 1}, pytest.param("9" * 5000, id="huge")])
+def test_unreadable_item_keeps_the_finding(bad):
+    """Непонятное число правил - правила есть, непонятные порты - 80 и 443: находка не слабеет"""
+    for item, extra in (({**INGRESS, "acl": bad}, None), ({**INGRESS, "ports": bad}, None), ({**INGRESS, "ports": [bad]}, None),
+                        ({**INGRESS, "where": "edge"}, {"docker": {"containers": [{"name": "edge", "ports": bad}]}})):
+        got = cf_realip.findings(_srv([item], _ex({80: "open", 443: "open"}), rep_extra=extra), NOW)
+        assert [(f["ports"], cf_realip.level(f)) for f in got] == [([80, 443], 2)], item

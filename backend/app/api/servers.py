@@ -378,13 +378,40 @@ def _report_unmuted(server, problems: list[dict]) -> list[dict]:
     return [p for p in problems if p.get("kind") != report_data.KIND or not _muted(p["mute"], p["level"], mutes)]
 
 
+def _exposure(server: Server, now: datetime) -> dict | None:
+    ex = open_ports.view(server)
+    if ex is not None:
+        # веб-серверы, чьи белые списки обходятся подменой CF-Connecting-IP (app/cf_realip.py)
+        ex["realip"] = cf_realip.view(server, now) or []
+    return ex
+
+
+# Разборы безопасности: чужое кривое поле не должно их прятать. Отчет не разобрался целиком - _out считает
+# каждый отдельно, без тех, что упали сами
+_SAFETY: tuple[tuple[str, Callable[[Server, datetime], object]], ...] = (
+    ("docker_exposed", lambda s, now: docker_exposure.view(s.last_report or {}, _fresh_node(s, now))),
+    ("docker_risk", lambda s, now: docker_risk.split(s, fix=True)[0]),
+    ("docker_risk_pending", lambda s, now: docker_risk.split(s, fix=True)[1]),
+    ("docker_risk_observed", lambda s, now: docker_risk.complete(s.last_report or {})),
+    ("docker_risk_start", lambda s, now: docker_risk.start_caps(s)),
+    ("exposure", lambda s, now: _exposure(s, now)),
+    ("os_advice", lambda s, now: os_support.advice(s.last_report or {}, now, s.alert_mutes)),
+    ("sw_advice", lambda s, now: software_mod.advice(s.last_report or {}, s.sw_host, now, s.alert_mutes)),
+    ("ssh", lambda s, now: ssh_audit.view(s, now)),
+    ("ssh_advice", lambda s, now: ssh_audit.advice(s, now) or None),
+    ("access", lambda s, now: access_audit.view(s, now)),
+    ("access_advice", lambda s, now: access_audit.advice(s, now)),
+)
+
+
 def _out(
     server: Server, now: datetime, cur_versions: dict[str, int] | None = None,
     pod_names: dict[str, str] | None = None,
     web_err: tuple[float, float, int, dict, float] | None = None, report_mutes: bool = True,
 ) -> ServerOut:
-    """Сервер для списка и карточки. Разбор кривого отчета упал - сервер без разборов, с пунктом
-    "данные отчета не разобрались" (app/report_data.py): из-за одной ноды список не падает.
+    """Сервер для списка и карточки. Разбор кривого отчета упал - сервер только с разборами
+    безопасности (_SAFETY) и с пунктом "данные отчета не разобрались" (app/report_data.py): из-за
+    одной ноды список не падает.
     report_mutes=False - заглушки этих пунктов применит вызывающий (список добавляет свой)."""
     try:
         o = _out_full(server, now, cur_versions, pod_names, web_err)
@@ -405,6 +432,13 @@ def _out(
             o.target_agent_version = ""
         o.display_external_ip = server.external_ip
         o.problems = [report_data.problem(server, exc)]
+        for name, part in _SAFETY:
+            try:
+                setattr(o, name, part(server, now))
+            except Exception as err:  # noqa: BLE001 - один разбор не мешает остальным
+                p = report_data.problem(server, err)
+                if p["mute"] not in [x["mute"] for x in o.problems]:
+                    o.problems.append(p)
         o.services_muted = alert_category.view(server, now)
         if report_mutes:
             o.problems = _report_unmuted(server, o.problems)
@@ -451,16 +485,8 @@ def _out_full(
     # оказаться внутренним. local_ip не смотрим — он приватный и страны не имеет.
     o.country = geoip.country_of(server.external_ip) or geoip.country_of(server.agent_ip)
     o.docker_alerts = _docker_alerts(server)
-    o.docker_exposed = docker_exposure.view(server.last_report or {}, _fresh_node(server, now))
-    o.docker_risk, o.docker_risk_pending = docker_risk.split(server, fix=True)
-    o.docker_risk_observed = docker_risk.complete(report)
-    o.docker_risk_start = docker_risk.start_caps(server)
-    o.exposure = open_ports.view(server)
-    if o.exposure is not None:
-        # веб-серверы, чьи белые списки обходятся подменой CF-Connecting-IP (app/cf_realip.py)
-        o.exposure["realip"] = cf_realip.view(server, now) or []
-    o.os_advice = os_support.advice(server.last_report or {}, now, server.alert_mutes)
-    o.sw_advice = software_mod.advice(server.last_report or {}, server.sw_host, now, server.alert_mutes)
+    for name, part in _SAFETY:
+        setattr(o, name, part(server, now))
     o.changes = srv_changes.view(server)
     o.backup_verify = backup_verify.view(server.last_report or {}, now)
     o.backup_target = backup_target.view(server.last_report or {}, server.alert_mutes)
@@ -471,12 +497,8 @@ def _out_full(
     o.mem_leaks = mem_trend.problems(server, now) or None
     o.mem_limits = mem_limit.view(server, now, pod_names)
     o.oom = oom_mod.view(server, now, pod_names)
-    o.ssh = ssh_audit.view(server, now)
-    o.ssh_advice = ssh_audit.advice(server, now) or None
     o.noboot = reboot_survive.view(server, now)
     o.noboot_advice = reboot_survive.advice(server, now)
-    o.access = access_audit.view(server, now)
-    o.access_advice = access_audit.advice(server, now)
     o.db_health = db_health.view(server.last_report or {}, now, (server.alert_state or {}).get(db_health.DUMP_STATE))
     o.db_fails = db_health.fails(server.last_report or {}, now)
     o.gpu = gpu_mod.view(server.last_report or {}, now)

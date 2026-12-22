@@ -53,6 +53,12 @@ def test_targets_take_what_listens_outside():
     assert ports[5432] == "процесс пользователя postgres"
 
 
+def test_nodeport_with_unreadable_protocol_is_still_checked():
+    for bad in (5, True, [None], {"a": 1}, None):
+        rep = {**REP, "kube": {"nodeports": [{**REP["kube"]["nodeports"][0], "proto": bad}]}}
+        assert 30080 in open_ports.targets(_srv(rep, external_ip="198.51.100.7"))[1], bad
+
+
 def test_targets_name_the_process_from_the_helper():
     """changes-setup 0.2 видит, какой процесс держит порт; пользователь остается для classify"""
     rep = dict(REP, extras={"changes": {"v": 1, "ts": 1, "listen": {"22": "sshd", "5432": "postgres",

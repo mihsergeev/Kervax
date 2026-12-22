@@ -26,6 +26,7 @@ import hashlib
 import html
 import ipaddress
 import json
+import math
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -55,9 +56,10 @@ _ENDS = ("expired", "unban", "gone")
 
 def _num(v, default: float = 0.0) -> float:
     try:
-        return float(v)
+        f = float(v)
     except (TypeError, ValueError, OverflowError):
         return default
+    return f if math.isfinite(f) else default
 
 
 def block(rep: dict | None, now: datetime) -> dict | None:

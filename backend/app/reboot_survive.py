@@ -30,6 +30,7 @@ import re
 from datetime import datetime
 
 from app.models import Server
+from app.report_data import I64, count
 
 MUTE_PREFIX = "noboot:"
 MUTE_ALL = "noboot"
@@ -51,7 +52,8 @@ def _no_policy(rep: dict) -> list[dict]:
     if not dk.get("access"):
         return []
     out = []
-    for c in dk.get("containers") or []:
+    cs = dk.get("containers")
+    for c in cs if isinstance(cs, list) else []:
         if not isinstance(c, dict) or c.get("state") != "running":
             continue
         pol = str(c.get("policy") or "")
@@ -83,10 +85,15 @@ def _helper_units(rep: dict, now: datetime) -> list[dict] | None:
     ub = ((rep or {}).get("extras") or {}).get("units")
     if not isinstance(ub, dict) or ub.get("v") != 1:
         return None
+    lst = ub.get("noboot") or []
+    if not isinstance(lst, list):
+        return None
     ref = float((rep or {}).get("clock_unix") or 0) or now.timestamp()
-    if ref - float(ub.get("ts") or 0) > _STALE_BLOCK:
+    ts = ub.get("ts") or 0
+    # непонятное время - не повод прятать список: устарел он или нет, неизвестно
+    if (count(ts, I64) or ts == 0) and ref - count(ts, I64) > _STALE_BLOCK:
         return None  # helper давно не отчитывался: список устарел
-    return [u for u in ub.get("noboot") or [] if isinstance(u, dict)]
+    return [u for u in lst if isinstance(u, dict)]
 
 
 def units(rep: dict, now: datetime) -> list[dict]:
@@ -97,7 +104,9 @@ def units(rep: dict, now: datetime) -> list[dict]:
     for u in hl or []:
         if not u.get("unit") or _ON_DEMAND_UNIT.match(str(u["unit"])):
             continue
-        started = int(u.get("started") or 0)
+        started = count(u.get("started"), I64)
+        if started > now.timestamp() + _DAY:
+            started = 0  # из будущего: когда запущен, непонятно
         if started and now.timestamp() - started < _DAY:
             continue
         out.append({"unit": str(u["unit"]), "started": started})

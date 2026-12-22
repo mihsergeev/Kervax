@@ -171,6 +171,11 @@ def _seq(v) -> list:
     return v if isinstance(v, list) else []
 
 
+def _tcp(proto) -> bool:
+    """Протокол порта Kubernetes. Непонятный - tcp: порт проверяем, а не пропускаем."""
+    return not proto or not isinstance(proto, str) or proto.upper() == "TCP"
+
+
 def targets(srv: Server) -> tuple[list[str], dict[int, str]]:
     """Публичные адреса ноды и порты для проверки: {порт: что за ним}. TCP, что слушает на всех
     адресах или на публичном, плюс опубликованные порты контейнеров и NodePort. У облачной ВМ
@@ -214,7 +219,7 @@ def targets(srv: Server) -> tuple[list[str], dict[int, str]]:
             if isinstance(p, dict) and (p.get("proto") or "tcp") == "tcp" and (p.get("ip") or "") in ("", "0.0.0.0", "::"):
                 put(p.get("pub"), f"контейнер {c.get('name') or '?'} ({c.get('image') or '?'})")
     for n in _seq(_map(rep.get("kube")).get("nodeports")):
-        if isinstance(n, dict) and (n.get("proto") or "TCP").upper() == "TCP":
+        if isinstance(n, dict) and _tcp(n.get("proto")):
             put(n.get("node_port"), f"сервис Kubernetes {n.get('ns', '?')}/{n.get('name', '?')} ({n.get('type') or 'NodePort'})")
     for s in _seq(rep.get("listen")):
         if not isinstance(s, dict) or not str(s.get("p") or "").startswith("tcp"):
@@ -225,7 +230,7 @@ def targets(srv: Server) -> tuple[list[str], dict[int, str]]:
     # порт LoadBalancer на адресе ноды: сокета нет, kube-proxy заворачивает его в под (DNAT).
     # После listen: если порт все же слушает процесс (ingress-nginx в сети хоста), подпись - его
     for n in _seq(_map(rep.get("kube")).get("nodeports")):
-        if isinstance(n, dict) and n.get("type") == "LoadBalancer" and (n.get("proto") or "TCP").upper() == "TCP":
+        if isinstance(n, dict) and n.get("type") == "LoadBalancer" and _tcp(n.get("proto")):
             put(n.get("port"), f"сервис Kubernetes {n.get('ns', '?')}/{n.get('name', '?')} (LoadBalancer)")
     keep = sorted(ports)[:_MAX_PORTS]
     return ips[:_MAX_IPS], {p: ports[p] for p in keep}
