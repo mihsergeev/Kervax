@@ -127,7 +127,8 @@ def pytest_collection_modifyitems(config, items):
 # Полноту списка проверяет test_build_config.py: каждое имя из which(...) в тестах здесь или в NOT_REQUIRED_TOOLS.
 REQUIRED_TOOLS = ("sh", "bash", "dash", "busybox", "awk", "mawk", "gawk", "sed", "grep", "cut", "tr", "head", "tail",
                   "cat", "cp", "dd", "seq", "date", "timeout", "mktemp", "base64", "md5sum", "sha256sum", "gzip",
-                  "tar", "git", "curl", "openssl", "python3", "restic", "flock", "readlink")
+                  "tar", "git", "curl", "openssl", "python3", "restic", "flock", "readlink",
+                  "find", "cmp")
 # Нужны не везде, их пропуск законен: node - тесты фронта (за ними следит KERVAX_REQUIRE_FRONT),
 # systemd-run и setfacl - сценарии от root на хосте с systemd (в CI их нет)
 NOT_REQUIRED_TOOLS = ("node", "systemd-run", "setfacl")

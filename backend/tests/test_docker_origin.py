@@ -87,6 +87,17 @@ def test_extra_permissions_survive_verified_family(extra, expected):
     assert _names(r) == {'edge-api': expected}
 
 
+@pytest.mark.parametrize('extra', [
+    {'binds': ['/var/run/docker.sock', {'src': '/etc'}]}, {'binds': ['/var/run/docker.sock', None]},
+    {'ro': ['/var/run/docker.sock', 5]}, {'caps': [5]}, {'caps': True}, {'vols': True}, {'vols': [None]},
+])
+def test_a_field_of_a_wrong_type_does_not_make_the_container_clean(extra):
+    r, c, _ = report()
+    c.update(extra)
+    names = _names(r)['edge-api']
+    assert 'sock' in names and ('caps' in names) == ('caps' in extra)
+
+
 def test_origin_helper_needed_only_for_unexplained_sockets_or_existing_collector():
     r, _, _ = report()
     r['extras'] = {}

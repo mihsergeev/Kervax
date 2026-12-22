@@ -505,7 +505,7 @@ def _has_data(c: dict) -> bool:
     """Есть ли что копировать перед обновлением: bind-монтирования на запись и named volumes (агент 2.41,
     vols). Агент старый и named volumes не присылает - шаг нужен: каталоги найдет docker inspect."""
     ro = set(c.get("ro") or [])
-    return "compose" not in c or bool(c.get("vols")) or any(
+    return "compose" not in c or bool(c.get("vols")) or bool(c.get("odd")) or any(
         b not in ro and not _SYS_PATH.match(b) for b in c.get("binds") or [])
 
 

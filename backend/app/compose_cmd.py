@@ -35,12 +35,17 @@ LABEL = "{{index .Config.Labels \"com.docker.compose.%s\"}}"
 
 def containers(rep: dict) -> list[dict]:
     """Контейнеры из отчета. Списки строк в них - точно списки строк: одно кривое поле (ro: true, binds:
-    [[null]]) не должно ронять карточку и прятать остальные риски ноды."""
+    [[null]]) не должно ронять карточку и прятать остальные риски ноды. odd - имена таких полей: что-то
+    выброшено, и контейнер нельзя считать чистым. vols не трогаем: важно лишь, пусто там или нет."""
     dk = (rep or {}).get("docker")
     cs = dk.get("containers") if isinstance(dk, dict) else None
-    return [c | {k: [x for x in c[k] if isinstance(x, str)] if isinstance(c[k], list) else []
-                 for k in ("binds", "ro", "vols", "caps") if k in c}
-            for c in (cs if isinstance(cs, list) else []) if isinstance(c, dict)]
+    out = []
+    for c in (cs if isinstance(cs, list) else []):
+        if isinstance(c, dict):
+            fixed = {k: [x for x in c[k] if isinstance(x, str)] if isinstance(c[k], list) else []
+                     for k in ("binds", "ro", "caps") if k in c}
+            out.append(c | fixed | {"odd": [k for k, v in fixed.items() if v != (c[k] or [])]})
+    return out
 
 
 def shown(name: object) -> str:

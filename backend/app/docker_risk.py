@@ -176,7 +176,7 @@ def flags(c: dict, new_agent: bool) -> list[str]:
     out = []
     if c.get("priv"):
         out.append(PRIV)
-    if c.get("caps") and not c.get("priv") and not start_only(c):
+    if (c.get("caps") or "caps" in c.get("odd", ())) and not c.get("priv") and not start_only(c):
         out.append(CAPS)
     if any(b.endswith(_SOCK_FILES) or b in _SOCK_DIRS for b in binds):
         out.append(SOCK)
@@ -221,7 +221,7 @@ def _view(rep: dict, mutes: list[str], fix: bool = False) -> list[dict]:
         if c.get("state") != "running":
             continue
         ok = allowed(name, str(c.get("image") or ""))
-        if docker_origin.verified_socket(rep, c):
+        if not c["odd"] and docker_origin.verified_socket(rep, c):
             ok = ok | {SOCK}
         fl = [f for f in flags(c, new) if f not in ok and not (f == SOCK and name in edge)]
         dd = dind(c) if PRIV in fl else None
