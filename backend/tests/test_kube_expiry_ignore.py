@@ -220,3 +220,20 @@ def test_secret_nobody_uses_is_not_a_problem():
     s.last_report["kube_expiry"] = [{"kind": "kubeconfig", "where": "/root/.kube/config", "expires": ts - DAY,
                                      "ingress": False}]
     assert _probs(s, now) and kube_expiry.unused_view(s) is None
+
+
+def test_mark_waits_while_secrets_are_not_read():
+    """helper 0.7 убрал сроки, которые трое суток не может перечитать: секрет не удален, отметка
+    "не следить" должна его дождаться."""
+    from datetime import datetime, timedelta, timezone
+
+    from app import kube_expiry
+
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    ign = {k: {"by": "u", "at": "", "expires": 1, "fp": "", "gone_at": (now - timedelta(days=5)).isoformat()}
+           for k in ("secret-cert|apps/old", "kubeconfig|/root/.kube/config")}
+    rep = {"kube_expiry": [{"kind": "cluster-cert", "where": "/a.crt", "expires": 5}],
+           "extras": {"kube-dates": {"v": 1, "since": 1, "lost": ["secret-cert", "flux-token"]}}}
+    assert kube_expiry.step(ign, rep, now) == {"kubeconfig|/root/.kube/config": None}
+    rep["extras"] = {}
+    assert set(kube_expiry.step(ign, rep, now)) == set(ign)

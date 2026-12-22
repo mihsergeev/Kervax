@@ -21,12 +21,21 @@ spec.tls у Ingress, certificateRefs у Gateway, tls.secretName у IngressRoute 
 сломано", в карточке - серой строкой "не используется, можно удалить". Используемый истекший
 (wildcard, который cert-manager не может выпустить) - проблема, как и был. helper 0.3 знал только
 Ingress и пропустил бы секреты подов (hubble, вебхуки), поэтому его "не используется" - только
-подсказка, без снятия алерта."""
+подсказка, без снятия алерта.
+
+Секреты кластера не читаются (helper 0.7): прежние сроки остаются в отчете трое суток, потом
+helper их убирает - сертификат за это время могли обновить, и "истек" было бы неправдой. Что срок
+исчез, а не стал хорошим, говорит блок отчета kube-dates: {v, since - последнее удачное чтение,
+lost - виды пунктов, о которых ничего не известно}. Пока вид в lost, отбоя по срокам нет и отметки
+"не следить" этого вида не убираются."""
 
 from datetime import datetime
 
 GONE_S = 86400
 MAX_ITEMS = 500
+BLOCK = "kube-dates"
+UNIT = "kervax-kube-expiry.service"
+STALE = 3 * 3600  # старше - часовой проход helper'а завершается ошибкой (DATES_MAX в нем)
 USE_FROM = (0, 4)  # с этой версии helper'а ingress=false значит "ссылок нет совсем"
 
 
@@ -73,6 +82,27 @@ def knows_use(rep: dict) -> bool:
     return _ver(((rep or {}).get("setup_versions") or {}).get("kubeexpiry-setup")) >= USE_FROM
 
 
+def _block(rep: dict) -> dict:
+    extras = (rep or {}).get("extras")
+    b = extras.get(BLOCK) if isinstance(extras, dict) else None
+    return b if isinstance(b, dict) and b.get("v") == 1 else {}
+
+
+def lost(rep: dict) -> set[str]:
+    """Виды пунктов, которых нет в отчете потому, что их не удалось прочитать."""
+    v = _block(rep).get("lost")
+    return {x for x in v if isinstance(x, str)} if isinstance(v, list) else set()
+
+
+def stale_since(rep: dict, ref: float) -> float | None:
+    """Время последнего удачного чтения секретов, если оно было больше трех часов назад, по часам
+    узла ref. Сразу после загрузки сроки старые потому, что узел был выключен: не считается."""
+    since, up = _block(rep).get("since"), rep.get("uptime_seconds")
+    if type(since) not in (int, float) or since <= 0 or not isinstance(up, (int, float)):
+        return None
+    return since if ref - since > STALE and up > STALE else None
+
+
 def unused(it: dict, rep: dict) -> bool:
     """TLS-секрет, на который ничего в кластере не ссылается (helper 0.4+)."""
     return it.get("kind") == "secret-cert" and it.get("ingress") is False and knows_use(rep)
@@ -110,6 +140,7 @@ def step(ign: dict | None, rep: dict, now: datetime) -> dict[str, dict | None]:
     items = {key(it): it for it in rep.get("kube_expiry") or []}
     if not items:
         return {}
+    unknown = lost(rep)
     out: dict[str, dict | None] = {}
     for k, e in ign.items():
         if not isinstance(e, dict):
@@ -121,6 +152,8 @@ def step(ign: dict | None, rep: dict, now: datetime) -> dict[str, dict | None]:
                 out[k] = None  # обновили: следим за новым сертификатом
             elif e.get("gone_at"):
                 out[k] = {x: v for x, v in e.items() if x != "gone_at"}
+            continue
+        if k.split("|")[0] in unknown:
             continue
         try:
             gone = datetime.fromisoformat(str(e.get("gone_at") or ""))

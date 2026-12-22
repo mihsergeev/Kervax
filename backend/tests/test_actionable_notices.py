@@ -226,3 +226,36 @@ async def test_new_warning_keeps_its_severity_and_delivery_state(tmp_path, monke
         assert srv.alert_state[forecast_notice.STATE]["members"]["space:/new"]["active"] == 1
     assert len(sent) == 1  # a source gap cannot drop an announced member or claim recovery
     await engine.dispose()
+
+
+@pytest.mark.parametrize("lost", [True, False])
+async def test_cluster_date_that_could_not_be_read_is_not_a_recovery(tmp_path, monkeypatch, lost):
+    engine, factory, sent = await _panel(tmp_path, monkeypatch)
+    cert = {"kind": "secret-cert", "where": "apps/web-tls", "note": "tls.crt"}
+
+    async def tick(minute, items, extras):
+        now = START + timedelta(minutes=minute)
+        async with factory() as session:
+            srv = await session.scalar(select(Server))
+            srv.kube_expiry_warn_days = [7, 1]
+            srv.last_seen = now
+            srv.last_report = {"clock_unix": now.timestamp(), "uptime_seconds": 1_000_000, "kube_expiry": items,
+                               "flux": [], "extras": extras}
+            await session.commit()
+        await collector.evaluate_servers(factory, Settings(alert_webhook="https://hook.example"), now)
+
+    cert["expires"] = int((START + timedelta(days=5)).timestamp())
+    for minute in range(3):
+        await tick(minute, [cert], {})
+    assert len(sent) == 1 and "apps/web-tls" in sent[0]
+    # helper убрал срок, который не может перечитать, или секрет и правда удалили
+    extras = {"kube-dates": {"v": 1, "since": int(START.timestamp()) - 4 * 86400, "lost": ["secret-cert"]}}
+    for minute in range(3, 60):
+        await tick(minute, [], extras if lost else {})
+    assert len(sent) == (1 if lost else 2), sent
+    if lost:  # секреты снова читаются: сертификат обновлен, теперь отбой настоящий
+        cert["expires"] = int((START + timedelta(days=80)).timestamp())
+        for minute in range(60, 90):
+            await tick(minute, [cert], {})
+        assert len(sent) == 2
+    await engine.dispose()

@@ -640,3 +640,29 @@ def test_flux_quick_pass_failure_does_not_blink():
     assert seen(3, base - 60, failed=False) == []
     assert seen(3, old, failed=False, uptime=300) == []
     assert seen(3, old, failed=False, flux=0) == []
+
+
+def test_unread_cluster_dates_are_a_steady_line_without_an_alert():
+    from app import collector
+    from app.collector import _parse_iso
+    from tests.test_reboot_access import NOW, _srv
+
+    base = int(NOW.timestamp())
+    unit = dict(CERTBOT, unit="kervax-kube-expiry.service")
+
+    def seen(minute, read_at, failed=True, uptime=900_000):
+        ts = base + minute * 60
+        extras = {"units": {"v": 1, "ts": ts - 5, "fix": True,
+                            "units": [dict(unit, since=ts - minute % 60 * 60 - 1)] if failed else []}}
+        if read_at:
+            extras["kube-dates"] = {"v": 1, "since": read_at, "lost": []}
+        srv = _srv({"clock_unix": ts, "uptime_seconds": uptime, "extras": extras})
+        srv.last_seen = now = NOW + timedelta(minutes=minute)
+        assert "kervax-kube-expiry" not in str(collector._server_conditions(srv, now).get("units"))
+        return [_parse_iso(p["since"]).timestamp() for p in collector.server_problems(srv, now)
+                if "kervax-kube-expiry" in p["text"]]
+
+    old = base - 5 * 3600
+    assert [seen(m, old, failed=m % 60 != 0) for m in range(0, 130)] == [[old]] * 130
+    assert seen(0, base - 3600, failed=False) == [] and seen(0, old, failed=False, uptime=600) == []
+    assert seen(0, None, failed=False) == []

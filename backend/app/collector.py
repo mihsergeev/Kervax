@@ -4995,20 +4995,23 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         oom_eps = oom_mod.episodes(oom_mod.records(oom_b))
         # упавший сервис бэкапа - это упавший прогон, про него пункт бэкапа с причиной (как и в алерте)
         covered = backup_units(s, rep)
-        # быстрый проход Flux запускается каждые 5 минут, и каждый запуск обновляет since: с выдержкой
-        # строка мигала бы. Больше часа без состояния - строка по времени последнего чтения
-        flux_lost = flux_notice.lost_since(rep, ref)
-        if flux_lost is not None and flux_notice.UNIT not in muted:
-            add("units", 1, f"{flux_notice.UNIT}: состояние Flux не читается", "units", f"unit:{flux_notice.UNIT}",
-                datetime.fromtimestamp(flux_lost, timezone.utc).isoformat())
+        # проходы kubeexpiry-setup запускаются каждые 5 минут и каждый час, и каждый запуск обновляет
+        # since: с выдержкой строка мигала бы. Данные давно не читаются - строка по времени последнего чтения
+        unread = {flux_notice.UNIT: (flux_notice.lost_since(rep, ref), "состояние Flux не читается"),
+                  kube_expiry_mod.UNIT: (kube_expiry_mod.stale_since(rep, ref), "сроки из секретов кластера не читаются")}
+        for name, (read_at, why) in unread.items():
+            if read_at is not None and name not in muted:
+                add("units", 1, f"{name}: {why}", "units", f"unit:{name}",
+                    datetime.fromtimestamp(read_at, timezone.utc).isoformat())
         for u in ub.get("units") or []:
             if not isinstance(u, dict) or not u.get("unit") or u["unit"] in muted or benign_unit(str(u["unit"])) \
                     or u["unit"] in covered:
                 continue
-            if u["unit"] == flux_notice.UNIT:
-                if flux_lost is not None:
+            if u["unit"] in unread:
+                if unread[u["unit"]][0] is not None:
                     continue
-                u = {**u, "since": flux_notice.snapshot_at(rep) or u.get("since")}
+                if u["unit"] == flux_notice.UNIT:
+                    u = {**u, "since": flux_notice.snapshot_at(rep) or u.get("since")}
             elif ref - float(u.get("since") or 0) < _UNIT_MIN_AGE:
                 continue
             if oom_mod.unit_pending(u, oom_b, ref):
@@ -7497,7 +7500,8 @@ def _server_conditions(s: Server, now: datetime,
                 ctx["level"] = sum(1 for d in warn_days if days <= d) + (1 if days < 0 else 0)
                 out["kube_expiry"] = (ctx["level"], ctx)
         else:
-            sustain("kube_expiry", False, {})
+            # срок пропал, потому что секреты не читаются, - это не "все в порядке"
+            sustain("kube_expiry", False, {"_complete": not kube_expiry_mod.lost(rep)})
 
     # В чат попадает устойчивый отказ конкретного ресурса, а не короткий retry.
     # Unknown прерывает pending, но не доказывает восстановление объявленного.
