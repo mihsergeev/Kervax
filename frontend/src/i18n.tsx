@@ -282,6 +282,8 @@ const EN: Record<string, string> = {
   'только аварии': 'outages only',
   'только аварии: {text}': 'outages only: {text}',
   'Приходят все алерты, кроме заглушенных.': 'All alerts are sent except muted ones.',
+  'В режиме "Только аварии" критичный уровень не выключается: при нуле алерт придет с 95%.':
+    'In "Outages only" mode the critical level cannot be turned off: at zero the alert comes at 95%.',
   'Алерт придет, только если сервер не на связи, диск на критичном пороге, отказал диск или RAID, на сервере кончилась вся память. Остальное видно в панели серым.':
     'You are alerted only when the server is offline, a disk passes the critical threshold, a drive or RAID fails, or the whole server runs out of memory. Everything else is shown grey in the panel.',
   'Алерты только об авариях: не на связи, диск на критичном пороге, отказ диска или RAID, кончилась память сервера':

@@ -464,6 +464,9 @@ export function ServerEditModal({
               {thr('disk_crit_percent', '%')}
             </label>
           </div>
+          {form.alert_mode === 'critical' && !Number(form.disk_crit_percent) && (
+            <span className="muted small">{t('В режиме "Только аварии" критичный уровень не выключается: при нуле алерт придет с 95%.')}</span>
+          )}
         </div>
         {/* Панель начнет сама запускать удаление на ноде - решение админа (сервер проверяет) */}
         {!windows && <>
