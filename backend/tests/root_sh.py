@@ -31,7 +31,7 @@ case "$*" in
   *Mounts*) printf '%s\\n' "$MOUNTS" ;;
   *{{.Image}}*) echo "$RUNS" ;;
   *" --version "*) ;;
-  "run "*" -czf "*) [ -z "$TAR_FAIL" ] || exit 1; echo data | gzip ;;
+  "run "*" -czf "*) case $TAR_FAIL in 1) exit 1 ;; cut) echo cut; exit 0 ;; esac; echo data | gzip ;;
   "run "*" -tzf "*) [ -z "$TAR_FAIL" ] || exit 1; gzip -t ;;
   "run "*" -xzpf "*) [ -z "$UNTAR_FAIL" ] || exit 1; gzip -dc >> "$LOG" ;;
   "compose "*" up "*) exit ${UP:-0} ;;
