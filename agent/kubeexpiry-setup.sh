@@ -51,6 +51,10 @@
 # read for over an hour, or the helper itself failed, the quick unit fails and the panel lists it
 # among the problems. The time of the last good read goes to report.d/kube-flux.json: the panel
 # judges by it how long a resource has really been seen broken.
+# "The server doesn't have a resource type" passed for "there is no Flux here", and one missing type
+# is enough for that answer: a Flux without its optional image controllers was never watched at all,
+# and an API server that had just started wiped a real failure. The types are taken from the CRDs
+# now. The full pass keeps the dates found in secrets as well when the API server does not answer.
 set -euo pipefail
 
 KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise
@@ -101,20 +105,25 @@ if command -v flock >/dev/null 2>&1; then
   exec 9>/run/kervax-kube-expiry.lock
   chmod 0600 /run/kervax-kube-expiry.lock
   umask 022
-  flock -w 60 9 || exit 0
+  # 75 like any other pass that read nothing, see the end of the file
+  flock -w 60 9 || { echo "kervax-kube-expiry: the other pass has been running for over 60 s, this one is skipped" >&2; exit 75; }
+  # what a pass killed half way (SIGKILL) left behind: we hold the lock, so nobody is using it
+  rm -rf /run/kervax-kube-expiry.tmp.* "$OUT".tmp.* "$BLOCK".tmp.*
 fi
 
 have() { command -v "$1" >/dev/null 2>&1; }
-die() { echo "kervax-kube-expiry: $*" >&2; exit 1; }
+say() { echo "kervax-kube-expiry: $*" >&2; }
+die() { say "$*"; exit 1; }
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\000-\037'; }
 
 ITEMS=""
 # A list of objects for the "who uses this secret" check: the JSON, {"items":[]} when the cluster has
-# no such resource type (no Gateway API, no Traefik), nothing when the read failed - "unknown"
+# no such resource type (no Gateway API, no Traefik), nothing when the read failed - "unknown". An API
+# server that is still starting does not know its own types yet: unknown as well
 kget() {
   local out
   if out=$(timeout $TO $KC get "$1" -A -o json 2>"$ROWS.err"); then printf '%s' "$out"
-  elif grep -q "have a resource type" "$ROWS.err" 2>/dev/null; then printf '{"items":[]}'
+  elif [ "$API_OK" = 1 ] && grep -q "have a resource type" "$ROWS.err" 2>/dev/null; then printf '{"items":[]}'
   fi
 }
 
@@ -175,10 +184,18 @@ elif have k3s && [ -e /etc/rancher/k3s/k3s.yaml ]; then KC="k3s kubectl"
 elif have kubectl && [ -e /etc/kubernetes/admin.conf ]; then KC="kubectl --kubeconfig /etc/kubernetes/admin.conf"
 elif have microk8s; then KC="microk8s kubectl"
 fi
+# A control plane node must be able to read the cluster, a worker has the same binaries and no way in
+CP=0
+case "$KC" in
+  "k3s kubectl"|"kubectl --"*) CP=1 ;;
+  "microk8s kubectl") mk8s=/var/snap/microk8s/current/var; [ -e "$mk8s/lock/clustered.lock" ] || CP=1 ;;
+  *) have k0s && [ -e /var/lib/k0s/pki/admin.conf ] && CP=1 ;;
+esac
 
 # rows and the stderr of kubectl in a directory of our own: "$ROWS.err" next to a mktemp file in
-# /tmp was a name anyone could guess and plant a symlink at between the two
-RDIR=$(mktemp -d) || die "no temporary directory"
+# /tmp was a name anyone could guess and plant a symlink at between the two. In root's /run, under a
+# name of our own: what a killed pass leaves there is removed by the next one
+RDIR=$(mktemp -d /run/kervax-kube-expiry.tmp.XXXXXX) || die "no temporary directory"
 ROWS=$RDIR/rows
 trap 'rm -rf "$RDIR" "$TMP" "$BLOCK.tmp.$$"' EXIT
 
@@ -187,46 +204,75 @@ trap 'rm -rf "$RDIR" "$TMP" "$BLOCK.tmp.$$"' EXIT
 FLUX=$RDIR/flux.json
 FLUX_TS=""    # when the state in it was read, empty - never
 FLUX_ERR=""   # why it could not be read this time
+CERT_ERR=""   # the same for the certificates in secrets
+TOKEN_ERR=""  # and for the tokens Flux uses
+API_OK=1
 echo '[]' > "$FLUX" || die "cannot write to $RDIR"
 
-if [ -n "$KC" ] && have python3; then
-  # Sources carry the URL and the name of the secret with the credentials; the secrets hold the
-  # token itself; the resources hold the Ready state. Three cheap reads, one pass.
-  # The quick pass takes only the last of the three: reading every secret in the cluster and
-  # asking the forge about token expiry has no business running every five minutes.
-  SRC='{}'
-  SEC='{}'
-  ING=''
-  USE=''
-  asked=$(date +%s)
-  if ! timeout $TO $KC get gitrepositories,ocirepositories,helmrepositories,kustomizations,helmreleases,imagerepositories,imageupdateautomations \
-       -A -o json > "$RDIR/flux.raw" 2> "$RDIR/flux.err"; then
-    # a cluster without these resource types has answered: there is nothing of Flux to watch
-    if grep -q "have a resource type" "$RDIR/flux.err"; then echo '{"items":[]}' > "$RDIR/flux.raw"
-    else FLUX_ERR="kubectl: $(tail -n 1 "$RDIR/flux.err" | head -c 300)"
-    fi
-  fi
-  if [ "$FLUX_ONLY" = 0 ]; then
-    SRC=$(timeout $TO $KC get gitrepositories,ocirepositories,helmrepositories,imagerepositories \
-          -A -o json 2>/dev/null || echo '{}')
-    SEC=$(timeout $TO $KC get secrets -A -o json 2>/dev/null || echo '{}')
-    # Which TLS secrets something points at: an expired secret nobody uses is most likely just
-    # forgotten, and the panel does not alert on it. Ingress spec.tls[].secretName, Gateway API
-    # certificateRefs, Traefik IngressRoute tls.secretName, pod volumes and env (hubble and webhooks
-    # mount their certificates and have no Ingress at all). Empty when a read failed - "unknown",
-    # not "unused"
-    ING=$(timeout $TO $KC get ingresses -A -o json 2>/dev/null || true)
-    for r in gateways.gateway.networking.k8s.io ingressroutes.traefik.io ingressroutetcps.traefik.io \
-             ingressroutes.traefik.containo.us ingressroutetcps.traefik.containo.us pods; do
-      USE="$USE
----
-$(kget "$r")"
-    done
-  fi
+FLUX_TYPES="gitrepositories.source.toolkit.fluxcd.io ocirepositories.source.toolkit.fluxcd.io
+  helmrepositories.source.toolkit.fluxcd.io kustomizations.kustomize.toolkit.fluxcd.io
+  helmreleases.helm.toolkit.fluxcd.io imagerepositories.image.toolkit.fluxcd.io
+  imageupdateautomations.image.toolkit.fluxcd.io"
 
-  # ASCII on output and UTF-8 on input whatever the locale: a unit has none, and Python 3.6 then
-  # fails on any other character
-  if [ -z "$FLUX_ERR" ] && ! timeout $TO python3 - "$RDIR/flux.raw" > "$RDIR/flux.new" 2> "$RDIR/flux.err" <<'FLUX_EOF'
+why() { # exit status, file with the stderr -> the reason in one line
+  local m
+  if [ "$1" = 124 ]; then echo "no answer from kubectl in $TO seconds"; return; fi
+  m=$(tail -n 1 "$2" 2>/dev/null | head -c 300)
+  echo "kubectl: ${m:-exit status $1}"
+}
+
+# An API server that has just started may answer with nothing at all: "not found", or no such
+# resource type. Such an answer erases what was known only when the server calls itself ready
+# (/readyz appeared in 1.16, /healthz before it)
+NOT_READY="the API server is not ready, its empty answer is not taken"
+api_ready() {
+  timeout $TO $KC get --raw /readyz >/dev/null 2>"$RDIR/ready.err" && return 0
+  grep -q "could not find the requested resource" "$RDIR/ready.err" \
+    && timeout $TO $KC get --raw /healthz >/dev/null 2>&1
+}
+
+# All Flux objects -> flux.raw, or the reason in FLUX_ERR. kubectl refuses the whole list when the
+# cluster lacks one type of it, so only the types whose CRDs exist are asked for. "No such type"
+# after that is a failure like any other
+read_flux() {
+  local rc types t n=0
+  FLUX_ERR=""
+  asked=$(date +%s)
+  # shellcheck disable=SC2086
+  timeout $TO $KC get crd $FLUX_TYPES --ignore-not-found -o name > "$RDIR/crd" 2> "$RDIR/flux.err"; rc=$?
+  if [ $rc -eq 0 ]; then
+    types=$(sed -n 's#^customresourcedefinition[^/]*/##p' "$RDIR/crd" | paste -sd, -)
+    if [ -z "$types" ]; then echo '{"items":[]}' > "$RDIR/flux.raw"; return; fi
+    timeout $TO $KC get "$types" -A -o json > "$RDIR/flux.raw" 2> "$RDIR/flux.err"; rc=$?
+    [ $rc -eq 0 ] || FLUX_ERR=$(why $rc "$RDIR/flux.err")
+    return
+  fi
+  if ! grep -q "(Forbidden)" "$RDIR/flux.err"; then FLUX_ERR=$(why $rc "$RDIR/flux.err"); return; fi
+  # No right to read CRDs: type by type, a missing one is skipped if the server is ready
+  if ! api_ready; then FLUX_ERR=$NOT_READY; return; fi
+  rm -f "$RDIR"/part.*
+  for t in $FLUX_TYPES; do
+    n=$((n + 1))
+    timeout $TO $KC get "$t" -A -o json > "$RDIR/part.$n" 2> "$RDIR/flux.err"; rc=$?
+    [ $rc -ne 0 ] || continue
+    rm -f "$RDIR/part.$n"
+    if ! grep -q "have a resource type" "$RDIR/flux.err"; then FLUX_ERR=$(why $rc "$RDIR/flux.err"); return; fi
+  done
+  python3 - "$RDIR"/part.* > "$RDIR/flux.raw" 2> "$RDIR/flux.err" <<'PARTS_EOF' || FLUX_ERR="unreadable answer of kubectl"
+import io, json, os, sys
+out = []
+for p in sys.argv[1:]:
+    if os.path.exists(p):  # the pattern itself when there is no part
+        with io.open(p, encoding="utf-8", errors="replace") as f:
+            out += json.load(f)["items"]
+print(json.dumps({"items": out}))
+PARTS_EOF
+}
+
+# flux.raw -> flux.new, the list for the panel. ASCII on output and UTF-8 on input whatever the
+# locale: a unit has none, and Python 3.6 then fails on any other character
+parse_flux() {
+  timeout $TO python3 - "$RDIR/flux.raw" > "$RDIR/flux.new" 2> "$RDIR/flux.err" <<'FLUX_EOF' || FLUX_ERR="unreadable answer of kubectl: $(tail -n 1 "$RDIR/flux.err" | head -c 200)"
 import io, json, sys
 with io.open(sys.argv[1], encoding="utf-8", errors="replace") as f:
     items = json.load(f)["items"]
@@ -250,7 +296,62 @@ for i in items:
     })
 print(json.dumps(out))
 FLUX_EOF
-  then FLUX_ERR="unreadable answer of kubectl: $(tail -n 1 "$RDIR/flux.err" | head -c 200)"
+}
+
+# What the last pass left in $OUT, for the reads that fail now. A file that is missing or broken
+# holds nothing
+prev_flux() { # -> flux.prev and "<time> <number of objects>"
+  python3 - "$OUT" "$RDIR/flux.prev" <<'PREV_EOF'
+import io, json, sys
+try:
+    with io.open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+        doc = json.load(f)
+    flux, ts = doc["flux"], int(doc["flux_ts"])
+except Exception:
+    flux, ts = [], 0
+if not isinstance(flux, list) or ts <= 0:
+    flux, ts = [], 0
+with open(sys.argv[2], "w") as f:
+    json.dump(flux, f)
+print(ts, len(flux))
+PREV_EOF
+}
+prev_items() { # kinds -> their items, JSON objects separated by commas
+  python3 - "$OUT" "$@" <<'ITEMS_EOF'
+import io, json, sys
+try:
+    with io.open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+        items = json.load(f)["items"]
+except Exception:
+    items = []
+items = items if isinstance(items, list) else []
+print(",".join(json.dumps(i) for i in items if isinstance(i, dict) and i.get("kind") in sys.argv[2:]))
+ITEMS_EOF
+}
+
+read_secrets() { # -> SEC, or the reason in CERT_ERR
+  local rc
+  CERT_ERR=""
+  SEC=$(timeout $TO $KC get secrets -A -o json 2>"$RDIR/sec.err"); rc=$?
+  [ $rc -eq 0 ] || CERT_ERR=$(why $rc "$RDIR/sec.err")
+}
+
+if [ -n "$KC" ] && have python3; then
+  # Sources carry the URL and the name of the secret with the credentials; the secrets hold the
+  # token itself; the resources hold the Ready state. Three cheap reads, one pass.
+  # The quick pass takes only the last of the three: reading every secret in the cluster and
+  # asking the forge about token expiry has no business running every five minutes.
+  SEC=''
+  ING=''
+  USE=''
+  read_flux
+  [ -n "$FLUX_ERR" ] || parse_flux
+  if [ -z "$FLUX_ERR" ] && [ "$(head -c 2 "$RDIR/flux.new")" = "[]" ]; then
+    last=$(prev_flux) || die "the last result could not be read"
+    if [ "${last#* }" -gt 0 ]; then   # there were objects: ask a server that is ready
+      if api_ready; then read_flux; [ -n "$FLUX_ERR" ] || parse_flux
+      else FLUX_ERR=$NOT_READY; fi
+    fi
   fi
   if [ -z "$FLUX_ERR" ]; then
     mv -f "$RDIR/flux.new" "$FLUX" || die "cannot write to $RDIR"
@@ -258,7 +359,33 @@ FLUX_EOF
   fi
 
   if [ "$FLUX_ONLY" = 0 ]; then
-  printf '%s\n---\n%s\n' "$SRC" "$SEC" | timeout $TO python3 -c '
+  read_secrets
+  if [ -z "$CERT_ERR" ] && printf '%s' "$SEC" | grep -Eq '"items": *\[\]'; then
+    last=$(prev_items secret-cert flux-token) || die "the last result could not be read"
+    if [ -n "$last" ]; then
+      if api_ready; then read_secrets; else CERT_ERR=$NOT_READY; fi
+    fi
+  fi
+  if [ -z "$CERT_ERR" ]; then
+    # Which TLS secrets something points at: an expired secret nobody uses is most likely just
+    # forgotten, and the panel does not alert on it. Ingress spec.tls[].secretName, Gateway API
+    # certificateRefs, Traefik IngressRoute tls.secretName, pod volumes and env (hubble and webhooks
+    # mount their certificates and have no Ingress at all). Empty when a read failed - "unknown",
+    # not "unused"
+    ING=$(timeout $TO $KC get ingresses -A -o json 2>/dev/null || true)
+    api_ready || API_OK=0
+    for r in gateways.gateway.networking.k8s.io ingressroutes.traefik.io ingressroutetcps.traefik.io \
+             ingressroutes.traefik.containo.us ingressroutetcps.traefik.containo.us pods; do
+      USE="$USE
+---
+$(kget "$r")"
+    done
+  fi
+
+  # The sources and their secrets are among the objects already read
+  if [ -n "$FLUX_ERR$CERT_ERR" ]; then TOKEN_ERR=${FLUX_ERR:-$CERT_ERR}
+  else
+  { cat "$RDIR/flux.raw"; printf '\n---\n%s\n' "$SEC"; } | timeout $TO python3 -c '
 import base64, json, subprocess, sys
 from urllib.parse import urlsplit
 
@@ -381,15 +508,16 @@ if pins_new != pins:
         os.replace(PIN + ".tmp", PIN)
     except Exception:
         pass
-' >> "$ROWS" 2>/dev/null || true
+' >> "$ROWS" 2>/dev/null || TOKEN_ERR="the check failed or took over $TO seconds"
+  fi
 
   # TLS certificates in secrets (cert-manager, ingress, Flux mTLS): the date is inside the
   # certificate, no network call needed. The fingerprint tells a renewed certificate from the old
   # one: the panel's "do not watch" mark holds only for the certificate it was set on.
-  printf '%s\n---\n%s%s\n' "$SEC" "$ING" "$USE" | timeout $TO python3 -c '
+  [ -n "$CERT_ERR" ] || printf '%s\n---\n%s%s\n' "$SEC" "$ING" "$USE" | timeout $TO python3 -c '
 import base64, json, subprocess, sys
 raw = sys.stdin.read().split("\n---\n")
-data = json.loads(raw[0] or "{}") or {}
+data = json.loads(raw[0])
 
 
 def items(text):
@@ -429,7 +557,7 @@ for kind, i in [] if used is None else [(k, i) for k, x in zip(KINDS, lists) for
             names += [((e.get("valueFrom") or {}).get("secretKeyRef") or {}).get("name") for e in c.get("env") or []]
     used.update(ns + "/" + n for n in names if n)
 rows = []
-for s in data.get("items", []):
+for s in data["items"]:
     if s.get("type") != "kubernetes.io/tls":
         continue
     m = s.get("metadata") or {}
@@ -455,10 +583,11 @@ for s in data.get("items", []):
         ing = "" if used is None else "1" if where in used else "0"
         rows.append(("secret-cert", where, ts, "tls.crt", fp, ing))
 print("\n".join("\t".join(map(str, r)) for r in rows))
-' >> "$ROWS" 2>/dev/null || true
+' >> "$ROWS" 2>/dev/null || CERT_ERR="the check failed or took over $TO seconds"
   fi   # /FLUX_ONLY = 0: secrets and the forge
 elif [ -z "$KC" ] && have k0s; then
   FLUX_ERR="k0s is not running"
+  [ "$FLUX_ONLY" = 1 ] || { CERT_ERR=$FLUX_ERR; TOKEN_ERR=$FLUX_ERR; }
 fi
 
 if [ -s "$ROWS" ]; then
@@ -468,46 +597,54 @@ if [ -s "$ROWS" ]; then
 fi
 rm -f "$ROWS" "$ROWS.err"
 
-# The read failed: the last state known stays, with the time it was read. Changing nothing beats
-# erasing a real report of a broken delivery because of one failed read. Where no Flux object was
-# ever seen (a worker node whose kubectl has no way into the cluster) there is nothing to keep and
-# nothing to report.
-if [ -n "$FLUX_ERR" ]; then
-  if have python3; then
-    FLUX_TS=$(python3 - "$OUT" "$FLUX" <<'KEEP_EOF'
-import io, json, sys
-try:
-    with io.open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-        doc = json.load(f)
-    flux, ts = doc["flux"], int(doc["flux_ts"])
-except Exception:
-    flux, ts = [], 0
-if flux and isinstance(flux, list) and ts > 0:
-    with open(sys.argv[2], "w") as f:
-        json.dump(flux, f)
-    print(ts)
-KEEP_EOF
-    ) || die "the last Flux state could not be read"
+# The read failed: what was known stays, Flux state with the time it was read. Changing nothing beats
+# erasing a real report of a broken delivery or an expiring certificate because of one failed read.
+FLUX_N=0   # objects in the state that is kept
+KEPT=''
+if have python3; then
+  if [ -n "$FLUX_ERR" ]; then
+    last=$(prev_flux) || die "the last result could not be read"
+    FLUX_N=${last#* }
+    # an empty state of a worker means nothing: helpers before 0.7 wrote it after every failed read
+    if [ "$FLUX_N" -gt 0 ] || { [ "$CP" = 1 ] && [ "${last% *}" -gt 0 ]; }; then
+      FLUX_TS=${last% *}
+      mv -f "$RDIR/flux.prev" "$FLUX" || die "cannot write to $RDIR"
+    fi
   fi
-  [ -n "$FLUX_TS" ] || FLUX_ERR=""
+  set --
+  [ -z "$CERT_ERR" ] || set -- secret-cert
+  [ -z "$TOKEN_ERR" ] || set -- "$@" flux-token
+  if [ $# -gt 0 ]; then
+    KEPT=$(prev_items "$@") || die "the last result could not be read"
+    [ -z "$KEPT" ] || ITEMS="$ITEMS${ITEMS:+,}$KEPT"
+  fi
 fi
 
 # 75 (EX_TEMPFAIL) is a success for the units: a restart of the API server is not a broken helper.
 # Not for the panel's "check again": it must not take the kept state for a fresh one. A long failure
 # is told by the quick unit alone, the hourly one would stay failed long after the API is back. Right
-# after a boot the state is old because the node was off
-flux_lost() {
-  local age up
-  age=$(( $(date +%s) - FLUX_TS ))
-  echo "kervax-kube-expiry: Flux state not read, the one from ${age}s ago is kept: $FLUX_ERR" >&2
+# after a boot the state is old because the node was off. A worker that never read anything has
+# nothing to say, on a control plane node the reason goes to the journal
+finish() {
+  local age=0 up
+  [ -n "$FLUX_ERR$CERT_ERR$TOKEN_ERR" ] || exit 0
+  if [ "$CP" = 0 ] && [ -z "$FLUX_TS$KEPT" ]; then exit 0; fi
+  if [ -n "$FLUX_ERR" ] && [ -z "$FLUX_TS" ]; then say "Flux state not read, it never was: $FLUX_ERR"
+  elif [ -n "$FLUX_ERR" ]; then
+    age=$(( $(date +%s) - FLUX_TS ))
+    say "Flux state not read, the one from ${age}s ago is kept: $FLUX_ERR"
+  fi
+  [ -z "$CERT_ERR" ] || say "certificates in secrets not read, the last known are kept: $CERT_ERR"
+  [ -z "$TOKEN_ERR" ] || say "tokens of Flux sources not read, the last known are kept: $TOKEN_ERR"
   up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-  if [ "$FLUX_ONLY" = 1 ] && [ "$age" -gt "$LOST_MAX" ] && [ "${up:-0}" -gt "$LOST_MAX" ]; then exit 1; fi
+  if [ "$FLUX_ONLY" = 1 ] && [ "$FLUX_N" -gt 0 ] && [ "$age" -gt "$LOST_MAX" ] \
+     && [ "${up:-0}" -gt "$LOST_MAX" ]; then exit 1; fi
   exit 75
 }
 
 if [ "$FLUX_ONLY" = 1 ]; then
   have python3 || exit 0   # Flux is never read on such a node, by either pass
-  [ -z "$FLUX_ERR" ] || flux_lost
+  [ -z "$FLUX_ERR" ] || finish
   # Keep the dates from the last full pass, replace only the Ready state
   python3 - "$OUT" "$TMP" "$FLUX" "${FLUX_TS:-0}" <<'MERGE_EOF' || die "Flux state could not be merged into $OUT"
 import io, json, sys, time
@@ -536,8 +673,7 @@ if [ -n "$FLUX_TS" ]; then
   printf '{"v":1,"ts":%s}\n' "$FLUX_TS" > "$BLOCK.tmp.$$" && chmod 0644 "$BLOCK.tmp.$$" \
     && mv -f "$BLOCK.tmp.$$" "$BLOCK" || die "cannot write $BLOCK"
 fi
-[ -z "$FLUX_ERR" ] || flux_lost
-exit 0
+finish
 HELPER_EOF
 chmod 0755 "$HELPER.new" && mv -f "$HELPER.new" "$HELPER"
 chmod 0755 "$HELPER"; chown root:root "$HELPER"

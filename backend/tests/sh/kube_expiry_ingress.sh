@@ -75,7 +75,7 @@ export PATH="$T/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 sed -n '/^cat > "\$HELPER.new" <<.HELPER_EOF.$/,/^HELPER_EOF$/p' "$ROOT/agent/kubeexpiry-setup.sh" | sed '1d;$d' \
   | sed -e "s#/var/lib/kervax#$T/var#g" -e "s#/var/lock/#$T/#g" \
-        -e "s#/run/kervax-kube-expiry.lock#$T/kube-expiry.lock#g" \
+        -e "s#/run/kervax-kube-expiry#$T/kube-expiry#g" \
         -e "s#/etc/kubernetes/admin.conf#$T/admin.conf#g" > "$T/helper"
 chmod 0755 "$T/helper"
 fail=0
@@ -98,7 +98,7 @@ for w in edge/gw-ssl default/route-ssl kube-system/mounted-certs default/env-ssl
   X=$(item "$w")
   check "$w is used (Gateway, IngressRoute, pod volume, pod env): $X" '[[ "$X" == *"\"ingress\": true"* ]]'
 done
-check "no leftovers" '[ -z "$(ls /tmp/kv-kube-rows.* 2>/dev/null)" ]'
+check "no leftovers" '[ -z "$(ls -d $T/kube-expiry.tmp.* 2>/dev/null)" ]'
 
 touch "$T/pods-fail"
 "$T/helper"
