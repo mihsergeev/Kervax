@@ -3,11 +3,12 @@
 ноду ansible группой kervax_docker_sock и пишет, как поправить."""
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from sqlalchemy import select
 
 from app.alerts import full_text
-from app.docker_exposure import exposed, image_kind, outdated, text
+from app.docker_exposure import exposed, image_kind, outdated, text, tg_short
 
 SOCK = ["/var/run/docker.sock"]
 
@@ -43,6 +44,18 @@ def test_exposed_only_edge_proxies_with_the_socket():
     assert [g["name"] for g in got] == ["caddy-proxy-caddy-1", "traefik"]
     assert "caddy-proxy-caddy-1 (caddy), traefik (traefik) держат docker-сокет" in text(got)
     assert exposed({}) == [] and text([]) == ""
+
+
+def test_name_does_not_reorder_the_text():
+    evil = "caddy\u202e\x1b[2J\nx"
+    got = exposed(_rep({"name": evil, "image": "traefik:v3", "state": "running", "binds": SOCK}))
+    assert text(got).startswith("caddy\ufffd\ufffd[2J\ufffdx (traefik) держит")
+    assert "caddy\ufffd\ufffd[2J\ufffdx" in tg_short(got)[1][0]
+    src = Path(__file__).resolve().parents[2] / "frontend" / "src"
+    if src.is_dir():
+        page = (src / "DockerPage.tsx").read_text(encoding="utf-8")
+        assert '<span className="mono">{x.name}</span> <span className="muted small">({x.image})' not in page
+        assert "names: b.names.map(shown).join" in page and "\\p{Cf}" in (src / "shell.ts").read_text(encoding="utf-8")
 
 
 async def test_alert_fires_once_and_recovers(tmp_path, monkeypatch):
@@ -87,6 +100,10 @@ async def test_alert_fires_once_and_recovers(tmp_path, monkeypatch):
     assert len(hits) == 1 and "caddy-proxy-caddy-1 (caddy) держит docker-сокет" in full_text(hits[0]), sent
     # в чате: что случилось и какой контейнер, без объяснения про root на хосте
     assert hits[0] == "⚠️🐳 node\n<b>Внешний прокси держит docker-сокет</b>\ncaddy-proxy-caddy-1", hits[0]
+    # тома в отчете непонятны - это не "сокета больше нет": алерт не закрываем
+    for odd in ({**bad, "binds": SOCK[0]}, {**bad, "binds": [SOCK]}, {**bad, "binds": [None]}, 5):
+        await tick(odd)
+    assert len(sent) == 1, sent
     # перевели caddy на прокси сокета - отбой одной строкой
     await tick(good)
     assert len(sent) == 2 and sent[1] == "✅ node: прокси больше не держит docker-сокет", sent

@@ -54,3 +54,9 @@ export function safeHref(v: string | null | undefined, local = false): string | 
   if (local) return /^\/(?!\/)[^\s\\]*$/.test(s) ? s : null
   return /^https?:\/\/[^\s"'<>\\]+$/i.test(s) ? s : null
 }
+
+// Имя или образ с ноды для показа: управляющие и bidi-символы переставили бы текст карточки, на их
+// месте видно, что они были. Как clean в backend/app/disk_fix.py
+export function shown(v: string): string {
+  return v.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu, '\uFFFD')
+}

@@ -29,7 +29,7 @@ from app import tg_fmt
 from app.compose_cmd import (
     COMPOSE_NAME, CONTAINER, IMAGE_REF, Cmd, containers, guard, image_is, label_files, sed_find, sed_repl,
 )
-from app.disk_fix import bad_chars, bad_line, safe_path
+from app.disk_fix import bad_chars, bad_line, clean, safe_path
 
 _SOCK = frozenset({"/var/run/docker.sock", "/run/docker.sock", "/var/run", "/run"})
 
@@ -189,6 +189,15 @@ def exposed(rep: dict) -> list[dict]:
         if kind:
             out.append({"name": str(c.get("name") or ""), "image": str(c.get("image") or ""), "kind": kind})
     return out
+
+
+def known(rep: dict) -> bool:
+    """Можно ли по отчету сказать, что сокета у внешних прокси нет: список контейнеров разобрался, и у каждого
+    такого прокси - его тома. Иначе "нет" - это непонятное поле, а не закрытая проблема."""
+    dk = (rep or {}).get("docker")
+    cs = dk.get("containers") if isinstance(dk, dict) else None
+    return isinstance(cs, list) and all(isinstance(c, dict) for c in cs) and not any(
+        c.get("state") == "running" and "binds" in c["odd"] and image_kind(str(c.get("image") or "")) for c in containers(rep))
 
 
 # Сборка образа внешнего прокси старше этого - пора обновлять: он смотрит в интернет, а за год в
@@ -519,7 +528,7 @@ def text(items: list[dict]) -> str:
     """Строка алерта: "caddy-proxy-caddy-1 (caddy) держит docker-сокет: взлом прокси - root на хосте"."""
     if not items:
         return ""
-    names = ", ".join(f"{i['name']} ({i['kind']})" for i in items[:3])
+    names = ", ".join(f"{clean(i['name'])} ({i['kind']})" for i in items[:3])
     more = f" и еще {len(items) - 3}" if len(items) > 3 else ""
     verb = "держит" if len(items) == 1 else "держат"
     return f"{names}{more} {verb} docker-сокет: взлом прокси, который смотрит в интернет, - root на хосте"
@@ -530,4 +539,4 @@ def tg_short(items: list[dict]) -> tuple[str, list[str]] | None:
     if not items:
         return None
     what = "Внешний прокси держит docker-сокет" if len(items) == 1 else "Внешние прокси держат docker-сокет"
-    return what, [tg_fmt.names(i["name"] for i in items)]
+    return what, [tg_fmt.names(clean(i["name"]) for i in items)]

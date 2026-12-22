@@ -7728,9 +7728,11 @@ def _server_conditions(s: Server, now: datetime,
     # sig - какие контейнеры: новый такой же прокси на ноде - повод для нового сообщения.
     if online and (rep.get("docker") or {}).get("access"):
         ex = docker_exposure.exposed(rep)
-        out["docker_sock"] = (1 if ex else 0, {"detail": docker_exposure.text(ex),
-                                               "items": [{**e, "key": e["name"]} for e in ex],
-                                               "sig": sorted(e["name"] for e in ex)})
+        # тома прокси в отчете непонятны - состояние неизвестно, открытый алерт не закрываем
+        if ex or docker_exposure.known(rep):
+            out["docker_sock"] = (1 if ex else 0, {"detail": docker_exposure.text(ex),
+                                                   "items": [{**e, "key": e["name"]} for e in ex],
+                                                   "sig": sorted(e["name"] for e in ex)})
     # Подтверждение на приеме отчета видит и исчезновения между тиками сборщика.
     if online and docker_risk.observed(rep):
         confirmed, pending = docker_risk.split(s)

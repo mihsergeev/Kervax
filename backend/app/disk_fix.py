@@ -64,6 +64,11 @@ def bad_line(s: str) -> bool:
     return any(unicodedata.category(ch) in _BAD_CATS for ch in s)
 
 
+def clean(s: object) -> str:
+    """Строка ноды для показа: на месте невидимых и управляющих символов - \ufffd."""
+    return "".join("\ufffd" if unicodedata.category(ch) in _BAD_CATS else ch for ch in str(s))
+
+
 def safe_path(p: object) -> str | None:
     """Путь, годный для подстановки в '...': абсолютный, нормализованный, без кавычки и
     управляющих символов. None - не годен."""

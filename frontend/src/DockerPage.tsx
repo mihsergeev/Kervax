@@ -31,7 +31,7 @@ import { CountryFlag } from './CountryFlag'
 import { FixSteps, useFixDone } from './FixSteps'
 import { dockRiskText, memLimChip, proxyBuilt, quietMode, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
 import { fmtRel } from './ServersPage'
-import { CONTAINER_RE, shq } from './shell'
+import { CONTAINER_RE, shown, shq } from './shell'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
@@ -203,13 +203,13 @@ function SockWarning({ items, server }: { items: Exposed[]; server: Server }) {
       </div>
       <div className="net-prob">
         {t('{list}: docker-сокет целиком, а это root на хосте. Нужен прокси сокета только на чтение, сам сокет из volumes убрать.',
-          { list: items.map((i) => `${i.name} (${i.kind})`).join(', ') })}
+          { list: items.map((i) => `${shown(i.name)} (${i.kind})`).join(', ') })}
       </div>
       {ready.map((i) => {
         const fx = i.fix!
         return (
           <div key={i.name} className="sock-fix">
-            <div className="small">{t('Готовый compose для {name} собран из {file}, что меняется:', { name: i.name, file: fx.file ?? '' })}</div>
+            <div className="small">{t('Готовый compose для {name} собран из {file}, что меняется:', { name: shown(i.name), file: fx.file ?? '' })}</div>
             <SockDiff diff={fx.diff ?? ''} />
             <FixSteps steps={[
               { id: 'apply', cmd: fx.apply },
@@ -226,7 +226,7 @@ function SockWarning({ items, server }: { items: Exposed[]; server: Server }) {
           <div className="small">
             {i.fix
               ? t('Для {name} готового файла нет: {why}{detail}.', {
-                  name: i.name, why: t(SOCK_WHY[i.fix.why ?? ''] ?? 'не вышло'),
+                  name: shown(i.name), why: t(SOCK_WHY[i.fix.why ?? ''] ?? 'не вышло'),
                   detail: i.fix.why_detail ? ` (${i.fix.why_detail})` : '',
                 })
               : i.helper === 'missing'
@@ -485,7 +485,7 @@ function DindNote({ server: s, canAct, onChanged }: { server: Server; canAct: bo
           <div key={x.name} className="loc-res hs-warn-row">
             <span className="lk-dot lk-dot-info" />
             <div className="hs-warn-main">
-              <span className="mono">{x.name}</span> <span className="muted small">({x.image})</span>
+              <span className="mono">{shown(x.name)}</span> <span className="muted small">({shown(x.image)})</span>
               <div className="small">
                 {x.dind?.ci
                   ? t('внутри работает docker (CI собирает образы) - privileged тут нужен')
@@ -544,7 +544,7 @@ function RiskWarning({ server: s, canAct, onChanged }: { server: Server; canAct:
               <div key={x.name} className="loc-res hs-warn-row">
                 <span className="lk-dot lk-dot-bad" />
                 <div className="hs-warn-main">
-                  <span className="mono">{x.name}</span> <span className="muted small">({x.image})</span>
+                  <span className="mono">{shown(x.name)}</span> <span className="muted small">({shown(x.image)})</span>
                   <div className="small">{dockRiskText(x, t)}</div>
                 </div>
                 {canAct && (
@@ -558,7 +558,7 @@ function RiskWarning({ server: s, canAct, onChanged }: { server: Server; canAct:
           </div>
           {blocks.map((b) => (
             <div key={b.key} className="sock-fix">
-              <div className="small">{t('Как исправить: {names}', { names: b.names.join(', ') })}</div>
+              <div className="small">{t('Как исправить: {names}', { names: b.names.map(shown).join(', ') })}</div>
               <FixSteps steps={b.steps} text={(st) => riskFixText(st, b.args, t)} />
               {(b.args.flags?.split(',').includes('priv') || b.steps.some((st) => st.id === 'sock_add')) && (
                 <details className="fix-more">
@@ -574,17 +574,17 @@ function RiskWarning({ server: s, canAct, onChanged }: { server: Server; canAct:
       {pending.length > 0 && (
         <div className="net-foot">
           {t('Ожидаем подтверждения по отчетам агента: {list}', {
-            list: pending.map((x) => `${x.name} (${dockRiskText(x, t)})`).join(', '),
+            list: pending.map((x) => `${shown(x.name)} (${dockRiskText(x, t)})`).join(', '),
           })}
         </div>
       )}
       {muted.length > 0 && (
         <div className="net-foot hs-muted-list">
           <div>
-            {t('По назначению: {list}', { list: muted.map((x) => `${x.name} (${dockRiskText(x, t)})`).join(', ') })}
+            {t('По назначению: {list}', { list: muted.map((x) => `${shown(x.name)} (${dockRiskText(x, t)})`).join(', ') })}
             {canAct && muted.map((x) => (
               <button key={x.name} className="ghost small" disabled={busy === x.name} onClick={() => toggle(x.name, false)}>
-                {t('вернуть {name}', { name: x.name })}
+                {t('вернуть {name}', { name: shown(x.name) })}
               </button>
             ))}
           </div>
@@ -652,7 +652,7 @@ function NoBootWarning({ server: s, canAct, onChanged }: { server: Server; canAc
             {t('Не нужны после перезагрузки: {list}', { list: muted.map((x) => x.name).join(', ') })}
             {canAct && muted.map((x) => (
               <button key={x.name} className="ghost small" disabled={busy === x.name} onClick={() => toggle(x.name, false)}>
-                {t('вернуть {name}', { name: x.name })}
+                {t('вернуть {name}', { name: shown(x.name) })}
               </button>
             ))}
           </div>
@@ -1127,7 +1127,7 @@ function DockerHostModal({
       add('host', {
         level: 1,
         count: risk.length,
-        text: t('ключи от хоста у {list}', { list: shortList(risk.map((x) => `${x.name} (${dockRiskText(x, t)})`), t, 3) }),
+        text: t('ключи от хоста у {list}', { list: shortList(risk.map((x) => `${shown(x.name)} (${dockRiskText(x, t)})`), t, 3) }),
       })
     if (oldLive.length)
       add('proxy', {
