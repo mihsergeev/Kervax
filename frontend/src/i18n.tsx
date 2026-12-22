@@ -1197,8 +1197,11 @@ const EN: Record<string, string> = {
   'только чтение': 'read-only',
   'Ядро закрыло запись после ошибки файловой системы или диска: базы и сервисы на этом разделе писать не могут. Причина - в журнале ядра (dmesg).':
     'The kernel stopped writes after a file system or disk error: databases and services on this partition cannot write. The reason is in the kernel log (dmesg).',
-  'Корень остался только для чтения после загрузки, хотя в /etc/fstab он с записью: сервисы писать на него не могут.':
-    'The root partition stayed read-only after boot although /etc/fstab mounts it read-write: services cannot write to it.',
+  'Корень только для чтения, хотя в /etc/fstab он с записью: сервисы писать на него не могут.':
+    'The root partition is read-only although /etc/fstab mounts it read-write: services cannot write to it.',
+  'запись: неизвестно': 'writes: unknown',
+  'Агент не смог узнать, пишется ли раздел, поэтому алерта не будет. Так бывает, когда /proc закрыт (hidepid), само устройство только для чтения, та же файловая система смонтирована где-то еще только для чтения или у ext4 в суперблоке есть ошибки, а ядро о записи молчит. Проверить: sudo dmesg -T и запись файла на раздел.':
+    'The agent could not tell whether the partition is writable, so there will be no alert. This happens when /proc is restricted (hidepid), the device itself is read-only, the same file system is also mounted read-only elsewhere, or ext4 has errors in its superblock and the kernel does not say whether writes work. To check: sudo dmesg -T and writing a file to the partition.',
   'Раздел смонтирован только для чтения, алерта об этом нет.': 'The partition is mounted read-only, there is no alert about it.',
   'smartmontools не установлен, SMART не читается: его ставит helper diskhealth-setup.':
     'smartmontools is not installed, so SMART is not read: the diskhealth-setup helper installs it.',

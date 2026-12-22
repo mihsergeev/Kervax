@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,16 +18,20 @@ import (
 // Намеренное ro от аварийного отличают два флага mountinfo: у точки монтирования (поле 6) и у
 // суперблока (последнее поле). mount -o ro и remount,ro ставят оба, а ядро при сбое - только флаг
 // суперблока: точка остается rw. Прошлое состояние поэтому помнить не нужно, перезапуск агента
-// ничего не теряет. Флаг точки берем из /proc/1/mountinfo: в пространстве самого агента
-// ProtectSystem=strict делает ro все точки. Исключение: устройство само только для чтения (снимок LVM,
-// вторичный DRBD, образ), и mount из util-linux 2.41 ставит ro одному суперблоку (devRO). Две ФС в mountinfo о сбое молчат: XFS (xfsDead) и ext4 на
-// части ядер (ext4Shut).
+// ничего не теряет. Флаг точки берем только из /proc/1/mountinfo: в пространстве самого агента
+// ProtectSystem=strict делает ro все точки, а без strict (старый systemd) до копии точки не доходит
+// remount,ro, сделанный руками. Одному суперблоку ro ставит и mount из util-linux 2.41, если само
+// устройство только для чтения (снимок LVM, вторичный DRBD, образ): devRO. Две ФС о сбое в mountinfo
+// молчат: XFS (xfsDead) и ext4 на части ядер (ext4Shut).
+//
+// Ложная авария хуже пропуска: сомнение - это roUnknown, не err и не "пишется".
 const (
-	roNone   = ""     // пишется
-	roError  = "err"  // запись закрыло ядро
-	roBoot   = "boot" // корень так и не стал rw, хотя в /etc/fstab он не ro
-	roAsked  = "set"  // смонтирован только для чтения
-	fstabMax = 1 << 20
+	roNone    = ""     // пишется
+	roError   = "err"  // запись закрыло ядро
+	roBoot    = "boot" // корень ro, хотя в /etc/fstab он не ro
+	roAsked   = "set"  // смонтирован только для чтения
+	roUnknown = "unk"  // не узнать
+	fstabMax  = 1 << 20
 )
 
 // ФС, которые при сбое закрывает само ядро. У zfs readonly=on меняет один суперблок, старый драйвер
@@ -37,7 +42,9 @@ var roByKernelFS = map[string]bool{
 }
 
 type mountEnt struct {
+	id, parent          string
 	dev, mount, fs, src string // dev - "8:1"
+	whole               bool   // смонтирован корень ФС или подтома, а не bind каталога внутри
 	ro                  bool   // флаг точки монтирования
 	super               map[string]bool
 	devRO               bool // устройство само только для чтения
@@ -56,8 +63,11 @@ func parseMounts(r io.Reader) []mountEnt {
 		if !ok || len(h) < 6 || len(t) < 3 {
 			continue
 		}
-		e := mountEnt{dev: h[2], mount: unescapeMount(h[4]), fs: t[0], src: unescapeMount(t[1]), super: optSet(t[len(t)-1])}
+		opts := t[len(t)-1]
+		e := mountEnt{id: h[0], parent: h[1], dev: h[2], mount: unescapeMount(h[4]), fs: t[0], src: unescapeMount(t[1]), super: optSet(opts)}
 		e.ro = optSet(h[5])["ro"]
+		_, subvol, _ := strings.Cut(opts, ",subvol=") // btrfs: последняя опция, в пути бывает запятая
+		e.whole = h[3] == "/" || h[3] == subvol
 		out = append(out, e)
 	}
 	return out
@@ -111,48 +121,99 @@ func fstabRootRW(fstab string) bool {
 	return rw
 }
 
-// roState - что с записью на раздел; nil - неизвестно (для панели это не алерт и не отбой).
-// host - точки монтирования процесса 1, dead - ФС остановлена, хотя в mountinfo этого нет.
-func roState(e mountEnt, host []mountEnt, dead bool, fstab string) *string {
-	is := func(s string) *string { return &s }
+// diskMounts - по одной точке на ФС: верхняя из стоящих друг на друге (иначе состояние было бы от одной
+// ФС, а размер от другой) и, если есть выбор, корень ФС, а не bind каталога внутри. stat - номер
+// устройства по пути; dead - вторым списком, какие ФС остановлены (xfsDead).
+func diskMounts(all []mountEnt, stat func(string) (uint64, error)) (out []mountEnt, dead []bool) {
+	covered, listed := map[[2]string]bool{}, map[uint64]bool{}
+	for _, e := range all {
+		covered[[2]string{e.parent, e.mount}] = true
+		listed[devNum(e.dev)] = true
+	}
+	// дедуп по УСТРОЙСТВУ ФС, а не по пути: bind-mount (напр. systemd ReadWritePaths
+	// /opt/kervax/bin) - та же ФС, что и /, и не должен показываться отдельным диском.
+	at := map[uint64]int{}
+	for _, e := range all {
+		if !realFS[e.fs] || covered[[2]string{e.id, e.mount}] {
+			continue
+		}
+		own := devNum(e.dev)
+		dev, err := stat(e.mount)
+		stopped := xfsDead(e.fs, err)
+		if stopped {
+			dev = own
+		} else if err != nil {
+			continue
+		}
+		// по пути видна другая ФС: точку закрыли монтированием выше по дереву. У подтома btrfs номер
+		// всегда свой, не из mountinfo
+		if dev != own && (e.fs != "btrfs" || listed[dev]) {
+			continue
+		}
+		i, seen := at[dev]
+		switch {
+		case !seen:
+			at[dev] = len(out)
+			out, dead = append(out, e), append(dead, stopped)
+		case e.whole && !out[i].whole:
+			out[i], dead[i] = e, stopped
+		}
+	}
+	return out, dead
+}
+
+// roState - что с записью на раздел. host - точки монтирования процесса 1, dead - ФС остановлена, хотя
+// в mountinfo этого нет.
+func roState(e mountEnt, host []mountEnt, dead bool, fstab string) string {
 	// ext4 с ядра 6.15 флаг суперблока при ошибке не ставит, а пишет в опции emergency_ro
-	if dead || e.super["emergency_ro"] || e.super["shutdown"] {
-		return is(roError)
+	shut := e.super["emergency_ro"] || e.super["shutdown"]
+	if dead || shut && !e.super["ro"] {
+		return roError
 	}
 	if !e.super["ro"] {
 		if !e.super["rw"] {
-			return nil
+			return roUnknown
 		}
-		return is(roNone)
+		return roNone
 	}
-	pointRO, known := e.ro, !e.ro // rw песочница не добавляет: такому флагу верим и у себя
+	pointRO, known := false, false
+	otherRO := false // ту же ФС целиком (или другой ее подтом) держат ro: remount,ro там закрыл и эту
 	for _, h := range host {
-		if h.mount == e.mount && h.dev == e.dev {
+		if h.dev != e.dev {
+			continue
+		}
+		if h.mount == e.mount {
 			pointRO, known = h.ro, true // точка поверх точки: видна последняя
+		} else if h.ro && h.whole {
+			otherRO = true
 		}
 	}
 	switch {
-	case !known, !pointRO && e.devRO:
-		return nil // /proc/1 закрыт (hidepid) или устройство ro: сбой это или так смонтировали, не узнать
+	case !known:
+		return roUnknown // /proc/1 закрыт (hidepid): сбой это или так смонтировали, не узнать
 	case !pointRO && roByKernelFS[e.fs]:
-		return is(roError)
+		if !shut && (e.devRO || otherRO) {
+			return roUnknown
+		}
+		return roError
 	case e.mount == "/" && fstabRootRW(fstab):
-		return is(roBoot)
+		return roBoot
 	}
-	return is(roAsked)
+	return roAsked
 }
 
 // writeState - roState с тем, чего в mountinfo не видно: устройство ro и отказ ext4.
-func writeState(root string, e mountEnt, host []mountEnt, dead bool, fstab string, now time.Time) *string {
+func writeState(root string, e mountEnt, host []mountEnt, dead bool, fstab string) string {
 	e.devRO = e.super["ro"] && deviceRO(root, e)
 	st := roState(e, host, dead, fstab)
-	// ошибки копит и раздел, который смонтировали ro намеренно: судим по ним, только пока суперблок rw
-	if st != nil && *st == roNone && strings.HasPrefix(e.fs, "ext") && e.super["rw"] {
-		if shut := ext4Shut(root, e.dev, now); shut == nil {
-			return nil
-		} else if *shut {
-			return roState(e, host, true, fstab)
-		}
+	// ошибки копит и раздел, который смонтировали ro намеренно: пробуем, только пока суперблок rw
+	if st != roNone || !strings.HasPrefix(e.fs, "ext") {
+		return st
+	}
+	// ядро запоминает права корня: на мертвом диске их уже не прочитать, и ext4Shut каталог не откроет
+	_ = syscall.Access(e.mount, 4)
+	if dev := ext4Doubt(root, e.dev); dev != "" {
+		return ext4Shut(root, dev, e.mount, fsyncDir, readKmsg)
 	}
 	return st
 }
@@ -194,71 +255,92 @@ func xfsDead(fs string, err error) bool {
 	return fs == "xfs" && err == syscall.EIO
 }
 
-// ext4Shut - ext4 закрыла запись, а mountinfo показывает rw. С ядра 6.12 (и в стабильных 5.15.168+,
-// 6.1.113+, 6.6.57+) флаг ro при ошибке не ставится, а emergency_ro появился только в 6.15. Остается
-// sysfs: ошибка после монтирования и errors=remount-ro, при errors=continue - отказ журнала. Счетчик
-// ошибок хранится на диске и переживает перемонтирование, поэтому время последней ошибки сверяем с
-// запуском потока jbd2: он живет, пока ФС смонтирована. nil - не узнать.
-func ext4Shut(root, dev string, now time.Time) *bool {
-	is := func(b bool) *bool { return &b }
+// ext4Doubt - имя устройства, если ext4 могла закрыть запись, а mountinfo показывает rw: ошибки у ФС
+// были, а ядро из тех, что о закрытии молчат. С 6.12 (и в стабильных 5.15.168+, 6.1.113+, 6.6.57+) флаг
+// ro при ошибке не ставится, а emergency_ro появился только в 6.15: там mountinfo говорит сам. Счетчик
+// ошибок хранится на диске и переживает монтирование: это повод проверить, а не ответ.
+func ext4Doubt(root, dev string) string {
 	link, err := os.Readlink(filepath.Join(root, "/sys/dev/block", dev))
 	if err != nil {
-		return is(false)
+		return ""
 	}
 	name := filepath.Base(link)
-	read := func(path ...string) string {
-		b, _ := os.ReadFile(filepath.Join(append([]string{root}, path...)...))
-		return strings.TrimSpace(string(b))
+	if n := sysWord(root, "/sys/fs/ext4", name, "errors_count"); n == "" || n == "0" ||
+		verCmp(sysWord(root, "/proc/sys/kernel/osrelease"), "6.15") >= 0 {
+		return ""
 	}
-	fn := read("/sys/fs/ext4", name, "last_error_func")
-	if n := read("/sys/fs/ext4", name, "errors_count"); n == "" || n == "0" || fn == "" {
-		return is(false) // ошибок нет или ядро старое: там флаг ro ставится
-	}
-	last, err := strconv.ParseInt(read("/sys/fs/ext4", name, "last_error_time"), 10, 64)
-	start := jbd2Start(root, name)
-	up, err2 := strconv.ParseFloat(strings.SplitN(read("/proc/uptime")+" ", " ", 2)[0], 64)
-	if err != nil || err2 != nil || start == 0 {
-		return nil
-	}
-	key := name + ":" + strconv.FormatUint(start, 10)
-	if _, ok := ext4Seen.Load(key); ok {
-		return is(true)
-	}
-	mounted := float64(now.Unix()) - up + float64(start)/clkTck
-	if float64(last) <= mounted+2 { // секунды и округление
-		return is(false)
-	}
-	for _, o := range strings.Fields(read("/proc/fs/ext4", name, "options")) {
-		if o == "errors=remount-ro" {
-			fn = "ext4_journal_check_start"
-		}
-	}
-	if fn != "ext4_journal_check_start" {
-		return nil // errors=continue: ошибка была, но пишет ли ФС дальше, отсюда не видно
-	}
-	ext4Seen.Store(key, true)
-	return is(true)
+	return name
 }
 
-// при errors=continue отказ журнала в sysfs затирает следующая ошибка, а запись вернет только новое
-// монтирование
-var ext4Seen sync.Map
+func sysWord(path ...string) string {
+	b, _ := os.ReadFile(filepath.Join(path...))
+	return strings.TrimSpace(string(b))
+}
 
-// jbd2Start - когда запущен поток журнала раздела, в тиках от загрузки. Имя потока обрезано до 15 знаков.
-func jbd2Start(root, name string) uint64 {
-	comms, _ := filepath.Glob(filepath.Join(root, "/proc/[0-9]*/comm"))
-	for _, p := range comms {
-		b, _ := os.ReadFile(p)
-		c := strings.TrimSpace(string(b))
-		if want := "jbd2/" + name + "-"; !strings.HasPrefix(c, want) && !(len(c) == 15 && strings.HasPrefix(want, c)) {
-			continue
-		}
-		b, _ = os.ReadFile(filepath.Join(filepath.Dir(p), "stat"))
-		_, rest, _ := strings.Cut(string(b), ") ")
-		if f := strings.Fields(rest); len(f) > 19 {
-			n, _ := strconv.ParseUint(f[19], 10, 64)
-			return n
-		}
+// ext4Shut - закрыта ли запись, со слов самого ядра. fsync корня раздела (открыт на чтение) у закрытой ext4
+// на 6.6+ сразу дает EIO или EROFS, у живой проходит и ничего на диск не пишет. На 5.15 и 6.1 он проходит и
+// у закрытой (ее держит только оборванный журнал ФС). Там, и когда каталог не открыть, ответ - в журнале ядра.
+func ext4Shut(root, dev, mount string, sync func(string) error, kmsg func(func(string)) bool) string {
+	err := sync(mount)
+	var pe *os.PathError
+	refused := errors.As(err, &pe) && pe.Op == "sync" && (pe.Err == syscall.EIO || pe.Err == syscall.EROFS)
+	flagged := verCmp(sysWord(root, "/proc/sys/kernel/osrelease"), "6.6") >= 0
+	if err == nil && flagged || !flagged && sysWord(root, "/sys/fs/ext4", dev, "journal_task") == "<none>" {
+		return roNone // до 6.6 без журнала ФС закрыть запись нечем: ошибка есть, а ext4 пишет дальше
 	}
-	return 0
+	st := roUnknown // строки о разделе журнал ядра мог уже вытеснить
+	if !kmsg(func(msg string) { st = ext4Said(st, dev, msg) }) {
+		st = roUnknown
+	}
+	switch {
+	case refused && st == roUnknown:
+		return roError
+	case st == roNone && err != nil && !errors.Is(err, syscall.EACCES):
+		return roUnknown // отказал или молчит диск, а ФС ядро не закрывало
+	}
+	return st
+}
+
+// ext4Said - что строка журнала ядра меняет в состоянии раздела. Время строк не сверяем: их порядок
+// от часов не зависит. "mounting fs with errors" ядро пишет при каждом монтировании ФС с ошибками.
+func ext4Said(st, dev, msg string) string {
+	if rest, ok := strings.CutPrefix(msg, "EXT4-fs ("+dev+"): "); ok {
+		switch {
+		case strings.HasPrefix(rest, "mounted filesystem"), strings.HasPrefix(rest, "warning: mounting fs with errors"):
+			return roNone
+		case strings.HasPrefix(rest, "Remounting filesystem read-only"), strings.HasPrefix(rest, "shut down requested"):
+			return roError
+		}
+	} else if strings.HasPrefix(msg, "EXT4-fs error (device "+dev+")") && strings.Contains(msg, "Detected aborted journal") {
+		return roError
+	}
+	return st
+}
+
+const fsyncWait = 3 * time.Second
+
+var fsyncBusy sync.Map // точки, где fsync еще не вернулся
+
+// fsyncDir - fsync каталога, но не дольше fsyncWait: на зависшем диске он не вернется вовсе, а отчет
+// ждать не должен.
+func fsyncDir(dir string) error {
+	if _, busy := fsyncBusy.LoadOrStore(dir, true); busy {
+		return os.ErrDeadlineExceeded
+	}
+	done := make(chan error, 1)
+	go func() {
+		f, err := os.Open(dir)
+		if err == nil {
+			err = f.Sync()
+			f.Close()
+		}
+		fsyncBusy.Delete(dir)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(fsyncWait):
+		return os.ErrDeadlineExceeded
+	}
 }

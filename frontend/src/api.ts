@@ -1698,8 +1698,8 @@ export type ServerDisk = {
   avail?: number // доступно не-root процессам (агент 2.15+): без резерва ext4
   inodes?: number // всего inode (агент 2.15+; у btrfs нет)
   inodes_used?: number
-  // запись (агент 2.82+, backend app/fs_readonly.py): '' - идет, err - закрыло ядро, boot - корень остался
-  // ro после загрузки, set - смонтирован ro намеренно; нет поля или другое значение - неизвестно
+  // запись (агент 2.82+, backend app/fs_readonly.py): '' - идет, err - закрыло ядро, boot - корень ro
+  // вопреки /etc/fstab, set - смонтирован ro намеренно, unk - не узнать; у старого агента поля нет
   ro?: string
   dev?: string
   fs?: string

@@ -126,10 +126,10 @@ type disk struct {
 	Avail      uint64 `json:"avail"`                 // доступно не-root процессам: без резерва ext4
 	Inodes     uint64 `json:"inodes,omitempty"`      // всего inode; 0 - у ФС их нет (btrfs)
 	InodesUsed uint64 `json:"inodes_used,omitempty"` // занято inode
-	// 2.82: только чтение (rofs.go): "" - пишется, err, boot, set; нет поля - неизвестно
-	RO  *string `json:"ro,omitempty"`
-	Dev string  `json:"dev,omitempty"` // чем смонтирован и какая ФС - только у ro
-	FS  string  `json:"fs,omitempty"`
+	// 2.82: только чтение (rofs.go): "" - пишется, err, boot, set, unk - не узнать
+	RO  string `json:"ro"`
+	Dev string `json:"dev,omitempty"` // чем смонтирован и какая ФС - только когда не пишется
+	FS  string `json:"fs,omitempty"`
 }
 
 type report struct {
@@ -3463,42 +3463,58 @@ func readOOMVictim() string {
 }
 
 func readOOMVictimPath(path string) string {
+	return lastOOMVictim(func(each func(string)) bool { return readKmsgPath(path, each) })
+}
+
+func lastOOMVictim(kmsg func(func(string)) bool) string {
+	victim := ""
+	kmsg(func(msg string) {
+		if v := parseOOMVictim(msg); v != "" {
+			victim = v // берём ПОСЛЕДНИЙ (самый свежий)
+		}
+	})
+	return victim
+}
+
+// readKmsg - сообщения кольцевого буфера ядра по порядку, без метаданных. false - прочитан не весь.
+func readKmsg(each func(string)) bool {
+	return readKmsgPath("/dev/kmsg", each)
+}
+
+func readKmsgPath(path string, each func(string)) bool {
 	// os.File.Read скрывает EAGAIN ожиданием в runtime netpoll даже с O_NONBLOCK.
 	// Прямой syscall сохраняет неблокирующее чтение и не ждет новых сообщений.
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return ""
+		return false
 	}
 	defer syscall.Close(fd)
-	return readOOMVictimRecords(func(buf []byte) (int, error) { return syscall.Read(fd, buf) })
+	return readKmsgRecords(func(buf []byte) (int, error) { return syscall.Read(fd, buf) }, each)
 }
 
-const oomVictimMaxReads = 65536
+const kmsgMaxReads = 65536
 
-func readOOMVictimRecords(read func([]byte) (int, error)) string {
+func readKmsgRecords(read func([]byte) (int, error), each func(string)) bool {
 	buf := make([]byte, 8192)
-	victim := ""
 	// Поток printk может пополняться быстрее чтения; ограничиваем и ошибки,
-	// и успешные записи. При лимите возвращаем последнюю уже найденную жертву.
+	// и успешные записи.
 	deadline := time.Now().Add(250 * time.Millisecond)
-	for reads := 0; reads < oomVictimMaxReads && time.Now().Before(deadline); reads++ {
+	for reads := 0; reads < kmsgMaxReads && time.Now().Before(deadline); reads++ {
 		n, err := read(buf)
 		if err == syscall.EINTR || err == syscall.EPIPE {
 			// EPIPE: кольцо перезаписано, ядро уже передвинуло курсор к доступной записи.
 			continue
 		}
 		if err != nil || n == 0 { // EAGAIN (буфер вычитан), EOF или недоступный журнал
-			break
+			return err == nil || err == syscall.EAGAIN
 		}
 		line := string(buf[:n])
 		if i := strings.IndexByte(line, ';'); i >= 0 { // текст после метаданных
 			line = line[i+1:]
 		}
-		if v := parseOOMVictim(line); v != "" {
-			victim = v // берём ПОСЛЕДНИЙ (самый свежий)
-		}
+		each(line)
 	}
-	return victim
+	return false
 }
 
 func parseOOMVictim(s string) string {
@@ -5001,23 +5017,13 @@ var realFS = map[string]bool{
 
 func disks() []disk {
 	host, fstab := readMounts("/proc/1/mountinfo"), readFstab()
-	// дедуп по УСТРОЙСТВУ ФС, а не по пути: bind-mount (напр. systemd ReadWritePaths
-	// /opt/kervax/bin) — та же ФС, что и /, и не должен показываться отдельным диском.
-	seenDev := map[uint64]bool{}
-	var out []disk
-	for _, e := range readMounts("/proc/self/mountinfo") {
-		if !realFS[e.fs] {
-			continue
-		}
+	mounts, dead := diskMounts(readMounts("/proc/self/mountinfo"), func(path string) (uint64, error) {
 		var meta syscall.Stat_t
-		err := syscall.Stat(e.mount, &meta)
-		dead := xfsDead(e.fs, err)
-		if dead {
-			meta.Dev = devNum(e.dev)
-		}
-		if (err != nil && !dead) || seenDev[meta.Dev] {
-			continue // недоступно или эта ФС уже учтена (bind-mount / повторный маунт)
-		}
+		err := syscall.Stat(path, &meta)
+		return meta.Dev, err
+	})
+	var out []disk
+	for i, e := range mounts {
 		var st syscall.Statfs_t
 		if syscall.Statfs(e.mount, &st) != nil || st.Blocks == 0 {
 			continue
@@ -5026,8 +5032,7 @@ func disks() []disk {
 		if d.Total < minDiskBytes {
 			continue // мелкая системщина (/boot и т.п.) — пропускаем
 		}
-		seenDev[meta.Dev] = true
-		if d.RO = writeState("/", e, host, dead, fstab, time.Now()); d.RO != nil && *d.RO != roNone {
+		if d.RO = writeState("/", e, host, dead[i], fstab); d.RO != roNone {
 			d.Dev, d.FS = e.src, e.fs
 		}
 		out = append(out, d)

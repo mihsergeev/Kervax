@@ -10,13 +10,24 @@ errors=remount-ro, btrfs, аварийная остановка XFS. Серве�
 Что говорит агент (agent/rofs.go), ro у раздела:
 - ""     - пишется;
 - "err"  - запись закрыло ядро;
-- "boot" - корень так и не стал rw после загрузки, хотя в /etc/fstab он не ro;
+- "boot" - корень только для чтения, хотя в /etc/fstab он с записью (остался таким после загрузки или
+  его перемонтировали);
 - "set"  - смонтирован только для чтения намеренно, алерта нет;
-- поля нет или значение незнакомое - неизвестно: ни алерта, ни отбоя.
+- "unk", незнакомое значение или нет поля - неизвестно: ни алерта, ни отбоя. "unk" видно меткой в
+  карточке.
 
 Отбой - когда раздел снова пишется. Объявленный раздел, который стал "set" (перемонтировали
 руками, чтобы снять копию) или неизвестен, держится. Пропавший из отчета (отмонтировали для
-fsck) держится GONE_HOLD, потом алерт закрывается без "снова пишется": этого никто не видел."""
+fsck) держится GONE_HOLD, потом алерт закрывается без "снова пишется": этого никто не видел.
+"Починили" закрывает и "set", и снятый раздел сразу: человек знает, что сделал.
+
+Чего алерт не видит:
+- разделы меньше 2 ГиБ и все под /home и /root (агент их не показывает);
+- отказ, о котором ядро еще не знает: диск умер, а на раздел никто не писал;
+- "unk": /proc закрыт (hidepid), само устройство только для чтения, та же ФС смонтирована еще где-то
+  только для чтения, у ext4 были ошибки, а строки о ней журнал ядра уже вытеснил (на ядрах 5.15 и 6.1,
+  на новых - только если агенту не открыть корень раздела);
+- ext4 с признаком read-only (tune2fs) и btrfs seed похожи на сбой: алерт будет, хотя так задумано."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -83,7 +94,7 @@ def _text(row: dict) -> str:
     if row["ro"] == "err":
         return f"{name} только для чтения: ядро закрыло запись после ошибки файловой системы или диска"
     if row["ro"] == "boot":
-        return f"{name} остался только для чтения после загрузки, хотя в /etc/fstab он с записью"
+        return f"{name} только для чтения, хотя в /etc/fstab он с записью"
     if row["ro"] == "set":
         return f"{name} смонтирован только для чтения, до этого запись на него закрыло ядро"
     if row.get("gone"):
@@ -94,7 +105,8 @@ def _text(row: dict) -> str:
 def look(rep: dict, state: dict, muted: set[str], now: datetime) -> dict | None:
     """Что сейчас с записью на разделы: {rows, hold, gone, back}. None - неизвестно. rows - беды (и
     объявленные, о возврате которых не известно), hold - с какого момента объявленного раздела нет в
-    отчете, gone - объявленные, которых нет дольше GONE_HOLD, back - объявленные, которые снова пишутся."""
+    отчете, gone - объявленные, которых нет дольше GONE_HOLD, back - объявленные, которые снова пишутся,
+    healed - о ком прежнее сообщение больше не в счет: новый сбой такого раздела - новость."""
     cur = states(rep)
     if cur is None:
         return None
@@ -112,7 +124,8 @@ def look(rep: dict, state: dict, muted: set[str], now: datetime) -> dict | None:
         rows.append({"mount": m, "ro": None, "gone": True})
     return {"rows": [{**r, "key": r["mount"], "text": _text(r)} for r in sorted(rows, key=lambda r: r["mount"])],
             "hold": hold, "gone": gone,
-            "back": sorted(m for m in told if m in cur and cur[m]["ro"] == "")}
+            "back": sorted(m for m in told if m in cur and cur[m]["ro"] == ""),
+            "healed": gone + [m for m in cur if cur[m]["ro"] == ""]}
 
 
 def condition(rep: dict, state: dict, muted: set[str], now: datetime) -> tuple[int, dict] | None:
@@ -127,10 +140,16 @@ def condition(rep: dict, state: dict, muted: set[str], now: datetime) -> tuple[i
            "detail": "\n".join([*(r["text"] for r in rows), "сервер отвечает, но базы и сервисы на разделе "
                                 "писать не могут", todo]) if rows else "",
            "parts": [(r["key"], r["text"]) for r in rows], "sep": "\n", "hold": seen["hold"],
-           "back": seen["back"]}
+           "back": seen["back"], "healed": seen["healed"]}
     if not rows and seen["gone"] and not seen["back"]:
         ctx["_unknown"] = GONE_WHY
     return (LEVEL if rows else 0), ctx
+
+
+def broken(ctx: dict) -> bool:
+    """Отметку "починили" не принять: запись закрыта и сейчас. Раздел, который отмонтировали или
+    смонтировали только для чтения, держит только ожидание отбоя."""
+    return any(r.get("ro") in BAD for r in ctx.get("items") or [])
 
 
 def recovery_text(back: list[str]) -> str:
@@ -171,6 +190,6 @@ def tg_short(rows: list[dict]) -> tuple[str, list[str]] | None:
     if len(rows) > 1:
         what = "Разделы только для чтения"
         return what, [tg_fmt.names([r["mount"] for r in rows]), "Базы и сервисы на них писать не могут"]
-    facts = ["Так остался после загрузки" if rows[0]["ro"] == "boot" else "Ядро закрыло запись после ошибки ФС или диска",
+    facts = ["В /etc/fstab он с записью" if rows[0]["ro"] == "boot" else "Ядро закрыло запись после ошибки ФС или диска",
              "Базы и сервисы на нем писать не могут"]
     return what, facts

@@ -48,6 +48,10 @@ func TestReadOOMVictimNonblockingFIFO(t *testing.T) {
 	}
 }
 
+func readOOMVictimRecords(read func([]byte) (int, error)) string {
+	return lastOOMVictim(func(each func(string)) bool { return readKmsgRecords(read, each) })
+}
+
 func TestReadOOMVictimRecords(t *testing.T) {
 	type record struct {
 		text string
@@ -91,7 +95,7 @@ func TestReadOOMVictimBounded(t *testing.T) {
 			}
 			return copy(buf, "unrelated"), err
 		})
-		if got != "worker (pid 5)" || calls < 2 || calls > oomVictimMaxReads {
+		if got != "worker (pid 5)" || calls < 2 || calls > kmsgMaxReads {
 			t.Fatalf("err %v: got %q after %d reads", err, got, calls)
 		}
 	}

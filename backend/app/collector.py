@@ -8522,6 +8522,9 @@ async def _evaluate_servers_serial(
         if ctx.get("_new_mount"):
             # раздел мог быть в этом же эпизоде: освободили и заполнили снова, лента сочла бы повтором
             out.notice["occurrence"] = f"mount:{ctx['mount']}:{now.isoformat()}"
+        if key == fs_readonly.KIND and ctx.get("_news"):
+            # то же у раздела, который починили и который сломался снова, пока открыт алерт по другому
+            out.notice["occurrence"] = f"rofs:{now.isoformat()}"
         if key == "pressure":
             out.notice["members"] = sorted({f"{cause}|level:{own_level}" for own_level, cause, _detail
                                              in ctx.get("items") or []})
@@ -8798,7 +8801,8 @@ async def _evaluate_servers_serial(
                 continue
             if ent.get("done") or not talking or not report_fresh:
                 continue
-            if fk in fixed_mod.STATE and (fk not in conds or not conds[fk][1].get("_complete", True)):
+            if fk in fixed_mod.STATE and (fk not in conds or not conds[fk][1].get("_complete", True)
+                                          or fk == fs_readonly.KIND and fs_readonly.unsure(s) and not fs_readonly.broken(conds[fk][1])):
                 continue  # a state acknowledgment still needs an observed state
             if fk in conds:
                 f_lvl, f_ctx = conds[fk]
@@ -9293,6 +9297,10 @@ async def _evaluate_servers_serial(
                     told |= {workers_mod.program_key(x) for x in told}
                 if key == "log_errors":
                     told |= {log_errors.norm_key(x) for x in told}
+                if key == fs_readonly.KIND and told & set(ctx.get("healed") or []):
+                    # раздел снова пишется, пока открыт алерт по другому: его новый сбой - новость
+                    told -= set(ctx["healed"])
+                    apply(s.id, tk, sorted(told))
                 fresh = new_sig - told
                 if key in _MEMBER_HOLD:
                     # Новый под (нода) при открытом алерте - новость, только когда держится выдержку

@@ -142,15 +142,16 @@ const PHRASES: Rule[] = [
   [/часть данных отчета агента не разобралась \(([^)]*)\) и не показана/g,
     'part of the agent report data could not be parsed ($1) and is not shown'],
   [/часть отчета агента не принята/g, 'part of the agent report was not accepted'],
-  // раздел только для чтения (app/fs_readonly.py): "раздел <точка> (<устройство>, <ФС>) ...", точка бывает с пробелом
-  [/раздел (.+?) остался только для чтения после загрузки, хотя в \/etc\/fstab он с записью/g,
-    'partition $1 stayed read-only after boot although /etc/fstab mounts it read-write'],
-  [/раздел (.+?) только для чтения: ядро закрыло запись после ошибки файловой системы или диска/g,
+  // раздел только для чтения (app/fs_readonly.py): "раздел <точка> (<устройство>, <ФС>) ...", точка бывает
+  // с пробелом, а разделов в строке бывает несколько через "; "
+  [/раздел ((?:(?!; раздел ).)+?) только для чтения, хотя в \/etc\/fstab он с записью/g,
+    'partition $1 is read-only although /etc/fstab mounts it read-write'],
+  [/раздел ((?:(?!; раздел ).)+?) только для чтения: ядро закрыло запись после ошибки файловой системы или диска/g,
     'partition $1 is read-only: the kernel stopped writes after a file system or disk error'],
-  [/раздел (.+?) смонтирован только для чтения, до этого запись на него закрыло ядро/g,
+  [/раздел ((?:(?!; раздел ).)+?) смонтирован только для чтения, до этого запись на него закрыло ядро/g,
     'partition $1 is mounted read-only, before that the kernel stopped writes to it'],
-  [/раздел (.+?) был только для чтения, сейчас не смонтирован/g, 'partition $1 was read-only, now it is not mounted'],
-  [/раздел (.+?) был только для чтения, свежих данных о нем нет/g, 'partition $1 was read-only, there is no fresh data about it'],
+  [/раздел ((?:(?!; раздел ).)+?) был только для чтения, сейчас не смонтирован/g, 'partition $1 was read-only, now it is not mounted'],
+  [/раздел ((?:(?!; раздел ).)+?) был только для чтения, свежих данных о нем нет/g, 'partition $1 was read-only, there is no fresh data about it'],
   [/сервер отвечает, но базы и сервисы на разделе писать не могут/g,
     'the server responds, but databases and services on the partition cannot write'],
   [/что делать: причина - в журнале ядра \(sudo dmesg -T\), снять копию данных, пока раздел читается, проверить диск \(SMART\), затем (.+?) на отмонтированном разделе и перезагрузка/g,

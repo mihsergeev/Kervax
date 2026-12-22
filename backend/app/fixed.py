@@ -123,6 +123,8 @@ def broken(kind: str, lvl: int, ctx: dict) -> bool:
 
     if "raw" in ctx:
         return int(ctx.get("raw") or 0) > 0
+    if kind == fs_readonly.KIND:
+        return fs_readonly.broken(ctx)
     if lvl <= 0 or collector._held_only(ctx):
         return False
     return not (kind == "web_5xx" and ctx.get("since"))

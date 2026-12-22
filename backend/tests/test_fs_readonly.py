@@ -27,7 +27,7 @@ TOLD = {"fs_readonly": 3, "fs_readonly_sig": ["/data"], "fs_readonly_told": ["/d
 
 # --- что считается бедой ---
 
-@pytest.mark.parametrize("ro, level", [("", 0), ("set", 0), ("err", 3), ("boot", 3), ("новое", 0), (None, 0), (1, 0),
+@pytest.mark.parametrize("ro, level", [("", 0), ("set", 0), ("err", 3), ("boot", 3), ("unk", 0), ("новое", 0), (None, 0), (1, 0),
                                        ([], 0), ({"a": 1}, 0), (True, 0)])
 def test_new_alert_only_for_known_bad_states(ro, level):
     lvl, ctx = _look([_disk("/", ro=""), _disk(ro=ro)])
@@ -41,7 +41,7 @@ def test_old_agent_or_unread_partitions_say_nothing(disks):
     assert _look(disks, TOLD) is None
 
 
-@pytest.mark.parametrize("ro", ["set", "новое", None, 1, []])
+@pytest.mark.parametrize("ro", ["set", "unk", "новое", None, 1, []])
 def test_announced_holds_until_a_real_return(ro):
     lvl, ctx = _look([_disk("/", ro=""), _disk(ro=ro)], TOLD)
     assert (lvl, ctx["sig"], ctx["hold"]) == (3, ["/data"], {})
@@ -73,7 +73,10 @@ def test_text_names_partition_and_steps_without_node_values_in_commands():
     assert ctx["detail"].startswith("раздел /data (/dev/sdb1, ext4) только для чтения: ядро закрыло запись")
     assert "dmesg" in ctx["detail"] and "fsck -f" in ctx["detail"]
     assert "xfs_repair" in _look([_disk(**{**ERR, "fs": "xfs"})])[1]["detail"]
-    assert "остался только для чтения после загрузки" in _look([_disk("/", ro="boot")])[1]["detail"]
+    # корень мог и загрузиться с записью, а ro стать потом: про загрузку не утверждаем
+    root = _look([_disk("/", ro="boot")])[1]
+    assert root["detail"].startswith("раздел / только для чтения, хотя в /etc/fstab он с записью\n")
+    assert "загрузк" not in root["detail"].replace("перезагрузка", "") + str(srv_short.short("fs_readonly", root, None))
 
 
 def test_short_text_and_mute_buttons():
@@ -135,10 +138,27 @@ async def test_second_partition_is_news(ro: Node, mode):
     assert len(got) == 1 and "Раздел / только для чтения" in got[0], got
 
 
+async def test_partition_repaired_and_broken_again_is_news_while_another_is_open(ro: Node):
+    ro.ro = {"/": ERR, "/data": ERR, "/srv": {"ro": ""}}
+    assert len(await ro.run(3)) == 1
+    ro.ro["/"] = {"ro": ""}
+    assert await ro.run(9) == []  # о части состава, как у юнитов и контейнеров, отбоя нет
+    assert (await ro.state())["fs_readonly_told"] == ["/data"]
+    ro.ro["/"] = ERR
+    got = await ro.run(6)
+    assert len(got) == 1 and "Раздел / только для чтения" in got[0], got
+    # снятый и забытый раздел - то же самое
+    ro.ro.pop("/data")
+    assert await ro.run(7 * 60) == []
+    ro.ro["/data"] = ERR
+    got = await ro.run(6)
+    assert len(got) == 1 and "Раздел /data только для чтения" in got[0], got
+
+
 async def test_unknown_is_neither_alert_nor_recovery(ro: Node):
     ro.ro["/data"] = ERR
     assert len(await ro.run(3)) == 1
-    for state in ({}, {"ro": "новое"}, {"ro": 5}, {"ro": "set"}):
+    for state in ({}, {"ro": "unk"}, {"ro": "новое"}, {"ro": 5}, {"ro": "set"}):
         ro.ro["/data"] = state
         assert await ro.run(9) == [] and (await ro.state())["fs_readonly"] == 3, state
     keep, ro.ro = ro.ro, None  # откатили агента
@@ -231,6 +251,59 @@ def test_fixed_mark_needs_fresh_data():
     assert fixed.left(_srv([_disk("/", ro="")], TOLD), "fs_readonly", NOW) == ""  # диск сняли, человек это знает
 
 
+@pytest.mark.parametrize("after", [None, {"ro": "set"}])
+async def test_fixed_closes_an_unmounted_or_intentionally_readonly_partition(ro: Node, after):
+    """API принял отметку - сборщик закрывает в том же тике и от того же состояния не открывает."""
+    async def press() -> str:
+        async with ro.factory() as s:
+            srv = await s.get(Server, 1)
+            still = await fixed.mark(s, srv, "fs_readonly", "ivan", "", ro.at)
+            await s.commit()
+            return still
+
+    ro.ro["/data"] = ERR
+    assert len(await ro.run(3)) == 1
+    assert "только для чтения" in await press()  # запись еще закрыта - отметки нет
+    if after:
+        ro.ro["/data"] = after
+    else:
+        ro.ro.pop("/data")
+    assert await ro.run(6) == []
+    assert await press() == ""
+    got = await ro.tick()
+    assert len(got) == 1 and "починили (ivan)" in got[0], got
+    st = await ro.state()
+    assert not any(st.get(f"fs_readonly{x}") for x in ("", "_sig", "_told", "_hold")), st
+    assert await ro.run(60) == []
+    ro.ro["/data"] = ERR
+    got = await ro.run(3)
+    assert len(got) == 1 and "Раздел /data только для чтения" in got[0], got
+
+
+async def test_fixed_mark_waits_for_a_known_state(ro: Node):
+    """Отметку приняли, а в следующем отчете о разделе ничего не известно: ждем, а не выбрасываем её."""
+    ro.ro["/data"] = ERR
+    await ro.run(3)
+    ro.ro["/data"] = {"ro": "unk"}
+    mark = {"fs_readonly": fixed.new_entry("", "ivan", ro.at)}
+    assert await ro.run(3, alert_fixed=mark) == [] and (await ro.state())["fs_readonly"] == 3
+    ro.ro["/data"] = {"ro": "set"}
+    got = await ro.run(3)
+    assert len(got) == 1 and "починили" in got[0], got
+
+
+async def test_fixed_mark_does_not_hide_another_broken_partition(ro: Node):
+    ro.ro["/data"] = ERR
+    await ro.run(3)
+    ro.ro = {"/": ERR, "/data": {"ro": "unk"}}
+    got = await ro.run(3, alert_fixed={"fs_readonly": fixed.new_entry("", "ivan", ro.at)})
+    assert len(got) == 1 and "Раздел / только для чтения" in got[0], got
+    async with ro.factory() as s:
+        srv = await s.get(Server, 1)
+        assert "fs_readonly" not in (srv.alert_fixed or {})
+        assert [p for p in collector.server_problems(srv, ro.at) if p["kind"] == "fs_readonly"]
+
+
 def test_mode_lists():
     assert alert_mode.loud("fs_readonly", 3) and not alert_mode.loud("fs_readonly", 0)
     assert "fs_readonly" in dev_mode.INFRA and not dev_mode.quiet("fs_readonly")
@@ -245,6 +318,13 @@ def test_texts_are_translated(tmp_path):
     for d in (_disk("/my data", **ERR), _disk("/", ro="boot"), _disk(ro="set", dev="/dev/sdb1", fs="xfs"), _disk(ro="?"), _disk("/x", ro="")):
         _lvl, ctx = _look([d], TOLD)
         texts += [ctx["detail"], *(r["text"] for r in ctx["items"])]
+    # перепроверка и "Еще не починено" отдают разделы одной строкой
+    pairs = [_disk("/my data", **ERR), _disk("/", ro="boot", dev="/dev/sda1", fs="ext4"), _disk("/s;x", ro="set"), _disk("/z", ro="unk")]
+    texts += [fixed.NOT_FIXED.format(left="; ".join(fs_readonly._text({**a, "mount": f"{a['mount']}"}) for a in two))
+              for i, x in enumerate(pairs) for y in pairs[i:] for two in ((x, y), (y, x))]
     texts += [fs_readonly.recovery_text(["/data"]), fs_readonly.recovery_text(["/a", "/b"]), fs_readonly.GONE_WHY]
     got = _translate(list(dict.fromkeys(texts)), tmp_path)
     assert not _left(got), _left(got)
+    both = got[fixed.NOT_FIXED.format(left="; ".join(fs_readonly._text(d) for d in (pairs[0], pairs[1])))]
+    assert both.count("partition ") == 2 and "/my data (/dev/sdb1, ext4) is read-only: the kernel" in both \
+        and "; partition / (/dev/sda1, ext4) is read-only although" in both, both
