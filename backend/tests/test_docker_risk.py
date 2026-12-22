@@ -48,6 +48,12 @@ def _confirmed(server):
     return server
 
 
+def test_name_does_not_reorder_the_text():
+    """Заголовок карточки: имя с bidi и управляющими не переворачивает фразу"""
+    got = docker_risk.text([{"name": "shop\u202e\x1b-x", "text": "privileged"}])
+    assert got.startswith("у контейнеров ключи от хоста: shop\ufffd\ufffd-x (privileged) - взлом")
+
+
 def test_tools_get_only_what_they_need():
     rep = _rep(
         _c("cadvisor", "gcr.io/cadvisor/cadvisor:v0.52.1", priv=True, binds=["/", "/var/run", "/sys"], ro=["/", "/sys"]),

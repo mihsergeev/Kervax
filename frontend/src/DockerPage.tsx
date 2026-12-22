@@ -1180,7 +1180,7 @@ function DockerHostModal({
       ...(exposed.length && mutes.has('docker_sock')
         ? [{ sec: 'host', text: t('docker-сокет у {list}', { list: shortList(exposed.map((e) => e.name), t, 3) }) }] : []),
       ...(riskAll.length && mutes.has('docker_risk')
-        ? [{ sec: 'host', text: t('ключи от хоста у {list}', { list: shortList(riskAll.map((x) => x.name), t, 3) }) }] : []),
+        ? [{ sec: 'host', text: t('ключи от хоста у {list}', { list: shortList(riskAll.map((x) => cleanText(x.name)), t, 3) }) }] : []),
     ], t)
   }
 
@@ -1505,7 +1505,7 @@ function dockerHit(f: DFilter, { s, d }: DHost, t: (k: string, p?: Record<string
 // Замечания по хосту (плитка "Замечания" и ее фильтр): не авария, а что поправить. docker-сокета у
 // прокси здесь нет: он среди проблем первой плитки, как на главной
 function dockerAttn(s: Server, t: (k: string, p?: Record<string, string | number>) => string): string[] {
-  const list = (xs: string[]) => ({ list: shortList(xs, t, 8) })
+  const list = (xs: string[]) => ({ list: shortList(xs.map(cleanText), t, 8) })
   const risk = (s.docker_risk ?? []).filter((x) => !x.muted).map((x) => x.name)
   const noboot = (s.noboot?.docker ?? []).filter((x) => !x.muted).map((x) => x.name)
   const old = (s.proxy_outdated ?? []).filter((p) => !p.muted).map((x) => x.name)

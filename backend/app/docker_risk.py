@@ -45,7 +45,7 @@ import shlex
 from datetime import datetime, timezone
 
 from app import compose_cmd, docker_exposure, docker_origin, report_progress, tg_fmt
-from app.disk_fix import safe_path
+from app.disk_fix import clean, safe_path
 from app.models import Server
 
 MUTE_PREFIX = "dockrisk:"
@@ -469,7 +469,7 @@ def text(items: list[dict]) -> str:
     """Строка алерта и пункта: "app (privileged), web (docker-сокет): взлом ... - root на сервере"."""
     if not items:
         return ""
-    names = ", ".join(f"{i['name']} ({i['text']})" for i in items[:3])
+    names = ", ".join(f"{clean(i['name'])} ({i['text']})" for i in items[:3])
     more = f" и еще {len(items) - 3}" if len(items) > 3 else ""
     return f"у контейнеров ключи от хоста: {names}{more} - взлом приложения в них даст root на сервере"
 
