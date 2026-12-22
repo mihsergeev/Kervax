@@ -347,7 +347,7 @@ def test_mask_names_are_not_taken_by_the_helpers():
 
 
 @pytest.mark.parametrize("name,ver", [("cron-setup.sh", "0.10"), ("logerr-setup.sh", "0.7"),
-                                      ("queues-setup.sh", "0.16"), ("workers-setup.sh", "0.15")])
+                                      ("queues-setup.sh", "0.17"), ("workers-setup.sh", "0.15")])
 def test_versions_raised(name, ver):
     src = _src(name)
     assert re.search(r"^KERVAX_SETUP_VERSION=%s\b" % re.escape(ver), src, re.M)

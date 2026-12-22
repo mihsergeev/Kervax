@@ -81,6 +81,8 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.28: the socket inodes of a server were one argument of awk, and Linux limits one to 128 KB: with
+# some 15000 connections its unix socket was not found. They go on stdin.
 # 0.27: whether an image has sh was kept per container name for the run: a container created again
 # under that name from another image meanwhile got the answer of the old one, and a command meant for
 # one container could go to the other. dxe asks for the container id first, keys the answer by it
@@ -122,7 +124,7 @@
 # container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.27  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.28  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -458,8 +460,10 @@ unix_of() { # pid regexp
   ino=" $(find "/proc/$1/fd" -mindepth 1 -maxdepth 1 -lname 'socket:*' -printf '%l\n' 2>/dev/null |
          sed -n 's/^socket:\[\([0-9]*\)\]$/\1/p' | sort -u | tr '\n' ' ')"
   [ "$ino" = " " ] && return 0
-  awk -v ino="$ino" -v re="$2" '$6 == "01" && $8 ~ re && $8 !~ /[^A-Za-z0-9._\/@:+-]/ && index(ino, " " $7 " ") { print $8; exit }' \
-    "/proc/$1/net/unix" 2>/dev/null
+  # on stdin: a server with 15000 connections has more than the 128 KB one argument may hold
+  printf '%s\n' "$ino" | awk -v re="$2" 'NR == 1 { ino = $0; next }
+    $6 == "01" && $8 ~ re && $8 !~ /[^A-Za-z0-9._\/@:+-]/ && index(ino, " " $7 " ") { print $8; exit }' \
+    - "/proc/$1/net/unix" 2>/dev/null
 }
 # where the client in a pod is to connect: "export" lines for its script (PG_POD, RD_POD)
 pod_target() { # pid script

@@ -45,6 +45,9 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
+# 0.40: the map "ingress-nginx upstream -> service, Ingress, hosts", the names of containers and the
+# domains of an error log were arguments of awk, and Linux limits one to 128 KB: in a cluster with
+# some 800 Ingress paths awk did not start and the reasons of 5xx were lost. They go through files.
 # 0.39: whether an image has sh was kept per container name for the run: a container created again
 # under that name from another image meanwhile got the answer of the old one, and a command meant for
 # one container could go to the other. dxe asks for the container id first, keys the answer by it
@@ -89,7 +92,7 @@ set -euo pipefail
 #       the process' own root now, by kervax-web-rootio.py: one component at a time with
 #       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
 #       the files of a server on the host itself are read
-KERVAX_SETUP_VERSION=0.39  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.40  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -1594,12 +1597,13 @@ count_codes() {
 # $1 - домены этого лога, $2 - 1, если он первый, $3 - все домены этого error-лога,
 # $4 - секунд с прошлого чтения, $5 - множитель (кусок больше ECAP считается выборкой)
 up_errlog() {
-  awk -v names="$1" -v first="$2" -v all="$3" -v el="$4" -v kk="$5" "$UPFN"'
-    BEGIN { n = split(names, w, " "); for (i = 1; i <= n; i++) mine[w[i]] = 1
-            n = split(all, w, " "); for (i = 1; i <= n; i++) known[w[i]] = 1 }
+  # домены - файлом, а не через -v: один аргумент команды не бывает больше 128 КБ
+  awk -v first="$2" -v el="$4" -v kk="$5" "$UPFN"'
+    NR == FNR { n = split($0, w, " "); for (i = 1; i <= n; i++) if (FNR == 1) mine[w[i]] = 1; else known[w[i]] = 1
+                next }
     { sv = ""; if (match($0, /, server: [^,]*/)) sv = substr($0, RSTART + 10, RLENGTH - 10)
       if ((sv in mine) || (first && !(sv in known))) up_take($0) }
-    END { if (el < 1) el = 60; up_out(el, kk) }'
+    END { if (el < 1) el = 60; up_out(el, kk) }' <(printf '%s\n%s\n' "$1" "$3") -
 }
 
 # Новый кусок каждого error-лога из карты - один раз за запуск, сколько бы access-логов его ни
@@ -1805,29 +1809,29 @@ ing_conf() {
 }
 ing_names() {  # $1 - JSON из up_out; к "noep" и "limit" дописываем "s" (ns/сервис), "i" и "h"
   [ -n "$INGMAP" ] || { printf '%s' "$1"; return; }
-  printf '%s' "$1" | awk -v m="$INGMAP" '
-    BEGIN { n = split(m, L, "\n")
-            for (i = 1; i <= n; i++) if (split(L[i], f, "\t") >= 2) { sv[f[1]] = f[2]; ig[f[1]] = f[3]; hs[f[1]] = f[4] } }
+  # карта - файлом, а не через -v: в кластере с сотнями Ingress она больше 128 КБ, предела одного
+  # аргумента команды
+  printf '%s' "$1" | awk '
+    NR == FNR { if (split($0, f, "\t") >= 2) { sv[f[1]] = f[2]; ig[f[1]] = f[3]; hs[f[1]] = f[4] }; next }
     { out = ""; s = $0
       while (match(s, /"u":"[A-Za-z0-9_.-]+","k":"(noep|limit)"/)) {
         u = substr(s, RSTART + 5); u = substr(u, 1, index(u, "\"") - 1)
         out = out substr(s, 1, RSTART + RLENGTH - 1)
         if (u in sv) out = out ",\"s\":\"" sv[u] "\",\"i\":\"" ig[u] "\",\"h\":\"" hs[u] "\""
         s = substr(s, RSTART + RLENGTH) }
-      printf "%s", out s }'
+      printf "%s", out s }' <(printf '%s\n' "$INGMAP") -
 }
 up_names() {  # $1 - JSON из up_out; имя контейнера кладем в "c", если там еще нет имени
   [ -n "$IPMAP" ] || { printf '%s' "$1"; return; }
-  printf '%s' "$1" | awk -v m="$IPMAP" '
-    BEGIN { n = split(m, L, "\n")
-            for (i = 1; i <= n; i++) { k = split(L[i], f, " "); for (j = 2; j <= k; j++) if (f[j] != "") nm[f[j]] = f[1] } }
+  printf '%s' "$1" | awk '
+    NR == FNR { for (j = 2; j <= NF; j++) nm[$j] = $1; next }
     { out = ""; s = $0
       while (match(s, /"u":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[:"]/)) {
         ip = substr(s, RSTART + 5, RLENGTH - 6)
         rest = substr(s, RSTART + RLENGTH); seg = substr(rest, 1, index(rest, "}"))
         out = out substr(s, 1, RSTART - 1) (((ip in nm) && seg !~ /"c":/) ? "\"c\":\"" nm[ip] "\"," : "") substr(s, RSTART, RLENGTH)
         s = rest }
-      printf "%s", out s }'
+      printf "%s", out s }' <(printf '%s\n' "$IPMAP") -
 }
 
 caddy_get() {  # PID путь: запрос к admin-эндпоинту Caddy из сетевого пространства процесса

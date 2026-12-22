@@ -123,12 +123,14 @@
 # 0.16: the mask also hides the token of "vault login <token>", the password in "echo <password> |
 # sudo -S" (and printf ... | sudo -S, sudo -S ... <<< <password>), response= of an Authorization: Digest header (a response= elsewhere stays) and the
 # value of "auth:" when it looks like a token (auth: failed, auth: none stay).
+# 0.17: the socket inodes of a server were one argument of awk, and Linux limits one to 128 KB: with
+# some 15000 connections it was not found where Redis or the database listens. They go on stdin.
 #
 # Only queue names, numbers, job class names and the first line of the last error leave the node:
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.16  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.17  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -658,14 +660,16 @@ pw_of() { # pid spec -> the password or nothing
   printf '%s' "$pw"
 }
 
-# Where the instance listens, from its own sockets: "-h <ip> -p <port>" or "-s <path>". Not ss -p:
+# Where the instance listens, from its own sockets: "-h <ip> -p <port>" or "-s <path>". The inodes
+# go to awk on stdin: a server with 15000 connections has more of them than the 128 KB one argument
+# of a command may hold. Not ss -p:
 # that walks the descriptors of every process on the node, and with forty Redis containers one
 # pass took twenty seconds
 listen_of() { # pid
   local p=$1 ino
   ino=" $(ls -l "/proc/$p/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | sort -u | tr '\n' ' ')"
   [ "$ino" = " " ] && return 0
-  awk -v ino="$ino" 'FNR == 1 { next }
+  printf '%s\n' "$ino" | awk 'NR == 1 { ino = $0 } FNR == 1 { next }
     $4 == "0A" && index(ino, " " $10 " ") { split($2, a, ":"); h = a[1]; port = 0
       for (i = 1; i <= length(a[2]); i++) port = port * 16 + index("0123456789ABCDEF", substr(a[2], i, 1)) - 1
       if (h ~ /^0+$/) ip = "127.0.0.1"
@@ -674,8 +678,9 @@ listen_of() { # pid
           for (j = 0; j < 2; j++) v = v * 16 + index("0123456789ABCDEF", substr(h, i + j, 1)) - 1
           ip = ip (ip == "" ? "" : ".") v } }
       else next
-      print "-h " ip " -p " port; exit }' "/proc/$p/net/tcp" "/proc/$p/net/tcp6" 2>/dev/null | head -1 | grep . && return 0
-  awk -v ino="$ino" '$6 == "01" && $8 != "" && index(ino, " " $7 " ") { print "-s " $8; exit }' "/proc/$p/net/unix" 2>/dev/null
+      print "-h " ip " -p " port; exit }' - "/proc/$p/net/tcp" "/proc/$p/net/tcp6" 2>/dev/null | head -1 | grep . && return 0
+  printf '%s\n' "$ino" | awk 'NR == 1 { ino = $0; next }
+    $6 == "01" && $8 != "" && index(ino, " " $7 " ") { print "-s " $8; exit }' - "/proc/$p/net/unix" 2>/dev/null
 }
 
 # redis-cli of the instance itself, inside its namespaces, as ns_as says; P CLI TGT PW NSO are set
@@ -969,11 +974,11 @@ socks_of() { # pid -> "T <port>" and "U <path>" of its listening sockets
   local p=$1 ino
   ino=" $(ls -l "/proc/$p/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | sort -u | tr '\n' ' ')"
   [ "$ino" = " " ] && return 0
-  awk -v ino="$ino" 'FNR == 1 { next }
+  printf '%s\n' "$ino" | awk 'NR == 1 { ino = $0 } FNR == 1 { next }
     FILENAME ~ /unix$/ { if ($6 == "01" && $8 != "" && index(ino, " " $7 " ")) print "U " $8; next }
     $4 == "0A" && index(ino, " " $10 " ") { split($2, a, ":"); port = 0
       for (i = 1; i <= length(a[2]); i++) port = port * 16 + index("0123456789ABCDEF", substr(a[2], i, 1)) - 1
-      print "T " port }' "/proc/$p/net/tcp" "/proc/$p/net/tcp6" "/proc/$p/net/unix" 2>/dev/null | sort -u
+      print "T " port }' - "/proc/$p/net/tcp" "/proc/$p/net/tcp6" "/proc/$p/net/unix" 2>/dev/null | sort -u
 }
 uid_of() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$1/status" 2>/dev/null; }
 own_user() { # pid -> the name of the server's system user (not root), from its own /etc/passwd read inside
