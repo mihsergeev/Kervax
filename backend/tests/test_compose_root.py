@@ -375,7 +375,7 @@ def test_preload_list_is_changed_only_in_its_service(tmp_path):
 
 
 @pytest.mark.parametrize("owned,want", [
-    ("1000 1000 -rw-r--r-- bob bob", ["chown 0"]), ("1000 1000 -rw-rw-r-- bob bob", ["chown 0", "chmod g-w"]),
+    ("1000 1000 -rw-r--r-- bob bob", ["chown root"]), ("1000 1000 -rw-rw-r-- bob bob", ["chown root", "chmod g-w"]),
     ("0 990 -rwxrwsr-x root docker", ["chmod g-w"]), ("0 0 -rw-rw-rw- root root", ["chmod go-w"]), ("0 0 -rw-r--rw- root root", ["chmod o-w"]),
     ("0 0 -rwxrwxrwt root root", []), ("999 990 -rw-r--r-- kervax kervax", [])])
 def test_owner_stop_says_how_to_close_the_path(tmp_path, owned, want):
@@ -393,7 +393,7 @@ def test_path_in_the_tip_is_quoted(tmp_path):
     fn = compose_cmd._FUNCS["hint"]
     for name, want in (("it's $(id) x", "'it'\\''s $(id) x'"), ("a\tb", None), ("имя", None)):
         out = run(tmp_path, f"po=0 ku=999\n{fn}\nhint '" + name.replace("'", "'\\''") + "'", OWN_PATH="*", OWNED="1000 1000 -rw-r--r-- bob bob")
-        assert [x for x in out if x.startswith("sudo ")] == ([f"sudo chown 0 -- {want}"] if want else [])
+        assert [x for x in out if x.startswith("sudo ")] == ([f"sudo chown root -- {want}"] if want else [])
 
 
 def test_proxy_steps_repeat_after_a_failure(tmp_path):
@@ -481,7 +481,7 @@ def test_archive_belongs_to_the_image_it_was_taken_on(monkeypatch, tmp_path):
     y = _project(tmp_path)
     cmd = _soft(monkeypatch, vols=["/v"])
     save, undo = _arc(tmp_path, cmd["c_data"]), _arc(tmp_path, cmd["c_undo_data"])
-    warn = "прежние архивы этого контейнера занимают место, ненужные удалите:"
+    warn = "другие архивы этого контейнера занимают место, удалите те, к которым уже не откатитесь:"
     assert warn not in run(tmp_path, save, **DATA, RUNS=A, IMG=OLD)
     _tgz(tmp_path).write_bytes(b"morning")
     out = run(tmp_path, save, **DATA, RUNS=A, IMG=OLD)

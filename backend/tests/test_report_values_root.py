@@ -210,7 +210,7 @@ def test_match_user_keys_are_disabled_too(tmp_path):
     # файл из общих настроек без %u - ключи всех: не трогаем, но и успеха нет
     (d / "all").write_bytes(b"k")
     out = run(tmp_path, toor, ACC_UID="0", KEYS="/app/stack/.ssh/all")
-    assert (d / "all").exists() and access_audit.KEYS_COMMON in out and out[-2] == access_audit.KEYS_LEFT and out[-1].endswith("/all")
+    assert (d / "all").exists() and out.count(access_audit.KEYS_COMMON) == 1 and out[-2] == access_audit.KEYS_LEFT and out[-1].endswith("/all")
     # sshd молчит: обычные места закрыты, но это не проверка
     (d / "authorized_keys").write_bytes(b"k")
     assert run(tmp_path, toor, ACC_UID="0", NO_SSHD="1")[-1] == ssh_audit.KEYS_UNKNOWN and not (d / "authorized_keys").exists()
@@ -224,7 +224,7 @@ def test_stop_on_keys_says_what_is_already_done(tmp_path):
     (tmp_path / "bin" / "passwd").write_bytes(b"#!/bin/sh\nexit ${USERMOD:-0}\n")
     (tmp_path / "bin" / "passwd").chmod(0o755)
     open_dir = {"ACC_UID": "0", "OWN_PATH": "*/stack*", "OWNED": "0 0 drwxrwxr-x root root"}
-    assert run(tmp_path, st["acc_root_off"], **open_dir)[:2] == ["сделано: учетка заблокирована", access_audit.STOP_KEYS]
+    assert run(tmp_path, st["acc_root_off"], **open_dir)[:2] == ["сделано: пароль заблокирован", access_audit.STOP_KEYS]
     assert run(tmp_path, st["acc_root_off"], USERMOD="1", **open_dir) == [access_audit.STOP_LOCK]
 
 

@@ -264,6 +264,7 @@ left() {
   [ -z "$r" ]
 }
 list="$all $mine"
+[ "$all" != "$mine" ] || list=$all
 [ -n "$all$mine" ] || list=".ssh/authorized_keys .ssh/authorized_keys2"
 n=0"""
 
@@ -272,15 +273,16 @@ def _keys_cmd(name: str, back: bool, before: str) -> str:
     """Скрипт root: before (блокировка или ее снятие), потом ключи учетки в *.disabled (back - обратно). Что
     уже сделано, скрипт пишет сразу: на СТОП дальше должно быть видно, что учетка уже заблокирована."""
     guard, verdict = compose_cmd.guard, compose_cmd.verdict
-    show = 'echo "$f"'
+    show, pw = 'echo "$f"', before.startswith("passwd")  # у root закрыт только пароль
+    bad = "НЕ СДЕЛАНО: учетка не разблокирована, ошибка выше"
     checks = [f"u={shlex.quote(name)}", *ssh_audit.KEYS_FN.split("\n"), *_KEYS_FN.split("\n")]
     if back:
-        first = [verdict(before, "сделано: учетка разблокирована", "НЕ СДЕЛАНО: учетка не разблокирована, ошибка выше")] if before else []
+        first = [verdict(before, "сделано: пароль разблокирован", bad) if pw else verdict(before, "сделано: учетка разблокирована", bad)] if before else []
         loop = ['  [ -f "$f.disabled" ] || continue', "  " + guard('[ ! -e "$f" ]', STOP_BUSY, show),
                 "  " + guard('move "$f.disabled" "$f"', STOP_BACK, show), """  echo "$f.disabled" '->' "$f\""""]
         last = [guard('[ "$n" -gt 0 ]', NO_KEYS)]
     else:
-        first = [guard(before, STOP_LOCK), 'echo "сделано: учетка заблокирована"'] if before else []
+        first = [guard(before, STOP_LOCK), 'echo "сделано: пароль заблокирован"' if pw else 'echo "сделано: учетка заблокирована"'] if before else []
         loop = ['  [ -f "$f" ] || continue', f'  if common "$p"; then echo "{KEYS_COMMON}"; {show}; continue; fi',
                 "  " + guard('off "$f"', STOP_KEYS, show), """  echo "$f" '->' "$f.disabled\""""]
         # Match в настройках sshd дает учетке свои файлы: успех - только когда ни одного действующего не осталось

@@ -7552,8 +7552,8 @@ const EN: Record<string, string> = {
     'NOT SAVED: the image has no tar or gzip, the container was not stopped, copy the data by hand',
   'прежний архив этого же образа оставлен с датой в имени':
     'the previous archive of the same image is kept with a date in its name',
-  'прежние архивы этого контейнера занимают место, ненужные удалите:':
-    'older archives of this container take up space, delete the ones you do not need:',
+  'другие архивы этого контейнера занимают место, удалите те, к которым уже не откатитесь:':
+    'other archives of this container take up space, delete those you will not go back to:',
   'данные вернутся к этому архиву, все записанное после него пропадет:':
     'the data goes back to this archive, everything written after it is lost:',
   'СТОП: файл ключей ниже не переименован и работает, каталог открыт не только root или не пускает учетку, уберите его руками':
@@ -7586,6 +7586,10 @@ const EN: Record<string, string> = {
     'NOT DONE: the account is not unlocked, see the error above',
   'готово: рабочих файлов ключей у учетки не осталось':
     'ready: the account has no working key files left',
+  'сделано: пароль заблокирован':
+    'done: the password is locked',
+  'сделано: пароль разблокирован':
+    'done: the password is unlocked',
   'образ заменен':
     'image replaced',
   'НЕ ЗАМЕНЕНО: строка image другая, поправьте ее руками':
