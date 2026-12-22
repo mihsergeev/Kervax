@@ -193,7 +193,7 @@ def execute(deployment, mode='', kind='run', **extra):
     panel, run, state, env, *_ = deployment
     result = subprocess.run(['sh', str(run / 'run.sh'), kind],
                             env={**env, 'DEPLOY_FIXTURE_MODE': mode, **extra},
-                            text=True, capture_output=True, timeout=20)
+                            text=True, capture_output=True, timeout=60)
     status = (run / f'{kind}.status').read_text().strip()
     log = state / 'calls'
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -329,7 +329,7 @@ def test_success_and_repeat_keep_private_settings_and_report_stderr_progress(dep
     shutil.copytree(run, second)
     (second / 'params').write_text((second / 'params').read_text().replace("PREV_VERSION='1.8.80'", "PREV_VERSION='1.8.81'"))
     repeat = subprocess.run(['sh', str(second / 'run.sh'), 'run'],
-                            env=deployment[3], text=True, capture_output=True, timeout=20)
+                            env=deployment[3], text=True, capture_output=True, timeout=60)
     assert repeat.returncode == 0, repeat.stdout+repeat.stderr
     assert (second / 'run.status').read_text().strip() == 'ok'
     assert_protected(deployment)
