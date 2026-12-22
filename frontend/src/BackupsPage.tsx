@@ -38,9 +38,9 @@ import {
 } from './api'
 import { BACKUP_HTTP_MUTE, backupServerToHttps, backupToHttps, updateServer } from './api'
 import { trBackend } from './backendText'
-import { backupAlive, backupDest, backupDestWhere, backupWindowNote, dbAuditNames, hasOwnFileBackup, shortList, srvIpHit, srvIssues, srvMuted, srvMutesNow, type BackupDest } from './serverUtils'
+import { backupAlive, backupDest, backupDestWhere, backupWindowNote, dbAuditNames, hasOwnFileBackup, quietMode, shortList, srvIpHit, srvIssues, srvMuted, srvMutesNow, type BackupDest } from './serverUtils'
 import { fmtRel } from './ServersPage'
-import { CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { OsIcon } from './osIcon'
 import { IconServers } from './icons'
 import { MirrorModal, MirrorPanel, MirrorRowStatus, RepoMirrorBlock, RepoMirrorSelection } from './BsrvMirror'
@@ -1142,12 +1142,15 @@ function BackupModal({
         )
       : t('управление недоступно без helper'),
   }
+  const mode = quietMode(s)
+  const hushed = hushItems(items, mode)
   const info: Record<string, SecInfo> = {}
   for (const { id } of BK_SECTIONS) info[id] = secInfoOf(items[id] ?? [], ok[id] ?? '', t)
   // Не проблема, но и не "все в порядке": прогон не уложился в окно или пропущен, дыры в
   // покрытии, старый restic или helper. Желтым на карте, без числа в меню
   const soft = (id: string, line: string) => {
-    if (!info[id].level) info[id] = { ...info[id], level: 1, line }
+    if (mode === 'critical') hushed.push({ sec: id, text: line, dev: mode })
+    else if (!info[id].level) info[id] = { ...info[id], level: 1, line }
   }
   if (win) soft('runs', win)
   else if (st !== 'ok' && st !== 'unknown' && !items.runs) soft('runs', stLabel[st])
@@ -1157,9 +1160,9 @@ function BackupModal({
   else if (resticOld) soft('manage', t('restic {v}, есть {t}', { v: resticVer, t: RESTIC_TARGET }))
   else if (helperOld) soft('manage', t('helper на ноде устарел'))
   if (!v && !info.restore.level) info.restore.idle = true
-  markMuted(info, srvMuted(s, t).filter((i) => i.section === 'backups' && !i.srv).map((i) => ({
+  markMuted(info, [...hushed, ...srvMuted(s, t).filter((i) => i.section === 'backups' && !i.srv).map((i) => ({
     sec: BK_SEC_IDS.has(i.sec ?? '') ? i.sec! : (BK_SEC_OF_KIND[i.kind ?? ''] ?? 'runs'), text: i.text, dev: i.dev,
-  })), t)
+  }))], t)
 
   const rows: OvRow[] = BK_SECTIONS.flatMap(({ id, label }) =>
     (items[id] ?? []).map((x) => ({
@@ -2682,13 +2685,16 @@ function BackupServerModal({ server: s, info, servers, canAct, initialSec, onCha
     coverage: coverageLine(audit, !!s.db_dumps_ok, t),
     https: t('все клиенты по https'),
   }
+  const mode = quietMode(s)
+  const hushed = hushItems(items, mode)
   const infoSec: Record<string, SecInfo> = {}
   for (const { id } of BSRV_SECTIONS) infoSec[id] = secInfoOf(items[id] ?? [], ok[id] ?? '', t)
   infoSec.copies.idle = true
   if (!infoSec.mirror.level) infoSec.mirror.idle = true
   // не проблема, но и не "все в порядке": старый rest-server, трафик без HTTPS
   const soft = (id: string, line: string) => {
-    if (!infoSec[id].level) infoSec[id] = { ...infoSec[id], level: 1, line }
+    if (mode === 'critical') hushed.push({ sec: id, text: line, dev: mode })
+    else if (!infoSec[id].level) infoSec[id] = { ...infoSec[id], level: 1, line }
   }
   if (httpOpen.length) soft('https', t('по http: {list}', { list: shortList(httpOpen.map((c) => c.name), t, 3) }))
   if (srvOld) soft('server', t('rest-server {v}, есть {t}', { v: info.version ?? '', t: RESTSRV_TARGET }))
@@ -2700,6 +2706,7 @@ function BackupServerModal({ server: s, info, servers, canAct, initialSec, onCha
     const lockedAll = repoProbs.filter((p) => p.kind === 'lock' && p.off)
     const repoOff = repoProbs.filter((p) => p.kind === 'repo' && p.off).map((p) => p.repo).sort()
     markMuted(infoSec, [
+      ...hushed,
       ...srvMuted(s, t).filter((i) => i.section === 'backups' && i.srv)
         .map((i) => ({ sec: BSRV_SEC_IDS.has(i.sec ?? '') ? i.sec! : 'repos', text: i.text, dev: i.dev })),
       ...(lockedAll.length

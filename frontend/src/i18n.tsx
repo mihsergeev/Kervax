@@ -274,24 +274,32 @@ const EN: Record<string, string> = {
   'Не удалось получить результат проверки. Повторяем запрос; алерт не скрыт.': 'Could not retrieve the result. Retrying; the alert remains visible.',
   'Проверку заменила более новая. Запустите ее снова.': 'A newer check superseded this one. Run it again.',
   'Результат проверки недоступен. Запустите ее снова.': 'The check result is unavailable. Run it again.',
-  // сервер разработки (ServerEdit.tsx, ServersPage.tsx, cardLayout.tsx, DockerPage.tsx; backend app/dev_mode.py)
-  'Назначение': 'Purpose',
+  // режим алертов сервера (ServerEdit.tsx, RoleChips.tsx, cardLayout.tsx, DockerPage.tsx; backend app/alert_mode.py)
+  'Режим алертов': 'Alert mode',
   'Прод': 'Production',
   'Разработка': 'Development',
+  'Только аварии': 'Outages only',
+  'только аварии': 'outages only',
+  'только аварии: {text}': 'outages only: {text}',
+  'Приходят все алерты, кроме заглушенных.': 'All alerts are sent except muted ones.',
+  'Алерт придет, только если сервер не на связи, диск на критичном пороге, отказал диск или RAID, на сервере кончилась вся память. Остальное видно в панели серым.':
+    'You are alerted only when the server is offline, a disk passes the critical threshold, a drive or RAID fails, or the whole server runs out of memory. Everything else is shown grey in the panel.',
+  'Алерты только об авариях: не на связи, диск на критичном пороге, отказ диска или RAID, кончилась память сервера':
+    'Alerts for outages only: offline, disk at the critical threshold, drive or RAID failure, server out of memory',
   'разработка': 'development',
   'разработка: {text}': 'development: {text}',
   'Перезапуски подов и контейнеров, воркеры, очереди, базы, ошибки в логах и 5xx не шлются, в панели серым. Недоступность, диск, память, бэкапы и безопасность - как обычно.':
     'Pod and container restarts, workers, queues, databases, log errors and 5xx are not sent, shown grey in the panel. Downtime, disk, memory, backups and security alert as usual.',
-  'По имени похоже на сервер разработки: там падения приложений бывают нормой.':
-    'The name looks like a development server: apps crashing there can be normal.',
-  'Разработка: поведение приложений не будит алертами, инфраструктура - как обычно.':
-    'Development: app behaviour does not wake you with alerts, infrastructure alerts as usual.',
+  'Приходят все алерты. По имени похоже на сервер разработки: там падения приложений бывают нормой.':
+    'All alerts are sent. The name looks like a development server: apps crashing there can be normal.',
   'Сервер разработки: поведение приложений не будит алертами, инфраструктура - как обычно':
     'Development server: app behaviour does not wake you with alerts, infrastructure alerts as usual',
   'не работают или крутятся по кругу: {list}': 'down or restarting in a loop: {list}',
-  'сервер разработки: упали или крутятся по кругу, алерт не шлется': 'development server: down or restarting in a loop, no alert is sent',
+  'упали или крутятся по кругу, в режиме этого сервера алерт не шлется': 'down or restarting in a loop, no alert is sent in this server mode',
   'пометил сервер разработкой': 'marked the server as development',
   'пометил сервер продом': 'marked the server as production',
+  'оставил серверу только алерты об авариях': 'limited the server to outage alerts',
+  'вернул серверу остальные алерты': 'restored the other alerts of the server',
   // сервисные алерты сервера молчат (ServicesMute.tsx, HomePage.tsx; backend app/alert_category.py)
   'Сервисные алерты молчат': 'Service alerts muted',
   'Сервисные алерты молчат:': 'Mute service alerts:',

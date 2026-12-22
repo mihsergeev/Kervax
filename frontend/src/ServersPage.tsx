@@ -142,7 +142,7 @@ import { SoftwareCard } from './Software'
 import { type FixStep, FixSteps, useFixDone } from './FixSteps'
 import { AccessFix } from './AccessFix'
 import { GpuCard, GpuChip } from './Gpu'
-import { RoleChips } from './RoleChips'
+import { ModeChip, RoleChips } from './RoleChips'
 import { GreCard, GreChip } from './Gre'
 import { VpnCards, vpnSearch, vpnSecLine } from './Vpn'
 import { KnownDialog, KnownServerList, knownItems, knownTitle } from './KnownDialog'
@@ -5998,11 +5998,7 @@ function ServerRow({
           {showGroup && s.group_name && (
             <span className="type-chip group-chip">{s.group_name}</span>
           )}
-          {s.is_dev && (
-            <span className="type-chip dev-chip" title={t('Сервер разработки: поведение приложений не будит алертами, инфраструктура - как обычно')}>
-              {t('разработка')}
-            </span>
-          )}
+          <ModeChip s={s} t={t} />
           <RoleChips s={s} servers={servers} t={t} onVpn={() => onOpenSec('vpn')} />
           {s.gpu_sum && (
             <GpuChip sum={s.gpu_sum} bad={issues.some((i) => (i.kind === 'gpu' || i.kind === 'gpu_heat') && i.tone === 't-down')} t={t} />
@@ -7118,7 +7114,7 @@ function ServerDetail({
       relay_enabled: !!s.relay_enabled,
       relay_port: s.relay_port ?? 0,
       gre_enabled: !!s.gre_enabled,
-      is_dev: !!s.is_dev,
+      alert_mode: s.alert_mode ?? 'prod',
       skip_kervax_updates: !!s.skip_kervax_updates,
     }
     setForm(opened)
@@ -7168,7 +7164,7 @@ function ServerDetail({
         alert_mutes: send.alert_mutes,
         offline_after_seconds: int(form.offline_after_seconds),
         alert_sustain_seconds: Number.isFinite(form.alert_sustain_min) ? Math.max(0, Math.round(form.alert_sustain_min * 60)) : undefined,
-        is_dev: form.is_dev,
+        alert_mode: form.alert_mode,
       })
       wrote('patch')
       // ретранслятор отдельно: панель проверяет, что сервер сам достает до нее, и может отказать
@@ -7316,7 +7312,7 @@ function ServerDetail({
   const cur = DETAIL_SECTIONS.find((x) => x.id === active) ?? DETAIL_SECTIONS[0]
   // на сводке строками: проблемы из другого раздела панели (со ссылкой туда) и то, у чего нет
   // своего раздела. Часы и DNS не здесь: у них свои блоки с тем, что делать
-  // сервер разработки: виды приложений там же, серым после настоящих (backend app/dev_mode.py); так же
+  // о чем молчит режим сервера - там же, серым после настоящих (backend app/alert_mode.py); так же
   // то, что молчит из-за заглушки сервисных алертов (backend app/alert_category.py)
   const ovIssues = [...issues, ...srvMuted(s, t).filter((i) => i.dev || i.svc)].filter(
     (i) => i.section || (i.kind !== 'offline' && i.kind !== 'clock' && i.kind !== 'dns' && (secOfLink(i.sec) ?? 'overview') === 'overview'),
@@ -7434,11 +7430,7 @@ function ServerDetail({
             <h3 id={titleId}>{s.name}</h3>
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
             {s.onboard && <span className="type-chip onb-chip">{t('подключается')}</span>}
-            {s.is_dev && (
-              <span className="type-chip dev-chip" title={t('Сервер разработки: поведение приложений не будит алертами, инфраструктура - как обычно')}>
-                {t('разработка')}
-              </span>
-            )}
+            <ModeChip s={s} t={t} />
             {/* роли как в списке; состояние ретранслятора живет в настройках сервера: клик туда */}
             <RoleChips s={s} servers={servers} t={t} onRelay={isViewer ? undefined : editRelay} onVpn={() => go('vpn')} mesh />
             {s.gpu_sum && (

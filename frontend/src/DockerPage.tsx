@@ -29,11 +29,11 @@ import { DOCKRISK_MUTE, NOBOOT_MUTE, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
 import { CountryFlag } from './CountryFlag'
 import { FixSteps, useFixDone } from './FixSteps'
-import { dockRiskText, memLimChip, proxyBuilt, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
+import { dockRiskText, memLimChip, proxyBuilt, quietMode, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
 import { fmtRel } from './ServersPage'
 import { shq } from './shell'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
-import { CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
 import { HomeTile, tileIssues, usePlural, type TileIssue } from './HomeTiles'
 import { byTone, dockerProblems, probRows, srvIssueRows } from './sectionIssues'
@@ -1091,9 +1091,10 @@ function DockerHostModal({
   const mutes = new Set(s.alert_mutes ?? [])
   const items: Record<string, SecItem[]> = {}
   const add = (sec: string, x: SecItem) => (items[sec] ??= []).push(x)
-  // сервер разработки: упавшие и крутящиеся контейнеры серым с пометкой, не бедой (backend app/dev_mode.py)
-  const devDown = live && s.is_dev ? cs.filter((c) => probs[c.name]).map((c) => c.name) : []
-  if (live && !s.is_dev) {
+  // режим сервера молчит о контейнерах: упавшие и крутящиеся серым с пометкой (backend app/alert_mode.py)
+  const mode = quietMode(s)
+  const devDown = live && mode ? cs.filter((c) => probs[c.name]).map((c) => c.name) : []
+  if (live && !mode) {
     const down = cs.filter((c) => probs[c.name] === 'down').map((c) => c.name)
     const loop = cs.filter((c) => probs[c.name] === 'loop').map((c) => c.name)
     if (down.length)
@@ -1157,19 +1158,24 @@ function DockerHostModal({
           : '',
     boot: policyKnown ? t('все контейнеры поднимутся после перезагрузки') : t('нет данных'),
   }
+  const hushed = hushItems(items, mode)
   const info: Record<string, SecInfo> = {}
   for (const { id } of DOCKER_SECTIONS) info[id] = secInfoOf(items[id] ?? [], ok[id] ?? '', t)
   // unhealthy - не авария, но и не "все в порядке": желтым на карте, без числа в меню
-  if (live && unhealthy.length && !info.containers.level)
-    info.containers = { ...info.containers, level: 1, line: t('unhealthy: {list}', { list: shortList(unhealthy.map((c) => c.name), t, 3) }) }
+  if (live && unhealthy.length && !info.containers.level) {
+    const line = t('unhealthy: {list}', { list: shortList(unhealthy.map((c) => c.name), t, 3) })
+    if (mode === 'critical') hushed.push({ sec: 'containers', text: line, dev: mode })
+    else info.containers = { ...info.containers, level: 1, line }
+  }
   if (!riskKnown && !info.host.level) info.host.idle = true
   if (!policyKnown && !info.boot.level) info.boot.idle = true
   if (live) {
     const riskAll = (s.docker_risk ?? []).filter((x) => !x.muted && !x.note)
     markMuted(info, [
       ...(devDown.length
-        ? [{ sec: 'containers', dev: true, text: t('не работают или крутятся по кругу: {list}', { list: shortList(devDown, t, 3) }) }] : []),
+        ? [{ sec: 'containers', dev: mode, text: t('не работают или крутятся по кругу: {list}', { list: shortList(devDown, t, 3) }) }] : []),
       ...srvMuted(s, t).filter((i) => i.section === 'docker').map((i) => ({ sec: 'containers', text: i.text, dev: i.dev })),
+      ...hushed,
       ...(exposed.length && mutes.has('docker_sock')
         ? [{ sec: 'host', text: t('docker-сокет у {list}', { list: shortList(exposed.map((e) => e.name), t, 3) }) }] : []),
       ...(riskAll.length && mutes.has('docker_risk')
@@ -1429,8 +1435,8 @@ function HostRow({
           {!docker.access && <span className="type-chip off">{t('нет доступа')}</span>}
           {probs > 0 && (
             <span
-              className={`type-chip chip-names${s.is_dev ? '' : ' off'}`}
-              title={s.is_dev ? t('сервер разработки: упали или крутятся по кругу, алерт не шлется')
+              className={`type-chip chip-names${quietMode(s) ? '' : ' off'}`}
+              title={quietMode(s) ? t('упали или крутятся по кругу, в режиме этого сервера алерт не шлется')
                 : t('по контейнерам ушел алерт: упали или крутятся по кругу')}
             >
               🔥 {shortList(Object.keys(s.docker_alerts ?? {}), t, 2)}

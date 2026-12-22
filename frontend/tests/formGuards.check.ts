@@ -323,7 +323,7 @@ const serverEdit = () => {
     mem_alert_percent: 90, disk_alert_percent: 90, disk_warn_percent: 80, disk_crit_percent: 95, disk_autofix: false,
     temp_alert_c: 0, conntrack_alert_percent: 0, db_conn_alert_percent: 0, web_5xx_alert_percent: 0.05,
     kube_expiry_warn_days: '', disk_temp_alert_c: 0, alert_mutes: ['a'], offline_after_seconds: 120, alert_sustain_min: 15,
-    relay_enabled: false, relay_port: 0, gre_enabled: false, skip_kervax_updates: false, is_dev: false,
+    relay_enabled: false, relay_port: 0, gre_enabled: false, skip_kervax_updates: false, alert_mode: 'prod',
   }
   type Saved = { base: ServerEditBase; form: ServerEditForm }
   // запись, как ее делает ServerDetail.submitEdit: PATCH, затем ретранслятор и GRE, каждый прошедший

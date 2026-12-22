@@ -59,6 +59,8 @@ export const ACT: Record<string, string> = {
   disk_autofix_off: 'выключил автоочистку диска',
   server_dev_on: 'пометил сервер разработкой',
   server_dev_off: 'пометил сервер продом',
+  server_critical_on: 'оставил серверу только алерты об авариях',
+  server_critical_off: 'вернул серверу остальные алерты',
   server_services_mute: 'заглушил сервисные алерты сервера',
   server_services_unmute: 'вернул сервисные алерты сервера',
   known_set: 'отметил известную проблему',

@@ -2,7 +2,7 @@ import type { Section } from './App'
 import type { Check, Server } from './api'
 import { bsrvRepoProblems, type RepoProblemKind } from './bsrvRepos'
 import { offLines, rotationLines } from './BsrvCleanup'
-import { backupAlive, knownActive, srvIssues, srvMutesNow } from './serverUtils'
+import { backupAlive, knownActive, quietMode, srvIssues, srvMutesNow } from './serverUtils'
 import { expiredDomainMuted } from './ExpirySnooze'
 
 // Строки беды по разделам: "Что сломано" и плитки главной (HomePage.tsx) и плитки в шапках
@@ -36,9 +36,10 @@ export function dockerProblems(servers: Server[], t: T): ProbItem[] {
     // бэкенд ведет "лежит" и "в цикле" и без отправленного алерта; заглушенное (вид целиком или
     // контейнер кнопкой под алертом) на главную не идет, как и остальные заглушенные строки
     const mn = srvMutesNow(s)
-    // сервер разработки: контейнеры приложений падают по делу разработки, на главную не идут
-    // (backend app/dev_mode.py)
-    const off = (kind: string, name: string) => !!s.is_dev || mn.has(kind) || mn.has(`${kind}:${name}`)
+    // режим сервера: на разработке контейнеры падают по делу, в "только аварии" молчит весь Docker
+    // (backend app/alert_mode.py)
+    const mode = quietMode(s)
+    const off = (kind: string, name: string) => !!mode || mn.has(kind) || mn.has(`${kind}:${name}`)
     const down = d.containers.filter((c) => al[c.name] === 'down' && !off('docker_down', c.name)).map((c) => c.name)
     const loop = d.containers.filter((c) => al[c.name] === 'loop' && !off('docker_loop', c.name)).map((c) => c.name)
     if (down.length > 0)
@@ -57,7 +58,7 @@ export function dockerProblems(servers: Server[], t: T): ProbItem[] {
     // внешний прокси с docker-сокетом: не авария, а дыра - предупреждением, клик ведет в Docker,
     // где написано, как поправить
     const ex = s.docker_exposed ?? []
-    if (ex.length > 0 && !(s.alert_mutes ?? []).includes('docker_sock'))
+    if (ex.length > 0 && mode !== 'critical' && !(s.alert_mutes ?? []).includes('docker_sock'))
       out.push({
         key: `d-sock-${s.id}`, id: s.id, name: s.name, cc: s.country, down: false, sec: 'host',
         text: t('{name}: docker-сокет у {list} - взлом прокси даст root на хосте',
@@ -71,7 +72,8 @@ export function dockerProblems(servers: Server[], t: T): ProbItem[] {
 export function backupProblems(servers: Server[], t: T): ProbItem[] {
   const out: ProbItem[] = []
   for (const s of servers) {
-    if (!s.online) continue
+    // "только аварии": о бэкапах сервер молчит (backend app/alert_mode.py)
+    if (!s.online || quietMode(s) === 'critical') continue
     const b = s.last_report?.backup
     // настроен ли бэкап - то же правило, что у раздела "Бэкапы" и формы (backupAlive): метрика,
     // оставшаяся от снесенного бэкапа, не "бэкап упал", а "бэкап не настроен"

@@ -34,10 +34,10 @@ import { blurField, useEscape, useEscapeHold } from './useEscape'
 import { toastError } from './toast'
 import { useAuth } from './auth'
 import { useUrlCard, useUrlParam } from './deeplink'
-import { shortList, srvIpHit, srvIssues, srvMuted, webLogLabel, webRate } from './serverUtils'
+import { quietMode, shortList, srvIpHit, srvIssues, srvMuted, webLogLabel, webRate } from './serverUtils'
 import { fmtRel } from './ServersPage'
 import { FixSteps, useFixDone } from './FixSteps'
-import { CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { AdoptSitesModal } from './AdoptSitesModal'
 import { adoptable } from './domainDiscovery'
 import { EngineIcon, hasEngineIcon } from './engineIcon'
@@ -2066,18 +2066,21 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
       m: rpmText(qAll.reduce((a, x) => a + qDepth(x), 0)),
     }),
   }
+  const mode = quietMode(s)
+  const hushed = hushItems(items, mode)
   const info: Record<string, SecInfo> = {}
   for (const { id } of SVC_SECTIONS) info[id] = secInfoOf(items[id] ?? [], ok[id] ?? '', t)
   // Не проблема, но и не "все в порядке": сайты без монитора, глубокие очереди без порога
   // алерта. Желтым на карте, без числа в меню
   const soft = (id: string, line: string) => {
-    if (!info[id].level) info[id] = { ...info[id], level: 1, line }
+    if (mode === 'critical') hushed.push({ sec: id, text: line, dev: mode })
+    else if (!info[id].level) info[id] = { ...info[id], level: 1, line }
   }
   if (missing > 0) soft('sites', t('всего {n}, без монитора {m}', { n: siteList.length, m: missing }))
   if (qHotN > 0) soft('queues', t('переполнены: {n} (от {m} сообщений)', { n: qHotN, m: QUEUE_HOT }))
-  markMuted(info, srvMuted(s, t).filter((i) => i.section === 'services').map((i) => ({
+  markMuted(info, [...hushed, ...srvMuted(s, t).filter((i) => i.section === 'services').map((i) => ({
     sec: SVC_SEC_IDS.has(i.sec ?? '') ? i.sec! : (SVC_SEC_OF_KIND[i.kind ?? ''] ?? 'overview'), text: i.text, dev: i.dev,
-  })), t)
+  }))], t)
 
   const rows: OvRow[] = SVC_SECTIONS.flatMap(({ id, label }) =>
     (items[id] ?? []).map((x) => ({

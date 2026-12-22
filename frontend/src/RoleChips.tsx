@@ -1,5 +1,6 @@
 import type { KeyboardEvent, ReactNode } from 'react'
 import type { Server, VpnSvc } from './api'
+import { quietMode } from './serverUtils'
 import type { TFn } from './mutes'
 import { activateHomeRow } from './homeKeyboard'
 
@@ -83,6 +84,19 @@ function vpnLine(m: VpnSvc, t: TFn): string {
     : m.helper ? t('на связи {on}', { on: m.on }) : ''
   const extra = m.exit ? t('выход в интернет для меша (exit node)') : m.routes?.length ? t('отдает в меш: {list}', { list: m.routes.join(', ') }) : ''
   return [`${head}: ${where}`, cl, extra].filter(Boolean).join(', ')
+}
+
+// Режим алертов, если он не обычный (backend app/alert_mode.py): в списке и в шапке карточки
+export function ModeChip({ s, t }: { s: Server; t: TFn }) {
+  const mode = quietMode(s)
+  if (!mode) return null
+  return (
+    <span className="type-chip dev-chip" title={mode === 'critical'
+      ? t('Алерты только об авариях: не на связи, диск на критичном пороге, отказ диска или RAID, кончилась память сервера')
+      : t('Сервер разработки: поведение приложений не будит алертами, инфраструктура - как обычно')}>
+      {mode === 'critical' ? t('только аварии') : t('разработка')}
+    </span>
+  )
 }
 
 export function RoleChips({ s, servers, t, onRelay, onVpn, mesh }: {

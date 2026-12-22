@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from 'react'
-import { type GreView, type RelayView } from './api'
+import { type AlertMode, type GreView, type RelayView } from './api'
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
 import { HelperHostWarning, helperCmd } from './FleetUpdate'
@@ -37,8 +37,15 @@ export type ServerEditForm = {
   relay_port: number // 0 - по умолчанию
   gre_enabled: boolean // GRE до панели (backend app/gre.py), сохраняется отдельно (setGre)
   skip_kervax_updates: boolean
-  is_dev: boolean // сервер разработки (backend app/dev_mode.py)
+  alert_mode: AlertMode
 }
+
+// Режим, кнопка и что в нем придет (backend app/alert_mode.py)
+const ALERT_MODES: [AlertMode, string, string][] = [
+  ['prod', 'Прод', 'Приходят все алерты, кроме заглушенных.'],
+  ['dev', 'Разработка', 'Перезапуски подов и контейнеров, воркеры, очереди, базы, ошибки в логах и 5xx не шлются, в панели серым. Недоступность, диск, память, бэкапы и безопасность - как обычно.'],
+  ['critical', 'Только аварии', 'Алерт придет, только если сервер не на связи, диск на критичном пороге, отказал диск или RAID, на сервере кончилась вся память. Остальное видно в панели серым.'],
+]
 
 export const RELAY_DEFAULT_PORT = 8790
 
@@ -391,29 +398,28 @@ export function ServerEditModal({
             {sourceIps}
           </>
         )}
-        {/* сервер разработки: поведение приложений не будит алертами (backend app/dev_mode.py) */}
-        {!windows && <div className="se-dev">
-          <div className="win-switch" role="group" aria-label={t('Назначение')}>
-            {([[false, t('Прод')], [true, t('Разработка')]] as const).map(([v, l]) => (
+        {/* о чем сервер шлет алерты (backend app/alert_mode.py); на Windows приложений панель не видит,
+            режим разработки там ничего не меняет */}
+        <div className="se-dev">
+          <div className="win-switch" role="group" aria-label={t('Режим алертов')}>
+            {ALERT_MODES.filter(([m]) => m !== 'dev' || !windows || form.alert_mode === m).map(([m, label]) => (
               <button
-                key={l}
+                key={m}
                 type="button"
-                className={`win-btn${form.is_dev === v ? ' win-btn-active' : ''}`}
-                aria-pressed={form.is_dev === v}
-                onClick={() => set({ is_dev: v })}
+                className={`win-btn${form.alert_mode === m ? ' win-btn-active' : ''}`}
+                aria-pressed={form.alert_mode === m}
+                onClick={() => set({ alert_mode: m })}
               >
-                {l}
+                {t(label)}
               </button>
             ))}
           </div>
           <span className="muted small">
-            {form.is_dev
-              ? t('Перезапуски подов и контейнеров, воркеры, очереди, базы, ошибки в логах и 5xx не шлются, в панели серым. Недоступность, диск, память, бэкапы и безопасность - как обычно.')
-              : devHint
-                ? t('По имени похоже на сервер разработки: там падения приложений бывают нормой.')
-                : t('Разработка: поведение приложений не будит алертами, инфраструктура - как обычно.')}
+            {form.alert_mode === 'prod' && devHint
+              ? t('Приходят все алерты. По имени похоже на сервер разработки: там падения приложений бывают нормой.')
+              : t(ALERT_MODES.find(([m]) => m === form.alert_mode)![2])}
           </span>
-        </div>}
+        </div>
         <label className="checkbox se-check">
           <input type="checkbox" checked={form.skip_kervax_updates}
             onChange={(e) => set({ skip_kervax_updates: e.target.checked })} />

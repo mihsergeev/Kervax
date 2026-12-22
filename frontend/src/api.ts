@@ -1702,6 +1702,10 @@ export type ServerDisk = {
 // Прогноз заполнения (планировщик раз в полчаса по истории): только разделы с устойчивым
 // ростом, до которых осталось не больше месяца
 // since - с какого момента это видно (ISO): для "Что сломано" - "2 дн"
+// Режим алертов сервера (backend app/alert_mode.py): prod - все, dev - без поведения приложений,
+// critical - только аварии (не на связи, диск на критичном пороге, отказ диска, память хоста)
+export type AlertMode = 'prod' | 'dev' | 'critical'
+
 // section и srv - куда вести, если не в карточку сервера: раздел "Кубер" (sec - вкладка кластера),
 // "Сервисы" или "Бэкапы" (srv - окно бэкап-сервера, иначе клиента). sub "resolver" у DNS - лежит
 // один из резолверов, остальные отвечают
@@ -1710,7 +1714,7 @@ export type ServerProblem = {
   section?: 'kuber' | 'services' | 'backups' | 'docker'; srv?: boolean; sub?: string
   listen_port?: number
   unit?: string; log?: string[] // юнит в цикле перезапусков и последние строки его лога
-  dev?: boolean // сервер разработки, вид приложения: серым, не на главной (backend app/dev_mode.py)
+  dev?: boolean // режим сервера об этом молчит: серым, не на главной (backend app/alert_mode.py)
 }
 // Кто ест CPU группами (агент 2.21): процессы с одним именем у одного владельца. cpu - % одного
 // ядра (как top), spin - сколько из них давно крутят по ядру вхолостую, spin_age - возраст старшего
@@ -2902,9 +2906,9 @@ export type Server = {
   backup_mirror?: Record<string, MirrorEntry> | null
   backup_mirror_sync?: Record<string, { allow?: MirrorSyncResult; set?: MirrorSyncResult }> | null
   backup_mirror_role?: boolean
-  // сервер разработки (backend app/dev_mode.py): виды приложений не будят, в панели серым;
-  // dev_hint - имя похоже на разработку, а пометки нет
-  is_dev?: boolean
+  // о чем сервер шлет алерты (backend app/alert_mode.py), об остальном молчит, в панели серым;
+  // dev_hint - имя похоже на разработку, а режим "прод"
+  alert_mode?: AlertMode
   dev_hint?: boolean
   // сервисные алерты молчат (backend app/alert_category.py): до (null - бессрочно), кто и когда
   // включил и какие виды молчат (список держит бэкенд); null - не молчат
@@ -3587,7 +3591,7 @@ export function updateServer(
     traffic_limit_gb?: number // лимит трафика тарифа, ГБ (0 - без лимита)
     traffic_count?: 'out' | 'both'
     traffic_cycle_day?: number
-    is_dev?: boolean // сервер разработки (backend app/dev_mode.py)
+    alert_mode?: AlertMode
   },
 ): Promise<Server> {
   return api<Server>(`/api/servers/${id}`, { method: 'PATCH', body: JSON.stringify(body) })

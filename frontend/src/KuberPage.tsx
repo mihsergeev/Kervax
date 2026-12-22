@@ -40,9 +40,9 @@ import { kindLabel, KUBE_WORK_KINDS, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
 import { CountryFlag } from './CountryFlag'
 import { fmtBytes } from './units'
-import { ipHit, memLimChip, shortList, sinceShort, srvIps, srvIssues, srvMuted } from './serverUtils'
+import { ipHit, memLimChip, quietMode, shortList, sinceShort, srvIps, srvIssues, srvMuted } from './serverUtils'
 import { EnrollModal, fmtRel, InstallModal } from './ServersPage'
-import { CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
 import { HomeTile, tileIssues, usePlural } from './HomeTiles'
 import { byTone, srvIssueRows } from './sectionIssues'
@@ -1064,12 +1064,15 @@ function KubeHostModal({
       : expiryOff.length ? t('не следим: {n}', { n: expiryOff.length }) : '',
     flux: t('ресурсов: {n}, все в Ready', { n: flux.length }),
   }
+  const mode = quietMode(s)
+  const hushed = hushItems(items, mode)
   const info: Record<string, SecInfo> = {}
   for (const { id } of KUBE_SECTIONS) info[id] = secInfoOf(items[id] ?? [], ok[id] ?? '', t)
   // Не проблема, но и не "все в порядке": поды и воркоады не в полном составе (идет выкат или
   // под не поднимается), Flux не в Ready раньше выдержки алерта. Желтым на карте, без числа в меню
   const soft = (id: string, line: string) => {
-    if (!info[id].level) info[id] = { ...info[id], level: 1, line }
+    if (mode === 'critical') hushed.push({ sec: id, text: line, dev: mode })
+    else if (!info[id].level) info[id] = { ...info[id], level: 1, line }
   }
   const podsWait = podsActive - podsRunning - badPods.length
   if (live && podsWait > 0) soft('pods', `${t('не готовы: {n}', { n: podsWait })}, ${ok.pods}`)
@@ -1078,8 +1081,8 @@ function KubeHostModal({
       list: shortList(wlPartial.map((w) => `${w.ns}/${w.name} ${w.ready}/${w.desired}`), t, 3),
     }))
   if (fluxBroken.length) soft('flux', t('не в Ready: {n}', { n: fluxBroken.length }))
-  markMuted(info, srvMuted(s, t).filter((i) => i.section === 'kuber')
-    .map((i) => ({ sec: KUBE_SEC_IDS.has(i.sec ?? '') ? i.sec! : 'overview', text: i.text, dev: i.dev })), t)
+  markMuted(info, [...hushed, ...srvMuted(s, t).filter((i) => i.section === 'kuber')
+    .map((i) => ({ sec: KUBE_SEC_IDS.has(i.sec ?? '') ? i.sec! : 'overview', text: i.text, dev: i.dev }))], t)
   // гигиена подов - справка, не проблема: серым, ведет в поды, где про нее написано
   const hyg: SecInfo = hygiene.nolim || hygiene.noprobe
     ? { level: 0, n: 0, idle: true, line: t('без лимита памяти {a}, без проб {b}', { a: hygiene.nolim, b: hygiene.noprobe }) }

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef } from 'react'
 import { useI18n } from './i18n'
-import { sinceShort } from './serverUtils'
+import { quietText, sinceShort, type QuietMode } from './serverUtils'
 
 // Общая раскладка карточек (сервер, кластер, дальше Docker-нода, сервисы, бэкапы и монитор): меню
 // разделов слева по группам, на экране один раздел. На сводке строки проблем, плитки и карта по
@@ -41,12 +41,25 @@ export function secInfoOf(
   }
 }
 
+export type MutedItem = { sec: string; text: string; dev?: QuietMode }
+
+// Режим "только аварии" (backend app/alert_mode.py): о замечаниях этой карточки сервер молчит.
+// Забирает их из items, вернуть надо в markMuted: останутся серым с пометкой
+export function hushItems(items: Record<string, SecItem[]>, mode?: QuietMode): MutedItem[] {
+  if (mode !== 'critical') return []
+  return Object.keys(items).flatMap((sec) => {
+    const xs = items[sec]
+    delete items[sec]
+    return xs.map((x) => ({ sec, text: x.text, dev: mode }))
+  })
+}
+
 // Заглушенные проблемы разделов: без них раздел зеленый "все в порядке", хотя рядом в нем "истёк" или
 // "с проблемой 1". Серым и с пометкой видно, что проблема есть, а алерт по ней заглушен. Другие
 // замечания и желтые строки раздела важнее, их не трогаем
 export function markMuted(
   info: Record<string, SecInfo>,
-  muted: { sec: string; text: string; dev?: boolean }[],
+  muted: MutedItem[],
   t: (k: string, p?: Record<string, string | number>) => string,
 ): void {
   const seen = new Set<string>()
@@ -54,8 +67,8 @@ export function markMuted(
     const cur = info[sec]
     if (!cur || cur.level || seen.has(sec)) continue
     seen.add(sec)
-    // dev - сервер разработки, поведение приложения: не будит, но видно (backend app/dev_mode.py)
-    info[sec] = { ...cur, idle: true, line: dev ? t('разработка: {text}', { text }) : t('заглушено: {text}', { text }) }
+    // dev - режим сервера об этом молчит, но видно (backend app/alert_mode.py)
+    info[sec] = { ...cur, idle: true, line: dev ? quietText(dev, text, t) : t('заглушено: {text}', { text }) }
   }
 }
 
@@ -113,7 +126,7 @@ export type OvRow = {
   text: string
   since?: string | null
   act?: { label: string; onClick: () => void }
-  dev?: boolean // сервер разработки, вид приложения: серым с пометкой (backend app/dev_mode.py)
+  dev?: QuietMode // режим сервера об этом молчит: серым с пометкой (backend app/alert_mode.py)
   muted?: boolean // молчат сервисные алерты сервера: серым с пометкой (backend app/alert_category.py)
   fix?: () => void // починили: закрыть алерт сейчас (FixedDialog.tsx)
 }
@@ -126,7 +139,7 @@ export function OvRows({ rows }: { rows: OvRow[] }) {
         <div key={n} className="ov-issue">
           <span className={`lk-dot ${i.dev || i.muted ? 'lk-dot-idle' : i.tone === 't-down' ? 'lk-dot-bad' : 'lk-dot-warn'}`} />
           <span className={`ov-issue-text${i.dev || i.muted ? ' muted' : ''}`}>
-            {i.dev ? t('разработка: {text}', { text: i.text }) : i.muted ? t('заглушено: {text}', { text: i.text }) : i.text}
+            {i.dev ? quietText(i.dev, i.text, t) : i.muted ? t('заглушено: {text}', { text: i.text }) : i.text}
           </span>
           {sinceShort(i.since, t) && <span className="muted small">{sinceShort(i.since, t)}</span>}
           {i.fix && (

@@ -1,4 +1,4 @@
-import type { BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
+import type { AlertMode, BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
 import { tr } from './i18n'
 import { fmtBytes } from './units'
 
@@ -103,12 +103,21 @@ export function srvRamPct(s: Server): number | null {
 // since - с какого момента проблема видна (ISO): для "Что сломано" - "2 дн"
 // section и srv - куда вести с главной, если проблема не про карточку сервера (см. ServerProblem)
 // level - уровень с бэкенда (тот же, что у алерта): по нему мьют вида с уровнем (units@1)
-// dev - сервер разработки, вид приложения (backend app/dev_mode.py): как заглушенное, серым
+// dev - режим сервера об этом молчит (backend app/alert_mode.py): как заглушенное, серым
 // svc - заглушено только тем, что молчат сервисные алерты сервера (backend app/alert_category.py)
+export type QuietMode = Exclude<AlertMode, 'prod'>
 export type SrvIssue = {
   tone: 't-down' | 't-degraded'; text: string; sec?: string; mute?: string; kind?: string; since?: string | null
-  section?: 'kuber' | 'services' | 'backups' | 'docker'; srv?: boolean; level?: number; dev?: boolean
+  section?: 'kuber' | 'services' | 'backups' | 'docker'; srv?: boolean; level?: number; dev?: QuietMode
   listenPort?: number; svc?: boolean
+}
+
+// Режим сервера, который о чем-то молчит (backend app/alert_mode.py), у прода его нет
+export function quietMode(s: Server): QuietMode | undefined {
+  return s.alert_mode === 'dev' || s.alert_mode === 'critical' ? s.alert_mode : undefined
+}
+export function quietText(mode: QuietMode, text: string, t: (k: string, p?: Record<string, string | number>) => string): string {
+  return mode === 'critical' ? t('только аварии: {text}', { text }) : t('разработка: {text}', { text })
 }
 
 // Сколько длится проблема, коротко: "40 мин", "5 ч", "3 дн". Меньше минуты - пусто: только что
@@ -185,7 +194,7 @@ export function srvIssuesRaw(
   // же, что у алертов, считать их здесь второй раз незачем
   for (const p of s.problems ?? [])
     out.push({ tone: p.level >= 2 ? 't-down' : 't-degraded', text: p.text, sec: p.sec, mute: p.mute, kind: p.kind,
-      since: p.since, section: p.section, srv: p.srv, level: p.level, dev: p.dev, listenPort: p.listen_port })
+      since: p.since, section: p.section, srv: p.srv, level: p.level, dev: p.dev ? quietMode(s) : undefined, listenPort: p.listen_port })
   // с какого момента: панель запоминает начало проблемы каждого вида (alert_since)
   for (const i of out) if (i.since === undefined && i.kind) i.since = s.alert_since?.[i.kind] ?? null
   return out
@@ -240,15 +249,15 @@ export function srvIssues(
 }
 
 // Приглушенные проблемы сервера: на главной их нет, а в карточке раздел с такой проблемой серый с
-// пометкой, а не зеленый "все в порядке" рядом с "истёк" или "с проблемой 1". Сюда же виды
-// приложений на сервере разработки (dev): серым с пометкой "разработка"
+// пометкой, а не зеленый "все в порядке" рядом с "истёк" или "с проблемой 1". Сюда же то, о чем
+// молчит режим сервера (dev): серым с пометкой "разработка" или "только аварии"
 export function srvMuted(
   s: Server,
   t: (k: string, p?: Record<string, string | number>) => string,
 ): SrvIssue[] {
   const own = srvMutesNow(s, false)
   return srvIssuesRaw(s, t).flatMap((i) => (issueMuted(s, i, own)
-    ? [{ ...i, dev: false, svc: !srvIssueMuted(i, own) }] : i.dev ? [i] : []))
+    ? [{ ...i, dev: undefined, svc: !srvIssueMuted(i, own) }] : i.dev ? [i] : []))
 }
 
 // Известные проблемы сервера: что сломано и что про это написали

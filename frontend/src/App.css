@@ -3900,7 +3900,7 @@ tr.mt-off button.mt-what-btn { color: var(--text-muted); text-decoration: line-t
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
-/* сервер разработки (backend app/dev_mode.py) */
+/* режим алертов сервера: разработка, только аварии (backend app/alert_mode.py) */
 .type-chip.dev-chip {
   background: transparent;
   border: 1px dashed var(--border);
@@ -8877,7 +8877,8 @@ button.am-link.small { font-size: 0.82rem; }
 .se-note { margin: 0.3rem 0 0.8rem; }
 /* прод / разработка: переключатель и что это значит */
 .se-dev { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.8rem; margin: 0.5rem 0 0.2rem; }
-.se-dev .win-switch { flex: none; }
+.se-dev .win-switch { flex: 0 1 auto; flex-wrap: wrap; }
+.se-dev .win-btn { white-space: nowrap; }
 .se-dev > .small { flex: 1 1 16rem; min-width: 0; }
 .se-q { display: inline-flex; width: 15px; height: 15px; border-radius: 50%; border: 1px solid var(--border-strong); align-items: center; justify-content: center; font-size: 0.66rem; cursor: help; vertical-align: 1px; }
 .se-rows { display: flex; flex-direction: column; margin-top: 0.4rem; }
