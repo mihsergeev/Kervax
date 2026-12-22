@@ -33,13 +33,15 @@ async def _panel(tmp_path, monkeypatch):
     return engine, factory, sent
 
 
-async def _tick(factory, minute, *, flux=None, forecast=False, eta=72, mount="/data", pct=None):
+async def _tick(factory, minute, *, flux=None, forecast=False, eta=72, mount="/data", pct=None, taken=None):
     now = START + timedelta(minutes=minute)
     pct = 78 + minute / 300 if pct is None else pct
     report = {"clock_unix": now.timestamp(), "uptime_seconds": 100000 + minute * 60,
               "disks": [{"mount": mount, "used": round(pct * 100), "total": 10000}]}
     if flux is not None:
         report["flux"] = flux
+    if taken is not None:  # helper kubeexpiry-setup 0.7: the minute it last read Flux
+        report["extras"] = {"kube-flux": {"v": 1, "ts": int((START + timedelta(minutes=taken)).timestamp())}}
     async with factory() as session:
         srv = await session.scalar(select(Server))
         srv.last_seen, srv.last_report = now, report
@@ -84,6 +86,45 @@ async def test_flux_hour_new_object_and_recovery_are_not_duplicates(tmp_path, mo
     for minute in range(122, 145):
         await _tick(factory, minute, flux=_flux("flux-system/other", ready=True))
     assert len(sent) == 3 and sent[-1].startswith("✅")
+    await engine.dispose()
+
+
+async def test_dependency_not_ready_in_two_hourly_snapshots_is_silent(tmp_path, monkeypatch):
+    # the quick pass does not work: Ready comes from the hourly pass, and an instant of
+    # DependencyNotReady at two of them used to read as an hour of downtime
+    engine, factory, sent = await _panel(tmp_path, monkeypatch)
+    waiting = [dict(_flux()[0], kind="Kustomization", reason="DependencyNotReady")]
+    for minute in range(180):
+        await _tick(factory, minute, flux=waiting if minute < 120 else _flux(ready=True), taken=minute // 60 * 60)
+    assert sent == []
+    await engine.dispose()
+
+
+async def test_lasting_flux_failure_arrives_from_hourly_snapshots(tmp_path, monkeypatch):
+    engine, factory, sent = await _panel(tmp_path, monkeypatch)
+    for minute in range(120):
+        await _tick(factory, minute, flux=_flux(), taken=minute // 60 * 60)
+    assert sent == []
+    for minute in range(120, 200):
+        await _tick(factory, minute, flux=_flux(), taken=minute // 60 * 60)
+    assert len(sent) == 1 and "Flux не выкатывает" in sent[0]
+    await engine.dispose()
+
+
+async def test_helper_update_does_not_repeat_or_close_an_open_flux_alert(tmp_path, monkeypatch):
+    engine, factory, sent = await _panel(tmp_path, monkeypatch)
+    for minute in range(61):
+        await _tick(factory, minute, flux=_flux())
+    assert len(sent) == 1
+    for minute in range(61, 160):
+        await _tick(factory, minute, flux=_flux(), taken=minute // 5 * 5)
+    # the API server is away for five hours: the kept state is neither a recovery nor news
+    for minute in range(160, 460):
+        await _tick(factory, minute, flux=_flux(), taken=155)
+    assert len(sent) == 1
+    for minute in range(460, 480):
+        await _tick(factory, minute, flux=_flux(ready=True), taken=minute // 5 * 5)
+    assert len(sent) == 2 and sent[-1].startswith("✅")
     await engine.dispose()
 
 

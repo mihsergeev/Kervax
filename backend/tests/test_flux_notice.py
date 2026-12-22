@@ -74,7 +74,7 @@ def test_reason_and_message_changes_do_not_restart_same_failed_rollout():
 
 
 @pytest.mark.parametrize("kwargs", [{"observed": False}, {"sample_at": "invalid"}, {"sample_at": True},
-                                    {"sample_at": START.timestamp() - 901}])
+                                    {"sample_at": START.timestamp() - 2 * 3600}])
 def test_unknown_observation_breaks_episode_without_confirming_recovery(kwargs):
     result = run(60, previous=held(59)["eps"], **kwargs)
     assert result["eps"] == {} and not result["_complete"] and result["items"] == []
@@ -120,7 +120,7 @@ def test_stale_helper_snapshot_cannot_accumulate_hour_from_fresh_transport():
     for minute in range(61):
         result = run(minute, previous=result["eps"] if result else None, sample_at=START.timestamp())
         assert result["items"] == []
-    assert not result["_complete"] and result["eps"] == {}
+    assert not result["_complete"] and result["eps"]["Kustomization|demo/apps"]["held"] == 0
 
 
 def test_regressing_helper_timestamp_restarts_confirmation():
@@ -134,3 +134,78 @@ def test_regressing_helper_timestamp_restarts_confirmation():
 def test_corrupt_persisted_episode_cannot_inherit_old_since():
     prior = {"Kustomization|demo/apps": {"since": START.isoformat(), "last": "broken"}}
     assert run(60, previous=prior)["items"] == []
+
+
+def snapshots(minutes, until, objects=None, previous=None, start=0, **kwargs):
+    """Reports every minute, helper snapshots at the given minutes: the first minute that qualifies."""
+    state = previous
+    for minute in range(start, until + 1):
+        taken = max(m for m in minutes if m <= minute)
+        result = run(minute, objects(taken) if objects else None, state,
+                     sample_at=(START + timedelta(minutes=taken)).timestamp(), **kwargs)
+        state = result["eps"]
+        if result["items"]:
+            return minute
+    return None
+
+
+def test_frequent_snapshots_qualify_after_the_hour_as_before():
+    assert snapshots(range(0, 200, 5), 199) == 60
+    # one or two passes lost to a restart of the API server do not start the hour over
+    assert snapshots([m for m in range(0, 200, 5) if m not in (20, 25)], 199) == 60
+
+
+def test_two_hourly_snapshots_are_not_an_hour_of_downtime():
+    # the false alert: DependencyNotReady for an instant at two full passes, an hour apart
+    def seen(taken):
+        return [resource(ready=taken >= 120, reason="DependencyNotReady")]
+    assert snapshots(range(0, 600, 60), 599, seen) is None
+
+
+@pytest.mark.parametrize("step_min, hold, expected", [(60, flux.DOWN_HOLD, 120), (61, flux.DOWN_HOLD, 122),
+                                                      (60, flux.STALE_HOLD, 120), (120, flux.DOWN_HOLD, 240)])
+def test_lasting_failure_still_arrives_where_the_quick_pass_does_not_work(step_min, hold, expected):
+    assert snapshots(range(0, 900, step_min), 899, hold_seconds=hold) == expected
+
+
+def test_gap_counts_for_half_of_the_hold_at_most():
+    # broken for 35 minutes, the API server is away for an hour, still broken
+    assert snapshots([*range(0, 40, 5), 95, 100], 200) == 95
+    assert snapshots([*range(0, 25, 5), 85, 90, 95, 100], 200) == 95
+    # nobody looked for longer than a snapshot stays valid: the hour starts over
+    late = [*range(0, 55, 5), *range(300, 400, 5)]
+    assert snapshots(late, 399) == 360
+
+
+def test_unknown_reports_keep_the_snapshot_count_but_say_nothing():
+    first = run(0, sample_at=START.timestamp())
+    lost = run(3, previous=first["eps"], observed=False, reset=True, sample_at=START.timestamp())
+    assert lost["eps"] == first["eps"] and lost["items"] == [] and not lost["_complete"]
+    old = run(200, previous=first["eps"], sample_at=START.timestamp())
+    assert old["eps"] == first["eps"] and old["items"] == [] and not old["_complete"]
+
+
+def test_snapshot_age_is_taken_by_the_clock_of_the_node():
+    skew = 5 * 3600
+    kwargs = {"sample_at": START.timestamp() - skew, "clock": START.timestamp() - skew + 60}
+    assert run(1, **kwargs)["raw"] == 1
+    assert run(1, sample_at=START.timestamp() - skew)["raw"] == 0
+
+
+def test_switch_between_reports_and_snapshots_starts_over():
+    legacy = held(59)
+    assert run(60, previous=legacy["eps"], sample_at=(START + timedelta(minutes=60)).timestamp())["items"] == []
+    sampled = run(0, sample_at=START.timestamp())
+    sampled["eps"]["Kustomization|demo/apps"]["last"] = (START + timedelta(minutes=59)).isoformat()
+    assert run(60, previous=sampled["eps"])["items"] == []
+
+
+@pytest.mark.parametrize("report", [{}, {"extras": None}, {"extras": {"kube-flux": []}},
+                                    {"extras": {"kube-flux": {"v": 2, "ts": 5}}},
+                                    {"extras": {"kube-flux": {"v": 1, "ts": "x"}}}, {"flux_ts": 5}])
+def test_helper_without_a_snapshot_time_keeps_the_old_contract(report):
+    assert flux.snapshot_at(report) is None
+
+
+def test_snapshot_time_comes_from_the_block_of_the_helper():
+    assert flux.snapshot_at({"extras": {"kube-flux": {"v": 1, "ts": 1766400000}}}) == 1766400000

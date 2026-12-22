@@ -7458,7 +7458,7 @@ def _server_conditions(s: Server, now: datetime,
                          if isinstance(flux_items, list) else None)
             cx = flux_notice.step(state.get(f"{key}_eps"), inventory, now, hold_seconds=max(hold, sustain_s),
                                   observed=online and report_fresh and notice_observed, reset=report_epoch,
-                                  sample_at=rep.get("flux_ts"))
+                                  sample_at=flux_notice.snapshot_at(rep), clock=rep.get("clock_unix"))
             roots = [f for f in inventory or [] if isinstance(f, dict) and f.get("ready") is False
                      and (f.get("reason") is None or isinstance(f.get("reason"), str))
                      and f.get("reason") not in flux_notice.TRANSIENT | {"DependencyNotReady"}]
