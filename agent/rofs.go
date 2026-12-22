@@ -122,7 +122,8 @@ func fstabRootRW(fstab string) bool {
 }
 
 // diskMounts - по одной точке на ФС: верхняя из стоящих друг на друге (иначе состояние было бы от одной
-// ФС, а размер от другой) и, если есть выбор, корень ФС, а не bind каталога внутри. stat - номер
+// ФС, а размер от другой) и, если есть выбор, корень ФС, а не bind каталога внутри. "/" остается собой
+// всегда: у ostree он сам bind, а корень его ФС стоит в /sysroot. stat - номер
 // устройства по пути; dead - вторым списком, какие ФС остановлены (xfsDead).
 func diskMounts(all []mountEnt, stat func(string) (uint64, error)) (out []mountEnt, dead []bool) {
 	covered, listed := map[[2]string]bool{}, map[uint64]bool{}
@@ -155,7 +156,7 @@ func diskMounts(all []mountEnt, stat func(string) (uint64, error)) (out []mountE
 		case !seen:
 			at[dev] = len(out)
 			out, dead = append(out, e), append(dead, stopped)
-		case e.whole && !out[i].whole:
+		case e.mount == "/", e.whole && !out[i].whole && out[i].mount != "/":
 			out[i], dead[i] = e, stopped
 		}
 	}
@@ -212,8 +213,14 @@ func writeState(root string, e mountEnt, host []mountEnt, dead bool, fstab strin
 	}
 	// ядро запоминает права корня: на мертвом диске их уже не прочитать, и ext4Shut каталог не откроет
 	_ = syscall.Access(e.mount, 4)
-	if dev := ext4Doubt(root, e.dev); dev != "" {
-		return ext4Shut(root, dev, e.mount, fsyncDir, readKmsg)
+	dev, gone := ext4Doubt(root, e)
+	if dev != "" {
+		st = ext4Shut(root, dev, func(urgent bool) error {
+			return askFsync(superID(root, dev), e.mount, time.Now(), urgent, fsyncDir)
+		}, readKmsg)
+	}
+	if gone && st == roNone {
+		return roUnknown // диска уже нет, но ядро запись еще не закрывало
 	}
 	return st
 }
@@ -255,21 +262,41 @@ func xfsDead(fs string, err error) bool {
 	return fs == "xfs" && err == syscall.EIO
 }
 
-// ext4Doubt - имя устройства, если ext4 могла закрыть запись, а mountinfo показывает rw: ошибки у ФС
-// были, а ядро из тех, что о закрытии молчат. С 6.12 (и в стабильных 5.15.168+, 6.1.113+, 6.6.57+) флаг
-// ro при ошибке не ставится, а emergency_ro появился только в 6.15: там mountinfo говорит сам. Счетчик
-// ошибок хранится на диске и переживает монтирование: это повод проверить, а не ответ.
-func ext4Doubt(root, dev string) string {
-	link, err := os.Readlink(filepath.Join(root, "/sys/dev/block", dev))
-	if err != nil {
-		return ""
+// ext4Doubt - имя устройства, если ext4 могла закрыть запись, а mountinfo показывает rw. Ядра до 5.14
+// ставят при ошибке флаг ro, с 6.15 есть emergency_ro: там mountinfo говорит сам. Между ними (6.12,
+// стабильные 5.15.168+, 6.1.113+, 6.6.57+ и 5.14 из RHEL 9) о закрытии там ни слова. Повод проверить, но
+// не ответ - ошибки у ФС: счетчик хранится на диске и переживает монтирование. gone - диск пропал с шины:
+// ссылки на него в /sys уже нет, а счетчик ядро не трогает. У dm и LVM поверх него ссылка остается, и
+// ошибки считаются.
+func ext4Doubt(root string, e mountEnt) (dev string, gone bool) {
+	kernel := sysWord(root, "/proc/sys/kernel/osrelease")
+	if verCmp(kernel, "5.14") < 0 || verCmp(kernel, "6.15") >= 0 {
+		return "", false
 	}
-	name := filepath.Base(link)
-	if n := sysWord(root, "/sys/fs/ext4", name, "errors_count"); n == "" || n == "0" ||
-		verCmp(sysWord(root, "/proc/sys/kernel/osrelease"), "6.15") >= 0 {
-		return ""
+	link, err := os.Readlink(filepath.Join(root, "/sys/dev/block", e.dev))
+	if gone = err != nil; gone {
+		if link, err = os.Readlink(filepath.Join(root, e.src)); err != nil { // /dev/disk/by-uuid/...
+			link = e.src
+		}
 	}
-	return name
+	dev = filepath.Base(link)
+	if gone && superID(root, dev) == 0 {
+		return "", true // /dev/root: имени не узнать
+	}
+	if n := sysWord(root, "/sys/fs/ext4", dev, "errors_count"); !gone && (n == "" || n == "0") {
+		return "", false
+	}
+	return dev, gone
+}
+
+// superID - номер каталога смонтированной ФС в /sys. Ядро раздает их по кругу, и у того же раздела,
+// смонтированного заново, он другой, а номера монтирований в mountinfo сразу идут в дело снова.
+func superID(root, dev string) uint64 {
+	var st syscall.Stat_t
+	if syscall.Stat(filepath.Join(root, "/sys/fs/ext4", dev), &st) != nil {
+		return 0
+	}
+	return uint64(st.Ino)
 }
 
 func sysWord(path ...string) string {
@@ -277,28 +304,33 @@ func sysWord(path ...string) string {
 	return strings.TrimSpace(string(b))
 }
 
-// ext4Shut - закрыта ли запись, со слов самого ядра. fsync корня раздела (открыт на чтение) у закрытой ext4
-// на 6.6+ сразу дает EIO или EROFS, у живой проходит и ничего на диск не пишет. На 5.15 и 6.1 он проходит и
-// у закрытой (ее держит только оборванный журнал ФС). Там, и когда каталог не открыть, ответ - в журнале ядра.
-func ext4Shut(root, dev, mount string, sync func(string) error, kmsg func(func(string)) bool) string {
-	err := sync(mount)
-	var pe *os.PathError
-	refused := errors.As(err, &pe) && pe.Op == "sync" && (pe.Err == syscall.EIO || pe.Err == syscall.EROFS)
-	flagged := verCmp(sysWord(root, "/proc/sys/kernel/osrelease"), "6.6") >= 0
-	if err == nil && flagged || !flagged && sysWord(root, "/sys/fs/ext4", dev, "journal_task") == "<none>" {
-		return roNone // до 6.6 без журнала ФС закрыть запись нечем: ошибка есть, а ext4 пишет дальше
-	}
-	st := roUnknown // строки о разделе журнал ядра мог уже вытеснить
+// ext4Shut - закрыта ли запись, со слов самого ядра: из его журнала, а если строки о разделе оттуда уже
+// вытеснены - по fsync корня раздела (открыт на чтение). У закрытой ext4 на 6.6+ он сразу дает EIO или
+// EROFS, у живой проходит и ничего на диск не пишет. На 5.15 и 6.1 он проходит и у закрытой (ее держит
+// только оборванный журнал ФС): там отвечает один журнал ядра.
+func ext4Shut(root, dev string, ask func(urgent bool) error, kmsg func(func(string)) bool) string {
+	st := roUnknown
 	if !kmsg(func(msg string) { st = ext4Said(st, dev, msg) }) {
 		st = roUnknown
 	}
-	switch {
-	case refused && st == roUnknown:
+	flagged := verCmp(sysWord(root, "/proc/sys/kernel/osrelease"), "6.6") >= 0
+	// до 6.6 без журнала ФС закрыть запись нечем: ядро пишет, что закрыло, а ext4 пишет дальше
+	open := !flagged && sysWord(root, "/sys/fs/ext4", dev, "journal_task") == "<none>"
+	if st == roError && !open {
 		return roError
-	case st == roNone && err != nil && !errors.Is(err, syscall.EACCES):
-		return roUnknown // отказал или молчит диск, а ФС ядро не закрывало
 	}
-	return st
+	err := ask(st != roNone)
+	var pe *os.PathError
+	switch {
+	case errors.As(err, &pe) && pe.Op == "sync" && (pe.Err == syscall.EIO || pe.Err == syscall.EROFS):
+		if st == roNone {
+			return roUnknown // отказал диск, а ФС ядро не закрывало
+		}
+		return roError
+	case err == nil && flagged, (err == nil || errors.Is(err, syscall.EACCES)) && (open || st == roNone):
+		return roNone
+	}
+	return roUnknown
 }
 
 // ext4Said - что строка журнала ядра меняет в состоянии раздела. Время строк не сверяем: их порядок
@@ -317,24 +349,54 @@ func ext4Said(st, dev, msg string) string {
 	return st
 }
 
-const fsyncWait = 3 * time.Second
+const (
+	fsyncWait  = 3 * time.Second
+	fsyncEvery = time.Minute
+)
 
-var fsyncBusy sync.Map // точки, где fsync еще не вернулся
+type fsyncProbe struct {
+	busy, asked bool
+	err         error
+	next        time.Time
+}
 
-// fsyncDir - fsync каталога, но не дольше fsyncWait: на зависшем диске он не вернется вовсе, а отчет
-// ждать не должен.
-func fsyncDir(dir string) error {
-	if _, busy := fsyncBusy.LoadOrStore(dir, true); busy {
-		return os.ErrDeadlineExceeded
+var (
+	fsyncMu     sync.Mutex
+	fsyncProbes = map[uint64]*fsyncProbe{} // по superID
+)
+
+// askFsync - ответ fsync корня раздела, не старше fsyncEvery. Пока каталог открыт, umount получает busy, а
+// на медленном диске это доли секунды: поэтому не чаще раза в минуту, а только что смонтированный раздел,
+// о котором уже сказал журнал ядра (urgent=false), минуту не трогаем вовсе. На зависшем диске fsync не
+// вернется, а отчет ждать не должен: второй не запускаем, запоздавший ответ достанется следующему отчету.
+func askFsync(id uint64, dir string, now time.Time, urgent bool, run func(string) error) error {
+	fsyncMu.Lock()
+	for k, p := range fsyncProbes {
+		if k != id && !p.busy && now.Sub(p.next) > fsyncEvery {
+			delete(fsyncProbes, k) // отмонтирован
+		}
 	}
+	p := fsyncProbes[id]
+	if p == nil {
+		p = &fsyncProbe{next: now.Add(fsyncEvery)}
+		fsyncProbes[id] = p
+	}
+	busy, err := p.busy, p.err
+	if busy || now.Before(p.next) && (p.asked || !urgent) {
+		fsyncMu.Unlock()
+		if busy {
+			return os.ErrDeadlineExceeded
+		}
+		return err
+	}
+	p.busy, p.asked, p.next = true, true, now.Add(fsyncEvery)
+	fsyncMu.Unlock()
 	done := make(chan error, 1)
 	go func() {
-		f, err := os.Open(dir)
-		if err == nil {
-			err = f.Sync()
-			f.Close()
-		}
-		fsyncBusy.Delete(dir)
+		err := run(dir)
+		fsyncMu.Lock()
+		p.busy, p.err = false, err
+		fsyncMu.Unlock()
 		done <- err
 	}()
 	select {
@@ -343,4 +405,13 @@ func fsyncDir(dir string) error {
 	case <-time.After(fsyncWait):
 		return os.ErrDeadlineExceeded
 	}
+}
+
+func fsyncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }

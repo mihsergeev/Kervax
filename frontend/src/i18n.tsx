@@ -1200,8 +1200,8 @@ const EN: Record<string, string> = {
   'Корень только для чтения, хотя в /etc/fstab он с записью: сервисы писать на него не могут.':
     'The root partition is read-only although /etc/fstab mounts it read-write: services cannot write to it.',
   'запись: неизвестно': 'writes: unknown',
-  'Агент не смог узнать, пишется ли раздел, поэтому алерта не будет. Так бывает, когда /proc закрыт (hidepid), само устройство только для чтения, та же файловая система смонтирована где-то еще только для чтения или у ext4 в суперблоке есть ошибки, а ядро о записи молчит. Проверить: sudo dmesg -T и запись файла на раздел.':
-    'The agent could not tell whether the partition is writable, so there will be no alert. This happens when /proc is restricted (hidepid), the device itself is read-only, the same file system is also mounted read-only elsewhere, or ext4 has errors in its superblock and the kernel does not say whether writes work. To check: sudo dmesg -T and writing a file to the partition.',
+  'Агент не смог узнать, пишется ли раздел, поэтому алерта не будет. Так бывает, когда /proc закрыт (hidepid), само устройство только для чтения, та же файловая система смонтирована где-то еще только для чтения, у ext4 в суперблоке есть ошибки, а ядро о записи молчит, или диск пропал из системы, а ядро запись еще не закрыло. Проверить: sudo dmesg -T и запись файла на раздел.':
+    'The agent could not tell whether the partition is writable, so there will be no alert. This happens when /proc is restricted (hidepid), the device itself is read-only, the same file system is also mounted read-only elsewhere, ext4 has errors in its superblock and the kernel does not say whether writes work, or the disk is gone from the system and the kernel has not stopped writes yet. To check: sudo dmesg -T and writing a file to the partition.',
   'Раздел смонтирован только для чтения, алерта об этом нет.': 'The partition is mounted read-only, there is no alert about it.',
   'smartmontools не установлен, SMART не читается: его ставит helper diskhealth-setup.':
     'smartmontools is not installed, so SMART is not read: the diskhealth-setup helper installs it.',

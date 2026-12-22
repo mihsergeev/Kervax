@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const rofsFstab = "# <fs> <mount> <type> <options>\nUUID=11111111-2222 / ext4 errors=remount-ro 0 1\n" +
@@ -166,6 +167,11 @@ func TestDiskMounts(t *testing.T) {
 		{"подтомы btrfs - отдельные разделы, bind внутрь - нет", "65 30 0:61 /@ / rw - btrfs /dev/sdb1 rw,subvolid=256,subvol=/@\n" +
 			"66 65 0:61 /@home /home rw - btrfs /dev/sdb1 rw,subvolid=257,subvol=/@home\n67 65 0:61 /@/opt/x /opt/x rw - btrfs /dev/sdb1 rw,subvolid=256,subvol=/@",
 			map[string]string{"/": "0:70", "/home": "0:71", "/opt/x": "0:70"}, []string{"/ 0:61", "/home 0:61"}},
+		{"ostree: / - bind, корень его ФС в /sysroot", "60 1 252:4 /ostree/deploy/x/deploy/a.0 / rw - xfs /dev/vda4 rw\n" +
+			"61 60 252:4 /ostree/deploy/x/var /var rw - xfs /dev/vda4 rw\n62 60 252:4 / /sysroot ro - xfs /dev/vda4 rw",
+			map[string]string{"/": "252:4", "/var": "252:4", "/sysroot": "252:4"}, []string{"/ 252:4"}},
+		{"то же, /sysroot раньше по списку", "62 60 252:4 / /sysroot ro - xfs /dev/vda4 rw\n60 1 252:4 /ostree/deploy/x/deploy/a.0 / rw - xfs /dev/vda4 rw",
+			map[string]string{"/": "252:4", "/sysroot": "252:4"}, []string{"/ 252:4"}},
 		{"точка недоступна", "65 30 8:17 / /data rw - ext4 /dev/sdb1 rw", nil, nil},
 	} {
 		m, dead := diskMounts(parseMounts(strings.NewReader(c.info)), func(p string) (uint64, error) {
@@ -213,17 +219,28 @@ func TestExt4Shut(t *testing.T) {
 		return root
 	}
 	const k515, k612 = "5.15.0-208-generic", "6.12.90+deb13-amd64"
-	for _, c := range []struct{ name, count, kernel, dev, want string }{
-		{"ошибок нет", "0", k612, "253:0", ""},
-		{"ошибки были", "2", k612, "253:0", "dm-0"},
-		{"ошибки были, старое ядро", "2", k515, "253:0", "dm-0"},
-		{"ядро с emergency_ro говорит само", "2", "6.15.0-1-generic", "253:0", ""},
-		{"и новее", "2", "7.0.0-48-generic", "253:0", ""},
-		{"счетчика нет", "", k612, "253:0", ""},
-		{"устройства в sysfs нет", "2", k612, "253:9", ""},
+	for _, c := range []struct {
+		name, count, kernel, dev, src, want string
+		gone                                bool
+	}{
+		{"ошибок нет", "0", k612, "253:0", "/dev/mapper/x", "", false},
+		{"ошибки были", "2", k612, "253:0", "/dev/mapper/x", "dm-0", false},
+		{"ошибки были, 5.15", "2", k515, "253:0", "/dev/mapper/x", "dm-0", false},
+		{"RHEL 9: 5.14 с тем же изменением", "2", "5.14.0-570.12.1.el9_6.x86_64", "253:0", "/dev/mapper/x", "dm-0", false},
+		{"ядро ставит флаг ro само", "2", "5.10.0-32-amd64", "253:0", "/dev/mapper/x", "", false},
+		{"и диск там пропал", "0", "5.4.0-200-generic", "8:16", "/dev/dm-0", "", false},
+		{"ядро с emergency_ro говорит само", "2", "6.15.0-1-generic", "253:0", "/dev/mapper/x", "", false},
+		{"и новее", "2", "7.0.0-48-generic", "253:0", "/dev/mapper/x", "", false},
+		{"счетчика нет", "", k612, "253:0", "/dev/mapper/x", "", false},
+		{"диск пропал с шины, ошибок ядро не сосчитало", "0", k612, "8:16", "/dev/dm-0", "dm-0", true},
+		{"диск пропал, осталась ссылка udev", "0", k515, "8:16", "/dev/by-uuid", "dm-0", true},
+		{"диск пропал, имени не узнать", "0", k612, "8:1", "/dev/root", "", true},
 	} {
-		if got := ext4Doubt(mk(t, c.count, c.kernel, "77"), c.dev); got != c.want {
-			t.Errorf("%s: %q", c.name, got)
+		root := mk(t, c.count, c.kernel, "77")
+		_ = os.MkdirAll(filepath.Join(root, "dev"), 0o755)
+		_ = os.Symlink("../dm-0", filepath.Join(root, "/dev/by-uuid"))
+		if got, gone := ext4Doubt(root, mountEnt{dev: c.dev, src: c.src}); got != c.want || gone != c.gone {
+			t.Errorf("%s: %q %v", c.name, got, gone)
 		}
 	}
 
@@ -267,7 +284,7 @@ func TestExt4Shut(t *testing.T) {
 		{"5.15: ФС без журнала пишет и после ошибки", k515, "<none>", nil, []string{mounted, shut}, roNone},
 		{"6.1: ошибка, пока раздел намеренно ro, потом remount,rw", "6.1.0-59-amd64", "77", nil, []string{mounted, failed, again}, roNone},
 	} {
-		got := ext4Shut(mk(t, "2", c.kernel, c.journal), "dm-0", "/data", func(string) error { return c.err }, func(each func(string)) bool {
+		got := ext4Shut(mk(t, "2", c.kernel, c.journal), "dm-0", func(bool) error { return c.err }, func(each func(string)) bool {
 			for _, m := range c.log {
 				each(m + "\n SUBSYSTEM=block\n")
 			}
@@ -277,7 +294,7 @@ func TestExt4Shut(t *testing.T) {
 			t.Errorf("%s: %q, нужно %q", c.name, got, c.want)
 		}
 	}
-	if got := ext4Shut(mk(t, "2", k515, "77"), "dm-0", "/data", func(string) error { return nil }, func(each func(string)) bool {
+	if got := ext4Shut(mk(t, "2", k515, "77"), "dm-0", func(bool) error { return nil }, func(each func(string)) bool {
 		each(shut)
 		return false
 	}); got != roUnknown {
@@ -291,8 +308,11 @@ func TestExt4Shut(t *testing.T) {
 		{"36 29 253:0 / /нет rw,relatime - xfs /dev/mapper/x rw", roNone},
 		{"36 29 253:0 / /нет rw,relatime - ext4 /dev/mapper/x rw", roUnknown},
 		{"36 29 253:0 / " + dir + " rw,relatime - ext4 /dev/mapper/x rw", roNone}, // живая со старой ошибкой
+		{"36 29 8:16 / " + dir + " rw,relatime - ext4 /dev/dm-0 rw", roUnknown},   // диск пропал, запись ядро не закрывало
+		{"36 29 8:1 / " + dir + " rw,relatime - ext4 /dev/root rw", roUnknown},
 	} {
 		m := parseMounts(strings.NewReader(c.line))
+		fsyncProbes = map[uint64]*fsyncProbe{} // ФС одна, а каталоги в строках разные
 		if got := writeState(root, m[0], m, false, ""); got != c.want {
 			t.Errorf("%s: %q, нужно %q", c.line, got, c.want)
 		}
@@ -307,21 +327,77 @@ func TestExt4Shut(t *testing.T) {
 	}
 }
 
-// Прошлый fsync так и не вернулся (диск завис): второй не запускаем, отчет не ждет
-func TestFsyncDirBusy(t *testing.T) {
-	dir := t.TempDir()
-	fsyncBusy.Store(dir, true)
-	if err := fsyncDir(dir); err != os.ErrDeadlineExceeded {
+// Открытый на время fsync каталог не дает отмонтировать раздел: спрашиваем раз в минуту, помним ответ, но
+// не дольше самого монтирования
+func TestAskFsync(t *testing.T) {
+	const id = 1 << 60
+	now, runs := time.Now(), 0
+	var answer error
+	ask := func(id uint64, at time.Duration, urgent bool) error {
+		return askFsync(id, "/data", now.Add(at), urgent, func(string) error { runs++; return answer })
+	}
+	eio := &os.PathError{Op: "sync", Err: syscall.EIO}
+	for _, c := range []struct {
+		name   string
+		id     uint64
+		at     time.Duration
+		urgent bool
+		answer error
+		want   error
+		runs   int
+	}{
+		{"журнал ядра ответил, раздел только смонтирован", id, 0, false, eio, nil, 0},
+		{"строки вытеснены раньше срока", id, 10 * time.Second, true, nil, nil, 1},
+		{"помним ответ", id, 40 * time.Second, true, eio, nil, 1},
+		{"прошла минута", id, 71 * time.Second, true, eio, eio, 2},
+		{"и отказ помним", id, 100 * time.Second, false, nil, eio, 2},
+		{"смонтирован заново", id + 1, 101 * time.Second, true, nil, nil, 3},
+		{"прежний ответ не дольше минуты", id, 131 * time.Second, false, nil, nil, 4},
+	} {
+		answer = c.answer
+		if got := ask(c.id, c.at, c.urgent); got != c.want || runs != c.runs {
+			t.Errorf("%s: %v, проб %d, нужно %v и %d", c.name, got, runs, c.want, c.runs)
+		}
+	}
+	_ = ask(id+2, time.Hour, false)
+	if fsyncMu.Lock(); len(fsyncProbes) != 1 {
+		t.Errorf("отмонтированные не забыты: %d", len(fsyncProbes))
+	}
+	fsyncMu.Unlock()
+
+	// диск завис: второй fsync не запускаем, запоздавший ответ достается следующему отчету
+	hold := make(chan struct{})
+	hung := func(string) error { runs++; <-hold; return nil }
+	runs = 0
+	if err := askFsync(id+3, "/data", now, true, hung); err != os.ErrDeadlineExceeded {
 		t.Error(err)
 	}
-	fsyncBusy.Delete(dir)
-	if err := fsyncDir(dir); err != nil {
+	if err := askFsync(id+3, "/data", now.Add(time.Hour), true, hung); err != os.ErrDeadlineExceeded || runs != 1 {
+		t.Error(err, runs)
+	}
+	close(hold)
+	for i := 0; i < 100 && ask(id+3, time.Second, true) != nil; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := ask(id+3, time.Second, true); err != nil || runs != 1 {
+		t.Error(err, runs)
+	}
+	if err := fsyncDir(filepath.Join(t.TempDir(), "нет")); !os.IsNotExist(err) {
 		t.Error(err)
 	}
-	if _, busy := fsyncBusy.Load(dir); busy {
-		t.Error("отметка осталась")
+}
+
+// Тот же раздел, смонтированный заново, - другая ФС: ответ о прежней к ней не относится
+func TestSuperID(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "/sys/fs/ext4/sdb")
+	if superID(root, "sdb") != 0 {
+		t.Error("ФС нет, а номер есть")
 	}
-	if err := fsyncDir(filepath.Join(dir, "нет")); !os.IsNotExist(err) {
-		t.Error(err)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if superID(root, "sdb") == 0 {
+		t.Error("номера нет")
 	}
 }
