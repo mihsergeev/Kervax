@@ -5824,6 +5824,25 @@ textarea:focus {
     padding-left: 0;
   }
 }
+/* скрипт root: видны сами действия, весь скрипт - по нажатию, на печати - всегда */
+.fix-cmd {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.fix-cmd-full {
+  display: none;
+}
+@media print {
+  .fix-cmd-full {
+    display: block;
+  }
+  .fix-cmd-short,
+  .fix-cmd-more {
+    display: none;
+  }
+}
 /* подробности под "подробнее": свернуто по умолчанию */
 .fix-more {
   margin-top: 0.55rem;

@@ -801,6 +801,10 @@ const EN: Record<string, string> = {
   'Заглушить алерты:': 'Snooze alerts:',
   'Заглушить:': 'Snooze:',
   'Копировать': 'Copy',
+  'Это сами действия. Кнопка копирует весь скрипт: перед ними проверка владельца и меток, строк: {n}.':
+    'These are the actions themselves. The button copies the whole script: before them it checks the owner and the labels, lines: {n}.',
+  'показать весь скрипт': 'show the whole script',
+  'свернуть проверку': 'hide the checks',
   'Скопировано': 'Copied',
   'Не удалось скопировать': 'Could not copy',
   'Сеанс изменился. Повторите действие.': 'The session changed. Try again.',

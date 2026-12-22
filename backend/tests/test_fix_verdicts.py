@@ -61,6 +61,21 @@ def test_frontend_translates_every_verdict_phrase():
     assert not [p for p in phrases if re.search(r'["$`!\\]', p)]
 
 
+def test_front_shows_the_actions_of_a_root_script():
+    """Проверки фронт прячет по строке MARK: разойдутся - карточка снова покажет десятки строк вместо пяти."""
+    src = ROOT / "frontend" / "src" / "FixSteps.tsx"
+    if not src.is_file():
+        pytest.skip("нет исходников фронта")
+    text = src.read_text(encoding="utf-8")
+    assert f"lines.indexOf('{compose_cmd.MARK}')" in text
+    rx = re.search(r"const ROOT_SCRIPT = /(.*)/gm\n", text).group(1)
+    cmd = compose_cmd.as_root(["dc up -d"], ["x=1"])
+    both = re.findall(rx, f"docker ps\n{cmd}\n{cmd}", re.M)
+    assert both == [f"x=1\n{compose_cmd.MARK}\ndc up -d"] * 2
+    # копируется весь скрипт, а не то, что видно
+    assert "navigator.clipboard.writeText(text)" in text
+
+
 def test_restart_says_whether_the_container_is_on_the_new_image(monkeypatch, tmp_path):
     (tmp_path / "stack").mkdir()
     (tmp_path / "stack" / "docker-compose.yml").write_bytes(b"services: {}\n")

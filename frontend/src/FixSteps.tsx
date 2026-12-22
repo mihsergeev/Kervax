@@ -83,15 +83,35 @@ function cmdText(cmd: string, lang: string, t: (s: string) => string): string {
   return lang === 'en' ? ECHO.reduce((c, s) => c.split(`${s}"`).join(`${t(s)}"`), cmd) : cmd
 }
 
+// Скрипт root (бэкенд: compose_cmd.as_root) - десятки строк проверок владельца путей и меток контейнера и
+// несколько строк дела после "# ---" (compose_cmd.MARK). short - только дело, hidden - сколько строк проверок.
+// null - обычная команда, прятать нечего
+const ROOT_SCRIPT = /^sudo sh -eu <<'KERVAX'\n\{\n([\s\S]*?)\n\}\nKERVAX$/gm
+function scriptActions(text: string): { short: string; hidden: number } | null {
+  let hidden = 0
+  const short = text.replace(ROOT_SCRIPT, (all: string, body: string) => {
+    const lines = body.split('\n')
+    const at = lines.indexOf('# ---')
+    if (at < 1) return all
+    hidden += at
+    return lines.slice(at + 1).join('\n')
+  })
+  return hidden ? { short, hidden } : null
+}
+
 // Команда шага с кнопкой "Копировать": английская панель показывает и копирует фразы проверки
-// по-английски (cmdText)
+// по-английски (cmdText). У скрипта root видны сами действия, проверки - по нажатию; копируется всегда весь
+// скрипт, печатается тоже
 export function FixCmd({ cmd, onCopy, className = '' }: { cmd: string; onCopy?: () => void; className?: string }) {
   const { t, lang } = useI18n()
   const [copied, setCopied] = useState(false)
+  const [open, setOpen] = useState(false)
   const text = cmdText(cmd, lang, t)
-  return (
+  const act = scriptActions(text)
+  const row = (
     <div className={`agent-advice-cmd ${className}`.trim()}>
-      <pre>{text}</pre>
+      {act && !open && <pre className="fix-cmd-short">{act.short}</pre>}
+      <pre className={act && !open ? 'fix-cmd-full' : undefined}>{text}</pre>
       <button type="button" className="ghost" onClick={async (e) => {
         e.stopPropagation()
         try {
@@ -107,6 +127,18 @@ export function FixCmd({ cmd, onCopy, className = '' }: { cmd: string; onCopy?: 
       }}>
         {copied ? t('Скопировано') : t('Копировать')}
       </button>
+    </div>
+  )
+  if (!act) return row
+  return (
+    <div className="fix-cmd">
+      {row}
+      <div className="fix-b-note fix-cmd-more">
+        {open ? '' : t('Это сами действия. Кнопка копирует весь скрипт: перед ними проверка владельца и меток, строк: {n}.', { n: act.hidden }) + ' '}
+        <button type="button" className="linklike" aria-expanded={open} onClick={(e) => { e.stopPropagation(); setOpen(!open) }}>
+          {open ? t('свернуть проверку') : t('показать весь скрипт')}
+        </button>
+      </div>
     </div>
   )
 }
