@@ -28,7 +28,7 @@
 - промолчанное, которое стало аварией (диск 85% -> 95%), - новый алерт, а не продолжение."""
 from __future__ import annotations
 
-from app import dev_mode, report_data, tg_fmt
+from app import dev_mode, oom, report_data, tg_fmt
 
 PROD, DEV, CRITICAL = "prod", "dev", "critical"
 MODES = (PROD, DEV, CRITICAL)
@@ -38,6 +38,7 @@ CRITICAL_KINDS = frozenset({"offline", "disk", "inode", "disk_health", "pressure
 _FAIL = 3  # критичный порог диска и отказ диска (fill_alert.CRIT, collector.disk_health_problems)
 
 MARK = "mq:"
+_CANCELLED = 2  # значение отметки: сообщение было в очереди и отменено, лента событий вида открыта
 # где лежит "алерт открыт" у видов, у которых это не alert_state["<вид>"]
 _STATE = {"backup_rotation": "rotation_stale", "backup_lock": "backup_locks", "backup_check": "backup_checks",
           "backup_prune": "backup_prunes", "backup_repo": "backup_repos"}
@@ -81,10 +82,11 @@ def quiet_now(s, kind: str, level: int) -> bool:
 
 def said_outage(kind: str, text: str) -> bool:
     """Авария ли это, по тексту сообщения: для отправленных до появления notice["critical"]. Критичный
-    уровень - первым эмодзи, кончившаяся память - своими словами (mem_starve.what, oom.WHAT_HOST)."""
+    уровень - первым эмодзи, кончившаяся память - своими словами (mem_starve.what). У oom - только
+    про весь сервер (oom.WHAT_HOST): лимит контейнера и счетчик ядра без журнала - не авария."""
     if kind in ("disk", "inode", "disk_health"):
         return text.startswith(tg_fmt.LEVEL[_FAIL])
-    return kind in ("pressure", "oom") and "Кончилась память" in text
+    return (kind == "pressure" and "Кончилась память" in text) or (kind == "oom" and oom.WHAT_HOST in text)
 
 
 def quiet_message(mode: str, kind: str, notice: dict | None, text: str = "") -> bool:
@@ -133,7 +135,7 @@ def cancelled(st: dict, message) -> dict:
     key, notice = _key(message), getattr(message, "notice", None) or {}
     if notice.get("phase") == "event" and not str(notice.get("occurrence")).startswith("flap:"):
         return st
-    return {**st, MARK + key: 1} if is_open(st, key) or st.get(f"flap_{key}_muted") else st
+    return {**st, MARK + key: _CANCELLED} if is_open(st, key) or st.get(f"flap_{key}_muted") else st
 
 
 def _key(message) -> str:
@@ -157,7 +159,7 @@ def split_fires(sid: int, mode: str, before: dict, st: dict, msgs: list, states:
         # у разового события (перезагрузка, OOM) отбоя нет, у серии мигания есть
         elif ((notice.get("phase") != "event" or str(notice.get("occurrence")).startswith("flap:"))
                 and not _told(before, key)):
-            now_apply.append((sid, MARK + key, 1))
+            now_apply.append((sid, MARK + key, st.get(MARK + key) or 1))
     if keep or not msgs:
         return keep, states
     now_apply.extend(states)
@@ -165,10 +167,16 @@ def split_fires(sid: int, mode: str, before: dict, st: dict, msgs: list, states:
 
 
 def split_recoveries(sid: int, st: dict, msgs: list, states: list, now_apply: list) -> tuple[list, list]:
-    """Отбои одного сервера: уходят только те, о чьей беде говорили, в любом режиме."""
+    """Отбои одного сервера: уходят только те, о чьей беде говорили, в любом режиме. Отбой беды,
+    отмененной в очереди, в очередь идет с пометкой: он закроет ленту вида, а отправка его отбросит.
+    С открытой лентой следующая такая же беда сошла бы за повтор и не пришла."""
     keep, drop = [], []
     for m in msgs:
-        (drop if st.get(MARK + _key(m)) else keep).append(m)
+        mark = st.get(MARK + _key(m))
+        (drop if mark else keep).append(m)
+        if mark == _CANCELLED:
+            m.unsaid = True
+            keep.append(m)
     if not drop:
         return keep, states
     # "<вид>_was" - о чем говорили в прошлый раз: по нему скорое возвращение считается повтором и молчит

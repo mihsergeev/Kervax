@@ -292,14 +292,24 @@ async def _episode_fires(session, row) -> tuple[list, bool]:
 
 
 async def _unsaid_recovery(session, row, message, source) -> bool:
-    """Отбой в режиме "только аварии", а сама беда до чата не дошла: пока ждала очереди, сервер
-    перевели в этот режим и ее отменили. Отбой об аварии уходит."""
-    if alert_mode.of(source) != alert_mode.CRITICAL or not row.get("stream_key"):
+    """Отбой, а сама беда до чата не дошла: пока ждала очереди, сервер перевели в тихий режим и ее
+    отменили. Режим с тех пор могли вернуть. Отбой об аварии уходит."""
+    if not row.get("stream_key"):
         return False
     fires, said = await _episode_fires(session, row)
-    return bool(fires) and not said and all(
-        alert_mode.quiet_message(alert_mode.CRITICAL, m.kind, getattr(m, "notice", None), str(m))
-        for m in (unpack(event.payload["message"]) for event in fires))
+    if said:
+        return False
+    if (getattr(message, "notice", None) or {}).get("unsaid"):
+        return True  # отменена вся (alert_mode.split_recoveries); событий беды в ленте может уже не быть
+    for event in fires:
+        fire = unpack(event.payload["message"])
+        if alert_mode.quiet_message(alert_mode.of(source), fire.kind, getattr(fire, "notice", None), str(fire)):
+            continue
+        jobs = list(await session.scalars(select(NotificationDelivery).where(
+            NotificationDelivery.event_id == event.id)))
+        if not jobs or not all((job.target or {}).get("mode_changed") for job in jobs):
+            return False
+    return bool(fires)
 
 
 async def _mark_unsaid(factory, cancelled) -> None:
@@ -957,9 +967,10 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
                 deferred[wanted].append(row["id"])
                 continue
             if not wanted:
-                obsolete.append(row["id"])
                 if row.get("mode_cancelled"):
                     unsaid.append((row, message))
+                else:
+                    obsolete.append(row["id"])
                 continue
             message = getattr(message, "delivery_replacement", message)
             configuration = await _configuration(factory, cfg, row, message)
@@ -984,6 +995,8 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
                            error="DestinationChanged")
     if unsaid:
         await _mark_unsaid(factory, unsaid)  # до закрытия строк: оборвется - отмена повторится
+        await store.finish(factory, [row["id"] for row, _ in unsaid], owner, "superseded", checked_at,
+                           target_patch={"mode_changed": True})  # для отбоя: _unsaid_recovery
     if obsolete:
         await store.finish(factory, obsolete, owner, "superseded", checked_at)
     if not allowed:

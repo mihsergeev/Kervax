@@ -73,13 +73,15 @@ class Node:
         self.psi: dict = {}
         self.mounts: dict[str, int] = {}  # еще разделы: точка монтирования -> %
         self.inodes = 0
+        self.spins = 0  # счетчик перезапусков юнита app-loop.service
 
     def report(self) -> dict:
         ts = int(self.at.timestamp())
         units = [{"unit": "app-worker.service", "type": "simple", "result": "exit-code", "status": 1, "since": ts - 600,
                   "log": ["app-worker.service: Main process exited, code=exited, status=1/FAILURE"]}] if self.unit else []
         extras = {
-            "units": {"v": 1, "ts": ts - 30, "units": units, "fix": True},
+            "units": {"v": 1, "ts": ts - 30, "units": units, "fix": True,
+                      "restarting": [{"unit": "app-loop.service", "n": self.spins}] if self.spins else []},
             "disk-health": {"v": 1, "ts": ts - 30, "disks": self.disks,
                             "raid": [{"dev": "md0", "level": "raid1", "total": 2, "active": self.raid, "state": "active"}]},
         }
@@ -586,6 +588,64 @@ async def test_disk_episode_closes_at_the_critical_threshold(node):
     assert await node.run(240, alert_mode="prod") == []  # о 85% промолчали: на проде не залп
 
 
+@pytest.mark.calm
+@pytest.mark.parametrize("field", ["disk", "inodes"])
+async def test_disk_full_again_after_partial_recovery(node, field):
+    """Последним человек видел "ниже критичного порога": повтор молчит полчаса, а не 3 часа."""
+    await node.run(3, alert_mode="critical")
+    setattr(node, field, 97)
+    assert len(await node.run(6)) == 1
+    for _ in range(2):
+        setattr(node, field, 85)
+        got = await node.run(90)
+        assert len(got) == 1 and "ниже критичного порога" in got[0], got
+        setattr(node, field, 98)
+        assert await node.run(24) == []
+        got = await node.run(12)
+        assert len(got) == 1 and "✅" not in got[0], got
+        assert await node.run(240) == []
+    setattr(node, field, 85)
+    assert len(await node.run(90)) == 1
+    setattr(node, field, 98)
+    assert await node.run(15) == []
+    setattr(node, field, 40)
+    assert await node.run(90) == []  # о повторе не говорили, отбой тоже молчит
+    setattr(node, field, 98)
+    got = await node.run(36)
+    assert len(got) == 1 and "✅" not in got[0], got
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("mode", ["critical", "prod"])
+async def test_disk_full_again_after_full_recovery_waits_as_before(node, mode):
+    await node.run(3, alert_mode=mode)
+    node.disk = 97
+    assert len(await node.run(6)) == 1
+    node.disk = 40
+    got = await node.run(90)
+    assert len(got) == 1 and "✅" in got[0], got
+    node.disk = 98
+    assert await node.run(165) == []
+    assert len(await node.run(30)) == 1
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("minutes", [6, 21, 45])
+@pytest.mark.parametrize("low", [94, 91, 90])
+async def test_disk_swinging_at_the_threshold_is_one_alert(node, low, minutes):
+    await node.run(3, alert_mode="critical")
+    got = []
+    for _ in range(max(3, 240 // minutes)):
+        node.disk = 96
+        got += await node.run(minutes - 3)
+        node.disk = low
+        got += await node.run(minutes - 3)
+    assert len(got) == 1 and "96%" in got[0], got
+    node.disk = 40
+    got = await node.run(90)
+    assert len(got) == 1 and "✅" in got[0], got
+
+
 @pytest.mark.parametrize("field", ["disk", "inode"])
 async def test_second_full_mount_is_news(node, field, monkeypatch):
     """/data давно на 96%, потом заполнился /: о нем говорили бы впервые."""
@@ -615,10 +675,20 @@ async def test_second_full_mount_is_news(node, field, monkeypatch):
     put("/", 99)
     got = await node.run(30)
     assert len(got) == 1 and ("99%" if field == "disk" else "inode на /<") in got[0], got
-    put("/", 40)
-    assert await node.run(60) == []  # /data все еще полон
+    for low in (40, 90, 94):
+        put("/", low)
+        assert await node.run(24) == []  # /data все еще полон
+        put("/", 97)
+        assert await node.run(30) == []  # тот же эпизод, об обоих сказали
+    put("/", 93)
+    assert await node.run(90) == []
     put("/", 97)
-    assert await node.run(30) == []  # тот же эпизод, об обоих сказали
+    assert await node.run(30) == []  # до линии отбоя (92%) не дошло
+    put("/", 40)
+    assert await node.run(60) == []
+    put("/", 97)
+    got = await node.run(30)
+    assert len(got) == 1 and ("97%" if field == "disk" else "inode на /<") in got[0], got  # освободили и заполнили снова
     put("/", 40)
     put("/data", 40)
     got = await node.run(60)
@@ -754,6 +824,68 @@ async def test_cancelled_in_queue_is_marked_unsaid(node, channel, quiet_mode):
     assert await node.run(60, alert_mode="prod") == []
 
 
+def _break(node, what: str, bad: bool) -> None:
+    if what == "docker":
+        node.docker = "exited" if bad else "running"
+    elif what == "queue":
+        node.queue = 5000 if bad else 0
+    else:
+        node.unit = bad
+
+
+@pytest.mark.parametrize("quiet_mode", ["critical", "dev"])
+@pytest.mark.parametrize("what", ["docker", "queue", "units"])
+async def test_cancelled_alert_leaves_no_trace(node, channel, what, quiet_mode):
+    """Алерт отменен сменой режима: отбоя нет ни в тихом режиме, ни после возврата, а следующая такая же
+    беда на проде приходит, как обычно."""
+    await node.run(3)
+    channel["up"] = False
+    _break(node, what, True)
+    assert await node.run(12) == []
+    channel["up"] = True
+    assert await node.run(60, alert_mode=quiet_mode) == []
+    _break(node, what, False)
+    assert await node.run(90) == []
+    assert not [k for k in await node.state() if k.startswith(alert_mode.MARK) and (await node.state())[k]]
+    assert await node.run(30, alert_mode="prod") == []
+    _break(node, what, True)
+    got = await node.run(30)
+    assert len(got) == 1 and "✅" not in got[0], got
+    _break(node, what, False)
+    got = await node.run(90)
+    assert len(got) == 1 and "✅" in got[0], got
+
+
+async def test_cancelled_unit_loop_has_no_recovery(node, channel):
+    await node.run(3)
+    channel["up"] = False
+    for _ in range(8):
+        node.spins += 3
+        assert await node.tick() == []
+    assert (await node.state())["unit_loops"]["app-loop.service"]["alerted"]
+    channel["up"] = True
+    assert await node.run(3, alert_mode="dev") == []
+    assert (await node.state())[alert_mode.MARK + "unit_loop:app-loop.service"]
+    assert await node.run(120) == []
+    assert await node.run(60, alert_mode="prod") == []
+
+
+@pytest.mark.parametrize("quiet_mode, back", [("critical", False), ("dev", False), ("dev", True)])
+async def test_queued_alert_and_recovery_both_cancelled(node, channel, quiet_mode, back):
+    """Алерт отменен, а его отбой еще ждал канала: не приходит и он, даже если режим уже вернули."""
+    await node.run(3)
+    channel["up"], node.docker = False, "exited"
+    await node.run(9)
+    if back:
+        channel["up"] = True
+        assert await node.run(30, alert_mode=quiet_mode) == []
+        channel["up"] = False
+    node.docker = "running"
+    await node.run(6, alert_mode="prod" if back else quiet_mode)
+    channel["up"] = True
+    assert await node.run(60) == []
+
+
 async def test_cancelled_update_keeps_recovery_of_what_was_said(node, channel):
     """О 82% сказали, 90% отменены в очереди: отбой нужен, о беде человек знает."""
     node.disk = 82
@@ -805,7 +937,8 @@ async def test_repeats_of_alerts_sent_before_the_update(node):
 
 def test_outage_words_are_the_real_ones():
     assert alert_mode.said_outage("pressure", mem_starve.what({}))
-    assert alert_mode.said_outage("oom", oom.WHAT_HOST) and not alert_mode.said_outage("oom", oom.WHAT_LIMIT[0])
+    assert alert_mode.said_outage("oom", oom.WHAT_HOST)
+    assert not any(alert_mode.said_outage("oom", x) for x in (oom.WHAT, *oom.WHAT_LIMIT))
     assert alert_mode.said_outage("disk", str(collector._server_alert_text("disk", "a", "x", level=3)))
 
 

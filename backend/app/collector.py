@@ -5534,6 +5534,9 @@ _SETTLE_S = 15 * 60
 _AGAIN_S = 6 * 3600
 _AGAIN_MAX = 24 * 3600
 _AGAIN_TELL = 3 * 3600
+# В режиме "только аварии" отбой диска приходит уже ниже критичного порога, а до нормы еще далеко:
+# вернулось - последним человек видел хорошую новость, и трех часов у почти полного диска нет
+_AGAIN_TELL_CRIT = 30 * 60
 _NO_SETTLE = frozenset({"offline"}) | _SILENT_RECOVERY
 # Своя выдержка отбоя по каждому объекту, которая держит его, пока он в <вид>_sig (units_hold,
 # restarts_hold): общая поверх нее перезапускала бы ее по кругу. Повтор после отбоя - общий
@@ -5585,8 +5588,9 @@ def _again_of(st: dict, key: str, level: int, sig, now: datetime) -> dict | None
     return was
 
 
-def _was_after(st: dict, key: str, prev: int, now: datetime) -> dict:
-    """"<вид>_was" для отбоя: что было сказано (уровень и перечень) и начало цепочки повторов."""
+def _was_after(st: dict, key: str, prev: int, now: datetime, below: bool = False) -> dict:
+    """"<вид>_was" для отбоя: что было сказано (уровень и перечень) и начало цепочки повторов.
+    below - последний отбой, который видел человек, был "ниже критичного порога" (_AGAIN_TELL_CRIT)."""
     old = st.get(f"{key}_was") if isinstance(st.get(f"{key}_was"), dict) else {}
     first = _parse_iso(str(old.get("first") or ""))
     ts = _parse_iso(str(old.get("ts") or ""))
@@ -5596,7 +5600,8 @@ def _was_after(st: dict, key: str, prev: int, now: datetime) -> dict:
     lvl = max(int(st.get(f"{key}_told_lvl") or 0), prev, int(old.get("lvl") or 0) if first != now else 0)
     if first != now:
         sig |= set(old.get("sig") or [])
-    return {"ts": now.isoformat(), "first": first.isoformat(), "lvl": lvl, "sig": sorted(sig)}
+    return {"ts": now.isoformat(), "first": first.isoformat(), "lvl": lvl, "sig": sorted(sig),
+            **({"below": True} if below else {})}
 # Медленные признаки - только днем по поясу панели (_DAY_FROM.._DAY_TO): утечка памяти и прогноз
 # заполнения диска (кроме "заполнится за сутки")
 _DAYTIME_KINDS = frozenset({"mem_leak", "disk_forecast"})
@@ -7365,7 +7370,18 @@ def _server_conditions(s: Server, now: datetime,
             mounts - все разделы: там же критичный раздел, о котором еще не говорили, - новая авария."""
             raw = _fill_raw(s, value)
             told = only_crit and int(state.get(key, 0) or 0) >= fill_alert.CRIT
-            who = state.get(f"{key}_who") or []
+            who, ctx["_who_low"] = state.get(f"{key}_who") or [], {}
+            if told:
+                # раздел, который надолго ушел ниже критичного, пока держится другой: заполнится снова -
+                # новая авария. Выдержка та же, что у отбоя, иначе у порога алерт шел бы на каждый заход
+                full, was_low = {m for p, m in mounts if p >= crit - fill_alert.HYST}, state.get(f"{key}_who_low") or {}
+                low_at = {m: was_low.get(m) or now.isoformat() for m in who if m not in full}
+                gone = {m for m, at in low_at.items() if (now - (_parse_iso(str(at)) or now)).total_seconds()
+                        >= fill_alert.CALM_S + _SETTLE_S}
+                if gone and set(who) - low_at.keys():
+                    who = ctx["_who_left"] = [m for m in who if m not in gone]
+                    low_at = {m: at for m, at in low_at.items() if m not in gone}
+                ctx["_who_low"] = low_at
             new = [(p, m) for p, m in mounts if told and who and p >= crit and m and m not in who]
             if new:
                 value, ctx["mount"] = max(new, key=lambda x: x[0])
@@ -8471,6 +8487,9 @@ async def _evaluate_servers_serial(
             out.notice["instance"] = instance
         # уходит ли и в режиме "только аварии" (app/alert_mode.py)
         out.notice["critical"] = alert_mode.loud(key, level, ctx)
+        if ctx.get("_new_mount"):
+            # раздел мог быть в этом же эпизоде: освободили и заполнили снова, лента сочла бы повтором
+            out.notice["occurrence"] = f"mount:{ctx['mount']}:{now.isoformat()}"
         if key == "pressure":
             out.notice["members"] = sorted({f"{cause}|level:{own_level}" for own_level, cause, _detail
                                              in ctx.get("items") or []})
@@ -8820,6 +8839,11 @@ async def _evaluate_servers_serial(
             # гистерезис CPU и RAM: с какого момента значение ниже линии снятия
             if "cool" in cx and st.get(f"{k}_cool") != cx["cool"]:
                 apply(s.id, f"{k}_cool", cx["cool"])
+            # разделы из "<вид>_who" ниже критичного порога и с какого момента; ушедшие забываем
+            if "_who_low" in cx and (st.get(f"{k}_who_low") or {}) != cx["_who_low"]:
+                apply(s.id, f"{k}_who_low", cx["_who_low"] or None)
+            if "_who_left" in cx:
+                apply(s.id, f"{k}_who", cx["_who_left"])
             # среднее за полчаса, которое держит алерт CPU, RAM, температур и conntrack
             if "avg" in cx and st.get(f"{k}_avg") != cx["avg"]:
                 apply(s.id, f"{k}_avg", cx["avg"])
@@ -9148,9 +9172,10 @@ async def _evaluate_servers_serial(
                             continue
                     if hush is not None:
                         # о повторе не говорили - и отбой ему не нужен; цепочка тянется от него
+                        below = bool(ctx.get("_below_crit") or (st.get(f"{key}_was") or {}).get("below"))
                         for k2, v2 in _closed_tail(key, st):
                             apply(s.id, k2, v2)
-                        apply(s.id, f"{key}_was", _was_after(st, key, prev, now))
+                        apply(s.id, f"{key}_was", _was_after(st, key, prev, now, below))
                         continue
                 elif level and not prev:
                     # В режиме "только аварии" повтор - лишь та же авария: неаварийное там молчит и так
@@ -9177,7 +9202,8 @@ async def _evaluate_servers_serial(
                             apply(s.id, f"{key}_sig", sorted(ctx.get("sig") or []))
                             apply(s.id, f"{key}_told", sorted(set(was.get("sig") or []) | set(ctx.get("sig") or [])))
                         continue
-                elif level and hush is not None and (now - hush).total_seconds() >= _AGAIN_TELL                         and not _held_only(ctx):
+                elif level and hush is not None and not _held_only(ctx) and (now - hush).total_seconds() >= (
+                        _AGAIN_TELL_CRIT if only_crit and (st.get(f"{key}_was") or {}).get("below") else _AGAIN_TELL):
                     # повтор держится часами: это уже не волна, говорим как о новой тревоге
                     prev = 0
                     ctx["_note"] = f"после отбоя вернулось и держится уже {tg_fmt.dur((now - hush).total_seconds())}"
@@ -9573,7 +9599,8 @@ async def _evaluate_servers_serial(
                     rec_apply.append((s.id, "pressure_told", []))
                 if key not in _NO_SETTLE:
                     rec_apply.append((s.id, f"{key}_calm", None))
-                    rec_apply.append((s.id, f"{key}_was", _was_after(st, key, prev, now)))
+                    rec_apply.append((s.id, f"{key}_was",
+                                      _was_after(st, key, prev, now, bool(ctx.get("_below_crit")))))
                     if st.get(f"{key}_who"):
                         rec_apply.append((s.id, f"{key}_who", None))
                 if st.get(f"{key}_ver") is not None:
@@ -9734,7 +9761,7 @@ async def _evaluate_servers_serial(
                 cs = dict(dstate.get(name) or {})
                 for kind, flag in (("docker_down", "alerted_down"), ("docker_loop", "alerted_loop")):
                     canonical = instance_phases.get((s.id, kind, name))
-                    # промолчанного из-за режима в ленте сообщений нет: верим состоянию
+                    # промолчанного из-за режима лента не знает или держит отмененным: верим состоянию
                     if canonical is not None and not st.get(f"{alert_mode.MARK}{kind}:{name}"):
                         if kind == "docker_down" and not canonical and cs.get(flag):
                             cs["down_since"] = None
@@ -10307,6 +10334,8 @@ async def _evaluate_servers_serial(
                                   "observed_at": now.isoformat(), "source_id": sid,
                                   "members": list(message.mutes or []),
                                   "level": 0 if message.recovery else 1}
+            if getattr(message, "unsaid", False):
+                message.notice["unsaid"] = True  # закрыть ленту, человеку не слать (app/alert_mode.py)
 
     def acknowledged(messages: list[alerts.Msg], finished: set[int]):
         sent: dict[int, set[str]] = {}
