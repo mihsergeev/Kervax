@@ -627,7 +627,7 @@ def test_kubeexpiry_temp_files_in_a_dir_of_their_own_and_python_36():
     body = _heredoc(_src("kubeexpiry-setup.sh"), "HELPER_EOF")
     # "$ROWS.err" рядом с файлом mktemp в /tmp: имя угадывается, симлинк туда успевали положить
     assert "ROWS=$(mktemp)" not in body and "RDIR=$(mktemp -d /run/kervax-" in body and "ROWS=$RDIR/rows" in body
-    assert "trap 'rm -rf \"$RDIR\" \"$TMP\" \"$BLOCK.tmp.$$\"' EXIT" in body
+    assert "trap 'rm -rf \"$RDIR\" \"$TMP\" \"$BLOCK.tmp.$$\" \"$DATES.tmp.$$\"' EXIT" in body
     # subprocess.run(capture_output=) - Python 3.7+, в CentOS 7 python3 - 3.6
     assert "capture_output" not in body
 

@@ -5,6 +5,8 @@
 скрывал, и состояние обновлял только часовой проход. Сбой API в обоих проходах записывал пустой
 список поверх последнего состояния.
 """
+import base64
+import hashlib
 import json
 import os
 import re
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -42,13 +45,15 @@ if mode == "down":
     fail("The connection to the server was refused - did you specify the right host or port?")
 if mode == "hang":
     time.sleep(30)
+if what == "--raw" and mode.endswith("unready"):
+    fail('Error from server (Forbidden): forbidden: User "u" cannot get path "/readyz"')
 if what == "--raw":
     if mode == "cold" or (mode == "old-api" and args[0] == "/readyz"):
         fail("Error from server (NotFound): the server could not find the requested resource" if mode == "old-api"
              else "Error from server (InternalError): an error on the server has prevented the request")
     print("ok")
 elif what == "crd":
-    if mode == "forbidden":
+    if mode.startswith("forbidden"):
         fail('Error from server (Forbidden): customresourcedefinitions.apiextensions.k8s.io "x" is forbidden: User "u"')
     if mode != "cold":  # --ignore-not-found: 404 еще не поднявшегося сервера от "такого нет" не отличить
         for t in args:
@@ -76,11 +81,35 @@ elif ".toolkit.fluxcd.io" in what or what.startswith("gitrepositories"):
 elif what == "secrets":
     if mode == "no-secrets":
         fail("Error from server (ServiceUnavailable): etcd is away")
+    if mode == "slow-secrets":
+        time.sleep(6)
     sys.stdout.write('{"items":[]}' if mode == "cold" else read("secrets.json"))
 elif mode == "cold" and "." in what:
     fail("error: the server doesn't have a resource type \\"%%s\\"" %% what)
 else:
     print('{"items":[]}')
+""" % sys.executable
+# curl к форжу: что ответить на токен - в $FAKE/forge {токен: [код, срок]}, узлы slow* молчат
+CURL = """#!%s
+import json, os, sys, time
+args, token = sys.argv[1:], sys.stdin.read().strip().split(" ")[-1]
+url = next(a for a in args if a.startswith("https://"))
+with open(os.path.join(os.environ["FAKE"], "curled"), "a") as f:
+    f.write(url + "\\n")
+if "://slow" in url:
+    time.sleep(6)
+    sys.exit(28)
+code, date = json.load(open(os.path.join(os.environ["FAKE"], "forge"))).get(token, [0, None])
+if not code:
+    sys.stderr.write("curl: (7) Failed to connect\\n")
+    sys.exit(7)
+if "/user" in url:
+    out = "HTTP/2 %%s\\r\\n" %% code
+    if date:
+        out += "github-authentication-token-expiration: %%s\\r\\n" %% date
+else:
+    out = json.dumps({"expires_at": date} if code == 200 else {"message": "%%s Unauthorized" %% code})
+sys.stdout.write(out + ("\\n%%s" %% code if "-w" in args else ""))
 """ % sys.executable
 TYPES = ["gitrepositories.source.toolkit.fluxcd.io", "ocirepositories.source.toolkit.fluxcd.io",
          "helmrepositories.source.toolkit.fluxcd.io", "kustomizations.kustomize.toolkit.fluxcd.io",
@@ -115,6 +144,28 @@ class Node:
         self.cluster([_obj(1)])
         self.types(TYPES + IMAGE_TYPES)
         (tmp / "fake/secrets.json").write_text('{"items":[]}')
+        (tmp / "bin/curl").write_text(CURL, encoding="utf-8")
+        (tmp / "bin/curl").chmod(0o755)
+
+    def forge(self, tokens, answers):
+        """tokens: {секрет: (узел, токен)}, answers: {токен: (код, срок)}."""
+        self.cluster([{"kind": "GitRepository", "metadata": {"namespace": "flux-system", "name": f"src-{n}"},
+                       "spec": {"url": f"https://{host}/team/app.git", "secretRef": {"name": n}},
+                       "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+                      for n, (host, _) in tokens.items()])
+        (self.t / "fake/secrets.json").write_text(json.dumps({"items": [
+            {"type": "Opaque", "metadata": {"namespace": "flux-system", "name": n},
+             "data": {"password": base64.b64encode(t.encode()).decode()}} for n, (_, t) in tokens.items()]}))
+        (self.t / "fake/forge").write_text(json.dumps(answers))
+
+    def dates(self):
+        return json.loads((self.t / "var/report.d/kube-dates.json").read_text())
+
+    def later(self, seconds):
+        """Метки "такой же ответ уже был" стали старше на seconds."""
+        for f in (self.t / "run").glob("kube-expiry.seen-*"):
+            first, rest = f.read_text().split("\n", 1)
+            f.write_text(f"{int(first) - seconds}\n{rest}")
 
     def types(self, names):
         (self.t / "fake/types").write_text(" ".join(names))
@@ -321,7 +372,7 @@ def test_control_plane_that_never_read_flux_says_why(node, args):
     assert r.returncode == 75 and "never was" in r.stderr and "refused" in r.stderr
     assert not node.block.exists()
     # Flux там не видели: сколько бы API ни молчал, юнит не упавший
-    node.seed(5 * 3600, flux=[])
+    node.seed(5 * 3600, flux=[], items=[])
     r = node.run(*args)
     assert r.returncode == 75 and "refused" in r.stderr
 
@@ -424,3 +475,184 @@ def test_units_and_panel_agree_on_the_exit_codes():
     assert collector.own_helper_unit("kervax-kube-flux.service")
     assert collector.own_helper_unit("kervax-kube-expiry.service")
     assert '"$STATE_DIR/report.d"' in SRC and "FLUX_STATE=" not in SRC
+
+
+GITLAB, GITHUB = "glpat" + "-" + "a" * 20, "ghp" + "_" + "b" * 36
+SOON, LATER = "2027-01-05", "2027-12-31"
+
+
+def _day(text):
+    return int(datetime.fromisoformat(text + "T00:00:00+00:00").timestamp())
+
+
+def _tokens(node):
+    return [(i["where"], i["expires"], i["note"]) for i in node.doc()["items"] if i["kind"] == "flux-token"]
+
+
+@linux
+@pytest.mark.parametrize("token,date", [(GITLAB, SOON), (GITHUB, SOON + " 00:00:00 UTC")], ids=["gitlab", "github"])
+def test_token_date_survives_a_forge_that_does_not_answer(node, token, date):
+    src = {"git": ("git.example.com", token)}
+    node.forge(src, {token: (200, date)})
+    assert node.run().returncode == 0
+    known = [("flux-system/git", _day(SOON), "GitRepository src-git")]
+    assert _tokens(node) == known
+    for answers in ({}, {token: (502, None)}):  # не соединились; ответил прокси
+        node.forge(src, answers)
+        r = node.run()
+        assert _tokens(node) == known, r.stderr
+        assert r.returncode == 75 and "flux-system/git was not checked" in r.stderr
+    # ответ есть, срока в нем нет: пункт уходит
+    node.forge(src, {token: (200, None)})
+    r = node.run()
+    assert (r.returncode, r.stderr, _tokens(node)) == (0, "", [])
+    # про этот токен ничего не известно: молчащий форж - не новость
+    node.forge(src, {})
+    assert node.run().returncode == 0 and _tokens(node) == []
+
+
+@linux
+@pytest.mark.parametrize("token", [GITLAB, GITHUB], ids=["gitlab", "github"])
+def test_refused_token_does_not_look_like_a_recovery(node, token):
+    src = {"git": ("git.example.com", token)}
+    node.forge(src, {token: (200, SOON)})
+    node.run()
+    node.forge(src, {token: (401, None)})
+    for _ in range(2):
+        r = node.run()
+        assert r.returncode == 0 and "is not accepted" in r.stderr  # ответ окончательный, это не сбой
+        assert _tokens(node) == [("flux-system/git", _day(SOON), "GitRepository src-git, HTTP 401")]
+    # токен заменили: срок уже его, старого нет
+    new = token[:-1] + "c"
+    node.forge({"git": ("git.example.com", new)}, {new: (200, LATER)})
+    assert node.run().returncode == 0
+    assert _tokens(node) == [("flux-system/git", _day(LATER), "GitRepository src-git")]
+
+
+@linux
+def test_date_from_a_helper_without_hashes_is_kept_too(node):
+    node.seed(3000, items=[TOKEN])
+    node.forge({"git": ("git.example.com", GITLAB)}, {GITLAB: (401, None)})
+    node.run()
+    assert _tokens(node) == [("flux-system/git", TOKEN["expires"], "GitRepository src-git, HTTP 401")]
+
+
+@linux
+def test_date_of_a_replaced_token_is_not_kept(node):
+    src = {"git": ("git.example.com", GITLAB)}
+    node.forge(src, {GITLAB: (200, SOON)})
+    node.run()
+    new = GITLAB[:-1] + "c"
+    node.forge({"git": ("git.example.com", new)}, {})
+    r = node.run()
+    # срока старого токена нет, но и "все в порядке" панель сказать не должна
+    assert _tokens(node) == [] and node.dates()["lost"] == ["flux-token"]
+    assert r.returncode == 75 and "new token of flux-system/git" in r.stderr
+    node.quick()
+    assert node.dates()["lost"] == ["flux-token"]
+    node.forge({"git": ("git.example.com", new)}, {new: (200, None)})
+    assert node.run().returncode == 0
+    assert not (node.t / "var/report.d/kube-dates.json").exists()
+
+
+@linux
+def test_token_hash_stays_on_the_node(node):
+    src = {"git": ("git.example.com", GITLAB)}
+    node.forge(src, {GITLAB: (200, SOON)})
+    r1 = node.run()
+    node.forge(src, {GITLAB: (401, None)})
+    r2 = node.run()
+    f = node.t / "var/kubeexpiry-tokens.json"
+    assert f.stat().st_mode & 0o777 == 0o600 and GITLAB not in f.read_text()
+    kept = json.loads(f.read_text())
+    fp = kept["tokens"]["flux-system/git"]["fp"]
+    assert len(fp) == 16 and fp != hashlib.sha256(GITLAB.encode()).hexdigest()[:16]
+    seen = r1.stderr + r2.stderr + r1.stdout + r2.stdout + node.out.read_text()
+    seen += "".join(x.read_text() for x in (node.t / "var/report.d").iterdir())
+    assert fp not in seen and kept["salt"] not in seen and GITLAB not in seen
+
+
+@linux
+def test_silent_forges_do_not_take_the_time_of_the_others(node):
+    tokens = {f"dead{i}": (f"slow{i}.example.com", GITLAB[:-1] + str(i)) for i in range(4)}
+    tokens |= {"dead9": ("slow0.example.com", GITLAB[:-1] + "9"), "zlive": ("git.example.com", GITLAB)}
+    node.forge(tokens, {GITLAB: (200, SOON)})
+    began = time.time()
+    node.run()
+    assert [t[0] for t in _tokens(node)] == ["flux-system/zlive"]
+    assert time.time() - began < 25
+    # второй токен того же молчащего узла его уже не ждет
+    assert (node.t / "fake/curled").read_text().count("slow0") == 1
+
+
+@linux
+def test_dates_from_unreadable_secrets_have_a_limit(node):
+    node.cluster(mode="no-secrets")
+    node.seed(2 * 3600, items=[*ITEMS, TOKEN])
+    assert node.run().returncode == 75 and len(node.doc()["items"]) == 2
+    ts = node.seed(4 * 3600, items=[*ITEMS, TOKEN])
+    for _ in range(2):  # время в файле уже новое, а возраст чтения считается от настоящего
+        r = node.run()
+        assert r.returncode == 1 and "kept: 2" in r.stderr, r.stderr
+        assert node.dates() == {"v": 1, "since": ts, "lost": []}
+        node.quick()
+    (node.t / "uptime").write_text("400.00 1.00\n")
+    assert node.run().returncode == 75  # узел был выключен
+    (node.t / "uptime").write_text("900000.00 1.00\n")
+    # трое суток: сертификат мог смениться, его срок больше не называем
+    ts = node.seed(4 * 86400, items=[*ITEMS, TOKEN])
+    for _ in range(2):
+        assert node.run().returncode == 1
+        assert node.doc()["items"] == []
+        assert node.dates() == {"v": 1, "since": ts, "lost": ["secret-cert", "flux-token"]}
+    node.cluster(mode="ok")
+    assert node.run().returncode == 0 and not (node.t / "var/report.d/kube-dates.json").exists()
+
+
+@linux
+def test_big_list_of_secrets(node):
+    # секреты релизов Helm - почти весь объем, сроков в них нет; остальным дается больше 15 секунд
+    node.tune("\nTO=15 ", "\nTO=5 ")
+    node.cluster(mode="slow-secrets")
+    r = node.run()
+    assert (r.returncode, r.stderr) == (0, "")
+    asked = [x for x in (node.t / "fake/asked").read_text().splitlines() if x.startswith("secrets")]
+    assert asked and all("--field-selector type!=helm.sh/release.v1" in x for x in asked)
+
+
+@linux
+def test_empty_answer_without_the_right_to_ask_readiness_needs_two_passes(node):
+    node.seed(600, items=[*ITEMS, TOKEN])
+    node.cluster([], "unready")
+    for args in ((), ("--flux-only",), ()):  # подряд, но слишком рано
+        r = node.run(*args)
+        assert r.returncode == 75 and "/readyz" in r.stderr and "not ready" not in r.stderr
+        assert len(node.doc()["flux"]) == 1 and len(node.doc()["items"]) == 2
+    # между двумя пустыми ответами был другой: считаем заново
+    node.later(300)
+    node.cluster([_obj(1)], "unready")
+    assert node.quick().returncode == 0
+    node.cluster([], "unready")
+    assert node.quick().returncode == 75
+    node.later(300)
+    r = node.run()
+    assert (r.returncode, r.stderr) == (0, "") and node.doc()["flux"] == [] == node.doc()["items"]
+
+
+@linux
+def test_missing_types_without_any_rights_are_confirmed_once(node):
+    node.seed(600)
+    node.types(TYPES)
+    node.cluster([_obj(1), _obj(2, ready=False)], "forbidden-unready")
+    assert node.quick().returncode == 75 and node.doc()["flux"][0]["where"] == "apps/old"
+    node.later(300)
+    for _ in range(3):  # и дальше не чередуется
+        assert node.quick().returncode == 0 and len(node.doc()["flux"]) == 2
+
+
+@linux
+def test_not_ready_names_the_reason(node):
+    node.seed(600)
+    node.cluster(mode="cold")
+    r = node.quick()
+    assert "not ready: kubectl: Error from server (InternalError)" in r.stderr

@@ -75,7 +75,8 @@ About the network request. A token's expiry is not stored inside the token —
 only the forge knows it — so `kubeexpiry-setup` asks **the host named in the
 Flux source URL** (a self-hosted GitLab asks itself, not gitlab.com). The token
 is used for that single request, is never written anywhere, and never leaves the
-node. If you would rather not have that request: do not install the helper —
+node. Only a short salted hash of it stays in a root-only file (0600) on the node
+itself, to tell a replaced token from the known one. If you would rather not have that request: do not install the helper —
 without it the panel simply does not know the dates, everything else is
 unchanged.
 
