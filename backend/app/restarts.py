@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-from app import fixed, podnames
+from app import compose_cmd, fixed, podnames
 from app.models import Server
 
 WINDOW = 86400  # сутки
@@ -50,12 +50,13 @@ def _trim_pod_events(ev: list[list]) -> list[list]:
 
 def targets(rep: dict) -> dict[str, int]:
     """Счетчики перезапусков из отчета: контейнеры Docker (если есть доступ к сокету) и поды
-    контроллеров. Поды Job не в счет: их перезапуск - повтор задания, про него kube_job."""
+    контроллеров. Поды Job не в счет: их перезапуск - повтор задания, про него kube_job. Контейнер, по
+    которому inspect не ответил, - без счетчика: его ноль - не пересоздание."""
     out: dict[str, int] = {}
     dk = (rep or {}).get("docker") or {}
     if dk.get("access"):
         for c in dk.get("containers") or []:
-            if isinstance(c, dict) and c.get("name"):
+            if isinstance(c, dict) and c.get("name") and not compose_cmd.uninspected(dk, c):
                 out["docker:" + str(c["name"])] = int(c.get("restarts") or 0)
     for p in podnames.inventory(rep):
         if p.get("owner") in _POD_OWNERS and p.get("name"):
@@ -130,15 +131,19 @@ def _last_of(p: dict | None) -> dict | None:
 
 def update(state: dict | None, rep: dict, now: datetime) -> dict:
     """Новое alert_state["restarts"] по отчету; пропавшие контейнеры и поды забываем. Если в
-    отчете нет самого источника (агент на минуту потерял доступ к Docker или к кластеру), его
-    счетчики держим как были: иначе прошлые сутки перезапусков потерялись бы."""
+    отчете нет самого источника (агент на минуту потерял доступ к Docker или к кластеру, список
+    контейнеров или inspect одного из них не ответил), его счетчики держим как были: иначе прошлые
+    сутки перезапусков потерялись бы, а накопленный счетчик пришел бы заново новыми."""
     old = state if isinstance(state, dict) else {}
     pods = _pods(rep)
     new = {k: step(old.get(k), rc, now, _last_of(pods.get(k)), k.startswith("pod:")) for k, rc in targets(rep).items()}
-    has_docker = bool(((rep or {}).get("docker") or {}).get("access"))
+    dk = (rep or {}).get("docker") or {}
+    has_docker = bool(dk.get("access")) and dk.get("containers_complete") is not False
+    blind = {"docker:" + str(c["name"]) for c in dk.get("containers") or []
+             if isinstance(c, dict) and c.get("name") and compose_cmd.uninspected(dk, c)}
     has_pods = podnames.inventory_known((rep or {}).get("kube") or {})
     for k, v in old.items():
-        if k not in new and ((k.startswith("docker:") and not has_docker) or (k.startswith("pod:") and not has_pods)):
+        if k not in new and ((k.startswith("docker:") and (not has_docker or k in blind)) or (k.startswith("pod:") and not has_pods)):
             new[k] = v
     # давление на ноде в те минуты, когда перезапускались поды: им пачка подтверждается как
     # подвисание ноды (bursts), а не общая беда одного приложения или плановый выход

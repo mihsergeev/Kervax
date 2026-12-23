@@ -44,7 +44,7 @@ from app import job_logs, kube_cron
 from app import retention as retention_mod
 from app import db_health
 from app import access_audit
-from app.compose_cmd import KUBE_NAME
+from app.compose_cmd import KUBE_NAME, uninspected
 from app import docker_risk
 from app import gpu as gpu_mod
 from app import windows_services
@@ -9811,6 +9811,10 @@ async def _evaluate_servers_serial(
                         cs[flag] = canonical
                 rc = int(c.get("restarts") or 0)
                 state = (c.get("state") or "").lower()
+                if uninspected(dk, c):  # inspect не ответил: счетчик и restart policy неизвестны
+                    if state != "running":
+                        continue  # руками остановлен или упал, не узнать: что было известно, остается
+                    rc = cs.get("rc")
                 policy = (c.get("policy") or "").lower()
                 # crash-loop: копим моменты прироста RestartCount, чистим старше окна
                 loops = [

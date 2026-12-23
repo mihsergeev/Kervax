@@ -49,6 +49,13 @@ def containers(rep: dict) -> list[dict]:
     return out
 
 
+def uninspected(dk: dict, c: dict) -> bool:
+    """Контейнер есть в списке, а docker inspect по нему не ответил: счетчик перезапусков, restart policy,
+    код выхода и health неизвестны, а не нулевые. Агент со списком containers_complete шлет compose
+    (хотя бы пустой) после каждого удачного inspect; старый такого признака не дает."""
+    return dk.get("containers_complete") is True and not isinstance(c.get("compose"), dict)
+
+
 def shown(name: object) -> str:
     """Имя контейнера в тексте шага. Негодное - "?": иначе отчет дописал бы в инструкцию свою фразу."""
     return name if isinstance(name, str) and CONTAINER.fullmatch(name) else "?"
