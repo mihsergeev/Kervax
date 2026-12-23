@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.220] - 2026-12-23
+
+- New critical alert: a partition turned read-only. When a file system or the disk under it fails, the kernel stops writes: the server keeps answering, but databases and services on that partition stop. The alert names the partition, the device and what to do, and also comes in the "Outages only" mode. A root partition that is read-only although /etc/fstab mounts it read-write is reported too.
+- Partitions mounted read-only on purpose (fstab, mount units, remounted by hand) do not raise the alert. The disk card marks read-only partitions, and shows "writes: unknown" with a reason where the agent cannot tell; that state never raises an alert.
+- The alert closes only when the partition is writable again, or when you mark it fixed after unmounting it or mounting it read-only on purpose. If the partition is no longer mounted, the alert closes after 6 hours without a recovery message. A partition that is repaired and fails again is reported again, even while another one is still read-only. A single partition can be muted.
+- What the alert does not see: partitions under 2 GiB, /home and /root, and a failed disk nothing has written to yet. An ext4 partition with the read-only feature (tune2fs) and a btrfs seed device can look like a failure.
+- The disk card now describes the file system mounted on top when one is mounted over another, and shows partitions with a space in the mount path.
+- A partition that used to be listed under a bind-mounted directory is now listed under the mount point of the file system itself. Its name in the disk card changes, and its history and mutes start over.
+- The new alert needs agent 2.82. Older agents do not report this state, so nothing is alerted or closed for them.
+
 ## [1.8.219] - 2026-12-22
 
 - Servers have a third alert mode, "Outages only". You are alerted only when the server is offline, a disk or its inodes reach the critical threshold, a drive or RAID fails, or the whole server runs out of memory. Everything else is shown grey in the panel.
