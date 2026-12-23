@@ -2,7 +2,7 @@ import re
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, FailFast, Field, PlainSerializer, field_serializer, field_validator, model_validator
 
 from app import disk_fix, report_data
 from app.deps import ALL_SECTIONS
@@ -45,9 +45,10 @@ ProbeMessage = Annotated[str, PlainSerializer(mask_probe_urls)]
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
-    otp: str | None = None
+    # пределы с запасом: логин в базе до 64 знаков, пароль - до 128, bcrypt берет 72 байта
+    username: str = Field(max_length=255)
+    password: str = Field(max_length=1024)
+    otp: str | None = Field(default=None, max_length=64)
 
 
 class TokenResponse(BaseModel):
@@ -2320,6 +2321,13 @@ def safe_hostname(value: str) -> str:
     return value if _HOSTNAME_RE.fullmatch(value) else ""
 
 
+# Списки отчета: кривой элемент отклоняет весь отчет, поэтому разбор останавливается на первом. Иначе
+# взломанная нода одним отчетом из сотен тысяч кривых элементов занимала панель на десятки секунд
+_Dicts = Annotated[list[dict], FailFast()]
+_Floats = Annotated[list[float], FailFast()]
+_Strs = Annotated[list[str], FailFast()]
+
+
 class AgentReportIn(BaseModel):
     @model_validator(mode="before")
     @classmethod
@@ -2370,8 +2378,8 @@ class AgentReportIn(BaseModel):
     mem_total: int = 0
     swap_used: int = 0
     swap_total: int = 0
-    load: list[float] = []  # [1м, 5м, 15м]
-    disks: list[dict] = []  # [{"mount","used","total"}]
+    load: _Floats = []  # [1м, 5м, 15м]
+    disks: _Dicts = []  # [{"mount","used","total"}]
 
     @field_validator("load", "disks", mode="before")
     @classmethod
@@ -2382,26 +2390,26 @@ class AgentReportIn(BaseModel):
     # СУБД, найденные сканом процессов (нативные + в контейнерах + в подах). Поле верхнего
     # уровня, поэтому его ОБЯЗАТЕЛЬНО объявлять здесь: незадекларированное pydantic молча
     # выбрасывает, и в last_report оно бы не доехало.
-    db_engines: list[str] = []
+    db_engines: _Strs = []
     # Прикладные метрики без секретов: RabbitMQ queues; Qdrant metadata (scope=node).
     # Qdrant counters are optional: absence means unknown, not zero. points_count is
     # approximate and is NOT a vector count; indexed_vectors_count remains separate.
     # state=auth_required/unavailable reports API access, not database health. Keep
     # list[dict] for old/new agents and preserve nested metadata in last_report.
-    services: list[dict] = []
+    services: _Dicts = []
     # веб-серверы/прокси (nginx/envoy/traefik/…) + сайты, которые обслуживают. Тоже верхний
     # уровень → обязателен здесь, иначе pydantic выбросит и в last_report не доедет.
-    web_services: list[dict] = []
-    db_stats: list[dict] = []  # инвентарь СУБД: базы/размеры/логины (хелпер dbstat-setup)
+    web_services: _Dicts = []
+    db_stats: _Dicts = []  # инвентарь СУБД: базы/размеры/логины (хелпер dbstat-setup)
     # сроки PKI кластера, kubeconfig'ов, TLS-секретов и кредов Flux
     # (хелпер kubeexpiry-setup): [{kind, where, expires, note, fp?, ingress?}]; fp - отпечаток
     # сертификата, ingress - TLS-секрет указан хоть в одном Ingress (с helper'а 0.3 и агента 2.49)
-    kube_expiry: list[dict] = []
+    kube_expiry: _Dicts = []
     # результаты локальных проверок сайтов, снятые агентом изнутри сервера:
     # [{id, code, latency_ms, error, kw_up_found, kw_down_found}]
-    site_probes: list[dict] = []
+    site_probes: _Dicts = []
     # состояния Ready ресурсов Flux: [{kind, where, ready, reason, message}]
-    flux: list[dict] | None = None
+    flux: _Dicts | None = None
     net_rx: float = 0.0  # байт/сек (агент считает по дельте)
     net_tx: float = 0.0
     disk_read: float = 0.0  # байт/сек
@@ -2413,7 +2421,7 @@ class AgentReportIn(BaseModel):
     cpu_system: float = 0.0
     cpu_iowait: float = 0.0
     cpu_irq: float = 0.0
-    cpu_cores_pct: list[float] = []
+    cpu_cores_pct: _Floats = []
     cpu_freq: float | None = None
     cpu_temp: float | None = None
     cpu_throttle: float | None = None
@@ -2431,34 +2439,43 @@ class AgentReportIn(BaseModel):
     mem_slab: int = 0  # байты
     mem_dirty: int = 0
     mem_writeback: int = 0
-    net_ifaces: list[dict] = []  # [{"if","rx","tx"}] — байт/сек по интерфейсам
-    disk_devs: list[dict] = []  # [{"dev","util","await","temp"}] — % / мс / °C по устройствам
-    top_cpu: list[dict] = []  # [{"pid","comm","cpu","rss"}] — снапшот, в last_report
-    top_mem: list[dict] = []
+    net_ifaces: _Dicts = []  # [{"if","rx","tx"}] — байт/сек по интерфейсам
+    disk_devs: _Dicts = []  # [{"dev","util","await","temp"}] — % / мс / °C по устройствам
+    top_cpu: _Dicts = []  # [{"pid","comm","cpu","rss"}] — снапшот, в last_report
+    top_mem: _Dicts = []
     # кто ест CPU группами (агент 2.21): [{comm, kind, owner, n, cpu, spin, spin_age}]. Агент слал
     # их с 06.10.2026, а здесь поля не было - pydantic выбрасывал, и cpu_spin молчал до 1.4.250.
     # None - агент старше 2.21 (или групп нет вовсе): молчание не значит, что никто не крутит
-    cpu_groups: list[dict] | None = Field(default=None, max_length=200)
+    cpu_groups: _Dicts | None = Field(default=None, max_length=200)
     # кто пишет на диск за последний час (агент 2.33): [{kind, name, w, r, s}]
-    disk_writers: list[dict] = Field(default_factory=list, max_length=50)
+    disk_writers: _Dicts = Field(default_factory=list, max_length=50)
     disk_writers_v1: bool = False
     # у своего лимита памяти (агент 2.51): [{kind, name, u, lim, cur, anon, file, some, full, f10, mf, rf}].
     # None - агент старый; [] - никого у лимита (app/mem_limit.py)
-    mem_limits: list[dict] | None = Field(default=None, max_length=50)
+    mem_limits: _Dicts | None = Field(default=None, max_length=50)
     # кто качает трафик за последний час (агент 2.34): [{kind, name, rx, tx, s}]
-    net_users: list[dict] = Field(default_factory=list, max_length=50)
+    net_users: _Dicts = Field(default_factory=list, max_length=50)
     # видеокарты NVIDIA на шине PCI (агент 2.36): [{bus, dev, drv}]
-    gpu_pci: list[dict] = Field(default_factory=list, max_length=32)
+    gpu_pci: _Dicts = Field(default_factory=list, max_length=32)
     # LLM-сервисы (агент 2.36): [{engine, kind, name, model, port, ok, running, waiting, kv, ttft...}]
-    llm: list[dict] = Field(default_factory=list, max_length=32)
+    llm: _Dicts = Field(default_factory=list, max_length=32)
     conntrack_count: float = 0.0
     conntrack_max: float = 0.0
     sock_used: float = 0.0
     sock_tcp: float = 0.0
     sock_tcp_tw: float = 0.0
     sock_udp: float = 0.0
-    checks: list[dict] = []  # [{"key","type","status","message"}]
+    checks: _Dicts = []  # [{"key","type","status","message"}]
     caps: dict[str, bool] = {}  # самодиагностика прав из юнита ({"kmsg": true/false})
+
+    @field_validator("caps", mode="before")
+    @classmethod
+    def _caps_few(cls, v):
+        # у словаря нет FailFast: агент шлет около десятка ключей. Ответ видит только агент
+        if isinstance(v, dict) and len(v) > 200:
+            raise ValueError("too many keys")
+        return v
+
     # Причина, по которой агент отказался ставить обновление (подпись/хеш/сеть).
     # Без этого поля отказ виден только в journalctl ноды, а в панели — лишь
     # расхождение «цель X / версия Y» без объяснения.
@@ -2490,7 +2507,7 @@ class AgentReportIn(BaseModel):
     # агент 2.26: слушающие сокеты [{p, ip, port, u}], публичные адреса интерфейсов, давление
     # (/proc/pressure), процессы в D-state, дескрипторы, TCP (ретрансмиты, очередь accept,
     # дропы conntrack) и обновления ОС (перезагрузка, обновления, автообновления)
-    listen: list[dict] = []
+    listen: _Dicts = []
     # публичные адреса интерфейсов: агент шлет до 8, потолок 16 с запасом. Для показа и проверок,
     # разрешений не дают (autoban.panel_allow)
     ips: list[Annotated[str, Field(max_length=64)]] = Field(default_factory=list, max_length=16)
@@ -2501,9 +2518,9 @@ class AgentReportIn(BaseModel):
     os_upd: dict | None = None
     # агент 2.28: отпечаток списка пакетов {mgr, n, h, log} и новые строки журнала установок
     pkgs: dict | None = None
-    pkg_ev: list[dict] = Field(default_factory=list, max_length=600)
+    pkg_ev: _Dicts = Field(default_factory=list, max_length=600)
     # агент 2.31: связь с другими серверами [{id, sent, ok, rtt_ms, rtt_max, err}] (app/netlinks.py)
-    links: list[dict] = Field(default_factory=list, max_length=64)
+    links: _Dicts = Field(default_factory=list, max_length=64)
     # блоки root-хелперов как есть: {"custom-backups": {...}} (агент 2.8+, report.d)
     extras: dict | None = None
 
@@ -2547,7 +2564,7 @@ class AgentPackagesIn(BaseModel):
     mgr: str = Field(default="", max_length=8)
     part: int = Field(ge=0, le=79)
     parts: int = Field(ge=1, le=80)
-    items: list[list[str]] = Field(default_factory=list, max_length=600)
+    items: Annotated[list[_Strs], FailFast()] = Field(default_factory=list, max_length=600)
 
 
 class DockerCommandIn(BaseModel):
@@ -2575,7 +2592,7 @@ class DockerCommandOut(BaseModel):
 class AgentSiteProbesIn(BaseModel):
     """Агент → панель: ответы на ручную проверку сайта (быстрый путь агента 2.7+)."""
 
-    site_probes: list[dict] = Field(default_factory=list, max_length=50)
+    site_probes: _Dicts = Field(default_factory=list, max_length=50)
 
 
 class DockerResultIn(BaseModel):

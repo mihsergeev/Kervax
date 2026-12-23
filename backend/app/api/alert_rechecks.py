@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
@@ -167,6 +167,14 @@ class ResultIn(BaseModel):
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     ok: bool
     snapshot: dict = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def few_keys(cls, data):
+        # на каждое лишнее поле pydantic строит ошибку: сотни тысяч полей - десятки секунд
+        if isinstance(data, dict) and len(data) > 10:
+            raise ValueError("слишком много полей")
+        return data
 
     @field_validator("snapshot")
     @classmethod

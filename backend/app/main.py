@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError
 
@@ -44,6 +45,7 @@ from app.config import get_settings
 from app.deps import CurrentUser
 from app.db import create_engine_and_factory
 from app import api_token, client_ip, impersonate, net_guard, panel_errors
+from app.body_limit import AnonymousBodyMiddleware, invalid_request
 from app.gzip_request import GzipRequestMiddleware
 from app.panel_errors import PanelErrorMiddleware
 from app.request_watch import RequestWatchMiddleware
@@ -150,12 +152,16 @@ def create_app() -> FastAPI:
     app.state.engine = engine
     app.state.session_factory = session_factory
     app.add_exception_handler(DBAPIError, _bad_db_value)
+    app.add_exception_handler(RequestValidationError, invalid_request)
 
     # пометка "админ вошел под чужой учеткой" живет на запрос, сбрасываем ее в начале каждого
     app.add_middleware(impersonate.ResetMiddleware)
     # и пометка "запрос по API-токену" (app/api_token.py)
     app.add_middleware(api_token.ResetMiddleware)
-    # агент 1.90+ шлёт отчёт сжатым — см. gzip_request (обход DPI по счётчику байт)
+    # большое тело - только со входом в панель (app/body_limit.py)
+    app.add_middleware(AnonymousBodyMiddleware)
+    # токен агента до чтения тела; агент 1.90+ шлёт отчёт сжатым — см. gzip_request (обход DPI
+    # по счётчику байт)
     app.add_middleware(GzipRequestMiddleware)
     # счетчик левых запросов к API: отказы и всплески по адресам (app/request_watch.py)
     app.add_middleware(RequestWatchMiddleware)

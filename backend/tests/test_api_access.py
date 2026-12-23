@@ -57,7 +57,7 @@ async def test_gzip_body_needs_a_known_token_before_unpacking(client, auth_heade
     r = await client.post("/api/agent/report", content=gzip.compress(json.dumps(_report()).encode()),
                           headers={**gz, **ah})
     assert r.status_code == 200, r.text
-    # несжатое тело middleware не трогает
+    # и несжатый
     r = await client.post("/api/agent/report", json=_report(), headers=ah)
     assert r.status_code == 200
 

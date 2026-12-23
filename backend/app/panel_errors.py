@@ -105,8 +105,8 @@ def expected_refusal(code: int, body: bytes) -> bool:
 _MSG_MAX = 2000
 _DETAIL_MAX = 8000
 _BODY_KEPT = 4096
-# ответ 422 FastAPI повторяет в каждой ошибке присланное ("input"): чтобы разобрать поля и у
-# большой формы, его читаем дальше _BODY_KEPT (в журнал значения не идут)
+# ответ 422 перечисляет до 20 полей (body_limit.invalid_request): чтобы разобрать их все, его
+# читаем дальше _BODY_KEPT
 _INVALID_KEPT = 65536
 _INVALID_FIELDS = 20
 _TB_LINES = 30
