@@ -45,7 +45,7 @@ import (
 	"time"
 )
 
-const version = "2.82"
+const version = "2.83"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -6890,17 +6890,24 @@ func dockerInspect(cl *http.Client, id string, dc *dockerContainer) bool {
 	return true
 }
 
+// dockerActWait - сколько ждать stop и restart: докер отвечает, когда контейнер остановился, а срок на
+// остановку (stop_grace_period) у баз и воркеров бывает больше 30 с. Панель ждет команду 90 с.
+var dockerActWait = 80 * time.Second // подменяется в тестах
+
 // runDockerCommand исполняет docker-действие из очереди панели ЧЕРЕЗ read-only proxy
 // (restart/stop/start или logs) и постит результат обратно. Запускается в отдельной
 // горутине — не блокирует цикл отчётов и вотчдог.
 func runDockerCommand(panelURL, token string, cmd dockerCommand) {
-	cl := dockerHTTP(30 * time.Second) // restart с graceful-stop может идти >10с
+	cl := dockerHTTP(dockerActWait)
 	ok, output := false, ""
 	cpath := "/containers/" + url.PathEscape(cmd.Container)
 	switch cmd.Action {
 	case "restart", "stop", "start":
 		resp, err := cl.Post("http://docker"+cpath+"/"+cmd.Action, "", nil)
-		if err != nil {
+		if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+			output = fmt.Sprintf("docker не ответил за %d с: контейнер, скорее всего, еще останавливается (stop_grace_period), "+
+				"проверьте его состояние через пару минут", int(cl.Timeout.Seconds()))
+		} else if err != nil {
 			output = err.Error()
 		} else {
 			io.Copy(io.Discard, resp.Body)
@@ -7069,20 +7076,59 @@ func runManualSiteProbe(panelURL, token string, p siteProbe) {
 }
 
 func postDockerResult(panelURL, token string, id int, ok bool, output string) {
+	postCmdResult(panelURL, token, "docker-result", id, ok, output)
+}
+
+// Пределы приема сжатого тела у панели (app/gzip_request.py): больше - 413. Лог docker бывает до 20 МБ,
+// и такой уходит несжатым, как раньше.
+const (
+	gzipMin     = 8 << 10
+	gzipMaxRaw  = 8 << 20
+	gzipMaxBody = 2 << 20
+)
+
+// gzipBody - тело ответа панели сжатым: узел за DPI не протолкнет десятки КБ (см. panelTransport)
+func gzipBody(body []byte) ([]byte, bool) {
+	if len(body) <= gzipMin || len(body) > gzipMaxRaw {
+		return body, false
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil || zw.Close() != nil || buf.Len() > gzipMaxBody || buf.Len() >= len(body) {
+		return body, false
+	}
+	return buf.Bytes(), true
+}
+
+// postCmdResult - ответ на команду панели: /api/agent/docker-result, kube-result, backup-result
+func postCmdResult(panelURL, token, what string, id int, ok bool, output string) {
 	body, _ := json.Marshal(map[string]any{"id": id, "ok": ok, "output": output})
-	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/docker-result", bytes.NewReader(body))
+	if err := postAgent(panelURL, token, what, body); err != nil {
+		fmt.Fprintf(os.Stderr, "kervax-agent: %s не отправлен: %v\n", what, err)
+	}
+}
+
+func postAgent(panelURL, token, what string, body []byte) error {
+	body, gz := gzipBody(body)
+	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/"+what, bytes.NewReader(body))
 	if err != nil {
-		return
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	if gz {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	resp, err := panelClient(15 * time.Second).Do(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "kervax-agent: docker-result не отправлен: %v\n", err)
-		return
+		return err
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("панель ответила %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // ============================ Kubernetes ============================
@@ -9019,20 +9065,7 @@ func kubePodLogs(cl *http.Client, kc *kubeConf, cmd kubeCommand) (bool, string) 
 }
 
 func postKubeResult(panelURL, token string, id int, ok bool, output string) {
-	body, _ := json.Marshal(map[string]any{"id": id, "ok": ok, "output": output})
-	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/kube-result", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := panelClient(15 * time.Second).Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "kervax-agent: kube-result не отправлен: %v\n", err)
-		return
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	postCmdResult(panelURL, token, "kube-result", id, ok, output)
 }
 
 // ============================ Backup (restic) ============================
@@ -10281,32 +10314,7 @@ func spoolInFor(reqDir, resDir string, cmdID int, lines []string, helper string,
 }
 
 func postBackupResult(panelURL, token string, id int, ok bool, output string) {
-	body, _ := json.Marshal(map[string]any{"id": id, "ok": ok, "output": output})
-	// большой ответ (журнал, разбор места) - сжатым: нода за DPI не протолкнет десятки КБ
-	gz := len(body) > 8<<10
-	if gz {
-		var buf bytes.Buffer
-		zw := gzip.NewWriter(&buf)
-		zw.Write(body)
-		zw.Close()
-		body = buf.Bytes()
-	}
-	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/backup-result", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if gz {
-		req.Header.Set("Content-Encoding", "gzip")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := panelClient(15 * time.Second).Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "kervax-agent: backup-result не отправлен: %v\n", err)
-		return
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	postCmdResult(panelURL, token, "backup-result", id, ok, output)
 }
 
 // panelURLOK - панель только по https: токен сервера уходит в каждом запросе, а с ним панель
@@ -10416,8 +10424,23 @@ func send(url, token string, r report) (config, error) {
 	if resp.StatusCode != 200 {
 		return config{}, fmt.Errorf("панель ответила %d", resp.StatusCode)
 	}
+	return readConfigReply(resp.Body)
+}
+
+// readConfigReply - ответ панели на отчет. 200 с чужой страницей (прокси, заглушка провайдера) или
+// оборванный - не принятый отчет: иначе агент месяцами слал бы их в пустоту, а страж по результату
+// (maxSilence) молчал. Поле незнакомого типа - не повод: панель любой версии отвечает объектом, и
+// остальные поля из него берутся.
+func readConfigReply(r io.Reader) (config, error) {
 	var c config
-	json.NewDecoder(resp.Body).Decode(&c)
+	err := json.NewDecoder(r).Decode(&c)
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) && te.Field != "" {
+		err = nil
+	}
+	if err != nil {
+		return config{}, fmt.Errorf("ответ панели не разобрать: %w", err)
+	}
 	return c, nil
 }
 
@@ -10916,11 +10939,12 @@ func main() {
 	// слепая зона, которую страж и закрывает (первая версия 1.86 на той ноде так
 	// и не сработала: цикл жил, отчёты не доходили, страж ждал своей очереди).
 	const maxSilence = 10 * time.Minute
+	// время - от старта по монотонным часам: перевод часов на час вперед не "час без отчетов"
 	lastOK := &atomic.Int64{}
-	lastOK.Store(time.Now().Unix())
+	lastOK.Store(int64(time.Since(agentStart)))
 	go func() {
 		for range time.Tick(30 * time.Second) {
-			if time.Since(time.Unix(lastOK.Load(), 0)) > maxSilence {
+			if time.Since(agentStart)-time.Duration(lastOK.Load()) > maxSilence {
 				fmt.Fprintf(os.Stderr,
 					"kervax-agent: панель не приняла ни одного отчёта за %s — перезапуск через systemd\n",
 					maxSilence)
@@ -10948,9 +10972,9 @@ func main() {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "kervax-agent: отправка не удалась: %v\n", err)
 		} else {
-			lastOK.Store(time.Now().Unix()) // отчёт реально принят панелью
-			trialReportOK()                 // проба, что продержалась, становится штатной
-			pkgEvDrop(len(r.PkgEv))         // события журнала дошли - из очереди их
+			lastOK.Store(int64(time.Since(agentStart))) // отчёт реально принят панелью
+			trialReportOK()                             // проба, что продержалась, становится штатной
+			pkgEvDrop(len(r.PkgEv))                     // события журнала дошли - из очереди их
 			// пока часы в эту загрузку не подтверждены синхронизацией, раз в 15 минут спрашиваем
 			// (selfupdate.go): иначе первый же откат часов синхронизацией сдвинул бы отметку на любую величину
 			if !otaConfirmed.Load() && time.Since(otaAsked) > 15*time.Minute {

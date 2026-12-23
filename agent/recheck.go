@@ -4,11 +4,8 @@ package main
 // actions come from a client. Privileged collectors use the narrow file protocol
 // installed by recheck-setup, under the same NoNewPrivileges boundary as backups.
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -237,16 +234,5 @@ func runAlertRecheck(panelURL, token string, t alertRecheckTask) {
 	}
 	reportCollectionMu.Lock()
 	defer reportCollectionMu.Unlock()
-	req, err := http.NewRequest("POST", panelURL+"/api/agent/alert-recheck-result", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := panelClient(15 * time.Second).Do(req)
-	if err != nil {
-		return
-	} // SQL lease returns the task on a later poll
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_ = postAgent(panelURL, token, "alert-recheck-result", body) // SQL lease returns the task on a later poll
 }
