@@ -6249,10 +6249,11 @@ func collectDocker() *dockerInfo {
 			}
 			// inspect по id: RestartCount (crash-loop), restart-policy (намеренная ли
 			// остановка — бэкенд не алертит down у policy=no) и health. Ошибка inspect
-			// не критична — секция всё равно уедет с базовой инфой из списка.
-			dockerInspect(cl, c.Id, &dc)
-			di.Containers = append(di.Containers, dc)
+			// не критична — секция всё равно уедет: с прежним inspect или с базовой инфой из списка.
+			ok := dockerInspect(cl, c.Id, &dc)
+			di.Containers = append(di.Containers, inspectKept(c.Id, dc, ok, time.Now()))
 		}
+		inspectForget(di.Containers)
 		imageBuildDates(cl, di.Containers, time.Now())
 		dockerUnits(di.Containers, "/proc", "/etc/systemd/system")
 	}
@@ -6736,12 +6737,55 @@ func cgroupStat(path, key string) uint64 {
 	return 0
 }
 
+// Последний удачный inspect по id контейнера. Без него сбой одного запроса обнулял счетчик перезапусков и
+// restart policy: панель видела пересоздание, а отчетом позже - десятки новых перезапусков сразу.
+var inspected = struct {
+	sync.Mutex
+	m map[string]kept[dockerContainer]
+}{m: map[string]kept[dockerContainer]{}}
+
+// inspectKept - контейнер с полями inspect: свежими, а не ответил - прежними, но не дольше staleKeep. Дальше
+// уходит только то, что сказал список (поля compose нет - по нему панель и видит, что inspect не прочитан).
+func inspectKept(id string, dc dockerContainer, ok bool, now time.Time) dockerContainer {
+	inspected.Lock()
+	defer inspected.Unlock()
+	k := inspected.m[id]
+	old, stale := k.pick(dc, ok, now)
+	if ok {
+		inspected.m[id] = k
+	}
+	// остановился после того inspect: почему (руками или упал), знает только новый
+	if !stale || (dc.State != old.State && dc.State != "running") {
+		return dc
+	}
+	old.Name, old.Image, old.Status, old.Ports, old.Mem, old.CPU = dc.Name, dc.Image, dc.Status, dc.Ports, dc.Mem, dc.CPU
+	if old.State != dc.State { // поднялся: код выхода и здоровье были прошлого запуска
+		old.State, old.Health, old.Err, old.Exit, old.OOM = dc.State, "", "", nil, false
+	}
+	return old
+}
+
+// inspectForget - контейнеров, которых в списке больше нет, не помним
+func inspectForget(cs []dockerContainer) {
+	live := make(map[string]bool, len(cs))
+	for _, c := range cs {
+		live[c.id] = true
+	}
+	inspected.Lock()
+	defer inspected.Unlock()
+	for id := range inspected.m {
+		if !live[id] {
+			delete(inspected.m, id)
+		}
+	}
+}
+
 // dockerInspect дополняет контейнер полями из /containers/{id}/json (RestartCount,
 // restart-policy, health). Read-only, разрешён proxy-allowlist'ом. Тихо игнорирует
 // ошибку: детект просто деградирует до данных из списка контейнеров.
-func dockerInspect(cl *http.Client, id string, dc *dockerContainer) {
+func dockerInspect(cl *http.Client, id string, dc *dockerContainer) bool {
 	if id == "" {
-		return
+		return false
 	}
 	var ins struct {
 		RestartCount int
@@ -6779,7 +6823,7 @@ func dockerInspect(cl *http.Client, id string, dc *dockerContainer) {
 		}
 	}
 	if err := dockerGet(cl, "/containers/"+url.PathEscape(id)+"/json", &ins); err != nil {
-		return
+		return false
 	}
 	if v := strings.TrimSpace(ins.Config.Labels["org.opencontainers.image.version"]); len(v) <= 64 {
 		dc.ImgVer = v
@@ -6843,6 +6887,7 @@ func dockerInspect(cl *http.Client, id string, dc *dockerContainer) {
 			break
 		}
 	}
+	return true
 }
 
 // runDockerCommand исполняет docker-действие из очереди панели ЧЕРЕЗ read-only proxy
