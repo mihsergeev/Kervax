@@ -754,7 +754,7 @@ var clockSynced = func() bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := clockHelperCmd(ctx).Output()
+	out, err := childOut(clockHelperCmd(ctx))
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ctx.Err() == nil {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {

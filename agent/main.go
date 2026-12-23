@@ -6110,7 +6110,7 @@ func dockerExec(bin string, args ...string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = cleanEnv() // без NOTIFY_SOCKET, HOME и DOCKER_CONFIG - childHome
-	out, err := cmd.Output()
+	out, err := childOut(cmd)
 	if err != nil {
 		return ""
 	}
@@ -8931,6 +8931,12 @@ func cleanEnv() []string {
 }
 
 func cmdOut(timeout time.Duration, name string, args ...string) string {
+	out, _ := cmdRun(timeout, name, args...)
+	return out
+}
+
+// cmdRun - то же и "не ответила к сроку"
+func cmdRun(timeout time.Duration, name string, args ...string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -8938,8 +8944,8 @@ func cmdOut(timeout time.Duration, name string, args ...string) string {
 	// systemd, а тот при NotifyAccess=main их отвергает и засоряет журнал строками
 	// «Got notification message from PID …» (десятки в минуту, реальные ошибки в них тонут)
 	cmd.Env = cleanEnv()
-	out, _ := cmd.Output()
-	return strings.TrimSpace(string(out))
+	out, err := childOut(cmd)
+	return strings.TrimSpace(string(out)), err != nil && ctx.Err() != nil
 }
 
 func firstLine(s string) string {
@@ -10405,7 +10411,7 @@ func shutdownKind() string {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "systemctl", args...)
 		cmd.Env = cleanEnv()
-		out, err := cmd.Output()
+		out, err := childOut(cmd)
 		return string(out), err
 	}
 	// не под systemd (контейнер, другой init) - спросить некого, считаем остановкой агента
@@ -11552,7 +11558,8 @@ func aptSimulate() (int, int, bool) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "apt-get", "-s", "-q", "-o", "Debug::NoLocking=true", "dist-upgrade")
 	cmd.Env = append(cleanEnv(), "LC_ALL=C")
-	b, err := cmd.Output()
+	cmd.WaitDelay = childLongDelay
+	b, err := childOut(cmd)
 	if err != nil {
 		return 0, 0, false
 	}
@@ -11842,7 +11849,8 @@ func collectPkgs(prev *pkgList) *pkgList {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		cmd := exec.CommandContext(ctx, "rpm", "-qa", "--qf", "%{NAME}\\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\\n")
 		cmd.Env = cleanEnv() // HOME не в /tmp: rpm читает ~/.rpmmacros
-		out, err := cmd.Output()
+		cmd.WaitDelay = childLongDelay
+		out, err := childOut(cmd)
 		cancel()
 		if err == nil {
 			items = parseRpmQa(out)
