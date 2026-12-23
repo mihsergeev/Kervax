@@ -4963,7 +4963,7 @@ func uidName(uid uint32) string {
 func enrichProc(p *procStat) {
 	dir := "/proc/" + strconv.Itoa(p.Pid)
 	// командная строка: аргументы разделены NUL
-	if b, err := os.ReadFile(dir + "/cmdline"); err == nil && len(b) > 0 {
+	if b, err := readCmdline(dir + "/cmdline"); err == nil && len(b) > 0 {
 		cl := strings.TrimRight(string(b), "\x00")
 		cl = strings.TrimSpace(strings.ReplaceAll(cl, "\x00", " "))
 		// пароли из аргументов (mysql -pXXX, sshpass -p, --password=) маскируются до обрезки
@@ -5986,12 +5986,18 @@ func mergeSites(a, b []string) []string {
 	return out
 }
 
+var dbEngines struct {
+	sync.Mutex
+	last []string
+}
+
 // collectDBEngines — какие СУБД РЕАЛЬНО работают на ноде. Скан /proc ловит все сразу:
 // нативно установленные, в docker-контейнерах и в подах kubernetes (их процессы тоже
 // видны с хоста). Детект по образам контейнеров такого не даёт: нативные установки мимо,
 // а у подов панель вообще не знает образов.
 func collectDBEngines() []string {
 	seen := map[string]bool{}
+	blind := false // командная строка java или beam не прочиталась (readCmdline)
 	ents, _ := os.ReadDir("/proc")
 	for _, e := range ents {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
@@ -6021,8 +6027,9 @@ func collectDBEngines() []string {
 			continue
 		}
 		// java/beam.smp — смотрим cmdline (в нём NUL вместо пробелов, для поиска не важно)
-		cl, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		cl, err := readCmdline("/proc/" + e.Name() + "/cmdline")
 		if err != nil {
+			blind = blind || errors.Is(err, os.ErrDeadlineExceeded)
 			continue
 		}
 		low := strings.ToLower(string(cl))
@@ -6033,11 +6040,19 @@ func collectDBEngines() []string {
 			}
 		}
 	}
+	dbEngines.Lock()
+	defer dbEngines.Unlock()
+	if blind { // процесс жив, но не отвечает: базы, что были, не пропали
+		for _, e := range dbEngines.last {
+			seen[e] = true
+		}
+	}
 	out := make([]string, 0, len(seen))
 	for k := range seen {
 		out = append(out, k)
 	}
 	sort.Strings(out)
+	dbEngines.last = out
 	return out
 }
 
@@ -6435,7 +6450,7 @@ func dockerRunUnits(proc string) map[string]string {
 		if b, err := os.ReadFile(dir + "/comm"); err != nil || strings.TrimSpace(string(b)) != "docker" {
 			continue
 		}
-		b, err := os.ReadFile(dir + "/cmdline")
+		b, err := readCmdline(dir + "/cmdline")
 		if err != nil {
 			continue
 		}
@@ -12685,19 +12700,32 @@ func llmEngine(args []string) (llmProc, bool) {
 var llmMarks = [][]byte{[]byte("vllm"), []byte("sglang"), []byte("text-embeddings-router"), []byte("litellm")}
 
 // llmScan - процессы LLM-сервисов: командные строки всех процессов, разбираются только те, где
-// есть имя движка
+// есть имя движка. llmKnown - найденные в прошлый раз по pid (под llmState): модель с зависшего NFS держит
+// память процесса занятой, и командная строка не читается, хотя сервис на месте.
+var llmKnown = map[int]llmProc{}
+
 func llmScan(proc string) []llmProc {
 	ents, err := os.ReadDir(proc)
 	if err != nil {
 		return nil
 	}
 	var out []llmProc
+	was := llmKnown
+	llmKnown = map[int]llmProc{}
+	defer func() {
+		for _, p := range out {
+			llmKnown[p.pid] = p
+		}
+	}()
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
 			continue
 		}
-		b, err := os.ReadFile(proc + "/" + e.Name() + "/cmdline")
+		b, err := readCmdline(proc + "/" + e.Name() + "/cmdline")
+		if p, ok := was[pid]; ok && errors.Is(err, os.ErrDeadlineExceeded) {
+			out = append(out, p)
+		}
 		if err != nil || len(b) == 0 {
 			continue
 		}
