@@ -1,6 +1,11 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -54,5 +59,81 @@ func TestPrevLogLine(t *testing.T) {
 	}
 	if prevLogLine("") != "" {
 		t.Fatal("empty")
+	}
+}
+
+// Сообщение завершения, строка лога и ответ пробы идут в отчет и в алерт: без паролей
+func TestPodLastSecrets(t *testing.T) {
+	const pw = "S3cretPassw0rd"
+	fin := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/pods":
+			fmt.Fprintf(w, `{"items":[{"metadata":{"name":"app","namespace":"demo","uid":"sec-1"},"spec":{"containers":[{"name":"app","image":"x"}]},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":false,"restartCount":3,"state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"reason":"Error","exitCode":1,"finishedAt":%q,"message":"cannot connect to postgres://app:%s@db/app"}}}]}}]}`, fin, pw)
+		case strings.HasSuffix(r.URL.Path, "/log"):
+			// пароль попадает на границу обрезки: без маски до нее его начало ушло бы в отчет
+			fmt.Fprintf(w, "start\nFATAL error: %s postgres://app:%s%s@db/app\n", strings.Repeat("x ", 80), pw, strings.Repeat("z", 60))
+		default:
+			fmt.Fprintf(w, `{"items":[{"reason":"Killing","message":"Container app failed liveness probe, will be restarted","lastTimestamp":%q},{"reason":"Unhealthy","message":"Liveness probe failed: Get http://u:%s@192.0.2.1/","lastTimestamp":%q}]}`, fin, pw, fin)
+		}
+	}))
+	defer api.Close()
+	kc := &kubeConf{Server: api.URL, Token: "t"}
+	pods, _ := kubePods(kubeClient(kc), kc)
+	if len(pods) != 1 || pods[0].Last == nil {
+		t.Fatalf("%+v", pods)
+	}
+	l := pods[0].Last
+	for n, v := range map[string]string{"log": l.Log, "msg": l.Msg, "pmsg": l.PMsg} {
+		if !strings.Contains(v, "***") && n != "log" || v == "" || strings.Contains(v, pw[:4]) {
+			t.Errorf("%s: %q", n, v)
+		}
+	}
+}
+
+// kube-api не ответил на события или лог: пустое не запоминается, причина приходит в следующем отчете.
+// 404 (прошлого запуска нет) - ответ, второй раз не спрашиваем.
+func TestPodLastRetriesAfterAPIError(t *testing.T) {
+	fin := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	var code, asked atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/pods":
+			fmt.Fprintf(w, `{"items":[{"metadata":{"name":"app","namespace":"demo","uid":"retry-1"},"spec":{"containers":[{"name":"app","image":"x"}]},"status":{"phase":"Running","containerStatuses":[{"name":"app","restartCount":3,"lastState":{"terminated":{"reason":"Error","exitCode":1,"finishedAt":%q}}}]}}]}`, fin)
+		case strings.HasSuffix(r.URL.Path, "/log"):
+			asked.Add(1)
+			if c := code.Load(); c != 200 {
+				w.WriteHeader(int(c))
+				return
+			}
+			fmt.Fprintln(w, "FATAL no space left on device")
+		default:
+			fmt.Fprint(w, `{"items":[]}`)
+		}
+	}))
+	defer api.Close()
+	kc := &kubeConf{Server: api.URL, Token: "t"}
+	last := func() string {
+		pods, _ := kubePods(kubeClient(kc), kc)
+		return pods[0].Last.Log
+	}
+	for i, c := range []struct {
+		code  int32
+		want  string
+		asked int32
+	}{{503, "", 1}, {429, "", 2}, {200, "FATAL no space left on device", 3}, {503, "FATAL no space left on device", 3}} {
+		code.Store(c.code)
+		if got := last(); got != c.want || asked.Load() != c.asked {
+			t.Errorf("отчет %d (%d): %q, запросов %d", i, c.code, got, asked.Load())
+		}
+	}
+	kubeLastMu.Lock()
+	kubeLastSeen = map[string]kubeLast{}
+	kubeLastMu.Unlock()
+	code.Store(404)
+	last()
+	last()
+	if n := asked.Load(); n != 4 {
+		t.Errorf("404 - ответ, а спросили %d раз", n-3)
 	}
 }

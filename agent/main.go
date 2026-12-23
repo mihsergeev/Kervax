@@ -7189,9 +7189,19 @@ func kubeGet(cl *http.Client, kc *kubeConf, path string, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("kube api %d", resp.StatusCode)
+		return kubeCode(resp.StatusCode)
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 40_000_000)).Decode(out)
+}
+
+type kubeCode int
+
+func (c kubeCode) Error() string { return fmt.Sprintf("kube api %d", int(c)) }
+
+// kubeSilent - kube-api не ответил по делу (обрыв, срок, 5xx, 429), и спросить стоит еще раз. 403 и 404 - ответ
+func kubeSilent(err error) bool {
+	var c kubeCode
+	return err != nil && (!errors.As(err, &c) || c >= 500 || c == http.StatusTooManyRequests)
 }
 
 // collectKube — read-only снимок кластера. nil = кластера нет (секции не будет).
@@ -7911,7 +7921,7 @@ func cronEventsOf(items []kubeCronEvent) (map[string]kubeCronEv, map[string]kube
 			continue
 		}
 		if old, ok := evs[key]; !ok || t >= old.T {
-			evs[key] = kubeCronEv{R: e.Reason, M: truncRunes(scrubSecrets(cleanLogLine(e.Message)), 200), T: t, W: e.Type == "Warning"}
+			evs[key] = kubeCronEv{R: e.Reason, M: cleanLogLine(e.Message), T: t, W: e.Type == "Warning"}
 		}
 	}
 	return evs, done
@@ -8447,7 +8457,8 @@ type kubeEvent struct {
 
 // kubeLastExtra дополняет прошлое завершение событиями пода (убит по пробе) и строкой из конца лога
 // прошлого запуска. Только для свежих завершений (события в кластере живут час) и один раз на
-// каждое: дальше берется из kubeLastSeen.
+// каждое: дальше берется из kubeLastSeen. Не ответил kube-api - пустое не запоминаем и спросим в
+// следующем отчете.
 func kubeLastExtra(cl *http.Client, kc *kubeConf, kp *kubePod, now time.Time, lookups *int) {
 	l := kp.Last
 	key := kp.uid + "/" + l.C + "/" + strconv.FormatInt(l.T, 10)
@@ -8460,9 +8471,14 @@ func kubeLastExtra(cl *http.Client, kc *kubeConf, kp *kubePod, now time.Time, lo
 		}
 		*lookups++
 		got = kubeLast{}
-		got.Probe, got.PMsg = kubeProbeKill(cl, kc, kp.NS, kp.Name, l.C, time.Unix(l.T, 0))
+		var evErr, logErr error
+		got.Probe, got.PMsg, evErr = kubeProbeKill(cl, kc, kp.NS, kp.Name, l.C, time.Unix(l.T, 0))
 		if l.R != "OOMKilled" {
-			got.Log = kubePrevLogLine(cl, kc, kp.NS, kp.Name, l.C)
+			got.Log, logErr = kubePrevLogLine(cl, kc, kp.NS, kp.Name, l.C)
+		}
+		if kubeSilent(evErr) || kubeSilent(logErr) {
+			l.Probe, l.PMsg, l.Log = got.Probe, got.PMsg, got.Log
+			return
 		}
 	}
 	kubeLastMu.Lock()
@@ -8480,16 +8496,17 @@ func kubeLastRotate() {
 
 // kubeProbeKill: kubelet убил контейнер по пробе ("Container frr failed liveness probe, will be
 // restarted") незадолго до завершения - какая проба и что она ответила последней.
-func kubeProbeKill(cl *http.Client, kc *kubeConf, ns, pod, c string, fin time.Time) (string, string) {
+func kubeProbeKill(cl *http.Client, kc *kubeConf, ns, pod, c string, fin time.Time) (string, string, error) {
 	var ev struct {
 		Items []kubeEvent
 	}
 	path := fmt.Sprintf("/api/v1/namespaces/%s/events?fieldSelector=%s", url.PathEscape(ns),
 		url.QueryEscape("involvedObject.name="+pod))
-	if kubeGet(cl, kc, path, &ev) != nil {
-		return "", ""
+	if err := kubeGet(cl, kc, path, &ev); err != nil {
+		return "", "", err
 	}
-	return probeKillOf(ev.Items, c, fin)
+	probe, msg := probeKillOf(ev.Items, c, fin)
+	return probe, msg, nil
 }
 
 // probeKillOf - разбор событий пода для kubeProbeKill (отдельно, чтобы проверить тестом)
@@ -8530,28 +8547,28 @@ func probeKillOf(items []kubeEvent, c string, fin time.Time) (string, string) {
 			msg, mt = strings.TrimSpace(strings.TrimPrefix(e.Message, pre)), t
 		}
 	}
-	return probe, truncRunes(msg, 160)
+	return probe, truncRunes(scrubSecrets(msg), 160)
 }
 
 // kubePrevLogLine - строка из конца лога прошлого запуска, с которой процесс вышел
-func kubePrevLogLine(cl *http.Client, kc *kubeConf, ns, pod, c string) string {
+func kubePrevLogLine(cl *http.Client, kc *kubeConf, ns, pod, c string) (string, error) {
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?previous=true&tailLines=40&container=%s",
 		url.PathEscape(ns), url.PathEscape(pod), url.QueryEscape(c))
 	req, err := http.NewRequest("GET", strings.TrimRight(kc.Server, "/")+path, nil)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+kc.Token)
 	resp, err := cl.Do(req)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return ""
+		return "", kubeCode(resp.StatusCode)
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	return prevLogLine(string(b))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	return prevLogLine(string(b)), err
 }
 
 var (
@@ -8582,6 +8599,8 @@ func prevLogLine(s string) string {
 	return cleanLogLine(last)
 }
 
+// cleanLogLine - строка из лога или события для отчета: без управляющих символов и секретов. Секреты - до
+// обрезки: у обрезанного адреса с паролем нет "@", и маска его не узнала бы.
 func cleanLogLine(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '\t' {
@@ -8592,7 +8611,7 @@ func cleanLogLine(s string) string {
 		}
 		return r
 	}, s)
-	return truncRunes(strings.TrimSpace(s), 200)
+	return truncRunes(strings.TrimSpace(scrubSecrets(s)), 200)
 }
 
 // kubeMetrics - использование подов (ns/имя) и нод по metrics.k8s.io, как kubectl top. Права на
