@@ -56,7 +56,7 @@ if [ -d "$SRC" ]; then
         gzip -t "$archive" || { echo "corrupt gzip archive: $archive"; exit 1; }
     done
 fi
-IMAGE=$(docker inspect -f '{{.Config.Image}}' "$DB_CT" 2>/dev/null || echo postgres:18.7-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d)
+IMAGE=$(docker inspect -f '{{.Config.Image}}' "$DB_CT" 2>/dev/null || echo postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5)
 # Restore roles onto a clean cluster without a duplicate of its bootstrap user.
 # This account exists only in the throwaway container; the dump supplies DBUSER.
 RESTOREUSER="$DBUSER"
