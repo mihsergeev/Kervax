@@ -514,7 +514,9 @@ const RESTIC_TARGET = '0.20.0'
 const RESTIC_UPDATE_HELPER = '0.54'
 // целевая версия образа rest-server (совпадает с REST_IMAGE в backupserver-setup.sh).
 // Тег «latest» когда-то застрял на 0.11.0 (docker не перекачивал) — держим фиксированный.
-const RESTSRV_TARGET = '0.14.0'
+const RESTSRV_TARGET = '0.15.0'
+// с какой версии helper ставит RESTSRV_TARGET: старый поставил бы свою, прежнюю
+const RESTSRV_UPDATE_HELPER = '0.47'
 // покомпонентное сравнение «мажор.минор.патч» → v < target
 function verLt(v: string, target: string): boolean {
   const a = v.split('.').map((x) => parseInt(x, 10))
@@ -3037,7 +3039,9 @@ function BackupServerModal({ server: s, info, servers, canAct, initialSec, onCha
                   {pct != null && row(t('Место на диске'), `${pct}% · ${t('свободно {f} из {tt}', { f: fmtBytes(free), tt: fmtBytes(info.disk_total) })}`)}
                 </div>
                 {chooseStorage}
-                {canAct && srvOld && <RestServerUpdate server={s} info={info} onChanged={onChanged} />}
+                {canAct && srvOld && (verLt(String(s.last_report?.setup_versions?.['backupserver-setup'] ?? ''), RESTSRV_UPDATE_HELPER)
+                  ? <div className="net-note">{t('Для обновления rest-server нужен backupserver-setup {v} или новее.', { v: RESTSRV_UPDATE_HELPER })}</div>
+                  : <RestServerUpdate server={s} info={info} onChanged={onChanged} />)}
                 {!info.tls_front && (
                   <div className="net-note">
                     {t('трафик по HTTP без TLS. Данные шифрует restic на клиенте, но логин/пароль и метаданные идут открыто. Можно включить HTTPS (self-signed) кнопкой ниже.')}

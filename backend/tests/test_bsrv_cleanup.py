@@ -504,7 +504,7 @@ def test_cleanup_off_rows_and_steps():
 def test_helper_turns_cleanup_off_and_keeps_it_off():
     """helper 0.34: prune-off / prune-on, regen-prune и adopt-legacy сохраняют выключенное состояние."""
     src = HELPER.read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.46" in src and "\r" not in src
+    assert "KERVAX_SETUP_VERSION=0.47" in src and "\r" not in src
     assert 'prune-off)        shift; with_storage cmd_prune_switch off "$@" ;;' in src
     assert 'prune-on)         shift; with_storage cmd_prune_switch on "$@" ;;' in src
     regen = src[src.index("cmd_regen_prune() {"):]
@@ -533,6 +533,17 @@ def test_helper_scenario_in_a_shell():
     r = subprocess.run(["bash", str(Path(__file__).parent / "sh" / "bsrv_prune_off.sh"), str(root)],
                        capture_output=True, text=True, timeout=300)
     assert r.returncode == 0 and r.stdout.strip().endswith("PASS"), r.stdout + r.stderr
+
+
+def test_panel_offers_the_rest_server_the_helper_installs():
+    """RESTSRV_TARGET фронта - образ из helper'а, а кнопка обновления ждет helper с этим образом."""
+    src = HELPER.read_text(encoding="utf-8")
+    page = (HELPER.parents[1] / "frontend" / "src" / "BackupsPage.tsx").read_text(encoding="utf-8")
+    image = re.search(r'^REST_IMAGE="restic/rest-server:([\d.]+)"$', src, re.M).group(1)
+    assert f"const RESTSRV_TARGET = '{image}'" in page
+    have = re.search(r"^KERVAX_SETUP_VERSION=([\d.]+)", src, re.M).group(1)
+    need = re.search(r"const RESTSRV_UPDATE_HELPER = '([\d.]+)'", page).group(1)
+    assert [int(x) for x in need.split(".")] <= [int(x) for x in have.split(".")]
 
 
 def test_bsrv_sec_scenario_in_a_shell():

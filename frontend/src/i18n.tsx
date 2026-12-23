@@ -1630,6 +1630,8 @@ const EN: Record<string, string> = {
     'the helper on the node is outdated — reinstall it to pick up new features/fixes:',
   'Для обновления Restic нужен backup-setup {v} или новее.':
     'Updating Restic requires backup-setup {v} or later.',
+  'Для обновления rest-server нужен backupserver-setup {v} или новее.':
+    'Updating rest-server requires backupserver-setup {v} or later.',
   'Данные для восстановления': 'Restore credentials',
   'Это ключ дешифровки бэкапа. Сохраните в vault и никому не передавайте.':
     'This is the backup decryption key. Store it in a vault and never share it.',

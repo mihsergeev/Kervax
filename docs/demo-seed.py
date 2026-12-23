@@ -288,7 +288,7 @@ def backup_server_block() -> dict:
                 "last_activity": T - int(ago_h * 3600), "oldest_snapshot": T - 180 * DAY,
                 "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 6, "rotation_ts": T - 5 * 3600,
                 "rotation_ok": 1, "rotation_removed": 1, **kw}
-    return {"present": True, "running": True, "version": "0.14.0", "helper_version": 1, "tls_front": True,
+    return {"present": True, "running": True, "version": "0.15.0", "helper_version": 1, "tls_front": True,
             "tls_port": 64101, "port": 64100, "data_dir": "/srv/restic", "disk_total": 4000 * GB,
             "disk_used": 3520 * GB, "disk_free": 480 * GB,
             "repos": [repo("web-01", 214, 17, 6), repo("web-02", 96, 17, 6.1), repo("db-01", 812, 17, 5),
