@@ -343,7 +343,7 @@ SOCKFIX_DIFF = r"""--- docker-compose.yml
        - ./data:/data
 +  docker-api:
 +    # read-only docker API for caddy: the proxy facing the internet no longer holds the socket
-+    image: wollomatic/socket-proxy:1.13.1
++    image: wollomatic/socket-proxy:1.14.0
 +    restart: unless-stopped
 +    user: "65534:989"   # gid of /var/run/docker.sock
 +    read_only: true

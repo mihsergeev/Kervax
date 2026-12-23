@@ -524,7 +524,7 @@ _NEEDS: dict[str, tuple[str, str]] = {
     "openvpn": ("NET_ADMIN", "/dev/net/tun"), "kylemanna/openvpn": ("NET_ADMIN", "/dev/net/tun"),
 }
 _CAP = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
-SOCK_PROXY_IMAGE = "wollomatic/socket-proxy:1.13.1"
+SOCK_PROXY_IMAGE = "wollomatic/socket-proxy:1.14.0"
 
 
 def is_ci(image: str) -> bool:

@@ -92,7 +92,7 @@ async function runAndWait(
 // (inspect), caddy-docker-proxy - нет. Версия прокси закреплена (образ подписан), шаблоны
 // путей прокси сам обрамляет ^ и $, сторож перезапускает его, если сокет отвалился.
 const SOCK_PROXY_SVC = (client: string, inspect: boolean) => `  docker-api:
-    image: wollomatic/socket-proxy:1.13.1
+    image: wollomatic/socket-proxy:1.14.0
     restart: unless-stopped
     user: "65534:GID"   # GID: stat -c %g /var/run/docker.sock
     read_only: true
