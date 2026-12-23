@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.221] - 2026-12-24
+
+- Security: the panel now checks who is asking before it reads a request body. Before this, anyone who could reach the panel could keep it busy with a large request and no token, so pages, agent reports and alerts were delayed. It gave no access to data. Updating is recommended for every panel that is reachable from the internet.
+- Agent requests without a valid server token are refused before their body is read. Requests without a sign-in may send up to 64 KB; larger bodies need a valid session or API token.
+- The answer to a request with invalid fields lists at most 20 errors and no longer repeats the submitted values.
+- A malformed report from a node is refused at the first bad item instead of being checked to the end.
+- Sign-in fields have a maximum length: 255 characters for the user name and 1024 for the password.
+
 ## [1.8.220] - 2026-12-23
 
 - New critical alert: a partition turned read-only. When a file system or the disk under it fails, the kernel stops writes: the server keeps answering, but databases and services on that partition stop. The alert names the partition, the device and what to do, and also comes in the "Outages only" mode. A root partition that is read-only although /etc/fstab mounts it read-write is reported too.

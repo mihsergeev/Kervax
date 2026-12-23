@@ -52,7 +52,7 @@ class Settings(BaseSettings):
         return init_settings, _SecretFiles(settings_cls), env_settings, dotenv_settings, file_secret_settings
 
     app_name: str = "Kervax"
-    version: str = "1.8.220"
+    version: str = "1.8.221"
     debug: bool = False
     # Внешний URL панели — если задан, в алерты добавляется ссылка на монитор
     # (напр. https://kervax.example.com). Пусто = ссылку не добавляем.
