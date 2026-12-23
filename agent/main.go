@@ -5165,7 +5165,9 @@ func snap() sample {
 	}
 }
 
-func collect(prev sample) (report, sample) {
+// collect собирает отчет не дольше срока until: источник, который к нему не ответил, уходит как "не
+// узнали" (docker и kube без доступа, как при молчащем демоне), остальные - прошлым ответом (slow.go).
+func collect(prev sample, until time.Time) (report, sample) {
 	cur := snap()
 	// разбивка CPU по дельте jiffies
 	var cpuBusy, cUser, cSys, cIo, cIrq float64
@@ -5287,11 +5289,24 @@ func collect(prev sample) (report, sample) {
 			oomVictim = readOOMVictim()
 		}
 	}
+	// друг от друга не зависят и ждут каждый своего: вместе, а не по очереди
+	waitDocker, waitKube := dockerPart.start(collectDocker), kubePart.start(collectKube)
+	waitBackup, waitClock := backupPart.start(collectBackup), clockPart.start(collectClock)
+	waitDisks := disksPart.start(disks)
 	mi := meminfo()
 	host, _ := os.Hostname()
 	memTotal := mi["MemTotal"]
 	memUsed := memTotal - mi["MemAvailable"]
-	dk := collectDocker() // один раз: нужен и для Docker, и для детекта бэкап-сервера
+	dk, ok := waitDocker(until) // один раз: нужен и для Docker, и для детекта бэкап-сервера
+	if !ok {
+		was := dk
+		if dk = (&dockerInfo{Present: true}); was != nil {
+			dk.Version, dk.Compose = was.Version, was.Compose
+		}
+	}
+	bi, _ := waitBackup(until)
+	clock, _ := waitClock(until)
+	mounted, _ := waitDisks(until)
 	if dk != nil && procFullyVisible() {
 		dindScan(dk.Containers, cur.procs, "/proc", "/sys/fs/cgroup", procUptime())
 	}
@@ -5302,7 +5317,7 @@ func collect(prev sample) (report, sample) {
 		Uptime: uptime(), CPUPercent: cpuBusy,
 		MemUsed: memUsed, MemTotal: memTotal,
 		SwapUsed: mi["SwapTotal"] - mi["SwapFree"], SwapTotal: mi["SwapTotal"],
-		Load: loadavg(), Disks: disks(), DBEngines: collectDBEngines(),
+		Load: loadavg(), Disks: mounted, DBEngines: collectDBEngines(),
 		NetRx: netRx, NetTx: netTx,
 		DiskRead: dRead, DiskWrite: dWrite,
 		DiskReadIOPS: dRdIO, DiskWriteIOPS: dWrIO,
@@ -5322,26 +5337,42 @@ func collect(prev sample) (report, sample) {
 		Caps:          map[string]bool{"alert_recheck": true, "alert_recheck_root": rootRecheckReady(), "kmsg": canReadKmsg(), "proc_full": procFullyVisible(), "watchdog": os.Getenv("WATCHDOG_USEC") != ""},
 		UpdateError:   lastUpdateErrorText(),
 		Docker:        dk,
-		Backup:        collectBackup(),
-		BackupServer:  collectBackupServer(dk),
+		Backup:        bi,
 		SetupVersions: collectSetupVersions(),
-		Clock:         collectClock(),
+		Clock:         clock,
 		DNS:           dnsLatest.Load(),
 		Extras:        collectExtras(),
 	}
 	// kube собираем в переменную: он же нужен для скрейпа сервисов (podIP есть только там)
-	r.Kube = collectKube()
+	if r.Kube, ok = waitKube(until); !ok {
+		r.Kube = &kubeInfo{Present: true, Flavor: kubeFlavor()}
+	}
+	now := time.Now()
+	dkOK, kubeOK := dockerWhole(dk), kubeWhole(r.Kube)
+	r.BackupServer = collectBackupServer(dk)
+	if old, stale := keptBackupServer.pick(r.BackupServer, dkOK, now); stale && r.BackupServer == nil {
+		r.BackupServer = old
+	}
 	// группы процессов - после docker и kube: им нужны имена контейнеров и подов
-	cn, pn := containerNames(dk), podNames(r.Kube)
+	cn, _ := keptCts.pick(containerNames(dk), dkOK, now)
+	pn, _ := keptPods.pick(podNames(r.Kube), kubeOK, now)
 	r.CPUGroups = cpuGroups(prev, cur, cn, pn)
 	ownTopMem(r.TopMem, cn, pn)
 	r.DiskWriters, r.DiskWritersV1 = diskWriters("/sys/fs/cgroup", cn, pn, time.Now())
 	r.MemLimits = memLimits("/sys/fs/cgroup", cn, pn, time.Now())
 	r.NetUsers = netUsers("/sys/fs/cgroup", "/proc", cn, pn, time.Now())
 	r.GPUPCI = gpuOnPCI("/sys/bus/pci/devices", time.Now())
-	r.LLM = collectLLM("/proc", cn, pn, time.Now())
-	r.Services = collectServices(dk, r.Kube)
-	r.Services = append(r.Services, collectQdrantServices(dk, r.Kube, cur.procs, "/proc")...)
+	kube := r.Kube
+	waitLLM := llmPart.start(func() []llmInfo { return collectLLM("/proc", cn, pn, time.Now()) })
+	waitServices := servicesPart.start(func() []serviceInfo {
+		return append(collectServices(dk, kube), collectQdrantServices(dk, kube, cur.procs, "/proc")...)
+	})
+	r.LLM, _ = waitLLM(until)
+	found, ok := waitServices(until)
+	if old, stale := keptServices.pick(found, ok && dkOK && kubeOK, now); stale {
+		found = keepServices(found[:len(found):len(found)], old)
+	}
+	r.Services = found
 	r.WebServices = collectWebServices(r.Kube)
 	r.DBStats = collectDBStats()
 	r.KubeExpiry, r.Flux = collectKubeExpiry()
@@ -5360,7 +5391,14 @@ func collect(prev sample) (report, sample) {
 	r.Fds = readFds()
 	r.TCP = tcpRate(cur.tcp, prev.tcp, cur.at.Sub(prev.at).Seconds())
 	if r.TCP != nil {
-		r.TCP.Peers, r.TCP.PeersTotal = retransPeers(r.TCP)
+		tcp := *r.TCP
+		peers, ok := peersPart.start(func() tcpPeers {
+			top, total := retransPeers(&tcp)
+			return tcpPeers{top, total}
+		})(until)
+		if ok {
+			r.TCP.Peers, r.TCP.PeersTotal = peers.top, peers.total
+		}
 	}
 	r.Listen = listenLatest.Load()
 	if ips := ipsLatest.Load(); ips != nil {
@@ -5544,7 +5582,7 @@ func collectClock() *clockInfo {
 	// только через cmdOut: голый exec.Command отдаёт детям NOTIFY_SOCKET, и systemd-утилиты
 	// пишут в него, а он при NotifyAccess=main их отвергает — журнал забивался строками
 	// «Got notification message from PID …» (7 штук за цикл: timedatectl + шесть is-active)
-	out := cmdOut(5*time.Second, "timedatectl", "show")
+	out := busOut(5*time.Second, "timedatectl", "show")
 	if out == "" {
 		return nil // не systemd/нет timedatectl — блок не шлём
 	}
@@ -5563,7 +5601,7 @@ func collectClock() *clockInfo {
 	}
 	// активный демон времени — для диагноза «синхронизировать нечем» (пусто = ни один не жив)
 	for _, svc := range []string{"systemd-timesyncd", "chronyd", "chrony", "ntpd", "ntpsec", "openntpd"} {
-		if cmdOut(5*time.Second, "systemctl", "is-active", svc) == "active" {
+		if busOut(5*time.Second, "systemctl", "is-active", svc) == "active" {
 			ci.Service = svc
 			break
 		}
@@ -6160,6 +6198,7 @@ func collectDocker() *dockerInfo {
 	// версии — через CLI (без демона), поэтому видны даже без доступа к сокету
 	di := &dockerInfo{Present: true, Version: dockerCLIVersion(bin), Compose: dockerExec(bin, "compose", "version", "--short")}
 	cl := dockerHTTP(3 * time.Second)
+	cl.Transport = untilTransport{cl.Transport, time.Now().Add(dockerBudget)}
 	var ver struct {
 		Version    string
 		APIVersion string `json:"ApiVersion"`
@@ -7168,6 +7207,7 @@ func collectKube() *kubeInfo {
 		return ki
 	}
 	cl := kubeClient(kc)
+	cl.Transport = untilTransport{cl.Transport, time.Now().Add(kubeBudget)}
 	var ver struct {
 		GitVersion string `json:"gitVersion"`
 	}
@@ -8973,7 +9013,7 @@ func firstLine(s string) string {
 // systemctlShow - значение одного свойства юнита. Без --value: его нет в systemd до 230
 // (219 на CentOS 7), там вызов падал и значение всегда было пустым
 func systemctlShow(unit, prop string) string {
-	v, ok := strings.CutPrefix(firstLine(cmdOut(3*time.Second, "systemctl", "show", unit, "-p", prop)), prop+"=")
+	v, ok := strings.CutPrefix(firstLine(busOut(3*time.Second, "systemctl", "show", unit, "-p", prop)), prop+"=")
 	if !ok {
 		return ""
 	}
@@ -9196,15 +9236,15 @@ func collectBackup() *backupInfo {
 	}
 	var timerUnit string
 	for _, t := range timers {
-		if fileExists("/etc/systemd/system/"+t) || strings.Contains(cmdOut(3*time.Second, "systemctl", "list-unit-files", "--no-legend", t), t) {
+		if fileExists("/etc/systemd/system/"+t) || strings.Contains(busOut(3*time.Second, "systemctl", "list-unit-files", "--no-legend", t), t) {
 			timerUnit = t
 			break
 		}
 	}
 	if timerUnit != "" {
 		bi.Configured = true
-		bi.TimerEnabled = cmdOut(3*time.Second, "systemctl", "is-enabled", timerUnit) == "enabled"
-		bi.TimerActive = cmdOut(3*time.Second, "systemctl", "is-active", timerUnit) == "active"
+		bi.TimerEnabled = busOut(3*time.Second, "systemctl", "is-enabled", timerUnit) == "enabled"
+		bi.TimerActive = busOut(3*time.Second, "systemctl", "is-active", timerUnit) == "active"
 	}
 	var serviceUnit string
 	for _, s := range services {
@@ -10817,12 +10857,15 @@ func main() {
 		}
 	}()
 
-	for {
-		sdNotify("WATCHDOG=1") // прогресс цикла для systemd-watchdog (юнит: WatchdogSec)
-		select {               // «кик» Go-вотчдогу (быстрый путь, 90с): цикл жив
+	alive := func() { // «кик» Go-вотчдогу (быстрый путь, 90с): цикл жив
+		select {
 		case kick <- struct{}{}:
 		default:
 		}
+	}
+	for {
+		sdNotify("WATCHDOG=1") // прогресс цикла для systemd-watchdog (юнит: WatchdogSec)
+		alive()
 		// слив перед exec самообновления закончен: отчет уже за новым процессом
 		r, cur, cfg, err, ok := reportOnce(url, token, prev)
 		if !ok {
@@ -10938,6 +10981,7 @@ func main() {
 			}
 		}
 		tasks.done()
+		alive() // пауза между отчетами - не часть зависшего сбора
 		time.Sleep(interval)
 	}
 }

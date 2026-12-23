@@ -5,12 +5,164 @@ package main
 // а источник, который к нему не успел, уходит как "не узнали", а не как пустой.
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
+
+// Худший отчет: сбор до collectBudget (в нем же ожидание повторной проверки, reportCollectionMu) и
+// отправка - две попытки по 15 с (reportClient). Вместе 75 с при maxCycle 90, а с паузой между
+// отчетами - 90 с при пороге "не на связи" 120.
+const (
+	collectBudget = 45 * time.Second
+	kubeBudget    = 35 * time.Second // запросы к kube-api: что успели, уходит, остальное - "не прочитано"
+	dockerBudget  = 30 * time.Second
+	// данные, которые источник отдал раньше: столько живут, пока он не отвечает
+	staleKeep = 15 * time.Minute
+)
+
+// part - источник отчета в своей горутине. Не успел к сроку - отчет уходит без него, а сбор идет
+// дальше, и второй рядом не запускается: следующий отчет дождется того же. Поэтому зависший источник
+// держит одну горутину, сколько бы ни прошло отчетов.
+type part[T any] struct {
+	mu   sync.Mutex
+	run  *partRun[T]
+	last T // последний готовый результат
+}
+
+type partRun[T any] struct {
+	done chan struct{}
+	val  T
+}
+
+// start запускает сбор (или присоединяется к незаконченному) и возвращает ожидание: результат и true,
+// а к сроку не готов - последний готовый и false
+func (p *part[T]) start(f func() T) func(until time.Time) (T, bool) {
+	p.mu.Lock()
+	r := p.run
+	if r == nil {
+		r = &partRun[T]{done: make(chan struct{})}
+		p.run = r
+		go func() {
+			v := f()
+			p.mu.Lock()
+			r.val, p.last, p.run = v, v, nil
+			p.mu.Unlock()
+			close(r.done)
+		}()
+	}
+	p.mu.Unlock()
+	return func(until time.Time) (T, bool) {
+		t := time.NewTimer(time.Until(until))
+		defer t.Stop()
+		select {
+		case <-r.done:
+			return r.val, true
+		case <-t.C:
+		}
+		select { // срок вышел, пока ждали другой источник, а этот давно готов
+		case <-r.done:
+			return r.val, true
+		default:
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.last, false
+	}
+}
+
+// untilTransport - запросы к одному источнику вместе не дольше срока: и начатый запрос, и чтение тела
+// обрываются в нем, а следующие отказывают сразу. Таймаут клиента считает каждый запрос отдельно, и
+// источник, который отвечает на первый и молчит на остальные, съел бы их сумму.
+type untilTransport struct {
+	http.RoundTripper
+	until time.Time
+}
+
+func (t untilTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithDeadline(r.Context(), t.until)
+	resp, err := t.RoundTripper.RoundTrip(r.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = &cancelBody{resp.Body, cancel}
+	return resp, nil
+}
+
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelBody) Close() error {
+	defer b.cancel()
+	return b.ReadCloser.Close()
+}
+
+// kept - последнее значение, собранное целиком. Источник прочитан не весь - отдаем его, но не дольше
+// staleKeep: дальше честнее показать, что данных нет.
+type kept[T any] struct {
+	v  T
+	at time.Time
+}
+
+func (k *kept[T]) pick(v T, whole bool, now time.Time) (T, bool) {
+	if whole {
+		k.v, k.at = v, now
+		return v, false
+	}
+	if !k.at.IsZero() && now.Sub(k.at) < staleKeep {
+		return k.v, true
+	}
+	return v, false
+}
+
+// dockerWhole и kubeWhole - список контейнеров (подов) прочитан целиком или его правда нет
+func dockerWhole(dk *dockerInfo) bool { return dk == nil || dk.ContainersComplete }
+func kubeWhole(ki *kubeInfo) bool     { return ki == nil || ki.PodsComplete }
+
+// keepServices - очереди и базы, до которых не дошли, потому что список контейнеров или подов не
+// прочитан: без них панель сочла бы очередь удаленной и забыла ее алерт
+func keepServices(now, old []serviceInfo) []serviceInfo {
+	seen := map[string]bool{}
+	for _, s := range now {
+		seen[s.Kind+"|"+s.Source] = true
+	}
+	for _, s := range old {
+		if !seen[s.Kind+"|"+s.Source] {
+			now = append(now, s)
+		}
+	}
+	return now
+}
+
+// Источники отчета и то, что от них помним. Трогает их только collect, а он под reportCollectionMu.
+var (
+	dockerPart   part[*dockerInfo]
+	kubePart     part[*kubeInfo]
+	backupPart   part[*backupInfo]
+	clockPart    part[*clockInfo]
+	disksPart    part[[]disk]
+	servicesPart part[[]serviceInfo]
+	llmPart      part[[]llmInfo]
+	peersPart    part[tcpPeers]
+
+	keptBackupServer  kept[*backupServerInfo]
+	keptServices      kept[[]serviceInfo]
+	keptCts, keptPods kept[map[string]string]
+)
+
+type tcpPeers struct {
+	top   []tcpPeer
+	total uint64
+}
 
 // childLongDelay - запас для списков в сотни КБ (rpm, apt), их собирают в фоне: срок WaitDelay идет и
 // тогда, когда команда уже вышла, а последний кусок вывода мы на загруженной ноде еще не дочитали.
@@ -29,6 +181,36 @@ func childOut(cmd *exec.Cmd) ([]byte, error) {
 		err = nil
 	}
 	return out, err
+}
+
+// busOut - вопрос к systemd (systemctl, timedatectl). Когда висит он или dbus, каждый вызов ждет свой
+// таймаут, а на отчет их больше десятка. Поэтому после первого таймаута минуту не спрашиваем и отдаем
+// прежние ответы: "таймер выключен" вместо "не знаем" закрыло бы и открыло алерты бэкапа.
+var busAsk = struct {
+	sync.Mutex
+	until time.Time
+	last  map[string]string
+}{last: map[string]string{}}
+
+const busPause = time.Minute
+
+func busOut(timeout time.Duration, name string, args ...string) string {
+	key := name + " " + strings.Join(args, " ")
+	busAsk.Lock()
+	old, wait := busAsk.last[key], time.Now().Before(busAsk.until)
+	busAsk.Unlock()
+	if wait {
+		return old
+	}
+	out, hung := cmdRun(timeout, name, args...)
+	busAsk.Lock()
+	defer busAsk.Unlock()
+	if hung {
+		busAsk.until = time.Now().Add(busPause)
+		return old
+	}
+	busAsk.last[key] = out
+	return out
 }
 
 // readCmdline - /proc/<pid>/cmdline со сроком. Ядро берет mmap_lock процесса, и если его держит запись

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -132,4 +135,202 @@ func TestLLMScanHungCmdline(t *testing.T) {
 	if ps := llmScan(proc); len(ps) != 0 {
 		t.Errorf("процесса нет: %+v", ps)
 	}
+}
+
+func TestPartDeadline(t *testing.T) {
+	var p part[string]
+	var runs atomic.Int32
+	hold := make(chan struct{})
+	soon := func() time.Time { return time.Now().Add(50 * time.Millisecond) }
+	if v, ok := p.start(func() string { return "первый" })(time.Now().Add(5 * time.Second)); !ok || v != "первый" {
+		t.Fatalf("%q %v", v, ok)
+	}
+	hung := func() string { runs.Add(1); <-hold; return "второй" }
+	for i := 0; i < 5; i++ { // завис: прежний ответ, и новых горутин не копим
+		if v, ok := p.start(hung)(soon()); ok || v != "первый" {
+			t.Errorf("завис: %q %v", v, ok)
+		}
+	}
+	if n := runs.Load(); n != 1 {
+		t.Errorf("запущено %d сборов вместо одного", n)
+	}
+	wait := p.start(hung)
+	close(hold)
+	if v, ok := wait(time.Now().Add(5 * time.Second)); !ok || v != "второй" {
+		t.Errorf("дождались: %q %v", v, ok)
+	}
+	// срок вышел, пока ждали другой источник, а этот уже готов
+	wait = p.start(func() string { return "третий" })
+	time.Sleep(100 * time.Millisecond)
+	if v, ok := wait(time.Now().Add(-time.Second)); !ok || v != "третий" {
+		t.Errorf("готов к вышедшему сроку: %q %v", v, ok)
+	}
+}
+
+func TestKeptExpires(t *testing.T) {
+	var k kept[int]
+	now := time.Now()
+	for i, c := range []struct {
+		v     int
+		whole bool
+		at    time.Duration
+		want  int
+		stale bool
+	}{
+		{0, false, 0, 0, false}, // помнить нечего
+		{7, true, 0, 7, false},
+		{0, false, staleKeep - time.Second, 7, true},
+		{0, false, staleKeep + time.Second, 0, false}, // не вечно
+		{3, true, staleKeep, 3, false},
+	} {
+		if v, stale := k.pick(c.v, c.whole, now.Add(c.at)); v != c.want || stale != c.stale {
+			t.Errorf("шаг %d: %d %v", i, v, stale)
+		}
+	}
+	got := keepServices([]serviceInfo{{Kind: "rabbitmq", Source: "под a/b", Total: 5}},
+		[]serviceInfo{{Kind: "rabbitmq", Source: "под a/b", Total: 1}, {Kind: "rabbitmq", Source: "контейнер mq", Total: 9}})
+	if len(got) != 2 || got[0].Total != 5 || got[1].Total != 9 {
+		t.Errorf("%+v", got)
+	}
+}
+
+// Срок обрывает и начатый запрос, и чтение тела, а не только не дает начать следующий
+func TestUntilTransport(t *testing.T) {
+	hold := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Write([]byte("{}"))
+			return
+		case "/body":
+			w.Write([]byte(`{"a":`))
+			w.(http.Flusher).Flush()
+		}
+		<-hold
+	}))
+	defer s.Close()
+	defer close(hold)
+	for _, path := range []string{"/hang", "/body"} {
+		cl := &http.Client{Timeout: 30 * time.Second}
+		cl.Transport = untilTransport{http.DefaultTransport, time.Now().Add(300 * time.Millisecond)}
+		kc := &kubeConf{Server: s.URL, Token: "t"}
+		var out map[string]any
+		if err := kubeGet(cl, kc, "/ok", &out); err != nil {
+			t.Fatal(err)
+		}
+		st := time.Now()
+		for i := 0; i < 3; i++ {
+			if err := kubeGet(cl, kc, path, &out); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s: %v", path, err)
+			}
+		}
+		if d := time.Since(st); d > 3*time.Second {
+			t.Errorf("%s: ждали %s при сроке 0.3 с", path, d)
+		}
+	}
+}
+
+// systemd или dbus висит: ждем один таймаут, а не по одному на вопрос, и отдаем прежние ответы
+func TestBusHung(t *testing.T) {
+	dir := t.TempDir()
+	flag := filepath.Join(dir, "hung")
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n[ -e "+flag+" ] && exec sleep 30\necho enabled\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	reset := func() {
+		busAsk.Lock()
+		busAsk.until, busAsk.last = time.Time{}, map[string]string{}
+		busAsk.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+	ask := func(u string) string { return busOut(time.Second, "systemctl", "is-enabled", u) }
+	if got := ask("a.timer"); got != "enabled" {
+		t.Fatalf("%q", got)
+	}
+	if err := os.WriteFile(flag, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := time.Now()
+	for i := 0; i < 20; i++ {
+		if got := ask("a.timer"); got != "enabled" {
+			t.Errorf("прежний ответ потерян: %q", got)
+		}
+	}
+	if got := ask("новый.timer"); got != "" {
+		t.Errorf("не спрашивали, а ответ есть: %q", got)
+	}
+	if d := time.Since(st); d > 4*time.Second {
+		t.Errorf("20 вопросов к зависшему systemd заняли %s", d)
+	}
+}
+
+// Отчет целиком: docker и kube отвечают на первый запрос и замолкают. Уходит к сроку, docker и kube
+// в нем - "не узнали", а бэкап-сервер не пропадает.
+func TestCollectHungSources(t *testing.T) {
+	d := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(d, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hung atomic.Bool
+	hold := make(chan struct{})
+	id := strings.Repeat("ab", 32)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/version" && hung.Load() {
+			<-hold
+		}
+		switch {
+		case r.URL.Path == "/version":
+			w.Write([]byte(`{"Version":"29.0.0","ApiVersion":"1.50","gitVersion":"v1.35.0"}`))
+		case r.URL.Path == "/containers/json":
+			w.Write([]byte(`[{"Id":"` + id + `","Names":["/rest"],"Image":"restic/rest-server:0.14","State":"running","Status":"Up"}]`))
+		case strings.HasPrefix(r.URL.Path, "/containers/"):
+			w.Write([]byte(`{"RestartCount":2,"HostConfig":{"RestartPolicy":{"Name":"always"}}}`))
+		default:
+			w.Write([]byte(`{"items":[]}`))
+		}
+	})
+	srv := &http.Server{Handler: h}
+	go srv.Serve(ln)
+	defer srv.Close()
+	kube := httptest.NewServer(h)
+	defer kube.Close()
+	conf := filepath.Join(d, "kube.json")
+	os.WriteFile(conf, []byte(`{"server":"`+kube.URL+`","token":"t"}`), 0o600)
+	proc := filepath.Join(d, "proc", "9")
+	os.MkdirAll(proc, 0o755)
+	os.WriteFile(filepath.Join(proc, "comm"), []byte("k3s\n"), 0o644)
+	oldHost, oldConf, oldProc := dockerHost, kubeConfigPath, procRoot
+	dockerHost, kubeConfigPath, procRoot = filepath.Join(d, "s"), conf, filepath.Join(d, "proc")
+	defer func() { dockerHost, kubeConfigPath, procRoot = oldHost, oldConf, oldProc }()
+
+	r, cur := collect(snap(), time.Now().Add(collectBudget))
+	if !dockerWhole(r.Docker) || r.Docker == nil || !kubeWhole(r.Kube) || r.Kube == nil || r.BackupServer == nil {
+		t.Fatalf("живые: docker %+v kube %+v bsrv %+v", r.Docker, r.Kube, r.BackupServer)
+	}
+	hung.Store(true)
+	st := time.Now()
+	r, _ = collect(cur, time.Now().Add(1500*time.Millisecond))
+	if took := time.Since(st); took > 6*time.Second {
+		t.Errorf("срок 1.5 с, отчет занял %s", took)
+	}
+	if dk := r.Docker; dk == nil || !dk.Present || dk.Access || dk.ContainersComplete {
+		t.Errorf("docker: %+v", dk)
+	}
+	if ki := r.Kube; ki == nil || !ki.Present || ki.Access || ki.PodsComplete || ki.Flavor != "k3s" {
+		t.Errorf("kube: %+v", ki)
+	}
+	if r.BackupServer == nil || !r.BackupServer.Present {
+		t.Error("бэкап-сервер пропал вместе с ответом докера")
+	}
+	hung.Store(false)
+	close(hold)
+	for i := 0; i < 5; i++ {
+		if r, _ = collect(cur, time.Now().Add(collectBudget)); dockerWhole(r.Docker) && kubeWhole(r.Kube) {
+			return
+		}
+	}
+	t.Errorf("источники ожили, а отчет нет: %+v %+v", r.Docker, r.Kube)
 }

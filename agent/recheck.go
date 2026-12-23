@@ -33,9 +33,11 @@ var pkgCollectMu sync.Mutex
 var reportCollectionMu sync.Mutex
 
 func collectAndSend(url, token string, prev sample) (report, sample, config, error) {
+	// срок - до замка: его держат отправки повторных проверок, и ждать их - тоже время отчета
+	until := time.Now().Add(collectBudget)
 	reportCollectionMu.Lock()
 	defer reportCollectionMu.Unlock()
-	r, cur := collect(prev)
+	r, cur := collect(prev, until)
 	cfg, err := send(url, token, r)
 	return r, cur, cfg, err
 }
