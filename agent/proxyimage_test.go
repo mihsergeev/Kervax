@@ -2,10 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -74,5 +78,42 @@ func TestProxyImageVersionAndBuildDate(t *testing.T) {
 	imageBuildDates(cl, nil, now)
 	if lists != 2 {
 		t.Fatalf("image list asked without containers")
+	}
+}
+
+// Отчет и повторная проверка алерта собирают docker одновременно и делят список образов
+func TestImageBuildDatesConcurrent(t *testing.T) {
+	d := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(d, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	sb.WriteString(`[{"Id":"img","Created":77}`)
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(&sb, `,{"Id":"i%d","Created":1}`, i)
+	}
+	sb.WriteString("]")
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(sb.String())) })}
+	go srv.Serve(ln)
+	defer srv.Close()
+	old := dockerHost
+	dockerHost = filepath.Join(d, "s")
+	defer func() { dockerHost = old }()
+	for i := 0; i < 20; i++ {
+		imageList.at = time.Time{}
+		cs := [2][]dockerContainer{{{imageID: "img"}}, {{imageID: "img"}}}
+		var wg sync.WaitGroup
+		for k := range cs {
+			wg.Add(1)
+			go func(c []dockerContainer) {
+				defer wg.Done()
+				imageBuildDates(dockerHTTP(3*time.Second), c, time.Now())
+			}(cs[k])
+		}
+		wg.Wait()
+		if cs[0][0].ImgCreated != 77 || cs[1][0].ImgCreated != 77 {
+			t.Fatalf("прогон %d: дата образа потеряна: %d и %d", i, cs[0][0].ImgCreated, cs[1][0].ImgCreated)
+		}
 	}
 }

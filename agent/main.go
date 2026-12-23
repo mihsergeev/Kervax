@@ -3142,7 +3142,7 @@ func collectSiteProbes(known map[int]bool) []siteProbeResult {
 	defer siteMu.Unlock()
 	out := make([]siteProbeResult, 0, len(siteLast))
 	for id, r := range siteLast {
-		if len(known) > 0 && !known[id] {
+		if !known[id] {
 			delete(siteLast, id)
 			delete(siteRunAt, id)
 			continue
@@ -3292,10 +3292,10 @@ func round1(x float64) float64 { return float64(int64(x*10+0.5)) / 10 }
 
 // busyPct — загрузка ядра (%) по дельте: 100 - idle%.
 func busyPct(cur, prev cpuStat) float64 {
-	dt := float64(cur.total - prev.total)
-	if dt <= 0 {
+	if cur.total <= prev.total { // iowait у ядра бывает меньше прежнего, а разность беззнаковая
 		return 0
 	}
+	dt := float64(cur.total - prev.total)
 	idle := 0.0
 	if cur.idle >= prev.idle {
 		idle = float64(cur.idle-prev.idle) / dt * 100
@@ -5171,7 +5171,8 @@ func collect(prev sample, until time.Time) (report, sample) {
 	cur := snap()
 	// разбивка CPU по дельте jiffies
 	var cpuBusy, cUser, cSys, cIo, cIrq float64
-	if dt := float64(cur.cpu.total - prev.cpu.total); dt > 0 {
+	if cur.cpu.total > prev.cpu.total {
+		dt := float64(cur.cpu.total - prev.cpu.total)
 		p := func(a, b uint64) float64 {
 			if a < b {
 				return 0
@@ -6610,6 +6611,7 @@ func parseProcPrivs(status string) *procPrivs {
 const imageListTTL = 30 * time.Minute
 
 var imageList struct {
+	mu      sync.Mutex // отчет и повторная проверка алерта собирают docker одновременно
 	at      time.Time
 	created map[string]int64
 }
@@ -6627,6 +6629,8 @@ func imageBuildDates(cl *http.Client, cs []dockerContainer, now time.Time) {
 	if !need {
 		return
 	}
+	imageList.mu.Lock()
+	defer imageList.mu.Unlock()
 	if imageList.at.IsZero() || now.Sub(imageList.at) >= imageListTTL {
 		var raw []struct {
 			Id      string
@@ -8788,28 +8792,32 @@ func podUID(name string) string {
 	return uid
 }
 
-// kubeCapPods — приоритет проблемным подам, добор здоровыми до cap (не теряем аварии).
+// kubeCapPods - не больше cap подов, сначала те, без которых не увидеть беду: не работают сейчас; Failed
+// (выселенные и упавшие Job лежат сотнями); перезапускались или работают на этой ноде (по памяти и CPU
+// идут раздел "Память" и алерты); остальные. Отработавший под Job не готов всегда, это не беда: раньше
+// такие шли первыми и вытесняли упавший сервис.
 func kubeCapPods(pods []kubePod, cap int) []kubePod {
-	res := make([]kubePod, 0, cap)
-	var good []kubePod
+	if len(pods) <= cap {
+		return pods
+	}
+	var by [4][]kubePod
 	for _, p := range pods {
-		// поды этой ноды (с памятью) тоже не теряем: по ним раздел "Память" и алерт
-		if !p.Ready || p.Restarts > 0 || p.Mem > 0 || p.CPU > 0 || (p.Phase != "Running" && p.Phase != "Succeeded") {
-			res = append(res, p)
-		} else {
-			good = append(good, p)
+		n := 3
+		switch {
+		case p.Phase == "Failed":
+			n = 1
+		case p.Phase != "Succeeded" && (!p.Ready || p.Phase != "Running"):
+			n = 0
+		case p.Restarts > 0 || p.Mem > 0 || p.CPU > 0:
+			n = 2
 		}
+		by[n] = append(by[n], p)
 	}
-	for _, p := range good {
-		if len(res) >= cap {
-			break
-		}
-		res = append(res, p)
+	res := make([]kubePod, 0, len(pods))
+	for _, ps := range by {
+		res = append(res, ps...)
 	}
-	if len(res) > cap {
-		res = res[:cap]
-	}
-	return res
+	return res[:cap]
 }
 
 var kubePlural = map[string]string{

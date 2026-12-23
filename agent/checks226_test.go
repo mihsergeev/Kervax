@@ -171,3 +171,13 @@ func TestLiveDump(t *testing.T) {
 	}, "", " ")
 	t.Log(string(b))
 }
+
+// Панель сняла последний сайт с этого агента: пустой список заданий - тоже список
+func TestSiteProbesAllRemoved(t *testing.T) {
+	siteMu.Lock()
+	siteLast[991] = siteProbeResult{ID: 991}
+	siteMu.Unlock()
+	if r := collectSiteProbes(map[int]bool{}); len(r) != 0 {
+		t.Errorf("монитор снят, а результат остался: %d", len(r))
+	}
+}

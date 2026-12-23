@@ -117,3 +117,22 @@ func TestBackupServerPassesStorageUnavailable(t *testing.T) {
 		})
 	}
 }
+
+// Список подов обрезан: упавший сервис важнее сотен отработавших Job и давно выселенных подов
+func TestKubeCapPodsKeepsBroken(t *testing.T) {
+	var ps []kubePod
+	for i := 0; i < 450; i++ {
+		ps = append(ps, kubePod{NS: "batch", Name: fmt.Sprint("job-", i), Phase: "Succeeded", Owner: "Job"},
+			kubePod{NS: "old", Name: fmt.Sprint("evicted-", i), Phase: "Failed", Reason: "Evicted"},
+			kubePod{NS: "prod", Name: fmt.Sprint("web-", i), Phase: "Running", Ready: true, Restarts: 1})
+	}
+	ps = append(ps, kubePod{NS: "prod", Name: "api", Phase: "Running", Reason: "CrashLoopBackOff", Restarts: 9},
+		kubePod{NS: "prod", Name: "stuck", Phase: "Pending"})
+	got := kubeCapPods(ps, kubePodCap)
+	if len(got) != kubePodCap || got[0].Name != "api" || got[1].Name != "stuck" {
+		t.Errorf("%d подов, первые %q и %q", len(got), got[0].Name, got[1].Name)
+	}
+	if few := kubeCapPods(ps[:5], kubePodCap); len(few) != 5 {
+		t.Errorf("короткий список не режем: %d", len(few))
+	}
+}
