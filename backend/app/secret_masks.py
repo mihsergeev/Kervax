@@ -310,7 +310,7 @@ def mask_secrets(text: Any) -> Any:
     _MAX_TEXT теряет слово, на котором обрезана (одно слово без пробела - до последнего знака, без
     знаков - целиком становится ***). Не строка - как есть.
 
-    Используется миграциями 0158 и 0159 (ключи заглушек кронов, сохраненные отчеты) - не
+    Используется миграциями 0158, 0159 и 0161 (ключи заглушек кронов, сохраненные отчеты) - не
     переименовывать и не удалять."""
     if not isinstance(text, str) or not text:
         return text
@@ -437,10 +437,24 @@ def _walk(node: Any, path: tuple, fields: tuple, left: list[int]) -> None:
             _mask_fields(item, fields, left)
 
 
+# чем кончился прошлый запуск пода (kube.pods[].last): сообщение, строка лога, ответ пробы
+_POD_LAST = ("msg", "log", "pmsg")
+
+
+def clean_pod_last(last: Any) -> Any:
+    """Прошлый запуск пода без секретов (новый словарь). Используется миграцией 0161 - не
+    переименовывать и не удалять."""
+    if not isinstance(last, dict):
+        return last
+    return {k: mask_secrets(v) if k in _POD_LAST else v for k, v in last.items()}
+
+
 def clean_helper_report(rep: dict) -> None:
     """На приеме отчета агента: тексты helper'ов cron, logerr, queues и workers без секретов -
-    helper старой версии на ноде прятал не все. Используется миграцией 0159 - не переименовывать и
-    не удалять."""
+    helper старой версии на ноде прятал не все. И прошлый запуск подов: агент до 2.83 слал его как
+    есть. Используется миграциями 0159 и 0161 - не переименовывать и не удалять."""
+    if isinstance(rep, dict):
+        _walk(rep.get("kube"), ("pods",), tuple(("last", f) for f in _POD_LAST), [_MAX_ITEMS, _MAX_CHARS])
     extras = rep.get("extras") if isinstance(rep, dict) else None
     if not isinstance(extras, dict):
         return
