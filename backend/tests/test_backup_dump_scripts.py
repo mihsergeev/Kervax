@@ -68,6 +68,13 @@ def tool(scratch, name, text):
     path.chmod(0o755)
 
 
+def stubs_first(scratch, helper):
+    """the helper puts the system directories first: a real sudo, pg_dump or cp there would be taken"""
+    code = helper.read_text(encoding="utf-8")
+    assert code.count('export PATH="') == 1
+    helper.write_text(code.replace('export PATH="', f'export PATH="{scratch}/bin:'), encoding="utf-8")
+
+
 def environ(scratch, **extra):
     return {**os.environ, "PATH": f"{scratch}/bin{os.pathsep}{os.environ['PATH']}", **extra}
 
@@ -300,6 +307,7 @@ def test_the_probe_of_postgres_calls_what_the_dump_calls(installed, container):
     """The probe went through pg_dumpall alone: dump-setup said OK about a pg_dump that could not run"""
     scratch, helper = installed
     pg_tools(scratch)
+    stubs_first(scratch, helper)
     log = scratch / "calls"
     for name in ("pg_dumpall", "psql", "pg_dump"):
         path = scratch / "bin" / name
@@ -642,6 +650,116 @@ def test_paused_slot_stays_paused_and_edited_ones_are_reported(installed):
     assert slots(helper, env)["pg@edited"]["legacy"] == ""
 
 
+SIX = [f"db-{n}" for n in "abcdef"]
+
+
+def test_two_refreshes_at_once_rebuild_every_script_once_and_pause_none(installed):
+    """the installer ends with a refresh, cron starts one in the same minute: the mode of the new script was
+    read from the copy the other one had closed already, and the slot stayed paused for good"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    dumps = scratch / "lib65/dumps.d"
+    scripts = {name: dumps / f"pg@{name}.sh" for name in SIX}
+    bad = []
+    for attempt in range(12):
+        for path in dumps.glob("*"):
+            path.unlink()
+        before = {}
+        for name, path in scripts.items():
+            old_script(scratch, "pg@v47.sh", f"pg@{name}", scratch / f"backup/pg/{name}")
+            path.write_text(path.read_text().replace("kv-cont", name))
+            path.chmod(0o600 if name == "db-c" else 0o700)  # db-c was paused by a person
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+            before[name] = path.read_text()
+        first = subprocess.Popen(["bash", str(helper), "refresh"], env=env)
+        time.sleep(attempt * 0.04)
+        second = subprocess.Popen(["bash", str(helper), "refresh"], env=env)
+        assert (first.wait(timeout=90), second.wait(timeout=90)) == (0, 0)
+        for name, path in scripts.items():
+            old = path.with_name(path.name + ".kervax-prev")
+            got = ("# kervax-dump-script: " in path.read_text(), stat.S_IMODE(path.stat().st_mode),
+                   int(path.stat().st_mtime), old.read_text() == before[name], stat.S_IMODE(old.stat().st_mode))
+            if got != (True, 0o600 if name == "db-c" else 0o700, 1_700_000_000, True, 0o600):
+                bad.append((attempt, name, *got))
+    assert not bad
+    assert not [p.name for p in dumps.iterdir() if p.name.startswith(".")]
+
+
+def test_a_held_lock_delays_the_refresh_only_and_commands_say_nothing_was_done(installed):
+    import fcntl
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    old = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    before = old.read_text()
+    helper.write_text(helper.read_text().replace("with_lock 60 ", "with_lock 1 ").replace("with_lock 10 ", "with_lock 1 "))
+    report = scratch / "state/backup-config.json"
+    report.unlink()
+    with open(scratch / "lib65/.helper.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        refresh(helper, env)
+        assert report.exists() and old.read_text() == before
+        got = setup_dump(helper, scratch / "backup", container="new", engine="pg")
+        assert got.returncode != 0 and "nothing was changed" in got.stderr, got.stdout + got.stderr
+        assert not (scratch / "lib65/dumps.d/pg@new.sh").exists()
+        got = subprocess.run(["bash", str(helper), "dump-remove", "pg", "kv-cont"], env=env, capture_output=True, text=True)
+        assert got.returncode != 0 and "nothing was changed" in got.stderr and old.exists()
+    refresh(helper, env)
+    assert old.read_text() != before
+    assert stat.S_IMODE((scratch / "lib65/.helper.lock").stat().st_mode) == 0o600
+
+
+def test_what_a_command_starts_does_not_keep_the_lock(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    ctl = scratch / "bin/systemctl"
+    ctl.write_text(ctl.read_text().replace("#!/bin/sh\n", f"#!/bin/sh\nls -l /proc/$$/fd >> {scratch}/fds\nsleep 20 >/dev/null 2>&1 &\n"))
+    assert setup_dump(helper, scratch / "backup", container="a", engine="pg").returncode == 0
+    fds = (scratch / "fds").read_text()
+    assert "/dev/null" in fds and ".helper.lock" not in fds
+    assert subprocess.run(["flock", "-n", str(scratch / "lib65/.helper.lock"), "true"]).returncode == 0
+
+
+def test_a_flock_without_a_timeout_option_is_enough(installed):
+    """the one of busybox"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    tool(scratch, "flock", "#!/bin/sh\ncase \"$1\" in -w) echo \"flock: invalid option -- 'w'\" >&2; exit 1 ;; esac\nexec /usr/bin/flock \"$@\"\n")
+    stubs_first(scratch, helper)
+    env = environ(scratch)
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    (scratch / "backup/pg/kv-cont").mkdir(parents=True)
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text()
+    got = run(script, env)
+    assert got.returncode == 0, got.stderr
+
+
+def test_a_request_is_carried_out_once_by_two_readers_of_the_spool(installed):
+    """the path unit and the installer go through the spool at the same time"""
+    scratch, helper = installed
+    code = helper.read_text()
+    assert code.count('    case "$action" in\n') == 1
+    helper.write_text(code.replace('    case "$action" in\n', f'    echo "$id" >> {scratch}/done\n    case "$action" in\n'))
+    ids = [f"{n}-1" for n in range(150)]
+    for i in ids:
+        (scratch / f"state/backup-req/{i}.req").write_text("action=none\n")
+    runs = [subprocess.Popen(["bash", str(helper), "process-spool"]) for _ in range(3)]
+    assert [p.wait(timeout=90) for p in runs] == [0, 0, 0]
+    assert sorted((scratch / "done").read_text().split()) == sorted(ids)
+
+
+def test_a_copy_edited_by_hand_is_not_pushed_out_by_a_script_of_the_helper(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    kept = script.with_name(script.name + ".kervax-prev")
+    kept.write_text(script.read_text() + "curl -fsS https://monitor.example/ping\n")
+    refresh(helper, environ(scratch))
+    assert "# kervax-dump-script: " in script.read_text() and "monitor.example" in kept.read_text()
+
+
 def _drop(pattern):
     def change(text):
         out = re.sub(pattern, "", text, count=1, flags=re.M)
@@ -944,8 +1062,8 @@ def test_a_hung_run_does_not_hold_the_backup_forever(installed):
     env = environ(scratch)
     assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
     script = scratch / "lib65/dumps.d/pg.sh"
-    assert "flock -w 3600 9" in script.read_text()
-    script.write_text(script.read_text().replace("flock -w 3600 9", "flock -w 1 9"))
+    assert '"$KV_N" -ge 3600' in script.read_text()
+    script.write_text(script.read_text().replace("3600", "1").replace("sleep 5", "sleep 1"))
     with open(scratch / "lib65/dumps.d/pg.lock", "w") as hung:
         fcntl.flock(hung, fcntl.LOCK_EX)
         result = run(script, env, timeout=15)

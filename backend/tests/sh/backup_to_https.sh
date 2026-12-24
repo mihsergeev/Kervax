@@ -9,7 +9,7 @@ set -uo pipefail
 ROOT="${1:?repo root}"
 T="$(mktemp -d /tmp/kv-tohttps.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin" "$T/restic" "$T/var" "$T/ne"
+mkdir -p "$T/bin" "$T/restic" "$T/var" "$T/ne" "$T/lib65"
 
 # fakes: restic logs its call and fails when the marker file is there; over https without a
 # certificate (no --cacert, no RESTIC_CACERT, or unit-fail - a restic that ignores the env) it fails
@@ -38,7 +38,7 @@ export PATH="$T/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 sed -n '/^cat > "\$HELPER.new" <<.HELPER_EOF.$/,/^HELPER_EOF$/p' "$ROOT/agent/backup-setup.sh" | sed '1d;$d' \
   | sed -e "s#/usr/local/lib/.restic#$T/restic#g" -e "s#/etc/systemd-resta.conf#$T/env#g" \
         -e "s#/etc/systemd-rest.conf#$T/runner#g" -e "s#/var/lib/kervax#$T/var#g" \
-        -e "s#/var/lib/node_exporter/textfile_collector#$T/ne#g" > "$T/helper"
+        -e "s#/lib65/kervax#$T/lib65#g" -e "s#/var/lib/node_exporter/textfile_collector#$T/ne#g" > "$T/helper"
 chmod 0755 "$T/helper"
 H="$T/helper"
 fail=0

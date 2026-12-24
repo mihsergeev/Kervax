@@ -165,7 +165,7 @@ def _helper_body() -> str:
 STUBS = r'''
 set +e
 T="$(cd "$1" && pwd)"; export T
-DUMPS_D="$T/dumps.d"; mkdir -p "$DUMPS_D"
+HELPER_LOCK="$T/helper.lock"; DUMPS_D="$T/dumps.d"; mkdir -p "$DUMPS_D"
 # Этот тест проверяет диагностику БД в пользовательской временной папке. Проверки root-путей
 # отдельно выполняет test_backup_dump_paths_security через полный установщик под Linux root.
 DUMP_DIR_BASE="$T/backup"; export KV_DUMP_MINFREE=0
