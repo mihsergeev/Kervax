@@ -935,3 +935,30 @@ SQL
     env = environ(scratch, FX_PG="9.2", FX_NOPROPS="1")
     assert run(scratch / "lib65/dumps.d/pg.sh", env).returncode == 0
     assert slots(helper, env)["pg"]["warn"] == "dbprops"
+
+
+def test_a_hung_run_does_not_hold_the_backup_forever(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    script = scratch / "lib65/dumps.d/pg.sh"
+    assert "flock -w 3600 9" in script.read_text()
+    script.write_text(script.read_text().replace("flock -w 3600 9", "flock -w 1 9"))
+    with subprocess.Popen(["flock", str(scratch / "lib65/dumps.d/pg.lock"), "sleep", "20"]) as hung:
+        time.sleep(0.5)
+        result = run(script, env, timeout=15)
+        subprocess.run(["pkill", "-P", str(hung.pid)], check=False)
+    assert result.returncode != 0 and "has not ended" in result.stderr
+    assert slots(helper, env)["pg"]["error_why"] == "busy"
+
+
+def test_a_script_left_unfinished_by_a_killed_refresh_is_removed(installed):
+    scratch, helper = installed
+    left, fresh = (scratch / "lib65/dumps.d" / name for name in (".dump-new.AAAAAA", ".dump-new.BBBBBB"))
+    left.parent.mkdir(exist_ok=True)
+    left.write_text("half")
+    fresh.write_text("another refresh is writing it")
+    os.utime(left, (time.time() - 3600,) * 2)
+    refresh(helper, environ(scratch))
+    assert not left.exists() and fresh.exists()

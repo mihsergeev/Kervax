@@ -2333,7 +2333,7 @@ kv_fail() { echo "kervax-dump: $SLOT dump failed: $*" >&2; exit 1; }
 # One run per slot at a time: the timer, the file backup and a start by hand share the temporary
 # directory
 exec 9>"${ERRF%.error}.lock"
-flock 9 || exit 1
+flock -w 3600 9 || { KV_WHY=busy; echo "kervax-dump: $SLOT NOT taken - another run of it has not ended for an hour" >&2; exit 1; }
 HEAD
 }
 dump_script_running() { cat <<'RUNNING'
@@ -2578,6 +2578,7 @@ dump_script_known() {  # $1 script, $2 slot
 dumps_regen_maybe() {
   local f slot e c kt target why st out keep mf bin def key
   [ -d "$DUMPS_D" ] || return 0
+  find "$DUMPS_D" -maxdepth 1 -type f -name '.dump-new.*' -mmin +10 -delete 2>/dev/null || true  # of a killed run
   for f in "$DUMPS_D"/*.sh; do
     [ -f "$f" ] || [ -L "$f" ] || continue
     slot="${f##*/}"; slot="${slot%.sh}"; e="${slot%%@*}"; c=""; kt=""; why=""
@@ -2923,7 +2924,7 @@ cmd_get_config() {
     error_ts="$(head -c 64 "$DUMPS_D/$slot.error" 2>/dev/null | head -1 || true)"
     error_why="${error_ts#*$'\t'}"; error_ts="${error_ts%%$'\t'*}"
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
-    case "$error_why" in memory|frozen|nodb|stopped|gone) ;; *) error_why="" ;; esac
+    case "$error_why" in memory|frozen|nodb|stopped|gone|busy) ;; *) error_why="" ;; esac
     # warn: what the last dump had to leave out (routines events dbprops); legacy: why the script of
     # this slot was not brought up to date (edited, unsafe, foreign, target, failed)
     warn="$(head -c 64 "$DUMPS_D/$slot.warn" 2>/dev/null | head -n 1 | tr -cd 'a-z ' || true)"
