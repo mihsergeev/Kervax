@@ -8055,12 +8055,14 @@ var (
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	secretURL   = regexp.MustCompile(`(://[^/\s:@"]*):[^/\s"]+@`) // и без логина, и с @ в пароле; не за кавычку строки JSON
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
+
+	// адрес с отрезанным концом: "@" после пароля нет. Порт (:5432) - не пароль, если за ним не многоточие
+	secretURLCut = regexp.MustCompile(`(://[^/\s:@"'\[]*:)([^\s"'@]+)`)
+	portLike     = regexp.MustCompile(`^(?:[$%{<*]|\d{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))`)
 )
 
 func scrubSecrets(s string) string {
-	s = secretURL.ReplaceAllString(s, "$1:***@")
-	s = secretBear.ReplaceAllString(s, "$1 ***")
-	s = secretKV.ReplaceAllString(s, "${1}***")
+	s = scrubLog(s)
 	return secretToken.ReplaceAllStringFunc(s, func(m string) string {
 		// путь или имя через дефисы - не токен: в токене вперемешку буквы и цифры
 		if strings.Count(m, "/") > 2 || !strings.ContainsAny(m, "0123456789") ||
@@ -8091,16 +8093,23 @@ var (
 // и -pПАРОЛЬ - только среди опций самого sshpass (getopt "+f:d:p:P:heVv"), до команды, которую он
 // запускает: у ssh -p2221 - это порт. Значение в кавычках ('a b', "x") маскируется целиком
 var (
-	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--(?:password|passwd|pass|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)[^\s"']+`)
+	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--?(?:[a-z0-9-]*-)?(?:password|passwd|pass|passphrase|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)(?:'[^']*'?|"[^"]*"?|[^\s"']+)`)
 	logSecretShort = regexp.MustCompile(`(\bredis-cli\b[^\n]*?\s-a\s+)[^\s"']+`)
 	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader)\b[^\n]*?\s-p)[^\s"']+`)
 	logSshpass     = regexp.MustCompile(`(\bsshpass(?:\s+-[hVve]*[fdP]\s*(?:'[^']*'|"[^"]*"|[^\s"']+)|\s+-[hVve]+)*\s+-[hVve]*p\s*)(?:'[^']*'|"[^"]*"|[^\s"']+)`)
 )
 
-// scrubLog - журнал системы без секретов. Тот же scrubSecrets, кроме правила длинных токенов:
+// scrubLog - журнал системы без секретов. Правила длинных токенов из scrubSecrets здесь нет:
 // в журнале это id контейнеров, юнитов и сессий, а без них журнал теряет смысл
 func scrubLog(s string) string {
 	s = secretURL.ReplaceAllString(s, "$1:***@")
+	s = secretURLCut.ReplaceAllStringFunc(s, func(m string) string {
+		p := secretURLCut.FindStringSubmatch(m)
+		if portLike.MatchString(p[2]) {
+			return m
+		}
+		return p[1] + "***"
+	})
 	s = secretBear.ReplaceAllString(s, "$1 ***")
 	s = secretKV.ReplaceAllString(s, "${1}***")
 	s = logSecretFlag.ReplaceAllString(s, "${1}***")
