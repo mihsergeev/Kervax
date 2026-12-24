@@ -323,6 +323,28 @@ if ! env_has KERVAX_BACKUP_KEY; then
     { [ -z "$(tail -c 1 "$DIR/.env")" ] || echo; echo 'KERVAX_BACKUP_KEY='; } >> "$DIR/.env" || finish failed 1
     note "an empty KERVAX_BACKUP_KEY= added to .env (compose needs the line)"
 fi
+# caddy loads one configuration for all its sites and refuses it whole over a wrong domain or address on the
+# panel's labels, and after a restart it serves no site at all. .env is edited by hand, so the running caddy is
+# asked about the labels compose makes of it, before anything changes. A deployment without these labels or a
+# caddy that cannot be asked goes on as before.
+caddy_refuses() {   # $1 - container, $2 - site, $3 - list
+    printf '%s {\n@denied not remote_ip 127.0.0.1/32 %s\nabort @denied\n}\n' "$2" "$3" |
+        docker exec -i "$1" caddy validate --adapter caddyfile --config - 2>&1 |
+        sed -n 's/^Error: \(.*remote_ip: \)\{0,1\}//p' | head -n 1
+}
+caddy=$(docker inspect -f '{{slice .Name 1}} {{.Config.Image}}' $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1 | cut -d' ' -f1)
+if [ -n "$caddy" ] && [ -z "$(caddy_refuses "$caddy" kervax.example.com "")" ]; then
+    labels=$(dc config --format json 2>/dev/null) || labels=""
+    label() { printf '%s\n' "$labels" | sed -n "s/^ *\"$1\": \"\(.*\)\",\{0,1\}\$/\1/p" | head -n 1; }
+    site=$(label caddy); why=""
+    [ -z "$site" ] || why=$(caddy_refuses "$caddy" "$site" "$(label 'caddy\.handle_1\.@denied\.not\.remote_ip')")
+    labels=""
+    if [ -n "$why" ]; then
+        note "caddy does not take the panel's labels and may stop serving every site: $why"
+        note "check KERVAX_DOMAIN and KERVAX_ALLOW_IPS in $DIR/.env - nothing was changed"
+        finish failed 1
+    fi
+fi
 migration > "$RD/mig-before" || { note "cannot read the migration - nothing was changed"; finish snapshot-failed 1; }
 note "migration: $(cat "$RD/mig-before")"
 : > "$RD/images" || finish snapshot-failed 1
