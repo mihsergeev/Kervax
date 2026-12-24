@@ -1170,3 +1170,52 @@ def test_a_dump_that_fills_the_disk_is_stopped_with_everything_it_started(instal
             except ProcessLookupError:
                 pass
         proc.communicate(timeout=30)
+
+
+# ---------------------------------------------------------------- how many dumps are kept
+
+def panel_setup(helper, scratch, keep):
+    """as the panel sends it: through the spool, the number is always there"""
+    req = scratch / "state/backup-req"
+    (req / "41.req").write_text(f"action=dump_setup\nengine=pg\ncontainer=kv-cont\ndump_keep={keep}\ndump_minfree=0\n")
+    subprocess.run(["bash", str(helper), "process-spool"], env=environ(scratch), capture_output=True, timeout=60, check=True)
+    return "".join(p.read_text() for p in (scratch / "state/backup-res").glob("41*"))
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: re.sub(r"^KEEP=.*$", 'KEEP="${KEEP_DUMPS:-40}"', s, flags=re.M),
+    lambda s: re.sub(r"^KEEP=(.*)$", r"KEEP=\1\nKEEP=40", s, flags=re.M),
+    lambda s: re.sub(r"^.*tail -n .*KEEP.*$", ":", s, flags=re.M),
+])
+def test_dumps_of_an_unclear_number_are_not_left_to_the_rotation(installed, change):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    base = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", base)
+    script.write_text(change(script.read_text()))
+    text = script.read_text()
+    for n in range(1, 9):
+        pg_run_dir(base, f"2026010{n}-000000")
+    # neither the number of the form nor the default of the helper is taken for an answer
+    for res in (panel_setup(helper, scratch, 5), panel_setup(helper, scratch, 8)):
+        assert "holds 8 dumps" in res and "Nothing was changed" in res, res
+    ask = subprocess.run(["bash", str(helper), "dump-setup", "pg", "kv-cont"], env=env, capture_output=True, text=True)
+    assert ask.returncode == 2 and "holds 8 dumps" in ask.stderr
+    assert script.read_text() == text and len(list(base.iterdir())) == 8
+    assert "keeping 9" in panel_setup(helper, scratch, 9)
+    assert run(script, env).returncode == 0
+    assert len(list(base.iterdir())) == 9
+
+
+def test_a_number_typed_on_the_node_is_an_answer(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    base = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", base)
+    script.write_text(re.sub(r"^KEEP=.*$", 'KEEP="${N:-40}"', script.read_text(), flags=re.M))
+    for n in range(1, 9):
+        pg_run_dir(base, f"2026010{n}-000000")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "pg", "kv-cont"], capture_output=True, text=True,
+                         env=environ(scratch, KV_DUMP_KEEP="3"))
+    assert out.returncode == 0 and "holds 8 dumps, the next run leaves 3" in out.stdout, out.stdout + out.stderr

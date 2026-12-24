@@ -222,7 +222,7 @@ AGENT_USER=kervax
 #       helper says so and leaves it. Turning off a dump whose directory is not known keeps the files.
 #       k3s on SQLite is told from etcd by db/etcd/member. A dump that itself takes the disk below the
 #       threshold is still taken while it surely fits (warn: space). Enabled again without a number, a
-#       dump keeps its KEEP. What the installer, cron and the panel's commands all rewrite (the dump
+#       dump keeps its KEEP; when the old script does not say it, nothing is removed unasked. What the installer, cron and the panel's commands all rewrite (the dump
 #       scripts, the backup runner with its paths, the env, run-dumps.sh) is changed under one lock: two
 #       refreshes at once paused dumps nobody had paused, and could undo a new list of paths.
 #       A dump under way is stopped when 2% of the disk are left (space): the unfinished file goes, the
@@ -2777,6 +2777,20 @@ cmd_dump_legacy() {
   return 0
 }
 
+# How many dumps a script keeps. Fails when it does not say so plainly: the number is computed or set
+# twice, or somebody took the rotation out
+dump_keep_was() {  # $1 script
+  local v
+  v="$(script_val "$1" KEEP)" && [[ "$v" =~ ^[1-9][0-9]{0,3}$ ]] || return 1
+  [ "$(grep -v '^[[:space:]]*#' "$1" | grep -cE '(^|[^A-Za-z0-9_])KEEP=')" = 1 ] || return 1
+  grep -v '^[[:space:]]*#' "$1" | grep -F -e 'kv_rotate "$FINAL" "$ENGINE" "$KEEP"' -e 'tail -n +$((KEEP+1))' >/dev/null || return 1
+  printf '%s' "$v"
+}
+dump_count() {  # $1 directory, $2 engine: the dumps the rotation counts
+  local x n=0
+  while IFS= read -r x; do ! kv_hollow "$1/$x" || continue; n=$((n + 1)); done < <(kv_list "$1" "$2")
+  printf '%s' "$n"
+}
 cmd_dump_setup() {
   local engine="$1" container="${2:-}"
   case "$engine" in
@@ -2802,7 +2816,7 @@ cmd_dump_setup() {
   local dir_base="${KV_DUMP_DIR:-$DUMP_DIR_BASE}"
   # enabled again without them, a dump keeps the settings it has
   local keep="${KV_DUMP_KEEP:-}" minfree="${KV_DUMP_MINFREE:-}" was="" slot="$engine${container:+@$container}"
-  [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(slot_val "$slot" keep)"
+  [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(dump_keep_was "$DUMPS_D/$slot.sh")" || was=""
   keep="${keep:-${was:-$DUMP_KEEP}}"
   [ -n "$minfree" ] || [ ! -f "$DUMPS_D/$slot.sh" ] || minfree="$(slot_val "$slot" minfree)"
   minfree="${minfree:-10}"
@@ -2843,6 +2857,15 @@ cmd_dump_setup() {
   fi
   if ! dump_path_safe "$out"; then
     echo "$out cannot hold dumps: a part of the path belongs to another user or others may write to it, and root would follow whatever they put there" >&2; return 2
+  fi
+  # Dumps nobody has said how many to keep of are not left to the rotation. The form of the panel
+  # always sends a number, filled in from the default, so only one typed on the node counts as said.
+  local have=0
+  [ -n "$was" ] || have="$(dump_count "$out" "$engine")"
+  if [ "$have" -ge "$keep" ] && { [ -z "${KV_DUMP_KEEP:-}" ] || [ -n "${KV_DUMP_FORM:-}" ]; }; then
+    local how="move the older ones away"
+    [ "$have" -ge 30 ] || how="keep more than $have (30 at most), or $how"
+    echo "$out holds $have dumps, and it is not known how many of them are to be kept: with $keep the next run leaves $keep and removes the rest. Nothing was changed: $how. To agree to the removal, run on the node: sudo KV_DUMP_KEEP=$keep${KV_DUMP_DIR:+ KV_DUMP_DIR=$KV_DUMP_DIR} KV_DUMP_MINFREE=$minfree /lib65/kervax/kervax-backup-helper dump-setup $engine${container:+ $container}" >&2; return 2
   fi
   # A FAST availability probe instead of a full trial dump (see dump_probe). It catches silent
   # failures (role, password, access) in seconds without pulling data. The full dump runs on the
@@ -2885,6 +2908,7 @@ dump_setup_apply() {
     dump_script_known "$f" "$slot" || note=" WARNING: the script of this dump had been changed by hand, it is kept as $f.kervax-prev"
   fi
   [ -z "$was" ] || [ "$was" -le "$keep" ] || note="$note WARNING: it kept $was dumps, now it is $keep - the next run removes the older ones"
+  [ "$have" -lt "$keep" ] || note="$note WARNING: $out holds $have dumps, the next run leaves $keep"
   dump_script_write "$f" "" "$engine" "$slot" "$out" "$keep" "$dcont" "$kt" "$minfree" "${MY_BIN:-}" "${MY_DEF:-}" \
     || { echo "the dump script of $slot could not be written to $DUMPS_D" >&2; return 2; }
   rm -f "${DUMPS_D:?}/${slot:?}.legacy"
@@ -3958,7 +3982,7 @@ cmd_process_spool() {
       get_creds)    if out="$(cmd_get_creds 2>&1)"; then ok=true; fi ;;
       to_https)     if out="$(cmd_to_https "$port" "$cacert_b64" 2>&1)"; then ok=true; fi ;;
       # the settings of THIS request only: exported, they used to carry over to the next one
-      dump_setup)   if out="$(KV_DUMP_DIR="$dump_dir" KV_DUMP_KEEP="$dump_keep" KV_DUMP_MINFREE="$dump_minfree" cmd_dump_setup "$engine" "$container" 2>&1)"; then ok=true; fi ;;
+      dump_setup)   if out="$(KV_DUMP_DIR="$dump_dir" KV_DUMP_KEEP="$dump_keep" KV_DUMP_MINFREE="$dump_minfree" KV_DUMP_FORM=1 cmd_dump_setup "$engine" "$container" 2>&1)"; then ok=true; fi ;;
       dump_remove)  if out="$(cmd_dump_remove "$engine" "$container" 2>&1)"; then ok=true; fi ;;
       deprovision)  if out="$(cmd_deprovision 2>&1)"; then ok=true; fi ;;
       *) out="unknown action" ;;
