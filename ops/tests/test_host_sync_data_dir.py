@@ -238,6 +238,47 @@ def test_firewall_sync_on_firewalld_keeps_its_rules_in_the_state_on_an_empty_lis
     assert (tmp_path / "state" / "fw").read_text().split() == ["198.51.100.5"]
 
 
+# firewalld as it is: takes a rule only with the family of its address, knows what it has taken
+STRICT_FIREWALLD = """#!/bin/sh
+echo "$*" >> {log}
+case "$*" in
+  *family=ipv4*address=*:*|*family=ipv6*address=[0-9]*.*.*.*) exit 105 ;;
+  *family=ipv6*address=2001:db8::bad*) exit 105 ;;
+esac
+case "$1" in
+  --query-rich-rule=*) grep -qxF -e "${{1#--query-rich-rule=}}" {log}.rules 2>/dev/null; exit $? ;;
+esac
+case "$2" in
+  --add-rich-rule=*) printf '%s\\n' "${{2#--add-rich-rule=}}" >> {log}.rules ;;
+esac
+exit 0
+"""
+
+
+def test_firewall_sync_on_firewalld_opens_ipv6_and_does_not_report_a_refused_address(tmp_path):
+    # It was family=ipv4 for every address: firewalld refused the IPv6 ones, and the script still
+    # reported them as open and reloaded the firewall on every run
+    bin_dir, log = firewalld(tmp_path)
+    (bin_dir / "firewall-cmd").write_text(STRICT_FIREWALLD.format(log=log))
+    (tmp_path / "state" / "fw").write_text("")
+    data = data_dir(tmp_path, "agent_allow_ips", "198.51.100.5\n2001:db8::5\n2001:db8::bad\n")
+
+    run_fw(tmp_path, data, bin_dir)
+
+    rules = (tmp_path / "firewalld.log.rules").read_text().splitlines()
+    assert "rule family=ipv6 source address=2001:db8::5 port port=443 protocol=tcp accept" in rules
+    assert "rule family=ipv4 source address=198.51.100.5 port port=443 protocol=tcp accept" in rules
+    assert regular(data / "agent_allow_ips.applied")[1:] == ["198.51.100.5", "2001:db8::5"]
+    assert "--reload" in log.read_text()
+    log.write_text("")
+    run_fw(tmp_path, data, bin_dir)
+    assert "--reload" not in log.read_text()
+    # the server is gone: its rule goes with the same family
+    (data / "agent_allow_ips").write_text("198.51.100.5\n")
+    run_fw(tmp_path, data, bin_dir)
+    assert "--remove-rich-rule=rule family=ipv6 source address=2001:db8::5" in log.read_text()
+
+
 def test_gre_sync_changes_nothing_when_the_list_cannot_be_read(tmp_path):
     bin_dir, _ = stubs(tmp_path)
     (bin_dir / "dd").write_text(FAILING_DD)
