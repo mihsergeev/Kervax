@@ -365,8 +365,8 @@ def test_backup_mode_switch_keeps_own_paths():
     assert "if (m === mode) return" in setup
     assert "curPaths.includes : curPaths.excludes" in setup
     # карточка: нажатие на уже выбранный режим не перезаписывает правку
-    assert "if (mode !== 'exclude') { setMode('exclude')" in src("BackupsPage.tsx")
-    assert "if (mode !== 'include') { setMode('include')" in src("BackupsPage.tsx")
+    assert "if (mode !== 'exclude') what.set({ mode: 'exclude'" in src("BackupsPage.tsx")
+    assert "if (mode !== 'include') what.set({ mode: 'include'" in src("BackupsPage.tsx")
 
 
 def test_alive_ref_survives_strict_mode():

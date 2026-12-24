@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
@@ -53,6 +53,8 @@ import { shq } from './shell'
 import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_STORAGE, backupStorageGuard, safeBackupDataDir } from './backupStorageCommand'
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
+import { mergeList } from './formDiff'
+import { useLive } from './useLive'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { uiLocale, useI18n, currentLang, tr } from './i18n'
@@ -347,21 +349,32 @@ function UnitPaths({ backup: b, unit: u }: { backup: BackupInfo; unit: BackupUni
 const BACKUP_ADOPT = 'sudo /lib65/kervax/kervax-backup-helper adopt'
 const BACKUP_ADOPT_DRY = 'sudo KV_ADOPT_DRYRUN=1 /lib65/kervax/kervax-backup-helper adopt'
 
-function ManageSection({ server: s, backup: b, onChanged }: { server: Server; backup: BackupInfo; onChanged: () => void }) {
+// то, что сравнивается у путей бэкапа: режим и непустые строки
+type BackupPaths = { mode: 'include' | 'exclude'; text: string }
+const pathLines = (text: string) => text.split('\n').map((x) => x.trim()).filter(Boolean)
+const pathsNorm = (p: BackupPaths) => [p.mode, ...pathLines(p.text)].join('\n')
+
+function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
+  server: Server; backup: BackupInfo; onChanged: () => void
+  onUnsaved: (unsaved: boolean) => void // есть ли недописанное: окно спросит перед уходом
+}) {
   const { t } = useI18n()
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const closed = useUnmountSignal()
-  const [schedule, setSchedule] = useState(() => {
-    const [h, m] = (b.schedule || '').split(':')
-    return h && m ? `${h.padStart(2, '0')}:${m}` : ''
-  })
-  const [deadline, setDeadline] = useState(s.backup_deadline_hour ?? 8)
-  const [anytime, setAnytime] = useState(!!s.backup_anytime)
-  const [mode, setMode] = useState<'include' | 'exclude'>((b.mode as 'include' | 'exclude') || 'exclude')
-  const [paths, setPaths] = useState(() =>
-    ((mode === 'include' ? b.includes : b.excludes) || []).join('\n'),
-  )
+  // нетронутое поле следует за нодой и панелью: расписание и пути могли поменять в другом месте,
+  // пока окно открыто, и "Сохранить" не должно их вернуть
+  const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
+  const origMode = (b.mode as 'include' | 'exclude') || 'exclude'
+  const savedList = (m: 'include' | 'exclude') => ((m === 'include' ? b.includes : b.excludes) || []).join('\n')
+  const sched = useLive(normHM(b.schedule || ''))
+  const until = useLive(s.backup_deadline_hour ?? 8)
+  const always = useLive(!!s.backup_anytime)
+  const what = useLive<BackupPaths>({ mode: origMode, text: savedList(origMode) }, pathsNorm)
+  const schedule = sched.v
+  const deadline = until.v
+  const anytime = always.v
+  const { mode, text: paths } = what.v
 
   const run = async (label: string, body: Parameters<typeof backupCommand>[1]) => {
     const signal = closed()
@@ -380,24 +393,25 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
     }
   }
 
-  // исходные (сохранённые) значения — чтобы одна кнопка «Сохранить» слала только изменённое
-  const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
-  const origSchedule = normHM(b.schedule || '')
-  const origDeadline = s.backup_deadline_hour ?? 8
-  const origAnytime = !!s.backup_anytime
-  const origMode = (b.mode as 'include' | 'exclude') || 'exclude'
-  const curList = paths.split('\n').map((x) => x.trim()).filter(Boolean)
+  // список путей правили и здесь, и в другом месте: чужое добавленное и убранное сохраняется
+  const curList = mode === what.from.mode && mode === origMode
+    ? mergeList(pathLines(paths), pathLines(what.from.text), pathLines(savedList(mode)))
+    : pathLines(paths)
   // «стандартный мусор» (DEFAULT_EXCLUDES) в поле красим серым, всё остальное (своё) —
   // белым, чтобы нестандартные пути были видны прямо в списке. Только в exclude-режиме;
   // в include каждый путь осмысленный → все белые.
   const junkSet = mode === 'exclude' ? new Set(DEFAULT_EXCLUDES) : new Set<string>()
-  const savedListForMode = ((mode === 'include' ? b.includes : b.excludes) || []).join('\n')
-  const schedDirty = schedule !== origSchedule
-  const winDirty = deadline !== origDeadline || anytime !== origAnytime
+  const schedDirty = sched.dirty
+  const winDirty = until.dirty || always.dirty
   // старый runner: пути в юните, панель их не шлет (helper 0.45 и бэкенд тоже откажут)
   const unitRunner = b.runner === 'unit'
-  const pathsDirty = !unitRunner && (mode !== origMode || curList.join('\n') !== savedListForMode)
+  const pathsDirty = !unitRunner && what.dirty
   const dirty = schedDirty || winDirty || pathsDirty
+  const unsaved = dirty && busy !== 'save'
+  useEffect(() => {
+    onUnsaved(unsaved)
+    return () => onUnsaved(false)
+  }, [unsaved, onUnsaved])
 
   // одна кнопка на всё: расписание и пути — команды ноде (узкий helper), окно — настройка
   // панели (updateServer). Шлём последовательно только то, что изменилось.
@@ -414,15 +428,25 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
     const signal = closed()
     setBusy('save'); setMsg(null)
     try {
-      if (winDirty) await updateServer(s.id, { backup_deadline_hour: deadline, backup_anytime: anytime })
+      if (winDirty) {
+        await updateServer(s.id, {
+          backup_deadline_hour: until.dirty ? deadline : undefined,
+          backup_anytime: always.dirty ? anytime : undefined,
+        })
+        until.saved(deadline)
+        always.saved(anytime)
+      }
       if (schedDirty) {
         // пути уходят после ответа по расписанию: уход с раздела не обрывает сохранение на середине
         const r = await runAndWait(s.id, { action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
+        sched.saved(schedule)
       }
       if (pathsDirty) {
         const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList }, signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
+        what.set({ mode, text: curList.join('\n') })
+        what.saved({ mode, text: curList.join('\n') })
       }
       if (signal.aborted) return onChanged()
       setMsg({ ok: true, text: t('Сохранено') })
@@ -450,7 +474,7 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
           type="time"
           step={60}
           value={schedule}
-          onChange={(e) => setSchedule(e.target.value)}
+          onChange={(e) => sched.set(e.target.value)}
         />
       </div>
 
@@ -461,12 +485,12 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
         <input
           className="field-inp backup-time-inp" type="number" min={0} max={23}
           value={deadline} disabled={anytime}
-          onChange={(e) => setDeadline(Math.min(23, Math.max(0, Number(e.target.value) || 0)))}
+          onChange={(e) => until.set(Math.min(23, Math.max(0, Number(e.target.value) || 0)))}
         />
       </div>
       <label className="check-toggle backup-anytime-row">
         <input type="checkbox" checked={anytime} disabled={busy != null}
-          onChange={(e) => setAnytime(e.target.checked)} />
+          onChange={(e) => always.set(e.target.checked)} />
         <span className="muted small">{t('Бэкап в любое время — не уведомлять о выходе за окно (дневные сервисы)')}</span>
       </label>
 
@@ -475,16 +499,16 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
           <div className="backup-manage-row">
             <label className="backup-manage-label">{t('Что бэкапить')}</label>
             <div className="win-switch">
-              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'exclude') { setMode('exclude'); setPaths((b.excludes || []).join('\n')) } }}>
+              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'exclude') what.set({ mode: 'exclude', text: savedList('exclude') }) }}>
                 {t('Всё, кроме (exclude)')}
               </button>
-              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'include') { setMode('include'); setPaths((b.includes || []).join('\n')) } }}>
+              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'include') what.set({ mode: 'include', text: savedList('include') }) }}>
                 {t('Только (include)')}
               </button>
             </div>
           </div>
           {/* мусор (стандартные excludes) — серым, своё — белым; всё в одном редактируемом поле */}
-          <PathsEditor value={paths} onChange={setPaths} junkSet={junkSet} />
+          <PathsEditor value={paths} onChange={(text) => what.set({ mode, text })} junkSet={junkSet} />
           {mode === 'exclude' && (
             <div className="muted small backup-paths-hint">
               {t('Серым — стандартный мусор, белым — добавленное вами.')}
@@ -988,10 +1012,18 @@ function BackupModal({
   const [rdone, setRdone] = useState(false)
   const [active, setActive] = useState<string>(() => (BK_SEC_IDS.has(initialSec ?? '') ? initialSec! : 'overview'))
   const layoutRef = useRef<HTMLDivElement>(null)
+  // недописанные расписание и пути пропадут и при закрытии, и при переходе в другой раздел
+  const unsaved = useRef(false)
+  const onUnsaved = useCallback((on: boolean) => { unsaved.current = on }, [])
+  const leave = () => !unsaved.current || window.confirm(t('Уйти без сохранения? Изменения пропадут.'))
   const go = (id: string) => {
+    if (id !== active && !leave()) return
     setActive(id)
     const el = layoutRef.current
     if (el && el.getBoundingClientRect().top < 0) el.scrollIntoView({ block: 'start' })
+  }
+  const close = () => {
+    if (leave()) onClose()
   }
   const st = backupStatus(b)
   const stLabel: Record<BStatus, string> = {
@@ -1188,7 +1220,7 @@ function BackupModal({
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={close} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>
@@ -1196,7 +1228,7 @@ function BackupModal({
         <div className="srv-meta srv-meta-line">
           {dest && (
             <span className="srv-meta-item backup-dest-meta">
-              <DestLink dest={dest} onOpen={onOpenDest} />
+              <DestLink dest={dest} onOpen={onOpenDest && ((d) => { if (leave()) onOpenDest(d) })} />
             </span>
           )}
           <span className="srv-meta-item">
@@ -1394,7 +1426,7 @@ function BackupModal({
                 )}
                 {helperOld && <EnableManage />}
                 {canManage && b.manageable ? (
-                  <ManageSection server={s} backup={b} onChanged={onChanged} />
+                  <ManageSection server={s} backup={b} onChanged={onChanged} onUnsaved={onUnsaved} />
                 ) : (
                   <div className="net-foot">
                     {t('Статус читается без секретов. Управление доступно после установки helper на ноде (кнопка ниже).')}
@@ -1403,7 +1435,7 @@ function BackupModal({
                 {!b.manageable && <EnableManage />}
                 {canManage && onReinstall && (
                   <div className="backup-manage-actions">
-                    <button className="ghost" onClick={onReinstall}>{t('Переустановить бэкап')}</button>
+                    <button className="ghost" onClick={() => { if (leave()) onReinstall() }}>{t('Переустановить бэкап')}</button>
                     <span className="muted small">{t('настройка заново поверх этой: бэкап-сервер, пути, расписание')}</span>
                   </div>
                 )}
