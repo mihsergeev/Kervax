@@ -2848,6 +2848,9 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   const filterEmpty: Record<SFilter | 'problems', string> = {
     db: t('Баз данных не найдено.'), web: t('Веб-серверов не найдено.'), queues: t('Очередей нет.'), problems: t('Проблем нет.'),
   }
+  // ни одной ноды с этим сервисом на связи: "все в порядке" сказать не по чему
+  const noFresh = (xs: typeof svcAll) => !live.length || (xs.length > 0 && !xs.some(({ s }) => s.online))
+  const [dbOff, webOff] = [noFresh(dbItems), noFresh(webItems)]
   const webNote = subOf(
     cfgBad.length > 0 && t('конфиг с ошибкой: {list}', { list: names(cfgBad) }),
     certs.length > 0 && t('сертификаты истекают: {list}', { list: names(certs.map((c) => c.label)) }),
@@ -2900,17 +2903,17 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
           <HomeTile
             label={t('Базы данных')}
             value={String(dbItems.length)}
-            ok={!live.length ? t('свежих данных нет') : dbBad.length || dbWarn.length
+            ok={dbOff ? t('свежих данных нет') : dbBad.length || dbWarn.length
               ? t('с замечаниями: {list}', { list: names([...dbBad, ...dbWarn]) }) : t('все в порядке')}
-            okTone={!live.length ? 'muted' : dbBad.length || dbWarn.length ? 'warn' : 'ok'}
+            okTone={dbOff ? 'muted' : dbBad.length || dbWarn.length ? 'warn' : 'ok'}
             {...tileProps('db')}
             onOpen={tileProps('db').onClick}
           />
           <HomeTile
             label={t('Веб-серверы')}
             value={String(webItems.length)}
-            ok={webNote || t('все в порядке')}
-            okTone={webNote ? 'warn' : 'ok'}
+            ok={webOff ? t('свежих данных нет') : webNote || t('все в порядке')}
+            okTone={webOff ? 'muted' : webNote ? 'warn' : 'ok'}
             foot={subOf(
               t('сайтов: {n}', { n: siteN }),
               sitesCtx.hosts != null && missN > 0 && t('без монитора: {n}', { n: missN }),

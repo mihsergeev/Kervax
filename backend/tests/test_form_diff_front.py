@@ -58,6 +58,12 @@ def test_field_follows_live_value_until_touched(result):
     assert live == {"follow": "05:45", "mine": ["04:00", "05:45"], "saved": False, "reported": "04:00"}
 
 
+def test_silent_nodes_are_not_reported_fine():
+    body = src("ServicesPage.tsx")
+    for off in ("dbOff", "webOff"):
+        assert f"ok={{{off} ? t('свежих данных нет')" in body and f"okTone={{{off} ? 'muted'" in body
+
+
 def test_running_counts_skip_silent_nodes(result):
     # две ноды, одна молчит: ее 5 контейнеров и 4 пода сейчас никто не видел
     assert result["counts"] == {"docker": [2, 1, 3], "kube": [2, 1, 2, 3]}
