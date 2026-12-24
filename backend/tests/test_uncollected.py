@@ -208,6 +208,20 @@ async def test_a_day_of_silence_is_an_alert(tmp_path, monkeypatch):
         await engine.dispose()
 
 
+def test_words_of_many_dumps_are_dropped(monkeypatch):
+    """Маска слов стоит дорого: тысячи дампов от злой ноды держали прием десять секунд"""
+    from app import backup_state, secret_masks
+
+    calls = []
+    real = secret_masks._mask
+    monkeypatch.setattr(secret_masks, "_mask", lambda v, pod=False: calls.append(1) or real(v, pod))
+    word = {"error_why": "memory", "warn": "dbprops", "legacy": "edited"}
+    dumps = [{"engine": "pg", "n": i, **(word if i >= 5 else {})} for i in range(3200)]
+    got = backup_state.clean_reasons({"dumps": dumps})["dumps"]
+    assert len(calls) <= 200 and len(got) == 3200 and got[:55] == dumps[:55]
+    assert got[55:] == [{"engine": "pg", "n": i} for i in range(55, 3200)]
+
+
 def test_silence_is_counted_from_its_start():
     a = {"uncollected": ["backup", "llm"]}
     uncollected.carry({}, a, 1000)
