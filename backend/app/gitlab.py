@@ -46,7 +46,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app import backup_unit, bg_tasks, tg_fmt
+from app import backup_unit, bg_tasks, heartbeat, report_data, tg_fmt
 from app.models import Server
 
 log = logging.getLogger("kervax.gitlab")
@@ -213,14 +213,18 @@ def parse_stops(txt: str) -> list[tuple[int, int]]:
     return sorted({(int(a), int(b)) for a, b in re.findall(r"major:\s*(\d+)\s*\n\s*minor:\s*(\d+)", txt or "")})
 
 
+STAGE = "выпуски GitLab"
+
+
 def _needed(servers) -> set[tuple[str, int]]:
     """(редакция, мажорная) по парку и следующая мажорная - чтобы видеть ее выход"""
     out: set[tuple[str, int]] = set()
     for s in servers:
-        for x in instances(s.last_report or {}):
-            v, ed = _vt(x.get("version") or ""), str(x.get("edition") or "")
-            if v and ed in ("ce", "ee"):
-                out |= {(ed, v[0]), (ed, v[0] + 1)}
+        with report_data.apart(s, STAGE):
+            for x in instances(s.last_report or {}):
+                v, ed = _vt(x.get("version") or ""), str(x.get("edition") or "")
+                if v and ed in ("ce", "ee"):
+                    out |= {(ed, v[0]), (ed, v[0] + 1)}
     return out
 
 
@@ -264,6 +268,7 @@ async def refresh(session_factory, now: datetime) -> None:
     if _running is not None and not _running.done():
         return
     if _last_look is not None and now - _last_look < _LOOK_EVERY:
+        heartbeat.stage_idle(STAGE)
         return
     _last_look = now
     from sqlalchemy import select

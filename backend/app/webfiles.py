@@ -49,7 +49,7 @@ from urllib.parse import quote, urlparse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import bg_tasks, podnames, probe_scope, tg_fmt
+from app import bg_tasks, podnames, probe_scope, report_data, tg_fmt
 
 log = logging.getLogger("kervax.webfiles")
 
@@ -980,6 +980,9 @@ def _local_wp(check, server, b: dict | None, catalog: dict, now: datetime) -> di
     return tamper.local_wp_observation(check, versions.pop(), datetime.fromtimestamp(at, timezone.utc), catalog, now)
 
 
+STAGE = "файлы сайтов"
+
+
 async def track(session_factory: async_sessionmaker[AsyncSession], now: datetime) -> None:
     """Свежие блоки helper'а -> servers.webfiles, сверка с wordpress.org; признаки привязанных
     корней -> мониторы."""
@@ -992,16 +995,17 @@ async def track(session_factory: async_sessionmaker[AsyncSession], now: datetime
         want: list[tuple[str, str, str]] = []
         blocks = {}
         for srv in servers:
-            b = block(srv.last_report or {}, now)
-            if b is not None:
-                blocks[srv.id] = b
-            new = process(srv.webfiles, b, now) if b is not None else srv.webfiles
-            if new and any(r.get("wpchk") for r in (new.get("roots") or {}).values()):
-                new = verify(new, now)
-                want += [k for k in _want(new["roots"]) if k not in want]
-            if new != srv.webfiles:
-                srv.webfiles = new
-                changed = True
+            with report_data.apart(srv, STAGE):
+                b = block(srv.last_report or {}, now)
+                new = process(srv.webfiles, b, now) if b is not None else srv.webfiles
+                if b is not None:
+                    blocks[srv.id] = b
+                if new and any(r.get("wpchk") for r in (new.get("roots") or {}).values()):
+                    new = verify(new, now)
+                    want += [k for k in _want(new["roots"]) if k not in want]
+                if new != srv.webfiles:
+                    srv.webfiles = new
+                    changed = True
         if changed:
             await s.commit()
         _start_fetch(want)

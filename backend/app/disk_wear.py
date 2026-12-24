@@ -29,6 +29,7 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app import heartbeat, report_data
 from app.models import Server
 
 log = logging.getLogger("kervax.disk_wear")
@@ -121,19 +122,24 @@ def card(block: dict | None, hist: dict | None) -> list[dict]:
     return out
 
 
+STAGE = "износ дисков"
+
+
 async def refresh(session_factory: async_sessionmaker[AsyncSession], now: datetime, block_of) -> None:
     """Раз в час: история износа по свежим блокам здоровья дисков. block_of - функция,
     достающая свежий блок из отчета (collector.disk_health_block)."""
     global _last_run
     if _last_run is not None and now - _last_run < _EVERY:
+        heartbeat.stage_idle(STAGE)
         return
     _last_run = now
     async with session_factory() as s:
         for srv in await s.scalars(select(Server).where(Server.enabled.is_(True))):
-            hb = block_of(srv.last_report or {})
-            if hb is None:
-                continue  # нет свежего блока - не повод забывать историю
-            new = update(srv.disk_wear, hb, now)
-            if new != (srv.disk_wear or {}):
-                srv.disk_wear = new
+            with report_data.apart(srv, STAGE):
+                hb = block_of(srv.last_report or {})
+                if hb is None:
+                    continue  # нет свежего блока - не повод забывать историю
+                new = update(srv.disk_wear, hb, now)
+                if new != (srv.disk_wear or {}):
+                    srv.disk_wear = new
         await s.commit()

@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import bg_tasks, open_ports
+from app import bg_tasks, open_ports, report_data
 from app.models import Server
 
 log = logging.getLogger("kervax.liveness")
@@ -222,30 +222,34 @@ def text(res: dict) -> str:
             "закрыты для панели файрволом, проверка ничего не говорит")
 
 
+STAGE = "эталон связи с серверами"
+
+
 async def _base_due(session_factory: async_sessionmaker[AsyncSession], now: datetime) -> int:
     """Эталон для серверов на связи, у кого его нет или он старше BASE_EVERY."""
     async with session_factory() as s:
         servers = list(await s.scalars(select(Server).where(Server.enabled.is_(True))))
-    common = shared(servers)
+    common = report_data.fleet(shared, servers)
     due = []
     for srv in servers:
-        if srv.last_seen is None:
-            continue
-        seen = srv.last_seen if srv.last_seen.tzinfo else srv.last_seen.replace(tzinfo=timezone.utc)
-        if now - seen > timedelta(minutes=3) or not candidates(srv, common[srv.id]):
-            continue
-        base = srv.liveness_base if isinstance(srv.liveness_base, dict) else {}
-        try:
-            at = datetime.fromisoformat(str(base.get("ts") or "")) if base.get("v") == BASE_V else None
-        except ValueError:
-            at = None
-        if at is None or now - at >= BASE_EVERY:
-            due.append((at or datetime.min.replace(tzinfo=timezone.utc), srv))
+        with report_data.apart(srv, STAGE):
+            if srv.last_seen is None:
+                continue
+            seen = srv.last_seen if srv.last_seen.tzinfo else srv.last_seen.replace(tzinfo=timezone.utc)
+            if now - seen > timedelta(minutes=3) or not candidates(srv, common.get(srv.id, frozenset())):
+                continue
+            base = srv.liveness_base if isinstance(srv.liveness_base, dict) else {}
+            try:
+                at = datetime.fromisoformat(str(base.get("ts") or "")) if base.get("v") == BASE_V else None
+            except ValueError:
+                at = None
+            if at is None or now - at >= BASE_EVERY:
+                due.append((at or datetime.min.replace(tzinfo=timezone.utc), srv))
     due.sort(key=lambda x: x[0])
     batch = [srv for _at, srv in due[:_BASE_BATCH]]
     if not batch:
         return 0
-    res = await asyncio.gather(*(check(srv, offline=False, common=common[srv.id]) for srv in batch),
+    res = await asyncio.gather(*(check(srv, offline=False, common=common.get(srv.id, frozenset())) for srv in batch),
                          return_exceptions=True)
     async with session_factory() as s:
         for srv, r in zip(batch, res):

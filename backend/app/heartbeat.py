@@ -70,6 +70,7 @@ _TICK_MAX_TICKS = 10
 _tick_at = 0.0
 _stage_fails: dict[str, tuple[int, str]] = {}  # стадия -> (сколько тиков подряд, что упало)
 _partial: dict[str, str] = {}
+_idle: set[str] = set()
 
 
 def tick_started(now: float | None = None) -> None:
@@ -83,9 +84,25 @@ def stage_partial(name: str, what: str) -> None:
     _partial[name] = what
 
 
+def stage_skipped(name: str, server: str) -> None:
+    """Стадия пропустила сервер с ошибкой (report_data.apart): в пульсе - имена первых пяти."""
+    was = [x for x in _partial.get(name, "").split(", ") if x]
+    if len(was) < 5 and server not in was:
+        _partial[name] = ", ".join([*was, server])
+
+
+def stage_idle(name: str) -> None:
+    """Стадии в этот тик работать рано (раз в минуту, раз в час): ее прошлый итог в пульсе остается."""
+    _idle.add(name)
+
+
 def stage_done(name: str, ok: bool, what: str = "") -> None:
     """Итог стадии за тик: упала или отработала не целиком - счетчик подряд растет."""
     part = _partial.pop(name, "")
+    if name in _idle:
+        _idle.discard(name)
+        if ok and not part:
+            return
     if ok and not part:
         _stage_fails.pop(name, None)
         return
@@ -107,6 +124,7 @@ def reset() -> None:
     _tick_at = 0.0
     _stage_fails.clear()
     _partial.clear()
+    _idle.clear()
 
 
 async def probe_alert_channel(cfg: dict) -> bool:

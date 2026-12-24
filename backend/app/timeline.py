@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, or_, select, update
 
 from app import changes as srv_changes
-from app import os_support
+from app import heartbeat, os_support, report_data
 from app.models import Server, ServerEvent, ServerPackages, TimelineState
 
 log = logging.getLogger("kervax.timeline")
@@ -140,7 +140,7 @@ def _service(key: str, proc: str) -> bool:
     процесса - сессия: xray и VPN открывают такой на каждую UDP-сессию клиента, живет он минуты, и
     на одной ноде это давало 52 тысячи строк "открыт/закрыт порт" за 10 дней."""
     port, _, proto = key.partition("/")
-    return not (proto.startswith("udp") and port.isdigit() and int(port) >= 1024 and not proc)
+    return not (proto.startswith("udp") and port.isdecimal() and int(port) >= 1024 and not proc)
 
 
 def _ev(ts: str, cat: str, kind: str, obj: str, text: str) -> dict:
@@ -339,10 +339,14 @@ async def _store(session, sid: int, events: list[dict]) -> None:
                                 obj=e["obj"][:255], text=e["text"], n=int(e.get("n") or 1)))
 
 
+STAGE = "хронология серверов"
+
+
 async def track(session_factory, now: datetime) -> int:
     """Свежие отчеты - в хронологию. Возвращает, сколько событий записано."""
     global _last_track, _last_prune
     if _last_track is not None and now - _last_track < _TRACK_EVERY:
+        heartbeat.stage_idle(STAGE)
         return 0
     _last_track = now
     cols = [Server.last_report[p if len(p) > 1 else p[0]] for p in _PARTS.values()]
@@ -350,31 +354,33 @@ async def track(session_factory, now: datetime) -> int:
     async with session_factory() as s:
         states = {sid: st for sid, st in (await s.execute(select(TimelineState.server_id, TimelineState.state))).all()}
         rows = (await s.execute(
-            select(Server.id, Server.last_seen, Server.rebooted_at, Server.os, Server.agent_version, *cols)
+            select(Server.id, Server.last_seen, Server.rebooted_at, Server.os, Server.agent_version, *cols,
+                   Server.name)
             .where(Server.enabled.is_(True))
         )).all()
         for row in rows:
-            seen = row.last_seen if row.last_seen is None or row.last_seen.tzinfo else \
-                row.last_seen.replace(tzinfo=timezone.utc)
-            if seen is None or now - seen > _STALE:
-                continue
-            st = states.get(row.id) if isinstance(states.get(row.id), dict) else None
-            prev = (st or {}).get("snap")
-            if prev and prev.get("ts") == _iso(seen):
-                continue  # нового отчета нет
-            rep = dict(zip(_PARTS, row[5:]))
-            cur = snapshot(row, rep)
-            pend = dict((st or {}).get("pend") or {})
-            events, snap = diff(prev, cur, pend)
-            new_state = {"snap": snap, "pend": pend}
-            if st is None:
-                s.add(TimelineState(server_id=row.id, state=new_state))
-            else:
-                await s.execute(update(TimelineState).where(TimelineState.server_id == row.id)
-                                .values(state=new_state))
-            if events:
-                await _store(s, row.id, events)
-                total += len(events)
+            with report_data.apart(row, STAGE):
+                seen = row.last_seen if row.last_seen is None or row.last_seen.tzinfo else \
+                    row.last_seen.replace(tzinfo=timezone.utc)
+                if seen is None or now - seen > _STALE:
+                    continue
+                st = states.get(row.id) if isinstance(states.get(row.id), dict) else None
+                prev = (st or {}).get("snap")
+                if prev and prev.get("ts") == _iso(seen):
+                    continue  # нового отчета нет
+                rep = dict(zip(_PARTS, row[5:]))
+                cur = snapshot(row, rep)
+                pend = dict((st or {}).get("pend") or {})
+                events, snap = diff(prev, cur, pend)
+                new_state = {"snap": snap, "pend": pend}
+                if st is None:
+                    s.add(TimelineState(server_id=row.id, state=new_state))
+                else:
+                    await s.execute(update(TimelineState).where(TimelineState.server_id == row.id)
+                                    .values(state=new_state))
+                if events:
+                    await _store(s, row.id, events)
+                    total += len(events)
         if _last_prune is None or now - _last_prune > timedelta(hours=1):
             _last_prune = now
             await s.execute(delete(ServerEvent).where(ServerEvent.ts < now - KEEP))

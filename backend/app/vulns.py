@@ -69,7 +69,7 @@ def release_of(os_name: str) -> str:
 # ---------------------------------------------------------------- версии dpkg
 
 def _order(c: str) -> int:
-    if not c or c.isdigit():
+    if not c or c.isdecimal():
         return 0
     if c.isalpha():
         return ord(c)
@@ -84,7 +84,7 @@ def _verrevcmp(a: str, b: str) -> int:
     la, lb = len(a), len(b)
     while i < la or j < lb:
         first_diff = 0
-        while (i < la and not a[i].isdigit()) or (j < lb and not b[j].isdigit()):
+        while (i < la and not a[i].isdecimal()) or (j < lb and not b[j].isdecimal()):
             ac = _order(a[i] if i < la else "")
             bc = _order(b[j] if j < lb else "")
             if ac != bc:
@@ -95,14 +95,14 @@ def _verrevcmp(a: str, b: str) -> int:
             i += 1
         while j < lb and b[j] == "0":
             j += 1
-        while i < la and j < lb and a[i].isdigit() and b[j].isdigit():
+        while i < la and j < lb and a[i].isdecimal() and b[j].isdecimal():
             if not first_diff:
                 first_diff = ord(a[i]) - ord(b[j])
             i += 1
             j += 1
-        if i < la and a[i].isdigit():
+        if i < la and a[i].isdecimal():
             return 1
-        if j < lb and b[j].isdigit():
+        if j < lb and b[j].isdecimal():
             return -1
         if first_diff:
             return first_diff
@@ -114,7 +114,7 @@ def _split(v: str) -> tuple[int, str, str]:
     epoch = 0
     if ":" in v:
         e, rest = v.split(":", 1)
-        if e.isdigit():
+        if e.isdecimal():
             epoch, v = int(e), rest
     up, sep, rev = v.rpartition("-")
     if not sep:

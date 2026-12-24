@@ -39,7 +39,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from app import compose_cmd
+from app import compose_cmd, heartbeat, report_data
 from app.compose_cmd import CONTAINER, IMAGE_REF, as_root, ere, image_is, sed_repl, verdict
 
 WARN_DAYS = 180  # как у ОС: за полгода пора планировать переезд
@@ -362,7 +362,7 @@ def item_text(g: dict) -> str:
 
 
 def _cycle_key(c: str) -> list[int]:
-    return [int(x) for x in c.split(".") if x.isdigit()]
+    return [int(x) for x in c.split(".") if x.isdecimal()]
 
 
 def advice(rep: dict, sw_host, now: datetime, mutes: list[str] | None = None) -> list[dict]:
@@ -718,6 +718,7 @@ def fix(g: dict, rep: dict, now: datetime) -> list[dict]:
     return list(blocks.values())[:FIX_MAX]
 
 
+STAGE = "версии ПО"
 _last_run: datetime | None = None
 
 
@@ -728,14 +729,16 @@ async def refresh(session_factory, now: datetime) -> None:
     from app.models import Server, ServerPackages
 
     if _last_run is not None and (now - _last_run).total_seconds() < 3600:
+        heartbeat.stage_idle(STAGE)
         return
     _last_run = now
     async with session_factory() as s:
         pk = {r.server_id: r.items for r in await s.scalars(select(ServerPackages))}
         for srv in await s.scalars(select(Server).where(Server.enabled.is_(True))):
-            if srv.id not in pk:
-                continue  # список пакетов не приходил: не повод забывать прошлое
-            new = host_versions(pk[srv.id])
-            if new != (srv.sw_host or []):
-                srv.sw_host = new
+            with report_data.apart(srv, STAGE):
+                if srv.id not in pk:
+                    continue  # список пакетов не приходил: не повод забывать прошлое
+                new = host_versions(pk[srv.id])
+                if new != (srv.sw_host or []):
+                    srv.sw_host = new
         await s.commit()

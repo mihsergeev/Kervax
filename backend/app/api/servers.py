@@ -3280,7 +3280,8 @@ async def kube_node_ignore(
         body.node, f"srv={server_id}",
     )
     o = _out(s, datetime.now(timezone.utc))
-    o.kube_unmonitored = _unmonitored(s, kube_coverage.build_index(await session.scalars(select(Server))))
+    o.kube_unmonitored = _unmonitored(s, report_data.fleet(
+        kube_coverage.build_index, await session.scalars(select(Server))))
     return o
 
 

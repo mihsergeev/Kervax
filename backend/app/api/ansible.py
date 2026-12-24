@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app import audit, docker_exposure, gre as gre_mod, probe_scope, settings_store
+from app import audit, docker_exposure, gre as gre_mod, probe_scope, report_data, settings_store
 from app.api.servers import (
     ENROLL_ACTOR,
     _client_ip,
@@ -82,7 +82,11 @@ def node_of(s: Server, cur: dict[str, str], now: datetime) -> AnsibleNodeOut | N
         return None
     advice = _helper_advice(s, cur)
     online = _is_online(s, now)
-    issues = _issues(rep, now, s.alert_mutes) if online else []
+    try:
+        issues = _issues(rep, now, s.alert_mutes) if online else []
+    except Exception as exc:  # noqa: BLE001 - кривой отчет одной ноды не закрывает инвентарь
+        report_data.problem(s, exc)
+        issues = []
     restic = bsrv_restic_old(rep) if "restic_old" in issues else ""
     return AnsibleNodeOut(
         id=s.id, name=s.name, hostname=safe_hostname(str(rep.get("hostname") or "")),

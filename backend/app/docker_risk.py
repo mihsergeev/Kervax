@@ -308,7 +308,7 @@ def _legacy_old_enough(container: dict) -> bool:
     if not m:
         return False
     n, unit = m.groups()
-    return (int(n) if n.isdigit() else 1) * _UP_UNITS[unit] >= CONFIRM_SECONDS
+    return (int(n) if n.isdecimal() else 1) * _UP_UNITS[unit] >= CONFIRM_SECONDS
 
 
 def _legacy_active(srv: Server) -> set[str]:

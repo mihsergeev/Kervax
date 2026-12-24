@@ -9,12 +9,15 @@ nodes: [1]) роняла разбор, и /api/servers отвечал 500 все
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import os
 import time
 import traceback
+
+from sqlalchemy.exc import SQLAlchemyError
 
 log = logging.getLogger("kervax.report_data")
 
@@ -47,6 +50,20 @@ def problem(server, exc: BaseException) -> dict:
     # заглушка - по месту: заглушенная поломка одного разбора не прячет новую в другом
     return {"kind": KIND, "level": 1, "sec": "", "mute": f"{KIND}:{at}", "since": None,
             "text": f"часть данных отчета агента не разобралась ({at}) и не показана"}
+
+
+@contextlib.contextmanager
+def apart(server, stage: str):
+    """Тело цикла планировщика по серверам: упало на одном - запись в журнал и имя в пульсе
+    (heartbeat), остальные обрабатываются. Ошибка базы летит дальше: транзакция уже сломана."""
+    try:
+        yield
+    except SQLAlchemyError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        from app import heartbeat
+        problem(server, exc)
+        heartbeat.stage_skipped(stage, getattr(server, "name", None) or "?")
 
 
 # куда прием отчета (servers._part) пишет, разбор каких блоков не удался: список "модуль.функция"
