@@ -81,6 +81,9 @@
 # in an alpine image cat lives only in /bin, the container's environment did not load, and PostgreSQL
 # was asked as postgres (FATAL: role "postgres" does not exist every run). The shell starts with a full
 # PATH; the container's own PATH from its environment replaces it.
+# 0.29: a database is named to psql in a connection string: a name with "=" in it was taken for one and
+# led psql, with the password of the container, to another server. The numbers of connections are
+# checked: an answer that was no number made the report invalid JSON.
 # 0.28: the socket inodes of a server were one argument of awk, and Linux limits one to 128 KB: with
 # some 15000 connections its unix socket was not found. They go on stdin.
 # 0.27: whether an image has sh was kept per container name for the run: a container created again
@@ -124,7 +127,7 @@
 # container's init (init.pid, pidfile of CRI-O and podman).
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.28  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.29  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a database it collects an empty file
 
 HELPER_DIR=/lib65/kervax
@@ -188,7 +191,8 @@ num() { case "${1:-}" in ''|*[!0-9-]*|-) echo 0 ;; *) echo "$1" ;; esac; }
 
 ENTRIES=""
 add_entry() { # engine container version dbs_json users_json conn_used conn_max
-  local e="$1" c="$2" v="$3" d="$4" u="$5" cu="${6:-0}" cm="${7:-0}"
+  local e="$1" c="$2" v="$3" d="$4" u="$5" cu cm
+  cu=$(num "${6:-0}"); cm=$(num "${7:-0}")
   [ "$d" = "[]" ] && [ "$u" = "[]" ] && [ -z "$v" ] && return 0  # nothing at all - stay quiet
   # conn_used/conn_max: connection slots in use and the configured limit. Running out of
   # them takes an application down as hard as a dead database, and the failure looks like
@@ -389,13 +393,13 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
 # The message about a missing sh is not read: docker puts it on stdout, podman on stderr, and its
 # wording differs between runtimes and versions. A container that did not answer (stopped,
 # no answer in time) gets nothing: docker's error goes to stderr and its exit is returned.
-# seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
+# seconds (0 - none), then docker exec options (-u, -w, -e NAME, --env-file FILE, -i), the container and the command
 dxe() { # seconds [options] container command...
   local t=$1 o=() s e r=0 c
   shift
   while :; do
     case "$1" in
-      -u|-w|-e) o+=("$1" "$2"); shift 2 ;;
+      -u|-w|-e|--env-file) o+=("$1" "$2"); shift 2 ;;
       -i) o+=("$1"); shift ;;
       *) break ;;
     esac
@@ -597,9 +601,13 @@ collect_pg() {
   health_pg "$c" "$n"
 }
 
+# A database as a connection string: psql and pg_dump take a name with "=" in it (or postgresql://) for
+# one, and a database called "host=..." would send them, with the password, to a server of its owner
+pg_conn() { local q="'" b='\' s; s=${1//"$b"/"$b$b"}; s=${s//"$q"/"$b$q"}; printf "dbname='%s'" "$s"; }
 # the same as pg_q, in a given database (table statistics live per database)
 pg_q_db() { # container db query
-  local c="$1" db="$2" q="$3" u
+  local c="$1" db q="$3" u
+  db=$(pg_conn "$2")
   if [ "${c#pid:}" != "$c" ]; then
     pod_run "${c#pid:}" "$PG_POD" "$q" "$db"
   elif [ -n "$c" ]; then

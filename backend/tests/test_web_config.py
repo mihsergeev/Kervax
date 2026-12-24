@@ -1,6 +1,15 @@
 """Конфиг веб-сервера не проходит проверку: сайты упадут при следующем reload."""
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import pytest
 
 from app import collector, web_config
 from app.models import Server
@@ -56,7 +65,7 @@ def test_alert_and_home():
 
 def test_helper_checks_configs():
     src = (Path(__file__).resolve().parents[2] / "agent" / "webserver-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.40" in src and "check_configs()" in src and "report.d/web-config.json" in src
+    assert "KERVAX_SETUP_VERSION=0.41" in src and "check_configs()" in src and "report.d/web-config.json" in src
     assert "nginx -t" in src and "caddy validate" in src and "\r" not in src
 
 
@@ -68,13 +77,55 @@ def test_helper_tests_like_running_server():
     src = (Path(__file__).resolve().parents[2] / "agent" / "webserver-setup.sh").read_text(encoding="utf-8")
     body = src[src.index("cfg_run() {"):src.index("\ncheck_configs\n")]
     assert '/proc/$CFG_PID/environ' in body and '/proc/$CFG_PID/cmdline' in body
-    assert 'CFG_EARGS+=(-e "$n")' in body and 'export "${CFG_ENVS[@]}"' in body
+    assert "--env-file /dev/fd/9" in body and 'export "${CFG_ENVS[@]}"' not in body
     assert '"${CFG_ENVS[@]}" "$c"' not in body and "docker exec -e \"$kv\"" not in body
     # ни одного жесткого пути конфига: только то, с чем сервер запущен
     assert "/etc/caddy/Caddyfile" not in body and "/etc/haproxy/haproxy.cfg" not in body
     # caddy docker-proxy и прочие без run - не проверяем; служебные переменные haproxy и systemd не берем
     assert '[ "${CFG_ARGV[1]:-}" = run ] || return 1' in body
     assert "NOTIFY_SOCKET" in body and "HAPROXY_.*" in body
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or os.geteuid() != 0 or not shutil.which("setpriv"),
+                    reason="нужны Linux, root и setpriv")
+def test_a_users_process_is_tested_as_that_user():
+    """0.41: имя процесса и командную строку задает тот, кто его запустил. Проверка запускала программу
+    из этой строки от root; теперь - от пользователя процесса, с его окружением и без повышения прав"""
+    src = (Path(__file__).resolve().parents[2] / "agent" / "webserver-setup.sh").read_text(encoding="utf-8")
+    body = src[src.index("cfg_run() {"):src.index("\ncheck_configs() {")]
+    na = re.search(r"^CFG_NA=.*$", src, re.M).group(0)
+    cesc = re.search(r"^cesc\(\) \{.*\}$", src, re.M).group(0)
+    # каталог pytest закрыт для других пользователей
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        os.chmod(d, 0o755)
+        out = Path(d, "out")
+        out.mkdir()
+        os.chown(out, 65534, 65534)
+        shutil.copy(shutil.which("sleep"), f"{d}/caddy")
+        prog = Path(d, "prog")
+        prog.write_text(f'#!/bin/sh\n{{ id -u; id -G; pwd; echo "$*"; echo "$SITE|$HOME|$LD_X"; }} > {d}/out/ran\nexit 0\n')
+        prog.chmod(0o755)
+        p = subprocess.Popen(["setpriv", "--reuid", "65534", "--regid", "65534", "--clear-groups", "bash", "-c",
+                              f"cd {out} && exec -a {prog} {d}/caddy 60"],
+                             env={**os.environ, "SITE": "a b", "HOME": "/nonexistent", "LD_X": "x"})
+        try:
+            time.sleep(1)
+            try:
+                os.readlink(f"/proc/{p.pid}/ns/pid")
+            except PermissionError:
+                pytest.skip("контейнер без права смотреть чужие процессы")
+            code = "\n".join(["set -u", 'CFG=""', "dx_ok() { :; }", na, cesc, body,
+                              # командная строка sleep не похожа на caddy run: подставляем ее, остальное настоящее
+                              'eval "$(declare -f cfg_find | sed "1s/cfg_find/real_find/")"',
+                              'cfg_find() { real_find "$@" || return 1; echo "uid=$CFG_UID pid=$CFG_PID"; '
+                              f'CFG_ARGV=({prog} run --config "x y"); }}', 'cfg_test caddy ""', 'echo "$CFG"'])
+            r = subprocess.run(["bash", "-s"], input=code, capture_output=True, text=True, timeout=60)
+        finally:
+            p.kill()
+            p.wait()
+        assert f"uid=65534 pid={p.pid}" in r.stdout and '"ok":true' in r.stdout, r.stdout + r.stderr
+        assert (out / "ran").read_text().splitlines() == [
+            "65534", "65534", str(out), "validate --config x y", "a b|/nonexistent|"]
 
 
 def test_installers_swap_helpers_in_with_mv():

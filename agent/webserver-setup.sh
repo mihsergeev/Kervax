@@ -45,6 +45,11 @@ set -euo pipefail
 #       autoban uses it to distinguish a real final X-Forwarded-For field from User-Agent.
 # 0.31: the command line and environment of the server are read without mapfile -d (bash 4.4):
 #       on bash 4.2 (CentOS 7) the configuration test never ran
+# 0.41: the config test took the program and its arguments from the command line of a process called
+# nginx, caddy or haproxy, whoever had started it, and ran them as root of the host. Such a process is
+# tested as its own user now, one of root goes first, and in a container only one of root or of the
+# container's own user counts. The environment of the server no longer passes through programs of root:
+# docker exec gets it as a file (docker before 20.10 cannot - no verdict for caddy and haproxy there).
 # 0.40: the map "ingress-nginx upstream -> service, Ingress, hosts", the names of containers and the
 # domains of an error log were arguments of awk, and Linux limits one to 128 KB: in a cluster with
 # some 800 Ingress paths awk did not start and the reasons of 5xx were lost. They go through files.
@@ -92,7 +97,7 @@ set -euo pipefail
 #       the process' own root now, by kervax-web-rootio.py: one component at a time with
 #       O_NOFOLLOW, a symlink resolved against that root (RESOLVE_IN_ROOT). Without python3 only
 #       the files of a server on the host itself are read
-KERVAX_SETUP_VERSION=0.40  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.41  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: the refresh is a no-op without a web server
 
 HELPER_DIR=/lib65/kervax
@@ -709,13 +714,13 @@ dx_why() { # container [its pid] -> "memory" or "frozen" when docker exec there 
 # The message about a missing sh is not read: docker puts it on stdout, podman on stderr, and its
 # wording differs between runtimes and versions. A container that did not answer (stopped,
 # no answer in time) gets nothing: docker's error goes to stderr and its exit is returned.
-# seconds (0 - none), then docker exec options (-u, -w, -e NAME, -i), the container and the command
+# seconds (0 - none), then docker exec options (-u, -w, -e NAME, --env-file FILE, -i), the container and the command
 dxe() { # seconds [options] container command...
   local t=$1 o=() s e r=0 c
   shift
   while :; do
     case "$1" in
-      -u|-w|-e) o+=("$1" "$2"); shift 2 ;;
+      -u|-w|-e|--env-file) o+=("$1" "$2"); shift 2 ;;
       -i) o+=("$1"); shift ;;
       *) break ;;
     esac
@@ -861,10 +866,11 @@ CFG_NA='executable file not found|reading config (from )?file: open /etc/caddy/C
 cfg_run() { # server where command...
   local srv="$1" where="$2" out rc err
   shift 2
-  # the environment and the working directory of the server under test (cfg_test), only for it
-  out=$([ "${#CFG_ENVS[@]}" -eq 0 ] || export "${CFG_ENVS[@]}"; [ -z "$CFG_CWD" ] || cd "$CFG_CWD" 2>/dev/null
-        if [ "$1" = dxe ]; then "$@"; else timeout 30 "$@"; fi 2>&1); rc=$?  # dxe has its own timeout
+  # 40 seconds for the output: what the test left running with its stdout must not hold the helper
+  out=$({ case "$1" in dxe|cfg_host) "$@" ;; *) timeout 30 "$@" ;; esac; } 2>&1 | timeout 40 head -c 65536
+        exit "${PIPESTATUS[0]}"); rc=$?  # dxe and cfg_host have their own timeout
   [ "$rc" -eq 124 ] && return 0  # the test did not finish in time: no verdict
+  [ "$rc" -eq 125 ] && return 0  # docker, setpriv or timeout itself failed (docker before 20.10 has no --env-file)
   [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qiE "$CFG_NA" && return 0
   err=""
   if [ "$rc" -ne 0 ]; then
@@ -877,21 +883,27 @@ cfg_run() { # server where command...
 # its process, the environment from /proc/<pid>/environ. docker exec gets only Config.Env, while
 # an entrypoint may compute variables and then exec the server (a bcrypt hash for basic_auth):
 # without them {$VAR} is empty and a working Caddyfile "fails". The values reach the test only
-# through the environment (docker exec -e NAME takes the value from its own environment), never
-# through argv that anyone on the node can read. The server process not found, or its command
+# through a pipe (docker exec --env-file, cfg_host), never through argv that anyone on the node can
+# read, and never through the environment of a program of root: a server in a container chooses
+# them, and libc of the host obeys some (LOCPATH, GCONV_PATH). The server process not found, or its command
 # line says nothing about the config - no test, no verdict: a false "fails" is worse than none.
 # Not taken over: the shell's and the docker client's own variables, the systemd ones (a test with
 # NOTIFY_SOCKET would report to the unit of the server) and HAPROXY_* that the haproxy master
 # sets for itself on re-exec (with HAPROXY_MWORKER_* haproxy -c finds "no listener")
 CFG_ENV_SKIP='^(PATH|HOME|PWD|OLDPWD|SHLVL|IFS|ENV|BASH_ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|PS[0-9]|TMPDIR|_|BASH_.*|LD_.*|DOCKER_.*|NOTIFY_SOCKET|LISTEN_.*|WATCHDOG_.*|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_.*|HAPROXY_.*)$'
-CFG_PID="" CFG_CWD=""
-CFG_ARGV=() CFG_ENVS=() CFG_EARGS=() CFG_CMD=()
+CFG_PID="" CFG_CWD="" CFG_UID=""
+CFG_ARGV=() CFG_ENVS=() CFG_CMD=()
+# The real uid of a process: for a setuid program it is the one who started it
+cfg_uid() { awk '/^Uid:/ { print $2; exit }' "/proc/$1/status" 2>/dev/null; }
 # cfg_find COMM PID: the topmost process named COMM (its parent is named otherwise: the nginx
 # or haproxy master, not a worker) in the pid namespace of PID (1 = the host, or pid 1 of a
-# container) -> CFG_PID, CFG_ARGV
+# container) -> CFG_PID, CFG_UID, CFG_ARGV. Any user can give a process this name and this command line. On
+# the host one of root goes first, and another is tested as its own user (cfg_host); in a container
+# only one of root or of the user of its pid 1 counts: docker exec runs as that user
 cfg_find() {
-  local ns p c pp pc a
-  CFG_PID="" CFG_ARGV=()
+  local ns p c pp pc a u u1
+  CFG_PID="" CFG_UID="" CFG_ARGV=()
+  u1=$(cfg_uid "$2")
   ns=$(readlink "/proc/$2/ns/pid" 2>/dev/null) || return 1
   for p in /proc/[0-9]*; do
     p=${p#/proc/}
@@ -902,7 +914,14 @@ cfg_find() {
     pc=""
     [ -n "$pp" ] && [ "$pp" != 0 ] && { read -r pc 2>/dev/null < "/proc/$pp/comm" || pc=""; }
     [ "$pc" = "$1" ] && continue
-    CFG_PID=$p
+    u=$(cfg_uid "$p")
+    case "$u" in ''|*[!0-9]*) continue ;; esac
+    if [ "$u" != 0 ] && [ "$u" != "$u1" ]; then
+      [ "$2" = 1 ] || continue
+      [ -n "$CFG_PID" ] || { CFG_PID=$p CFG_UID=$u; }
+      continue
+    fi
+    CFG_PID=$p CFG_UID=$u
     break
   done
   [ -n "$CFG_PID" ] || return 1
@@ -910,19 +929,37 @@ cfg_find() {
   while IFS= read -r -d '' a || [ -n "$a" ]; do CFG_ARGV+=("$a"); done 2>/dev/null < "/proc/$CFG_PID/cmdline" || return 1
   [ "${#CFG_ARGV[@]}" -gt 0 ]
 }
-# the environment of CFG_PID -> CFG_ENVS (NAME=value) and CFG_EARGS (-e NAME for docker exec)
+# the environment of CFG_PID -> CFG_ENVS (NAME=value)
 cfg_env() {
   local kv n envs=()
-  CFG_ENVS=() CFG_EARGS=()
+  CFG_ENVS=()
   while IFS= read -r -d '' kv || [ -n "$kv" ]; do envs+=("$kv"); done 2>/dev/null < "/proc/$CFG_PID/environ" || return 0
   for kv in ${envs[@]+"${envs[@]}"}; do
     [[ $kv == *=* ]] || continue
     n=${kv%%=*}
     [[ $n =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    [[ $n =~ $CFG_ENV_SKIP ]] && continue
+    # HOME: a test as the user of the server looks for its files where the server does
+    [[ $n =~ $CFG_ENV_SKIP ]] && ! { [ "$n" = HOME ] && [ "$CFG_UID" != 0 ]; } && continue
     CFG_ENVS+=("$kv")
-    CFG_EARGS+=(-e "$n")
   done
+}
+# cfg_host COMMAND...: the test on the host, in the working directory and with the environment (on fd
+# 9) of CFG_PID, and as its user with its groups: the program and its arguments come from the command line
+# of that process, and root ran whatever a local user had written there
+cfg_host() {
+  local g gs as=()
+  if [ "$CFG_UID" != 0 ]; then
+    command -v setpriv >/dev/null 2>&1 || return 125
+    g=$(awk '/^Gid:/ { print $2; exit }' "/proc/$CFG_PID/status" 2>/dev/null)
+    gs=$(awk '/^Groups:/ { for (i = 2; i <= NF; i++) s = s (i > 2 ? "," : "") $i; print s; exit }' "/proc/$CFG_PID/status" 2>/dev/null)
+    case "$g" in ''|*[!0-9]*) return 125 ;; esac
+    as=(setpriv --reuid "$CFG_UID" --regid "$g" --no-new-privs)
+    if [ -n "$gs" ]; then as+=(--groups "$gs"); else as+=(--clear-groups); fi
+  fi
+  # shellcheck disable=SC2016
+  timeout 30 ${as[@]+"${as[@]}"} bash -c 'while IFS= read -r -d "" kv <&9; do [ -z "$kv" ] || export "$kv"; done
+    exec 9<&-; [ -z "$1" ] || cd "$1" 2>/dev/null; shift; exec "$@"' bash "$CFG_CWD" "$@" \
+    9< <(printf '%s\0' ${CFG_ENVS[@]+"${CFG_ENVS[@]}"}) < /dev/null
 }
 # caddy run [--config F] [--adapter A] [--envfile F] -> CFG_CMD: caddy validate with the same.
 # Not "run" (caddy-docker-proxy runs "caddy docker-proxy" with a config from labels) or no
@@ -986,8 +1023,8 @@ cfg_haproxy() {
 }
 # cfg_test SERVER CONTAINER|"" : the test of the running SERVER on the host or in the container
 cfg_test() {
-  local srv="$1" c="$2" pid1=1
-  CFG_ENVS=() CFG_EARGS=() CFG_CWD=""
+  local srv="$1" c="$2" pid1=1 kv
+  CFG_ENVS=() CFG_CWD=""
   if [ -n "$c" ]; then
     pid1=$(docker inspect -f '{{.State.Pid}}' "$c" 2>/dev/null) || return 0
     case "$pid1" in ''|0|*[!0-9]*) return 0 ;; esac
@@ -996,14 +1033,20 @@ cfg_test() {
   cfg_find "$srv" "$pid1" || return 0
   "cfg_$srv" || return 0
   [ "$srv" = nginx ] || cfg_env
+  # the same process all along: a number is given again to another, of anybody
+  [ "$(cfg_uid "$CFG_PID")" = "$CFG_UID" ] || return 0
   if [ -z "$c" ]; then
     # a relative path is relative to the working directory of the server
     CFG_CWD=$(readlink "/proc/$CFG_PID/cwd" 2>/dev/null) || CFG_CWD=""
-    cfg_run "$srv" host "${CFG_CMD[@]}"
+    cfg_run "$srv" host cfg_host "${CFG_CMD[@]}"
+  elif [ "${#CFG_ENVS[@]}" -eq 0 ]; then
+    cfg_run "$srv" "$c" dxe 30 "$c" "${CFG_CMD[@]}"
   else
-    cfg_run "$srv" "$c" dxe 30 ${CFG_EARGS[@]+"${CFG_EARGS[@]}"} "$c" "${CFG_CMD[@]}"
+    # one variable a line: a value of several lines cannot be passed, and without it no verdict
+    for kv in "${CFG_ENVS[@]}"; do case "$kv" in *$'\n'*) return 0 ;; esac; done
+    cfg_run "$srv" "$c" dxe 30 --env-file /dev/fd/9 "$c" "${CFG_CMD[@]}" 9< <(printf '%s\n' "${CFG_ENVS[@]}")
   fi
-  CFG_ENVS=() CFG_EARGS=() CFG_CWD=""
+  CFG_ENVS=() CFG_CWD=""
 }
 check_configs() {
   local a c
