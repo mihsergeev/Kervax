@@ -1196,12 +1196,13 @@ cmd_prune_switch() {
 # (see snap_suspects in its script), and the way to go on. Snapshots nobody can explain are
 # removed by hand on this server: accepted, they would take the places of the real ones.
 cmd_prune_snaps() {
-  local what="$1" name="${2:-}" ps
+  local what="$1" name="${2:-}" ps out
   valid_name "$name" || { echo "bad repository name" >&2; return 2; }
   ps="$PRUNE_DIR/restic-prune-$name.sh"
   [ -f "$ps" ] && grep -q '^snap_suspects()' "$ps" || { echo "$name has no prune script of this version ($ps)" >&2; return 2; }
-  bash "$ps" "--$what" || return
-  [ "$what" = suspects ] || return 0
+  out="$(bash "$ps" "--$what")" || return
+  printf '%s\n' "$out"
+  case "$what:$out" in accept:*|*": 0 new snapshot(s)"*) return 0 ;; esac
   echo "a copied or moved repository, a node with a wrong clock: $HELPER_PATH prune-accept $name"
   echo "nobody made them: remove them first, then the cleanup goes on by itself:"
   echo "  (set -a; . $ENV_DIR/$name.env; $(sed -n 's/^BIN=//p' "$ps" | head -n1) forget <id> ...)"
