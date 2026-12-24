@@ -27,7 +27,8 @@ case "\$*" in *"-K -"*) echo "stdin: \$(cat)" >> "$T/curl.log" ;; esac
 # without an answer the real one prints 000 and fails
 v=http; case "\$*" in *https://*) v=tls ;; esac
 if [ -e "$T/dead" ] || { [ -e "$T/\$v-dead" ] && ! grep -qs ':0.14.0\$' "$T/run-\$v"; }; then printf 000; exit 7; fi
-case "\$*" in *"-K -"*) printf 200 ;; *) printf 401 ;; esac
+if [ -e "$T/slow" ] && [ "\$v" = http ] && [ "\$(date +%s)" -lt "\$(cat "$T/slow")" ]; then printf 000; exit 7; fi
+case "\$*" in *"-K -"*) printf 200 ;; *) if [ -e "$T/\$v-code" ]; then cat "$T/\$v-code"; ! grep -q 000 "$T/\$v-code"; else printf 401; fi ;; esac
 EOF
 cat > "$T/bin/restic" <<'EOF'
 #!/usr/bin/env bash
@@ -39,16 +40,24 @@ cat > "$T/bin/docker" <<EOF
 echo "\$PWD: \$*" >> "$T/docker.log"
 img() { sed -n 's/^ *image: *//p' "\$1/docker-compose.yml" 2>/dev/null; }
 case "\$*" in
+  "image inspect restic/rest-server:0.14.0") [ ! -e "$T/no-old" ]; exit ;;
   "image inspect "*) [ ! -e "$T/no-image" ]; exit ;;
+  "tag sha256:old restic/rest-server:0.14.0") rm -f "$T/no-old" ;;
+  "logs "*) echo "listen tcp :8000: PASSWORD=synthetic-secret refused" >&2 ;;
+  "inspect "*.Image*" rest-server") [ -e "$T/no-tag" ] || echo "sha256:old|restic/rest-server:0.14.0" ;;
   "pull "*) [ ! -e "$T/no-image" ] || { echo "registry does not answer" >&2; exit 1; } ;;
   "inspect "*Config.Image*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo "true|\$(cat "$T/run-tls" 2>/dev/null)" ;;
-  "inspect "*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo true ;;
+  "inspect "*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && case "\$*" in *Restarting*) echo true false ;; *Count*) echo true 0 ;; *) echo true ;; esac ;;
+  "inspect "*Restarting*" rest-server") echo true false ;;
+  "inspect "*Count*" rest-server") new=1; ! grep -qs ':0.14.0\$' "$T/run-http" || new=
+    if [ "\$new" ] && [ -e "$T/http-exits" ]; then echo false 0; elif [ "\$new" ] && [ -e "$T/http-loops" ]; then echo x >> "$T/loops"; echo true "\$(grep -c x "$T/loops")"; else echo true 0; fi ;;
   "inspect "*State.Running*" rest-server") echo true ;;
   "ps -qf name=rest-server") echo rest-server ;;
   "exec "*"--version") f="$T/run-http"; [ "\$2" != kervax-rest-tls ] || f="$T/run-tls"; sed 's/.*:/rest-server /' "\$f" 2>/dev/null ;;
   "compose up -d")
     case "\$PWD" in
-      "$T/app/rest-server") img "\$PWD" > "$T/run-http" ;;
+      "$T/app/rest-server") if [ -e "$T/no-old" ] && img "\$PWD" | grep -q ':0.14.0\$'; then echo "no such image" >&2; exit 1; fi; img "\$PWD" > "$T/run-http"
+         [ ! -e "$T/slow" ] || echo "\$((\$(date +%s) + 13))" > "$T/slow" ;;
       *) if [ -e "$T/tls-fails" ] && ! img "\$PWD" | grep -q ':0.14.0\$'; then echo "no such device" >&2; [ ! -e "$T/tls-gone" ] || touch "$T/tls-stopped"; exit 1; fi
          [ ! -e "$T/tls-gone" ] || exit 1
          rm -f "$T/tls-stopped"; img "\$PWD" > "$T/run-tls" ;;
@@ -67,7 +76,11 @@ sed -n '/^cat > "\$HELPER.new" <<.HELPER_EOF.$/,/^HELPER_EOF$/p' "$ROOT/agent/ba
         -e "s#/var/lib/node_exporter/textfile_collector#$T/ne#g" -e "s#/etc/systemd-rest.conf#$T/systemd-rest.conf#g" \
         -e "s#/etc/cron.d#$T/cron.d#g" -e "s#/var/spool/cron/crontabs/root#$T/crontab#g" \
         -e "s#/etc/crontab#$T/etc-crontab#g" -e "s#/var/tmp/restic-check#$T/vartmp/restic-check#g" > "$T/helper"
-chmod 0755 "$T/helper"
+# the waits of update-image are cut to a tenth, but for the slow start below
+cp "$T/helper" "$T/helper-full"
+sed -i -e 's/started + 60/started + 6/; s/SECONDS + 30/SECONDS + 3/g; s/PROBE_BY + 20/PROBE_BY + 4/; s/PROBE_BY - SECONDS)) -ge 20/PROBE_BY - SECONDS)) -ge 2/
+  s/SECONDS - from)) -lt 10/SECONDS - from)) -lt 1/' "$T/helper"
+chmod 0755 "$T/helper" "$T/helper-full"
 H="$T/helper"
 D="$T/app/rest-server/data"
 fail=0
@@ -207,7 +220,39 @@ spool action=update_image
 check "a new HTTP one that does not answer: back to the image before, the TLS one is not touched ($out, $(ver))" '[ "$ok" = false ] && [[ "$out" == *"previous image is back and answers"* ]] &&
   grep -q ":0.14.0$" "$http" && [ "$(cat "$T/run-http")" = restic/rest-server:0.14.0 ] && [ "$(ver)" = 0.14.0 ] &&
   grep -q ":0.14.0$" "$tls" && ! grep -qF "rest-server-tls: compose" "$T/docker.log" && [ "$(ls "$T/app/rest-server" | grep -c "docker-compose")" = 1 ]'
-rm -f "$T/http-dead"; touch "$T/tls-dead"
+check "with the log of the one that is gone, without its secrets ($out)" '[[ "$out" == *"its log: listen tcp :8000: PASSWORD=*** refused"* && "$out" != *synthetic-secret* && "$out" != *"docker logs"* ]]'
+rm -f "$T/http-dead"
+both_old() { old_images; echo restic/rest-server:0.14.0 | tee "$T/run-http" > "$T/run-tls"; }
+for how in exits loops; do
+  both_old; touch "$T/http-$how" "$T/http-dead"; from=$SECONDS
+  spool action=update_image
+  check "a new one that $how is not waited for ($out)" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = restic/rest-server:0.14.0 ] && [ $((SECONDS - from)) -lt 6 ]'
+  rm -f "$T/http-$how" "$T/http-dead"
+done
+# a compose changed by hand: --no-auth answers 405, a port on another address nothing
+both_old; echo 405 > "$T/http-code"
+spool action=update_image
+check "the answer it gave before is good ($out)" '[ "$ok" = true ] && [[ "$out" == *"answering 405" ]] && [ "$(ver)" = "$new" ]'
+both_old; echo 000 > "$T/http-code"
+spool action=update_image
+check "no answer before and after, and it runs ($out)" '[ "$ok" = true ] && [[ "$out" == *"running, without an answer on 127.0.0.1:64100 as before the update" ]] && [ "$(ver)" = "$new" ]'
+both_old; touch "$T/http-exits"
+spool action=update_image
+check "no answer before, and it does not run ($out)" '[ "$ok" = false ] && [[ "$out" == *"is not running"*"previous image is back and runs"* ]] && [ "$(ver)" = 0.14.0 ]'
+rm -f "$T/http-code"
+# the old image has no name on this server any more
+both_old; touch "$T/no-old"
+spool action=update_image
+check "it gets its name back and the way back works ($out)" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = restic/rest-server:0.14.0 ] && [[ "$out" == *"back and answers"* ]]'
+both_old; touch "$T/no-old" "$T/no-tag"
+spool action=update_image
+check "no way back is said as it is ($out)" '[ "$ok" = false ] && [[ "$out" == *"did not start again"*"no such image"* && "$out" != *"is back"* ]]'
+rm -f "$T/http-exits" "$T/no-old" "$T/no-tag"
+both_old; echo 0 > "$T/slow"
+out="$("$T/helper-full" update-image 2>&1)"
+check "a slow start is waited for ($out)" '[[ "$out" == OK* ]] && [ "$(ver)" = "$new" ]'
+rm -f "$T/slow"
+both_old; touch "$T/tls-dead"
 spool action=update_image
 check "the same for the TLS one ($out, $(ver))" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = "$want" ] && [ "$(cat "$T/run-tls")" = restic/rest-server:0.14.0 ] &&
   grep -q ":0.14.0$" "$tls" && [ "$(ver)" = 0.14.0 ] && [ ! -e "${tls%/*}/.kervax-update-image" ]'
