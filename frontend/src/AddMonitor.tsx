@@ -671,16 +671,25 @@ export function AddMonitor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [errorFields])
 
+  // адрес и интервал до перехода на DNS: передумали - они возвращаются, а не "example.com" раз в минуту
+  const beforeDns = useRef<{ addr: string; every: number } | null>(null)
   const switchKind = (k: Kind) => {
+    if (k === kind) return
     runRef.current++
     setTried(null)
     setKind(k)
     // DNS меняется редко: раз в 5 минут хватает, а резолверы не любят частых вопросов
+    const every = form.interval_seconds ?? 60
     if (k === 'dns') {
-      set({ dns_type: form.dns_type || 'A', interval_seconds: Math.max(form.interval_seconds ?? 60, 300) })
+      beforeDns.current = { addr, every }
+      set({ dns_type: form.dns_type || 'A', interval_seconds: Math.max(every, 300) })
       setAddr((v) => dnsName(v))
+    } else if (kind === 'dns') {
+      const was = beforeDns.current
+      if (was && every === Math.max(was.every, 300)) set({ interval_seconds: was.every })
+      else if (!was && every === 300) set({ interval_seconds: 60 })
+      if (was && addr === dnsName(was.addr)) setAddr(was.addr)
     }
-    if (k === 'addr' && (form.interval_seconds ?? 60) === 300) set({ interval_seconds: 60 })
     if (k === 'push') set({ push_period: form.push_period || 3600 })
   }
   const kindLabel: Record<Kind, string> = {

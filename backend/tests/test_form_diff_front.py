@@ -64,6 +64,14 @@ def test_bulk_asks_about_edits_after_apply():
     assert "if (pending && !window.confirm(" in bulk and "msg === null" not in bulk
 
 
+def test_monitor_kind_switch_and_back_keeps_the_form():
+    """Новый монитор: заглянули в DNS и вернулись к сайту - адрес терял схему и путь, а интервал становился 60"""
+    mon = components("AddMonitor.tsx")["AddMonitor"]
+    switch = mon[mon.index("const switchKind"):mon.index("const kindLabel")]
+    assert "if (k === kind) return" in switch and "set({ interval_seconds: was.every })" in switch
+    assert "if (was && addr === dnsName(was.addr)) setAddr(was.addr)" in switch
+
+
 def test_network_section_shows_load_failure():
     """500 на графиках и карточках сети: вместо ошибки стояло вечное "загрузка…", а карточки пропадали"""
     page = components("ServersPage.tsx")
