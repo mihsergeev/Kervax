@@ -2138,6 +2138,9 @@ const EN: Record<string, string> = {
   'Восстановление': 'Restore',
   'проверено {d}: файлов совпало {n}{dumps}': 'checked {d}: {n} files matched{dumps}',
   ', дампы читаются: {e}': ', dumps readable: {e}',
+  ', не успели проверить целиком: {e}': ', no time to check in full: {e}',
+  'дампы не успели проверить целиком: {e}': 'no time to check the dumps in full: {e}',
+  'проверено не целиком: {n}': 'checked partly: {n}',
   'Бэкап: проверка восстановления': 'Backup: restore check',
   // не переживет перезагрузку, доступы
   '{name}: после перезагрузки не запустятся {list}: работают, но не включены':

@@ -44,6 +44,24 @@ def test_passing_check():
     assert backup_verify.view({}, NOW) is None
 
 
+def test_dump_that_was_not_read_to_the_end_is_neither_good_nor_bad():
+    late = {"engine": "pg@db-1", "file": "/backup/pg@db-1/all.sql.gz", "ok": None, "code": "not_checked"}
+    for files in ({"ok": 8, "bad": []}, {"ok": 0, "bad": []}):
+        rep = _rep(files=files, dumps=[late])
+        assert backup_verify.problems(rep, NOW) == [] and not backup_verify.proven(rep)
+        v = backup_verify.view(rep, NOW)
+        assert (v["level"], v["dumps_ok"], v["dumps_unchecked"]) == (0, [], ["pg@db-1"])
+        s = _srv(rep)
+        assert collector._server_conditions(s, NOW)["backup_restore"][0] == 0  # новой тревоги нет
+        s.alert_state = {"backup_restore": 2}
+        assert "backup_restore" not in collector._server_conditions(s, NOW)  # и отбоя открытой тоже
+    # рядом с прочитанным и с поврежденным судят по ним
+    good, bad = {"engine": "mysql", "file": "/b/x", "ok": True}, {"engine": "mysql", "file": "/b/x", "ok": False}
+    assert backup_verify.proven(_rep(dumps=[late, good])) and not backup_verify.proven(_rep(dumps=[late, bad]))
+    assert backup_verify.problems(_rep(dumps=[late, bad]), NOW) == [(2, "дамп mysql из снапшота не читается (/b/x)")]
+    assert backup_verify.view(_rep(), NOW)["dumps_unchecked"] == []
+
+
 def test_failures():
     rep = _rep(files={"ok": 6, "skipped": 0, "bad": ["/etc/a.conf", "/etc/b.conf"]},
                dumps=[{"engine": "pg@db-1", "file": "/backup/pg@db-1/x.gz", "ok": False}])

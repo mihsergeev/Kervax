@@ -40,7 +40,8 @@ def _ts(b: dict) -> datetime | None:
 
 
 _NOT_COVERED = re.compile(r"^the dump directory (.+) is not in the backup$")
-_QUIET = frozenset({"newer", "not_yet"})  # дампы новее бэкапа или еще не снимались: судить рано
+NOT_CHECKED = "not_checked"  # не хватило времени прочесть дамп целиком: цел ли он, неизвестно
+_QUIET = frozenset({"newer", "not_yet", NOT_CHECKED})  # дампы новее бэкапа, еще не снимались: судить рано
 
 
 def _uncovered(d: dict) -> str:
@@ -180,5 +181,7 @@ def view(rep: dict, now: datetime) -> dict | None:
     probs = problems(rep, now)
     ts = _ts(b)
     return {"ts": ts.isoformat() if ts else None, "files_ok": int(files.get("ok") or 0),
-            "dumps_ok": [str(d.get("engine")) for d in dumps if d.get("ok")],
+            "dumps_ok": [str(d.get("engine")) for d in dumps if d.get("ok") is True],
+            "dumps_unchecked": [str(d.get("engine") or "?") for d in dumps
+                                if d.get("ok") is None and d.get("code") == NOT_CHECKED],
             "level": probs[0][0] if probs else 0, "problems": [t for _l, t in probs]}

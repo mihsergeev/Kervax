@@ -2815,7 +2815,7 @@ export type Server = {
   // изменения на сервере (helper changes-setup): лента между снимками, отметка "это мы"
   changes?: ServerChanges | null
   // недельная проверка восстановления бэкапа (helper backup-setup 0.34)
-  backup_verify?: { ts: string | null; files_ok: number; dumps_ok: string[]; level: number; problems: string[] } | null
+  backup_verify?: { ts: string | null; files_ok: number; dumps_ok: string[]; dumps_unchecked?: string[]; level: number; problems: string[] } | null
   // перезапусков за сутки: "docker:<имя>" | "pod:<ns>/<имя>" -> n (5 и больше - предупреждение)
   restarts_day?: Record<string, number> | null
   // раздел "Перезапуски" кластера: поды с перезапусками за сутки, причина, пачки

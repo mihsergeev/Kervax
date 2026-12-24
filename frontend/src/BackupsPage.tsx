@@ -1288,7 +1288,8 @@ function BackupModal({
       ? t('проверено {d}: файлов совпало {n}{dumps}', {
           d: v.ts ? new Date(v.ts).toLocaleDateString(uiLocale()) : '?',
           n: v.files_ok,
-          dumps: v.dumps_ok.length ? t(', дампы читаются: {e}', { e: v.dumps_ok.join(', ') }) : '',
+          dumps: (v.dumps_ok.length ? t(', дампы читаются: {e}', { e: v.dumps_ok.join(', ') }) : '')
+            + (v.dumps_unchecked?.length ? t(', не успели проверить целиком: {e}', { e: v.dumps_unchecked.join(', ') }) : ''),
         })
       : t('проверки еще не было'),
     manage: b.manageable
@@ -4071,7 +4072,8 @@ type BFilter = 'clients' | 'nobackup' | 'servers' | 'verify' | 'problems'
 function verifyHit(s: Server, t: (k: string, p?: Record<string, string | number>) => string): string | null {
   const v = s.backup_verify
   if (!v) return t('восстановление не проверялось')
-  if (v.level < 1) return null
+  if (v.level < 1)
+    return v.dumps_unchecked?.length ? t('дампы не успели проверить целиком: {e}', { e: v.dumps_unchecked.join(', ') }) : null
   if (v.problems.length) return v.problems.join('; ')
   return v.level >= 2 ? t('восстановление не прошло') : t('восстановление с замечаниями')
 }
@@ -4229,6 +4231,8 @@ export function BackupsPage({
   const verified = allHosts.filter(({ s }) => s.backup_verify)
   const verBadN = verified.filter(({ s }) => (s.backup_verify?.level ?? 0) >= 2).length
   const verWarnN = verified.filter(({ s }) => (s.backup_verify?.level ?? 0) === 1).length
+  // бед нет, но дамп не дочитан: это не "прошло"
+  const verPartN = verified.filter(({ s }) => (s.backup_verify?.level ?? 0) < 1 && s.backup_verify?.dumps_unchecked?.length).length
   // Проблемы - те же строки, что у плитки "Бэкапы" на главной (backupProblems и srvIssues раздела):
   // клиенты, бэкап-серверы и ноды без бэкапа. Первая плитка показывает их крупно, под ее фильтром
   // в каждом блоке страницы остаются ноды с ними, клиент подписан своими строками
@@ -4252,6 +4256,7 @@ export function BackupsPage({
   const verNote = subOf(
     verBadN > 0 && t('не прошло: {n}', { n: verBadN }),
     verWarnN > 0 && t('с замечаниями: {n}', { n: verWarnN }),
+    verPartN > 0 && t('проверено не целиком: {n}', { n: verPartN }),
   )
   const q = query.trim().toLowerCase()
   // Поиск обязан действовать на ВСЮ страницу. Раньше он сужал только клиентов, а
@@ -4383,7 +4388,7 @@ export function BackupsPage({
           {verified.length > 0 && (
             <HomeTile
               label={t('Восстановление проверено')}
-              value={String(verified.length - verBadN - verWarnN)}
+              value={String(verified.length - verBadN - verWarnN - verPartN)}
               unit={t('из {n}', { n: allHosts.length })}
               ok={verNote || (verified.length === allHosts.length ? t('у всех прошло') : t('не проверялось: {n}', { n: allHosts.length - verified.length }))}
               okTone={verNote ? 'warn' : verified.length === allHosts.length ? 'ok' : 'muted'}
