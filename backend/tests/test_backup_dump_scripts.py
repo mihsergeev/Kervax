@@ -1,0 +1,591 @@
+"""The generated dump scripts (backup-setup 0.62): what is published, what is rotated, and that a
+script of any older helper is rebuilt.
+
+A nightly dump of a stopped container used to "succeed" with an empty archive, and the rotation
+removed the good dumps one by one. Everything here runs the real installer and the real generated
+scripts in a private root-owned tree; the databases are stubs, names are synthetic.
+"""
+import gzip
+import io
+import json
+import os
+import re
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.test_backup_dump_paths_security import installed, setup_dump  # noqa: F401
+
+FIXTURES = Path(__file__).parent / "fixtures" / "dump_scripts"
+SRC = (Path(__file__).resolve().parents[2] / "agent" / "backup-setup.sh").read_text(encoding="utf-8")
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux" or not hasattr(os, "geteuid") or os.geteuid() != 0,
+    reason="the isolated installer needs real Linux root ownership",
+)
+
+DOCKER = r"""#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+state = os.environ.get("FX_STATE", "running")
+if args[0] == "info":
+    sys.exit(1 if state == "nodocker" else 0)
+if args[0] == "inspect":
+    if state in ("gone", "nodocker"):
+        sys.exit(1)
+    if ".State.Status" in " ".join(args):
+        print(state)
+    elif ".Config.Env" in " ".join(args):
+        print("POSTGRES_USER=owner")
+    sys.exit(0)
+assert args.pop(0) == "exec", sys.argv
+user = ""
+if args[0] == "-u":
+    user = args[1]; del args[:2]
+if args[0] == "-i":
+    args.pop(0)
+args.pop(0)
+if state != "running":
+    sys.exit(1)
+if args[:2] == ["sh", "-c"]:  # the password form: sh -c '<snippet> exec "$@"' sh <command>
+    if user == "" and os.environ.get("FX_COUNT"):
+        open(os.environ["FX_COUNT"], "a").write("password form\n")
+    os.execvp("sh", args)
+os.execvp(args[0], args)
+"""
+
+
+def tool(scratch, name, text):
+    path = scratch / "bin" / name
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def environ(scratch, **extra):
+    return {**os.environ, "PATH": f"{scratch}/bin{os.pathsep}{os.environ['PATH']}", **extra}
+
+
+def run(path, env, timeout=60):
+    return subprocess.run(["bash", str(path)], env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def config(helper, env):
+    out = subprocess.run(["bash", str(helper), "get-config"], env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def slots(helper, env):
+    return {d["engine"] + ("@" + d["container"] if d["container"] else ""): d for d in config(helper, env)["dumps"]}
+
+
+def pg_tools(scratch):
+    tool(scratch, "docker", DOCKER)
+    tool(scratch, "sudo", '#!/bin/sh\nshift 2\nexec "$@"\n')
+    tool(scratch, "pg_dumpall", "#!/bin/sh\n[ -z \"$FX_FAIL\" ] || exit 1\necho '-- roles'\n")
+    tool(scratch, "psql", "#!/bin/sh\ncase \"$*\" in *'select 1'*) echo 1 ;; *) printf 'appdb\\0' ;; esac\n")
+    tool(scratch, "pg_dump", r"""#!/bin/sh
+case " $* " in
+  *" -C "*) cat <<'SQL'
+--
+-- PostgreSQL database dump
+--
+
+SET client_encoding = 'UTF8';
+SET lock_timeout = 0;
+
+--
+-- Name: appdb; Type: DATABASE; Schema: -; Owner: app
+--
+
+CREATE DATABASE appdb WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE = 'C';
+
+
+ALTER DATABASE appdb OWNER TO app;
+
+\connect appdb
+
+SET lock_timeout = 0;
+
+--
+-- Name: DATABASE appdb; Type: ACL; Schema: -; Owner: app
+--
+
+REVOKE CONNECT,TEMPORARY ON DATABASE appdb FROM PUBLIC;
+
+
+--
+-- Name: public; Type: SCHEMA; Schema: -; Owner: app
+--
+
+CREATE SCHEMA public;
+
+--
+-- Name: appdb; Type: DATABASE PROPERTIES; Schema: -; Owner: app
+--
+
+ALTER DATABASE appdb SET search_path TO 'app';
+
+
+\connect appdb
+
+--
+-- PostgreSQL database dump complete
+--
+SQL
+  exit 0 ;;
+esac
+if [ -n "$FX_CUT" ] && [ ! -e "$FX_CUT" ]; then
+  : > "$FX_CUT"; printf -- '--\n-- PostgreSQL database dump\n--\nhalf of the data\n'; exit 1
+fi
+printf -- '--\n-- PostgreSQL database dump\n--\nthe data\n--\n-- PostgreSQL database dump complete\n--\n'
+""")
+
+
+def pg_run_dir(base, name):
+    d = base / name
+    d.mkdir(parents=True)
+    (d / "appdb.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database dump\ngood\n"))
+    (d / "globals.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database cluster dump\n"))
+    return d
+
+
+# ---------------------------------------------------------------- rotation and removal
+
+def test_host_dump_rotates_and_removes_only_its_own_runs(installed):
+    """container slots live next to the runs of the host slot, and people keep things there too"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    for container in ("", "app-pg"):
+        assert setup_dump(helper, scratch / "backup", container=container, engine="pg").returncode == 0
+    base = scratch / "backup/pg"
+    for day in range(1, 5):
+        pg_run_dir(base, f"2026010{day}-000000")
+        pg_run_dir(base / "app-pg", f"2026010{day}-000000")
+    foreign = [base / "before the upgrade", base / "20260101-000000 copy", base / "20260101",
+               base / "app-pg" / "keep me 20260101-000000"]
+    for d in foreign:
+        d.mkdir()
+        (d / "a file.sql.gz").write_bytes(b"kept")
+    (base / "20250101-000000").symlink_to(foreign[0], target_is_directory=True)
+
+    result = run(scratch / "lib65/dumps.d/pg.sh", env)
+
+    assert result.returncode == 0, result.stderr
+    runs = sorted(p.name for p in base.iterdir() if re.fullmatch(r"\d{8}-\d{6}", p.name) and not p.is_symlink())
+    assert runs[0] == "20260104-000000" and len(runs) == 2  # the new one and the best of the old
+    assert all((d / "a file.sql.gz").read_bytes() == b"kept" for d in foreign)
+    assert (base / "20250101-000000").is_symlink()
+    assert len([p for p in (base / "app-pg").iterdir()]) == 5  # nothing of the other slot
+
+    state = slots(helper, env)
+    assert state["pg"]["files"] == 5 and state["pg@app-pg"]["files"] == 8  # 3 new files and 2 old ones
+
+    removed = subprocess.run(["bash", str(helper), "dump-remove", "pg"], env=env, capture_output=True, text=True)
+    assert removed.returncode == 0, removed.stderr
+    assert "no file backup" in removed.stdout  # nothing else holds them, and it says so
+    assert not [p for p in base.iterdir() if re.fullmatch(r"\d{8}-\d{6}", p.name) and not p.is_symlink()]
+    assert all((d / "a file.sql.gz").read_bytes() == b"kept" for d in foreign)
+    assert len([p for p in (base / "app-pg").iterdir()]) == 5
+    assert "pg" not in slots(helper, env) and slots(helper, env)["pg@app-pg"]["files"] == 8
+
+
+def test_archives_with_nothing_inside_do_not_count_and_do_not_push_out_good_ones(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="app-pg", engine="pg").returncode == 0
+    base = scratch / "backup/pg/app-pg"
+    good = pg_run_dir(base, "20260101-000000")
+    for day in (2, 3, 4):  # what the old script left for a stopped container
+        d = base / f"2026010{day}-000000"
+        d.mkdir()
+        (d / "globals.sql.gz").write_bytes(gzip.compress(b""))
+    d = base / "20260105-000000"
+    d.mkdir()
+    (d / "globals.sql.gz").write_bytes(gzip.compress(b"-- roles\n"))
+    (d / "appdb.sql.gz").write_bytes(gzip.compress(b""))
+
+    before = slots(helper, env)["pg@app-pg"]
+    assert before["files"] == 2 and before["last_ts"] == int((good / "appdb.sql.gz").stat().st_mtime)
+
+    assert run(scratch / "lib65/dumps.d/pg@app-pg.sh", env).returncode == 0
+    left = sorted(p.name for p in base.iterdir())
+    assert left[0] == "20260101-000000" and len(left) == 2
+
+
+@pytest.mark.parametrize("state,why", [("exited", "stopped"), ("gone", "gone")])
+def test_stopped_or_removed_container_is_an_error_told_once(installed, state, why):
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="app-pg", engine="pg").returncode == 0
+    base = scratch / "backup/pg/app-pg"
+    for day in (1, 2):
+        pg_run_dir(base, f"2026010{day}-000000")
+    env = environ(scratch, FX_STATE=state)
+    script = scratch / "lib65/dumps.d/pg@app-pg.sh"
+
+    result = run(script, env)
+    assert result.returncode != 0 and "app-pg" in result.stderr
+    assert len(list(base.iterdir())) == 2
+    error = scratch / "lib65/dumps.d/pg@app-pg.error"
+    first = error.read_text()
+    assert first.strip().split("\t")[1] == why
+    assert slots(helper, env)["pg@app-pg"]["error_why"] == why
+    error.write_text(first.replace(first.split("\t")[0], "1000"))
+    assert run(script, env).returncode != 0
+    assert error.read_text().startswith("1000\t")  # the same event, not a new one every night
+
+    assert run(script, environ(scratch)).returncode == 0
+    assert not error.exists()
+
+
+def test_a_broken_container_session_is_not_glued_to_a_second_one(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="app-pg", engine="pg").returncode == 0
+    base = scratch / "backup/pg/app-pg"
+    pg_run_dir(base, "20260101-000000")
+    env = environ(scratch, FX_CUT=str(scratch / "cut"))
+    result = run(scratch / "lib65/dumps.d/pg@app-pg.sh", env)
+    assert result.returncode != 0 and "database appdb" in result.stderr
+    assert [p.name for p in base.iterdir()] == ["20260101-000000"]
+    # the next night
+    assert run(scratch / "lib65/dumps.d/pg@app-pg.sh", env).returncode == 0
+    new = max(base.iterdir())
+    assert gzip.decompress((new / "appdb.sql.gz").read_bytes()).count(b"-- PostgreSQL database dump\n") == 1
+
+
+def test_owner_grants_and_settings_of_the_database_are_kept_apart(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    assert run(scratch / "lib65/dumps.d/pg.sh", env).returncode == 0
+    new = next(p for p in (scratch / "backup/pg").iterdir())
+    props = gzip.decompress((new / "create+databases.sql.gz").read_bytes()).decode()
+    for line in ("CREATE DATABASE appdb WITH TEMPLATE", "ALTER DATABASE appdb OWNER TO app;",
+                 "REVOKE CONNECT,TEMPORARY ON DATABASE appdb FROM PUBLIC;", "ALTER DATABASE appdb SET search_path"):
+        assert line in props
+    # nothing that would connect to a live database or write into one
+    assert "\\connect" not in props and "SCHEMA public" not in props
+    assert b"CREATE DATABASE" not in gzip.decompress((new / "appdb.sql.gz").read_bytes())
+
+
+def test_leftovers_of_a_killed_run_are_removed_by_the_next_one(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    left = scratch / "backup/pg/.partial-20260101-000000"
+    left.mkdir()
+    (left / "appdb.sql.gz").write_bytes(b"cut off")
+    assert run(scratch / "lib65/dumps.d/pg.sh", environ(scratch)).returncode == 0
+    assert not left.exists()
+    assert not [p for p in (scratch / "backup/pg").iterdir() if p.name.startswith(".")]
+
+
+# ---------------------------------------------------------------- Kubernetes
+
+def k3s(scratch, tmp, body):
+    tool(scratch, "k3s", f"#!/bin/sh\n{body}\n")
+    ctl = scratch / "bin/systemctl"
+    ctl.write_text(ctl.read_text().replace('case "$1" in ', f'case "$1" in show) echo "ExecStart={{ argv[]=k3s server --data-dir {tmp} ; }}"; exit 0;; '))
+
+
+def tar_names(path):
+    with tarfile.open(path) as archive:
+        return {Path(m.name).name: archive.extractfile(m).read() for m in archive if m.isfile()}
+
+
+def test_k8s_failed_or_empty_snapshot_is_an_error(installed):
+    scratch, helper = installed
+    data = scratch / "k3s-data"
+    (data / "server/db/etcd").mkdir(parents=True)
+    (data / "server/token").write_text("K10synthetic::server:token\n")
+    k3s(scratch, data, "echo 'level=fatal msg=\"etcd datastore disabled\"' >&2; exit ${FX_RC:-1}")
+    assert setup_dump(helper, scratch / "backup", container="", engine="k8s").returncode == 0
+    base = scratch / "backup/k8s"
+    old = base / "cluster-20260101-000000.tar.gz"
+    with tarfile.open(old, "w:gz") as archive:
+        info = tarfile.TarInfo("cluster/snap")
+        info.size = 4
+        archive.addfile(info, io.BytesIO(b"etcd"))
+    with tarfile.open(base / "cluster-20260102-000000.tar.gz", "w:gz") as archive:
+        info = tarfile.TarInfo("cluster")
+        info.type = tarfile.DIRTYPE
+        archive.addfile(info)
+    for rc in ("1", "0"):  # a failure, and a command that says yes and leaves nothing
+        env = environ(scratch, FX_RC=rc)
+        result = run(scratch / "lib65/dumps.d/k8s.sh", env)
+        assert result.returncode != 0, result.stdout
+        assert ("etcd datastore disabled" if rc == "1" else "snapshot is empty") in result.stderr
+        assert old.exists()
+    state = slots(helper, env)["k8s"]
+    assert state["files"] == 1 and state["last_ts"] == int(old.stat().st_mtime) and state["error_ts"] > 0
+
+
+def test_k3s_on_sqlite_is_dumped_with_its_token(installed):
+    scratch, helper = installed
+    data = scratch / "k3s-data"
+    (data / "server/db").mkdir(parents=True)
+    (data / "server/token").write_text("K10synthetic::server:token\n")
+    db = sqlite3.connect(data / "server/db/state.db")
+    db.execute("pragma journal_mode=wal")
+    db.execute("create table kine(name text)")
+    db.execute("insert into kine values('/registry/pods/default/web')")
+    db.commit()  # stays open, in the WAL: a plain copy of the file would miss it
+    k3s(scratch, data, "exit 1")
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="k8s").returncode == 0
+    result = run(scratch / "lib65/dumps.d/k8s.sh", env)
+    assert result.returncode == 0, result.stderr
+    files = tar_names(next((scratch / "backup/k8s").glob("cluster-*.tar.gz")))
+    assert files["token"] == b"K10synthetic::server:token\n"
+    copy = scratch / "copy.db"
+    copy.write_bytes(files["state.db"])
+    assert sqlite3.connect(copy).execute("select name from kine").fetchall() == [("/registry/pods/default/web",)]
+    db.close()
+
+    (data / "server/db/state.db").write_bytes(b"not a database at all" * 500)
+    result = run(scratch / "lib65/dumps.d/k8s.sh", env)
+    assert result.returncode != 0 and "SQLite copy" in result.stderr
+    assert len(list((scratch / "backup/k8s").glob("cluster-*.tar.gz"))) == 1
+
+
+# ---------------------------------------------------------------- MySQL
+
+@pytest.mark.parametrize("denied,flags,warn", [
+    ("", {"--routines", "--events"}, ""),
+    ("--events", {"--routines"}, "events"),
+    ("--routines", {"--events"}, "routines"),
+    ("--routines --events", set(), "routines events"),
+])
+def test_mysql_dumps_routines_and_events_when_the_account_may(installed, denied, flags, warn):
+    scratch, helper = installed
+    tool(scratch, "docker", DOCKER)
+    for name in ("mysqldump", "mariadb-dump"):
+        tool(scratch, name, """#!/bin/bash
+for f in $FX_DENIED; do case " $* " in *" $f "*) echo "-- MySQL dump"; echo "Access denied" >&2; exit 2 ;; esac; done
+echo "-- MySQL dump"; echo "-- called with $*"
+""")
+    env = environ(scratch, FX_DENIED=denied)
+    assert setup_dump(helper, scratch / "backup", container="app-db", engine="mysql").returncode == 0
+    result = run(scratch / "lib65/dumps.d/mysql@app-db.sh", env)
+    assert result.returncode == 0, result.stderr
+    text = gzip.decompress(next((scratch / "backup/mysql/app-db").iterdir()).read_bytes()).decode()
+    assert text.count("-- MySQL dump") == 1
+    called = set(text.split("called with", 1)[1].split())
+    assert called & {"--routines", "--events"} == flags and "--no-data" not in called
+    assert slots(helper, env)["mysql@app-db"]["warn"] == warn
+
+
+# ---------------------------------------------------------------- Neo4j
+
+NEO4J_DOCKER = r"""#!/bin/bash
+S=$FX_DIR/up
+case "$1" in
+  info) exit 0 ;;
+  inspect) case "$*" in *Running*) [ -e "$S" ] && echo true || echo false ;; *Image*) echo neo4j ;; esac ;;
+  stop) rm -f "$S" ;;
+  start) touch "$S" ;;
+  rm) exit 0 ;;
+  run) [ -z "$FX_SLOW" ] || { touch "$FX_DIR/dumping"; sleep "$FX_SLOW"; }
+       [ -z "$FX_FAIL" ] || { echo "no space" >&2; exit 1; }
+       for a; do case "$a" in *:/kvdump) echo data > "${a%:/kvdump}/neo4j.dump" ;; esac; done ;;
+esac
+"""
+
+
+def neo4j(installed, up=True):
+    scratch, helper = installed
+    tool(scratch, "docker", NEO4J_DOCKER)
+    state = scratch / "neo"
+    state.mkdir()
+    if up:
+        (state / "up").touch()
+    assert setup_dump(helper, scratch / "backup", container="app-neo", engine="neo4j").returncode == 0
+    return scratch, helper, state, scratch / "lib65/dumps.d/neo4j@app-neo.sh"
+
+
+@pytest.mark.parametrize("up", [True, False])
+@pytest.mark.parametrize("fail", ["", "1"])
+def test_neo4j_is_left_as_it_was(installed, up, fail):
+    scratch, helper, state, script = neo4j(installed, up)
+    result = run(script, environ(scratch, FX_DIR=str(state), FX_FAIL=fail))
+    assert (result.returncode != 0) == bool(fail), result.stderr
+    assert (state / "up").exists() == up
+    assert not (scratch / "lib65/dumps.d/neo4j@app-neo.stopped").exists()
+
+
+@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL])
+def test_neo4j_comes_back_after_an_interrupted_dump(installed, how):
+    scratch, helper, state, script = neo4j(installed)
+    env = environ(scratch, FX_DIR=str(state), FX_SLOW="30")
+    process = subprocess.Popen(["bash", str(script)], env=env, start_new_session=True)
+    for _ in range(200):
+        if (state / "dumping").exists():
+            break
+        time.sleep(0.05)
+    assert not (state / "up").exists()
+    os.killpg(process.pid, how)  # systemd signals the whole cgroup
+    process.wait(timeout=30)
+    if how == signal.SIGKILL:  # nothing could run: the next refresh does it
+        # the helper looks into the system directories first: the stub has to come before a real docker
+        helper.write_text(helper.read_text().replace('export PATH="', f'export PATH="{scratch}/bin:', 1))
+        assert not (state / "up").exists()
+        refresh(helper, env)
+    assert (state / "up").exists()
+    assert not (scratch / "lib65/dumps.d/neo4j@app-neo.stopped").exists()
+
+
+# ---------------------------------------------------------------- scripts of older helpers
+
+def old_script(scratch, name, slot, out, keep=5):
+    """a script an older helper really generated, moved into the scratch tree"""
+    text = (FIXTURES / name).read_text(encoding="utf-8")
+    text = text.replace("/lib65/kervax", str(scratch / "lib65"))
+    text = re.sub(r"^OUT=/.*$", f"OUT={out}", text, count=1, flags=re.M)
+    text = re.sub(r"^KEEP=.*$", f"KEEP={keep}", text, count=1, flags=re.M)
+    path = scratch / "lib65/dumps.d" / f"{slot}.sh"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o700)
+    return path
+
+
+def refresh(helper, env):
+    out = subprocess.run(["bash", str(helper), "refresh"], env=env, capture_output=True, text=True, timeout=90)
+    assert out.returncode == 0, out.stderr
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in FIXTURES.glob("pg@*.sh")))
+def test_every_old_postgres_body_is_rebuilt(installed, name):
+    """the reported case: the marker says 0.61, the script is from the first versions"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    out = scratch / "backup/pg/kv-cont"
+    out.mkdir(parents=True)
+    script = old_script(scratch, name, "pg@kv-cont", out)
+    os.utime(script, (1_700_000_000, 1_700_000_000))
+    before = script.read_text()
+    refresh(helper, environ(scratch))
+
+    text = script.read_text()
+    assert "# kervax-dump-script: " in text and f"OUT={out}\nKEEP=5\nCONT=kv-cont\nKT=''\n" in text
+    assert int(script.stat().st_mtime) == 1_700_000_000  # "enabled since" of the panel
+    assert script.with_name(script.name + ".kervax-prev").read_text() == before
+    # a slot without .meta gets it back
+    assert (scratch / "lib65/dumps.d/pg@kv-cont.meta").read_text().startswith(f"dir={out}\nkeep=5\n")
+    pg_run_dir(out, "20260101-000000")
+    assert run(script, environ(scratch, FX_STATE="exited")).returncode != 0
+    assert [p.name for p in out.iterdir()] == ["20260101-000000"]
+    assert run(script, environ(scratch)).returncode == 0
+    refresh(helper, environ(scratch))
+    assert script.read_text() == text
+    assert slots(helper, environ(scratch))["pg@kv-cont"]["legacy"] == ""
+
+
+def test_paused_slot_stays_paused_and_edited_ones_are_reported(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    name = sorted(p.name for p in FIXTURES.glob("pg@*.sh"))[0]
+    paused = old_script(scratch, name, "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    paused.chmod(0o600)
+    kept = {}
+    for slot, change in (("pg@edited", lambda t: t + "curl -fsS https://monitor.example/ping\n"),
+                         ("pg@foreign", lambda t: t.replace("# generated by kervax", "# based on kervax")),
+                         ("pg@writable", lambda t: t)):
+        path = old_script(scratch, name, slot, scratch / "backup/pg/x")
+        path.write_text(change(path.read_text().replace("kv-cont", slot[3:])))
+        path.chmod(0o722 if slot == "pg@writable" else 0o700)
+        kept[slot] = path.read_text()
+    fresh = setup_dump(helper, scratch / "backup", container="fresh", engine="pg")
+    assert fresh.returncode == 0
+    new = scratch / "lib65/dumps.d/pg@fresh.sh"
+    new.write_text(new.read_text().replace("KEEP=2", "KEEP=20"))  # edited after 0.62
+    for _ in range(2):
+        refresh(helper, env)
+    assert "# kervax-dump-script: " in paused.read_text() and stat.S_IMODE(paused.stat().st_mode) == 0o600
+    state = slots(helper, env)
+    assert {s: state[s]["legacy"] for s in state} == {
+        "pg@kv-cont": "", "pg@edited": "edited", "pg@foreign": "foreign", "pg@writable": "unsafe", "pg@fresh": "edited"}
+    for slot in ("pg@foreign", "pg@writable"):
+        assert (scratch / f"lib65/dumps.d/{slot}.sh").read_text() == kept[slot]
+    assert "monitor.example/ping" in (scratch / "lib65/dumps.d/pg@edited.sh").read_text()
+    assert "KEEP=20" in new.read_text()
+    out = subprocess.run(["bash", str(helper), "dump-legacy"], env=env, capture_output=True, text=True).stdout
+    assert sorted(out.split("\n")[:-1]) == ["pg@edited edited", "pg@foreign foreign", "pg@fresh edited", "pg@writable unsafe"]
+    # set again in the panel, it is ours
+    assert setup_dump(helper, scratch / "backup", container="edited", engine="pg").returncode == 0
+    assert slots(helper, env)["pg@edited"]["legacy"] == ""
+
+
+def test_every_line_the_old_generators_wrote_is_known():
+    """The hashes in the helper are those of the lines in the fixture, all of them and no others"""
+    def line_hash(line):
+        value = 7
+        for byte in line.encode():
+            value = (value * 131 + byte) % 4294967291
+        return str(value)
+
+    lines = (FIXTURES / "known_lines.txt").read_text(encoding="utf-8").split("\n")[:-1]
+    hashes = SRC.split('DUMP_OLD_LINES="', 1)[1].split('"', 1)[0].split()
+    assert hashes == [line_hash(x) for x in lines]
+
+
+# ---------------------------------------------------------------- the restore check
+
+def test_restore_check_reads_the_dumps_of_every_slot(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    for engine, container in (("pg", ""), ("pg", "app-pg"), ("redis", "cache"), ("mysql", "empty"), ("k8s", "")):
+        assert setup_dump(helper, scratch / "backup", container=container, engine=engine).returncode == 0
+    run_a = pg_run_dir(scratch / "backup/pg", "20260101-000000")
+    pg_run_dir(scratch / "backup/pg/app-pg", "20260101-000000")
+    (scratch / "backup/redis/cache/redis-20260101-000000.rdb.gz").write_bytes(gzip.compress(b"garbage, not a dump"))
+    with tarfile.open(scratch / "backup/k8s/cluster-20260101-000000.tar.gz", "w:gz") as archive:
+        info = tarfile.TarInfo("cluster/state.db")
+        info.size = 4
+        archive.addfile(info, io.BytesIO(b"data"))
+    old = time.time() - 7200
+    for path in [*(scratch / "backup").rglob("*"), *(scratch / "lib65/dumps.d").iterdir()]:
+        os.utime(path, (old, old))
+    never = scratch / "lib65/dumps.d/mysql@later.sh"
+    assert setup_dump(helper, scratch / "backup", container="later", engine="mysql").returncode == 0
+    assert never.exists()
+    # restic is a stub that reads the files of the node; one file of a run is not in the snapshot
+    body = helper.read_text().split('case "${1:-}" in\n')[0]
+    stub = r"""
+verify_ctx() { return 0; }
+verify_locks_clear() { echo 0; }
+verify_locks() { :; }
+VSCRIPT=""
+verify_restic() {
+  case "$1" in
+    snapshots) printf '[{"time":"%s","id":"%064d"}]' "$(date -d '-1 hour' +%FT%T%:z)" 7 ;;
+    ls) shift 3; ls -d "$1"/* | grep -v 'app-pg/.*appdb' ;;
+    dump) [ -f "${@: -1}" ] && cat "${@: -1}" ;;
+  esac
+}
+"""
+    probe = scratch / "verify.sh"
+    probe.write_text(body.replace("/lib65/kervax", str(scratch / "lib65")) + stub + "cmd_verify\n")
+    out = subprocess.run(["bash", str(probe)], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    got = {d["engine"]: d for d in json.loads(out.stdout)["dumps"]}
+    assert got["pg"]["ok"] is True and got["pg"]["file"] == str(run_a), got
+    assert got["pg@app-pg"]["ok"] is False and "appdb.sql.gz is not in the snapshot" in got["pg@app-pg"]["why"]
+    assert got["redis@cache"]["ok"] is False
+    assert got["k8s"]["ok"] is True
+    assert got["mysql@empty"]["ok"] is False  # enabled long ago, no dump
+    assert got["mysql@later"]["ok"] is None  # enabled after the backup: not an alert

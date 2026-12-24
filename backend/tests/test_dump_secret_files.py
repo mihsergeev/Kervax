@@ -77,9 +77,8 @@ def test_probe_and_generated_scripts_use_the_shared_snippets():
     assert 'KEX sh -c "$(my_dump_sh --no-data)"' in probe
     assert 'docker exec "$container" sh -c "$(my_dump_sh --no-data)"' in probe
     assert 'KEX sh -c "$PG_PW_SH"' in probe
-    assert "my_sh=\"'$(my_dump_sh '--single-transaction --quick')'\"" in setup
-    body = SRC[SRC.index("dumps_pg_body() {"):SRC.index("# Upgrade only the exact body")]
-    assert "# kervax-pg-dump: 3" in body and "PGPW='$PG_PW_SH'" in body
+    script = SRC[SRC.index("dump_script() {"):SRC.index("dump_script_write() {")]
+    assert "printf 'PGPW=%q\\n' \"$PG_PW_SH\"" in script and "\"$(my_dump_sh '\"$@\"')\"" in script
 
 
 STUB_BIN = r'''
@@ -93,6 +92,7 @@ def test_mysql_dump_in_container_with_password_file_only(tmp_path):
     got = _run(tmp_path, STUB_BIN + r'''
 cat > "$T/bin/docker" <<'EOF'
 #!/bin/sh
+[ "$1" = inspect ] && { case "$*" in *State.Status*) echo running ;; esac; exit 0; }
 [ "$1" = exec ] || exit 1
 shift; [ "$1" = -u ] && shift 2; shift
 case "$*" in *s3cret*) echo "password in argv" >&2; exit 9 ;; esac
@@ -119,6 +119,7 @@ def test_pg_dump_in_container_with_password_file_only(tmp_path):
     got = _run(tmp_path, STUB_BIN + r'''
 cat > "$T/bin/docker" <<'EOF'
 #!/bin/sh
+[ "$1" = inspect ] && { case "$*" in *State.Status*) echo running ;; esac; exit 0; }
 [ "$1" = exec ] || exit 1
 shift; [ "$1" = -u ] && exit 1
 shift
@@ -129,14 +130,14 @@ for t in pg_dumpall psql pg_dump; do
 done
 echo 'echo "-- globals"' >> "$T/bin/pg_dumpall"
 echo 'printf "appdb\0"' >> "$T/bin/psql"
-echo 'for a; do last=$a; done; echo "-- database $last"' >> "$T/bin/pg_dump"
+echo 'for a; do last=$a; done; echo "-- database $last"; echo "-- PostgreSQL database dump complete"' >> "$T/bin/pg_dump"
 chmod +x "$T/bin/"*
 cmd_dump_setup pg db-a; echo "RC=$?"
 bash "$DUMPS_D/pg@db-a.sh"; echo "DUMP_RC=$?"
 for f in "$T"/backup/pg/db-a/*/appdb.sql.gz "$T"/backup/pg/db-a/*/globals.sql.gz; do gzip -dc "$f"; done
 ''')
     assert "OK pg dumps enabled" in got and "RC=0" in got, got
-    assert "DUMP_RC=0" in got and "-- database appdb" in got and "-- globals" in got, got
+    assert "DUMP_RC=0" in got and "-- database dbname='appdb'" in got and "-- globals" in got, got
 
 
 # ---------------------------------------------------------------- Grafana
@@ -357,7 +358,7 @@ cmd_dump_setup grafana ""; echo "RC_HOST=$?"
     assert "FROZEN_PATH=0" in lines and "READONLY=0" not in lines and "MODE_RO=0" not in lines, got
     assert got.index("TITLE=two") < got.index("TITLE=kube"), got
     assert "GONE_RC=1" in lines and "GONE_WHY=nodb" in lines, got
-    assert "kervax-dump: grafana@graf-b NOT taken - the Grafana database of this target was not found" in got, got
+    assert "kervax-dump: grafana@graf-b dump failed: the Grafana database of this target was not found" in got, got
     assert "no grafana.db in the volumes of the container graf-b" in got, got
     assert "BACK_RC=0" in lines and "ERR_LEFT=no" in lines, got
     # без цели и с двумя базами на ноде - отказ с объяснением, а не первая попавшаяся

@@ -138,7 +138,7 @@ def test_frontend_knows_every_phrase():
 # ---------------------------------------------------------------- helper на ноде
 
 def test_helper_version_and_wiring():
-    assert "KERVAX_SETUP_VERSION=0.61" in SRC and "\r" not in SRC
+    assert "KERVAX_SETUP_VERSION=0.62" in SRC and "\r" not in SRC
     probe = SRC[SRC.index("dump_probe() {"):SRC.index("# Compression of the dumps (0.30)")]
     # проверки дампа больше не выбрасывают свою ошибку
     for gone in ("else mysqldump --no-data --all-databases >/dev/null 2>&1; fi",
@@ -151,7 +151,7 @@ def test_helper_version_and_wiring():
     # проверка идет до того, как что-то записано на ноде
     assert setup.index('dump_probe "$engine" "$container"') < setup.index("install -d -m 0700")
     assert setup.index('dump_probe "$engine" "$container"') < setup.index("write_run_dumps")
-    assert 'printf \'else MYBIN=%q; MYDEF=%q\\n\' "${MY_BIN:-mysqldump}" "$MY_DEF"' in setup
+    assert '"${MY_BIN:-}" "${MY_DEF:-}"' in setup
 
 
 def _helper_body() -> str:
@@ -204,13 +204,13 @@ def test_helper_host_mysql_logs_in_through_debian_cnf(tmp_path):
     """найденный случай: root без пароля не пускают, а debian.cnf пускает - дамп включается и снимается"""
     got = _run(tmp_path, r'''
 mysqldump() {
-  if [ "${1:-}" = "--defaults-file=$T/debian.cnf" ]; then echo "-- MySQL dump of db-a"; return 0; fi
+  if [ "${1:-}" = "--defaults-file=$T/debian.cnf" ]; then echo "-- MySQL dump of db-a"; echo "-- Dump completed on 2026-01-01  0:00:00"; return 0; fi
   echo "mysqldump: Got error: 1045: Access denied for user 'root'@'localhost' (using password: NO) when trying to connect" >&2
   return 2
 }
 export -f mysqldump
 cmd_dump_setup mysql ""; echo "RC=$?"
-grep -c "^else MYBIN=mysqldump; MYDEF=$T/debian.cnf\$" "$DUMPS_D/mysql.sh"
+grep -A1 '^MYBIN=mysqldump$' "$DUMPS_D/mysql.sh" | grep -c "^MYDEF=$T/debian.cnf\$"
 bash -n "$DUMPS_D/mysql.sh" && echo SYNTAX=ok
 bash "$DUMPS_D/mysql.sh"; echo "DUMP_RC=$?"
 for f in "$T"/backup/mysql/mysqldump-all-*.sql.gz; do gzip -dc "$f"; done

@@ -201,7 +201,7 @@ def _fake_paths(code, tmp):
 def _backup_fns(tmp):
     src = _src("backup-setup.sh")
     mark = re.search(r"^DUMP_MEM_MARK=.*$", src, re.M).group(0)
-    eng = re.search(r"^DUMP_MEM_ENGINES=.*$", src, re.M).group(0)
+    eng = "\n".join(re.findall(r"^DUMP_(?:MEM_ENGINES|GEN_ANY)=.*$", src, re.M))
     return (f"DUMPS_D={tmp / 'dumps.d'}\n{mark}\n{eng}\n"
             + _defs(src, "cg_of", "dx_why", "dump_mem_guard", "dumps_mem_maybe") + "\n")
 
