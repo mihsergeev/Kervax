@@ -150,6 +150,30 @@ case "$(uname -m)" in
   Возьмите сервер amd64. Сборка из исходников (--build) на других процессорах не проверялась" ;;
 esac
 
+# У панели без caddy (за своим прокси или прямо на порту) в COMPOSE_FILE нет compose.caddy.yml. Этот скрипт
+# добавил бы его: caddy занимает 80/443, а порт панели закрывается.
+OLD_LIST=$(env_get COMPOSE_FILE)
+case "$OLD_LIST" in
+    *[!A-Za-z0-9._/:@+=,-]*) die "в COMPOSE_FILE в $DIR/.env есть символы, которые скрипт не может передать дальше: $OLD_LIST
+  Оставьте простые имена файлов через двоеточие. Ничего не изменено" ;;
+    *compose.caddy.yml*) ;;
+    *) case "$OLD_LIST$(env_get KERVAX_BIND)" in
+        ''|127.*|localhost:*|'[::1]:'*) ;;
+        *) die "панель в $DIR опубликована без caddy: в ее .env COMPOSE_FILE=$OLD_LIST, KERVAX_BIND=$(env_get KERVAX_BIND).
+  Этот скрипт поднял бы caddy на портах 80/443 и закрыл порт, на котором панель открывается сейчас. Ничего не изменено.
+  Обновить ее как есть: команды из раздела об обновлении в docs/install.ru.md
+  Перевести за caddy: добавьте compose.caddy.yml в COMPOSE_FILE (compose.yml:compose.ghcr.yml:compose.caddy.yml) и запустите снова" ;;
+    esac ;;
+esac
+
+# "имя образ каталог" запущенного caddy-docker-proxy. Образ - тот, из которого создан контейнер:
+# docker ps показывает вместо имени голый id, когда пересборка перенесла имя на другой образ,
+# и caddy считался незапущенным.
+caddy_running() {
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+}
+
 # ── 1. Порты ─────────────────────────────────────────────────────────────────
 # Порты 80/443 нужны Caddy для выпуска сертификата. Занятый порт — самая частая
 # причина «сертификат не выпустился». Проверяем ДО установки Docker: иначе на машине,
@@ -158,9 +182,11 @@ for port in 80 443; do
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"; then
         # свой же caddy на этом порту помехой не является, но docker может быть
         # ещё не установлен — тогда порт занят точно не нами
-        { command -v docker >/dev/null 2>&1 &&
-          docker ps --format '{{.Ports}}' 2>/dev/null | grep -q ":$port->"; } ||
+        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1)
+        [ -n "$holder" ] ||
             die "порт $port занят другим процессом — освободите его и повторите"
+        [ -n "$(caddy_running)" ] ||
+            die "порт $port опубликован контейнером ${holder%% *}, а он нужен caddy. Освободите его и повторите"
     fi
 done
 
@@ -256,11 +282,10 @@ if [ -f "$DIR/.env" ]; then
   $IPS_HELP. Ничего не изменено.
   Исправьте эту строку или запустите снова с --allow-ips \"верный список\" (--allow-ips \"\" открывает панель всем)"
     fi
-    grep -q '^COMPOSE_FILE=.*compose\.localca\.yml' "$DIR/.env" && LOCAL_CA=1
+    case "$OLD_LIST" in *compose.localca.yml*) LOCAL_CA=1 ;; esac
     if [ "$BUILD" = 0 ] && [ "$NO_BUILD" = 0 ]; then
-        prev_files=$(grep '^COMPOSE_FILE=' "$DIR/.env" | tail -n 1)
-        if [ -n "$prev_files" ]; then
-            case "$prev_files" in *compose.ghcr.yml*) ;; *) BUILD=1 ;; esac
+        if [ -n "$OLD_LIST" ]; then
+            case "$OLD_LIST" in *compose.ghcr.yml*) ;; *) BUILD=1 ;; esac
         elif grep -q '^KERVAX_AGENT_PUBKEY=..*' "$DIR/.env"; then
             BUILD=1    # установка старше COMPOSE_FILE: ее ключ работает только в образе, собранном здесь
         fi
@@ -502,14 +527,6 @@ caddy_network() {   # сеть, в которой ищет caddy $1, если э
     echo "  Он ищет сайты в сети $CADDY_NET: панель войдет в нее."
 }
 
-# "имя образ каталог" запущенного caddy-docker-proxy. Образ - тот, из которого создан контейнер:
-# docker ps показывает вместо имени голый id, когда пересборка перенесла имя на другой образ,
-# и caddy считался незапущенным.
-caddy_running() {
-    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
-        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
-}
-
 # Повторный запуск обновляет и caddy, если он наш: compose-файл в $CADDY_DIR написал этот
 # скрипт, и запущенный caddy поднят из него. Иначе caddy первой установки так и оставался
 # прежним. Чужой caddy не трогаем, только называем.
@@ -626,22 +643,22 @@ if [ -d "$DIR/.git" ]; then
     git -C "$DIR" fetch -q origin "refs/tags/$TAG:refs/tags/$TAG" >/dev/null || die "не удалось получить $TAG в $DIR"
     # Назад сам не идет: базу уже мигрировал более новый код, и старый бэкенд падает на старте
     # на незнакомой ревизии (alembic) и перезапускается по кругу.
-    CUR=$(grep '^KERVAX_VERSION=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+    CUR=$(env_get KERVAX_VERSION)
     printf '%s\n' "$CUR" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || CUR=""
     BACK=""
     if [ -n "$CUR" ]; then
         # установленный выпуск известен: важен только его номер (обновление с бэкпорт-выпуска -
         # не потомок более нового тега, и это нормально)
-        ver_lt "${TAG#v}" "$CUR" && BACK="$TAG старше установленной $CUR.
+        ver_lt "${TAG#v}" "$CUR" && BACK="$TAG - более ранняя, чем установленная $CUR.
   В базе может быть уже более новая схема, и старая панель на ней не запустится.
   --allow-downgrade - только вместе с бэкапом базы $TAG для восстановления"
-    elif grep '^COMPOSE_FILE=' "$DIR/.env" 2>/dev/null | grep -q 'compose\.ghcr\.yml'; then
+    elif printf '%s\n' "$OLD_LIST" | grep -q 'compose\.ghcr\.yml'; then
         # Поставлена из main до закрепления на выпусках, на образах latest: база идет за образами
         # (старший выпуск), а не за файлами в $DIR. Последний выпуск с образами - он и есть;
         # явно указанный старый может оказаться ниже.
         TOP=$(stable_tags | head -n 1)
         if [ -n "$VERSION" ] && [ -n "$TOP" ] && ver_lt "${TAG#v}" "${TOP#v}"; then
-            BACK="$TAG старше $TOP - последних образов, на которых могла работать панель.
+            BACK="$TAG - более ранняя, чем $TOP, последние образы, на которых могла работать панель.
   --allow-downgrade - только вместе с бэкапом базы $TAG для восстановления"
         else
             echo "  Панель работала на образах latest: с этого запуска она закреплена на $TAG."
@@ -678,11 +695,6 @@ cd "$DIR"
 # Набор оверлеев решаем ЗДЕСЬ, потому что его нужно записать в .env (см. ниже). Стоящая панель
 # сохраняет свой набор и порядок - режим масштабирования, ваши файлы, - а переключаются только
 # оверлеи, за которые отвечает этот скрипт: готовые образы или сборка, caddy, внутренний CA.
-OLD_LIST=$(env_get COMPOSE_FILE || true)
-case "$OLD_LIST" in
-    *[!A-Za-z0-9._/:@+=,-]*) die "в COMPOSE_FILE в $DIR/.env есть символы, которые скрипт не может передать дальше: $OLD_LIST
-  Нужны простые имена файлов через двоеточие. Контейнеры не тронуты" ;;
-esac
 COMPOSE_LIST=compose.yml
 [ "$BUILD" = "1" ] || COMPOSE_LIST="$COMPOSE_LIST:compose.ghcr.yml"
 [ "$LOCAL_CA" = "1" ] && localca=compose.localca.yml || localca=""

@@ -128,7 +128,7 @@ def test_quickstart_local_ca(name):
     assert "--local-ca) LOCAL_CA=1; shift ;;" in s
     assert '[ "$LOCAL_CA" = "1" ] && localca=compose.localca.yml || localca=""' in s
     # повторный запуск (обновление) не переключает панель обратно на Let's Encrypt
-    assert "grep -q '^COMPOSE_FILE=.*compose\\.localca\\.yml' \"$DIR/.env\" && LOCAL_CA=1" in s
+    assert 'case "$OLD_LIST" in *compose.localca.yml*) LOCAL_CA=1 ;; esac' in s
     # адрес - IP в локалке (src из маршрута), а не публичный через ipify
     local = s[s.index('if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then'):s.index('elif [ -z "$DOMAIN" ]; then')]
     assert "ipify" not in local and "sslip" not in local and " src " in local

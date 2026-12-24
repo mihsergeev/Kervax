@@ -1689,6 +1689,55 @@ def test_backend_is_told_the_gateway_that_is_out_of_the_list():
     assert "KERVAX_SHARED_GATEWAY" not in next(x for x in s.splitlines() if "@denied.not.remote_ip:" in x)
 
 
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_put_caddy_before_a_panel_without_it(name, tmp_path):
+    # Было: панель за своим прокси получала compose.caddy.yml: caddy занимал 80/443, а ее порт пропадал
+    r, d, _ = _quickstart(name, tmp_path, [])
+    for files, bind in (("compose.yml:compose.ghcr.yml", "0.0.0.0:8080"), ('"compose.yml:compose.ghcr.yml"  # own nginx', "127.0.0.1:8080"),
+                        ("", "0.0.0.0:8080"), ("", "8080")):
+        _set_env(d, "COMPOSE_FILE", files)
+        _set_env(d, "KERVAX_BIND", bind)
+        before = (d / ".env").read_bytes()
+        r, d, log = _quickstart(name, tmp_path, [], env_extra={"PORT_CT": "my-nginx", "NO_CADDY": "1"})
+        _stopped_before_changes(r, d, log, before)
+        assert "compose.caddy.yml" in r.stderr and bind in r.stderr and "docs/install" in r.stderr
+    # установка старше COMPOSE_FILE: строки нет, порт прежний - обновляется
+    (d / ".env").write_text("".join(x + "\n" for x in (d / ".env").read_text().splitlines() if not x.startswith("COMPOSE_FILE=")))
+    _set_env(d, "KERVAX_BIND", "127.0.0.1:8080")
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("note", [" # note", "  # note", "\t#note", "   "])
+def test_quickstart_reads_compose_file_with_a_note(name, note, tmp_path):
+    # Было: два пробела перед # - остановка, когда файлы уже на новом теге
+    want = "compose.yml:compose.ghcr.yml:compose.caddy.yml:mine.yml"
+    r, d, _ = _quickstart(name, tmp_path, [])
+    for value in (f'"{want}"{note}', f"{want}{note}"):
+        _set_env(d, "COMPOSE_FILE", value)
+        r, d, log = _quickstart(name, tmp_path, [])
+        assert r.returncode == 0 and _env_lines(d, "COMPOSE_FILE") == ["COMPOSE_FILE=" + want], r.stdout + r.stderr
+    # а негодное значение останавливает до смены файлов
+    _set_env(d, "COMPOSE_FILE", "compose.yml:compose.caddy.yml:$(id)")
+    before = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, [])
+    _stopped_before_changes(r, d, log, before)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_names_the_container_that_holds_the_port(name, tmp_path):
+    # Было: чужой контейнер на 80 проверку проходил, а от нашего caddy оставались незапущенные контейнеры
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"PORT_CT": "my-nginx", "NO_CADDY": "1"})
+    assert r.returncode == 1 and "my-nginx" in r.stderr and not d.exists()
+    assert "network create" not in log and "docker compose" not in log
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"PORT_CT": "caddy-ct"})
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def _code(name: str) -> list[str]:
     """Код quickstart без комментариев и текстов сообщений."""
     s = (ROOT / "ops" / name).read_text(encoding="utf-8")

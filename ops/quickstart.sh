@@ -150,6 +150,30 @@ case "$(uname -m)" in
   Take an amd64 server. A build from source (--build) is not tested on other processors" ;;
 esac
 
+# A panel published without caddy (behind a proxy of your own, or straight on a port) has no compose.caddy.yml
+# in COMPOSE_FILE. This script would add it: caddy takes 80/443 and the port of the panel closes.
+OLD_LIST=$(env_get COMPOSE_FILE)
+case "$OLD_LIST" in
+    *[!A-Za-z0-9._/:@+=,-]*) die "COMPOSE_FILE in $DIR/.env has characters this script cannot pass on: $OLD_LIST
+  Use plain file names separated by colons. Nothing was changed" ;;
+    *compose.caddy.yml*) ;;
+    *) case "$OLD_LIST$(env_get KERVAX_BIND)" in
+        ''|127.*|localhost:*|'[::1]:'*) ;;
+        *) die "the panel in $DIR is published without caddy: COMPOSE_FILE=$OLD_LIST, KERVAX_BIND=$(env_get KERVAX_BIND) in its .env.
+  This script would start caddy on ports 80/443 and close the port the panel opens on now. Nothing was changed.
+  To upgrade it as it is: the commands under Upgrading in docs/install.md
+  To put it behind caddy: add compose.caddy.yml to COMPOSE_FILE (compose.yml:compose.ghcr.yml:compose.caddy.yml) and run this again" ;;
+    esac ;;
+esac
+
+# "name image directory" of the running caddy-docker-proxy. The image is the one the container was
+# created from: docker ps shows a bare id instead of it once a rebuild has moved the name to
+# another image, and caddy was taken for one that is not running.
+caddy_running() {
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+}
+
 # ── 1. Ports ─────────────────────────────────────────────────────────────────
 # Caddy needs ports 80/443 to obtain a certificate. A busy port is the most common
 # reason for "the certificate was not issued". Checked BEFORE installing Docker:
@@ -158,9 +182,11 @@ for port in 80 443; do
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"; then
         # our own caddy on that port is fine, but docker may not be installed yet —
         # in which case the port is definitely held by something else
-        { command -v docker >/dev/null 2>&1 &&
-          docker ps --format '{{.Ports}}' 2>/dev/null | grep -q ":$port->"; } ||
+        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1)
+        [ -n "$holder" ] ||
             die "port $port is taken by another process — free it and try again"
+        [ -n "$(caddy_running)" ] ||
+            die "port $port is published by the container ${holder%% *}, and caddy needs it. Free it and try again"
     fi
 done
 
@@ -256,11 +282,10 @@ if [ -f "$DIR/.env" ]; then
   $IPS_HELP. Nothing was changed.
   Fix that line, or run this again with --allow-ips \"the right list\" (--allow-ips \"\" opens the panel to everyone)"
     fi
-    grep -q '^COMPOSE_FILE=.*compose\.localca\.yml' "$DIR/.env" && LOCAL_CA=1
+    case "$OLD_LIST" in *compose.localca.yml*) LOCAL_CA=1 ;; esac
     if [ "$BUILD" = 0 ] && [ "$NO_BUILD" = 0 ]; then
-        prev_files=$(grep '^COMPOSE_FILE=' "$DIR/.env" | tail -n 1)
-        if [ -n "$prev_files" ]; then
-            case "$prev_files" in *compose.ghcr.yml*) ;; *) BUILD=1 ;; esac
+        if [ -n "$OLD_LIST" ]; then
+            case "$OLD_LIST" in *compose.ghcr.yml*) ;; *) BUILD=1 ;; esac
         elif grep -q '^KERVAX_AGENT_PUBKEY=..*' "$DIR/.env"; then
             BUILD=1    # an install older than COMPOSE_FILE: its key works only in an image built here
         fi
@@ -501,14 +526,6 @@ caddy_network() {   # the network that caddy $1 looks in, if it is not "caddy"
     echo "  It looks in the network '$CADDY_NET': the panel joins that one."
 }
 
-# "name image directory" of the running caddy-docker-proxy. The image is the one the container was
-# created from: docker ps shows a bare id instead of it once a rebuild has moved the name to
-# another image, and caddy was taken for one that is not running.
-caddy_running() {
-    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
-        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
-}
-
 # A repeated run updates caddy too, when it is ours: the compose file in $CADDY_DIR that this
 # script wrote, and the running caddy started from it. Otherwise the caddy of the first install
 # stayed as it was for good. Someone else's caddy is not touched, only named.
@@ -625,7 +642,7 @@ if [ -d "$DIR/.git" ]; then
     git -C "$DIR" fetch -q origin "refs/tags/$TAG:refs/tags/$TAG" >/dev/null || die "could not fetch $TAG into $DIR"
     # Never backwards on its own: the database was migrated by the newer code, and the older
     # backend fails at start on a revision it does not know (alembic) and restarts in a loop.
-    CUR=$(grep '^KERVAX_VERSION=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+    CUR=$(env_get KERVAX_VERSION)
     printf '%s\n' "$CUR" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || CUR=""
     BACK=""
     if [ -n "$CUR" ]; then
@@ -634,7 +651,7 @@ if [ -d "$DIR/.git" ]; then
         ver_lt "${TAG#v}" "$CUR" && BACK="$TAG is older than the installed $CUR.
   The database may already have a newer schema, and the older panel would not start on it.
   Pass --allow-downgrade only together with a backup of the $TAG database to restore"
-    elif grep '^COMPOSE_FILE=' "$DIR/.env" 2>/dev/null | grep -q 'compose\.ghcr\.yml'; then
+    elif printf '%s\n' "$OLD_LIST" | grep -q 'compose\.ghcr\.yml'; then
         # Installed from main before the panel was pinned to releases, on the latest images: the
         # database follows the images (the highest release), not the files in $DIR. The latest
         # release with images is that one; an explicitly older one could be below it.
@@ -678,11 +695,6 @@ cd "$DIR"
 # The set of overlays is decided HERE because it has to be written into .env (below). An installed
 # panel keeps its own set and order - scale mode, files of yours - and only the overlays this
 # script answers for are switched: released images or a build, caddy, the internal CA.
-OLD_LIST=$(env_get COMPOSE_FILE || true)
-case "$OLD_LIST" in
-    *[!A-Za-z0-9._/:@+=,-]*) die "COMPOSE_FILE in $DIR/.env has characters this script cannot pass on: $OLD_LIST
-  Use plain file names separated by colons. The containers were not touched" ;;
-esac
 COMPOSE_LIST=compose.yml
 [ "$BUILD" = "1" ] || COMPOSE_LIST="$COMPOSE_LIST:compose.ghcr.yml"
 [ "$LOCAL_CA" = "1" ] && localca=compose.localca.yml || localca=""
