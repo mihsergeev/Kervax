@@ -988,7 +988,7 @@ cmd_verify
     assert out.returncode == 0, out.stderr
     got = {d["engine"]: (d["ok"], d.get("code")) for d in json.loads(out.stdout)["dumps"]}
     assert got == ({"pg": (True, ""), "pg@app-pg": (None, "newer")} if covered
-                   else {"pg": (None, "not_in_backup"), "pg@app-pg": (None, "not_in_backup")}), out.stdout
+                   else {"pg": (False, "not_in_backup"), "pg@app-pg": (False, "not_in_backup")}), out.stdout
 
 
 def test_enabling_a_dump_again_does_not_lower_keep_silently(installed):
