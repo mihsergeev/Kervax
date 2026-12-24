@@ -4812,9 +4812,25 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
   done <<<"$list"
 }
 
+# whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify)
+verify_covers() {
+  local d x
+  for x in "$1" "$(realpath -m -- "$1")"; do
+    if [ "$mode" = include ]; then
+      for d in $incs; do
+        d=${d//\"/}; d=${d%/}
+        case "$x/" in "$d"/*) return 0 ;; esac
+        d=$(realpath -m -- "${d:-/}"); case "$x/" in "${d%/}"/*) return 0 ;; esac
+      done
+    else
+      for d in $excs; do d=${d#--exclude=}; case "$d" in /*) case "$x/" in "${d%/}"/*) return 1 ;; esac ;; esac; done
+    fi
+  done
+  [ "$mode" != include ]
+}
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc
-  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest why cleared=0 w
+  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w
   now=$(date +%s); t0=$now
   if ! verify_ctx; then
     printf '{"v":1,"ts":%s,"skip":"no restic backup with an env file"}\n' "$now"; return 0
@@ -4880,19 +4896,25 @@ cmd_verify() {
       e=$(basename "$f" .sh)
       # not taken at all: that is reported from the state of the dump, not from here
       [ ! -e "$DUMPS_D/$e.skip" ] && [ ! -e "$DUMPS_D/$e.error" ] || continue
-      dir=$(slot_val "$e" dir); newest=""; why=""; got=true
+      dir=$(slot_val "$e" dir); newest=""; newer=""; why=""; code=""; got=true
       while IFS= read -r d; do
         ! kv_hollow "$dir/$d" || continue
         [ -n "$(find "$dir/$d" -maxdepth 0 ! -newermt "@$sts" 2>/dev/null)" ] && { newest="$dir/$d"; break; }
+        newer="$dir/$d"
       done < <(kv_list "$dir" "${e%%@*}")
-      if [ -n "$newest" ]; then
+      # code: why it is not known (ok null), for the panel: one thing to set right, not a broken dump
+      if ! verify_covers "$dir"; then
+        got=null; code=not_in_backup; why="the dump directory $dir is not in the backup"
+      elif [ -n "$newest" ]; then
         why=$(verify_dump "${e%%@*}" "$newest" "$snapid" "$tmpf") || got=false
       elif [ "$(stat -c %Y "$f" 2>/dev/null || echo 0)" -ge "$sts" ]; then
-        got=null; why="no dump yet, it was set up after this backup"
+        got=null; code=not_yet; why="no dump yet, it was set up after this backup"
+      elif [ -n "$newer" ]; then
+        got=null; code=newer; why="every dump on the node is newer than this backup"
       else
         got=false; why="no dump older than the snapshot"
       fi
-      dumps="${dumps:+$dumps,}{\"engine\":\"$(verify_json_str "$e")\",\"file\":\"$(verify_json_str "${newest:-$dir}")\",\"ok\":$got,\"why\":\"$(verify_json_str "$why")\"}"
+      dumps="${dumps:+$dumps,}{\"engine\":\"$(verify_json_str "$e")\",\"file\":\"$(verify_json_str "${newest:-$dir}")\",\"ok\":$got,\"code\":\"$code\",\"why\":\"$(verify_json_str "$why")\"}"
     done
   fi
   rm -f "$errf" "$tmpf"

@@ -828,3 +828,44 @@ def test_a_nearly_full_disk_does_not_stop_a_dump_that_fits(installed, free, take
     assert state["skipped"] is (taken == "no"), result.stderr
     assert len(list((scratch / "backup/pg").iterdir())) == (1 if taken == "no" else 2)
     assert state["warn"] == ("space" if taken == "warn" else "")
+
+
+@pytest.mark.parametrize("runner,covered", [
+    ('INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "/srv/www""\n', False),
+    ('INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "@BASE@""\n', True),
+    ('INCLUDE_MODE="exclude"\nEXCLUDES_STR="--exclude=/proc --exclude=@BASE@/pg"\n', False),
+    ('INCLUDE_MODE="exclude"\nEXCLUDES_STR="--exclude=/proc --exclude=@BASE@/pgx"\n', True),
+])
+def test_dumps_outside_the_backup_are_one_reason_and_not_a_failure_of_each(installed, runner, covered):
+    scratch, helper = installed
+    pg_tools(scratch)
+    for container in ("", "app-pg"):
+        assert setup_dump(helper, scratch / "backup", container=container, engine="pg").returncode == 0
+    pg_run_dir(scratch / "backup/pg", "20260101-000000")
+    old = time.time() - 7200
+    for path in [*(scratch / "backup").rglob("*"), *(scratch / "lib65/dumps.d").iterdir()]:
+        os.utime(path, (old, old))
+    pg_run_dir(scratch / "backup/pg/app-pg", "20260102-000000")  # by hand after the backup, KEEP=1
+    (scratch / "runner").write_text(runner.replace("@BASE@", str(scratch / "backup")))
+    body = helper.read_text().split('case "${1:-}" in\n')[0]
+    probe = scratch / "verify.sh"
+    probe.write_text(body + r"""
+verify_ctx() { return 0; }
+verify_locks_clear() { echo 0; }
+verify_locks() { :; }
+VSCRIPT=""" + str(scratch / "runner") + r"""
+verify_restic() {
+  case "$1" in
+    snapshots) printf '[{"time":"%s","id":"%064d"}]' "$(date -d '-1 hour' +%FT%T%:z)" 7 ;;
+    ls) [ -z "$FX_IN" ] || ls -d "${@: -1}"/* ;;
+    dump) [ -n "$FX_IN" ] && [ -f "${@: -1}" ] && cat "${@: -1}" || { echo "path not found in snapshot" >&2; return 1; } ;;
+  esac
+}
+cmd_verify
+""")
+    out = subprocess.run(["bash", str(probe)], env=environ(scratch, FX_IN="1" if covered else ""),
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    got = {d["engine"]: (d["ok"], d.get("code")) for d in json.loads(out.stdout)["dumps"]}
+    assert got == ({"pg": (True, ""), "pg@app-pg": (None, "newer")} if covered
+                   else {"pg": (None, "not_in_backup"), "pg@app-pg": (None, "not_in_backup")}), out.stdout
