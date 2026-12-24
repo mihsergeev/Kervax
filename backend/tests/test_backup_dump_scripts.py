@@ -1295,3 +1295,28 @@ def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
         Path(f"{scratch}/snap{dump}").write_bytes(data[:-1000])
     got = verify(scratch, helper)["mysql"]
     assert got["ok"] is (why is None) and (why or "") in got["why"], got
+
+
+@pytest.mark.parametrize("listed,slot_dir,ok", [
+    ("target", "link", True),
+    ("link/pg", "target", True),
+    ("target", "target", True),
+    ("link", "link", False),   # restic saves the link alone
+    ("link", "target", False),
+])
+def test_restore_check_finds_dumps_behind_a_link(installed, listed, slot_dir, ok):
+    """/backup is a link and the list of paths has what it leads to: a good dump was reported as missing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    (scratch / "data/bk").mkdir(parents=True)
+    names = {"link": scratch / "backup", "target": scratch / "data/bk", "link/pg": scratch / "backup/pg"}
+    names["link"].symlink_to(names["target"])
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    script = scratch / "lib65/dumps.d/pg.sh"
+    script.write_text(re.sub(r"^OUT=/.*$", f"OUT={names[slot_dir]}/pg", script.read_text(), count=1, flags=re.M))
+    pg_run_dir(scratch / "data/bk/pg", "20260101-000000")
+    make_old(scratch / "data", scratch / "lib65/dumps.d")
+    snapshot_of(scratch, names[listed])
+    got = verify(scratch, helper, f'INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "{names[listed]}""\n')["pg"]
+    assert (got["ok"], got["code"]) == ((True, "") if ok else (False, "not_in_backup")), got
+    assert ok or "is a link" in got["why"]

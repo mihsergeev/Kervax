@@ -228,7 +228,7 @@ AGENT_USER=kervax
 #       A dump under way is stopped when 2% of the disk are left (space): the unfinished file goes, the
 #       earlier dumps stay. A second run of a slot waits an hour, not forever (busy). Grants and
 #       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
-#       dump cannot be judged (code: not_in_backup, newer, not_yet) instead of failing every one. The
+#       dump cannot be judged (code: not_in_backup, newer, not_yet), finds dumps behind a link and reads a dump to its end. The
 #       runner notices an unmounted disk also when something was written into its directory.
 KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
@@ -5050,13 +5050,34 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
   done <<<"$list"
 }
 
-# whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify)
+# The same under every name the dump may have in the snapshot: /backup is a link on some nodes, and
+# the list of paths has what it leads to, or the other way round
+verify_slot() {  # as verify_dump
+  local real d r why="" p names=("$2")
+  real="$(realpath -m -- "$2")"; names+=("$real")
+  [ "$mode" != include ] || for d in $incs; do
+    d=${d//\"/}; d=${d%/}; r=$(realpath -m -- "${d:-/}"); r=${r%/}
+    case "$real" in "$r"/*) names+=("$d${real#"$r"}") ;; esac
+  done
+  while IFS= read -r p; do
+    if why=$(verify_dump "$1" "$p" "$3" "$4"); then return 0; fi
+    [[ "$why" == *" is not in the snapshot" ]] || break
+  done < <(printf '%s\n' "${names[@]}" | awk '!seen[$0]++')
+  printf '%s\n' "$why"; return 1
+}
+# whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify). A link on
+# the list itself does not count, it is named in $vlink
 verify_covers() {
   local d x
+  vlink=""
   for x in "$1" "$(realpath -m -- "$1")"; do
     if [ "$mode" = include ]; then
       for d in $incs; do
         d=${d//\"/}; d=${d%/}
+        if [ -L "$d" ]; then
+          case "$x/" in "$d"/*|"$(realpath -m -- "$d")"/*) vlink="$d" ;; esac
+          continue
+        fi
         case "$x/" in "$d"/*) return 0 ;; esac
         d=$(realpath -m -- "${d:-/}"); case "$x/" in "${d%/}"/*) return 0 ;; esac
       done
@@ -5144,10 +5165,11 @@ cmd_verify() {
       # code, for the panel: not_in_backup is one thing to set right, not a broken dump of each slot;
       # not_yet and newer (ok null): nothing to judge yet
       # The snapshot is asked first: the list of paths may have been changed after this backup
-      if [ -n "$newest" ] && why=$(verify_dump "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
+      if [ -n "$newest" ] && why=$(verify_slot "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
       elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then
         # false and not null: a panel that does not know the code would take null for "passes again"
         got=false; code=not_in_backup; why="the dump directory $dir is not in the backup"
+        [ -z "$vlink" ] || why="$why: $vlink is a link, restic saves the link and not what it leads to"
       elif [ -n "$newest" ]; then got=false
       elif [ "$(stat -c %Y "$f" 2>/dev/null || echo 0)" -ge "$sts" ]; then
         got=null; code=not_yet; why="no dump yet, it was set up after this backup"
