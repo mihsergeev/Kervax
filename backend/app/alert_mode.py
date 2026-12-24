@@ -185,15 +185,15 @@ def _key(message) -> str:
 
 
 def split_fires(sid: int, mode: str, before: dict, st: dict, msgs: list, states: list,
-                now_apply: list, known: set[str] | frozenset[str] = frozenset()) -> tuple[list, list]:
+                now_apply: list) -> tuple[list, list]:
     """Тревоги одного сервера за тик: что отправить и что записать после доставки. Отметки
     промолчанного пишутся сразу (now_apply), если ничего не уходит; иначе ждут доставки вместе с тем,
     что уходит: не дошло - на следующем тике все повторится, промолчанное снова промолчит.
-    before - состояние до тика, st - сейчас. known - что было под снятым снузом сервера и не изменилось."""
+    before - состояние до тика, st - сейчас."""
     keep, states = [], list(states)
     for m in msgs:
         key, notice = _key(m), getattr(m, "notice", None) or {}
-        if not quiet_message(mode, m.kind, notice) and key not in known:
+        if not quiet_message(mode, m.kind, notice):
             keep.append(m)
             if st.get(MARK + key):
                 states.append((sid, MARK + key, None))

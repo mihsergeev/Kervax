@@ -232,10 +232,11 @@ async def _hold(n):  # noqa: F811
     return out
 
 
-async def test_released_hold_speaks_only_about_the_new(n):  # noqa: F811
-    """Под снузом сервера лежат контейнер и юнит. Кончилось место - скажут о диске, но не о них; поднялся и
-    упал снова - уже новая беда."""
-    await n.run(6)
+async def test_released_hold_tells_what_nobody_heard(n):  # noqa: F811
+    """Диск 90% объявлен, под снузом сервера легли контейнер и юнит. Кончилось место - снуз снят: скажут о
+    диске, контейнере и юните по разу, о них никто не слышал. Поднялся и упал снова - уже новая беда."""
+    n.disk = 90
+    assert len(await n.run(30)) == 1
     until = n.at + timedelta(hours=24, minutes=3)
     await n.tick(snooze_until=until)
     n.unit, n.docker = True, "exited"
@@ -244,9 +245,10 @@ async def test_released_hold_speaks_only_about_the_new(n):  # noqa: F811
     assert "" in ((await n.state()).get("mute_over") or {})
     n.disk = 97
     got = await n.run(120)
-    assert len(got) == 1 and "97%" in got[0], got
+    assert len(got) == 3 and all(sum(w in x for x in got) == 1 for w in ("97%", "app-worker", "контейнер app")), got
     n.docker = "running"
-    assert await n.run(60) == []
+    got = await n.run(60)
+    assert len(got) == 1 and got[0].startswith("✅"), got
     n.docker = "exited"
     got = await n.run(60)
     assert len(got) == 1 and "app" in got[0], got

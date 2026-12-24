@@ -237,9 +237,6 @@ def view(s: Server) -> tuple[dict[str, dict], dict[str, dict]]:
              if isinstance(o, dict) and _ts(o.get("ext")) is not None and _ts(stored.get(k)) == _ts(o.get("ext"))})
 
 
-KNOWN = "mute_known"  # что было под снятым удержанием снуза сервера: о нем не говорим, пока не изменится
-
-
 def _sigs(conds: dict[str, tuple[int, dict]], kinds, blind: set[str]) -> dict[str, list[str]]:
     return {k: _sig(conds[k]) or [] for k in kinds
             if k in conds and k not in blind and _lvl(conds[k]) > 0 and _sig(conds[k]) is not None}
@@ -250,22 +247,6 @@ def _fill(snap: dict, conds: dict[str, tuple[int, dict]], blind: set[str], thing
     sigs = {**_sigs(conds, snap.get("kinds") or {}, blind), **(snap.get("sigs") or {})}
     had = {**{k: sorted(v) for k, v in (things or {}).items()}, **(snap.get("things") or {})}
     return {**snap, **({"sigs": sigs} if sigs else {}), **({"things": had} if had else {})}
-
-
-def known_step(known: dict | None, conds: dict[str, tuple[int, dict]], blind: set[str],
-               things: dict[str, set[str]]) -> dict | None:
-    """Что из бывшего под снузом сервера еще не изменилось: ушедшее и ставшее хуже - обычный алерт."""
-    known = known or {}
-    kinds = {}
-    for k, was in (known.get("kinds") or {}).items():
-        c = conds.get(k)
-        if k in blind or c is None or (
-                0 < _lvl(c) <= int(was) and set(_sig(c) or []) <= set((known.get("sigs") or {}).get(k) or [])):
-            kinds[k] = was
-    left = [t for t in known.get("things") or [] if not any(t.startswith(src) for src in things)
-            or any(t in v for v in things.values())]
-    return {**known, "kinds": kinds, "sigs": {k: v for k, v in (known.get("sigs") or {}).items() if k in kinds},
-            "things": left} if kinds or left else None
 
 
 def _sig(c: tuple[int, dict] | None) -> list[str] | None:

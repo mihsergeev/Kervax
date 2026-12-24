@@ -8997,32 +8997,6 @@ async def _evaluate_servers_serial(
                     mutes.discard(mk)
                     if mk == mute_watch.SERVER:
                         quiet_srv = s.id in maint_srv
-                        # сказать о новом, а не обо всем, что накопилось под снузом
-                        was_over = (before_by_id[s.id].get(mute_watch.OVER) or {}).get(mk) or {}
-                        things = {t for v in (was_over.get("things") or {}).values() for t in v}
-                        apply(s.id, mute_watch.KNOWN, {
-                            "at": now.isoformat(), "kinds": was_over.get("kinds") or {}, "sigs": was_over.get("sigs") or {},
-                            "things": sorted(t for t in things if not t.startswith("oom:"))})
-                        # OOM - событие: старые эпизоды просто учтены
-                        o_block = ((s.last_report or {}).get("extras") or {}).get(oom_mod.EXTRA_KEY)
-                        o_old = [e["end"] for e in oom_mod.episodes(oom_mod.records(o_block)) if f"oom:{e['id']}" in things]
-                        if o_old and max(o_old) > float(st.get("oom_end") or 0):
-                            apply(s.id, "oom_end", max(o_old))
-                            apply(s.id, "oom_seen", int(s.oom_total or 0))
-        if st.get(mute_watch.KNOWN) and talking:
-            known = st[mute_watch.KNOWN]
-            things = snooze_things(s, now, None)[0]
-            k_at = _parse_iso(str(known.get("at") or ""))
-            for kind, box, hits in (("docker_loop", "docker", "loops"), ("unit_loop", "unit_loops", "hits")):
-                if kind in things:  # счет перезапусков под снузом стоял: окно, пока он наберется заново
-                    things[kind] = (set(known.get("things") or [])
-                                    if k_at is not None and (now - k_at).total_seconds() <= _UNIT_LOOP_WINDOW
-                                    else {f"{kind}:{n}" for n, cs in (st.get(box) or {}).items() if cs.get(hits)})
-            left = mute_watch.known_step(known, conds, mute_watch.blind_kinds(conds, mute_unknown(s.last_report or {})), things)
-            if left != st[mute_watch.KNOWN]:
-                apply(s.id, mute_watch.KNOWN, left)
-            if left:
-                modes.setdefault(s.id, mode)
         # Сервисные алерты сервера молчат (app/alert_category.py): их виды - как под снузом вида. После
         # жизни заглушек: снятый там снуз вида не возвращает его, пока молчат сервисные
         # own_mutes - без нее: отбой объявленного до заглушки идет по ним (как у снуза вида), а то он
@@ -10583,9 +10557,7 @@ async def _evaluate_servers_serial(
             else:
                 kf, kfa, kr, kra = fires[f0:f1], fire_apply[a0:a1], recoveries[r0:r1], rec_apply[ra0:ra1]
             if sid in modes:
-                known = cur_by_id[sid].get(mute_watch.KNOWN) or {}
-                kf, kfa = alert_mode.split_fires(sid, modes[sid], before_by_id[sid], cur_by_id[sid], kf, kfa, now_apply,
-                                                 {*(known.get("kinds") or {}), *(known.get("things") or [])})
+                kf, kfa = alert_mode.split_fires(sid, modes[sid], before_by_id[sid], cur_by_id[sid], kf, kfa, now_apply)
                 kr, kra = alert_mode.split_recoveries(sid, cur_by_id[sid], kr, kra, now_apply)
             nf += kf
             nfa += kfa
