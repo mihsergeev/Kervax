@@ -9293,6 +9293,7 @@ func firstLine(s string) string {
 
 // systemctlShow - значение одного свойства юнита. Без --value: его нет в systemd до 230
 // (219 на CentOS 7), там вызов падал и значение всегда было пустым
+// "" - systemd не ответил: у ответа есть "<свойство>=", даже когда юнита нет
 func systemctlShow(unit, prop string) string {
 	v, ok := strings.CutPrefix(firstLine(busOut(3*time.Second, "systemctl", "show", unit, "-p", prop)), prop+"=")
 	if !ok {
@@ -9305,20 +9306,22 @@ func systemctlShow(unit, prop string) string {
 // её runner метрик не пишет): время и длительность последнего прогона берём из systemd.
 // Человекочитаемые метки (`Sun 2026-07-19 05:05:35 MSK`) НЕ парсим — Go не резолвит такие
 // TZ-аббревиатуры. Считаем по МОНОТОННЫМ меткам (мкс от загрузки) + аптайм.
-func backupFromSystemd(bi *backupInfo, unit string) {
-	exitMono, err1 := strconv.ParseInt(systemctlShow(unit, "ExecMainExitTimestampMonotonic"), 10, 64)
+// false - systemd о времени не ответил.
+func backupFromSystemd(bi *backupInfo, unit string) bool {
+	said := systemctlShow(unit, "ExecMainExitTimestampMonotonic")
+	exitMono, err1 := strconv.ParseInt(said, 10, 64)
 	if err1 != nil || exitMono <= 0 {
-		return // сервис ещё ни разу не отработал
+		return said != "" // сервис ещё ни разу не отработал
 	}
 	up := uptime()
 	if up <= 0 {
-		return
+		return true
 	}
 	now := time.Now().Unix()
 	ts := (now - up) + exitMono/1_000_000
 	// защита от бессмыслицы (перевод часов, кривой аптайм): в будущее и в доисторию не верим
 	if ts <= 0 || ts > now+60 {
-		return
+		return true
 	}
 	bi.LastBackupTs = ts
 	bi.TsSource = "systemd"
@@ -9326,6 +9329,7 @@ func backupFromSystemd(bi *backupInfo, unit string) {
 	if err2 == nil && startMono > 0 && exitMono > startMono {
 		bi.DurationSec = (exitMono - startMono) / 1_000_000
 	}
+	return true
 }
 
 // fullBackupTiming — полная длительность ПОСЛЕДНЕГО запуска сервиса (дампы+restic) и его
@@ -9580,6 +9584,24 @@ type backupUnits struct {
 	known           bool   // есть ли такой таймер, systemd ответил
 	enabled, active *bool
 	bi              backupInfo // итог и время последнего запуска юнита
+	ran             bool       // об итоге и времени systemd ответил
+}
+
+// backupRun - последний ответ systemd о запуске юнита. Метрики restic на ноде может не быть, и тогда
+// итог и время знает только он: пустые вместо них панель прочла бы как "не упал"
+var backupRun struct {
+	sync.Mutex
+	service string
+	bi      backupInfo
+}
+
+func keptBackupRun(service string) backupInfo {
+	backupRun.Lock()
+	defer backupRun.Unlock()
+	if backupRun.service != service {
+		return backupInfo{}
+	}
+	return backupRun.bi
 }
 
 func askBackupUnits() backupUnits {
@@ -9612,20 +9634,31 @@ func askBackupUnits() backupUnits {
 		// метрики нет (старая ансибл-раскладка её не пишет) → берём время прогона из systemd,
 		// иначе панель показывала бы «—» и не видела протухания у полностью рабочего бэкапа.
 		// Без итога время не отдаем: панель прочла бы пустой итог как "не упал"
-		if !f.bi.MetricPresent && u.bi.ServiceResult != "" {
-			backupFromSystemd(&u.bi, f.service)
+		if u.bi.ServiceResult != "" {
+			u.ran = f.bi.MetricPresent || backupFromSystemd(&u.bi, f.service)
+		} else if _, err := exec.LookPath("systemctl"); err != nil {
+			u.ran = true // systemd на ноде нет: спросить некого, и ответа не будет
 		}
 		// полная длительность (дампы + restic) — всегда из systemd, даже когда время берём из
 		// prom-метрики: та знает только restic-фазу, а нам нужно сколько шёл весь запуск
 		fullBackupTiming(&u.bi, f.service)
+		if u.ran && !f.bi.MetricPresent {
+			backupRun.Lock()
+			backupRun.service, backupRun.bi = f.service, u.bi
+			backupRun.Unlock()
+		}
 	}
 	return u
 }
 
-// mergeBackup - блок бэкапа из того, что на диске, и того, что сказал systemd. false - есть ли бэкап,
-// по файлам не видно, а systemd молчит.
+// mergeBackup - блок бэкапа из того, что на диске, и того, что сказал systemd. false - по файлам не видно,
+// есть ли бэкап или чем он кончился (нет метрики restic), а systemd молчит.
 func mergeBackup(f backupFound, u backupUnits) (*backupInfo, bool) {
 	bi := f.bi
+	blind := f.service != "" && !bi.MetricPresent && !u.ran
+	if blind {
+		u.bi = keptBackupRun(f.service)
+	}
 	timer := f.timer
 	if timer == "" {
 		timer = u.timer
@@ -9636,7 +9669,7 @@ func mergeBackup(f backupFound, u backupUnits) (*backupInfo, bool) {
 	if !bi.MetricPresent && u.bi.TsSource != "" {
 		bi.LastBackupTs, bi.DurationSec, bi.TsSource = u.bi.LastBackupTs, u.bi.DurationSec, u.bi.TsSource
 	}
-	known := u.known || bi.Configured || bi.ResticFound && bi.MetricPresent
+	known := !blind && (u.known || bi.Configured || bi.ResticFound && bi.MetricPresent)
 	// helper может стоять и БЕЗ файлового бэкапа — тогда единственный признак это его
 	// конфиг-файл, где лежат manageable и включённые ЛОКАЛЬНЫЕ дампы (свой таймер).
 	// Раньше блок в таком случае не отправлялся вовсе: панель не видела ни helper'а,

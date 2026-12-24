@@ -15,6 +15,8 @@ KEPT = "kube_kept_since"
 KEEP = 24 * 3600
 NAMES = {"backup": "бэкап", "clock": "часы", "disks": "диски", "llm": "LLM-сервисы", "services": "очереди и базы"}
 BACKUP_KINDS = ("backup_missing", "backup_failed", "backup_stale", "backup_dump", "backup_dump_space")
+# итог и время запуска юнита: без метрики restic их знает только systemd
+_RUN = ("service_result", "last_backup_ts", "duration_sec", "full_duration_sec", "started_ts", "ts_source")
 _KUBE = {"nodeports": "nodeports_complete", "volumes": "volumes_complete", "route_hosts": "routes_complete"}
 
 
@@ -32,6 +34,10 @@ def carry(prev: object, rep: dict, now_ts: float) -> None:
     for k in miss & {"backup", "llm", "services"}:
         if not rep.get(k) and prev.get(k):
             rep[k] = prev[k]
+    bk, bw = rep.get("backup"), prev.get("backup")
+    if "backup" in miss and isinstance(bk, dict) and isinstance(bw, dict) and bw.get("ts_source") == "systemd" \
+            and not bk.get("metric_present") and not bk.get("ts_source"):
+        rep["backup"] = {**bk, **{k: bw[k] for k in _RUN if k in bw}}
     kube, was = rep.get("kube"), prev.get("kube")
     if not isinstance(kube, dict) or not kube.get("present") or not isinstance(was, dict):
         return

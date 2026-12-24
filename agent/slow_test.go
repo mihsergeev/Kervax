@@ -427,6 +427,24 @@ func TestBackupBusHung(t *testing.T) {
 	if bi, _ = collectBackup(); bi.TimerEnabled == nil || !*bi.TimerEnabled || bi.TimerActive != nil {
 		t.Errorf("ссылка таймера: %+v", bi)
 	}
+	// юнит есть, метрики нет: чем кончился прогон, знает только systemd
+	os.Remove(filepath.Join(prom, "b.prom"))
+	backupRun.service = ""
+	if bi, known = collectBackup(); known || bi == nil || !bi.Configured || bi.TsSource != "" {
+		t.Errorf("итог неизвестен, а пометки нет: %v %+v", known, bi)
+	}
+	// раньше он отвечал: прежний итог с пометкой, а не пустой ("не упал")
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\ncase \"$*\" in *-p\\ Result) echo Result=exit-code;; *-p*) echo \"$4=1000000\";; *) echo active;; esac\n"), 0o755)
+	reset()
+	if bi, known = collectBackup(); !known || bi.ServiceResult != "exit-code" || bi.TsSource != "systemd" || bi.LastBackupTs == 0 {
+		t.Errorf("ответ systemd: %v %+v", known, bi)
+	}
+	ts := bi.LastBackupTs
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755)
+	reset()
+	if bi, known = collectBackup(); known || bi.ServiceResult != "exit-code" || bi.TsSource != "systemd" || bi.LastBackupTs != ts {
+		t.Errorf("прежний итог потерян: %v %+v", known, bi)
+	}
 	// ни юнита, ни метрики: есть ли бэкап, без systemd не сказать
 	os.RemoveAll(units)
 	os.RemoveAll(prom)

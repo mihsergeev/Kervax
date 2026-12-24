@@ -157,3 +157,15 @@ async def test_report_keeps_known_and_shows_the_gap(client, auth_headers):
     async with factory() as s:
         rep = (await s.scalars(select(Server))).one().last_report
     assert "uncollected" not in rep and uncollected.KEPT not in rep
+
+
+def test_run_of_a_unit_without_metric_is_kept():
+    """Метрики restic нет, systemd молчит: итог прошлого прогона - из прежнего отчета"""
+    run = {"ts_source": "systemd", "service_result": "exit-code", "last_backup_ts": 500, "duration_sec": 7}
+    base = {"present": True, "configured": True, "metric_present": False}
+    rep = {"backup": dict(base), "uncollected": ["backup"]}
+    uncollected.carry({"backup": {**base, **run, "timer_enabled": True}}, rep, 1000)
+    assert rep["backup"] == {**base, **run}
+    rep = {"backup": dict(base)}  # агент ответил: юнит не запускался
+    uncollected.carry({"backup": {**base, **run}}, rep, 1000)
+    assert rep["backup"] == base
