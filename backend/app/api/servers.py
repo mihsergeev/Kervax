@@ -16,8 +16,9 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from pydantic import TypeAdapter
 from sqlalchemy import delete as sa_delete, func, select, update as sa_update
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -32,6 +33,7 @@ from app import notes
 from app import mute_limits, mute_watch
 from app import drive_mute
 from app import report_data, report_shape, request_watch
+from app.shared_work import SharedWork
 from app import client_ip as client_ip_mod
 from app import install_watch
 from app import panel_errors
@@ -357,8 +359,10 @@ def _strip_logs(v, depth: int = 0):
 
 
 def _logs_for(o: ServerOut, user) -> ServerOut:
-    if user.role != "viewer" or user.can_read_logs:
-        return o
+    return o if user.role != "viewer" or user.can_read_logs else _without_logs(o)
+
+
+def _without_logs(o: ServerOut) -> ServerOut:
     for name in type(o).model_fields:
         val = getattr(o, name, None)
         if isinstance(val, (dict, list)):
@@ -482,7 +486,7 @@ def _out_full(
     o.gre = gre_mod.view(server, now)
     o.gre_need = gre_mod.need(server.last_report or {})
     o.helper_rollout = helper_rollout(server, o.helper_advice)
-    o.backup_audit = _backup_coverage(server)
+    o.backup_audit = _backup_coverage(server, now)
     o.custom_backups = custom_backups.views(server, now)
     # Страна по IP — офлайн-таблицей (см. geoip). Берём адрес, которым нода реально
     # выходит в сеть: external_ip панель видит сама, agent_ip задан руками и может
@@ -827,31 +831,52 @@ def agent_release_problem() -> str:
 
 
 @router.get("", response_model=list[ServerOut])
-async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut]:
+async def list_servers(user: CurrentUser, session: SessionDep, request: Request) -> Response:
+    # все, от чего зависит ответ, кроме данных: группы и право читать логи
+    logs_ok = user.role != "viewer" or bool(user.can_read_logs)
+    key = (tuple(sorted(user.server_groups or [])), logs_ok)
+    # соединение с базой на время ожидания не держим: расчет берет свое
+    await session.commit()
+    state = request.app.state
+    if getattr(state, "server_list", None) is None:
+        state.server_list = SharedWork()
+    data = await state.server_list.get(key, lambda: _list_json(state.session_factory, user, logs_ok))
+    return Response(data, media_type="application/json")
+
+
+async def _list_json(session_factory, user, logs_ok: bool) -> bytes:
     now = datetime.now(timezone.utc)
-    # учётке с нарезанными группами показываем только их ноды
-    servers = list(await session.scalars(
-        scope_query(user, select(Server), Server).order_by(Server.id)
-    ))
+    async with session_factory() as session:
+        # учётке с нарезанными группами показываем только их ноды
+        servers = list(await session.scalars(
+            scope_query(user, select(Server), Server).order_by(Server.id)
+        ))
+        # Ноды кластеров сверяем со ВСЕМИ серверами панели: нода, которую смотрит сервер из
+        # чужой группы, все равно под присмотром. Без нарезки по группам это тот же список.
+        every = servers if not (user.server_groups or []) else list(await session.scalars(select(Server)))
+        # ошибки 5xx за 15 минут по всем нодам - двумя запросами на весь список, для "Что сломано"
+        web_err = await web_error_window(session, now, fixed.web_after(servers))
+        bogus = await request_watch.server_issues(session)
+        # выпуски GitLab собирает планировщик, веб берет их из app_settings (раз в 5 минут)
+        await gitlab_mod.load_feed(session)
+        # куда пойдут алерты серверов на подключении: строка чек-листа в карточке
+        cfg = None
+        if any(onboard.active(s, now) for s in servers):
+            from app import settings_store
+            cfg = await settings_store.get_alert_config(session, get_settings())
+    # разборы отчетов большого парка - секунды счета. В потоке, иначе на это время вставала вся панель:
+    # прием отчетов, планировщик и остальные страницы
+    return await asyncio.to_thread(_list_build, servers, every, now, web_err, bogus, cfg, logs_ok)
+
+
+def _list_build(servers: list[Server], every: list[Server], now: datetime, web_err: dict, bogus: dict,
+                cfg: dict | None, logs_ok: bool) -> bytes:
+    """Ответ списка серверов. Работает в потоке: в базу и в сессию отсюда ходить нельзя."""
     cur = _current_setup_versions()  # читаем раздаваемые скрипты один раз на весь список
-    # Ноды кластеров сверяем со ВСЕМИ серверами панели: нода, которую смотрит сервер из
-    # чужой группы, все равно под присмотром. Без нарезки по группам это тот же список.
-    # список, а не результат запроса: его обходят три раза, а результат запроса отдается один раз
-    every = servers if not (user.server_groups or []) else list(await session.scalars(select(Server)))
     visible_ids = {s.id for s in servers}
     index = report_data.fleet(kube_coverage.build_index, every)
     names = report_data.fleet(pod_uid_names, every)
     panel = report_data.fleet(panel_server_names, every)
-    # ошибки 5xx за 15 минут по всем нодам - двумя запросами на весь список, для "Что сломано"
-    web_err = await web_error_window(session, now, fixed.web_after(servers))
-    bogus = await request_watch.server_issues(session)
-    # выпуски GitLab собирает планировщик, веб берет их из app_settings (раз в 5 минут)
-    await gitlab_mod.load_feed(session)
-    # куда пойдут алерты серверов на подключении: строка чек-листа в карточке
-    cfg = None
-    if any(onboard.active(s, now) for s in servers):
-        from app import settings_store
-        cfg = await settings_store.get_alert_config(session, get_settings())
     outs = []
     for s in servers:
         o = _out(s, now, cur, names, web_err.get(s.id), report_mutes=False)
@@ -863,7 +888,7 @@ async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut
             o.kube_unmonitored = _unmonitored(s, index)
             # ключи заглушки до нового для пунктов "Требует действий" (app/home_mute.py): нужны только
             # главной, а она берет этот список
-            o.home_mutes = home_mute.keys(s, now, index)
+            o.home_mutes = home_mute.keys(s, now, index, o.backup_audit)
             # бэкап по http: на какой сервер бэкапов переводить на https и что мешает (кнопка в окне)
             o.backup_https = backup_target.https_view(s, every, visible_ids=visible_ids)
             bs = (s.last_report or {}).get("backup_server") or {}
@@ -880,8 +905,12 @@ async def list_servers(user: CurrentUser, session: SessionDep) -> list[ServerOut
             if not any(x.get("kind") == report_data.KIND for x in o.problems):
                 o.problems = [*o.problems, p]
         o.problems = alert_mode.mark(s, _report_unmuted(s, o.problems))
-        outs.append(_logs_for(o, user))
-    return outs
+        # по одному: сериализация всего списка разом не отпускала бы остальную панель
+        outs.append(_SERVER_JSON.dump_json(o if logs_ok else _without_logs(o), by_alias=True))
+    return b"[" + b",".join(outs) + b"]"
+
+
+_SERVER_JSON = TypeAdapter(ServerOut)
 
 
 def _windows_monitor_path() -> str:
@@ -1429,7 +1458,7 @@ def _pg_host_dump_block(rep: dict) -> str:
     return ""
 
 
-def _backup_coverage(server: Server) -> list[BackupAudit]:
+def _backup_coverage(server: Server, now: datetime | None = None) -> list[BackupAudit]:
     """Аудит: что на ноде рискует не восстановиться. Три источника — точки монтирования
     с данными, bind-mount'ы контейнеров (осознанно проброшенные хост-пути = почти всегда
     данные) и живые СУБД. Только показ: алерты тут намеренно НЕ заводим, пока не увидим,
@@ -1560,7 +1589,7 @@ def _backup_coverage(server: Server) -> list[BackupAudit]:
         insts: list[str] = list(names) + sorted(wls)
         if not insts or bare:
             insts.append("")
-        now_c = datetime.now(timezone.utc)
+        now_c = now or datetime.now(timezone.utc)
         # кому достается старый слот дампа без цели (helper < v8): первому экземпляру. У Grafana -
         # единственному экземпляру с образом Grafana (настроенная цель дампа остается в списке и
         # со своей сборкой образа); при двух настоящих Grafana слот не засчитываем никому
@@ -4994,6 +5023,9 @@ async def _store_site_probes(session, server: Server, results: list, now, pendin
         )
         if probe_scope.server_allowed(check, server)
     )
+    # строки ответов - одним запросом, а не по одной на монитор
+    rows = {p.check_id: p for p in await session.scalars(select(AgentProbe).where(AgentProbe.check_id.in_(mine)))
+            } if mine else {}
     for r in results:
         cid = _id(r)
         if cid not in mine:
@@ -5023,9 +5055,6 @@ async def _store_site_probes(session, server: Server, results: list, now, pendin
     return pending
 
 
-    # строки ответов - одним запросом, а не по одной на монитор
-    rows = {p.check_id: p for p in await session.scalars(select(AgentProbe).where(AgentProbe.check_id.in_(mine)))
-            } if mine else {}
 async def _store_path_probes(session, server: Server, results: list, now) -> None:
     """Planned agent results for the additional paths of local monitors.
 
@@ -5052,6 +5081,9 @@ async def _store_path_probes(session, server: Server, results: list, now) -> Non
             Check.type == "http",
         )
     )
+    checks = list(checks)
+    rows = {(p.check_id, p.path): p for p in await session.scalars(
+        select(AgentPathProbe).where(AgentPathProbe.check_id.in_([c.id for c in checks])))} if checks else {}
     for check in checks:
         if not probe_scope.server_allowed(check, server):
             continue
@@ -5081,9 +5113,6 @@ def _aware_dt(dt: datetime) -> datetime:
 
 
 async def _site_probe_tasks(session, server: Server) -> list[dict]:
-    checks = list(checks)
-    rows = {(p.check_id, p.path): p for p in await session.scalars(
-        select(AgentPathProbe).where(AgentPathProbe.check_id.in_([c.id for c in checks])))} if checks else {}
     """Плановые задания агенту: что проверять изнутри сервера (см. site_probe_task).
 
     Только мониторы с галочкой «локально»: снятая галочка оставляла привязку, и агент

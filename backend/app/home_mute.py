@@ -121,8 +121,11 @@ def _bs_setup(s: Server, now: datetime, ctx: dict) -> str | None:
 def _dbdump(s: Server, now: datetime, ctx: dict) -> str | None:
     if s.db_dumps_ok:
         return ""
-    from app.api.servers import _backup_coverage
-    return _h(f"{x.subject}|{x.instance or x.container or ''}" for x in _backup_coverage(s)
+    audit = ctx.get("audit")
+    if audit is None:
+        from app.api.servers import _backup_coverage
+        audit = _backup_coverage(s, now)
+    return _h(f"{x.subject}|{x.instance or x.container or ''}" for x in audit
               if x.kind == "db" and not x.muted)
 
 
@@ -205,9 +208,11 @@ def _sig(grp: str, s: Server, now: datetime, ctx: dict) -> str | None:
         return None
 
 
-def keys(s: Server, now: datetime, kube_index: tuple[set[str], set[str]] | None = None) -> dict[str, str]:
-    """Ключи заглушки для пунктов, которые сейчас есть на сервере: {группа: ключ}."""
-    ctx = {"kube_index": kube_index}
+def keys(s: Server, now: datetime, kube_index: tuple[set[str], set[str]] | None = None,
+         audit: list | None = None) -> dict[str, str]:
+    """Ключи заглушки для пунктов, которые сейчас есть на сервере: {группа: ключ}. audit - уже
+    посчитанное покрытие бэкапами (servers._backup_coverage)."""
+    ctx = {"kube_index": kube_index, "audit": audit}
     out = {}
     for grp in SIGS:
         sig = _sig(grp, s, now, ctx)
