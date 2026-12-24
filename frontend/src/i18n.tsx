@@ -7134,8 +7134,8 @@ const EN: Record<string, string> = {
     'Close onboarding',
   'подключается':
     'onboarding',
-  'уже было при подключении сервера, отмечено как известное':
-    'was already there when the server was onboarded, marked as known',
+  'было при подключении сервера, отмечено автоматически':
+    'was there when the server was onboarded, marked automatically',
   'Нажмите: открыть список в карточке, там же снять отметку':
     'Click to open the list in the server card, you can unmark it there',
   'Нажмите: открыть монитор, там же снять отметку':

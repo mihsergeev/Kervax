@@ -30,6 +30,8 @@
 - промолчанное, которое стало аварией (диск 85% -> 95%), - новый алерт, а не продолжение."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from app import dev_mode, oom, report_data, tg_fmt
 
 PROD, DEV, CRITICAL = "prod", "dev", "critical"
@@ -112,13 +114,57 @@ def is_open(st: dict, key: str) -> bool:
         return kind == "queue" and bool((st.get("queues") or {}).get(name))
     value = st.get(_STATE.get(kind, kind))
     if isinstance(value, dict):
-        value = value.get("repos") or value.get("keys")
+        # told - о ком сказали: сломанный сейчас мог быть придержан (collector.names_step)
+        value = value.get("repos") or value.get("keys") or value.get("told")
     return bool(value)
 
 
-def _told(st: dict, key: str) -> bool:
+def open_items(st: dict, kind: str) -> list[str]:
+    """Вещи вида с открытым алертом: контейнеры, юниты в цикле, очереди."""
+    where = {"docker_down": "docker", "docker_loop": "docker", "unit_loop": "unit_loops", "queue": "queues"}[kind]
+    return sorted(n for n in st.get(where) or {} if is_open(st, f"{kind}:{n}"))
+
+
+def told(st: dict, key: str) -> bool:
     """Об открытом алерте говорили: не промолчали ни из-за режима, ни как повтор или распорядок."""
     return is_open(st, key) and not any(st.get(k) for k in (MARK + key, f"{key}_hush", f"{key}_quiet"))
+
+
+# виды с алертом на каждую вещь: где состояние, сломана ли вещь сейчас, ждет ли выдержки
+_ITEMS = {"docker_down": ("docker", ("down", "alerted_down"), "down_since"),
+          "docker_loop": ("docker", ("loop", "alerted_loop"), ""),
+          "unit_loop": ("unit_loops", ("alerted",), "")}
+
+
+def broken_items(s, now: datetime, waiting: bool = False) -> dict[str, tuple[list[str], bool]]:
+    """Сломанное, чего нет в alert_state уровнем под именем вида: {вид: ([имена], все ли заглушено)} -
+    контейнеры, юниты в цикле, очереди и репозитории сервера бэкапов. waiting - и то, что еще ждет
+    выдержки. Для сводок: без него команда /status отвечала "все в порядке" при лежащем контейнере."""
+    st = s.alert_state or {}
+    off = set(s.alert_mutes or [])
+    for k, until in (s.alert_snoozes or {}).items():
+        try:
+            t = datetime.fromisoformat(str(until))
+        except ValueError:
+            continue
+        if (t if t.tzinfo else t.replace(tzinfo=timezone.utc)) > now:
+            off.add(k)
+    found: dict[str, list[str]] = {}
+    for kind, (where, flags, since) in _ITEMS.items():
+        found[kind] = [n for n, cs in (st.get(where) or {}).items() if isinstance(cs, dict) and (
+            any(cs.get(f) for f in flags) or (waiting and since and cs.get(since)))]
+    found["queue"] = [n for n, on in (st.get("queues") or {}).items() if on] + (
+        [n for n in st.get("queues_since") or {} if not (st.get("queues") or {}).get(n)] if waiting else [])
+    out = {}
+    for kind, names in found.items():
+        prefix = {"unit_loop": "unit", "queue": "qstuck"}.get(kind, kind)  # чем глушат вещь (tg_buttons.ITEM_MUTE)
+        loud_ = sorted(n for n in names if f"{prefix}:{n}" not in off)
+        if names:
+            out[kind] = (loud_ or sorted(names), not loud_)
+    for kind in (*_STATE, "backup_mirror"):
+        if is_open(st, kind):
+            out[kind] = ([], False)
+    return out
 
 
 def sweep(st: dict) -> bool:
@@ -160,7 +206,7 @@ def split_fires(sid: int, mode: str, before: dict, st: dict, msgs: list, states:
                 states.append((sid, MARK + key, None))
         # у разового события (перезагрузка, OOM) отбоя нет, у серии мигания есть
         elif ((notice.get("phase") != "event" or str(notice.get("occurrence")).startswith("flap:"))
-                and not _told(before, key)):
+                and not told(before, key)):
             now_apply.append((sid, MARK + key, st.get(MARK + key) or 1))
     if keep or not msgs:
         return keep, states

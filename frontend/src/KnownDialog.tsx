@@ -3,7 +3,7 @@ import type { KnownIssue, Server } from './api'
 import { useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { kindLabel, type TFn } from './mutes'
-import { knownActive, knownMeta, knownText, srvIssuesRaw } from './serverUtils'
+import { knownActive, knownMeta, knownText, srvIssuesRaw, srvKnown } from './serverUtils'
 
 // Известные проблемы сервера по-человечески. Ключ known_issues - вид алерта; подпись - что
 // сломано сейчас, тем же текстом, что в "Что сломано" ("порт 8080 открыт в мир"), а ушло
@@ -13,7 +13,7 @@ export type KnownItem = { kind: string; k: KnownIssue; label: string; line: stri
 export function knownItems(s: Server, t: TFn): KnownItem[] {
   const all = Object.entries(s.known_issues ?? {}).filter(([, k]) => knownActive(k))
   if (!all.length) return []
-  const raw = srvIssuesRaw(s, t)
+  const raw = [...srvIssuesRaw(s, t).filter((i) => !i.fresh), ...srvKnown(s, t)]
   return all.map(([kind, k]) => {
     const live = [...new Set(raw.filter((i) => i.kind === kind).map((i) => i.text))]
     const label = live.length ? live.join(', ') : kindLabel(kind, t)

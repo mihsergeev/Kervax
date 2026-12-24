@@ -1586,7 +1586,8 @@ def dns_value(rtype: str, rdata) -> str:
     if rtype in ("CNAME", "NS"):
         return str(rdata.target).rstrip(".").lower()
     if rtype == "TXT":
-        return b"".join(rdata.strings).decode("utf-8", "replace")
+        # NUL в TXT пишет владелец чужого домена, а PostgreSQL такой текст не принимает
+        return b"".join(rdata.strings).decode("utf-8", "replace").replace("\x00", report_data.NUL_SUB)
     return str(rdata)
 
 

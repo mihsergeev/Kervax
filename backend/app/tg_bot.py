@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from app import alert_category, alert_mode, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
+from app import alert_category, alert_mode, alerts, audit, fixed, known, listen_watch, maint, onboard, settings_store, tg_buttons, tg_fmt
 from app import kube_expiry as kube_expiry_mod
 from app.config import Settings, get_settings
 from app.db import LIKE_ESCAPE, like_escape
@@ -446,6 +446,30 @@ async def _refresh(cfg: dict, row: TgAlert, tz: str) -> None:
 
 # --- эскалация --------------------------------------------------------------------------------
 
+# виды с алертом на каждую вещь: в alert_state нет уровня вида, открыт ли алерт - по самой вещи
+_ITEM_STATE = {"docker_down": "docker_down:", "docker_loop": "docker_loop:", "unit_loop": "unit:", "queue": "qstuck:"}
+
+
+def _items_open(s: Server, row: TgAlert, keys: list[str]) -> list[bool]:
+    """Вещи алерта, о которых он еще открыт: True - сломана, False - пропала из отчета, и ждем час,
+    не вернется ли (collector.gone_instances)."""
+    st, prefix = s.alert_state or {}, _ITEM_STATE[row.kind]
+    gone = {str(k) for k, v in (st.get("inst_gone") or {}).items() if not str(v).startswith("?")}
+    names = [k[len(prefix):] for k in keys if k.startswith(prefix)] or alert_mode.open_items(st, row.kind) or [
+        k.partition(":")[2] for k in gone if k.startswith(f"{row.kind}:")]
+    return [k not in gone for k in (f"{row.kind}:{n}" for n in names) if k in gone or alert_mode.is_open(st, k)]
+
+
+async def _paused(session, row: TgAlert) -> bool:
+    """Все, о чем алерт, сейчас пропало из отчета: повтор "никто не взял" ждет."""
+    obj, ids = _ref(row)
+    if obj != "srv" or row.kind not in _ITEM_STATE:
+        return False
+    left = [x for i in ids if (s := await session.get(Server, i)) is not None
+            for x in _items_open(s, row, _item_keys(row))]
+    return bool(left) and not any(left)
+
+
 async def _srv_wanted(session, row: TgAlert, sid: int, now: datetime,
                       keys: list[str] | None = None) -> bool | None:
     s = await session.get(Server, sid)
@@ -469,6 +493,8 @@ async def _srv_wanted(session, row: TgAlert, sid: int, now: datetime,
             return False
     if row.kind == "listen_gone":
         return True
+    if row.kind in _ITEM_STATE and not _items_open(s, row, keys):
+        return None  # закрыто и без отбоя: контейнер удалили, починили под заглушкой
     lvl = (s.alert_state or {}).get(row.kind)
     if isinstance(lvl, int) and not isinstance(lvl, bool) and lvl <= 0:
         return None
@@ -497,15 +523,23 @@ async def _still_wanted(session, row: TgAlert, now: datetime) -> bool | None:
             return True
         return None if None in res else False
     if obj == "chk" and ids:
-        c = await session.get(Check, ids[0])
-        if c is None or not c.enabled:
-            return False
-        if (c.snooze_until is not None and _aware(c.snooze_until) > now) or row.kind in (c.alert_mutes or []):
-            return False
-        if row.kind == "down" and c.last_status != "down":
-            return None
-        return True
+        # про группу сайтов: пока лежит хоть один незаглушенный
+        res = [await _chk_wanted(session, row, i, now) for i in ids]
+        if True in res:
+            return True
+        return None if None in res else False
     return False
+
+
+async def _chk_wanted(session, row: TgAlert, cid: int, now: datetime) -> bool | None:
+    c = await session.get(Check, cid)
+    if c is None or not c.enabled:
+        return False
+    if (c.snooze_until is not None and _aware(c.snooze_until) > now) or row.kind in (c.alert_mutes or []):
+        return False
+    if row.kind == "down" and c.last_status != "down":
+        return None
+    return True
 
 
 async def escalate(session_factory, settings: Settings, now: datetime | None = None) -> int:
@@ -547,6 +581,8 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
                 continue
             if not wanted:
                 row.esc_level = esc["repeat"]  # заглушили руками: больше не повторяем
+                continue
+            if await _paused(session, row):
                 continue
             mins = int((now - _aware(row.ts)).total_seconds() // 60) if row.ts else esc["after_min"]
             text = f"⏰ Никто не взял за {mins} мин\n\n" + tg_buttons.row_text(row, tz, now)
@@ -713,7 +749,8 @@ async def status_text(session, user: User | None, now: datetime) -> str:
         st = s.alert_state or {}
         active = [k for k, v in st.items()
                   if k in settings_store.SERVER_ALERT_KINDS and isinstance(v, int) and not isinstance(v, bool) and v > 0]
-        if not active:
+        items = {k: v for k, v in alert_mode.broken_items(s, now).items() if k not in active}
+        if not active and not items:
             continue
         n_srv += 1
         mutes = _server_mutes(s, now)
@@ -725,6 +762,12 @@ async def status_text(session, user: User | None, now: datetime) -> str:
         for k in sorted(active, key=lambda k: (k != "offline", -int(st.get(k) or 0), k)):
             mark = "🔕 " if (snoozed or k in mutes or alert_mode.quiet_now(s, k, int(st[k]))) else ("📌 " if k in kn else "")
             parts.append(mark + _label(k))
+        for k, (names, off) in items.items():
+            # отметка по именам (лежало при подключении, app/onboard.py) новое не закрывает
+            old = set((st.get(onboard.INST) or {}).get(k) or [])
+            pin = k in kn and (not old or set(names) <= old)
+            mark = "🔕 " if snoozed or off or k in mutes or alert_mode.quiet_now(s, k, 2) else "📌 " if pin else ""
+            parts.append(mark + _label(k) + (f" ({tg_fmt.names(names, 3)})" if names else ""))
         lines.append(("🚧 " if s.id in m_srv else "") + f"<b>{html.escape(s.name)}</b>: {html.escape(', '.join(parts))}")
     down = [c for c in checks if c.last_status == "down"]
     if down:

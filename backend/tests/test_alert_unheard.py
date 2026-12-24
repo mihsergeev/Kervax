@@ -1,0 +1,589 @@
+"""Ни одна беда не остается неуслышанной: накопленное под снузом, замолчавший источник, лежащий Telegram,
+общий сбой приема, мигающий сосед по списку. Молчаливое закрытие и "уже сказано" - только о том, что
+человек действительно получил."""
+
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import select
+
+from app import alert_delivery, collector, settings_store, tg_bot
+from app.models import AlertEvent, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server, TgAlert
+from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
+
+pytestmark = pytest.mark.pg
+
+
+class Telegram:
+    """Отправка, которую можно уронить."""
+
+    def __init__(self, sent):
+        self.sent, self.down = sent, False
+
+    async def __call__(self, cfg, text, parse_mode=None):
+        if self.down:
+            raise ConnectionError("telegram")
+        self.sent.append(text)
+        return []
+
+
+class Rich(Node):
+    """Node, отчет которого можно дополнить."""
+
+    extra = None
+
+    def report(self) -> dict:
+        r = super().report()
+        if self.extra:
+            self.extra(r, int(self.at.timestamp()))
+        return r
+
+    async def events(self) -> list[tuple[str, str]]:
+        async with self.factory() as s:
+            return [(e.payload["message"]["notice"]["stream"], e.phase)
+                    for e in await s.scalars(select(NotificationEvent).order_by(NotificationEvent.id))]
+
+
+@pytest.fixture
+def n(node):  # noqa: F811
+    node.__class__ = Rich
+    return node
+
+
+# --- накопленное под снузом сервера -----------------------------------------------------------------
+
+@pytest.mark.parametrize("what,word", [("raid", "md0"), ("container", "app"), ("disk", "97%")])
+async def test_trouble_gathered_under_a_held_snooze_is_told_once(n, what, word):
+    """Диск 90% объявлен, сервер в снузе на сутки, под снузом ломается еще одно. Снуз удержался сам, потом
+    упал юнит: приходит и юнит, и накопленное, по разу. О диске 90% второй раз не говорим."""
+    n.disk = 90
+    assert len(await n.run(60)) == 1
+    until = n.at + timedelta(hours=24)
+    quiet = await n.tick(snooze_until=until)
+    quiet += await n.run(60)
+    if what == "raid":
+        n.raid = 1
+    elif what == "container":
+        n.docker = "exited"
+    else:
+        n.disk = 97
+    for _ in range(40):
+        quiet += await n.tick(30)
+    n.at = until - timedelta(minutes=40)
+    quiet += await n.run(90)
+    assert quiet == [] and "" in (await n.state())["mute_over"]  # снуз кончился и держится сам
+    n.unit = True
+    out = await n.run(60)
+    for _ in range(48):
+        out += await n.tick(30)
+    assert sum("app-worker.service" in x for x in out) == 1, out
+    assert sum(word in x for x in out) >= 1, out
+    assert len(await n.events()) == 3, await n.events()  # диск, юнит и накопленное
+    assert what == "disk" or not any("90%" in x for x in out)
+    n.raid, n.docker, n.disk, n.unit = 2, "running", 40, False
+    out = await n.run(180)
+    assert len([x for x in await n.events() if x[1] == "recovery"]) == (2 if what == "disk" else 3), out
+
+
+async def test_new_member_of_an_announced_trouble_under_a_held_snooze(n):
+    """Массив объявлен, под снузом сломался еще и диск - беда того же вида. После снятия снуза о нем скажут."""
+    n.raid = 1
+    assert len(await n.run(30)) == 1
+    until = n.at + timedelta(hours=24)
+    quiet = await n.tick(snooze_until=until)
+    n.disks = [{"dev": "sdz", "serial": "Z1", "ok": False, "err": "Reallocated_Sector_Ct"}]
+    n.at = until - timedelta(minutes=60)
+    quiet += await n.run(120)
+    assert quiet == []
+    n.unit = True
+    out = await n.run(120)
+    assert sum("sdz" in x for x in out) == 1 and sum("app-worker" in x for x in out) == 1, out
+
+
+# --- пропавшее из отчета -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("how", ["second_broker", "alone", "helper_stale", "truncated"])
+async def test_silent_queue_source_does_not_close_its_alert(n, how):
+    """Об очереди сказали, и ее источник три часа молчит (или список обрезан): алерт живет, повтора после
+    возврата нет, а отбой приходит, когда очередь правда разобрали."""
+    st = {"ok": True}
+
+    def put(r, ts):
+        jobs = r["services"][0]
+        other = {"kind": "rabbitmq", "source": "контейнер mq2", "queues": [{"name": "small", "vhost": "/", "ready": 1}]}
+        if how == "helper_stale":
+            r["services"] = [other]
+            if st["ok"]:
+                st["block"] = {"v": 1, "ts": ts - 20, "brokers": [
+                    {"system": "laravel", "where": "container redis-1", "db": 0, "ns": "", "total": 1,
+                     "queues": [{"name": "jobs", "ready": n.queue}]}]}
+            else:
+                st["block"] = {**st["block"], "brokers": [{**st["block"]["brokers"][0], "queues": [{"name": "x", "ready": 0}]}]}
+            r["extras"]["queues"] = st["block"]
+        elif how == "truncated":
+            if not st["ok"]:
+                jobs.update(total=77, queues=[{"name": f"q{i}", "vhost": "/", "ready": 95} for i in range(40)])
+        elif how == "second_broker":
+            r["services"] = [jobs, other] if st["ok"] else [other]
+        elif not st["ok"]:
+            r["services"] = []
+    n.extra = put
+    await n.run(6)
+    n.queue = 500
+    assert len(await n.run(30)) == 1
+    st["ok"] = False
+    assert await n.run(180) == []
+    st["ok"] = True
+    assert await n.run(60) == []
+    n.queue = 0
+    got = await n.run(60)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+@pytest.mark.parametrize("how", ["deleted", "broker_removed", "small_tail"])
+async def test_queue_that_is_really_gone_closes(n, how):
+    """Очередь удалили, сняли контейнер брокера, либо она уже среди мелких за пределом списка: алерт
+    закрывается с пометкой в журнале, и новая беда той же очереди - новый алерт."""
+    on = {"gone": False}
+
+    def put(r, ts):
+        r["services"][0]["source"] = "контейнер mq"
+        r["docker"].update(containers_complete=True)
+        if not on["gone"]:
+            r["docker"]["containers"].append({"name": "mq", "state": "running", "restarts": 0, "policy": "always"})
+        elif how == "broker_removed":
+            r["services"] = []
+        else:
+            r["services"][0].update(queues=[{"name": f"q{i}", "vhost": "/", "ready": 0} for i in range(40)],
+                                    total=40 if how == "deleted" else 77)
+    n.extra = put
+    await n.run(6)
+    n.queue = 500
+    assert len(await n.run(30)) == 1
+    on["gone"] = True
+    assert await n.run(120) == []
+    assert (await n.state()).get("queues") == {}
+    async with n.factory() as s:
+        assert "закрыто без отбоя" in (await s.scalars(select(AlertEvent).order_by(AlertEvent.id.desc()))).first().text
+    on["gone"] = False
+    assert len(await n.run(30)) == 1
+
+
+async def test_source_silent_for_days_does_not_swallow_a_new_trouble(n):
+    """Брокер молчал неделю и вернулся с переполненной очередью: о ней скажут снова."""
+    st = {"ok": True}
+
+    def put(r, ts):
+        if not st["ok"]:
+            r["services"] = []
+    n.extra = put
+    await n.run(6)
+    n.queue = 500
+    assert len(await n.run(30)) == 1
+    st["ok"] = False
+    out = []
+    for _ in range(7 * 24):
+        out += await n.tick(60)
+    assert out == [] and (await n.state()).get("queues") == {}
+    st["ok"] = True
+    assert len(await n.run(30)) == 1
+
+
+async def test_unread_container_list_keeps_the_alert(n):
+    """Docker отвечает, а список не прочитан, потом сокета нет: лежащий контейнер не закрывается и не
+    приходит повторно."""
+    await n.run(6)
+    n.docker = "exited"
+    assert len(await n.run(30)) == 1
+    n.extra = lambda r, ts: r["docker"].update(containers=[], containers_complete=False)
+    assert await n.run(300) == []
+    n.extra = lambda r, ts: r.update(docker={"present": True, "access": False})
+    assert await n.run(180) == []
+    n.extra = None
+    assert await n.run(30) == []
+    n.docker = "running"
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+async def test_unit_past_the_end_of_a_cut_list_keeps_the_alert(n):
+    """Helper отдает первые 50 юнитов по алфавиту: выпавший за край не "больше не перезапускается"."""
+    many = {"on": False}
+
+    def put(r, ts):
+        if many["on"]:
+            r["extras"]["units"]["restarting"] = [{"unit": f"a{i:02}.service", "n": 1} for i in range(50)]
+    n.extra = put
+    await n.run(6)
+    out = []
+    for _ in range(6):
+        n.spins += 1
+        out += await n.tick()
+    assert len(out) == 1, out
+    many["on"] = True
+    assert await n.run(60) == []
+    many["on"] = False
+    n.spins = 0
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+# --- Telegram лежал ------------------------------------------------------------------------------------
+
+def _break(n, what: str, on: bool = True) -> None:
+    n.docker = "exited" if on and what == "container" else "running"
+    n.queue = 500 if on and what == "queue" else 0
+    n.unit = on and what == "unit"
+    n.disk = 91 if on and what == "disk" else 40
+
+
+_KEYS = {"container": "docker_down:app", "queue": "qstuck:rabbitmq|//jobs", "unit": "unit:app-worker.service", "disk": "disk"}
+
+
+@pytest.fixture
+def tg(n, monkeypatch):
+    t = Telegram(n.sent)
+    monkeypatch.setattr("app.alerts.send_alert", t)
+    return t
+
+
+@pytest.mark.parametrize("minutes", [9, 60])
+@pytest.mark.parametrize("how", ["snooze", "mute"])
+@pytest.mark.parametrize("what", ["container", "queue", "unit", "disk"])
+async def test_repaired_under_a_mute_while_telegram_was_down(n, tg, what, how, minutes):
+    """Telegram лежит, вещь сломалась, ее заглушили и починили. Он вернулся - тревоги о починенном нет (самое
+    большее - "восстановилось, пока уведомления не доходили"), а новая беда той же вещи приходит."""
+    await n.run(6)
+    tg.down = True
+    _break(n, what)
+    await n.run(minutes)
+    key = _KEYS[what]
+    if how == "snooze":
+        await n.run(6, alert_snoozes={key: (n.at + timedelta(hours=1)).isoformat()})
+    else:
+        await n.run(6, alert_mutes=[key])
+    _break(n, what, False)
+    out = await n.run(30)
+    tg.down = False
+    if how == "mute":
+        out += await n.run(3, alert_mutes=[])
+    out += await n.run(360)
+    assert len(out) <= 1 and all(x.startswith("✅") and "Пока уведомления не доходили" in x for x in out), out
+    _break(n, what)
+    got = [x for x in await n.run(30) if "не разбирается" not in x]  # у застрявшей очереди свой вид
+    assert len(got) == 1 and not got[0].startswith("✅"), got
+
+
+@pytest.mark.parametrize("what", ["container", "queue", "disk"])
+async def test_still_broken_after_the_snooze_and_the_outage(n, tg, what):
+    """То же, но не починили: после снуза о беде скажут один раз."""
+    await n.run(6)
+    tg.down = True
+    _break(n, what)
+    await n.run(9)
+    out = await n.run(6, alert_snoozes={_KEYS[what]: (n.at + timedelta(hours=1)).isoformat()})
+    tg.down = False
+    out += await n.run(180)
+    out = [x for x in out if "не разбирается" not in x]
+    assert len(out) == 1 and not out[0].startswith("✅"), out
+
+
+@pytest.mark.parametrize("what", ["container", "queue", "mount"])
+async def test_thing_removed_while_telegram_was_down(n, tg, what):
+    """Сломанное убрали, пока Telegram лежал: о нем никто не слышал - приходит сводка "восстановилось"."""
+    n.mounts = {"/data": 40}
+    await n.run(6)
+    tg.down = True
+    _break(n, what)
+    if what == "mount":
+        n.mounts = {"/data": 91}
+    await n.run(30)
+    if what == "container":
+        n.extra = lambda r, ts: r["docker"].update(containers=[{"name": "x", "state": "running", "restarts": 0,
+                                                                "policy": "always"}], containers_complete=True)
+    elif what == "queue":
+        n.extra = lambda r, ts: r["services"][0].update(queues=[{"name": "other", "vhost": "/", "ready": 0}])
+    else:
+        n.mounts = {}
+    await n.run(90)
+    tg.down = False
+    got = await n.run(300)
+    assert len(got) == 1 and got[0].startswith("✅") and "Пока уведомления не доходили" in got[0], got
+
+
+# --- сбой приема отчетов ---------------------------------------------------------------------------------
+
+@pytest.fixture
+def fleet(n):
+    collector._gap_said.clear()
+    yield n
+    collector._gap_said.clear()
+
+
+async def _park(n, spec: dict[str, str | None], **fields) -> dict[str, int]:
+    """Серверы вместо обычного: {имя: родитель}."""
+    async with n.factory() as s:
+        (await s.get(Server, 1)).enabled = False
+        ids: dict[str, int] = {}
+        for name, parent in spec.items():
+            x = Server(name=name, token_hash="t" + name, enabled=True, backup_not_required=True, last_seen=n.at,
+                       offline_after_seconds=120, created_at=T0 - timedelta(days=10), first_report_at=T0 - timedelta(days=10),
+                       cpu_alert_percent=0, mem_alert_percent=0, last_report={"clock_unix": int(n.at.timestamp())},
+                       parent_id=ids.get(parent), **fields)
+            s.add(x)
+            await s.flush()
+            ids[name] = x.id
+        await s.commit()
+    return ids
+
+
+async def _beat(n, up, minutes: int) -> list[str]:
+    """Отчеты шлют только up."""
+    start = len(n.sent)
+    for _ in range(minutes // 3):
+        n.at += timedelta(minutes=3)
+        async with n.factory() as s:
+            for x in await s.scalars(select(Server)):
+                if x.name in up:
+                    x.last_seen = n.at
+                    x.last_report = {"clock_unix": int(n.at.timestamp()), "uptime_seconds": 10**6}
+            await s.commit()
+        await collector.evaluate_servers(n.factory, n.cfg, n.at)
+        async with n.factory() as s:
+            cfg = await settings_store.get_alert_config(s, n.cfg)
+        await alert_delivery.drain(n.factory, cfg, n.at)
+    return n.sent[start:]
+
+
+@pytest.mark.parametrize("how", ["snooze", "maint"])
+async def test_quieting_servers_does_not_end_an_intake_outage(fleet, how):
+    """Сбой приема объявлен, половину серверов заглушили: прием от этого не ожил. Отбой - когда ожил."""
+    n = fleet
+    ids = await _park(n, {f"s{i}": None for i in range(8)})
+    assert await _beat(n, ids, 15) == []
+    got = await _beat(n, [], 30)
+    assert len(got) == 1 and "не получает отчеты" in got[0], got
+    async with n.factory() as s:
+        half = [ids[f"s{i}"] for i in range(4)]
+        if how == "snooze":
+            for i in half:
+                (await s.get(Server, i)).snooze_until = n.at + timedelta(hours=3)
+        else:
+            s.add(MaintenanceWindow(title="w", server_ids=half, check_ids=[], verify=False, starts_at=n.at,
+                                    ends_at=n.at + timedelta(hours=3)))
+        await s.commit()
+    collector._gap_said.clear()  # и после рестарта панели
+    assert await _beat(n, [], 60) == []
+    got = await _beat(n, ids, 30)
+    assert len(got) == 1 and "снова получает" in got[0], got
+
+
+async def test_long_silent_muted_servers_do_not_hold_an_intake_outage(fleet):
+    """Заглушенные и давно выключенные в счет сбоя не идут: он кончается, когда вернулись остальные."""
+    n = fleet
+    ids = await _park(n, {f"s{i}": None for i in range(20)})
+    up = [f"s{i}" for i in range(6)]
+    async with n.factory() as s:
+        for i in range(6, 20):
+            (await s.get(Server, ids[f"s{i}"])).alert_mutes = ["offline"]
+        await s.commit()
+    assert await _beat(n, up, 180) == []
+    got = await _beat(n, [], 30)
+    assert len(got) == 1 and "Замолчали разом 6 из 6" in got[0], got
+    got = await _beat(n, up, 15)
+    assert len(got) == 1 and "снова получает" in got[0], got
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_intake_outage_of_hypervisors_and_their_guests(fleet, slow):
+    """Три гипервизора и 24 ВМ: прием упал целиком - одно сообщение о приеме, а не о каждом гипервизоре.
+    slow - у ВМ выдержка длиннее."""
+    n = fleet
+    ids = await _park(n, {**{f"h{i}": None for i in range(3)}, **{f"vm{i}": f"h{i % 3}" for i in range(24)}})
+    if slow:
+        async with n.factory() as s:
+            for name, i in ids.items():
+                if name.startswith("vm"):
+                    (await s.get(Server, i)).offline_after_seconds = 600
+            await s.commit()
+    assert await _beat(n, ids, 15) == []
+    got = await _beat(n, [], 60)
+    assert len(got) == 1 and "не получает отчеты" in got[0], got
+    got = await _beat(n, ids, 30)
+    assert len(got) == 1 and "снова получает" in got[0], got
+
+
+async def test_dead_hypervisor_is_not_an_intake_outage(fleet):
+    """Умер один гипервизор с большинством серверов: сообщение о нем, а не о приеме."""
+    n = fleet
+    ids = await _park(n, {"h0": None, "h1": None, "h2": None, **{f"vm{i}": "h0" for i in range(20)}})
+    assert await _beat(n, ids, 15) == []
+    got = await _beat(n, ["h1", "h2"], 30)
+    assert len(got) == 1 and "h0" in got[0] and "не получает" not in got[0], got
+
+
+# --- одно и то же имя ------------------------------------------------------------------------------------
+
+def _repos(box: dict):
+    def put(r, ts):
+        names = ("a", "b", "c")
+        r["backup_server"] = {"present": True, "repos": [
+            {"name": x, "valid": x not in box.get("bad", ()), "last_activity": ts - 3600, "snapshots": 5,
+             "locked": x in box.get("lock", ()), "lock_ts": ts - 3 * 86400 if x in box.get("lock", ()) else 0}
+            for x in names]}
+        r["extras"]["backup-server"] = {"v": 1, "ts": ts, "helper": "0.43", "repos": {
+            x: {"check_ts": ts - 3600, "check_ok": 0 if x in box.get("check", ()) else 1} for x in names}}
+    return put
+
+
+@pytest.mark.parametrize("what", ["lock", "check", "bad"])
+async def test_flapping_repository_beside_a_broken_one(n, what):
+    """Репозиторий c сломан постоянно, a мигает каждые полчаса почти сутки: первый раз - сразу, дальше не чаще
+    раза в шесть часов. b сломался впервые - скажут тут же. Отбой - когда целы все."""
+    box = {what: ("c",)}
+    n.extra = _repos(box)
+    assert len(await n.run(12)) == 1
+    box[what] = ("a", "c")
+    assert len(await n.run(27)) == 1
+    out = []
+    for _ in range(22):
+        box[what] = ("c",)
+        out += await n.run(27)
+        box[what] = ("a", "c")
+        out += await n.run(27)
+    assert 2 <= len(out) <= 4, out
+    box[what] = ("a", "b", "c")
+    got = await n.run(9)
+    assert len(got) == 1 and "b" in got[0], got
+    box[what] = ()
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+async def test_repository_broken_again_for_good_is_told(n):
+    """a починился и через час сломался насовсем, пока лежит c: о нем скажут, когда выйдет выдержка; c починили
+    раньше - отбоя нет, пока сломан a."""
+    box = {"check": ("a", "c")}
+    n.extra = _repos(box)
+    assert len(await n.run(12)) == 1
+    box["check"] = ("c",)
+    assert await n.run(60) == []
+    box["check"] = ("a", "c")
+    assert await n.run(60) == []
+    box["check"] = ("a",)
+    got = await n.run(60 * 6)
+    assert len(got) == 1 and not got[0].startswith("✅"), got
+    box["check"] = ()
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+# --- локации ------------------------------------------------------------------------------------------------
+
+async def test_location_lost_again_beside_a_lost_one(n, monkeypatch):
+    """Сайт не виден из A; из B пропал, вернулся и пропал снова: о втором разе скажут, но не на каждый заход."""
+    async with n.factory() as s:
+        s.add_all([Check(name="site", type="http", target="https://site.example.com", enabled=True, check_locations=True,
+                         last_status="up"),
+                   Location(name="Прямая", url="", enabled=True),
+                   *(Location(name=x, url=f"http://{x}.example.com:1", enabled=True) for x in "AB")])
+        await s.commit()
+
+    async def ok(_url):
+        return True, "", 1
+    monkeypatch.setattr(collector.checks_exec, "test_proxy", ok)
+
+    async def put(lid: int, down: bool) -> None:
+        async with n.factory() as s:
+            q = (await s.scalars(select(LocationResult).where(LocationResult.location_id == lid))).first()
+            if q is None:
+                s.add(q := LocationResult(check_id=1, location_id=lid))
+            q.status, q.message, q.consecutive_fails = ("down", "x", 3) if down else ("up", "", 0)
+            await s.commit()
+
+    async def go(minutes: int) -> list[str]:
+        k = len(n.sent)
+        for _ in range(minutes // 10):
+            n.at += timedelta(minutes=10)
+            await collector.evaluate_location_alerts(n.factory, n.cfg, n.at)
+        return n.sent[k:]
+
+    await put(1, False)
+    await put(2, True)
+    await put(3, False)
+    assert len(await go(60)) == 1
+    await put(3, True)
+    assert len(await go(60)) == 1
+    out = []
+    for _ in range(3):  # мигает два часа
+        await put(3, False)
+        out += await go(20)
+        await put(3, True)
+        out += await go(20)
+    assert out == []
+    got = await go(60 * 6)
+    assert len(got) == 1 and "B" in got[0], got
+    await put(2, False)
+    await put(3, False)
+    got = await go(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+# --- повторы "никто не взял" --------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("how", ["deleted", "fixed_under_mute", "still_down"])
+async def test_repeats_stop_when_the_container_is_gone(n, how):
+    """"Никто не взял" не повторяется о контейнере, которого больше нет или который починили под заглушкой."""
+    await n.run(6)
+    n.docker = "exited"
+    await n.run(30)
+    async with n.factory() as s:
+        row = TgAlert(ref="srv:1", kind="docker_down", target="web-a", section="servers", text="Не работает контейнер app",
+                      messages=[{"chat": "-100", "id": 7}], ts=n.at, undo={"keys": ["docker_down:app"]})
+        s.add(row)
+        await s.commit()
+        rid = row.id
+
+    async def state() -> tuple:
+        async with n.factory() as s:
+            row = await s.get(TgAlert, rid)
+            wait = getattr(tg_bot, "_paused", None)
+            return await tg_bot._still_wanted(s, row, n.at), bool(wait and await wait(s, row))
+    assert await state() == (True, False)
+    if how == "deleted":
+        n.extra = lambda r, ts: r["docker"].update(containers=[{"name": "x", "state": "running", "restarts": 0,
+                                                                "policy": "always"}], containers_complete=True)
+        await n.run(30)
+        assert await state() == (True, True)  # час ждем, не пересоздадут ли
+        await n.run(60)
+        assert (await state())[0] is None
+    elif how == "fixed_under_mute":
+        await n.run(3, alert_mutes=["docker_down:app"])
+        n.docker = "running"
+        await n.run(6)
+        await n.run(3, alert_mutes=[])
+        assert (await state())[0] is None
+    else:
+        await n.run(90)
+        assert await state() == (True, False)
+
+
+# --- долгий сбой Telegram ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("fixed", [False, True])
+async def test_long_telegram_outage_does_not_lose_the_alert(node, monkeypatch, fixed):  # noqa: F811
+    """Telegram лежит три часа, все попытки сгорели. Беда жива - тревога доходит сама после сбоя, один раз.
+    Починили во время сбоя - одна сводка, старая тревога следом не приходит."""
+    tg = Telegram(node.sent)
+    monkeypatch.setattr("app.alerts.send_alert", tg)
+    await node.run(6)
+    tg.down = True
+    node.raid = 1
+    await node.run(180)
+    if fixed:
+        node.raid = 2
+        await node.run(90)
+    assert node.sent == []
+    tg.down = False
+    got = await node.run(120)
+    assert len(got) == 1 and "md0" in got[0] and ("уведомления не доходили" in got[0]) is fixed, got

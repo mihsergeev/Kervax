@@ -1720,6 +1720,7 @@ export type ServerProblem = {
   listen_port?: number
   unit?: string; log?: string[] // юнит в цикле перезапусков и последние строки его лога
   dev?: boolean // режим сервера об этом молчит: серым, не на главной (backend app/alert_mode.py)
+  fresh?: boolean // сломалось после отметки "известная проблема" того же вида
 }
 // Кто ест CPU группами (агент 2.21): процессы с одним именем у одного владельца. cpu - % одного
 // ядра (как top), spin - сколько из них давно крутят по ядру вхолостую, spin_age - возраст старшего
@@ -4556,6 +4557,8 @@ export type KnownIssue = {
   until?: string | null
   worse?: boolean
   onboard?: boolean // поставлена при закрытии подключения: "было при подключении"
+  since?: string | null // с какого момента это сломано
+  sig?: string[] | null // что именно: контейнеры, юниты, очереди
 }
 
 export function finishOnboard(id: number): Promise<Server> {

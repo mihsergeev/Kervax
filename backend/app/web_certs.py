@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from app import tg_fmt
+from app import report_data, tg_fmt
 
 # Алерт за неделю и за день, как у сроков сайтов и Kubernetes. Let's Encrypt продлевает за 30 дней:
 # за неделю продление уже точно не идет, а времени разобраться еще хватает. Сертификаты ближе
@@ -25,10 +25,7 @@ def block(rep: dict, now: datetime) -> dict | None:
     b = ((rep or {}).get("extras") or {}).get("web-certs")
     if not isinstance(b, dict) or b.get("v") != 1 or not isinstance(b.get("certs"), list):
         return None
-    try:
-        if now.timestamp() - float(b.get("ts") or 0) > STALE:
-            return None
-    except (TypeError, ValueError):
+    if not report_data.fresh(rep, b.get("ts"), now, STALE):
         return None
     return b
 

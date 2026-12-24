@@ -91,6 +91,16 @@ def step_check(entry: dict, ok: bool, now: datetime) -> tuple[dict | None, str]:
     return new, _remind(new, 0 if ok else 1, now)
 
 
+def step_items(entry: dict, left: list[str], now: datetime) -> tuple[dict | None, str]:
+    """То же для отметки по именам (контейнеры, лежавшие при подключении): left - кто из них не поднимался."""
+    if expired(entry, now):
+        return None, "expired"
+    if not left:
+        return None, "closed"
+    new = {**entry, "sig": sorted(left)}
+    return new, _remind(new, 1, now)
+
+
 def _remind(new: dict, level: int, now: datetime) -> str:
     if level <= 0:
         return ""

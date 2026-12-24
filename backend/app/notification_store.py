@@ -34,6 +34,8 @@ PREPARE_DELAY = 5 * 60
 MAX_PREPARE = 3
 # пачка упала до POST, виновная строка неизвестна: столько секунд строки пачки идут по одной
 SOLO_WINDOW = 60 * 60
+# канал лежал дольше, чем на MAX_ATTEMPTS: столько еще пробуем досказать идущий эпизод (_revive)
+REVIVE_FOR = timedelta(days=3)
 _PREPARE_MARKS = frozenset({"prepare_failures", "solo_until"})
 _READY = ("pending", "uncertain")
 
@@ -94,11 +96,63 @@ async def _callback(callback, *args) -> None:
             await result
 
 
+def _close(stream: Stream) -> None:
+    stream.phase, stream.members, stream.level = "recovery", [], 0
+
+
+async def close(session, stream: str) -> bool:
+    """Закрыть ленту без сообщения, в транзакции вызывающего: источник снял алерт молча. Недоставленная
+    тревога закрытого так эпизода уже не уйдет (closed_silently). Была ли открыта."""
+    row = await session.get(Stream, _identity(stream), with_for_update=True)
+    if row is None or row.phase != "fire":
+        return False
+    _close(row)
+    return True
+
+
+async def closed_silently(session, stream_key: str, episode: int) -> bool:
+    """Эпизод закончился без отбоя (close, "closed" в admit): тревога из него, что еще ждет отправки,
+    рассказала бы о починенном, а отбоя к ней уже не будет."""
+    stream = await session.get(Stream, stream_key)
+    if stream is None or (stream.episode == episode and stream.phase != "recovery"):
+        return False
+    return not await session.scalar(select(exists().where(
+        Event.stream_key == stream_key, Event.episode == episode, Event.phase == "recovery")))
+
+
+async def members_said(session, stream: str) -> dict[str, datetime]:
+    """Участники тревог идущего эпизода ленты: когда о каждом сказали последний раз."""
+    row = await session.get(Stream, _identity(stream))
+    if row is None or row.phase != "fire":
+        return {}
+    out: dict[str, datetime] = {}
+    for members, at in await session.execute(select(Event.members, Event.occurred_at).where(
+            Event.stream_key == row.key, Event.episode == row.episode, Event.phase == "fire").order_by(Event.seq)):
+        out.update(dict.fromkeys(members or [], _aware(at)))
+    return out
+
+
+async def unheard(session) -> set[str]:
+    """Ленты с открытой тревогой, которая ждет отправки и ни до кого не дошла (канал лежит)."""
+    other = aliased(Event)
+    heard = exists().where(Delivery.event_id == other.id, other.stream_key == Stream.key,
+                           other.episode == Stream.episode,
+                           or_(Delivery.status.in_(("confirmed", "uncertain")), Delivery.uncertain_count > 0))
+    waiting = aliased(Delivery)
+    return set(await session.scalars(select(Event.payload["message"]["notice"]["stream"].as_string()).join(
+        waiting, waiting.event_id == Event.id).join(Stream, Stream.key == Event.stream_key).where(
+        waiting.status.in_(("pending", "attention", "sending")), Stream.phase == "fire",
+        Event.episode == Stream.episode, ~heard))) - {None}
+
+
 async def admit(factory, specs: list[dict], now: datetime, callback=None) -> list[int | None]:
     """Atomically own transitions and observer patches, including duplicate admissions.
 
     A stale observation returns None without reopening or patching its stream.
     Explicit occurrence keys identify one-off actions independently of text.
+    The observer's own state decides what is news: "closed" - it holds no open alert (closed
+    silently: muted, unmounted, archived), so a stream left open starts a new episode; "news" -
+    the members are not in the set it has announced. Read that state under the observer's lock.
     The callback(session, spec_index, event_id) participates in this transaction.
     """
     now = _aware(now)
@@ -138,7 +192,9 @@ async def admit(factory, specs: list[dict], now: datetime, callback=None) -> lis
             stale = observed < _aware(stream.observed_at)
             if event is None and stale and stream.last_event_id:
                 event = await session.get(Event, stream.last_event_id)
-            same = (not occurrence and stream.last_event_id and phase == stream.phase
+            if event is None and spec.get("closed") and phase == stream.phase == "fire":
+                _close(stream)
+            same = (not occurrence and not spec.get("news") and stream.last_event_id and phase == stream.phase
                     and set(members).issubset(stream.members or []) and level <= stream.level)
             if event is None and same:
                 event = await session.get(Event, stream.last_event_id)
@@ -241,10 +297,26 @@ async def _expired(factory, now: datetime) -> None:
                     transport.lease_owner, transport.lease_until = "", None
 
 
+async def _revive(factory, now: datetime) -> None:
+    """Точно не ушедшее (отказ до отправки, без uncertain) из идущего эпизода ленты: беда жива, а о ней не
+    сказали. По одной новой попытке на каждую отсрочку, при неудаче строка снова attention."""
+    async with factory() as session, session.begin():
+        ids = list(await session.scalars(select(Delivery.id).where(
+            Delivery.status == "attention", Delivery.uncertain_count == 0, Delivery.reviewed_at.is_(None),
+            Delivery.last_error != "PrepareError", Delivery.next_attempt_at <= now,
+            Delivery.created_at >= now - REVIVE_FOR,
+            exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
+                           Stream.episode == Event.episode)).with_for_update(skip_locked=True)))
+        if ids:
+            await session.execute(update(Delivery).where(Delivery.id.in_(ids))
+                                  .values(status="pending", attempts=MAX_ATTEMPTS - 1))
+
+
 async def due(factory, now: datetime, limit: int = 100, exclude=None) -> list[dict]:
     """exclude - события, которые этот проход не берет (alert_delivery.deferred_drain: пачки, принятые позже)."""
     now = _aware(now)
     await _expired(factory, now)
+    await _revive(factory, now)
     async with factory() as session:
         query = select(Delivery, Event).join(Event).join(
             Transport, Transport.key == Delivery.transport_key).where(

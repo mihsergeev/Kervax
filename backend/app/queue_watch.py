@@ -64,7 +64,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from app import podnames, tg_fmt
+from app import podnames, report_data, tg_fmt
 from app.models import Server
 
 STUCK_S = 1800  # растет полчаса
@@ -208,11 +208,48 @@ def db_skipped(rep: dict) -> list[dict]:
 
 
 def brokers(rep: dict) -> list[dict]:
-    """Все брокеры ноды: RabbitMQ (агент) и очереди от helper'а (Redis, таблицы баз): {"kind", "source", "queues"}"""
-    out = [{"kind": "rabbitmq", "source": str(svc.get("source") or ""), "queues": svc.get("queues") or []}
+    """Все брокеры ноды: RabbitMQ (агент) и очереди от helper'а (Redis, таблицы баз): {"kind", "source",
+    "queues", "total" (всего очередей, список бывает урезан до самых глубоких)}"""
+    out = [{"kind": "rabbitmq", "source": str(svc.get("source") or ""), "queues": svc.get("queues") or [],
+            "total": svc.get("total")}
            for svc in (rep or {}).get("services") or []
            if isinstance(svc, dict) and svc.get("kind") == "rabbitmq"]
     return out + helper_brokers(rep)
+
+
+HELPER_MAX_AGE = 900  # helper пишет блок раз в минуту: старше - он не отвечает
+
+
+def absent(rep: dict, key: str, low: float, now: datetime) -> bool:
+    """Очереди с этим ключом правда нет: ее брокер сейчас ответил полным списком (или в обрезанный она не
+    попала, а в нем есть очереди мельче low) либо сняли сам брокер - его контейнера или пода больше нет.
+    Молчит именно он или его helper - судить не по чему, а чужой ответивший брокер о ней не говорит."""
+    rep = rep or {}
+    src = key.partition("|")[0]
+    block = (rep.get("extras") or {}).get("queues")
+    stale = not (isinstance(block, dict) and report_data.fresh(rep, block.get("ts"), now, HELPER_MAX_AGE))
+    for b in brokers(rep):
+        if b["source"] != src:
+            continue
+        if stale and b["kind"] != "rabbitmq":
+            return False
+        qs = [q for q in b["queues"] if isinstance(q, dict)]
+        # списки идут от самых глубоких: не вошедшая в обрезанный не глубже последней
+        return not isinstance(b.get("total"), int) or b["total"] <= len(qs) or (
+            bool(qs) and min(depth(q) for q in qs) < low)
+    where = src.partition(", ")[0]
+    for word, name, flag, items in (("контейнер ", "docker", "containers_complete", "containers"),
+                                    ("под ", "kube", "pods_complete", "pods")):
+        if where.startswith(word):
+            b = rep.get(name)
+            if not isinstance(b, dict) or not b.get("access") or b.get(flag) is not True:
+                return False
+            known = set()
+            for x in b.get(items) or []:
+                if isinstance(x, dict):
+                    known |= {str(x.get("name")), str(x.get("id") or "")[:12], f"{x.get('ns')}/{x.get('name')}"}
+            return where[len(word):] not in known
+    return False
 
 
 def queues(rep: dict) -> list[dict]:

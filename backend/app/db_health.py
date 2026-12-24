@@ -16,7 +16,7 @@ import shlex
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from app import tg_fmt
+from app import report_data, tg_fmt
 from app.compose_cmd import CONTAINER, KUBE_NAME, UNIT, Cmd, find_cmd, verdict, where
 from app.disk_fix import bad_chars
 
@@ -66,10 +66,7 @@ def block(rep: dict, now: datetime) -> list[dict] | None:
     b = ((rep or {}).get("extras") or {}).get("db-health")
     if not isinstance(b, dict) or b.get("v") != 1 or not isinstance(b.get("items"), list):
         return None
-    try:
-        if now.timestamp() - float(b.get("ts") or 0) > STALE:
-            return None
-    except (TypeError, ValueError):
+    if not report_data.fresh(rep, b.get("ts"), now, STALE):
         return None
     # helper 0.5 принимал ошибку docker exec за ответ базы (postgres-exporter подходит под шаблон
     # образа, а psql в нем нет): такие записи - не база

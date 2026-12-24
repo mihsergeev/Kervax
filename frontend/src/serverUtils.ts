@@ -110,6 +110,7 @@ export type SrvIssue = {
   tone: 't-down' | 't-degraded'; text: string; sec?: string; mute?: string; kind?: string; since?: string | null
   section?: 'kuber' | 'services' | 'backups' | 'docker'; srv?: boolean; level?: number; dev?: QuietMode
   listenPort?: number; svc?: boolean
+  fresh?: boolean // сломалось после отметки "известная проблема" того же вида
 }
 
 // Режим сервера, который о чем-то молчит (backend app/alert_mode.py), у прода его нет
@@ -194,7 +195,7 @@ export function srvIssuesRaw(
   // же, что у алертов, считать их здесь второй раз незачем
   for (const p of s.problems ?? [])
     out.push({ tone: p.level >= 2 ? 't-down' : 't-degraded', text: p.text, sec: p.sec, mute: p.mute, kind: p.kind,
-      since: p.since, section: p.section, srv: p.srv, level: p.level, dev: p.dev ? quietMode(s) : undefined, listenPort: p.listen_port })
+      since: p.since, section: p.section, srv: p.srv, level: p.level, dev: p.dev ? quietMode(s) : undefined, listenPort: p.listen_port, fresh: p.fresh })
   // с какого момента: панель запоминает начало проблемы каждого вида (alert_since)
   for (const i of out) if (i.since === undefined && i.kind) i.since = s.alert_since?.[i.kind] ?? null
   return out
@@ -208,7 +209,7 @@ export function knownActive(k?: KnownIssue | null): k is KnownIssue {
 
 // Известная проблема этого вида, если не стало хуже отмеченного
 export function srvKnownOf(s: Server, i: SrvIssue): KnownIssue | null {
-  const k = i.kind ? s.known_issues?.[i.kind] : undefined
+  const k = i.kind && !i.fresh ? s.known_issues?.[i.kind] : undefined
   return knownActive(k) && !k.worse ? k : null
 }
 
@@ -260,6 +261,27 @@ export function srvMuted(
     ? [{ ...i, dev: undefined, svc: !srvIssueMuted(i, own) }] : i.dev ? [i] : []))
 }
 
+// Контейнеры, которые лежали или крутились в цикле уже при подключении: Docker на главной считается по
+// контейнерам (sectionIssues.dockerProblems), поэтому и отметка - по именам из нее
+export function knownContainers(s: Server, kind: 'docker_down' | 'docker_loop'): string[] {
+  const k = s.known_issues?.[kind]
+  return knownActive(k) && !k.worse ? k.sig ?? [] : []
+}
+function dockerKnown(
+  s: Server,
+  t: (k: string, p?: Record<string, string | number>) => string,
+): (SrvIssue & { known: KnownIssue })[] {
+  return (['docker_down', 'docker_loop'] as const).flatMap((kind) => {
+    const names = knownContainers(s, kind)
+    if (!names.length) return []
+    const list = names.join(', ')
+    const text = kind === 'docker_loop' ? t('перезапускается в цикле {list}', { list })
+      : t(names.length === 1 ? 'не работает контейнер {list}' : 'не работают контейнеры {list}', { list })
+    return [{ tone: 't-down' as const, text, sec: 'containers', kind, section: 'docker' as const, srv: false,
+      known: s.known_issues![kind] }]
+  })
+}
+
 // Известные проблемы сервера: что сломано и что про это написали
 export function srvKnown(
   s: Server,
@@ -269,7 +291,7 @@ export function srvKnown(
   return srvIssuesRaw(s, t).flatMap((i) => {
     const k = srvKnownOf(s, i)
     return k && !i.dev && !issueMuted(s, i, own) ? [{ ...i, known: k }] : []
-  })
+  }).concat(dockerKnown(s, t).filter((i) => !issueMuted(s, i, own)))
 }
 
 // Плитки главной и счетчик "Серверов": проблемы ("Что сломано") по разделу, куда ведет строка.
@@ -404,13 +426,12 @@ export function backupWindowNote(s: Server, now: number = Date.now()): string | 
 // Текст отметки: что написал человек, а у поставленной при закрытии подключения - что это
 // значит (в записи на бэкенде там короткое "было при подключении")
 export function knownText(k: KnownIssue, t: (k: string, p?: Record<string, string | number>) => string): string {
-  return k.onboard ? t('уже было при подключении сервера, отмечено как известное') : k.text
+  return k.onboard ? t('было при подключении сервера, отмечено автоматически') : k.text
 }
 
-// Кто отметил и до какого числа: "admin, до 20.10.2026"
-
+// С каких пор, кто отметил и до какого числа: "с 18.10.2026, admin, до 20.10.2026"
 export function knownMeta(k: KnownIssue, t: (k: string, p?: Record<string, string | number>) => string): string {
-  const parts = [k.by || '']
+  const parts = [k.since ? t('с {d}', { d: new Date(k.since).toLocaleDateString() }) : '', k.by || '']
   if (k.until) parts.push(t('до {d}', { d: new Date(k.until).toLocaleDateString() }))
   return parts.filter(Boolean).join(', ')
 }
