@@ -116,6 +116,7 @@ def test_written_paths_survive_leaving_the_section(result):
     assert k["next"] == ["/etc", "/1", "/2"] and k["inTime"] == "/etc\n/1"
     # другой сервер, отчет уже новый, нода молчит дольше суток, другая учетка - памяти нет
     assert [k[x] for x in ("other", "trusted", "silent", "stranger", "again")] == [None] * 5
+    assert k["held"] == "/etc\n/1"
     # отчет, которому еще не верим, своего не убирает, а новее записи - берется как есть
     assert k["pending"] == "/z\n/else" and k["closed"] == ["/z\n/else", "/else"]
     parts = components("BackupsPage.tsx")
@@ -135,6 +136,12 @@ def test_refused_write_keeps_the_previous_one(result):
     k = result["kept"]
     assert k["undone"] == ["/etc\n/1\n/bad", "/etc\n/1", "/etc\n/1\n/bad", "/etc\n/1"]
     assert k["above"] == "/etc\n/1\n/s\n/2"
+    # отказаны две и три записи подряд: убранный первой /srv возвращается, а не пропадает из бэкапа
+    r = k["refused"]
+    assert r["ab"] == ["/etc /b", "/etc /srv", None] and r["ba"] == ["/etc", "/etc /srv", None]
+    assert r["middle"] == ["/etc", "/etc"]
+    assert r["three"] == ["/etc /b /c", "/etc", "/etc"] and r["threeAll"][-2:] == ["/etc /srv", None]
+    assert r["kept"] == ["/etc /b /c"] * 2 and r["first"] == ["/etc /b", "/etc", "/etc"]
     save = components("BackupsPage.tsx")["ManageSection"]
     assert "w.mark?.undo()" in save and "toastError(text)" in save
 

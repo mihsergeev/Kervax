@@ -11,7 +11,7 @@ import {
   changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
   NAMES, rebase, type Live, type LiveSpec, type Mark,
 } from '../src/formDiff'
-import { KEEP, keepWrite, keptWrite, onWrite, seenWrite, sendWrite } from '../src/keptWrites'
+import { KEEP, keepWrite, keptWrite, onWrite, seenWrite, sendWrite, stepWrite } from '../src/keptWrites'
 import { markRead, nextReq, readReq } from '../src/readMark'
 import { setToken } from '../src/sessionToken'
 import type { ServerEditForm } from '../src/ServerEdit'
@@ -198,34 +198,63 @@ const paths = (key: string) => {
   return x && x.now.include
 }
 const clock = Date.now
+const inc1 = (...xs: string[]): BackupPaths => ({ ...start, include: xs.join('\n') })
+// запись, которую нода подтвердила; возвращает состояние после нее
+const save = (...xs: string[]) => {
+  keepWrite('1:paths', knownOf(start), inc1(...xs), nextReq())
+  return keptWrite<BackupPaths>('1:paths')!
+}
 const kept = (() => {
   setToken('user-a')
-  const one = writes(start, PATHS, [put('/1')]).st
-  keepWrite('1:paths', one.known)
-  const known = keptWrite<BackupPaths>('1:paths')!
-  const back = liveStep({ v: known.now, from: known.now, known }, start, rep(1), PATHS)
+  const known = save('/etc', '/1')
+  const back = liveStep({ v: known.now, from: known.now, known }, start, rep(1, nextReq()), PATHS)
   const next = pathLines(liveOut({ ...back, v: put('/2')(back.v) }, PATHS).include)
   const other = paths('2:paths')
   // показ с тем же ожиданием срок не продлевает: молчащая нода не держит память вечно
   const t0 = clock()
   Date.now = () => t0 + KEEP - 1000
-  keepWrite('1:paths', back.known)
+  stepWrite('1:paths', back.known, known.wait!.req)
   const inTime = paths('1:paths')
-  Date.now = () => t0 + KEEP + 1000
+  Date.now = () => t0 + KEEP + 60_000
   const silent = paths('1:paths')
   Date.now = clock
-  // отчету уже можно верить - памяти нет
-  keepWrite('1:paths', one.known)
-  keepWrite('1:paths', reports(one, PATHS, [15, inc('/etc', '/1')], [LATE, inc('/etc', '/1')]).known)
+  // отчету уже можно верить - памяти нет, а сказанное о прежней записи новую не трогает
+  const old = save('/etc', '/0')
+  const one = save('/etc', '/1')
+  stepWrite('1:paths', knownOf(start), old.wait!.req)
+  const held = paths('1:paths')
+  stepWrite('1:paths', knownOf(start), one.wait!.req)
   const trusted = paths('1:paths')
-  keepWrite('1:paths', one.known)
+  save('/etc', '/1')
   setToken('user-b')
   const stranger = paths('1:paths')
   setToken('user-a')
   const again = paths('1:paths')
+  // отказаны несколько команд подряд: каждая вынимается на своем месте, в каком бы порядке ни пришли итоги
+  const chain = (order: number[], done: number[] = []) => {
+    setToken('user-a')
+    const base = knownOf(inc1('/etc', '/srv'))
+    const cmds = [['/etc'], ['/etc', '/b'], ['/etc', '/b', '/c']].slice(0, Math.max(...order, ...done) + 1)
+      .map((xs) => sendWrite('3:paths', base, inc1(...xs)))
+    let told = ''
+    const off = onWrite<BackupPaths>('3:paths', (k) => { told = k.now.include })
+    const seen = order.map((n) => { cmds[n].undo(); return (paths('3:paths') ?? told).split('\n').join(' ') })
+    done.forEach((n) => cmds[n].done())
+    off()
+    const left = paths('3:paths')?.split('\n').join(' ') ?? null
+    setToken('user-b')
+    paths('3:paths')
+    return [...seen, left]
+  }
+  const refused = {
+    ab: chain([0, 1]), ba: chain([1, 0]),
+    middle: chain([1]), // только средняя из двух: первая ждет дальше
+    three: chain([1, 2]), threeAll: chain([1, 2, 0]), kept: chain([1], [2]), first: chain([2, 1], [0]),
+  }
+  setToken('user-a')
   // вторая команда ушла, а итога нет. Отказ снимает только ее, прошлая удачная запись остается;
   // поле, которое успели открыть, узнает об этом
-  keepWrite('1:paths', one.known)
+  save('/etc', '/1')
   const heard: string[] = []
   const off = onWrite<BackupPaths>('1:paths', (k) => heard.push(k.now.include))
   const bad = sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/1\n/bad' })
@@ -248,7 +277,7 @@ const kept = (() => {
   wait.done()
   seenWrite('1:paths', rep(0).rep!)
   const closed = [reopen(60), reopen(2 * HOLD / 1000)]
-  return { next, other, inTime, silent, trusted, stranger, again, undone, above, pending, closed }
+  return { next, other, inTime, silent, trusted, held, refused, stranger, again, undone, above, pending, closed }
 })()
 
 // служба, отмеченная другим сразу после моей записи: своя правка ложится поверх прочитанного перед записью
