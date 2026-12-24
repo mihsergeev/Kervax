@@ -601,7 +601,7 @@ else
     else
         caddy_build="--build"
     fi
-    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null); }
+    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null && rm -f compose.yml.prev); }
     # built from the new file before it takes the place of the old one: a run cut short here builds again next time
     caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
@@ -611,9 +611,7 @@ else
     elif [ -n "$caddy_line" ]; then
         say "Updating caddy-docker-proxy in $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        if caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; then
-            rm -f "$CADDY_DIR/compose.yml.prev"
-        else
+        if ! { caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; }; then
             rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
             (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true

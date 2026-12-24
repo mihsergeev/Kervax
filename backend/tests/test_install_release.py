@@ -901,13 +901,17 @@ def test_quickstart_first_caddy_is_recognized_later(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     first = (c / "compose.yml").read_text()
+    prev = c / "compose.yml.prev"    # остался от оборванного обновления caddy
+    prev.write_text("old")
     assert _caddy_rebuilt(c, log) and "__PORTS__" not in first
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()})
     assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stdout + r.stderr
-    assert (c / "compose.yml").read_text() == first
+    assert (c / "compose.yml").read_text() == first and not prev.exists()
+    prev.write_text("old")
     # caddy остановлен: свой неизмененный файл поднимается без сборки
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
     assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stderr
+    assert not prev.exists()
 
 
 @posix
