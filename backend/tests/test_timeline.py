@@ -468,3 +468,45 @@ def test_migration_drops_repeats_only():
         left = [r[0] for r in conn.execute(sa.text("SELECT id FROM server_events ORDER BY id"))]
     # после перезагрузки то же ядро ждет снова - это новость, один раз
     assert left == [1, 2, 3, 6, 7, 8, 9, 10], left
+
+
+async def test_containers_with_dropped_fields_are_not_compared(tmp_path, monkeypatch):
+    """Имя или состояние выброшены приемом: "удален", "остановлен (?)" и потом "новый" - неправда."""
+    from app import report_shape
+    from app.report_data import INGEST_KEY
+
+    def rep(name="web", state="running", status="Up 2 hours"):
+        r = {"docker": {"containers": [{"name": name, "image": "nginx:1", "state": state, "status": status, "restarts": 0},
+                                       {"name": "db", "image": "postgres:18", "state": "running", "status": "Up 2 hours", "restarts": 0}]}}
+        if bad := report_shape.clean(r):
+            r[INGEST_KEY] = bad
+        return r
+
+    engine, factory = await _panel(tmp_path)
+    now = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+    async with factory() as s:
+        srv = Server(name="web-a", token_hash="t", enabled=True, last_seen=now, last_report=None)
+        s.add(srv)
+        await s.commit()
+        sid = srv.id
+    m = 0
+
+    async def kinds(r, ticks=4):
+        nonlocal m
+        for _ in range(ticks):
+            m += 2
+            await _tick(factory, sid, now + timedelta(minutes=m), r)
+        async with factory() as s:
+            return [(e.kind, e.obj) for e in await s.scalars(select_events(sid))]
+
+    junk = {"a": 1}
+    assert await kinds(rep(name=junk)) == [] == await kinds(rep())  # точка отсчета - целый список
+    for bad in ({"name": junk}, {"state": junk}, {"status": junk}):
+        assert await kinds(rep(**bad)) == [] == await kinds(rep()), bad
+    gone = rep(name=junk)
+    gone["docker"]["containers"][1]["image"] = "postgres:19"
+    assert await kinds(gone) == [("image", "db")]  # соседний контейнер сравнивается
+    done = rep()
+    done["docker"]["containers"].pop()
+    assert ("gone", "db") in await kinds(done)
+    await engine.dispose()

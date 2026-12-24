@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from app import unobserved
+
 PREFIX = "drive:"
 STATE = "drive_mute"
 # счетчики, рост которых значит "стало хуже" (errlog не тут: в журнал ошибок NVMe пишут и отказы
@@ -141,6 +143,8 @@ def replaced(block: dict, ser: str) -> bool:
     """Диска с этим серийником больше нет на ноде и он не числится пропавшим: заменили."""
     if _disk(block, ser) is not None:
         return False
+    if any("serial" in unobserved.lost(d) for k in ("disks", "missing") for d in block.get(k) or []):
+        return False  # чей-то серийник не прочитан: это мог быть он
     return not any(isinstance(m, dict) and str(m.get("serial") or "") == ser for m in block.get("missing") or [])
 
 

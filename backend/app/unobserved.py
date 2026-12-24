@@ -267,6 +267,10 @@ def keep(paths) -> list[str]:
     return (first + rest[:100] + second + strange[:UNKNOWN_MAX])[:report_data.INGEST_MAX]
 
 
+# блок уточняет чужой вид (кого убил OOM, сроки по датам из кластера): без него судим по остальному
+_AUX = frozenset({"extras.oom", "extras.kube-dates"})
+
+
 def silent(rep: object) -> frozenset[str]:
     """Из них - те, по которым и открывать нечего: данные прежние, блок helper'а пропал целиком или без времени (для
     правила это "helper молчит"), список репозиториев не пришел вовсе либо нехватка поля сама выглядит
@@ -276,7 +280,7 @@ def silent(rep: object) -> frozenset[str]:
         return out
     for path in map(str, rep.get(report_data.INGEST_KEY) or ()):
         parts = path.split(".")
-        if parts[0] == "extras" and (len(parts) == 2 or parts[2:] == ["ts"]):
+        if parts[0] == "extras" and (len(parts) == 2 or parts[2:] == ["ts"]) and ".".join(parts[:2]) not in _AUX:
             out |= of(path)
         for root in (path, ".".join(parts[:2])):
             out |= frozenset(_GUESS.get(root, "").split())

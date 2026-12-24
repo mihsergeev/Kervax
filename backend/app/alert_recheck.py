@@ -284,7 +284,8 @@ def server_left(server, kind: str, now: datetime) -> str | None:
     return fixed.left(server, kind, now)
 
 
-async def ingest(session, server, job_id: str, ok: bool, snapshot: dict, now: datetime) -> None:
+async def ingest(session, server, job_id: str, ok: bool, snapshot: dict, now: datetime,
+                 nulled: list[str] = ()) -> None:
     job = await session.scalar(select(AlertRecheck).where(AlertRecheck.id == job_id).with_for_update())
     if job is None or job.object_type != "server" or job.object_id != server.id:
         raise HTTPException(404, "Проверка не найдена")
@@ -301,7 +302,7 @@ async def ingest(session, server, job_id: str, ok: bool, snapshot: dict, now: da
     old, old_sw = server.last_report, server.sw_host
     try:
         # снимок ложится в отчет, как обычный: те же требования к виду полей. Выброшенное - не проверенное
-        if report_shape.clean(snapshot):
+        if report_shape.clean(snapshot) or nulled:
             raise ValueError("снимок с полями не того вида")
         apply_snapshot(server, job, snapshot)
         unobserved.reread(server.last_report, snapshot_fields(job.spec["source"]),

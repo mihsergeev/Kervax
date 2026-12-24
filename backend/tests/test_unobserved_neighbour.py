@@ -8,9 +8,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import collector, unobserved
+from app import collector, drive_mute, unobserved
 from app.models import AlertEvent, Server
-from app.report_data import INGEST_KEY, INGEST_MAX
+from app.report_data import INGEST_KEY, INGEST_MAX, LOST_KEY
 from tests.test_alert_repeat import _env
 from tests.test_api_access import _report, _server
 from tests.test_unobserved import _KUBE, DAY, JUNK, _taken
@@ -188,6 +188,18 @@ def _gpus(ts, n):
         ok, {**ok, "i": 1, "bus": "00000000:02:00.0", "remap_fail": bool(n)}]}}}
 
 
+def _drives(ts, n):
+    ok = {"dev": "sda", "model": "Demo HDD", "serial": "DEMO-1", "type": "sat", "err": "", "ok": True, "health": "PASSED", "crit": ""}
+    return {"extras": {"disk-health": {"v": 1, "ts": ts, "missing": [], "raid": [], "disks": [
+        ok, {**ok, "dev": "sdb", "serial": "DEMO-2", "health": "FAILED" if n else "PASSED"}]}}}
+
+
+def _raid(ts, n):
+    ok = {"dev": "md0", "state": "active", "level": "raid1", "total": 2, "active": 2, "failed": "", "members": "sda1 sdb1"}
+    return {"extras": {"disk-health": {"v": 1, "ts": ts, "missing": [], "disks": [], "raid": [
+        ok, {**ok, "dev": "md1", "active": 1 if n else 2}]}}}
+
+
 def _dumps(ts, n):
     ok = {"engine": "pg", "container": "shop-db", "dir": "/backup/pg", "files": 3, "size_bytes": 5000, "last_ts": ts - 7200,
           "keep": 3, "enabled_ts": ts - 30 * DAY}
@@ -222,6 +234,8 @@ CASES = {
     "custom": (_custom, ("extras", "custom-backups", "jobs"), "backup_custom"),
     "certs": (_certs, ("extras", "web-certs", "certs"), "web_cert"),
     "gpus": (_gpus, ("extras", "gpu", "gpus"), "gpu"),
+    "drives": (_drives, ("extras", "disk-health", "disks"), "disk_health"),
+    "raid": (_raid, ("extras", "disk-health", "raid"), "disk_health"),
     "logs": (_logs, ("extras", "logerr", "sources"), "log_errors"),
     # счетчики контейнеров и подов не связаны
     "docker-beside-pods": (_pod_restarts, ("docker", "containers"), "kube_restarts"),
@@ -262,7 +276,7 @@ async def _fleet(tmp_path, monkeypatch, make, spoils, ticks, back=0, since=0, un
                     if srv.name in spoils and since <= i < until:
                         spoils[srv.name](rep)
                         rep = _taken(rep)
-                        assert rep.get(INGEST_KEY), srv.name
+                        assert rep.get(INGEST_KEY) or srv.name in ("odd", "even"), srv.name
                     srv.last_seen, srv.last_report = t, rep
                 await s.commit()
             await collector.evaluate_servers(factory, cfg, t)
@@ -334,6 +348,25 @@ async def test_backup_alert_depends_only_on_its_own_fields(tmp_path, monkeypatch
     assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
 
 
+@pytest.mark.parametrize("case, block", (("units", "oom"), ("expiry", "kube-dates")))
+async def test_spoiled_side_block_does_not_silence_the_kind(tmp_path, monkeypatch, case, block):
+    """extras.oom и extras.kube-dates лишь уточняют: упавший юнит и истекающий сертификат видны и без них."""
+    def bad(value):
+        return lambda rep: rep.setdefault("extras", {}).update({block: value})
+
+    spoils = {"bad-ts": bad({"v": 1, "ts": JUNK}), "bad-block": bad("x")}
+    log = await _fleet(tmp_path, monkeypatch, CASES[case][0], spoils, 12)
+    assert {e[1] for e in log["web-a"]} == {CASES[case][2]}
+    assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
+
+
+def test_mute_of_a_disk_survives_an_unread_serial():
+    block = _taken(_drives(1766570400, 1))["extras"]["disk-health"]
+    assert drive_mute.replaced(block, "GONE")
+    block["disks"][0][LOST_KEY] = ["serial"]
+    assert not drive_mute.replaced(block, "GONE")
+
+
 @pytest.mark.parametrize("case", EACH)
 async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, case):
     spoils = _spoils(case, skip=EACH[case])
@@ -345,6 +378,45 @@ async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, 
 
     assert any(e[2] for e in each("web-a"))
     assert {n: each(n) for n in spoils if each(n) != each("web-a")} == {}
+
+
+# у вида один алерт на сервер (или своя выдержка внутри вида)
+WHOLE = [c for c in CASES if c not in EACH and c not in ("brokers", "jobs")]
+
+
+def _first(spoils):
+    return next((v for k, v in spoils.items() if k.startswith("bad-")), next(iter(spoils.values())))
+
+
+def _each_other(bad, when=0):
+    """Порча через отчет."""
+    seen = []
+
+    def do(rep):
+        seen.append(1)
+        if len(seen) % 2 == when:
+            bad(rep)
+    return do
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("case", WHOLE)
+async def test_neighbour_spoiled_every_other_report_only_delays_the_recovery(tmp_path, monkeypatch, case):
+    """Время кривых отчетов в выдержку отбоя не идет, но и накопленного по целым не сбрасывает."""
+    make, bad = CASES[case][0], _first(_spoils(case))
+    log = await _fleet(tmp_path, monkeypatch, make, {"odd": _each_other(bad), "even": _each_other(bad, 1)}, 27, back=60)
+    ends = {n: {e[1]: e[0] for e in log[n] if e[2]} for n in log}
+    assert ends["web-a"] and set(ends["odd"]) == set(ends["even"]) == set(ends["web-a"])
+    assert all(ends[n][k] >= at for n in ("odd", "even") for k, at in ends["web-a"].items())
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("case", WHOLE)
+async def test_trouble_seen_in_whole_reports_never_closes(tmp_path, monkeypatch, case):
+    """Кривая через отчет - сама больная запись: в целых отчетах беда видна, отбоя нет."""
+    make, bad = CASES[case][0], _first(_spoils(case, 1, -1))
+    log = await _fleet(tmp_path, monkeypatch, make, {"odd": _each_other(bad), "even": _each_other(bad, 1)}, 80, since=BEFORE + 27)
+    assert {n: log[n] for n in ("odd", "even") if log[n] != log["web-a"]} == {}
 
 
 async def _post(client, ah, rep):
@@ -404,6 +476,24 @@ async def test_out_of_range_and_too_deep_values_are_named(client, auth_headers):
     assert [unobserved.lost(c) for c in got["docker"]["containers"]] == [set(), {"restarts"}, {"state"}, set()]
     assert unobserved.lost(got["kube_expiry"][1]) == {"expires"} and "nulled" not in got
     assert unobserved.lost(got["extras"]["backup-server"]["repos"]["web-a"]) == {"check_ts"}
+
+
+async def test_marks_sent_by_the_node_are_removed(client, auth_headers):
+    """Отметку о выброшенном ставит только прием: присланная самой нодой прятала бы беду молча."""
+    sid, ah = await _server(client, auth_headers, "node-a")
+    ts = int(datetime.now(timezone.utc).timestamp())
+    rep = _report(**_docker(ts, 1), **_pods(ts, 1), **_failed_units(ts, 1))
+    recs = [*rep["docker"]["containers"], *rep["kube"]["pods"], *rep["extras"]["units"]["units"], rep["docker"], rep["extras"]]
+    for x in recs:
+        x[LOST_KEY] = ["*", "state", "since", "phase"]
+    rep["extras"]["own"] = [{"a": {"b": [{LOST_KEY: ["x"], "c": 1}]}}]
+    rep["docker"]["containers"][0]["state"] = JUNK
+    await _post(client, ah, rep)
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        got = (await s.get(Server, sid)).last_report
+    assert got[INGEST_KEY] == ["docker.containers.state"]
+    assert got["docker"]["containers"][0].pop(LOST_KEY) == ["state"]
+    assert LOST_KEY not in json.dumps(got) and got["extras"]["own"] == [{"a": {"b": [{"c": 1}]}}]
 
 
 async def test_unknown_blocks_do_not_push_out_what_alerts_need(client, auth_headers):
