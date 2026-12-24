@@ -891,7 +891,7 @@ def _list_build(servers: list[Server], every: list[Server], now: datetime, web_e
             o.kube_unmonitored = _unmonitored(s, index)
             # ключи заглушки до нового для пунктов "Требует действий" (app/home_mute.py): нужны только
             # главной, а она берет этот список
-            o.home_mutes = home_mute.keys(s, now, index, o.backup_audit)
+            o.home_mutes = home_mute.keys(s, now, index, o.backup_audit, o.sw_advice)
             # бэкап по http: на какой сервер бэкапов переводить на https и что мешает (кнопка в окне)
             o.backup_https = backup_target.https_view(s, every, visible_ids=visible_ids)
             bs = (s.last_report or {}).get("backup_server") or {}

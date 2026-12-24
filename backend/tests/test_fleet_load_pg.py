@@ -231,6 +231,44 @@ async def test_shared_work_never_returns_older_data():
     assert await work.get("k", make) == b"1"
 
 
+async def test_shared_work_does_not_queue_a_small_list_behind_a_big_one():
+    work, done, running, most = SharedWork(), [], 0, 0
+
+    async def make(name, sec):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(sec)
+        running -= 1
+        done.append(name)
+        return name.encode()
+
+    big = asyncio.create_task(work.get("all", lambda: make("big", 0.3)))
+    await asyncio.sleep(0.01)
+    assert await work.get("team", lambda: make("small", 0.01)) == b"small"
+    assert not big.done()
+    # разом - не больше двух, каждому набору прав - только свой ответ
+    names = [f"g{i}" for i in range(6)]
+    got = await asyncio.gather(*(work.get(n, lambda n=n: make(n, 0.02)) for n in names))
+    assert got == [n.encode() for n in names] and most == 2
+    assert await big == b"big" and not work._turns and not work._next  # noqa: SLF001
+
+
+async def test_list_counts_software_once_per_server(client, auth_headers, monkeypatch):
+    from app import software
+
+    for name in ("node-a", "node-b"):
+        _, ah = await _server(client, auth_headers, name)
+        docker = {"present": True, "access": True, "containers": [
+            {"name": "db", "image": "postgres:9.6", "state": "running", "status": "Up 3 days"}]}
+        assert (await client.post("/api/agent/report", headers=ah, json=_report(docker=docker))).status_code == 200
+    calls, real = [], software.inventory
+    monkeypatch.setattr(software, "inventory", lambda *a, **k: calls.append(1) or real(*a, **k))
+    rows = (await client.get("/api/servers", headers=auth_headers)).json()
+    assert len(calls) == 2
+    assert all(r["sw_advice"] and any("sw" in k for k in r["home_mutes"].values()) for r in rows)
+
+
 def test_own_backups_are_evaluated_once_per_card(monkeypatch):
     calls = []
     orig = custom_backups.evaluate

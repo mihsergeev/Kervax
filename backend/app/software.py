@@ -124,7 +124,12 @@ def product_name(p: str) -> str:
 def norm(v) -> str:
     """Версия из строки образа или пакета: эпоха dpkg и jdk- долой, только цифры с точками
     (1:10.6.16+maria~ubu2204 -> 10.6.16, jdk8u412-b08 -> 8, v2.11.57 -> 2.11.57)."""
-    s = re.sub(r"^\d+:", "", str(v or "").strip().lower())
+    return _norm(str(v or ""))
+
+
+@lru_cache(maxsize=8192)
+def _norm(v: str) -> str:
+    s = re.sub(r"^\d+:", "", v.strip().lower())
     s = re.sub(r"^(jdk-?|v)", "", s)
     m = re.match(r"\d+(?:\.\d+){0,3}", s)
     return m.group(0) if m else ""
