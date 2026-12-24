@@ -534,15 +534,14 @@ OLD
 
 # The docker network the panel joins for caddy (KERVAX_CADDY_NETWORK). caddy of this script looks for
 # sites in "caddy"; someone else's may look in another one, and the panel in "caddy" would then be
-# up and unreachable. A name of your own in .env or in the environment of this script stays with such
-# a caddy, with a warning if that caddy does not look there; caddy of this script looks in no other than "caddy".
+# up and unreachable. A name of your own in .env or in the environment of this script stays, with a
+# warning if the running caddy does not look there: compose.override.yml may change where ours looks.
 CADDY_NET=${KERVAX_CADDY_NETWORK:-}
 [ -n "$CADDY_NET" ] || CADDY_NET=$(env_get KERVAX_CADDY_NETWORK)
 CADDY_NET=${CADDY_NET:-caddy}
-unset KERVAX_CADDY_NETWORK    # compose takes it from the environment before .env, which gets the name chosen here
 docker network inspect "$CADDY_NET" >/dev/null 2>&1 || die "there is no docker network $CADDY_NET, and the panel is told to join it (KERVAX_CADDY_NETWORK in $DIR/.env).
   Put the network your caddy looks for sites in there (docker network ls). The panel was not touched"
-caddy_network() {   # the network that caddy $1 looks in
+caddy_network() {   # the network that caddy $1 looks in; with $2 (the panel has one already) only compared
     nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
         | sed -n 's/^CADDY_INGRESS_NETWORKS=//p' | tr ',' ' ')
     if [ -z "$nets" ]; then
@@ -553,7 +552,7 @@ caddy_network() {   # the network that caddy $1 looks in
         many=0
     fi
     case " $nets " in *" $CADDY_NET "*) return 0 ;; esac
-    if [ "$CADDY_NET" != caddy ]; then
+    if [ "$CADDY_NET" != caddy ] || [ -n "${2:-}" ]; then
         [ -n "$nets" ] || return 0
         say "WARNING: caddy ($1) does not look for sites in the docker network $CADDY_NET"
         echo "  The panel joins it because of KERVAX_CADDY_NETWORK=$CADDY_NET in $DIR/.env, caddy looks in: ${nets% }."
@@ -580,7 +579,7 @@ if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; };
     say "WARNING: caddy-docker-proxy is running, but not from this script's $CADDY_DIR/compose.yml"
     echo "  (${caddy_wd:-started outside docker compose}). It is not updated here: keep it up to date"
     echo "  yourself, the panel only needs the docker network it looks for sites in."
-    caddy_network "${caddy_line%% *}"
+    caddy_network "${caddy_line%% *}" "$(env_get KERVAX_CADDY_NETWORK)"
     # published on IPv6 as well, while the network has none: docker passes such a client on from the gateway
     NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
     if [ "$NET_IPV6" != "true" ] && docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{.HostIp}} {{end}}{{end}}' \
@@ -599,12 +598,6 @@ elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
     echo "  The file is left as it is. Start your caddy-docker-proxy yourself: the panel needs one"
     echo "  in the 'caddy' network to be reachable over https."
 else
-    if [ "$CADDY_NET" != caddy ]; then
-        say "KERVAX_CADDY_NETWORK is changed from $CADDY_NET to caddy"
-        echo "  The caddy in $CADDY_DIR is this script's: it looks for sites in the docker network 'caddy' only,"
-        echo "  and a panel in $CADDY_NET would answer 503."
-        CADDY_NET=caddy
-    fi
     mkdir -p "$CADDY_DIR"
     caddy_write "$CADDY_DIR/compose.yml.new"
     # rebuilt when the file changed or was last built in another week: the Alpine packages of the image
@@ -641,6 +634,8 @@ else
         [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
         caddy_up || die "caddy failed to start"
     fi
+    ct=$(caddy_running)
+    [ -z "$ct" ] || caddy_network "${ct%% *}" compare
 fi
 
 # ── 5. Repository ────────────────────────────────────────────────────────────

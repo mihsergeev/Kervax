@@ -535,15 +535,14 @@ OLD
 
 # Сеть docker, в которую панель входит ради caddy (KERVAX_CADDY_NETWORK). Caddy этого скрипта ищет
 # сайты в сети caddy, чужой может искать в другой, и панель из сети caddy работала бы, но была
-# недоступна. Свое имя в .env или в окружении скрипта при чужом caddy остается, с предупреждением, если он
-# там не ищет; caddy этого скрипта ищет только в сети caddy.
+# недоступна. Свое имя в .env или в окружении скрипта остается, с предупреждением, если работающий
+# caddy там не ищет: где ищет наш, может менять compose.override.yml.
 CADDY_NET=${KERVAX_CADDY_NETWORK:-}
 [ -n "$CADDY_NET" ] || CADDY_NET=$(env_get KERVAX_CADDY_NETWORK)
 CADDY_NET=${CADDY_NET:-caddy}
-unset KERVAX_CADDY_NETWORK    # окружение для compose важнее .env, а имя, выбранное здесь, пишется туда
 docker network inspect "$CADDY_NET" >/dev/null 2>&1 || die "сети docker $CADDY_NET нет, а панель должна в нее войти (KERVAX_CADDY_NETWORK в $DIR/.env).
   Впишите туда сеть, в которой ваш caddy ищет сайты (docker network ls). Панель не тронута"
-caddy_network() {   # сеть, в которой ищет caddy $1
+caddy_network() {   # сеть, в которой ищет caddy $1; с $2 (у панели сеть уже задана) только сверяется
     nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
         | sed -n 's/^CADDY_INGRESS_NETWORKS=//p' | tr ',' ' ')
     if [ -z "$nets" ]; then
@@ -554,7 +553,7 @@ caddy_network() {   # сеть, в которой ищет caddy $1
         many=0
     fi
     case " $nets " in *" $CADDY_NET "*) return 0 ;; esac
-    if [ "$CADDY_NET" != caddy ]; then
+    if [ "$CADDY_NET" != caddy ] || [ -n "${2:-}" ]; then
         [ -n "$nets" ] || return 0
         say "ВНИМАНИЕ: caddy ($1) не ищет сайты в сети docker $CADDY_NET"
         echo "  Панель входит в нее из-за KERVAX_CADDY_NETWORK=$CADDY_NET в $DIR/.env, а caddy ищет в: ${nets% }."
@@ -581,7 +580,7 @@ if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; };
     say "ВНИМАНИЕ: caddy-docker-proxy запущен, но не из $CADDY_DIR/compose.yml этого скрипта"
     echo "  (${caddy_wd:-запущен не через docker compose}). Здесь он не обновляется: обновляйте"
     echo "  его сами, панели от него нужна только сеть docker, в которой он ищет сайты."
-    caddy_network "${caddy_line%% *}"
+    caddy_network "${caddy_line%% *}" "$(env_get KERVAX_CADDY_NETWORK)"
     # порты открыты и по IPv6, а в сети его нет: такого клиента docker передает с адреса шлюза
     NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
     if [ "$NET_IPV6" != "true" ] && docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{.HostIp}} {{end}}{{end}}' \
@@ -600,12 +599,6 @@ elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
     echo "  Файл оставлен как есть. Поднимите свой caddy-docker-proxy сами: без него в сети"
     echo "  caddy панель не откроется по https."
 else
-    if [ "$CADDY_NET" != caddy ]; then
-        say "KERVAX_CADDY_NETWORK меняется с $CADDY_NET на caddy"
-        echo "  caddy в $CADDY_DIR - из этого скрипта: он ищет сайты только в сети docker caddy,"
-        echo "  и панель в $CADDY_NET отвечала бы 503."
-        CADDY_NET=caddy
-    fi
     mkdir -p "$CADDY_DIR"
     caddy_write "$CADDY_DIR/compose.yml.new"
     # пересобирается, если изменился файл или последняя сборка была на другой неделе: пакеты Alpine
@@ -642,6 +635,8 @@ else
         [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
         caddy_up || die "caddy не поднялся"
     fi
+    ct=$(caddy_running)
+    [ -z "$ct" ] || caddy_network "${ct%% *}" compare
 fi
 
 # ── 5. Репозиторий ───────────────────────────────────────────────────────────

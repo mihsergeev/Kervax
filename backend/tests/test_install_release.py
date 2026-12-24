@@ -374,7 +374,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         _stub(b, "cp", f'"{real_cp}" "$@" || exit $?\nfor last; do :; done\n'
                        'case "$last" in *.env.first) stat -c %a "$last" >> "$MODES" ;; esac\n')
         # строка лога: аргументы, KERVAX_DEPS_EPOCH из окружения и каталог, где вызван docker
-        _stub(b, "docker", 'echo "docker $*${KERVAX_DEPS_EPOCH:+ [epoch=$KERVAX_DEPS_EPOCH]}${KERVAX_CADDY_NETWORK:+ [net=$KERVAX_CADDY_NETWORK]} @$PWD" >> "$LOG"\n'
+        _stub(b, "docker", 'echo "docker $*${KERVAX_DEPS_EPOCH:+ [epoch=$KERVAX_DEPS_EPOCH]} @$PWD" >> "$LOG"\n'
                            'case "$1" in\n'
                            '  --version) echo "Docker version 0.0.0-test" ;;\n'
                            # сети $NO_NET нет
@@ -1846,27 +1846,41 @@ def test_quickstart_does_not_take_any_proxy_of_the_caddy_directory(name, img, ar
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
-def test_quickstart_repairs_the_network_where_caddy_does_not_look(name, tmp_path):
-    # Было: чужая сеть, записанная в .env прошлым запуском, оставалась навсегда
+def test_quickstart_never_changes_the_network_of_env(name, tmp_path):
+    # Было: при caddy этого скрипта сеть из .env менялась на caddy, а compose.override.yml мог велеть ему искать в web
     c = _caddy_dir(tmp_path, OLD_CADDY)
     own = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
-    r, d, _ = _quickstart(name, tmp_path, [], env_extra=own)
+    web, home = {"CADDY_ENV": "CADDY_INGRESS_NETWORKS=web"}, {"CADDY_ENV": "CADDY_INGRESS_NETWORKS=caddy"}
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**own, **home})
+    assert r.returncode == 0 and "KERVAX_CADDY_NETWORK" not in r.stdout, r.stdout + r.stderr
     _set_env(d, "KERVAX_CADDY_NETWORK", "web")
-    r, d, _ = _quickstart(name, tmp_path, [], env_extra=own)
-    # caddy этого скрипта ищет только в своей сети
-    assert r.returncode == 0 and "KERVAX_CADDY_NETWORK" in r.stdout, r.stdout + r.stderr
-    assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=caddy"]
-    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=192.0.2.1"]
-    # имя из окружения скрипта не доходит до compose: для него оно важнее .env
-    r, d, log = _quickstart(name, tmp_path, [], env_extra={**own, "KERVAX_CADDY_NETWORK": "web"})
-    assert r.returncode == 0 and not re.search(r"docker compose -f .*\[net=web\]", log), r.stdout + r.stderr
-    assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=caddy"]
-    # при чужом caddy имя могли задать намеренно: оно остается, но ключ и сеть caddy названы
-    _set_env(d, "KERVAX_CADDY_NETWORK", "web")
-    for nets, said in (("caddy ", True), ("caddy web ", False), ("host ", False)):
-        r, d, _ = _quickstart(name, tmp_path, [], env_extra={"CADDY_WD": "/srv/proxy", "CADDY_NETS": nets})
-        assert r.returncode == 0 and _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"], r.stdout + r.stderr
-        assert ("KERVAX_CADDY_NETWORK=web" in r.stdout) == said, r.stdout
+    _set_env(d, "KERVAX_PROXY_GATEWAY", "192.0.2.9")
+    before = (d / ".env").read_bytes()
+    foreign = {"CADDY_WD": "/srv/proxy"}
+    for caddy, said in (({**own, **web}, 0), ({**own, **home}, 1), ({**own, "CADDY_NETS": "host "}, 0), ({**foreign, **home}, 1),
+                        ({**foreign, "CADDY_NETS": "caddy web "}, 0), ({**foreign, "CADDY_NETS": "host "}, 0)):
+        r, d, _ = _quickstart(name, tmp_path, [], env_extra=caddy)
+        assert r.returncode == 0 and (d / ".env").read_bytes() == before, r.stdout + r.stderr
+        assert r.stdout.count("KERVAX_CADDY_NETWORK=web") == said, (caddy, r.stdout)
+        assert not said or f"{d}/.env" in r.stdout and re.search("(looks in|ищет в): caddy\\.", r.stdout), r.stdout
+    # и caddy, вписанный при первой установке, тоже остается
+    _set_env(d, "KERVAX_CADDY_NETWORK", "caddy")
+    _set_env(d, "KERVAX_PROXY_GATEWAY", "192.0.2.1")
+    before = (d / ".env").read_bytes()
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**foreign, **web})
+    assert r.returncode == 0 and (d / ".env").read_bytes() == before, r.stdout + r.stderr
+    assert r.stdout.count("KERVAX_CADDY_NETWORK=caddy") == 1, r.stdout
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("running", [{"NO_CADDY": "1"}, {"CADDY_WD": "/srv/proxy", "CADDY_ENV": "CADDY_INGRESS_NETWORKS=web"}])
+def test_quickstart_first_run_takes_the_network_from_the_environment(name, running, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={
+        **running, "KERVAX_CADDY_DIR": (tmp_path / "srv-caddy").as_posix(), "KERVAX_CADDY_NETWORK": "web"})
+    assert r.returncode == 0 and "KERVAX_CADDY_NETWORK=web" not in r.stdout, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"]
+    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=192.0.2.9"]
 
 
 def _path_without(tmp_path: Path, *tools: str) -> str:
