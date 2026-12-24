@@ -8404,6 +8404,7 @@ async def _evaluate_servers_serial(
 ) -> None:
     """Оффлайн-детект и пороговые алерты серверов (по одному алерту на условие,
     recovery при возврате в норму). Каналы/тихие часы — как у остальных алертов."""
+    from app import notification_store
     from app.models import NotificationEvent, NotificationStream
 
     async with session_factory() as session:
@@ -8634,6 +8635,9 @@ async def _evaluate_servers_serial(
     rec_apply: list[tuple[int, str, object]] = []
     # объявленное закрыто молча, потому что все заглушено: в историю алертов - строкой закрытия
     quiet_closed: list[tuple[Server, str, str]] = []
+    # то же у контейнеров, юнитов в цикле и очередей: (сервер, вид, имя, почему). Их ленту закрываем
+    # вместе с состоянием: по ней сборщик узнает, открыт ли алерт
+    inst_closed: list[tuple[Server, str, str, str]] = []
     # известные проблемы, которые сборщик обновил или закрыл: (sid, вид, at записи, новая|None)
     known_upd: list[tuple[int, str, str | None, dict | None, str]] = []
     # отметки напоминаний известных проблем: пишутся вместе с fire_apply, после доставки
@@ -9863,7 +9867,25 @@ async def _evaluate_servers_serial(
         # сокету (у оффлайна данные протухли — это покрывает offline-алерт).
         dk = (s.last_report or {}).get("docker") or {}
         online_now = seen_online(s, now)
-        if dk.get("access") and online_now and (dk.get("containers") or []):
+
+        def gone_instances(kinds: tuple[str, ...], seen: set[str], why: str) -> None:
+            """Открытые алерты о том, чего в отчете больше нет (контейнер удалили). Сразу не закрываем:
+            пересозданный через минуту контейнер - то же место, и ему нужен отбой "снова работает"."""
+            was = st.get(_INST_GONE) or {}
+            left = {k: v for k, v in was.items() if k.partition(":")[0] not in kinds}
+            for (sid, kind, name), phase in instance_phases.items():
+                if sid != s.id or kind not in kinds or not phase or name in seen:
+                    continue
+                since = _parse_iso(str(was.get(f"{kind}:{name}") or "")) or now
+                if (now - since).total_seconds() >= _INST_GONE_S:
+                    inst_closed.append((s, kind, name, why))
+                else:
+                    left[f"{kind}:{name}"] = since.isoformat()
+            if left != was:
+                apply(s.id, _INST_GONE, left or None)
+
+        # пустому списку верим, только когда агент говорит, что прочел его целиком
+        if dk.get("access") and online_now and (dk.get("containers") or dk.get("containers_complete")):
             r_down, r_loop = rules.get("docker_down"), rules.get("docker_loop")
             _ss = getattr(s, "alert_sustain_seconds", None)
             sustain_s = _SUSTAIN_DEFAULT if _ss is None else max(int(_ss), 0)
@@ -9910,7 +9932,7 @@ async def _evaluate_servers_serial(
                 loop_rec = (r_loop and r_loop["enabled"] and "docker_loop" not in own_mutes and _rule_scope_ok(r_loop, s)
                             and name not in dm_loop)
                 loop_ok = loop_rec and "docker_loop" not in mutes
-                if looping and not was_loop and loop_ok:
+                if looping and not was_loop and loop_ok and can_send:
                     ctx = {"container": name, "restarts": len(loops),
                            "window": round(_DOCKER_LOOP_WINDOW / 60), "policy": policy or "no", "state": state,
                            "_instance": name}
@@ -9923,6 +9945,8 @@ async def _evaluate_servers_serial(
                         recoveries.append(instance_back(s, "docker_loop", name,
                             fixed_mod.recovery_text("docker_loop", fix_now["docker_loop"])
                             if "docker_loop" in fix_now else f"{name} больше не перезапускается"))
+                    else:
+                        inst_closed.append((s, "docker_loop", name, "утих под заглушкой"))
                     cs["alerted_loop"] = False
                 # «упал»: не работает и это авария (docker_down_why: не остановлен руками),
                 # держится ≥ sustain
@@ -9938,7 +9962,7 @@ async def _evaluate_servers_serial(
                     started = _parse_iso(since)
                     held = (now - started).total_seconds() if started else 0.0
                     cs["down"] = held >= sustain_s  # лежит дольше выдержки, ушло сообщение или нет
-                    if held >= sustain_s and not was_down and down_ok:
+                    if held >= sustain_s and not was_down and down_ok and can_send:
                         # перед этим - без событий самого контейнера: что он упал, и так понятно
                         fires.append(await _with_before(session_factory, srv_fire(
                             s, "docker_down", r_down,
@@ -9954,11 +9978,16 @@ async def _evaluate_servers_serial(
                             back = (f"контейнер {name} снова работает" if state == "running"
                                     else f"контейнер {name} остановлен штатно, тревога снята")
                             recoveries.append(instance_back(s, "docker_down", name, back))
+                        else:
+                            # отбой после снятия заглушки пришел бы через дни, а новое падение под ней
+                            # сошло бы за прежнее
+                            inst_closed.append((s, "docker_down", name, "поднялся под заглушкой"))
                         cs["alerted_down"] = False
                 dstate[name] = cs
             # контейнеры, пропавшие из списка (удалены/пересозданы) — чистим состояние
             for gone in [n for n in dstate if n not in seen_names]:
                 dstate.pop(gone, None)
+            gone_instances(("docker_down", "docker_loop"), seen_names, "контейнера больше нет")
             if dstate != (st.get("docker") or {}):
                 apply(s.id, "docker", dstate)
 
@@ -9986,7 +10015,7 @@ async def _evaluate_servers_serial(
                 # отметили "починили" (app/fixed.py): перезапуски до отметки не в счет
                 hits = unit_loop_hits(cs, now, fixed_mod.after(s, "unit_loop"))
                 quiet = name in muted_u or not (ul_rec if alert_category.infra_unit(name) else ul_ok)
-                if len(hits) >= _UNIT_LOOP_MIN and not cs["alerted"] and not quiet:
+                if len(hits) >= _UNIT_LOOP_MIN and not cs["alerted"] and not quiet and can_send:
                     count, why = unit_loop_text(u, hits)
                     fires.append(srv_fire(s, "unit_loop", ul_rule, {
                         "unit": name, "count": count, "window": _UNIT_LOOP_WINDOW // 60, "why": why, "_lvl": 2,
@@ -9998,6 +10027,8 @@ async def _evaluate_servers_serial(
                         recoveries.append(instance_back(s, "unit_loop", name,
                             fixed_mod.recovery_text("unit_loop", fix_now["unit_loop"])
                             if "unit_loop" in fix_now else f"{name} больше не перезапускается"))
+                    else:
+                        inst_closed.append((s, "unit_loop", name, "утих под заглушкой"))
                     cs["alerted"] = False
                 ustate[name] = cs
             # юнит пропал из списка: счетчик обнулили ручным restart, юнит убрали, перезагрузка
@@ -10005,6 +10036,8 @@ async def _evaluate_servers_serial(
                 cs = ustate.pop(gone)
                 if cs.get("alerted") and ul_rec and gone not in muted_u:
                     recoveries.append(instance_back(s, "unit_loop", gone, f"{gone} больше не перезапускается"))
+                elif cs.get("alerted"):
+                    inst_closed.append((s, "unit_loop", gone, "утих под заглушкой"))
             if ustate != (st.get("unit_loops") or {}):
                 apply(s.id, "unit_loops", ustate)
 
@@ -10073,8 +10106,11 @@ async def _evaluate_servers_serial(
         # КАЖДУЮ очередь: очередей десятки, и одна разбухшая не должна глушить
         # остальные, а вернувшаяся в норму обязана дать отбой сама по себе.
         qr = rules.get("queue")
-        # под заглушкой сервисных (svc_mute) блок идет ради отбоя объявленного, новое не шлется
-        if online_now and qr and qr["enabled"] and "queue" not in own_mutes and _rule_scope_ok(qr, s):
+        # под заглушкой сервисных (svc_mute) блок идет ради отбоя объявленного, новое не шлется; под
+        # заглушкой самого вида и при выключенном правиле - ради состояния: разобралась - закрыта молча,
+        # иначе "снова в норме" приходило в день снятия заглушки, а новая беда сходила за прежнюю
+        if online_now and qr:
+            q_rec = qr["enabled"] and "queue" not in own_mutes and _rule_scope_ok(qr, s)
             qstate = dict(st.get("queues") or {})
             # с какого момента очередь подряд выше порога: глубина у порога давала тревогу и отбой на
             # соседних тиках (у queue_stuck это лечили выдержкой в 1.8.9)
@@ -10089,12 +10125,17 @@ async def _evaluate_servers_serial(
                     key = queue_key(src, q)
                     seen_q.add(key)
                     thr = queue_threshold(s, key)
-                    # порога нет — очередь не сторожим; заглушенная (насовсем или на время) молчит,
-                    # состояние держим: после мьюта переполненная не придет второй раз
-                    if thr <= 0 or key in qmuted:
-                        continue
                     depth = queue_depth(q)
                     was = bool(qstate.get(key))
+                    # порога нет — очередь не сторожим; заглушенная (насовсем или на время) молчит,
+                    # состояние держим, пока не разобралась: после мьюта переполненная не придет второй
+                    # раз, а разобранная под ним и выросшая снова - новая беда
+                    if thr <= 0 or key in qmuted:
+                        if was and (thr <= 0 or depth < thr * _QUEUE_CLEAR):
+                            qstate[key] = False
+                            qsince.pop(key, None)
+                            inst_closed.append((s, "queue", key, "порог выключен" if thr <= 0 else "разобралась под заглушкой"))
+                        continue
                     canonical = instance_phases.get((s.id, "queue", key))
                     if canonical is not None and not st.get(f"{alert_mode.MARK}queue:{key}"):
                         if not canonical and was:
@@ -10107,7 +10148,7 @@ async def _evaluate_servers_serial(
                         qsince.pop(key, None)
                     over = _parse_iso(str(qsince.get(key) or ""))
                     held = over is not None and (now - over).total_seconds() >= _QUEUE_HOLD_S
-                    if depth >= thr and held and not was and not warm and "queue" not in mutes:
+                    if depth >= thr and held and not was and not warm and q_rec and "queue" not in mutes and can_send:
                         # на прогреве потребители еще встают: переросла и не разобралась - после
                         ctx = {"queue": q.get("name") or "?", "source": src or "rabbitmq",
                                "value": depth, "threshold": thr, "_instance": key}
@@ -10115,14 +10156,19 @@ async def _evaluate_servers_serial(
                         qstate[key] = True
                     elif depth < thr * _QUEUE_CLEAR and was:
                         # отбой - ниже линии снятия, а не просто ниже порога
-                        recoveries.append(instance_back(s, "queue", key,
-                            f"очередь {q.get('name') or '?'} снова в норме, {depth}"))
+                        if q_rec:
+                            recoveries.append(instance_back(s, "queue", key,
+                                f"очередь {q.get('name') or '?'} снова в норме, {depth}"))
+                        else:
+                            inst_closed.append((s, "queue", key, "разобралась под заглушкой"))
                         qstate[key] = False
             # очередь удалили/переименовали — состояние по ней больше не нужно
             for gone in [k for k in qstate if k not in seen_q]:
                 qstate.pop(gone, None)
             for gone in [k for k in qsince if k not in seen_q]:
                 qsince.pop(gone, None)
+            if seen_q:  # пустой список - скорее не ответил брокер, чем удалили все очереди
+                gone_instances(("queue",), seen_q, "очереди больше нет")
             if qstate != (st.get("queues") or {}):
                 apply(s.id, "queues", qstate)
             if qsince != (st.get("queues_since") or {}):
@@ -10366,7 +10412,7 @@ async def _evaluate_servers_serial(
     for s in servers:
         lens = (len(fires), len(fire_apply), len(recoveries), len(rec_apply), len(known_upd), len(known_add),
                 len(mute_lift), len(kexp_upd), len(marks), len(quiet_closed), len(mute_swap), len(known_remind),
-                len(fixed_upd), len(snooze_put))
+                len(fixed_upd), len(snooze_put), len(inst_closed))
         st0, was_changed = dict(cur_by_id[s.id]), s.id in changed_ids
         try:
             await one_server(s)
@@ -10374,7 +10420,8 @@ async def _evaluate_servers_serial(
             log.exception("серверные алерты: оценка сервера %s упала, сервер пропущен", s.name)
             failed.append(s.name)
             for lst, n in zip((fires, fire_apply, recoveries, rec_apply, known_upd, known_add, mute_lift,
-                               kexp_upd, marks, quiet_closed, mute_swap, known_remind, fixed_upd, snooze_put), lens):
+                               kexp_upd, marks, quiet_closed, mute_swap, known_remind, fixed_upd, snooze_put,
+                               inst_closed), lens):
                 del lst[n:]
             marks.append((s.id, *lens[:4]))
             cur_by_id[s.id] = st0
@@ -10552,6 +10599,17 @@ async def _evaluate_servers_serial(
         if fire_ok or fire_ack(sid, key) or (sid in oom_finished and key.startswith("oom_")):
             apply(sid, key, value)
     known_upd.extend(entry for entry in known_remind if fire_ok or fire_ack(entry[0], "known"))
+    for i, m in enumerate(fires):
+        name = (getattr(m, "notice", None) or {}).get("instance")
+        if name is None or fire_ok or i in fire_finished or i in fire_accepted:
+            continue
+        # контейнер, юнит в цикле, очередь: отметку ставит тот же проход, что и сообщение, а его не
+        # приняли (слать некуда) - придет, когда будет куда
+        sid = message_owners[id(m)]
+        where, flag = _INST_STATE[m.kind]
+        box = dict(cur_by_id[sid].get(where) or {})
+        box[name] = {**(box.get(name) or {}), flag: False} if flag else False
+        apply(sid, where, box)
 
     rec_finished: set[int] = set()
     rec_ok = await alerts.dispatch(cfg, can_send, recoveries, threshold, parse_mode="HTML",
@@ -10563,8 +10621,15 @@ async def _evaluate_servers_serial(
             apply(sid, key, value)
 
     if changed_ids or known_upd or known_add or onboard_closed or mute_lift or kexp_upd or quiet_closed or mute_swap \
-            or fixed_upd:
+            or fixed_upd or inst_closed:
         async with session_factory() as session:
+            for qs, qk, name, why in inst_closed:
+                if await notification_store.close(session, f"server:{qs.id}:{qk}:{name}"):
+                    session.add(AlertEvent(
+                        kind=qk[:40], target=qs.name[:255], section=_ALERT_SECTION.get(qk, "servers")[:20],
+                        grp=(qs.group_name or "")[:255], recovery=True,
+                        text=f"{qs.name}: {settings_store.SERVER_ALERT_KINDS.get(qk, (qk,))[0]} - {name}, "
+                             f"закрыто без отбоя, {why}"[:4000]))
             for qs, qk, why in quiet_closed:
                 if any(sid == qs.id and k == qk for sid, k, _v in rec_apply if k == qk) and int(
                         cur_by_id[qs.id].get(qk) or 0):

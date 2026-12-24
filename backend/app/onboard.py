@@ -19,6 +19,8 @@
 
 from datetime import datetime, timedelta, timezone
 
+from app import alert_mode
+
 ONBOARD_MAX = timedelta(days=1)
 KNOWN_TEXT = "было при подключении"
 # виды, которые уходят алертом и во время подключения
@@ -81,6 +83,12 @@ def split(sid: int, msgs: list, states: list, now_apply: list) -> tuple[list, li
     Отметки придержанных событий пишутся сразу, как будто сообщение дошло: после закрытия
     подключения старое не придет."""
     keep = [m for m in msgs if msg_ok(getattr(m, "kind", ""))]
+    for m in msgs:
+        notice = getattr(m, "notice", None) or {}
+        if not msg_ok(getattr(m, "kind", "")) and notice.get("instance") is not None:
+            # контейнер, юнит в цикле, очередь: отметка "промолчали" (app/alert_mode.py)
+            now_apply.append((sid, f"{alert_mode.MARK}{m.kind}:{notice['instance']}",
+                              None if notice.get("phase") == "recovery" else 1))
     kept_states = []
     for e in states:
         if keep and state_kept(e[1]):
