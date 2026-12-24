@@ -117,7 +117,13 @@ fi
 # 0.47: rest-server 0.15.0 (a failed htpasswd reload is retried: a removed user or an old password
 #       could stay valid until the next change of the file). update-image also updates the TLS
 #       rest-server, which is a compose project of its own and used to stay on the old image.
-KERVAX_SETUP_VERSION=0.47  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.48: before a cleanup the snapshots are compared with the ones seen by the previous one: a new one
+#       dated in the future or from before that cleanup puts it on hold until prune-suspects and
+#       prune-accept (a client can add snapshots with any time to an append-only repository).
+#       Requests from the panel run with HOME set: restic 0.20 does not start without it, and
+#       connecting an existing client again was refused as "the password does not open it"; any
+#       other reason restic gives is passed on now.
+KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
 # helper lands where it belongs without anyone editing the playbook.
@@ -152,6 +158,8 @@ cat > "$HELPER.new" <<'HELPER_EOF'
 #!/usr/bin/env bash
 # Kervax backup-server helper (root): read-only stats plus narrow client provisioning.
 set -euo pipefail
+# a systemd service has no HOME, and restic without it ends with "unable to locate cache directory"
+export HOME="${HOME:-/root}"
 
 DATA=/app/rest-server/data
 HTPASSWD="$DATA/.htpasswd"
@@ -375,6 +383,8 @@ SNAP_STATE=/var/lib/kervax/bsrv-snaps
 # Snapshot groups of a repository (host and tags), written by its prune script once a night:
 # stats have no repository password and must not run restic every minute anyway.
 GROUPS_DIR=/var/lib/kervax/bsrv-groups
+# snapshots seen by the last cleanup of a repository, kept by its prune script (<name>.snaps)
+SNAP_SEEN_DIR=/var/lib/kervax/bsrv-check
 # The error of the last cleanup run of a repository, when it failed or skipped the cleanup: what
 # the panel shows next to "cleanup is not working". The run's own ERROR or SAFETY line first
 # (repo not accessible, with the restic reason since 0.30), otherwise the last restic Fatal or
@@ -807,6 +817,7 @@ write_prune_script() {
     printf 'METRICS_FILE=%q\n' "$NE_METRICS_DIR/restic_server_$name.prom"
     printf 'METRICS_FILE_ALT=%q\n' "$METRICS_DIR/restic_server_$name.prom"
     printf 'GROUPS_FILE=%q\n' "$GROUPS_DIR/$name.json"
+    printf 'HELPER=%q\n' "$HELPER_PATH"
     printf 'KEEP=(--keep-last %q --keep-daily %q --keep-weekly %q --keep-monthly %q)\n' "$kl" "$kd" "$kw" "$km"
     if [ -n "$STORAGE_MOUNT" ]; then
       printf '"%s" storage-dir >/dev/null || exit 2\n' "$HELPER_PATH"
@@ -880,6 +891,54 @@ os.replace(out + ".tmp", out)
 '
 check_state_read
 
+# Clients cannot remove anything from their repository, but they can add a snapshot with any time
+# in it, and the policy keeps the newest ones: a node that was broken into must not be able to make
+# this cleanup remove the real history. So before every cleanup the snapshots are compared with
+# the ones seen by the previous one. A new snapshot dated in the future, or from before that
+# cleanup, stops it until somebody has looked: --suspects lists them, --accept takes them. The
+# cleanup needs the repository to itself, so an ordinary backup is never older than the last one,
+# however long it runs; two days are left for a clock that is off. The first run after the update
+# has nothing to compare with and only looks for the future ones, and so does a repository none of
+# the seen snapshots is in: another one was put in its place.
+SEEN="$(dirname "$CHECK_STATE")/${CLIENT}.snaps"
+snap_list() {  # "<id> <unix time>" of every snapshot; the quotes inside JSON strings are escaped
+  local j rows
+  j="$("$BIN" snapshots --json 2>/dev/null)" || return 1
+  rows="$(printf '%s' "$j" | grep -oE '[{]"time":"[^"]*"|"id":"[0-9a-f]{64}"' \
+    | awk -F'"' '/"time":/ { t = $4; sub(/\.[0-9]+/, "", t); next } { print $4, t }')"
+  [ -n "$rows" ] || { [[ "$j" =~ ^(\[\]|null)?[[:space:]]*$ ]]; return; }
+  paste -d' ' <(cut -d' ' -f1 <<<"$rows") <(cut -d' ' -f2 <<<"$rows" | date -f - +%s 2>/dev/null)
+}
+snap_suspects() {  # $1 snap_list in a file -> the ones that do not fit
+  local seen="$SEEN"; [ -f "$seen" ] || seen=/dev/null
+  awk -v now="$(date +%s)" '
+    FILENAME == ARGV[1] { if (FNR == 1) last = $1 + 0; else seen[$1] = 1; next }
+    { n++; id[n] = $1; ts[n] = $2; if ($1 in seen) known = 1 }
+    END {
+      if (!known || last > now) last = 0
+      for (i = 1; i <= n; i++)
+        if (!(id[i] in seen) && (ts[i] == "" || ts[i] > now + 86400 || ts[i] < last - 172800)) print id[i], ts[i]
+    }' "$seen" "$1"
+}
+snap_remember() {  # $1 snap_list in a file, $2 time of the cleanup
+  { echo "$2"; cut -d' ' -f1 "$1"; } > "$SEEN.tmp" && mv -f "$SEEN.tmp" "$SEEN"
+}
+case "${1:-}" in
+  --suspects|--accept)
+    SNAPS="$(mktemp "$(dirname "$CHECK_STATE")/snaps.XXXXXX")" || exit 2
+    snap_list > "$SNAPS" || { echo "the snapshots of $CLIENT could not be read" >&2; rm -f "$SNAPS"; exit 2; }
+    n=0
+    while read -r id ts; do
+      n=$((n + 1)); echo "${id:0:8}  $(date -d "@${ts:-0}" '+%F %T')"
+    done < <(snap_suspects "$SNAPS")
+    echo "$CLIENT: $n new snapshot(s) that do not fit"
+    if [ "$1" = --accept ]; then
+      last="$(head -n 1 "$SEEN" 2>/dev/null)"; [[ "$last" =~ ^[0-9]{1,12}$ ]] || last="$ts_start"
+      snap_remember "$SNAPS" "$last" && echo "$CLIENT: accepted, the next cleanup applies the policy to them"
+    fi
+    rm -f "$SNAPS"; exit 0 ;;
+esac
+
 # Snapshots are counted WITHOUT jq: backup servers do not have it, and the metric sat at -1
 # for years. In the --json output there is exactly one "short_id" per snapshot.
 count_snaps() { "$BIN" snapshots --json 2>/dev/null | grep -o '"short_id"' | wc -l | tr -d ' '; }
@@ -940,19 +999,46 @@ repo_size() { du -sb "$RESTIC_REPOSITORY" 2>/dev/null | awk '{print $1}'; }
       # hours: app-d (5.4 TiB) backs up from Saturday evening to Monday, so a daily
       # cleanup is bound to meet it. That is not a failure. The run says BUSY, counts as done,
       # and the next run cleans up; the weekly check waits for a run that got the repository.
-      forget_rc=0; forget_out="$("$BIN" forget --group-by host,tags ${RETRY_LOCK} "${KEEP[@]}" 2>&1)" || forget_rc=$?
-      printf '%s\n' "$forget_out"
-      if [ "$forget_rc" -ne 0 ] && printf '%s' "$forget_out" | grep -qi "already locked"; then
+      #
+      # A snapshot can also arrive between the comparison and forget. The snapshot files are a few
+      # hundred bytes each: they are kept aside until the list after forget has been compared
+      # too, and put back when something in it does not fit. The data goes only with prune.
+      forget_rc=0; forget_out=""; held=""
+      SNAPS="$(dirname "$CHECK_STATE")/${CLIENT}.list"; KEPT="$(dirname "$CHECK_STATE")/${CLIENT}.kept"
+      rm -rf "${KEPT:?}"
+      if ! snap_list > "$SNAPS"; then held="the list of snapshots could not be read"
+      else
+        held="$(snap_suspects "$SNAPS")"
+        if [ -z "$held" ] && ! cp -a "$RESTIC_REPOSITORY/snapshots" "$KEPT"; then held="the snapshot files could not be copied aside"; fi
+      fi
+      if [ -z "$held" ]; then
+        forget_out="$("$BIN" forget --group-by host,tags ${RETRY_LOCK} "${KEEP[@]}" 2>&1)" || forget_rc=$?
+        printf '%s\n' "$forget_out"
+        if ! snap_list > "$SNAPS.after"; then held="the list of snapshots could not be read"
+        else
+          cat "$SNAPS.after" >> "$SNAPS"; sort -u -o "$SNAPS" "$SNAPS"
+          held="$(snap_suspects "$SNAPS")"
+        fi
+        [ -z "$held" ] || cp -an "$KEPT/." "$RESTIC_REPOSITORY/snapshots/"
+      fi
+      if [ -n "$held" ]; then
+        if [[ "$held" =~ ^[0-9a-f]{64}\  ]]; then
+          held="$(wc -l <<<"$held") new snapshot(s) dated in the future or before the last cleanup (${held:0:8} ...), look: $HELPER prune-suspects $CLIENT"
+        fi
+        echo "SAFETY: cleanup on hold, $held"
+      elif [ "$forget_rc" -ne 0 ] && printf '%s' "$forget_out" | grep -qi "already locked"; then
         busy=1
       else
         prune_rc=0; prune_out="$("$BIN" prune ${RETRY_LOCK} 2>&1)" || prune_rc=$?
         printf '%s\n' "$prune_out"
         if [ "$forget_rc" -eq 0 ] && [ "$prune_rc" -eq 0 ]; then
           success=1
+          snap_remember "$SNAPS" "$ts_start"
         elif [ "$forget_rc" -eq 0 ] && printf '%s' "$prune_out" | grep -qi "already locked"; then
           busy=1
         fi
       fi
+      rm -rf "${KEPT:?}"; rm -f "${SNAPS:?}" "${SNAPS:?}.after"
       if [ "$busy" -eq 1 ]; then
         echo "BUSY: a running backup holds the repository, the cleanup is left for the next run"
         success=1
@@ -1104,6 +1190,21 @@ cmd_prune_switch() {
     echo "$name: cleanup is on, $(grep -vE '^[[:space:]]*(#|$)' "$cf" | awk '{ printf "%02d:%02d", $2, $1 }') every night ($cf)"
   fi
   refresh_stats || true
+}
+
+# prune-suspects / prune-accept <name>: the snapshots that put the cleanup of a repository on hold
+# (see snap_suspects in its script), and the way to go on. Snapshots nobody can explain are
+# removed by hand on this server: accepted, they would take the places of the real ones.
+cmd_prune_snaps() {
+  local what="$1" name="${2:-}" ps
+  valid_name "$name" || { echo "bad repository name" >&2; return 2; }
+  ps="$PRUNE_DIR/restic-prune-$name.sh"
+  [ -f "$ps" ] && grep -q '^snap_suspects()' "$ps" || { echo "$name has no prune script of this version ($ps)" >&2; return 2; }
+  bash "$ps" "--$what" || return
+  [ "$what" = suspects ] || return 0
+  echo "a copied or moved repository, a node with a wrong clock: $HELPER_PATH prune-accept $name"
+  echo "nobody made them: remove them first, then the cleanup goes on by itself:"
+  echo "  (set -a; . $ENV_DIR/$name.env; $(sed -n 's/^BIN=//p' "$ps" | head -n1) forget <id> ...)"
 }
 
 # Use the repository's configured retention. Read the KEEP array without executing the cleanup script.
@@ -1883,8 +1984,14 @@ cmd_provision_client() {
       echo "repository '$name' already exists but its password was not found on the server ($envf) - it was provisioned by a different panel. Take the password from the vault and configure the client manually, or remove the repository as root on the backup server: rm -rf $DATA/$name (THIS ERASES THE HISTORY)" >&2
       return 2
     fi
-    if ! RESTIC_REPOSITORY="$DATA/$name" RESTIC_PASSWORD="$old" "$RESTIC_BIN" cat config >/dev/null 2>&1; then
-      echo "repository '$name' exists but the password stored on the server does NOT open it ($envf) - the correct password from the vault is required. This cannot be repaired automatically" >&2
+    local cfg_err
+    if ! cfg_err="$(RESTIC_REPOSITORY="$DATA/$name" RESTIC_PASSWORD="$old" "$RESTIC_BIN" --no-cache cat config 2>&1 >/dev/null)"; then
+      cfg_err="$(printf '%s\n' "$cfg_err" | grep -v '^[[:space:]]*$' | tail -n1 | cut -c1-300)"
+      case "$cfg_err" in
+        *"wrong password"*|*"no key found"*)
+          echo "repository '$name' exists but the password stored on the server does NOT open it ($envf) - the correct password from the vault is required. This cannot be repaired automatically" >&2 ;;
+        *) echo "repository '$name' exists but restic could not open it: ${cfg_err:-no reason given}" >&2 ;;
+      esac
       return 2
     fi
     repopass="$old"
@@ -2506,6 +2613,18 @@ for _, ident in rows:
     rl=()
     case "$rw" in *--retry-lock*) rl=(--retry-lock 20m) ;; esac
     "$bin" rewrite ${rl[@]+"${rl[@]}"} --new-host "$to" --forget "${ids[@]}" || { echo "restic rewrite failed" >&2; exit 2; }
+    # the renamed snapshots have new ids and old dates: ours, not a client's (see snap_suspects)
+    if [ -s "$SNAP_SEEN_DIR/$repo.snaps" ]; then
+      python3 -c '
+import json, sys
+before, after = (json.load(open(path)) or [] for path in sys.argv[2:])
+known = {snap["id"] for snap in before}
+renamed = {i for snap in before if snap.get("hostname") == sys.argv[1] for i in (snap["id"], snap.get("original"))}
+for snap in after:
+    if snap["id"] not in known and snap.get("original") in renamed:
+        print(snap["id"])
+' "$host" <(printf '%s' "$snaps") <("$bin" snapshots --json 2>/dev/null) >> "$SNAP_SEEN_DIR/$repo.snaps" || true
+    fi
     rm -f "$GROUPS_DIR/$repo.json"  # the next prune writes it anew
     echo "the $n snapshots of $host now belong to $to: the nightly cleanup applies the policy to them and gives the space back"
   )
@@ -2582,6 +2701,8 @@ case "${1:-}" in
   forget-group)     shift; with_storage cmd_forget_group "$@" ;;
   merge-group)      shift; with_storage cmd_merge_group "$@" ;;
   dedup-cron)       cmd_dedup_cron ;;
+  prune-suspects)   shift; with_storage cmd_prune_snaps suspects "$@" ;;
+  prune-accept)     shift; with_storage cmd_prune_snaps accept "$@" ;;
   prune-off)        shift; with_storage cmd_prune_switch off "$@" ;;
   prune-on)         shift; with_storage cmd_prune_switch on "$@" ;;
   provision-client) shift; with_storage cmd_provision_client "$@" ;;
@@ -2592,7 +2713,7 @@ case "${1:-}" in
   mirror-allow)     shift; with_storage cmd_mirror_allow "$@" ;;
   ensure-mirror-python) ensure_mirror_python ;;  # installer preflight for existing keys
   process-spool)    cmd_process_spool ;;
-  *) echo "usage: $0 {stats|storage-dir|regen-prune|adopt-legacy [--apply] [name...]|deploy-server [port] [storage-mount]|update-image|restic-update|prune-preview <repo>|forget-group <repo> <host> --group <selector> [--apply <plan>]|merge-group <repo> <old-host> <new-host> [--group <selector>] [--apply]|dedup-cron|prune-off <repo>|prune-on <repo>|provision-client <name> <hpass> <repopass> <ip> [kl kd kw km]|deploy-tls-front <ip> [dns]|get-cert|allow-tls <ip>|get-client-creds <name>|mirror-allow <mirror> <ip> <pubkey> [repo...]|process-spool}" >&2; exit 2 ;;
+  *) echo "usage: $0 {stats|storage-dir|regen-prune|adopt-legacy [--apply] [name...]|deploy-server [port] [storage-mount]|update-image|restic-update|prune-preview <repo>|forget-group <repo> <host> --group <selector> [--apply <plan>]|merge-group <repo> <old-host> <new-host> [--group <selector>] [--apply]|dedup-cron|prune-suspects <repo>|prune-accept <repo>|prune-off <repo>|prune-on <repo>|provision-client <name> <hpass> <repopass> <ip> [kl kd kw km]|deploy-tls-front <ip> [dns]|get-cert|allow-tls <ip>|get-client-creds <name>|mirror-allow <mirror> <ip> <pubkey> [repo...]|process-spool}" >&2; exit 2 ;;
 esac
 HELPER_EOF
 # Existing mirror keys must keep working through upgrades. Without keys, install
