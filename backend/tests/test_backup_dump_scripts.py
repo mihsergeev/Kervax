@@ -803,3 +803,28 @@ def test_k3s_on_sqlite_with_the_empty_etcd_directory(installed):
     result = run(scratch / "lib65/dumps.d/k8s.sh", env)
     assert result.returncode == 0, result.stderr
     assert set(tar_names(next((scratch / "backup/k8s").glob("cluster-*.tar.gz")))) == {"token", "state.db"}
+
+
+@pytest.mark.parametrize("free,taken", [
+    (30, "yes"),    # 18 MB stay, the threshold is 13
+    (20, "warn"),   # 5.6 MB stay: less than the threshold, and the dump surely fits
+    (16, "no"),     # 1.6 MB would stay
+    (12, "no"),     # under the threshold before the dump
+])
+def test_a_nearly_full_disk_does_not_stop_a_dump_that_fits(installed, free, taken):
+    """A disk of 130 MB, the threshold 10%, dumps of 12 MB: counted into the reserve, they stopped for good"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    tool(scratch, "df", f"#!/bin/sh\necho Filesystem\necho fs {130 * 1024} 0 {free * 1024} 0% /\n")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "pg", ""], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "KV_DUMP_DIR": str(scratch / "backup"), "KV_DUMP_MINFREE": "10"})
+    assert out.returncode == 0, out.stderr
+    old = pg_run_dir(scratch / "backup/pg", "20260101-000000")
+    (old / "appdb.sql.gz").write_bytes(gzip.compress(os.urandom(12 * 1024 * 1024)))
+    env = environ(scratch)
+    result = run(scratch / "lib65/dumps.d/pg.sh", env)
+    assert result.returncode == 0, result.stderr
+    state = slots(helper, env)["pg"]
+    assert state["skipped"] is (taken == "no"), result.stderr
+    assert len(list((scratch / "backup/pg").iterdir())) == (1 if taken == "no" else 2)
+    assert state["warn"] == ("space" if taken == "warn" else "")

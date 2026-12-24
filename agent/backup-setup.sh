@@ -2332,17 +2332,22 @@ RUNNING
 dump_script_space() { cat <<'SPACE'
 # left by a run that was killed; nobody else is in here, the lock is ours
 rm -rf "${FINAL:?}"/.partial*
-# OVERFLOW PROTECTION: the dump does not start if less than MINFREE% would be left on the
-# filesystem afterwards. The size of the upcoming dump is estimated from the last one times 1.2 (for
-# growth). The first dump (no estimate yet) is allowed: a full disk fails the write into .partial
-# and the fragment is removed. A skip writes the SKIPF marker and ends with 0: it is DELIBERATE, not
-# a failure.
+# OVERFLOW PROTECTION: the dump does not start with less than MINFREE% of the filesystem free. The
+# size of the upcoming dump is estimated from the last one times 1.2 (for growth). When the dump
+# itself would go below the threshold it is still taken as long as it surely fits (2% stay free),
+# with a warning: no fresh dump is worse than a smaller reserve. The first dump (no estimate yet) is
+# allowed: a full disk fails the write into .partial and the fragment is removed. A skip writes the
+# SKIPF marker and ends with 0: it is DELIBERATE, not a failure.
 if [ "$MINFREE" -gt 0 ]; then
   read -r AVAIL TOTAL <<<"$(df -kP "$FINAL" | awk 'NR==2{print $4, $2}')"
   LAST=$(kv_list "$FINAL" "$ENGINE" | head -n 1)
-  EST=0; [ -n "$LAST" ] && EST=$(du -sk "$FINAL/$LAST" 2>/dev/null | cut -f1)
+  EST=0; [ -n "$LAST" ] && EST=$(du -sk --apparent-size "$FINAL/$LAST" 2>/dev/null | cut -f1)
   NEED=$(( ${EST:-0} * 12 / 10 )); MIN=$(( TOTAL * MINFREE / 100 ))
-  if [ "$TOTAL" -gt 0 ] && [ $(( AVAIL - NEED )) -lt "$MIN" ]; then
+  if [ "$TOTAL" -gt 0 ] && [ $(( AVAIL - NEED )) -lt "$MIN" ] \
+     && [ "$AVAIL" -ge "$MIN" ] && [ $(( AVAIL - NEED )) -ge $(( TOTAL * 2 / 100 )) ]; then
+    KV_WARN="$KV_WARN space"
+    echo "kervax-dump: $SLOT - about $(( (AVAIL - NEED) * 100 / TOTAL ))% of the filesystem stays free after this dump, less than the threshold ${MINFREE}%" >&2
+  elif [ "$TOTAL" -gt 0 ] && [ $(( AVAIL - NEED )) -lt "$MIN" ]; then
     printf '%s|%s|%s\n' "$(date +%s)" "$(( AVAIL * 100 / TOTAL ))" "$(( NEED / 1024 ))" > "$SKIPF"
     echo "kervax-dump: $SLOT SKIPPED - free space on the filesystem is $(( AVAIL*100/TOTAL ))%, threshold ${MINFREE}% (needs about $(( NEED/1024 )) MB)" >&2
     exit 0
