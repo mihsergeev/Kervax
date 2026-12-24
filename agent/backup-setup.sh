@@ -2452,7 +2452,7 @@ kv_stop_all() {  # $1 the script, $2 the watch
   done
   while [ "$n" -lt 4 ]; do
     left=()
-    for p in ${hit[@]+"${!hit[@]}"}; do kv_stat "$p" && [ "$KV_PT" = "${born[p]}" ] && left+=("$p"); done
+    for p in "${!hit[@]}"; do kv_stat "$p" && [ "$KV_PT" = "${born[p]}" ] && left+=("$p"); done
     [ "${#left[@]}" -gt 0 ] || return 0
     [ "$n" -lt 3 ] || kill -KILL "${left[@]}"
     sleep 1; n=$((n + 1))
