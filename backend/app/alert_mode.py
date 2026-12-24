@@ -119,6 +119,12 @@ def is_open(st: dict, key: str) -> bool:
     return bool(value)
 
 
+def open_items(st: dict, kind: str) -> list[str]:
+    """Вещи вида с открытым алертом: контейнеры, юниты в цикле, очереди."""
+    where = {"docker_down": "docker", "docker_loop": "docker", "unit_loop": "unit_loops", "queue": "queues"}[kind]
+    return sorted(n for n in st.get(where) or {} if is_open(st, f"{kind}:{n}"))
+
+
 def told(st: dict, key: str) -> bool:
     """Об открытом алерте говорили: не промолчали ни из-за режима, ни как повтор или распорядок."""
     return is_open(st, key) and not any(st.get(k) for k in (MARK + key, f"{key}_hush", f"{key}_quiet"))

@@ -446,6 +446,30 @@ async def _refresh(cfg: dict, row: TgAlert, tz: str) -> None:
 
 # --- эскалация --------------------------------------------------------------------------------
 
+# виды с алертом на каждую вещь: в alert_state нет уровня вида, открыт ли алерт - по самой вещи
+_ITEM_STATE = {"docker_down": "docker_down:", "docker_loop": "docker_loop:", "unit_loop": "unit:", "queue": "qstuck:"}
+
+
+def _items_open(s: Server, row: TgAlert, keys: list[str]) -> list[bool]:
+    """Вещи алерта, о которых он еще открыт: True - сломана, False - пропала из отчета, и ждем час,
+    не вернется ли (collector.gone_instances)."""
+    st, prefix = s.alert_state or {}, _ITEM_STATE[row.kind]
+    gone = {str(k) for k, v in (st.get("inst_gone") or {}).items() if not str(v).startswith("?")}
+    names = [k[len(prefix):] for k in keys if k.startswith(prefix)] or alert_mode.open_items(st, row.kind) or [
+        k.partition(":")[2] for k in gone if k.startswith(f"{row.kind}:")]
+    return [k not in gone for k in (f"{row.kind}:{n}" for n in names) if k in gone or alert_mode.is_open(st, k)]
+
+
+async def _paused(session, row: TgAlert) -> bool:
+    """Все, о чем алерт, сейчас пропало из отчета: повтор "никто не взял" ждет."""
+    obj, ids = _ref(row)
+    if obj != "srv" or row.kind not in _ITEM_STATE:
+        return False
+    left = [x for i in ids if (s := await session.get(Server, i)) is not None
+            for x in _items_open(s, row, _item_keys(row))]
+    return bool(left) and not any(left)
+
+
 async def _srv_wanted(session, row: TgAlert, sid: int, now: datetime,
                       keys: list[str] | None = None) -> bool | None:
     s = await session.get(Server, sid)
@@ -469,6 +493,8 @@ async def _srv_wanted(session, row: TgAlert, sid: int, now: datetime,
             return False
     if row.kind == "listen_gone":
         return True
+    if row.kind in _ITEM_STATE and not _items_open(s, row, keys):
+        return None  # закрыто и без отбоя: контейнер удалили, починили под заглушкой
     lvl = (s.alert_state or {}).get(row.kind)
     if isinstance(lvl, int) and not isinstance(lvl, bool) and lvl <= 0:
         return None
@@ -555,6 +581,8 @@ async def escalate(session_factory, settings: Settings, now: datetime | None = N
                 continue
             if not wanted:
                 row.esc_level = esc["repeat"]  # заглушили руками: больше не повторяем
+                continue
+            if await _paused(session, row):
                 continue
             mins = int((now - _aware(row.ts)).total_seconds() // 60) if row.ts else esc["after_min"]
             text = f"⏰ Никто не взял за {mins} мин\n\n" + tg_buttons.row_text(row, tz, now)

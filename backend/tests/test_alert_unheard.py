@@ -7,8 +7,8 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from app import alert_delivery, collector, settings_store
-from app.models import AlertEvent, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server
+from app import alert_delivery, collector, settings_store, tg_bot
+from app.models import AlertEvent, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server, TgAlert
 from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
 
 pytestmark = pytest.mark.pg
@@ -527,3 +527,41 @@ async def test_location_lost_again_beside_a_lost_one(n, monkeypatch):
     await put(3, False)
     got = await go(30)
     assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+# --- повторы "никто не взял" --------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("how", ["deleted", "fixed_under_mute", "still_down"])
+async def test_repeats_stop_when_the_container_is_gone(n, how):
+    """"Никто не взял" не повторяется о контейнере, которого больше нет или который починили под заглушкой."""
+    await n.run(6)
+    n.docker = "exited"
+    await n.run(30)
+    async with n.factory() as s:
+        row = TgAlert(ref="srv:1", kind="docker_down", target="web-a", section="servers", text="Не работает контейнер app",
+                      messages=[{"chat": "-100", "id": 7}], ts=n.at, undo={"keys": ["docker_down:app"]})
+        s.add(row)
+        await s.commit()
+        rid = row.id
+
+    async def state() -> tuple:
+        async with n.factory() as s:
+            row = await s.get(TgAlert, rid)
+            return await tg_bot._still_wanted(s, row, n.at), await tg_bot._paused(s, row)
+    assert await state() == (True, False)
+    if how == "deleted":
+        n.extra = lambda r, ts: r["docker"].update(containers=[{"name": "x", "state": "running", "restarts": 0,
+                                                                "policy": "always"}], containers_complete=True)
+        await n.run(30)
+        assert await state() == (True, True)  # час ждем, не пересоздадут ли
+        await n.run(60)
+        assert (await state())[0] is None
+    elif how == "fixed_under_mute":
+        await n.run(3, alert_mutes=["docker_down:app"])
+        n.docker = "running"
+        await n.run(6)
+        await n.run(3, alert_mutes=[])
+        assert (await state())[0] is None
+    else:
+        await n.run(90)
+        assert await state() == (True, False)
