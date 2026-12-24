@@ -7258,6 +7258,11 @@ def dump_issues(rep: dict, now: datetime) -> tuple[list[str], str, list[str], in
     return [], "", [], 0
 
 
+def _pending(cx: dict) -> bool:
+    """Беда видна, но ее выдержка еще идет: общая (since) или своя у каждого юнита (eps)."""
+    return bool(cx.get("since") or cx.get("eps"))
+
+
 def _server_conditions(s: Server, now: datetime,
                        web_err: tuple[float, float, int, dict, float] | None = None,
                        pod_names: dict[str, str] | None = None,
@@ -8208,12 +8213,13 @@ def _server_conditions(s: Server, now: datetime,
                     {"detail": "; ".join(kn[:4]) + (f" и еще {len(kn) - 4}" if len(kn) > 4 else ""), "items": kn,
                      "sig": sorted(set(kn)), "parts": [(x, x) for x in kn]})
     # Вид без условия замирает: открытый алерт ждет, выдержка отбоя рвется (так же, как у источника,
-    # от которого нет блока). Беда, видная и по остатку данных, остается, но без права на отбой.
+    # от которого нет блока). Беда, видная и по остатку данных, остается, но без права на отбой; то же
+    # до конца ее выдержки (_pending), иначе выдержка начиналась бы каждый тик заново.
     # У Flux и прогноза дисков неизвестность ведет их собственное состояние
     silent = unobserved.silent(rep)
     for k in (blind - {"flux_down", "flux_stale", "disk_forecast"}) & out.keys():
         lvl, cx = out[k]
-        if lvl and lvl >= int(state.get(k, 0) or 0) and k not in silent:
+        if k not in silent and (_pending(cx) if not lvl else lvl >= int(state.get(k, 0) or 0)):
             out[k] = (lvl, {**cx, "_complete": False})
         else:
             del out[k]
@@ -8890,7 +8896,8 @@ async def _evaluate_servers_serial(
         for k, (_lvl, cx) in conds.items():
             if not talking and k != "offline":
                 continue
-            if k != "offline" and (not report_fresh or (not _lvl and not cx.get("_complete", True))):
+            if k != "offline" and (not report_fresh or (
+                    not _lvl and not cx.get("_complete", True) and not (k in blind and _pending(cx)))):
                 continue
             # У уже открытых алертов запоминаем прежний уровень до первой деэскалации,
             # в том числе во время обслуживания или мьюта.
