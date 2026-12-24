@@ -91,7 +91,8 @@ With a token the panel does not return object secrets, even to an administrator:
 - for locations the proxy login:password in the address;
 - in alert settings the bot token and webhook come as `***`. Sending `***` back in
   `PUT /api/alerts` keeps the stored value, so you can read the settings, change what you need and
-  send them back whole;
+  send them back whole. A field you do not send keeps its value too, and
+  `PUT /api/alerts/server-rules` and `PUT /api/alerts/site-rules` keep the kinds you do not send;
 - the agent install command through a relay or through a location with a proxy password answers
   `403` (it contains the proxy password).
 

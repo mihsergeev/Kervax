@@ -481,21 +481,34 @@ async def set_alert_config(
     tg_buttons: bool = False,
     tz: str = "",
 ) -> None:
-    await _set_raw(
-        session,
-        ALERTS_KEY,
-        json.dumps(
-            {
-                "telegram_token": telegram_token.strip(),
-                "telegram_chat": telegram_chat.strip(),
-                "telegram_api": telegram_api.strip().rstrip("/"),
-                "webhook": webhook.strip(),
-                "flood_threshold": max(0, min(1000, int(flood_threshold))),
-                "tg_buttons": bool(tg_buttons),
-                "tz": tz.strip(),
-            }
-        ),
-    )
+    await update_alert_config(session, {
+        "telegram_token": telegram_token,
+        "telegram_chat": telegram_chat,
+        "telegram_api": telegram_api,
+        "webhook": webhook,
+        "flood_threshold": max(0, min(1000, int(flood_threshold))),
+        "tg_buttons": bool(tg_buttons),
+        "tz": tz,
+    })
+
+
+async def _locked_json(session: AsyncSession, key: str) -> dict:
+    """Сохраненное значение под замком до commit: читаем, меняем часть и пишем обратно, а соседний
+    запрос ждет и видит уже записанное."""
+    row = await session.get(AppSetting, key, with_for_update=True)
+    data = json.loads(row.value) if row is not None and row.value else {}
+    return data if isinstance(data, dict) else {}
+
+
+async def update_alert_config(session: AsyncSession, changes: dict) -> None:
+    """Записать только переданные поля каналов, остальные остаются как были. Поле, которого в БД
+    нет (действует значение из env), от чужой правки в БД не попадает."""
+    clean = {
+        k: (v.strip().rstrip("/") if k == "telegram_api" else v.strip() if isinstance(v, str) else v)
+        for k, v in changes.items()
+    }
+    data = await _locked_json(session, ALERTS_KEY)
+    await _set_raw(session, ALERTS_KEY, json.dumps({**data, **clean}))
 
 
 def _esc_clean(data: dict) -> dict:
@@ -747,9 +760,12 @@ async def _get_rules(session: AsyncSession, key: str, kinds: dict) -> dict:
 
 
 async def _set_rules(session: AsyncSession, key: str, kinds: dict, rules: dict) -> None:
+    """Непереданный вид остается как был: окно алертов шлет только измененные правила, и правка
+    одного вида не откатывает то, что за это время поменяли в других."""
+    current = await _locked_json(session, key)
     clean: dict = {}
     for kind, (_label, default_text) in kinds.items():
-        r = rules.get(kind) or {}
+        r = (rules[kind] if kind in rules else current.get(kind)) or {}
         st = r.get("scope_type")
         clean[kind] = {
             "enabled": bool(r.get("enabled", True)),

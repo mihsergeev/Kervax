@@ -142,6 +142,9 @@ async def retry_deliveries(body: DeliveryRetryIn, user: AdminUser, session: Sess
 # нужное и отправить их обратно, не зная секретов.
 KEPT = "***"
 
+# поля PUT, которые лежат в общей записи каналов (muted, escalation и routes хранятся отдельно)
+_CHANNEL_FIELDS = {"telegram_token", "telegram_chat", "telegram_api", "webhook", "flood_threshold", "tg_buttons", "tz"}
+
 
 def _kept(value: str, user) -> str:
     return value if sees_secrets(user) or not value else KEPT
@@ -231,17 +234,20 @@ async def _closed_address_error(body: AlertConfigIn) -> str:
 async def put_alerts(
     body: AlertConfigIn, user: AdminUser, session: SessionDep
 ) -> AlertConfigOut:
+    """Меняются только переданные поля: непереданное (и KEPT у секретов) остается как было. Иначе
+    окно, открытое до чужой правки, вернуло бы старые значения вместе со своим одним полем."""
     settings = get_settings()
-    if api_token.using() is not None:
+    sent = {k: getattr(body, k) for k in _CHANNEL_FIELDS & body.model_fields_set}
+    for k in ("telegram_token", "webhook"):
+        if sent.get(k) == KEPT:
+            del sent[k]
+    if api_token.using() is not None and "telegram_api" in sent:
         cfg = await settings_store.get_alert_config(session, settings)
         # адрес API Telegram: на него уходят токен общего бота и личные боты учеток (tg_base)
         if body.telegram_api.strip() != (cfg.get("telegram_api") or "").strip():
             raise HTTPException(status.HTTP_403_FORBIDDEN, api_token.NO_SECRETS)
-    if KEPT in (body.telegram_token, body.webhook):
-        cfg = await settings_store.get_alert_config(session, settings)
-        body = body.model_copy(update={
-            k: cfg[k] for k in ("telegram_token", "webhook") if getattr(body, k) == KEPT
-        })
+    # проверяем то, что запишется: непереданное и KEPT здесь пустые и проверку проходят
+    body = body.model_copy(update={k: "" for k in ("telegram_token", "webhook") if k not in sent})
     if err := _channel_error(body) or await _closed_address_error(body):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, err)
     if body.tz.strip():
@@ -250,21 +256,14 @@ async def put_alerts(
         except Exception:  # noqa: BLE001
             raise HTTPException(status.HTTP_400_BAD_REQUEST,
                                 f"Неизвестный часовой пояс: {body.tz}. Пример: Europe/Moscow")
-    await settings_store.set_alert_config(
-        session,
-        body.telegram_token,
-        body.telegram_chat,
-        body.webhook,
-        body.telegram_api,
-        body.flood_threshold,
-        body.tg_buttons,
-        body.tz,
-    )
+    if sent:
+        await settings_store.update_alert_config(session, sent)
     if body.escalation is not None:
         await settings_store.set_escalation(session, body.escalation.model_dump())
     if body.routes is not None:
         await settings_store.set_routes(session, body.routes.model_dump())
-    await settings_store.set_muted(session, body.muted)
+    if "muted" in body.model_fields_set:
+        await settings_store.set_muted(session, body.muted)
     await audit.record(session, user.username, "alerts_config", "")
     return await _current(session, settings, user)
 
