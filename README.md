@@ -241,7 +241,7 @@ Prometheus remains the tool for application metrics and ad-hoc PromQL; both run 
 
 ## Requirements
 
-- Linux with Docker and Compose 2.23.1+, 2 GB RAM, ports 80 and 443 (or your reverse proxy).
+- Panel: Linux on amd64 (x86_64) with Docker and Compose 2.23.1+, 2 GB RAM, ports 80 and 443 (or your reverse proxy).
 - Agent: Linux x86-64 or arm64, systemd.
 - No external services.
 
