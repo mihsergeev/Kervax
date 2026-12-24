@@ -352,14 +352,21 @@ async def _revive(factory, now: datetime) -> None:
     Метка revived: такая строка идет после свежих, отдельно от них, и ее неудача канал не закрывает."""
     fire = exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
                           Stream.episode == Event.episode, Event.phase == "fire", Stream.phase == "fire")
+    current = exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
+                             Stream.episode == Event.episode)
     async with factory() as session, session.begin():
+        # оживили и отложили (postpone), а за это время у ленты начался новый эпизод: прежнее "снова в порядке"
+        # пришло бы после свежей тревоги
+        for row in await session.scalars(select(Delivery).where(
+                Delivery.status.in_(_READY), Delivery.target["revived"].as_boolean().is_(True), ~current)
+                .with_for_update(skip_locked=True)):
+            row.status = "attention"
         rows = list(await session.scalars(select(Delivery).where(
             Delivery.status == "attention", Delivery.reviewed_at.is_(None),
             Delivery.last_error != "PrepareError", Delivery.next_attempt_at <= now,
             Delivery.created_at >= now - REMIND_FOR,
             or_(fire, and_(Delivery.uncertain_count == 0, Delivery.created_at >= now - REVIVE_FOR,
-                           exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
-                                          Stream.episode == Event.episode)))).with_for_update(skip_locked=True)))
+                           current))).with_for_update(skip_locked=True)))
         for row in rows:
             if await _covered(session, row, now):
                 continue

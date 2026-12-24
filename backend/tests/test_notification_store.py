@@ -261,6 +261,28 @@ async def test_unclear_alarm_is_revived_only_while_open(db):
     assert row["stream_key"] == store.key("open") and store.revived(row["target"])
 
 
+async def test_revived_recovery_of_a_past_episode_does_not_follow_the_new_alarm(db):
+    """Канал лежал, отбой оживили и отложили, а беда за это время вернулась: последним должна прийти тревога."""
+    _, factory, _ = db
+    await store.admit(factory, [spec()], T0)
+    (row,) = await store.due(factory, T0)
+    await store.claim(factory, [row["id"]], "worker", T0)
+    await store.finish(factory, [row["id"]], "worker", "confirmed", T0)
+    now = T0 + timedelta(minutes=5)
+    await store.admit(factory, [spec(phase="recovery", level=0, observed_at=now)], now)
+    for _ in range(6):
+        (row,) = await store.due(factory, now)
+        await store.claim(factory, [row["id"]], "worker", now)
+        await store.finish(factory, [row["id"]], "worker", "retry", now, error="ConnectError")
+        now = (await deliveries(factory))[1].next_attempt_at.replace(tzinfo=timezone.utc)
+    (row,) = await store.due(factory, now)
+    assert row["phase"] == "recovery" and store.revived(row["target"])
+    await store.postpone(factory, [row["id"]], now + timedelta(minutes=15))
+    await store.admit(factory, [spec(observed_at=now + timedelta(minutes=1))], now + timedelta(minutes=1))
+    assert [r["phase"] for r in await store.due(factory, now + timedelta(minutes=20))] == ["fire"]
+    assert (await deliveries(factory))[1].status == "attention"
+
+
 async def test_retry_budget_backoff_and_retry_after(db):
     _, factory, _ = db
     await store.admit(factory, [spec()], T0)
