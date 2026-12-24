@@ -2453,14 +2453,15 @@ script_val() {  # $1 file, $2 name
 }
 # the same for a setting older scripts do not have: no such line is an empty value
 script_opt() { ! grep -q "^$2=" "$1" || script_val "$1" "$2"; }
-# dir, keep or minfree of a slot: from .meta, or from the script itself for a slot without one (made
-# by an early helper, or lost)
+# dir, keep or minfree of a slot: from the script, that is what runs (KEEP=20 written there by hand was
+# shown and set again as the 2 of .meta), or from .meta when the script does not say it plainly
 slot_val() {  # $1 slot, $2 dir|keep|minfree
   local v="" n
-  [ -f "$DUMPS_D/$1.meta" ] && v="$(sed -n "s/^$2=//p" "$DUMPS_D/$1.meta" | head -n 1)"
   case "$2" in dir) n=OUT ;; keep) n=KEEP ;; *) n=MINFREE ;; esac
-  [ -n "$v" ] || v="$(script_val "$DUMPS_D/$1.sh" "$n" || true)"
-  case "$2" in keep|minfree) case "$v" in *[!0-9]*) v="" ;; esac ;; esac
+  v="$(script_val "$DUMPS_D/$1.sh" "$n" || true)"
+  case "$2:$v" in dir:/*) ;; dir:*|*:*[!0-9]*) v="" ;; esac
+  [ -n "$v" ] || [ ! -f "$DUMPS_D/$1.meta" ] || v="$(sed -n "s/^$2=//p" "$DUMPS_D/$1.meta" | head -n 1)"
+  case "$2:$v" in dir:*) ;; *:*[!0-9]*) v="" ;; esac
   if [ -z "$v" ]; then
     case "$2" in
       dir) v="$DUMP_DIR_BASE/${1%%@*}"; case "$1" in *@*) v="$v/${1#*@}" ;; esac ;;
@@ -2643,8 +2644,12 @@ cmd_dump_setup() {
   # defaults apply). They are validated HERE rather than trusted from the panel: dir ends up in
   # rm/mkdir as root, and keep drives the rotation.
   local dir_base="${KV_DUMP_DIR:-$DUMP_DIR_BASE}"
-  local keep="${KV_DUMP_KEEP:-$DUMP_KEEP}"
-  local minfree="${KV_DUMP_MINFREE:-10}"
+  # enabled again without them, a dump keeps the settings it has
+  local keep="${KV_DUMP_KEEP:-}" minfree="${KV_DUMP_MINFREE:-}" was="" slot="$engine${container:+@$container}"
+  [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(slot_val "$slot" keep)"
+  keep="${keep:-${was:-$DUMP_KEEP}}"
+  [ -n "$minfree" ] || [ ! -f "$DUMPS_D/$slot.sh" ] || minfree="$(slot_val "$slot" minfree)"
+  minfree="${minfree:-10}"
   case "$dir_base" in
     /*) : ;; *) echo "the dump directory must be an absolute path: $dir_base" >&2; return 2 ;;
   esac
@@ -2675,11 +2680,7 @@ cmd_dump_setup() {
   # gets ITS OWN script and ITS OWN directory: otherwise the second would overwrite the first,
   # and a "keep the last N" cleanup would delete someone else's dumps. Without a container (a
   # native installation) it works as before.
-  local slot="$engine" out="$dir_base/$engine"
-  if [ -n "$container" ]; then
-    slot="$engine@$container"
-    out="$dir_base/$engine/$container"
-  fi
+  local out="$dir_base/$engine${container:+/$container}"
   local out_real; out_real="$(realpath -m -- "$out")" || return 2
   if dump_sys_dir "$out_real"; then
     echo "$out is a system directory - dumps go to /backup or to a directory of their own (/data/dumps, /mnt/backup)" >&2; return 2
@@ -2710,7 +2711,12 @@ cmd_dump_setup() {
   install -d -m 0700 "$dir_base" "$dir_base/$engine" "$out"
   write_run_dumps
   local f="$DUMPS_D/$slot.sh"
-  [ ! -f "$f" ] || dump_script_intact "$f" || { cp -p "$f" "$f.kervax-prev" && chmod 0600 "$f.kervax-prev"; }
+  local note=""
+  if [ -f "$f" ] && ! dump_script_intact "$f"; then
+    cp -p "$f" "$f.kervax-prev" && chmod 0600 "$f.kervax-prev" || return 2
+    dump_script_known "$f" "$slot" || note=" WARNING: the script of this dump had been changed by hand, it is kept as $f.kervax-prev"
+  fi
+  [ -z "$was" ] || [ "$was" -le "$keep" ] || note="$note WARNING: it kept $was dumps, now it is $keep - the next run removes the older ones"
   dump_script_write "$f" "$engine" "$slot" "$out" "$keep" "$dcont" "$kt" "$minfree" "${MY_BIN:-}" "${MY_DEF:-}" \
     || { echo "the dump script of $slot could not be written to $DUMPS_D" >&2; return 2; }
   rm -f "${DUMPS_D:?}/${slot:?}.legacy"
@@ -2760,7 +2766,7 @@ cmd_dump_setup() {
   # every backup" would be a lie, since its own timer runs there
   local when="before every backup"
   systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 || when="daily, on its own timer (this node has no file backup - the copy is local only)"
-  echo "OK $engine dumps enabled -> $out ($when, keeping $keep, space threshold ${minfree}%)$added$trial_note"
+  echo "OK $engine dumps enabled -> $out ($when, keeping $keep, space threshold ${minfree}%)$added$note$trial_note"
 }
 
 # Disable the dump of ONE engine. Both the script and the accumulated files are removed:

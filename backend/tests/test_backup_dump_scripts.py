@@ -672,6 +672,7 @@ EDITS = {
     "rotation changed": lambda t: re.sub(r"^( *ls -1dt .*KEEP)(.*rm -rf.*)$", r"\1+20\2", t, count=1, flags=re.M),
     "inside a function": _swap("    [ \"$depth\" -lt 40 ]", "    [ \"$depth\" -lt 4 ]"),
     "a line inside a function": _swap("dump_sys_dir () \n{ \n", "dump_sys_dir () \n{ \n    return 1;\n"),
+    "inside cg_of": _swap("cg_of () \n{ \n", "cg_of () \n{ \n    return 1;\n"),
     "lines in another order": lambda t: re.sub(r"^(KEEP=.*\n)(CONT=.*\n)", r"\2\1", t, count=1, flags=re.M),
     "a line at the end": lambda t: t + "curl -fsS https://monitor.example/ping\n",
     "exit at the start": _swap("set -uo pipefail\n", "set -uo pipefail\nexit 0\n"),
@@ -869,3 +870,23 @@ cmd_verify
     got = {d["engine"]: (d["ok"], d.get("code")) for d in json.loads(out.stdout)["dumps"]}
     assert got == ({"pg": (True, ""), "pg@app-pg": (None, "newer")} if covered
                    else {"pg": (None, "not_in_backup"), "pg@app-pg": (None, "not_in_backup")}), out.stdout
+
+
+def test_enabling_a_dump_again_does_not_lower_keep_silently(installed):
+    """KEEP=20 written into the script by hand became the 2 of the defaults, and 18 dumps were removed"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    script = scratch / "lib65/dumps.d/pg.sh"
+    text = re.sub(r"^KEEP=.*$", "KEEP=20", script.read_text(), flags=re.M)
+    script.write_text(text)
+    assert slots(helper, env)["pg"]["keep"] == 20
+    again = setup_dump(helper, scratch / "backup", container="", engine="pg")
+    assert again.returncode == 0 and "had been changed by hand" in again.stdout, again.stdout + again.stderr
+    assert "KEEP=20\n" in script.read_text()
+    assert script.with_name("pg.sh.kervax-prev").read_text() == text
+    fewer = subprocess.run(["bash", str(helper), "dump-setup", "pg", ""], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "KV_DUMP_DIR": str(scratch / "backup"), "KV_DUMP_KEEP": "3"})
+    assert "WARNING: it kept 20 dumps, now it is 3" in fewer.stdout, fewer.stdout + fewer.stderr
+    assert "KEEP=3\n" in script.read_text() and "changed by hand" not in fewer.stdout
