@@ -1611,6 +1611,10 @@ def test_quickstart_does_not_start_a_second_database_on_the_same_files(name, tmp
     r, _, log = _quickstart(name, tmp_path, [], env_extra={"MOUNTS": mounts}, where=link)
     _stopped_before_changes(r, d, log, before)
     assert "kervax-db-1" in r.stderr and f"--dir {d}" in r.stderr and " down" not in r.stderr
+    # тот же путь, но проект назван иначе (docker compose -p): совет --dir ходил бы по кругу
+    r, _, log = _quickstart(name, tmp_path, [], env_extra={"MOUNTS": _pg("panel-db-1", "panel", d, pg)})
+    _stopped_before_changes(r, d, log, before)
+    assert "COMPOSE_PROJECT_NAME=panel" in r.stderr and "--dir" not in r.stderr
     # mv: прежнего пути уже нет, работающий контейнер видит каталог через /proc/PID/root
     moved = tmp_path / "opt" / "renamed"
     d.rename(moved)

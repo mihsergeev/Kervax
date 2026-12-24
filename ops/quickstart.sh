@@ -254,6 +254,9 @@ if [ -n "$pg_id" ]; then
         done)
     if [ -n "$used" ]; then
         ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        [ "$wd" != "$DIR" ] || die "the containers of $DIR run under the docker compose project '$proj' ($ct), and this script would start
+  a second PostgreSQL on the same data as '$name'. Nothing was changed.
+  Add the line COMPOSE_PROJECT_NAME=$proj to $DIR/.env and run this again"
         if [ -n "$wd" ] && [ "$(readlink -f "$wd")" = "$here" ]; then
             die "the database of $DIR already belongs to the container $ct: $wd is the same directory, and two
   PostgreSQL servers on it would destroy the data. Nothing was changed. Run this with --dir $wd"

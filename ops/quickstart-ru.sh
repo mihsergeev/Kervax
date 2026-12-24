@@ -254,6 +254,9 @@ if [ -n "$pg_id" ]; then
         done)
     if [ -n "$used" ]; then
         ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        [ "$wd" != "$DIR" ] || die "контейнеры из $DIR работают в проекте docker compose '$proj' ($ct), а этот скрипт поднял бы
+  второй PostgreSQL на тех же данных в проекте '$name'. Ничего не изменено.
+  Добавьте в $DIR/.env строку COMPOSE_PROJECT_NAME=$proj и запустите снова"
         if [ -n "$wd" ] && [ "$(readlink -f "$wd")" = "$here" ]; then
             die "база из $DIR уже принадлежит контейнеру $ct: $wd - тот же каталог, а два PostgreSQL
   на нем испортили бы данные. Ничего не изменено. Запустите скрипт с --dir $wd"
