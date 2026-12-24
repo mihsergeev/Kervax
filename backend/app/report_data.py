@@ -194,6 +194,35 @@ def to_json(value) -> str:
     return json.dumps(nul_free(value)) if "\\u0000" in out or "\\ud" in out else out
 
 
+def clean_saved(bind, table: str, column: str, where: str = "") -> int:
+    """Чистит уже сохраненные значения JSON-колонки так же, как новые на приеме. Для миграций 0157 и
+    0162, имя не менять. Колонку читаем текстом: разбор такого значения самим PostgreSQL и падает
+    (last_report[...] у одного сервера ронял запрос по всем и обновление панели)."""
+    import sqlalchemy as sa
+
+    t = sa.table(table, sa.column("id"), sa.column(column))
+    raw = sa.cast(t.c[column], sa.Text)
+    q = sa.select(t.c.id).where(t.c[column].is_not(None)).order_by(t.c.id)
+    if where and bind.dialect.name == "postgresql":
+        q = q.where(raw.op("~")(where))
+    ids, n = list(bind.scalars(q)), 0
+    for i in range(0, len(ids), 100):
+        for rid, text in bind.execute(sa.select(t.c.id, raw).where(t.c.id.in_(ids[i:i + 100]))).all():
+            if not text:
+                continue
+            try:
+                old = json.loads(text)
+                new = finite(nul_free(old))
+            except RecursionError:  # вложенность, которую панель и так не читала
+                old, new = None, {}
+            if new != old:
+                # приведение, а не sa.JSON: у соединения миграции сериализатор обычный
+                bind.execute(sa.text(f"UPDATE {table} SET {column} = CAST(:v AS {'JSON' if bind.dialect.name == 'postgresql' else 'TEXT'}) WHERE id = :i"),  # noqa: S608
+                             {"v": json.dumps(new, allow_nan=False), "i": rid})
+                n += 1
+    return n
+
+
 def finite(data, drop=frozenset(), zero=frozenset()):
     """Убирает из разобранного JSON отчета NaN и Infinity (на месте). Разбор JSON их принимает, а
     колонка json в PostgreSQL - нет: отчет с одним NaN в любом блоке не сохранялся целиком.
