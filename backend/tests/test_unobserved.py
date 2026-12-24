@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app import collector, fixed, report_shape, unobserved
+from app import collector, fixed, report_shape, schemas, unobserved
 from app.report_data import INGEST_KEY
 from app.settings_store import SERVER_ALERT_KINDS
 from tests.test_alert_repeat import _env, _tick
@@ -104,8 +104,9 @@ CASES = {
 
 def _taken(rep):
     """Отчет таким, каким его сохраняет прием."""
-    if odd := report_shape.clean(rep):
-        rep[INGEST_KEY] = odd
+    rep, nulled = report_shape.storable(rep, schemas._REPORT_NUMBERS, schemas._REPORT_FLOAT_LISTS)
+    if odd := [*nulled, *report_shape.clean(rep)]:
+        rep[INGEST_KEY] = unobserved.keep(odd)
     return rep
 
 
@@ -165,7 +166,24 @@ def _breaks():
     return out | {f"extras.{h}.ts": (["extras", h], "ts") for h in sorted(report_shape._HELPERS)}
 
 
-def _spoil(rep, parts, field) -> bool:
+def _numbers():
+    """Каждое скалярное поле отчета, по одному во всех элементах: {путь: правка отчета}."""
+    out = {}
+
+    def walk(v, parts):
+        for x in v if isinstance(v, list) else ():
+            walk(x, [*parts, "[]"])
+        for k, x in v.items() if isinstance(v, dict) else ():
+            if isinstance(x, (dict, list)):
+                walk(x, [*parts, k])
+            elif x is not None and k not in ("clock_unix", "uptime_seconds"):
+                out[".".join([*parts, k])] = (parts, k)
+
+    walk(FULL, [])
+    return {p: b for p, b in out.items() if b[0] or not isinstance(FULL[b[1]], (str, bool))}  # иначе отчет не примут
+
+
+def _spoil(rep, parts, field, junk=None) -> bool:
     level = [rep]
     for p in parts:
         level = [y for x in level for y in (
@@ -173,21 +191,23 @@ def _spoil(rep, parts, field) -> bool:
             else [x[p]] if isinstance(x, dict) and p in x else [])]
     hit = [x for x in level if isinstance(x, dict) and field in x]
     for x in hit:
-        x[field] = 5 if isinstance(x[field], (dict, list)) else JUNK
+        x[field] = junk or (5 if isinstance(x[field], (dict, list)) else JUNK)
     return bool(hit)
 
 
-async def test_no_dropped_field_closes_or_invents_an_alert(tmp_path, monkeypatch):
-    """Полный отчет с открытыми алертами, у каждого сервера выброшено свое поле: состояние у всех прежнее."""
+@pytest.mark.parametrize("junk", (None, 10**400), ids=("kind", "range"))
+async def test_no_dropped_field_closes_or_invents_an_alert(tmp_path, monkeypatch, junk):
+    """Полный отчет с открытыми алертами, у каждого сервера выброшено свое поле (не того вида или число вне
+    диапазона): состояние у всех прежнее."""
     from sqlalchemy import select
 
     from app.models import Server
 
     engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
-    breaks = {p: b for p, b in _breaks().items() if _spoil(copy.deepcopy(FULL), *b)}
+    breaks = {p: b for p, b in (_numbers() if junk else _breaks()).items() if _spoil(copy.deepcopy(FULL), *b)}
     assert len(breaks) > 100
     if not os.getenv("KERVAX_FUZZ"):  # все поля - полторы минуты, в обычном прогоне каждое шестое
-        breaks = dict(list(breaks.items())[::6])
+        breaks = dict(list(breaks.items())[::12 if junk else 6])
     t = datetime.now(timezone.utc) + timedelta(days=1)
 
     async def tick(spoil):
@@ -195,7 +215,7 @@ async def test_no_dropped_field_closes_or_invents_an_alert(tmp_path, monkeypatch
             for srv in await s.scalars(select(Server)):
                 rep = _shift(FULL, int(t.timestamp()) - FULL["clock_unix"]) | {"clock_unix": int(t.timestamp())}
                 if spoil and srv.name in breaks:
-                    _spoil(rep, *breaks[srv.name])
+                    _spoil(rep, *breaks[srv.name], junk)
                 srv.last_seen, srv.last_report = t, _taken(rep)
             await s.commit()
         await collector.evaluate_servers(factory, cfg, t)
@@ -250,6 +270,13 @@ def test_every_rule_names_a_real_alert_and_field():
     fields = {f"{p.replace('[]', '').replace('{}', '')}.{f}" for p, kinds in report_shape._FIELDS.items()
               for names in kinds.values() for f in names.split()}
     fields |= {f.rsplit(".", n)[0] for f in fields for n in (1, 2)} | {f"extras.{h}" for h in report_shape._HELPERS}
+    fields |= set(schemas.AgentReportIn.model_fields)
+    # числа и флаги, которым вид не проверяем: от них остается только "вне диапазона"
+    fields |= {"docker.access", "docker.containers.max_retry", "docker.containers.priv", "kube.access", "kube.nodes.ready",
+               "kube.pods.ready", "kube.pods.last", "kube.pods.use", "kube.cronjobs.suspend", "kube.cronjobs.last",
+               "backup.present", "backup.configured", "backup.restic_found", "backup.metric_present", "backup.success",
+               "backup_server.present", "db_stats.conn_max", "kube_expiry.ingress", "flux.ready", "disks.ro",
+               "top_mem.user", "top_mem.shared", "cpu_groups.spin"}
     assert not set(unobserved._KINDS) - fields
     assert not {k for v in unobserved._KINDS.values() for k in v.split()} - set(SERVER_ALERT_KINDS)
     assert not [p for p in ("docker.version", "docker.containers.img_ver", "autoban.store", "backup.mode")

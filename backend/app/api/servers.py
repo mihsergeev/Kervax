@@ -4831,7 +4831,8 @@ async def agent_report(
     await _part(session, server, failed, autoban_mod.store, session, server, body.extras, now)
     report_dict = body.model_dump()
     # поля, которые разделы панели читают без проверки: негодное выброшено и названо в карточке
-    odd = report_shape.clean(report_dict)
+    # и то, что обнулил разбор тела: для алертов это такая же потеря
+    odd = list(dict.fromkeys([*body.nulled, *report_shape.clean(report_dict)]))
     report_data.dropped(server, odd)
     failed += odd
     if odd:

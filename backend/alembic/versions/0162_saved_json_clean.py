@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from alembic import op
 
 from app.report_data import INGEST_KEY, clean_saved
-from app.report_shape import clean
+from app.report_shape import clean, mark
 from app.unobserved import keep
 
 revision = "0162"
@@ -25,8 +25,8 @@ depends_on = None
 _SUSPECT = r"\\u(0000|[dD][89a-fA-F])"
 
 
-def _shape(rep: dict) -> None:
-    if bad := clean(rep):
+def _shape(rep: dict, nulled: list[tuple] = ()) -> None:
+    if bad := [*mark(rep, nulled), *clean(rep)]:
         was = rep.get(INGEST_KEY)
         rep[INGEST_KEY] = keep([*(map(str, was) if isinstance(was, list) else []), *bad])
 

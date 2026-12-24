@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 
+from app import report_data
 from app.report_data import LOST_KEY
 
 # путь -> поля. s - строка, n - число, o - список объектов, l - список строк, m - объект с объектами
@@ -139,7 +140,7 @@ def _mark(rec: dict | None, field: str) -> None:
     """Записи списка - какое ее поле выброшено: по ней не судят, соседние - как обычно (app/unobserved.py)."""
     if rec is not None:
         was = rec.get(LOST_KEY)
-        rec[LOST_KEY] = [*(was if type(was) is list else []), field][-20:]
+        rec[LOST_KEY] = [*(was if type(was) is list else []), field][-60:]
 
 
 def _walk(obj: dict, node: dict, path: str, bad: list[str], rec: dict | None = None, top: str = "") -> None:
@@ -174,6 +175,50 @@ def _walk(obj: dict, node: dict, path: str, bad: list[str], rec: dict | None = N
             if item["need"] and any(type(x) is dict and _lacks(x, item["need"]) for x in v):
                 obj[part] = [x for x in v if type(x) is not dict or not _lacks(x, item["need"])]
                 bad.append(path + part)
+
+
+def mark(rep: dict, paths: list[tuple]) -> list[str]:
+    """Обнуленные значения (report_data.nulled) - теми же именами, что у clean, и с той же отметкой в самих
+    записях: число вне диапазона или слишком глубокий блок - такая же потеря, как поле не того вида."""
+    names: dict[str, None] = {}
+    for path in paths:
+        node, cur, rec, top, parts = _ROOT, rep, None, "", []
+        for p in path:
+            sub = (node or {}).get("sub") or {}
+            if type(p) is int:
+                node = sub.get("[]")
+                cur = cur[p] if type(cur) is list and p < len(cur) else None
+                rec, top = (cur, "") if type(cur) is dict else (rec, top)
+            else:
+                key = "{}" if "{}" in sub and p not in sub else p
+                cur = cur.get(p) if type(cur) is dict else None
+                if key == "{}":  # имя записи, а не поля
+                    rec, top = (cur, "") if type(cur) is dict else (rec, top)
+                else:
+                    parts.append(str(p)[:40])
+                    top = top or str(p)[:40]
+                node = sub.get(key)
+        _mark(rec, top)
+        names[".".join(parts[:6])] = None
+    return list(names)
+
+
+def storable(data, drop=frozenset(), zero=frozenset()) -> tuple[object, list[str]]:
+    """Отчет, который примет PostgreSQL (report_data.nul_free, finite), и имена того, что обнулено."""
+    hit: list = []
+    lost = []
+    if isinstance(data, dict):
+        # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
+        # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,
+        # имя, платформа) не трогаем: число там - кривой отчет, и 422 лучше, чем отчет с
+        # умолчаниями, который затер бы версию агента и снял цель обновления
+        lost = [(k,) for k, v in data.items() if k in drop and isinstance(v, (int, float))
+                and not isinstance(v, bool) and abs(v) > report_data.I64]
+        data = {k: v for k, v in data.items() if (k,) not in lost} if lost else data
+    out = report_data.finite(report_data.nul_free(data, hit), drop, zero, hit)
+    if hit:
+        lost += report_data.nulled(data, out)
+    return out, mark(out, lost) if lost and isinstance(out, dict) else []
 
 
 def clean(rep: dict) -> list[str]:

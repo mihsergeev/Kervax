@@ -144,6 +144,37 @@ def _repos(ts, n):
                 "web-a": chk, "web-b": {**chk, "check_ok": 0 if n else 1}}}}}
 
 
+def _failed_units(ts, n):
+    ok = {"unit": "old.service", "active": "failed", "sub": "failed", "result": "exit-code", "status": 1, "since": ts - 100,
+          "log": []}
+    return {"extras": {"units": {"v": 1, "ts": ts, "restarting": [], "units": [
+        ok, {**ok, "unit": "billing.service", "since": ts - (7200 if n else 100)}]}}}
+
+
+def _workers(ts, n):
+    ok = {"name": "mail", "state": "RUNNING", "since": ts - 3600, "up": 3600, "pid": 8, "exit": 0, "r15": 0, "r60": 0}
+    return {"extras": {"workers": {"v": 1, "ts": ts, "skipped": [], "daemons": [{
+        "kind": "supervisor", "where": "container shop-workers", "progs": [
+            ok, {**ok, "name": "pay", **({"r15": 5, "r60": 5, "up": 60} if n else {})}]}]}}}
+
+
+def _custom(ts, n):
+    ok = {"id": "systemd:pg-dump.timer", "kind": "systemd", "name": "pg-dump", "enabled": True, "files": False,
+          "engines": ["PostgreSQL"], "containers": [], "dbs": [], "schedule": "*-*-* 00:45:00", "unit": "pg-dump.service",
+          "running": False, "ok": 1, "ok_ts": ts - 3600, "run_ts": ts - 3600, "prev_ts": 0, "result": "success"}
+    bad = {**ok, "id": "systemd:my-dump.timer", "name": "my-dump", "unit": "my-dump.service"}
+    if n:
+        bad |= {"ok": 0, "ok_ts": 0, "result": "exit-code"}
+    return {"extras": {"custom-backups": {"v": 1, "ts": ts, "jobs": [ok, bad]}}}
+
+
+def _logs(ts, n):
+    ok = {"container": "", "where": "container shop", "h1": 5, "d1": 100, "hb": [1] * 6, "last": "ERROR boom",
+          "last_ts": ts - 60, "lines1": 9000, "span": DAY}
+    return {"extras": {"logerr": {"v": 1, "ts": ts, "logs": 2, "read": 1000, "skipped": 0, "sources": [
+        ok, {**ok, "where": "container api", **({"h1": 40000, "d1": 40100, "hb": [7000] * 6} if n else {})}]}}}
+
+
 def _dumps(ts, n):
     ok = {"engine": "pg", "container": "shop-db", "dir": "/backup/pg", "files": 3, "size_bytes": 5000, "last_ts": ts - 7200,
           "keep": 3, "enabled_ts": ts - 30 * DAY}
@@ -173,6 +204,10 @@ CASES = {
     "flux": (_flux, ("flux",), "flux_down"),
     "repos": (_repos, ("backup_server", "repos"), "backup_repo backup_lock backup_check"),
     "dumps": (_dumps, ("backup", "dumps"), "backup_dump"),
+    "units": (_failed_units, ("extras", "units", "units"), "units"),
+    "workers": (_workers, ("extras", "workers", "daemons", 0, "progs"), "workers"),
+    "custom": (_custom, ("extras", "custom-backups", "jobs"), "backup_custom"),
+    "logs": (_logs, ("extras", "logerr", "sources"), "log_errors"),
     # счетчики контейнеров и подов не связаны
     "docker-beside-pods": (_pod_restarts, ("docker", "containers"), "kube_restarts"),
 }
@@ -232,18 +267,28 @@ def _junk(path, field, at=0):
     return do
 
 
-def _spoiled(make, path, field) -> bool:
-    probe = make(1766570400, 0)
-    _junk(path, field)(probe)
-    return bool(_taken(probe).get(INGEST_KEY))
+def _huge(path, field, at=0):
+    return lambda rep: _at(rep, path)[at].update({field: 10**400})
+
+
+def _spoils(case, n=0, at=0, skip=()) -> dict:
+    """Каждое поле записи по очереди: значение не того вида (где прием его проверяет) и число вне диапазона."""
+    make, path, _kinds = CASES[case]
+    fields = [f for f in _at(make(1766570400, n), path)[at] if f not in skip]
+    out = {f"huge-{f}": _huge(path, f, at) for f in fields}
+    for f in fields:
+        probe = make(1766570400, n)
+        _junk(path, f, at)(probe)
+        if _taken(probe).get(INGEST_KEY):
+            out[f"bad-{f}"] = _junk(path, f, at)
+    return out
 
 
 @pytest.mark.parametrize("case", CASES)
 async def test_new_trouble_of_an_intact_record_comes_in_time(tmp_path, monkeypatch, case):
-    make, path, kinds = CASES[case]
-    spoils = {f"bad-{f}": _junk(path, f) for f in _at(make(1766570400, 0), path)[0] if _spoiled(make, path, f)}
-    assert spoils
-    log = await _fleet(tmp_path, monkeypatch, make, spoils, 24)
+    make, _path, kinds = CASES[case]
+    spoils = _spoils(case)
+    log = await _fleet(tmp_path, monkeypatch, make, spoils, 27)
     assert {e[1] for e in log["web-a"]} == set(kinds.split()) and not any(e[2] for e in log["web-a"])
     assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
 
@@ -252,9 +297,8 @@ async def test_new_trouble_of_an_intact_record_comes_in_time(tmp_path, monkeypat
 async def test_record_in_trouble_neither_closes_nor_repeats(tmp_path, monkeypatch, case):
     """Поле выброшено у той самой записи, о которой алерт: ни отбоя, ни второго алерта (о ней же без имени
     или когда поле вернулось)."""
-    make, path, _kinds = CASES[case]
-    spoils = {f"bad-{f}": _junk(path, f, -1) for f in _at(make(1766570400, 1), path)[-1] if _spoiled(make, path, f)}
-    log = await _fleet(tmp_path, monkeypatch, make, spoils, 42, since=BEFORE + 24, until=BEFORE + 34)
+    spoils = _spoils(case, 1, -1)
+    log = await _fleet(tmp_path, monkeypatch, CASES[case][0], spoils, 45, since=BEFORE + 27, until=BEFORE + 37)
     assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
 
 
@@ -277,10 +321,8 @@ async def test_backup_alert_depends_only_on_its_own_fields(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("case", EACH)
 async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, case):
-    (make, path, _kinds), who = CASES[case], EACH[case]
-    spoils = {f"bad-{f}": _junk(path, f) for f in _at(make(1766570400, 0), path)[0]
-              if f not in who and _spoiled(make, path, f)}
-    log = await _fleet(tmp_path, monkeypatch, make, spoils, 8, back=12)
+    spoils = _spoils(case, skip=EACH[case])
+    log = await _fleet(tmp_path, monkeypatch, CASES[case][0], spoils, 8, back=12)
     ours = {"docker_down", "docker_loop", "queue", "unit_loop"}
 
     def each(name):
@@ -293,6 +335,60 @@ async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, 
 async def _post(client, ah, rep):
     r = await client.post("/api/agent/report", headers={**ah, "Content-Type": "application/json"}, content=json.dumps(rep))
     assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("case, field, value", (("pods", "phase", JUNK), ("expiry", "where", JUNK), ("expiry", "expires", 10**400)),
+                         ids=("pods-kind", "expiry-kind", "expiry-range"))
+async def test_reports_taken_by_the_panel_open_the_alert_of_an_intact_record(client, auth_headers, monkeypatch, case, field, value):
+    """То же через настоящий прием отчета и сборщик."""
+    from app.config import Settings
+
+    make, path, kind = CASES[case]
+    async def send(cfg, text, parse_mode=None):
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", send)
+    monkeypatch.setattr(collector, "panel_just_started", lambda now: False)
+    sid, ah = await _server(client, auth_headers, "node-a")
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+    t, levels = datetime.now(timezone.utc) + timedelta(days=1), []  # не новый сервер
+    for i in range(8):
+        t += timedelta(minutes=STEP)
+        rep = _report(clock_unix=int(t.timestamp()), uptime_seconds=100000, **make(int(t.timestamp()), i))
+        _at(rep, path)[0][field] = value
+        await _post(client, ah, rep)
+        async with factory() as s:
+            srv = await s.get(Server, sid)
+            assert srv.last_report[INGEST_KEY] == [f"{'.'.join(path)}.{field}"]
+            srv.last_seen = t
+            await s.commit()
+        await collector.evaluate_servers(factory, Settings(alert_webhook="http://hook"), t)
+        async with factory() as s:
+            levels.append((await s.get(Server, sid)).alert_state.get(kind, 0))
+    assert [lvl > 0 for lvl in levels] == [False] * 4 + [True] * 4, levels
+
+
+async def test_out_of_range_and_too_deep_values_are_named(client, auth_headers):
+    sid, ah = await _server(client, auth_headers, "node-a")
+    deep = []
+    for _ in range(80):
+        deep = [deep]
+    ok = _docker(1766570400, 0)
+    rep = _report(cpu_temp=1e300, load=[1.0, 2.0, 3.0], psi={"mem_full_60": 1},
+                  kube_expiry=[{"kind": "a", "where": "b", "expires": 1766570400}, {"kind": "c", "where": "d", "expires": 10**400}],
+                  extras={"backup-server": {"v": 1, "ts": 1766570400, "repos": {"web-a": {"check_ts": 10**400}}}}, **ok)
+    rep["docker"]["containers"][1]["restarts"] = -10**400
+    rep["docker"]["containers"][2]["state"] = deep
+    body = json.dumps(rep).replace('"mem_full_60": 1', '"mem_full_60": NaN')
+    r = await client.post("/api/agent/report", headers={**ah, "Content-Type": "application/json"}, content=body)
+    assert r.status_code == 200, r.text
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        got = (await s.get(Server, sid)).last_report
+    assert got[INGEST_KEY] == ["cpu_temp", "docker.containers.restarts", "docker.containers.state",
+                               "extras.backup-server.repos.check_ts", "kube_expiry.expires", "psi.mem_full_60"]
+    assert [unobserved.lost(c) for c in got["docker"]["containers"]] == [set(), {"restarts"}, {"state"}, set()]
+    assert unobserved.lost(got["kube_expiry"][1]) == {"expires"} and "nulled" not in got
+    assert unobserved.lost(got["extras"]["backup-server"]["repos"]["web-a"]) == {"check_ts"}
 
 
 async def test_unknown_blocks_do_not_push_out_what_alerts_need(client, auth_headers):

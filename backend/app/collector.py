@@ -5876,6 +5876,10 @@ def units_confirm(prev: object, cands: list[dict], ref: float, told: set[str]) -
     for u in cands:
         name, since = str(u["unit"]), float(u.get("since") or 0)
         p = prev.get(name) if isinstance(prev.get(name), dict) else None
+        if name not in told and unobserved.lost(u) & {"since", "type"}:  # когда упал или задание ли это - неизвестно
+            if p is not None:
+                eps[name] = p
+            continue
         if p is None:
             e = {"from": since or ref, "runs": 1, "since": since, "gone": None}
         else:
@@ -10176,7 +10180,7 @@ async def _evaluate_servers_serial(
         elif bsrv_obs and bsrv_seen and st.get("bsrv_empty_at") is None \
                 and isinstance(bsrv_clock, (int, float)) and bsrv_clock:
             apply(s.id, "bsrv_empty_at", bsrv_clock)
-        elif online_now and report_fresh and not bsrv_rot.get("present") and (
+        elif online_now and report_fresh and not bsrv_rot.get("present") and not bsrv_blind and (
                 st.get("bsrv_repos_n") or st.get("bsrv_empty_at") is not None):
             apply(s.id, "bsrv_repos_n", None)  # бэкап-сервер сняли: с нового начнем с нуля
             apply(s.id, "bsrv_empty_at", None)

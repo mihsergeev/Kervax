@@ -160,32 +160,55 @@ def clean_text(v: str) -> str:
     return v.replace("\x00", NUL_SUB) if "\x00" in v else v
 
 
-def _clean(v, depth: int):
+def _clean(v, depth: int, hit: list):
     t = type(v)
     if t is str:
         return clean_text(v)
     if t is dict or t is list:
         if depth >= MAX_DEPTH:
+            hit.append(1)
             return None
         if t is list:
-            return [_clean(x, depth + 1) for x in v]
-        return {clean_text(k) if type(k) is str else k: _clean(x, depth + 1) for k, x in v.items()}
+            return [_clean(x, depth + 1, hit) for x in v]
+        return {clean_text(k) if type(k) is str else k: _clean(x, depth + 1, hit) for k, x in v.items()}
     if t is int and not -I64 <= v <= I64:
         try:
             float(v)
         except OverflowError:
+            hit.append(1)
             return None  # как Infinity (finite): float() такого числа роняет разборы
     return v
 
 
-def nul_free(data):
+def nul_free(data, hit: list | None = None):
     """Разобранный JSON с ноды или чужого сайта, который не сломает ни запись, ни чтение. JSON
     допускает в строках NUL и половину суррогатной пары (helper обрезал строку посреди эмодзи), а
     PostgreSQL - нет. NUL ронял запись целиком, а половина пары в колонку json записывалась, и дальше
     падал любой запрос, который достает из этой колонки поле, - сразу по всем серверам. Здесь же
     вложенность (MAX_DEPTH) и целые, которые не помещаются во float: значение - как null.
-    Возвращает новые словари и списки, исходные не меняет."""
-    return _clean(data, 0)
+    Возвращает новые словари и списки, исходные не меняет. hit пополняется, если что-то обнулено: что
+    именно, скажет nulled."""
+    return _clean(data, 0, [] if hit is None else hit)
+
+
+def nulled(old, new) -> list[tuple]:
+    """Пути значений, которые чистка (nul_free, finite) обнулила: ("kube_expiry", 0, "expires")."""
+    out: list[tuple] = []
+    todo = [((), old, new)]
+    while todo:
+        path, a, b = todo.pop()
+        if isinstance(a, dict) and isinstance(b, dict):
+            pairs = [(k, v, b.get(k)) for k, v in ((clean_text(k) if type(k) is str else k, v) for k, v in a.items())]
+        elif isinstance(a, list) and isinstance(b, list):
+            pairs = [(i, v, w) for i, (v, w) in enumerate(zip(a, b))]
+        else:
+            continue
+        for k, v, w in pairs:
+            if v is not None and w is None or _bad(v):
+                out.append((*path, k))
+            elif isinstance(v, (dict, list)):
+                todo.append(((*path, k), v, w))
+    return out
 
 
 def to_json(value) -> str:
@@ -202,7 +225,7 @@ def clean_saved(bind, table: str, column: str, where: str = "", fix=None) -> int
     """Чистит уже сохраненные значения JSON-колонки так же, как новые на приеме. Для миграций 0157 и
     0162, имя не менять. Колонку читаем текстом: разбор такого значения самим PostgreSQL и падает
     (last_report[...] у одного сервера ронял запрос по всем и обновление панели). fix - правка
-    словаря на месте после чистки."""
+    словаря на месте после чистки, второй аргумент - пути обнуленного (nulled)."""
     import sqlalchemy as sa
 
     t = sa.table(table, sa.column("id"), sa.column(column))
@@ -216,12 +239,12 @@ def clean_saved(bind, table: str, column: str, where: str = "", fix=None) -> int
             if not text:
                 continue
             try:
-                old = json.loads(text)
-                new = finite(nul_free(old))
+                old, hit = json.loads(text), []
+                new = finite(nul_free(old, hit), hit=hit)
             except RecursionError:  # вложенность, которую панель и так не читала
-                old, new = None, {}
+                old, new, hit = None, {}, []
             if fix is not None and isinstance(new, dict):
-                fix(new)
+                fix(new, nulled(old, new) if hit else [])
             if new != old:
                 # приведение, а не sa.JSON: у соединения миграции сериализатор обычный
                 bind.execute(sa.text(f"UPDATE {table} SET {column} = CAST(:v AS {'JSON' if bind.dialect.name == 'postgresql' else 'TEXT'}) WHERE id = :i"),  # noqa: S608
@@ -230,7 +253,7 @@ def clean_saved(bind, table: str, column: str, where: str = "", fix=None) -> int
     return n
 
 
-def finite(data, drop=frozenset(), zero=frozenset()):
+def finite(data, drop=frozenset(), zero=frozenset(), hit: list | None = None):
     """Убирает из разобранного JSON отчета NaN и Infinity (на месте). Разбор JSON их принимает, а
     колонка json в PostgreSQL - нет: отчет с одним NaN в любом блоке не сохранялся целиком.
     Значение заменяется, а не удаляется, чтобы не съезжали позиции в списках ([1м, 5м, 15м] у
@@ -241,7 +264,8 @@ def finite(data, drop=frozenset(), zero=frozenset()):
         json.dumps(data, allow_nan=False)
         return data  # обычный отчет: проверка на скорости C, без обхода
     except (ValueError, TypeError, RecursionError):
-        pass
+        if hit is not None:
+            hit.append(1)
     if isinstance(data, dict):
         for k in [k for k in drop if _bad(data.get(k))]:
             del data[k]
