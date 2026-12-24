@@ -211,6 +211,10 @@ AGENT_USER=kervax
 #       the lock of a prune running on the same host is not removed.
 #       The weekly restore check reads the dumps of every slot (it looked for them in directories
 #       that did not exist). The version marker is written after the installation, not before.
+#       A backup unit of root gets HOME (restic 0.20 does not start without it), and an update of
+#       restic names the node's own units that lack it. A path that never was on the node no longer
+#       fails the unit. ClickHouse without a shell in its image is read by clickhouse local. A
+#       database is named to pg_dump in a connection string: "host=..." as a name led it elsewhere.
 KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
@@ -1759,7 +1763,7 @@ lost_paths_block() {
   printf '%s\n' "$LOST_PATHS_MARK"
   cat <<'BLOCK'
 kv_lost_paths() {
-  local st p a b m old lost="" none="" keep=""
+  local st p a b m old lost="" none="" keep="" errs
   [ "${INCLUDE_MODE:-}" = include ] && [ -n "${INCLUDES_STR:-}" ] && [ -n "${LOCKFILE:-}" ] || return 0
   st="$(dirname "$LOCKFILE")/kervax-paths"
   # the quotes of the assignment are gone in the value ("" and a path side by side); a path has no spaces
@@ -1780,7 +1784,15 @@ kv_lost_paths() {
   { printf '%s' "$keep" > "$st.seen.tmp" && mv -f "$st.seen.tmp" "$st.seen"; } 2>/dev/null || true
   { printf '%s\n' $lost $none > "$st.missing.tmp" && mv -f "$st.missing.tmp" "$st.missing"; } 2>/dev/null || true
   [ -z "$none" ] || echo "kervax: on the list but not on this node, not in the backup:$none"
-  [ -n "$lost" ] || return 0
+  if [ -z "$lost" ]; then
+    # restic ends with 3 for such a path alone, and the unit failed every night. The 3 stays when
+    # anything else could not be read, or when the journal of this run is not there to tell
+    if [ -n "$none" ] && [ "$RC" -eq 3 ] && [ -n "${INVOCATION_ID:-}" ]; then
+      errs="$(journalctl -q -o cat _SYSTEMD_INVOCATION_ID="$INVOCATION_ID" 2>/dev/null || true)"
+      if grep -aq 'does not exist, skipping' <<< "$errs" && ! grep -aq '^error:' <<< "$errs"; then RC=0; fi
+    fi
+    return 0
+  fi
   echo "Fatal: gone from the backup, though it was there before:$lost (a disk that is not mounted? if it was removed on purpose, take it off the list)" >&2
   return 1
 }
@@ -1811,6 +1823,42 @@ runner_tail_maybe() {  # $1 marker, $2 the function with the block, $3 name of t
 }
 vanished_ok_maybe() { runner_tail_maybe "$VANISHED_MARK" vanished_ok_block vanished; }
 lost_paths_maybe() { runner_tail_maybe "$LOST_PATHS_MARK" lost_paths_block paths; }
+
+# systemd gives HOME only to a unit with User=, and restic 0.20 ends with "unable to locate cache
+# directory" without it: a backup unit of root made by hand or by an old role stopped working with the
+# update of restic. $1 - a service: 0 when it runs as root and nothing sets HOME for it
+unit_no_home() {
+  local u f
+  u="$(systemctl show -p User "$1" 2>/dev/null)" || return 1
+  u="${u#User=}"
+  case "$u" in ''|root) ;; *) return 1 ;; esac
+  u="$(systemctl cat "$1" 2>/dev/null)" || return 1
+  ! grep -qE '^Environment=.*(HOME|XDG_CACHE_HOME|RESTIC_CACHE_DIR)=' <<< "$u" || return 1
+  while IFS= read -r f; do
+    ! grep -qsE '^(export )?(HOME|XDG_CACHE_HOME|RESTIC_CACHE_DIR)=' "${f#-}" || return 1
+  done < <(sed -n 's/^EnvironmentFile=//p' <<< "$u")
+}
+unit_home_maybe() {
+  local svc d
+  svc="$(backup_service)" || return 0
+  d="/etc/systemd/system/$svc.d"
+  [ ! -e "$d/kervax-home.conf" ] && unit_no_home "$svc" || return 0
+  install -d -m 0755 "$d" && printf '# kervax: restic does not start without HOME\n[Service]\nEnvironment=HOME=/root\n' > "$d/kervax-home.conf" \
+    && chmod 0644 "$d/kervax-home.conf" && systemctl daemon-reload
+}
+# services of the node's own that run restic, directly or in the script they start, without HOME
+own_no_home() {
+  local f s x mine
+  mine="$(backup_service || true)"
+  for f in /etc/systemd/system/*.service; do
+    [ -f "$f" ] || continue; s="${f##*/}"
+    case "$s" in "$mine"|kervax-*) continue ;; esac
+    x="$(sed -n 's/^ExecStart=[-@:+!]*//p' "$f" | head -n 1)"
+    if grep -qw restic <<< "$x" || grep -qsw restic $(tr ' ' '\n' <<< "$x" | grep -E '^/[A-Za-z0-9._/+-]+$' | grep -vE '^/(usr/)?s?bin/' | head -n 3) /dev/null; then
+      ! unit_no_home "$s" || printf ' %s' "$s"
+    fi
+  done
+}
 
 # "restic unlock" before a backup removes the locks a killed run left behind. It takes a lock of
 # this host for abandoned when it cannot signal its process, and on the backup server itself the
@@ -3429,7 +3477,9 @@ cmd_restic_update() {
     fi
   done
   rm -rf "$tmp"
-  echo "restic updated to $RESTIC_TARGET_VER (was ${cur:-?}):$out"
+  unit_home_maybe || true
+  local bare; bare="$(own_no_home || true)"
+  echo "restic updated to $RESTIC_TARGET_VER (was ${cur:-?}):$out${bare:+. WARNING: these services of the node run restic as root without HOME, and it does not start so any more - add Environment=HOME=/root to them:$bare}"
 }
 
 write_runner() {
@@ -4919,7 +4969,7 @@ case "${1:-}" in
   # the scan is throttled inside (every CUSTOM_EVERY seconds): the config refresh stays per-minute
   refresh)       dumps_regen_maybe || true; neo4j_recover_maybe || true
                  dumps_paths_maybe || true; dumps_mem_maybe || true; dumps_cp_maybe || true; refresh_config || true; unit_report_maybe || true; custom_scan_maybe || true; kube_access_maybe || true; dumps_trigger_maybe || true
-                 dumps_rsyncable_maybe || true; vanished_ok_maybe || true; lost_paths_maybe || true; unlock_guard_maybe || true; retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
+                 dumps_rsyncable_maybe || true; vanished_ok_maybe || true; lost_paths_maybe || true; unlock_guard_maybe || true; unit_home_maybe || true; retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
                  backup_runs_maybe || true; backup_perms_maybe || true; allow_seed_maybe || true; res_cleanup
                  verify_maybe || true ;;
   custom-scan)   cmd_custom_scan ;;
