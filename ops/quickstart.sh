@@ -169,13 +169,15 @@ esac
 # "name image directory" of the running caddy-docker-proxy. The image is the one the container was
 # created from: docker ps shows a bare id instead of it once a rebuild has moved the name to
 # another image, and caddy was taken for one that is not running. An image of your own build has any
-# name: it is known by its command (caddy docker-proxy) or by holding 80/443 from $CADDY_DIR.
+# name: it is known by its command (caddy docker-proxy), or as a caddy that holds 80/443 from $CADDY_DIR.
+# The words alone are not enough: other containers wait for a host named docker-proxy.
 caddy_running() {
-    docker inspect -f '{{slice .Name 1}} {{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}|{{json .Args}}' \
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}|"{{.Path}}" {{json .Args}}' \
         $(docker ps -q) 2>/dev/null | D="$CADDY_DIR" awk -F'|' '
-            $1 ~ / .*caddy-docker-proxy/ || /\|.*[" ]docker-proxy[" \\]/ { ct = $1 " " $2; exit }
-            $2 == ENVIRON["D"] && $3 ~ /(^| )(80|443) / { own = $1 " " $2 }
-            END { if (ct own != "") print (ct != "" ? ct : own) }'
+            $1 ~ / .*caddy-docker-proxy/ { if (img == "") img = $1 " " $2; next }
+            /\|.*caddy(" \["|","| )docker-proxy[" \\]/ { if (cmd == "") cmd = $1 " " $2; next }
+            $2 == ENVIRON["D"] && $3 ~ /(^| )(80|443) / && ($1 ~ / .*caddy/ || $4 ~ /^"[^"]*caddy"/) { own = $1 " " $2 }
+            END { r = img != "" ? img : (cmd != "" ? cmd : own); if (r != "") print r }'
 }
 
 # ── 1. Ports ─────────────────────────────────────────────────────────────────

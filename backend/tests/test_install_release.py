@@ -398,9 +398,11 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  inspect) case "$*" in *.Mounts*) printf "%s\\n" "$MOUNTS"; exit 0 ;; *"range \\$k"*) printf "%s\\n" "$LABELS"; exit 0 ;;\n'
                            '    *HostIp*) echo "$HOST_IPS"; exit 0 ;; "inspect -f {{.Config.Image}} backend-id") echo "$RUN_IMG"; exit 0 ;; esac\n'
                            '    case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;;\n'
-                           # образ, порты и команда этого caddy ($CADDY_IMG, $CADDY_HOLDS, $CADDY_ARGS)
-                           '    *Config.Image*caddy-id*) printf "%s\\n" "caddy-ct ${CADDY_IMG:-lucaslorentz/caddy-docker-proxy:test}|$CADDY_WD|${CADDY_HOLDS-80 443 }|${CADDY_ARGS:-[\\"docker-proxy\\"]}" ;;\n'
+                           # образ, порты и команда этого caddy ($CADDY_IMG, $CADDY_HOLDS, $CADDY_ARGS),
+                           # перед ним в списке - сосед $NEAR в сети appnet
+                           '    *Config.Image*caddy-id*) [ -z "$NEAR" ] || printf "%s\\n" "$NEAR"; printf "%s\\n" "caddy-ct ${CADDY_IMG:-lucaslorentz/caddy-docker-proxy:test}|$CADDY_WD|${CADDY_HOLDS-80 443 }|${CADDY_ARGS:-\\"/bin/caddy\\" [\\"docker-proxy\\"]}" ;;\n'
                            '    *Config.Env*) [ -z "$CADDY_ENV" ] || echo "$CADDY_ENV" ;;\n'
+                           '    *NetworkSettings*" near-1") echo appnet ;;\n'
                            '    *NetworkSettings*) echo "$CADDY_NETS" ;;\n'
                            '    *compose.project*) echo kervax ;;\n'
                            '    *Config.Cmd*) echo "$OLD_SCHEDULER" ;; esac ;;\n'
@@ -1779,12 +1781,13 @@ def test_quickstart_names_the_container_that_holds_the_port(name, tmp_path):
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
 @pytest.mark.parametrize("here,args,holds,caddy", [
-    (False, '["docker-proxy"]', "80 443 ", True),
-    (False, '["-c","exec caddy docker-proxy\\n"]', "80 443 ", True),
-    (True, '["/start.sh"]', "80 443 ", True),
-    (True, '["-allowfrom=caddy-docker-proxy"]', "", False),    # посредник к сокету docker из того же каталога
-    (True, '["/start.sh"]', "8080 ", False),
-    (False, '["/start.sh"]', "80 443 ", False),
+    (False, '"/bin/caddy" ["docker-proxy"]', "80 443 ", True),
+    (False, '"/sbin/tini" ["--","caddy","docker-proxy","--log"]', "80 443 ", True),
+    (False, '"sh" ["-c","exec caddy docker-proxy\\n"]', "80 443 ", True),
+    (True, '"/start.sh" []', "80 443 ", True),
+    (True, '"/socket-proxy" ["-allowfrom=caddy-docker-proxy"]', "", False),    # посредник к сокету docker из того же каталога
+    (True, '"/start.sh" []', "8080 ", False),
+    (False, '"/start.sh" []', "80 443 ", False),
 ])
 def test_quickstart_knows_a_caddy_of_your_own_build(name, here, args, holds, caddy, tmp_path):
     # Было: caddy узнавался только по caddy-docker-proxy в имени образа, и панель за своей сборкой не обновлялась
@@ -1800,6 +1803,45 @@ def test_quickstart_knows_a_caddy_of_your_own_build(name, here, args, holds, cad
     assert r.returncode == 0 and "up -d --pull always" in log, r.stdout + r.stderr
     assert ("WARNING: caddy-docker-proxy" in r.stdout) or ("ВНИМАНИЕ: caddy-docker-proxy" in r.stdout)
     assert "asked: panel.example.test {" in log and "docker logs --tail 5000 caddy-ct" in log    # и дальше это caddy
+
+
+WAITS = ('near-1 app:1|/srv/app||"sh" ["-c","until nc -z docker-proxy 2375; do sleep 1; done; exec app"]')
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("own", [True, False])
+def test_quickstart_does_not_take_a_neighbour_for_caddy(name, own, tmp_path):
+    # Было: первым совпадал сосед, который ждет хост docker-proxy, и в .env попадала его сеть: панель отвечала 503
+    c = _caddy_dir(tmp_path, OLD_CADDY if own else "services: {}\n")
+    env = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix() if own else "/srv/proxy", "PORT_CT": "caddy-ct",
+           "CADDY_NETS": "caddy ", "NEAR": WAITS}
+    for img in ("", "local/caddy-cloudflare:1"):
+        r, d, log = _quickstart(name, tmp_path, [], env_extra={**env, "CADDY_IMG": img})
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=caddy"] and "appnet" not in r.stdout
+        assert "docker logs --tail 5000 caddy-ct" in log and "near-1" not in log
+    # образ caddy-docker-proxy важнее команды, даже если такая команда стоит в списке раньше
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={
+        **env, "NEAR": 'near-1 local/tool:1|/srv/app||"caddy" ["docker-proxy"]'})
+    assert r.returncode == 0 and "near-1" not in log, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("img,args,caddy", [
+    ("traefik:v3", '"/entrypoint.sh" ["traefik"]', False),
+    ("caddy:2.11-alpine", '"caddy" ["run","--config","/etc/caddy/Caddyfile"]', True),
+    ("local/web:1", '"/usr/bin/caddy" ["run"]', True),
+])
+def test_quickstart_does_not_take_any_proxy_of_the_caddy_directory(name, img, args, caddy, tmp_path):
+    # Было: traefik из /srv/caddy на 80/443 принимался за caddy только по каталогу
+    c = _caddy_dir(tmp_path, "services: {}\n")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={
+        "KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix(), "PORT_CT": "caddy-ct", "CADDY_IMG": img, "CADDY_ARGS": args})
+    assert (r.returncode == 0) == caddy, r.stdout + r.stderr
+    if not caddy:
+        assert "caddy-ct" in r.stderr and not d.exists() and "network create" not in log
 
 
 def _path_without(tmp_path: Path, *tools: str) -> str:

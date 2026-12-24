@@ -28,7 +28,9 @@ mode = os.environ.get('DEPLOY_FIXTURE_MODE', '')
 if a[0] == 'inspect':
     if 'slice .Name' in a[2]:
         image = 'local/caddy-cloudflare:1' if mode == 'caddy-refuses-own-build' else 'fixture/caddy-docker-proxy:latest'
-        print('docker-api-1|fixture/socket-proxy:1|["-allowfrom=caddy-docker-proxy"]\nproxy-caddy-1|%s|["docker-proxy"]' % image
+        print('app-1|fixture/app:1|"sh" ["-c","until nc -z docker-proxy 2375; do sleep 1; done; exec app"]\n'
+              'docker-api-1|fixture/socket-proxy:1|"/socket-proxy" ["-allowfrom=caddy-docker-proxy"]\n'
+              'proxy-caddy-1|%s|"/bin/caddy" ["docker-proxy"]' % image
               if a[-1] == 'caddy-id' else '')
         sys.exit(0)
     if 'config-hash' in a[2]:

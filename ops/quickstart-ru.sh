@@ -169,13 +169,15 @@ esac
 # "имя образ каталог" запущенного caddy-docker-proxy. Образ - тот, из которого создан контейнер:
 # docker ps показывает вместо имени голый id, когда пересборка перенесла имя на другой образ,
 # и caddy считался незапущенным. У образа своей сборки имя любое: его выдает команда
-# (caddy docker-proxy) или то, что он держит 80/443 из $CADDY_DIR.
+# (caddy docker-proxy) или то, что это caddy и он держит 80/443 из $CADDY_DIR. Одних слов в команде
+# мало: другие контейнеры ждут хост с именем docker-proxy.
 caddy_running() {
-    docker inspect -f '{{slice .Name 1}} {{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}|{{json .Args}}' \
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}|"{{.Path}}" {{json .Args}}' \
         $(docker ps -q) 2>/dev/null | D="$CADDY_DIR" awk -F'|' '
-            $1 ~ / .*caddy-docker-proxy/ || /\|.*[" ]docker-proxy[" \\]/ { ct = $1 " " $2; exit }
-            $2 == ENVIRON["D"] && $3 ~ /(^| )(80|443) / { own = $1 " " $2 }
-            END { if (ct own != "") print (ct != "" ? ct : own) }'
+            $1 ~ / .*caddy-docker-proxy/ { if (img == "") img = $1 " " $2; next }
+            /\|.*caddy(" \["|","| )docker-proxy[" \\]/ { if (cmd == "") cmd = $1 " " $2; next }
+            $2 == ENVIRON["D"] && $3 ~ /(^| )(80|443) / && ($1 ~ / .*caddy/ || $4 ~ /^"[^"]*caddy"/) { own = $1 " " $2 }
+            END { r = img != "" ? img : (cmd != "" ? cmd : own); if (r != "") print r }'
 }
 
 # ── 1. Порты ─────────────────────────────────────────────────────────────────
