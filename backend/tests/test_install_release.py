@@ -1664,6 +1664,31 @@ def test_quickstart_hint_for_a_second_panel_names_a_domain(name, tmp_path):
     assert r.returncode == 1 and f"--dir {d}" in r.stderr and "mv  " not in r.stderr, r.stderr
 
 
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("ipv6,ips,open_", [("false", "0.0.0.0 :: 0.0.0.0 :: ", True), ("false", "0.0.0.0 0.0.0.0 ", False), ("true", "0.0.0.0 :: ", False)])
+def test_quickstart_keeps_a_shared_gateway_out_of_the_allow_list(name, ipv6, ips, open_, tmp_path):
+    # Было: в сети чужого caddy без IPv6 все IPv6-клиенты приходят со шлюза, а quickstart сам вписывал его в список
+    env = {"NET_IPV6": ipv6, "HOST_IPS": ips, "CADDY_WD": "/srv/proxy"}
+    r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", "203.0.113.10"], env_extra=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=" + ("" if open_ else "192.0.2.1")]
+    assert _env_lines(d, "KERVAX_SHARED_GATEWAY") == (["KERVAX_SHARED_GATEWAY=192.0.2.1"] if open_ else [])
+    summary = r.stdout[r.stdout.index("═══"):]
+    assert ("IPv6" in summary) == open_, summary
+    # после пересоздания сети с IPv6 все возвращается
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**env, "NET_IPV6": "true"})
+    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=192.0.2.1"]
+    assert _env_lines(d, "KERVAX_SHARED_GATEWAY") == (["KERVAX_SHARED_GATEWAY="] if open_ else [])
+
+
+def test_backend_is_told_the_gateway_that_is_out_of_the_list():
+    # бэкенд должен знать такой шлюз и вне списка caddy: иначе он принял бы его за адрес клиента
+    s = (ROOT / "compose.caddy.yml").read_text(encoding="utf-8")
+    assert "KERVAX_PROXY_GATEWAY: ${KERVAX_SHARED_GATEWAY:-${KERVAX_PROXY_GATEWAY:-}}\n" in s
+    assert "KERVAX_SHARED_GATEWAY" not in next(x for x in s.splitlines() if "@denied.not.remote_ip:" in x)
+
+
 def _code(name: str) -> list[str]:
     """Код quickstart без комментариев и текстов сообщений."""
     s = (ROOT / "ops" / name).read_text(encoding="utf-8")

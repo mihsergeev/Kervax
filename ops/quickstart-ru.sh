@@ -513,6 +513,7 @@ caddy_running() {
 # Повторный запуск обновляет и caddy, если он наш: compose-файл в $CADDY_DIR написал этот
 # скрипт, и запущенный caddy поднят из него. Иначе caddy первой установки так и оставался
 # прежним. Чужой caddy не трогаем, только называем.
+GW_SHARED=0
 caddy_line=$(caddy_running)
 caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
 if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
@@ -520,15 +521,20 @@ if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; };
     echo "  (${caddy_wd:-запущен не через docker compose}). Здесь он не обновляется: обновляйте"
     echo "  его сами, панели от него нужна только сеть docker, в которой он ищет сайты."
     caddy_network "${caddy_line%% *}"
+    # порты открыты и по IPv6, а в сети его нет: такого клиента docker передает с адреса шлюза
     NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
-    if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-        say "ВНИМАНИЕ: сеть docker $CADDY_NET без IPv6, а у хоста есть публичный IPv6"
-        echo "  Клиент по IPv6 приходит к caddy с адреса шлюза моста, и белый список"
-        echo "  по IP его не остановит. Либо публикуйте порты caddy только на 0.0.0.0,"
-        echo "  либо пересоздайте сеть с IPv6: остановить все стеки в ней, затем"
-        echo "  docker network rm $CADDY_NET && docker network create --ipv6 $CADDY_NET."
+    if [ "$NET_IPV6" != "true" ] && docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{.HostIp}} {{end}}{{end}}' \
+            "${caddy_line%% *}" 2>/dev/null | grep -q ::; then
+        GW_SHARED=1
+        say "ВНИМАНИЕ: сеть docker $CADDY_NET без IPv6, а порты caddy открыты и по IPv6"
+        echo "  Любой клиент по IPv6 приходит к caddy с адреса шлюза моста. Белый список их не различает,"
+        echo "  поэтому этот адрес в него не входит: по IPv6 панель не откроется ни у кого."
+        echo "  Либо публикуйте порты caddy только на 0.0.0.0, либо пересоздайте сеть с IPv6 (остановить"
+        echo "  все стеки в ней, затем docker network rm $CADDY_NET && docker network create --ipv6 $CADDY_NET)"
+        echo "  и запустите этот скрипт еще раз."
     fi
 elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
+    [ "$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null)" = true ] || GW_SHARED=1
     say "ВНИМАНИЕ: caddy-docker-proxy не запущен, а $CADDY_DIR/compose.yml не от этого скрипта"
     echo "  Файл оставлен как есть. Поднимите свой caddy-docker-proxy сами: без него в сети"
     echo "  caddy панель не откроется по https."
@@ -929,7 +935,12 @@ set_env KERVAX_VERSION "${TAG#v}"
 PROXY_GW=$(docker network inspect "$CADDY_NET" \
     -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' 2>/dev/null \
     | sed 's/ *$//')
+# Если с него приходят IPv6-клиенты чужого caddy (выше), в список он не попадает, о нем знает только бэкенд:
+# общий для многих адрес не принимается за адрес клиента.
+shared=""
+[ "$GW_SHARED" = 0 ] || { shared=$PROXY_GW; PROXY_GW=""; }
 set_env KERVAX_PROXY_GATEWAY "$PROXY_GW"
+[ -z "$shared$(env_get KERVAX_SHARED_GATEWAY)" ] || set_env KERVAX_SHARED_GATEWAY "$shared"
 net=$(env_get KERVAX_CADDY_NETWORK)
 [ "${net:-caddy}" = "$CADDY_NET" ] || set_env KERVAX_CADDY_NETWORK "$CADDY_NET"
 if [ "$IPS_CHANGED" = 1 ]; then
@@ -1226,6 +1237,11 @@ if [ -n "$ALLOW_IPS" ]; then
         printf '  оттуда панель не откроется. Чтобы добавить его, запустите скрипт снова:\n'
         printf '    ... | sudo sh -s -- --allow-ips "%s %s"\033[0m\n' "$ALLOW_IPS" "$me"
     fi
+fi
+if [ "$GW_SHARED" = 1 ]; then
+    printf '\n\033[33m  ВНИМАНИЕ: в сети docker %s вашего caddy нет IPv6. Все клиенты по IPv6 приходят к нему\n' "$CADDY_NET"
+    printf '  с одного адреса, поэтому с белым списком панель по IPv6 не откроется ни у кого, а проверка\n'
+    printf '  панели с этого же сервера не пройдет. Что делать - выше, на шаге caddy.\033[0m\n'
 fi
 if [ -z "$ALLOW_IPS" ] && [ "$LOCAL_CA" = "1" ]; then
     printf '\n\033[33m  ВНИМАНИЕ: к панели пускают всю локальную сеть, ее защищает только\n'

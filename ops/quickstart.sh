@@ -512,6 +512,7 @@ caddy_running() {
 # A repeated run updates caddy too, when it is ours: the compose file in $CADDY_DIR that this
 # script wrote, and the running caddy started from it. Otherwise the caddy of the first install
 # stayed as it was for good. Someone else's caddy is not touched, only named.
+GW_SHARED=0
 caddy_line=$(caddy_running)
 caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
 if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
@@ -519,15 +520,20 @@ if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; };
     echo "  (${caddy_wd:-started outside docker compose}). It is not updated here: keep it up to date"
     echo "  yourself, the panel only needs the docker network it looks for sites in."
     caddy_network "${caddy_line%% *}"
+    # published on IPv6 as well, while the network has none: docker passes such a client on from the gateway
     NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
-    if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-        say "NOTE: the docker network $CADDY_NET has no IPv6 and this host has a public one"
-        echo "  An IPv6 client then reaches caddy from the bridge gateway, and the IP"
-        echo "  allow-list cannot stop it. Either publish caddy's ports on 0.0.0.0 only,"
-        echo "  or recreate the network with IPv6 (stop every stack in it, then"
-        echo "  docker network rm $CADDY_NET && docker network create --ipv6 $CADDY_NET)."
+    if [ "$NET_IPV6" != "true" ] && docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{.HostIp}} {{end}}{{end}}' \
+            "${caddy_line%% *}" 2>/dev/null | grep -q ::; then
+        GW_SHARED=1
+        say "WARNING: the docker network $CADDY_NET has no IPv6, and caddy is published on it"
+        echo "  Every IPv6 client reaches caddy from the address of the bridge gateway. The IP allow-list"
+        echo "  cannot tell them apart, so it does not let that address in: over IPv6 the panel opens for no one."
+        echo "  Either publish caddy's ports on 0.0.0.0 only, or recreate the network with IPv6 (stop every"
+        echo "  stack in it, then docker network rm $CADDY_NET && docker network create --ipv6 $CADDY_NET)"
+        echo "  and run this script again."
     fi
 elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
+    [ "$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null)" = true ] || GW_SHARED=1
     say "WARNING: caddy-docker-proxy is not running, and $CADDY_DIR/compose.yml is not this script's"
     echo "  The file is left as it is. Start your caddy-docker-proxy yourself: the panel needs one"
     echo "  in the 'caddy' network to be reachable over https."
@@ -930,7 +936,12 @@ set_env KERVAX_VERSION "${TAG#v}"
 PROXY_GW=$(docker network inspect "$CADDY_NET" \
     -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' 2>/dev/null \
     | sed 's/ *$//')
+# When IPv6 clients of a caddy that is not ours come from it (above), it stays out of the list, and only the backend
+# is told: an address shared by many is never taken as a client's.
+shared=""
+[ "$GW_SHARED" = 0 ] || { shared=$PROXY_GW; PROXY_GW=""; }
 set_env KERVAX_PROXY_GATEWAY "$PROXY_GW"
+[ -z "$shared$(env_get KERVAX_SHARED_GATEWAY)" ] || set_env KERVAX_SHARED_GATEWAY "$shared"
 net=$(env_get KERVAX_CADDY_NETWORK)
 [ "${net:-caddy}" = "$CADDY_NET" ] || set_env KERVAX_CADDY_NETWORK "$CADDY_NET"
 if [ "$IPS_CHANGED" = 1 ]; then
@@ -1229,6 +1240,11 @@ if [ -n "$ALLOW_IPS" ]; then
         printf '  the panel will not open from there. To add it, run this script again:\n'
         printf '    ... | sudo sh -s -- --allow-ips "%s %s"\033[0m\n' "$ALLOW_IPS" "$me"
     fi
+fi
+if [ "$GW_SHARED" = 1 ]; then
+    printf '\n\033[33m  WARNING: the docker network %s of your caddy has no IPv6. Every IPv6 client reaches\n' "$CADDY_NET"
+    printf '  caddy from one address, so with an allow-list the panel opens over IPv6 for no one, and a check\n'
+    printf '  of the panel from this server itself does not get in. What to do: above, at the caddy step.\033[0m\n'
 fi
 if [ -z "$ALLOW_IPS" ] && [ "$LOCAL_CA" = "1" ]; then
     printf '\n\033[33m  WARNING: the whole local network reaches the panel, only the password\n'

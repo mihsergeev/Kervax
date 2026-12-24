@@ -27,7 +27,8 @@ services:
       KERVAX_BIND: unpublished
       # the caddy network gateway: an IPv6 client of an IPv4-only caddy network arrives from it
       # through docker-proxy, so it is never taken as a client address
-      KERVAX_PROXY_GATEWAY: ${KERVAX_PROXY_GATEWAY:-}
+      # (quickstart then keeps it out of the allow-list below and passes it here as KERVAX_SHARED_GATEWAY)
+      KERVAX_PROXY_GATEWAY: ${KERVAX_SHARED_GATEWAY:-${KERVAX_PROXY_GATEWAY:-}}
 
   frontend:
     # caddy proxies via the internal network — no host port needed, so drop
