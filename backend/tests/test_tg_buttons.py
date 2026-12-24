@@ -890,7 +890,8 @@ async def test_services_mute_infra_unit_alert_repeats_and_escalates(client, tg):
     f = _factory(client)
     await _esc_setup(f, kinds=["unit_loop", "units"])
     mute = {"until": (NOW + timedelta(hours=24)).isoformat(), "by": "admin", "at": NOW.isoformat()}
-    sid = await _server(f, name="srv-a", services_mute=mute, alert_state={"units": 2, "units_sig": ["app-worker.service"]})
+    sid = await _server(f, name="srv-a", services_mute=mute, alert_state={
+        "units": 2, "units_sig": ["app-worker.service"], "unit_loops": {"docker.service": {"alerted": True}}})
     loop = alerts.Msg("🔴 srv-a: docker.service перезапускается в цикле", "servers", "", "unit_loop", "srv-a",
                       ref=f"srv:{sid}")
     loop.notice = {"stream": f"server:{sid}:unit_loop:docker.service", "instance": "docker.service",
