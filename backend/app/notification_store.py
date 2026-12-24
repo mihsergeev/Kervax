@@ -34,6 +34,8 @@ PREPARE_DELAY = 5 * 60
 MAX_PREPARE = 3
 # пачка упала до POST, виновная строка неизвестна: столько секунд строки пачки идут по одной
 SOLO_WINDOW = 60 * 60
+# канал лежал дольше, чем на MAX_ATTEMPTS: столько еще пробуем досказать идущий эпизод (_revive)
+REVIVE_FOR = timedelta(days=3)
 _PREPARE_MARKS = frozenset({"prepare_failures", "solo_until"})
 _READY = ("pending", "uncertain")
 
@@ -295,10 +297,26 @@ async def _expired(factory, now: datetime) -> None:
                     transport.lease_owner, transport.lease_until = "", None
 
 
+async def _revive(factory, now: datetime) -> None:
+    """Точно не ушедшее (отказ до отправки, без uncertain) из идущего эпизода ленты: беда жива, а о ней не
+    сказали. По одной новой попытке на каждую отсрочку, при неудаче строка снова attention."""
+    async with factory() as session, session.begin():
+        ids = list(await session.scalars(select(Delivery.id).where(
+            Delivery.status == "attention", Delivery.uncertain_count == 0, Delivery.reviewed_at.is_(None),
+            Delivery.last_error != "PrepareError", Delivery.next_attempt_at <= now,
+            Delivery.created_at >= now - REVIVE_FOR,
+            exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
+                           Stream.episode == Event.episode)).with_for_update(skip_locked=True)))
+        if ids:
+            await session.execute(update(Delivery).where(Delivery.id.in_(ids))
+                                  .values(status="pending", attempts=MAX_ATTEMPTS - 1))
+
+
 async def due(factory, now: datetime, limit: int = 100, exclude=None) -> list[dict]:
     """exclude - события, которые этот проход не берет (alert_delivery.deferred_drain: пачки, принятые позже)."""
     now = _aware(now)
     await _expired(factory, now)
+    await _revive(factory, now)
     async with factory() as session:
         query = select(Delivery, Event).join(Event).join(
             Transport, Transport.key == Delivery.transport_key).where(

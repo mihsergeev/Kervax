@@ -293,7 +293,8 @@ async def _episode_fires(session, row) -> tuple[list, bool]:
 
 async def _unsaid_recovery(session, row, message, source) -> bool:
     """Отбой, а сама беда до чата не дошла: пока ждала очереди, сервер перевели в тихий режим и ее
-    отменили. Режим с тех пор могли вернуть. Отбой об аварии уходит."""
+    отменили. Режим с тех пор могли вернуть. Отбой об аварии уходит. Так же - если тревогу отменили
+    по другой причине (заглушили, пока канал лежал): не дошла ни до кого."""
     if not row.get("stream_key"):
         return False
     fires, said = await _episode_fires(session, row)
@@ -307,7 +308,8 @@ async def _unsaid_recovery(session, row, message, source) -> bool:
             continue
         jobs = list(await session.scalars(select(NotificationDelivery).where(
             NotificationDelivery.event_id == event.id)))
-        if not jobs or not all((job.target or {}).get("mode_changed") for job in jobs):
+        if not jobs or not all((job.target or {}).get("mode_changed") or (
+                job.status == "superseded" and not (job.target or {}).get("superseded_by")) for job in jobs):
             return False
     return bool(fires)
 

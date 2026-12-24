@@ -547,7 +547,8 @@ async def test_repeats_stop_when_the_container_is_gone(n, how):
     async def state() -> tuple:
         async with n.factory() as s:
             row = await s.get(TgAlert, rid)
-            return await tg_bot._still_wanted(s, row, n.at), await tg_bot._paused(s, row)
+            wait = getattr(tg_bot, "_paused", None)
+            return await tg_bot._still_wanted(s, row, n.at), bool(wait and await wait(s, row))
     assert await state() == (True, False)
     if how == "deleted":
         n.extra = lambda r, ts: r["docker"].update(containers=[{"name": "x", "state": "running", "restarts": 0,
@@ -565,3 +566,24 @@ async def test_repeats_stop_when_the_container_is_gone(n, how):
     else:
         await n.run(90)
         assert await state() == (True, False)
+
+
+# --- долгий сбой Telegram ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("fixed", [False, True])
+async def test_long_telegram_outage_does_not_lose_the_alert(node, monkeypatch, fixed):  # noqa: F811
+    """Telegram лежит три часа, все попытки сгорели. Беда жива - тревога доходит сама после сбоя, один раз.
+    Починили во время сбоя - одна сводка, старая тревога следом не приходит."""
+    tg = Telegram(node.sent)
+    monkeypatch.setattr("app.alerts.send_alert", tg)
+    await node.run(6)
+    tg.down = True
+    node.raid = 1
+    await node.run(180)
+    if fixed:
+        node.raid = 2
+        await node.run(90)
+    assert node.sent == []
+    tg.down = False
+    got = await node.run(120)
+    assert len(got) == 1 and "md0" in got[0] and ("уведомления не доходили" in got[0]) is fixed, got
