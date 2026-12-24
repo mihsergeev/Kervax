@@ -29,7 +29,7 @@ from app import alerts, audit, backup, backup_growth, checks as checks_exec, cus
 from app import backup_command_result, backup_state, backup_verify
 from app import bg_tasks, instance_lock
 from app.dump_lifecycle import dump_paused, paused_dump_targets
-from app import report_progress
+from app import report_data, report_progress
 from app import backup_transfer, bsrv_mirror
 from app import home_mute, kube_coverage, os_support
 from app import mute_watch
@@ -582,6 +582,18 @@ class DomainAlerts:
     def count(self, dom: str) -> int:
         return len(self.by.get(dom) or {})
 
+    def keep(self, check) -> tuple[str, dict | None]:
+        """Снимок домена монитора: его запись откатится, если результат не сохранился (restore)."""
+        dom = checks_exec._registrable_domain(check.target or check.name or "")
+        return dom, {c: list(v) for c, v in self.by[dom].items()} if dom in self.by else None
+
+    def restore(self, kept: tuple[str, dict | None]) -> None:
+        dom, was = kept
+        if was is None:
+            self.by.pop(dom, None)
+        else:
+            self.by[dom] = was
+
     def should_alert(self, dom: str, cid: int, bucket: int) -> bool:
         """Порог по домену еще не отмечен ни у одного другого монитора."""
         others = [a for c, (a, _) in (self.by.get(dom) or {}).items() if c != cid and a is not None]
@@ -602,18 +614,20 @@ def _apply_expiry(row: Check, info, now: datetime, pending: list, doms: DomainAl
     на https уже даёт down основной проверки — здесь только про сроки. Срок домена -
     одним сообщением на домен (doms)."""
     row.expiry_checked_at = now
+    # издателя пишет сервер сайта, ответ whois - регистратор: NUL базу не роняет
+    ssl_message, domain_message = (report_data.nul_free(x)[:256] for x in (info.ssl_message, info.domain_message))
     # проба вернула дни → сохраняем; вернула None (таймаут/сбой) → НЕ затираем ранее
     # полученную валидную дату транзиентной ошибкой (иначе «домен: ConnectTimeout»).
     if info.ssl_days is not None:
         row.ssl_days = info.ssl_days
-        row.ssl_message = info.ssl_message[:256]
+        row.ssl_message = ssl_message
     elif row.ssl_days is None:
-        row.ssl_message = info.ssl_message[:256]
+        row.ssl_message = ssl_message
     if info.domain_days is not None:
         row.domain_days = info.domain_days
-        row.domain_message = info.domain_message[:256]
+        row.domain_message = domain_message
     elif row.domain_days is None:
-        row.domain_message = info.domain_message[:256]
+        row.domain_message = domain_message
     # Отложенные сроки (app/expiry_snooze.py): продлили - отложка снята, дальше обычные пороги.
     # Пока отложено, напоминание не уходит и порог не отмечается: на пороге отложки оно придет
     expiry_snooze.sync(row)
@@ -815,6 +829,9 @@ async def record_outcome(
     # Serialize with retirement before changing incident state. An in-flight result may
     # finish after the user disabled the monitor; retain that sample without reopening it.
     enabled = await session.scalar(select(Check.enabled).where(Check.id == row.id).with_for_update())
+    for part in ("message", "answers", "path_results", "ip_results"):
+        # ответ сайта с NUL PostgreSQL не примет, и запись результата упала бы
+        setattr(outcome, part, report_data.nul_free(getattr(outcome, part)))
     msg = outcome.message[:512]
     session.add(
         CheckSample(
@@ -1293,6 +1310,7 @@ async def run_due_checks(
     # (kind, name, status, message, incident_id, check_id, flag)
     #   kind: "bad" | "recovery" | "ssl" | "domain"
     pending: list[Pending] = []
+    failed: list[str] = []
 
     async with session_factory() as session:
         doms = None
@@ -1306,13 +1324,29 @@ async def run_due_checks(
                 if isinstance(res, checks_exec.CheckOutcome)
                 else checks_exec.CheckOutcome("down", message=str(res)[:500])
             )
-            row = await session.get(Check, check.id)
-            if row is None:
-                continue
-            await record_outcome(session, row, outcome, now, pending)
-            if check.id in exp_map:
-                _apply_expiry(row, exp_map[check.id], now, pending, doms)
+            # Каждый монитор в своей точке сохранения: ответ, который не записался, раньше откатывал
+            # весь проход, и так на каждом тике - упавшие рядом сайты оставались без инцидента
+            kept, dom_kept = len(pending), doms.keep(check) if doms is not None else None
+            try:
+                async with session.begin_nested():
+                    row = await session.get(Check, check.id)
+                    if row is None:
+                        continue
+                    await record_outcome(session, row, outcome, now, pending)
+                    if check.id in exp_map:
+                        _apply_expiry(row, exp_map[check.id], now, pending, doms)
+            except Exception as exc:
+                if getattr(exc, "connection_invalidated", False):
+                    raise  # нет соединения с базой: дело не в мониторе
+                log.exception("результат монитора %s не записан, монитор пропущен", check.name)
+                failed.append(check.name)
+                del pending[kept:]
+                if doms is not None:
+                    doms.restore(dom_kept)
         await session.commit()
+    if failed:
+        heartbeat.stage_partial("мониторы", ", ".join(failed[:5]) + (
+            f" и еще {len(failed) - 5}" if len(failed) > 5 else ""))
 
     try:
         await _send_alerts(session_factory, settings, pending, now)
@@ -2191,7 +2225,7 @@ async def run_location_probes(
                 session.add(row)
             row.status = outcome.status
             row.latency_ms = outcome.latency_ms
-            row.message = outcome.message[:512]
+            row.message = report_data.nul_free(outcome.message)[:512]
             # у только что созданной строки consecutive_fails ещё None (default=0
             # применяется лишь при flush) → берём (… or 0), иначе None+1 роняет пачку
             row.consecutive_fails = (
