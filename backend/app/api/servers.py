@@ -31,7 +31,7 @@ from app import maint
 from app import notes
 from app import mute_limits, mute_watch
 from app import drive_mute
-from app import report_data, request_watch
+from app import report_data, report_shape, request_watch
 from app import client_ip as client_ip_mod
 from app import install_watch
 from app import panel_errors
@@ -4796,6 +4796,10 @@ async def agent_report(
     await _part(session, server, failed, _store_web_errors, session, server, body, now)
     await _part(session, server, failed, autoban_mod.store, session, server, body.extras, now)
     report_dict = body.model_dump()
+    # поля, которые разделы панели читают без проверки: негодное выброшено и названо в карточке
+    odd = report_shape.clean(report_dict)
+    report_data.dropped(server, odd)
+    failed += odd
     # кривые web_services (sites не список строк) читают все стадии и эндпоинты мониторов парка
     report_dict["web_services"] = probe_scope.web_services(report_dict.get("web_services"))
     report_dict["disks"] = disks

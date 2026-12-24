@@ -36,16 +36,29 @@ def where(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def problem(server, exc: BaseException) -> dict:
-    """Пункт "что не так" для сервера, чей отчет не разобрался; ошибку пишет в журнал."""
-    at = where(exc)
+def _log_due(server, at: str) -> bool:
     key = (getattr(server, "id", 0) or 0, at)
     now = time.monotonic()
     last = _logged.get(key)
-    if last is None or now - last >= _LOG_EVERY:
-        if len(_logged) >= _LOGGED_MAX:
-            _logged.clear()
-        _logged[key] = now
+    if last is not None and now - last < _LOG_EVERY:
+        return False
+    if len(_logged) >= _LOGGED_MAX:
+        _logged.clear()
+    _logged[key] = now
+    return True
+
+
+def dropped(server, paths: list[str]) -> None:
+    """Значения отчета, которые прием выбросил из-за формы (app/report_shape.py), - в журнал."""
+    if paths and _log_due(server, "shape:" + ",".join(paths[:5])):
+        log.warning("сервер %s: из отчета агента выброшены поля не того вида: %s", getattr(server, "name", "?"),
+                    ", ".join(paths[:10]))
+
+
+def problem(server, exc: BaseException) -> dict:
+    """Пункт "что не так" для сервера, чей отчет не разобрался; ошибку пишет в журнал."""
+    at = where(exc)
+    if _log_due(server, at):
         log.error("сервер %s: отчет агента не разобрался (%s)", getattr(server, "name", "?"), at, exc_info=exc)
     # заглушка - по месту: заглушенная поломка одного разбора не прячет новую в другом
     return {"kind": KIND, "level": 1, "sec": "", "mute": f"{KIND}:{at}", "since": None,

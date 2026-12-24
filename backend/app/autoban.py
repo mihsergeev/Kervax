@@ -101,8 +101,7 @@ def _ts(v) -> datetime | None:
 
 
 def _paths(x: dict) -> list[str]:
-    ps = x.get("paths")
-    return [str(p)[:100] for p in (ps if isinstance(ps, list) else []) if str(p or "").strip()][:3]
+    return [str(p)[:100] for p in x.get("paths") or [] if str(p or "").strip()][:3]
 
 
 def why_text(x: dict) -> str:

@@ -5,7 +5,14 @@ import time
 
 import pytest
 
-from app import report_data
+from app import report_data, report_shape
+
+
+@pytest.fixture(autouse=True)
+def _unknown_shape(monkeypatch):
+    """Известные кривые поля прием выбрасывает (app/report_shape.py). Здесь - защита от тех, которых в
+    его списке нет, поэтому отчет доходит до разборов как есть."""
+    monkeypatch.setattr(report_shape, "clean", lambda rep: [])
 
 
 async def _enroll(client, auth_headers, name):
