@@ -462,7 +462,9 @@ async def test_alert_that_must_wait_for_real_data(tmp_path, monkeypatch, case):
         assert [m.kind for m in sent[opened:]] == ["agent_blind"] * (0 if make is _late else len(told)), [str(m) for m in sent]
         del sent[opened:]
         await _run(factory, cfg, t, lambda ts: make(ts, False), 60)
-        assert len(sent) == 2 * opened and all(m.recovery for m in sent[opened:]), [str(m) for m in sent]
+        # клиент без агента молчал больше трех суток и пишет снова: для панели он новый, это не о поломке
+        ends, new = [m for m in sent[opened:] if m.recovery], [m.kind for m in sent[opened:] if not m.recovery]
+        assert len(ends) == opened and new == ["backup_unmonitored"] * (make is _late), [str(m) for m in sent]
     finally:
         await engine.dispose()
 
