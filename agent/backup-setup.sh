@@ -1854,6 +1854,7 @@ own_no_home() {
     [ -f "$f" ] || continue; s="${f##*/}"
     case "$s" in "$mine"|kervax-*) continue ;; esac
     x="$(sed -n 's/^ExecStart=[-@:+!]*//p' "$f" | head -n 1)"
+    # shellcheck disable=SC2046  # a list of plain paths, filtered by the grep inside
     if grep -qw restic <<< "$x" || grep -qsw restic $(tr ' ' '\n' <<< "$x" | grep -E '^/[A-Za-z0-9._/+-]+$' | grep -vE '^/(usr/)?s?bin/' | head -n 3) /dev/null; then
       ! unit_no_home "$s" || printf ' %s' "$s"
     fi
