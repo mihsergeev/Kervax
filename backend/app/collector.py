@@ -86,7 +86,7 @@ from app import tamper as tamper_mod
 from app import webfiles as webfiles_mod
 from app import parents as parents_mod
 from app import net_guard
-from app import behind, boot_warmup
+from app import behind, boot_warmup, helper_watch
 from app import going_down
 from app import maint
 from app import tg_bot
@@ -11681,10 +11681,10 @@ async def _track_uncovered(session_factory, now: datetime) -> None:
     cur = current_setup_versions()
 
     def coverage(row: Server) -> dict:
-        keys = set()
+        keys = set(helper_watch.stale(row, cur))  # отставшее не догоняет, пока сервер не на связи
         if seen_online(row, now):
-            keys = {key for key, _ in gaps(row.last_report or {}, cur, row.alert_mutes, row.relay_enabled,
-                                          row.gre_enabled, row.backup_mirror_role)}
+            keys |= {key for key, _ in gaps(row.last_report or {}, cur, row.alert_mutes, row.relay_enabled,
+                                           row.gre_enabled, row.backup_mirror_role)}
         return _uncov_since(row.alert_state or {}, keys, now)
 
     async with session_factory() as session:
@@ -11888,6 +11888,7 @@ async def _collector_loop(
     tg_task = asyncio.create_task(tg_bot.poll_loop(session_factory, settings))
     pause_task = asyncio.create_task(pause_watch())
     last_prune: datetime | None = None
+    last_helpers: datetime | None = None
     # Стадии изолированы друг от друга. Была одна try на весь тик, и NameError в
     # серверных алертах уносил с собой прунинг и автобэкап панели — при этом наружу
     # шла одна строка в лог, а мониторинг молча стоял (нашли только вручную).
@@ -12010,6 +12011,10 @@ async def _collector_loop(
             await stage("учёт непокрытого", _track_uncovered(
                 session_factory, datetime.now(timezone.utc)))
             await stage("сводка непокрытого", _daily_uncovered(session_factory, settings))
+            now = datetime.now(timezone.utc)
+            if last_helpers is None or now - last_helpers >= helper_watch.EVERY:
+                last_helpers = now
+                await stage("сводка отставших скриптов", helper_watch.digest(session_factory, settings, now))
             await stage("автобэкап", _maybe_auto_backup(session_factory, settings))
             # имя - alert_delivery.DELIVERY_STAGE: туда же пишется деградация доставки
             await stage("доставка уведомлений", _deliver_pending(session_factory, settings))

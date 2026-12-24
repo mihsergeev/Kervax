@@ -55,7 +55,7 @@ INFRA = frozenset({
     "access_change", "access_risk", "ssh_risk", "exposed", "cf_realip", "port_new", "docker_sock",
     "docker_risk", "webfiles", "autoban", "bogus_requests",
     # мониторинг самой ноды: что на ней не покрыто проверками и чего агент не видит
-    "uncovered", "agent_blind",
+    "uncovered", "agent_blind", "helper_old",
     # сертификаты, сроки и версии
     "web_cert", "gitlab", "kube_expiry", "flux_down", "flux_stale",
     # кластер как инфраструктура

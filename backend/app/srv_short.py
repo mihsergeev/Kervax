@@ -34,7 +34,7 @@ TOPIC = {
     "backup_failed": "💾", "backup_stale": "💾", "backup_growth": "💾", "backup_dump": "💾",
     "backup_dump_space": "💾", "backup_cron": "💾", "backup_custom": "💾", "backup_restore": "💾",
     "backup_repo": "💾", "backup_unmonitored": "💾", "backup_check": "💾", "backup_lock": "🔒",
-    "backup_prune": "🧹", "backup_rotation": "🧹", "backup_mirror": "🪞", "known": "📌", "uncovered": "🧩",
+    "backup_prune": "🧹", "backup_rotation": "🧹", "backup_mirror": "🪞", "known": "📌", "uncovered": "🧩", "helper_old": "🧰",
     "bogus_requests": "🧟", "maint": "🚧",
 }
 
@@ -53,7 +53,7 @@ BASE = {
     "access_change": 2, "backup_lock": 2, "backup_prune": 2, "backup_repo": 2, "backup_mirror": 2,
 }
 # эти виды знаками уровня не помечаются: событие, а не поломка
-NO_LEVEL = frozenset({"known", "uncovered"})
+NO_LEVEL = frozenset({"known", "uncovered", "helper_old"})
 
 
 def level(key: str, lvl: int = 1) -> int:
