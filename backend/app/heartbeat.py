@@ -70,6 +70,7 @@ _TICK_MAX_TICKS = 10
 _tick_at = 0.0
 _stage_fails: dict[str, tuple[int, str]] = {}  # стадия -> (сколько тиков подряд, что упало)
 _partial: dict[str, str] = {}
+_skipped: dict[str, list[str]] = {}  # стадия -> кого пропустила за этот тик
 _idle: set[str] = set()
 
 
@@ -85,10 +86,11 @@ def stage_partial(name: str, what: str) -> None:
 
 
 def stage_skipped(name: str, server: str) -> None:
-    """Стадия пропустила сервер с ошибкой (report_data.apart): в пульсе - имена первых пяти."""
-    was = [x for x in _partial.get(name, "").split(", ") if x]
-    if len(was) < 5 and server not in was:
-        _partial[name] = ", ".join([*was, server])
+    """Стадия пропустила сервер с ошибкой (report_data.apart): в пульсе - первые пять имен и "и еще N"."""
+    was = _skipped.setdefault(name, [])
+    if server not in was:
+        was.append(server)
+        _partial[name] = ", ".join(was[:5]) + (f" и еще {len(was) - 5}" if len(was) > 5 else "")
 
 
 def stage_idle(name: str) -> None:
@@ -99,6 +101,7 @@ def stage_idle(name: str) -> None:
 def stage_done(name: str, ok: bool, what: str = "") -> None:
     """Итог стадии за тик: упала или отработала не целиком - счетчик подряд растет."""
     part = _partial.pop(name, "")
+    _skipped.pop(name, None)
     if name in _idle:
         _idle.discard(name)
         if ok and not part:
@@ -124,6 +127,7 @@ def reset() -> None:
     _tick_at = 0.0
     _stage_fails.clear()
     _partial.clear()
+    _skipped.clear()
     _idle.clear()
 
 

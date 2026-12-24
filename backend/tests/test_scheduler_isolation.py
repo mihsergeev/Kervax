@@ -229,5 +229,8 @@ def test_pulse_names_first_five():
         heartbeat.stage_skipped("x", f"n{i}")
         heartbeat.stage_skipped("x", f"n{i}")
     heartbeat.stage_done("x", True)
-    assert heartbeat.stage_fail_line() == "1 x (n0, n1, n2, n3, n4)"
+    assert heartbeat.stage_fail_line() == "1 x (n0, n1, n2, n3, n4 и еще 3)"
+    heartbeat.stage_skipped("x", "n9")  # следующий тик считает заново
+    heartbeat.stage_done("x", True)
+    assert heartbeat.stage_fail_line() == "2 x (n9)"
     heartbeat.reset()
