@@ -615,3 +615,12 @@ def test_problem_home_lifetime_and_culprit_text():
                                         "units": units}}
     p = oom.problem(_muted_server(rep), now)
     assert p is not None and p[0] == 2
+
+
+def test_odd_part_of_the_block_does_not_lose_the_rest():
+    """Кривое поле одной записи (список не список, время вне календаря) не прячет остальные."""
+    good = {"ts": 1792492100.5, "pid": 7, "name": "mysqld", "top": [{"name": "mysqld", "n": 1}]}
+    for odd in (True, 5, "x", {"a": 1}):
+        rows = oom.records({"kills": [good, {**good, "pid": 8, "top": odd}, {**good, "ts": 1e300}], "units": odd})
+        assert [(r["pid"], len(r["top"])) for r in rows] == [(7, 1), (8, 0)]
+        assert oom.records({"kills": odd, "units": [{"unit": "a.service", "ts": 1792492100}]})[0]["unit"] == "a.service"
