@@ -352,7 +352,7 @@ def tar_names(path):
 def test_k8s_failed_or_empty_snapshot_is_an_error(installed):
     scratch, helper = installed
     data = scratch / "k3s-data"
-    (data / "server/db/etcd").mkdir(parents=True)
+    (data / "server/db/etcd/member").mkdir(parents=True)
     (data / "server/token").write_text("K10synthetic::server:token\n")
     k3s(scratch, data, "echo 'level=fatal msg=\"etcd datastore disabled\"' >&2; exit ${FX_RC:-1}")
     assert setup_dump(helper, scratch / "backup", container="", engine="k8s").returncode == 0
@@ -786,3 +786,20 @@ verify_restic() {
     assert got["k8s"]["ok"] is True
     assert got["mysql@empty"]["ok"] is False  # enabled long ago, no dump
     assert got["mysql@later"]["ok"] is None  # enabled after the backup: not an alert
+
+
+def test_k3s_on_sqlite_with_the_empty_etcd_directory(installed):
+    """k3s makes server/db/etcd with a file "name" on SQLite too: taken for etcd, nothing was dumped"""
+    scratch, helper = installed
+    data = scratch / "k3s-data"
+    (data / "server/db/etcd").mkdir(parents=True)
+    (data / "server/db/etcd/name").write_text("node-a-1a2b3c4d")
+    (data / "server/token").write_text("K10synthetic::server:token\n")
+    with sqlite3.connect(data / "server/db/state.db") as db:
+        db.execute("create table kine(name text)")
+    k3s(scratch, data, "echo 'level=fatal msg=\"etcd datastore disabled\"' >&2; exit 1")
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="k8s").returncode == 0
+    result = run(scratch / "lib65/dumps.d/k8s.sh", env)
+    assert result.returncode == 0, result.stderr
+    assert set(tar_names(next((scratch / "backup/k8s").glob("cluster-*.tar.gz")))) == {"token", "state.db"}

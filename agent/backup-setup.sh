@@ -2049,7 +2049,8 @@ k8s_kind() {
   d=$(sed -n 's/^[[:space:]]*"\{0,1\}data-dir"\{0,1\}[[:space:]]*:[[:space:]]*//p' /etc/rancher/k3s/config.yaml 2>/dev/null | tr -d "\"'" | sed 's/[[:space:]]*$//' | head -n 1)
   [ -n "$d" ] || d=$(systemctl show k3s.service -p ExecStart 2>/dev/null | sed -n 's/.*--data-dir[= ]\([^ ;]*\).*/\1/p' | head -n 1)
   d=${d:-/var/lib/rancher/k3s}
-  if [ -d "$d/server/db/etcd" ]; then echo "etcd $d"
+  # k3s on SQLite keeps an etcd directory too, with nothing but a file "name" in it
+  if [ -d "$d/server/db/etcd/member" ]; then echo "etcd $d"
   elif [ -s "$d/server/db/state.db" ]; then echo "sqlite $d"
   else echo "the state of k3s is not on this node ($d/server/db): an agent, or an external database, which needs a dump of its own" >&2; return 1; fi
 }
