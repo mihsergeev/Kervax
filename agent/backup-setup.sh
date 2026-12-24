@@ -5070,15 +5070,35 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
   [ -z "$late" ] || { echo "$late starts as it should, there was no time to read it to its end"; return 3; }
 }
 
-# The same under every name the dump may have in the snapshot: /backup is a link on some nodes, and
-# the list of paths has what it leads to, or the other way round
+# Every name of a path on the node: itself, what a link in it leads to, and the same directory under the
+# other mounts of its filesystem (/backup is a bind mount of /data/backup). Those are worked out from
+# the mount table and kept only when they really are the same file (-ef)
+path_names() {  # $1 path
+  local real p
+  real="$(realpath -m -- "$1")"
+  printf '%s\n' "$1" "$real"
+  awk -v p="$real" '
+    function under(x, d) { return d == "/" || x == d || index(x, d "/") == 1 }
+    function rest(x, d) { return d == "/" ? x : substr(x, length(d) + 1) }
+    { n++; dev[n] = $3; root[n] = $4; at[n] = $5; if (under(p, $5) && length($5) >= best) { best = length($5); m = n } }
+    END {
+      if (!m) exit
+      f = (root[m] == "/" ? "" : root[m]) rest(p, at[m])
+      for (i = 1; i <= n; i++)
+        if (i != m && dev[i] == dev[m] && under(f, root[i])) print (at[i] == "/" ? "" : at[i]) rest(f, root[i])
+    }' /proc/self/mountinfo 2>/dev/null | while IFS= read -r p; do [ ! "$p" -ef "$1" ] || printf '%s\n' "$p"; done || true
+}
+# The same under every name the dump may have in the snapshot: /backup is a link or a bind mount on some
+# nodes, and the list of paths has what it leads to, or the other way round
 verify_slot() {  # as verify_dump
-  local real d r why="" rc=1 p names=("$2")
-  real="$(realpath -m -- "$2")"; names+=("$real")
-  [ "$mode" != include ] || for d in $incs; do
-    d=${d//\"/}; d=${d%/}; r=$(realpath -m -- "${d:-/}"); r=${r%/}
-    case "$real" in "$r"/*) names+=("$d${real#"$r"}") ;; esac
-  done
+  local d r why="" rc=1 p names=()
+  while IFS= read -r p; do
+    names+=("$p")
+    [ "$mode" != include ] || for d in $incs; do
+      d=${d//\"/}; d=${d%/}; r=$(realpath -m -- "${d:-/}"); r=${r%/}
+      case "$p" in "$r"/*) names+=("$d${p#"$r"}") ;; esac
+    done
+  done < <(path_names "$2")
   while IFS= read -r p; do
     rc=0; why=$(verify_dump "$1" "$p" "$3" "$4") || rc=$?
     [ "$rc" -ne 0 ] || return 0
@@ -5091,7 +5111,7 @@ verify_slot() {  # as verify_dump
 verify_covers() {
   local d x
   vlink=""
-  for x in "$1" "$(realpath -m -- "$1")"; do
+  while IFS= read -r x; do
     if [ "$mode" = include ]; then
       for d in $incs; do
         d=${d//\"/}; d=${d%/}
@@ -5102,11 +5122,12 @@ verify_covers() {
         case "$x/" in "$d"/*) return 0 ;; esac
         d=$(realpath -m -- "${d:-/}"); case "$x/" in "${d%/}"/*) return 0 ;; esac
       done
-    else
-      for d in $excs; do d=${d#--exclude=}; case "$d" in /*) case "$x/" in "${d%/}"/*) return 1 ;; esac ;; esac; done
+    elif [ "$x" = "$(realpath -m -- "$x")" ]; then  # what is behind a link is saved in its own place
+      for d in $excs; do d=${d#--exclude=}; case "$d" in /*) case "$x/" in "${d%/}"/*) continue 2 ;; esac ;; esac; done
+      return 0
     fi
-  done
-  [ "$mode" != include ]
+  done < <(path_names "$1")
+  return 1
 }
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc

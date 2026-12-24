@@ -1356,11 +1356,11 @@ cmd_verify
 """
 
 
-def verify(scratch, helper, runner=""):
+def verify(scratch, helper, runner="", within=()):
     probe = scratch / "verify.sh"
     probe.write_text(helper.read_text().split('case "${1:-}" in\n')[0] + VERIFY_STUB)
     (scratch / "runner").write_text(runner)
-    out = subprocess.run(["bash", str(probe)], capture_output=True, text=True, timeout=120,
+    out = subprocess.run([*within, "bash", str(probe)], capture_output=True, text=True, timeout=120,
                          env=environ(scratch, FX_SNAP=str(scratch / "snap"), FX_RUNNER=str(scratch / "runner")))
     assert out.returncode == 0, out.stderr
     return {d["engine"]: d for d in json.loads(out.stdout)["dumps"]}
@@ -1438,6 +1438,35 @@ def test_restore_check_without_time_for_the_end_is_not_a_good_dump(installed, da
         assert got["ok"] is False and "small.sql.gz: cut off or damaged" in got["why"], got
     else:
         assert (got["ok"], got["code"]) == (None, "not_checked") and "no time" in got["why"], got
+
+
+@pytest.mark.parametrize("listed,slot_dir,saved,ok", [
+    ("source", "mount", True, True),
+    ("mount", "source", True, True),
+    ("other", "mount", False, False),
+])
+def test_restore_check_finds_dumps_of_a_bind_mount(installed, listed, slot_dir, saved, ok):
+    """/backup is a bind mount and the list of paths has its source: a good dump was reported as missing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    names = {"source": scratch / "data/bk", "mount": scratch / "backup", "other": scratch / "other"}
+    for path in names.values():
+        path.mkdir(parents=True, exist_ok=True)
+    unshare = ["unshare", "-m"] if os.geteuid() == 0 else ["unshare", "-rm"]
+    if subprocess.run([*unshare, "mount", "--bind", str(names["source"]), str(names["mount"])], capture_output=True).returncode:
+        pytest.skip("no mounts here")
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    script = scratch / "lib65/dumps.d/pg.sh"
+    script.write_text(re.sub(r"^OUT=/.*$", f"OUT={names[slot_dir]}/pg", script.read_text(), count=1, flags=re.M))
+    pg_run_dir(names["source"] / "pg", "20260101-000000")
+    make_old(scratch / "data", scratch / "lib65/dumps.d")
+    if saved:
+        subprocess.run(["mkdir", "-p", f"{scratch}/snap{names[listed]}"], check=True)
+        subprocess.run(["cp", "-a", f"{names['source']}/pg", f"{scratch}/snap{names[listed]}/"], check=True)
+    before = ("mount", "--bind", str(names["source"]), str(names["mount"]))
+    got = verify(scratch, helper, f'INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "{names[listed]}""\n', [*unshare, "sh", "-c",
+                 f'{" ".join(before)} && exec "$@"', "sh"])["pg"]
+    assert (got["ok"], got["code"]) == ((True, "") if ok else (False, "not_in_backup")), got
 
 
 @pytest.mark.parametrize("listed,slot_dir,ok", [
