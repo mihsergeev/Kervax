@@ -6001,6 +6001,7 @@ def units_block(rep: dict) -> dict | None:
 # бывает failed: растет только счетчик перезапусков (helper units-setup 0.2, "restarting").
 # Цикл - три прироста счетчика за 15 минут, как у контейнеров Docker; отбой - 15 минут без
 # новых перезапусков.
+_UNITS_RESTART_MAX = 50  # столько юнитов helper кладет в "restarting" (MAX_RESTARTING)
 _UNIT_LOOP_WINDOW = 900
 _UNIT_LOOP_MIN = 3
 
@@ -8272,9 +8273,11 @@ def _server_conditions(s: Server, now: datetime,
 # где у вида с алертом на каждую вещь лежит состояние и какая в нем отметка "сказали"
 _INST_STATE = {"docker_down": ("docker", "alerted_down"), "docker_loop": ("docker", "alerted_loop"),
                "unit_loop": ("unit_loops", "alerted"), "queue": ("queues", "")}
-# с какого момента вещи с открытым алертом нет в отчете: {"docker_down:web": iso}, и сколько ждать
+# с какого момента вещи с открытым алертом нет в отчете: {"docker_down:web": iso} ("?" + iso - молчит сам
+# источник), и сколько ждать
 _INST_GONE = "inst_gone"
 _INST_GONE_S = 3600
+_INST_LOST_S = 3 * 86400
 # В алерте этих видов только новые имена: репозиторий, который починили и который сломался снова, пока
 # открыт алерт по другому, - новость, хотя лента его помнит
 _NAMES_ARE_NEWS = frozenset({"backup_lock", "backup_check", "backup_mirror", "backup_prune", "backup_repo",
@@ -9957,19 +9960,23 @@ async def _evaluate_servers_serial(
         dk = (s.last_report or {}).get("docker") or {}
         online_now = seen_online(s, now)
 
-        def gone_instances(kinds: tuple[str, ...], seen: set[str], why: str) -> None:
+        def gone_instances(kinds: tuple[str, ...], seen: set[str], why: str, absent=lambda name: True) -> None:
             """Открытые алерты о том, чего в отчете больше нет (контейнер удалили). Сразу не закрываем:
-            пересозданный через минуту контейнер - то же место, и ему нужен отбой "снова работает"."""
+            пересозданный через минуту контейнер - то же место, и ему нужен отбой "снова работает".
+            absent(name) - вещи правда нет. Источник молчит - алерт живет, но не вечно (_INST_LOST_S): иначе
+            вернувшаяся через месяц беда сошла бы за ту же и о ней не сказали бы."""
             was = st.get(_INST_GONE) or {}
             left = {k: v for k, v in was.items() if k.partition(":")[0] not in kinds}
             for (sid, kind, name), phase in instance_phases.items():
                 if sid != s.id or kind not in kinds or not phase or name in seen:
                     continue
-                since = _parse_iso(str(was.get(f"{kind}:{name}") or "")) or now
-                if (now - since).total_seconds() >= _INST_GONE_S:
-                    inst_closed.append((s, kind, name, why))
+                lost = "" if absent(name) else "?"  # "?" - источник молчит: отсчет свой
+                prev = str(was.get(f"{kind}:{name}") or "")
+                since = (_parse_iso(prev.lstrip("?")) if prev.startswith("?") == bool(lost) else None) or now
+                if (now - since).total_seconds() >= (_INST_LOST_S if lost else _INST_GONE_S):
+                    inst_closed.append((s, kind, name, "источник давно молчит" if lost else why))
                 else:
-                    left[f"{kind}:{name}"] = since.isoformat()
+                    left[f"{kind}:{name}"] = lost + since.isoformat()
             if left != was:
                 apply(s.id, _INST_GONE, left or None)
 
@@ -10076,7 +10083,8 @@ async def _evaluate_servers_serial(
             # контейнеры, пропавшие из списка (удалены/пересозданы) — чистим состояние
             for gone in [n for n in dstate if n not in seen_names]:
                 dstate.pop(gone, None)
-            gone_instances(("docker_down", "docker_loop"), seen_names, "контейнера больше нет")
+            gone_instances(("docker_down", "docker_loop"), seen_names, "контейнера больше нет",
+                           lambda _n: dk.get("containers_complete") is not False)
             if dstate != (st.get("docker") or {}):
                 apply(s.id, "docker", dstate)
 
@@ -10120,8 +10128,10 @@ async def _evaluate_servers_serial(
                         inst_closed.append((s, "unit_loop", name, "утих под заглушкой"))
                     cs["alerted"] = False
                 ustate[name] = cs
-            # юнит пропал из списка: счетчик обнулили ручным restart, юнит убрали, перезагрузка
-            for gone in [n for n in ustate if n not in seen_u]:
+            # юнит пропал из списка: счетчик обнулили ручным restart, юнит убрали, перезагрузка. Список
+            # helper'а обрезан (_UNITS_RESTART_MAX, по алфавиту) - о тех, что дальше последнего, не знаем
+            cut = max(seen_u) if len(seen_u) >= _UNITS_RESTART_MAX else None
+            for gone in [n for n in ustate if n not in seen_u and (cut is None or n < cut)]:
                 cs = ustate.pop(gone)
                 if cs.get("alerted") and ul_rec and gone not in muted_u:
                     recoveries.append(instance_back(s, "unit_loop", gone, f"{gone} больше не перезапускается"))
@@ -10251,13 +10261,19 @@ async def _evaluate_servers_serial(
                         else:
                             inst_closed.append((s, "queue", key, "разобралась под заглушкой"))
                         qstate[key] = False
-            # очередь удалили/переименовали — состояние по ней больше не нужно
-            for gone in [k for k in qstate if k not in seen_q]:
-                qstate.pop(gone, None)
-            for gone in [k for k in qsince if k not in seen_q]:
-                qsince.pop(gone, None)
-            if seen_q:  # пустой список - скорее не ответил брокер, чем удалили все очереди
-                gone_instances(("queue",), seen_q, "очереди больше нет")
+            # очередь удалили/переименовали — состояние по ней больше не нужно. Молчит ее брокер - не
+            # удалили: держим, иначе живая тревога закрывалась и приходила второй раз
+            def q_absent(key: str) -> bool:
+                return queue_watch.absent(s.last_report or {}, key, queue_threshold(s, key) * _QUEUE_CLEAR, now)
+
+            gone_instances(("queue",), seen_q, "очереди больше нет", q_absent)
+            q_closed = {name for srv, kind, name, _w in inst_closed if srv is s and kind == "queue"}
+            for gone in {*qstate, *qsince} - seen_q:
+                old = _parse_iso(str(qsince.get(gone) or ""))
+                if gone in q_closed or q_absent(gone) or not instance_phases.get((s.id, "queue", gone)):
+                    qstate.pop(gone, None)
+                if gone not in qstate and (q_absent(gone) or old is None or (now - old).total_seconds() > _INST_LOST_S):
+                    qsince.pop(gone, None)
             if qstate != (st.get("queues") or {}):
                 apply(s.id, "queues", qstate)
             if qsince != (st.get("queues_since") or {}):
