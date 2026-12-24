@@ -93,13 +93,39 @@ def test_backup_question_names_the_paths(result):
     assert "window.confirm(pathsQuestion(what.out, what.now, t))" in components("BackupsPage.tsx")["ManageSection"]
 
 
+def test_unban_in_the_middle_keeps_foreign_address(result):
+    assert result["guard"] == {"max_failures": 8, "ban_minutes": 60, "allow": [
+        {"net": x, "note": ""} for x in ("192.0.2.1", "203.0.113.9", "198.51.100.7")]}
+    assert result["maint"] == {"title": "db move", "server_ids": [1, 3, 4]}
+    # база - на первой правке, ответ "Разблокировать" ее не двигает
+    users = components("UsersModal.tsx")["UsersModal"]
+    assert "setGDraft((g) => edit(g, x, guardDraftOf(guard)))" in users
+    assert "mergeForm(gDraft.v, gDraft.was, now," in users
+
+
+def test_role_goes_only_when_role_changed(result):
+    assert result["access"] == {
+        "logs": {"can_read_logs": True}, "groups": {"server_groups": ["Lab", "Dev"]},
+        "role": {"role": "editor"}, "editorLogs": {"role": "editor"}}
+    assert "accessPatch(uDraft.v, uDraft.was)" in src("UsersModal.tsx")
+
+
+def test_group_list_failure_is_seen_in_the_card():
+    """Ошибку групп стирал переход в карточку: там стояло "Групп пока нет", а ограничения учетки не было видно"""
+    parts = components("UsersModal.tsx")
+    users = parts["UsersModal"]
+    go = users[users.index("const go = (id: string)"):users.index("const newDirty")]
+    assert "setErr(null)" in go and "setGroupsErr" not in go and users.count("empty={groupsNote}") == 2
+    assert "for (const k of [...own, ...value]) if (!rows.some((x) => x.key === k)) rows.push(" in parts["PickList"]
+
+
 def test_windows_apply_the_answer_of_their_own_write():
     """Не перечиталось после записи - окно сравнивает следующую правку с записанным, а не со старым"""
     for name, part in (
         ("WindowsServicesCard.tsx", "names.saved(selected, fresh.windows_service_names ?? names.out)"),
         ("CheckDetail.tsx", "stored.saved(() => checkToForm(fresh))"), ("CheckDetail.tsx", "setForm(stored.now)"),
         ("ServersPage.tsx", "stored.saved(() => serverForm(fresh))"), ("ServersPage.tsx", "const opened = stored.now"),
-        ("MaintModal.tsx", "put(await updateMaint("),
+        ("UsersModal.tsx", "x.id === saved.id ? { ...x, ...saved } : x"), ("MaintModal.tsx", "put(await updateMaint("),
         ("BackupModal.tsx", "setOv((o) => o && { ...o, ...wrote })"), ("RetentionModal.tsx", "days: next[g.id as Gid]"),
         ("LocationsModal.tsx", "x.id === saved.id ? saved : x"), ("NetLinks.tsx", "limit_gb: gb, count, cycle_day: cd"),
     ):
@@ -160,7 +186,7 @@ def test_copy_does_not_claim_success(result):
 def test_windows_send_the_difference():
     for name, part in (
         ("AlertsModal.tsx", "changedFields("), ("LocationsModal.tsx", "changedFields("),
-        ("UsersModal.tsx", "changedFields("), ("ServersPage.tsx", "changedFields(serverPatch(form), serverPatch(was))"),
+        ("UsersModal.tsx", "accessPatch("), ("ServersPage.tsx", "changedFields(serverPatch(form), serverPatch(was))"),
         ("CheckDetail.tsx", "checkPatch(body, was, stored.now)"), ("RetentionModal.tsx", "rebase("),
         ("BackupModal.tsx", "rebase("), ("AutobanSection.tsx", "mergeList("), ("MaintModal.tsx", "mergeForm("),
     ):

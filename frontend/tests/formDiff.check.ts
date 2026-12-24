@@ -2,6 +2,7 @@
 // связанные поля монитора - вместе, чужое добавленное в списках не пропадает, поле рядом с живыми
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
+import { accessPatch, type AccessDraft } from '../src/accessPatch'
 import type { AllowEntry, CheckForm, Server } from '../src/api'
 import { PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
@@ -139,6 +140,14 @@ const guard = mergeForm(gd.v, gd.was, g1, { allow: (x: AllowEntry) => x.net })
 const maint = mergeForm({ title: 'db', server_ids: [1, 3] }, { title: 'db', server_ids: [1, 2] }, { title: 'db move', server_ids: [1, 2, 4] },
   { server_ids: String })
 
+const acc: AccessDraft = { id: 7, role: 'viewer', sections: [], server_groups: ['Lab'], site_groups: [], can_read_logs: false }
+const access = {
+  logs: accessPatch({ ...acc, can_read_logs: true }, acc),
+  groups: accessPatch({ ...acc, server_groups: ['Lab', 'Dev'] }, acc),
+  role: accessPatch({ ...acc, role: 'editor' }, acc),
+  editorLogs: accessPatch({ ...acc, role: 'editor', can_read_logs: true }, acc),
+}
+
 const node = (online: boolean, running: number, pods: number) => ({
   online,
   last_report: {
@@ -173,7 +182,7 @@ const clip = async () => {
 
 clip().then((clipboard) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, again, guard, maint,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, again, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),
