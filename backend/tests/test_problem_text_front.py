@@ -14,6 +14,7 @@ import subprocess
 
 import pytest
 
+from app import checks
 from tests.test_backup_text_front import CLI, FRONT
 
 APP = FRONT.parent / "backend" / "app"
@@ -56,6 +57,12 @@ MONITORS = [
     "домен не зарегистрирован", "не удалось проверить срок домена", "нет сигнала 2 ч, ждали каждые 30 мин",
     "сигнал 5 мин назад", "ждем первый сигнал", "агент не присылает результат 12 мин — проверка с сервера не идёт",
     "домен example.test не существует (NXDOMAIN)",
+    "сервер отклонил соединение — порт закрыт (connection refused)",
+    "3/4 адресов OK; 192.0.2.7 — страница не найдена (HTTP 404)",
+    "страница не найдена (HTTP 404) · сервис shop/web в обход шлюза",
+    *(f"HTTP 200 · 35 мс · {checks.via_text(via)}" for via in (
+        "addr:192.0.2.10", "cluster:shop/web:80", "proxy:caddy container web:8080", "proxy:nginx addr 127.0.0.1:8080")),
+    "HTTP 200 · 35 мс · повтор прерван: проверка не уложилась в 30 с",
 ]
 _ANY = ["5"]
 _CAP = 40
@@ -163,11 +170,30 @@ def problem_texts() -> dict[str, str]:
     return out
 
 
+def monitor_texts() -> dict[str, str]:
+    """Сообщения проверок (CheckOutcome message=), коды ответа и пересказ ошибок из checks.py"""
+    out = {checks.http_status_text(code): "checks.py _HTTP_REASON" for code in checks._HTTP_REASON}  # noqa: SLF001
+    out.update({checks.humanize_error(raw): "checks.py _ERROR_HINTS" for raw, _ in checks._ERROR_HINTS})  # noqa: SLF001
+    tree = ast.parse((APP / "checks.py").read_text(encoding="utf-8"))
+    funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for name, fn in funcs.items():
+        ctx = _Fn(funcs, fn)
+        for call in ast.walk(fn):
+            if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "CheckOutcome":
+                for kw in call.keywords:
+                    cut = isinstance(kw.value, ast.Call) and getattr(kw.value.func, "id", "") == "_short"
+                    value = kw.value.args[0] if cut else kw.value
+                    for text in ctx.variants(value) if kw.arg == "message" else []:
+                        if CYR.search(text):
+                            out.setdefault(text, f"checks.py:{kw.value.lineno} {name}")
+    return out
+
+
 def test_every_problem_text_is_translated(tmp_path):
     node = shutil.which("node")
     if not node or not CLI.exists():
         pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
-    texts = problem_texts() | {m: "checks.py" for m in MONITORS}
+    texts = problem_texts() | monitor_texts() | {m: "checks.py" for m in MONITORS}
     # сборщик видит и простые строки, и куски из помощников, и варианты
     for part in ("RAID 5 не собран (inactive)", "диск 5 не отвечает", "учетка 5 с uid 0 - это второй root",
                  "порт 5 слушался"):
