@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase
 
+from app import report_data
+
 
 class Base(DeclarativeBase):
     pass
@@ -40,10 +42,11 @@ def create_engine_and_factory(
             db_url,
             pool_pre_ping=True,
             pool_recycle=3600,
+            json_serializer=report_data.to_json,
             connect_args={"command_timeout": 300},
         )
     else:
-        engine = create_async_engine(db_url)
+        engine = create_async_engine(db_url, json_serializer=report_data.to_json)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     return engine, factory
 

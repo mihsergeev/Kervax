@@ -23,7 +23,7 @@ from urllib.parse import urlparse, urlunparse
 
 import httpx
 
-from app import check_dispatch, net_guard
+from app import check_dispatch, net_guard, report_data
 from app.config import get_settings
 from app.secret_masks import mask_probe_urls
 
@@ -79,6 +79,11 @@ class CheckOutcome:
     answers: list | None = None
     # фазы http-запроса из панели (_Phases.result): мс по фазам и где оборвался
     phases: dict | None = None
+
+    def __setattr__(self, name: str, value) -> None:
+        # заголовки, адреса и ответы резолвера пишет владелец чужого сайта: NUL в них ронял запись
+        # проверки. Чистим здесь, чтобы не помнить об этом в каждом месте, где итог сохраняют
+        object.__setattr__(self, name, report_data.nul_free(value))
 
 
 def status_matches(code: int, spec: str) -> bool:

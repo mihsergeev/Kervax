@@ -2304,7 +2304,17 @@ class OomEventOut(BaseModel):
 # --- агент → панель ---
 
 
-class AgentGoingDownIn(BaseModel):
+class FromNode(BaseModel):
+    """Тело запроса от ноды. Строки и числа, которые не примет PostgreSQL или не соберет ответ API,
+    чистятся до разбора полей (report_data.nul_free). От этого класса наследуются все такие тела."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _storable(cls, data):
+        return report_data.nul_free(data)
+
+
+class AgentGoingDownIn(FromNode):
     """Агент уходит штатно: reboot, poweroff, shutdown или stop (app/going_down.py)."""
     kind: str = Field(default="shutdown", max_length=16)
 
@@ -2328,13 +2338,10 @@ _Floats = Annotated[list[float], FailFast()]
 _Strs = Annotated[list[str], FailFast()]
 
 
-class AgentReportIn(BaseModel):
+class AgentReportIn(FromNode):
     @model_validator(mode="before")
     @classmethod
-    def _sane_numbers(cls, data):
-        # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет.
-        # То же с NUL в строках (os, local_ip, имя контейнера): заменяем, а не теряем отчет
-        data = report_data.finite(report_data.nul_free(data), _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
+    def _storable(cls, data):
         if isinstance(data, dict):
             # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
             # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,
@@ -2343,7 +2350,8 @@ class AgentReportIn(BaseModel):
             for k in [k for k, v in data.items() if k in _REPORT_NUMBERS
                       and isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > report_data.I64]:
                 del data[k]
-        return data
+        # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет.
+        return report_data.finite(report_data.nul_free(data), _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
 
     windows_services: dict | None = None
     platform: Literal["linux", "windows"] = "linux"
@@ -2557,7 +2565,7 @@ class AgentConfigOut(BaseModel):
     links: list[dict] = []
 
 
-class AgentPackagesIn(BaseModel):
+class AgentPackagesIn(FromNode):
     """Кусок списка пакетов от агента."""
 
     h: str = Field(min_length=1, max_length=32)
@@ -2589,13 +2597,13 @@ class DockerCommandOut(BaseModel):
     result: str
 
 
-class AgentSiteProbesIn(BaseModel):
+class AgentSiteProbesIn(FromNode):
     """Агент → панель: ответы на ручную проверку сайта (быстрый путь агента 2.7+)."""
 
     site_probes: _Dicts = Field(default_factory=list, max_length=50)
 
 
-class DockerResultIn(BaseModel):
+class DockerResultIn(FromNode):
     """Агент → панель: результат исполнения команды."""
 
     id: int
@@ -2635,7 +2643,7 @@ class KubeCommandOut(BaseModel):
     result: str
 
 
-class KubeResultIn(BaseModel):
+class KubeResultIn(FromNode):
     """Агент → панель: результат исполнения kube-команды."""
 
     id: int
@@ -2759,7 +2767,7 @@ class BackupCommandOut(BaseModel):
     result: str
 
 
-class BackupResultIn(BaseModel):
+class BackupResultIn(FromNode):
     """Агент → панель: результат backup-команды."""
 
     id: int

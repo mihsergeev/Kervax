@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import audit, relay as relay_mod
+from app import audit, relay as relay_mod, report_data
 from app.config import get_settings
 from app.models import Server
 
@@ -556,6 +556,7 @@ def install_view(server: Server, host: dict | None = None, now: float | None = N
 
 def helper_status(body: dict) -> dict:
     """Что helper сообщил о себе - только известные поля и в разумных размерах."""
+    body = report_data.nul_free(body)
     fw = str(body.get("firewall") or "")
     ip = str(body.get("local_ip") or "")[:64]
     try:

@@ -109,38 +109,59 @@ def _bad(v) -> bool:
 
 
 NUL_SUB = "\ufffd"
+# Глубже настоящие отчеты не бывают (манифесты и блоки helper'ов - до десятка уровней). Дальше ~250
+# уровней не собирался ответ /api/servers, и один такой отчет закрывал список серверов всем
+MAX_DEPTH = 64
+
+
+def clean_text(v: str) -> str:
+    """Строка, которую примет PostgreSQL и соберет ответ API: NUL и половины суррогатных пар - U+FFFD."""
+    if v.isascii():
+        return v.replace("\x00", NUL_SUB) if "\x00" in v else v
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        # целую пару, пришедшую двумя половинами, собираем обратно в знак
+        v = v.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return v.replace("\x00", NUL_SUB) if "\x00" in v else v
+
+
+def _clean(v, depth: int):
+    t = type(v)
+    if t is str:
+        return clean_text(v)
+    if t is dict or t is list:
+        if depth >= MAX_DEPTH:
+            return None
+        if t is list:
+            return [_clean(x, depth + 1) for x in v]
+        return {clean_text(k) if type(k) is str else k: _clean(x, depth + 1) for k, x in v.items()}
+    if t is int and not -I64 <= v <= I64:
+        try:
+            float(v)
+        except OverflowError:
+            return None  # как Infinity (finite): float() такого числа роняет разборы
+    return v
 
 
 def nul_free(data):
-    """NUL (U+0000) в строках разобранного JSON -> U+FFFD (на месте, и в ключах). JSON его
-    допускает ("\\u0000"), а PostgreSQL в text и json-колонке - нет: строка ОС, имя контейнера или
-    вывод docker logs с одним NUL роняли запись целиком 500, а через алерты - и стадию сборщика.
-    Обычный отчет без NUL - одна проверка на скорости C, без обхода."""
+    """Разобранный JSON с ноды или чужого сайта, который не сломает ни запись, ни чтение. JSON
+    допускает в строках NUL и половину суррогатной пары (helper обрезал строку посреди эмодзи), а
+    PostgreSQL - нет. NUL ронял запись целиком, а половина пары в колонку json записывалась, и дальше
+    падал любой запрос, который достает из этой колонки поле, - сразу по всем серверам. Здесь же
+    вложенность (MAX_DEPTH) и целые, которые не помещаются во float: значение - как null.
+    Возвращает новые словари и списки, исходные не меняет."""
+    return _clean(data, 0)
+
+
+def to_json(value) -> str:
+    """Сериализатор JSON-колонок (app/db.py): что бы ни дошло до записи, строка таблицы останется
+    читаемой. Чистый JSON - одна проверка на скорости C."""
     try:
-        if "\\u0000" not in json.dumps(data):
-            return data
-    except (ValueError, TypeError, RecursionError):
-        pass
-    if isinstance(data, str):
-        return data.replace("\x00", NUL_SUB)
-    stack = [data]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            for k in [k for k in cur if isinstance(k, str) and "\x00" in k]:
-                cur[k.replace("\x00", NUL_SUB)] = cur.pop(k)
-            items = cur.items()
-        elif isinstance(cur, list):
-            items = enumerate(cur)
-        else:
-            continue
-        for k, v in list(items):
-            if isinstance(v, str):
-                if "\x00" in v:
-                    cur[k] = v.replace("\x00", NUL_SUB)
-            elif isinstance(v, (dict, list)):
-                stack.append(v)
-    return data
+        out = json.dumps(value, allow_nan=False)
+    except ValueError:
+        return json.dumps(finite(nul_free(value)))
+    return json.dumps(nul_free(value)) if "\\u0000" in out or "\\ud" in out else out
 
 
 def finite(data, drop=frozenset(), zero=frozenset()):

@@ -12,6 +12,7 @@ from app import alert_recheck as recheck, audit, probe_scope
 from app.collector import _aware
 from app.deps import CurrentUser, SessionDep, group_allowed, user_sections
 from app.models import AlertRecheck, Check, ProbeRequest, Server, User
+from app.schemas import FromNode
 from app.security import hash_agent_token
 from app.agent_auth import require_agent_source
 
@@ -162,7 +163,7 @@ async def latest(user: CurrentUser, session: SessionDep, request: Request, backg
     return out
 
 
-class ResultIn(BaseModel):
+class ResultIn(FromNode):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     ok: bool
