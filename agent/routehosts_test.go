@@ -251,11 +251,11 @@ func TestKubeRouteReadersOverAPI(t *testing.T) {
 	conf := &kubeConf{Server: api.URL, Token: token, CA: base64.StdEncoding.EncodeToString(ca)}
 	client := kubeClient(conf)
 
-	gwHosts, gwRoutes := kubeGatewayHosts(client, conf)
+	gwHosts, gwRoutes, _ := kubeGatewayHosts(client, conf)
 	if len(gwHosts) != 3 || len(gwRoutes["shop-prod/web"]) != 3 {
 		t.Fatalf("v1beta1 fallback: hosts %v, routes %v", gwHosts, gwRoutes)
 	}
-	ingHosts, ingRoutes := kubeIngressHosts(client, conf)
+	ingHosts, ingRoutes, _ := kubeIngressHosts(client, conf)
 	if ingHosts != nil || ingRoutes != nil {
 		t.Fatalf("403 on ingresses must give nothing: %v %v", ingHosts, ingRoutes)
 	}

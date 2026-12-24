@@ -62,7 +62,7 @@ func TestCronPodCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	var r kubeCronRun
-	if c := cronPodCause(pods, &r); c != "app" || r.Pod != "nightly-29874240-bbbbb" || r.PR != "OOMKilled" || r.X == nil || *r.X != 137 {
+	if c, _ := cronPodCause(pods, &r); c != "app" || r.Pod != "nightly-29874240-bbbbb" || r.PR != "OOMKilled" || r.X == nil || *r.X != 137 {
 		t.Fatalf("oom: %q %+v", c, r)
 	}
 	// образ не скачался: контейнер не запускался, лога нет
@@ -71,7 +71,7 @@ func TestCronPodCause(t *testing.T) {
 	pods = nil
 	_ = json.Unmarshal([]byte(raw), &pods)
 	r = kubeCronRun{}
-	if c := cronPodCause(pods, &r); c != "" || r.PR != "ImagePullBackOff" || r.X != nil {
+	if c, _ := cronPodCause(pods, &r); c != "" || r.PR != "ImagePullBackOff" || r.X != nil {
 		t.Fatalf("pull: %q %+v", c, r)
 	}
 	// выселен: причина пода главнее Error контейнера

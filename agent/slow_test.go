@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -10,9 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -142,13 +146,13 @@ func TestPartDeadline(t *testing.T) {
 	var runs atomic.Int32
 	hold := make(chan struct{})
 	soon := func() time.Time { return time.Now().Add(50 * time.Millisecond) }
-	if v, ok := p.start(func() string { return "первый" })(time.Now().Add(5 * time.Second)); !ok || v != "первый" {
-		t.Fatalf("%q %v", v, ok)
+	if v, st := p.start(func() string { return "первый" })(time.Now().Add(5 * time.Second)); st != partFresh || v != "первый" {
+		t.Fatalf("%q %v", v, st)
 	}
 	hung := func() string { runs.Add(1); <-hold; return "второй" }
 	for i := 0; i < 5; i++ { // завис: прежний ответ, и новых горутин не копим
-		if v, ok := p.start(hung)(soon()); ok || v != "первый" {
-			t.Errorf("завис: %q %v", v, ok)
+		if v, st := p.start(hung)(soon()); st != partKept || v != "первый" {
+			t.Errorf("завис: %q %v", v, st)
 		}
 	}
 	if n := runs.Load(); n != 1 {
@@ -156,14 +160,14 @@ func TestPartDeadline(t *testing.T) {
 	}
 	wait := p.start(hung)
 	close(hold)
-	if v, ok := wait(time.Now().Add(5 * time.Second)); !ok || v != "второй" {
-		t.Errorf("дождались: %q %v", v, ok)
+	if v, st := wait(time.Now().Add(5 * time.Second)); st != partFresh || v != "второй" {
+		t.Errorf("дождались: %q %v", v, st)
 	}
 	// срок вышел, пока ждали другой источник, а этот уже готов
 	wait = p.start(func() string { return "третий" })
 	time.Sleep(100 * time.Millisecond)
-	if v, ok := wait(time.Now().Add(-time.Second)); !ok || v != "третий" {
-		t.Errorf("готов к вышедшему сроку: %q %v", v, ok)
+	if v, st := wait(time.Now().Add(-time.Second)); st != partFresh || v != "третий" {
+		t.Errorf("готов к вышедшему сроку: %q %v", v, st)
 	}
 }
 
@@ -240,7 +244,7 @@ func TestBusHung(t *testing.T) {
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	reset := func() {
 		busAsk.Lock()
-		busAsk.until, busAsk.last = time.Time{}, map[string]string{}
+		busAsk.until, busAsk.last = time.Time{}, map[string]busSaid{}
 		busAsk.Unlock()
 	}
 	reset()
@@ -333,4 +337,155 @@ func TestCollectHungSources(t *testing.T) {
 		}
 	}
 	t.Errorf("источники ожили, а отчет нет: %+v %+v", r.Docker, r.Kube)
+}
+
+// Источник молчит дольше staleKeep: его прежние данные - не свежие, и отчет это говорит
+func TestCollectUncollected(t *testing.T) {
+	old := time.Now().Add(-staleKeep - time.Minute)
+	hold := make(chan struct{})
+	hangPart(t, &disksPart, []disk{{Mount: "/srv", Total: 100, Used: 97}}, old, hold)
+	hangPart(t, &clockPart, clockSeen{&clockInfo{Synced: true}, true}, old, hold)
+	hangPart(t, &llmPart, []llmInfo{{Engine: "vllm"}}, old, hold)
+	hangPart(t, &servicesPart, []serviceInfo{{Kind: "rabbitmq"}}, old, hold)
+	hangPart(t, &backupPart, backupFound{restic: "/x/restic", timer: "restic.timer"}, old, hold)
+	r, cur := collect(snap(), time.Now().Add(500*time.Millisecond))
+	want := []string{"backup", "clock", "disks", "llm", "services"}
+	if !slices.Equal(r.Uncollected, want) {
+		t.Errorf("не собрано %v, нужно %v", r.Uncollected, want)
+	}
+	if r.Clock != nil || r.LLM != nil {
+		t.Errorf("устаревшее ушло как свежее: %+v %+v", r.Clock, r.LLM)
+	}
+	// пустые диски, бэкап и очереди старая панель поняла бы как "их больше нет": прежнее, но с пометкой
+	if len(r.Disks) != 1 || r.Backup == nil || !r.Backup.Configured || len(r.Services) != 1 {
+		t.Errorf("диски %+v, бэкап %+v, очереди %+v", r.Disks, r.Backup, r.Services)
+	}
+	// моложе staleKeep - прежние ответы без пометки
+	for _, at := range []*time.Time{&disksPart.at, &clockPart.at, &llmPart.at, &servicesPart.at, &backupPart.at} {
+		*at = time.Now()
+	}
+	r, _ = collect(cur, time.Now().Add(500*time.Millisecond))
+	if len(r.Uncollected) != 0 || r.Clock == nil || len(r.LLM) != 1 || len(r.Disks) != 1 {
+		t.Errorf("%v %+v %+v %+v", r.Uncollected, r.Clock, r.LLM, r.Disks)
+	}
+	b, _ := json.Marshal(report{})
+	if strings.Contains(string(b), "uncollected") {
+		t.Error("все собрано, а поле есть")
+	}
+}
+
+// hangPart - источник, который отдал last в at и с тех пор висит
+func hangPart[T any](t *testing.T, p *part[T], last T, at time.Time, hold chan struct{}) {
+	p.mu.Lock()
+	p.run, p.last, p.at = &partRun[T]{done: hold}, last, at
+	p.mu.Unlock()
+	t.Cleanup(func() {
+		var zero T
+		p.mu.Lock()
+		p.run, p.last, p.at = nil, zero, time.Time{}
+		p.mu.Unlock()
+	})
+}
+
+// Агент перезапустили, а dbus висит: бэкап виден по файлам, про таймер - "не знаем", а не "выключен"
+func TestBackupBusHung(t *testing.T) {
+	d := t.TempDir()
+	bin, units, prom := filepath.Join(d, "bin"), filepath.Join(d, "units"), filepath.Join(d, "prom")
+	for _, p := range []string{bin, filepath.Join(units, "timers.target.wants"), prom} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755)
+	os.WriteFile(filepath.Join(bin, "timedatectl"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755)
+	os.WriteFile(filepath.Join(bin, "restic"), []byte("#!/bin/sh\necho restic 0.18.0\n"), 0o755)
+	os.WriteFile(filepath.Join(prom, "b.prom"), []byte("restic_last_backup_timestamp 1700000000\nrestic_last_backup_success 0\n"), 0o644)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	oB, oD, oDs, oP := resticBins, backupUnitDir, backupUnitDirs, resticPromDirs
+	resticBins, backupUnitDir, backupUnitDirs, resticPromDirs = []string{filepath.Join(bin, "restic")}, units, []string{units}, []string{prom}
+	reset := func() {
+		busAsk.Lock()
+		busAsk.until, busAsk.last = time.Time{}, map[string]busSaid{}
+		busAsk.Unlock()
+	}
+	reset()
+	t.Cleanup(func() { resticBins, backupUnitDir, backupUnitDirs, resticPromDirs = oB, oD, oDs, oP; reset() })
+
+	// юнита в файлах нет, но restic с метрикой - уже бэкап: последний прогон упал
+	bi, known := collectBackup()
+	if !known || bi == nil || !bi.Present || !bi.MetricPresent || bi.Success == nil || *bi.Success != 0 {
+		t.Fatalf("%v %+v", known, bi)
+	}
+	os.WriteFile(filepath.Join(units, "restic.timer"), nil, 0o644)
+	os.WriteFile(filepath.Join(units, "restic.service"), nil, 0o644)
+	bi, _ = collectBackup()
+	b, _ := json.Marshal(bi)
+	if !bi.Configured || !strings.Contains(string(b), `"timer_enabled":null,"timer_active":null`) || bi.TsSource != "" {
+		t.Errorf("%s", b)
+	}
+	os.WriteFile(filepath.Join(units, "timers.target.wants", "restic.timer"), nil, 0o644)
+	if bi, _ = collectBackup(); bi.TimerEnabled == nil || !*bi.TimerEnabled || bi.TimerActive != nil {
+		t.Errorf("ссылка таймера: %+v", bi)
+	}
+	// ни юнита, ни метрики: есть ли бэкап, без systemd не сказать
+	os.RemoveAll(units)
+	os.RemoveAll(prom)
+	if _, known = collectBackup(); known {
+		t.Error("systemd молчит, а бэкапа будто нет")
+	}
+	if c := collectClock(); c.known || c.ci != nil {
+		t.Errorf("часы: %+v", c)
+	}
+	// systemd ожил: ответы, а потом - прежние, но не дольше staleKeep
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\n[ \"$1\" = is-enabled ] && echo disabled && exit 1\necho inactive; exit 3\n"), 0o755)
+	os.MkdirAll(units, 0o755)
+	os.WriteFile(filepath.Join(units, "restic.timer"), nil, 0o644)
+	reset()
+	if bi, _ = collectBackup(); bi.TimerEnabled == nil || *bi.TimerEnabled || bi.TimerActive == nil || *bi.TimerActive {
+		t.Errorf("таймер выключен: %+v", bi)
+	}
+	busAsk.Lock()
+	busAsk.until = time.Now().Add(busPause)
+	busAsk.Unlock()
+	if bi, _ = collectBackup(); bi.TimerEnabled == nil {
+		t.Error("прежний ответ потерян")
+	}
+	busAsk.Lock()
+	for k, v := range busAsk.last {
+		v.at = v.at.Add(-staleKeep)
+		busAsk.last[k] = v
+	}
+	busAsk.Unlock()
+	if bi, _ = collectBackup(); bi.TimerEnabled != nil || bi.TimerActive != nil {
+		t.Errorf("ответ старше срока: %+v", bi)
+	}
+}
+
+// По таймауту гибнет вся группа команды, а то, что вышедшая сама команда оставила в фоне, живет
+func TestChildGroup(t *testing.T) {
+	alive := func(pid string) bool {
+		b, err := os.ReadFile("/proc/" + pid + "/stat")
+		if err != nil {
+			return false
+		}
+		_, rest, _ := strings.Cut(string(b), ") ")
+		return !strings.HasPrefix(rest, "Z")
+	}
+	pid, hung := cmdRun(time.Second, "sh", "-c", "sh -c 'sleep 60' >/dev/null 2>&1 & echo $!; wait")
+	if !hung || pid == "" {
+		t.Fatalf("%q %v", pid, hung)
+	}
+	for i := 0; alive(pid); i++ {
+		if i == 50 {
+			t.Fatal("потомок команды пережил ее таймаут")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	pid, hung = cmdRun(5*time.Second, "sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!")
+	if hung || !alive(pid) {
+		t.Errorf("фон вышедшей команды: %q, таймаут %v", pid, hung)
+	}
+	if n, err := strconv.Atoi(pid); err == nil {
+		syscall.Kill(n, syscall.SIGKILL)
+	}
 }

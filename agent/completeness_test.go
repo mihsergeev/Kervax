@@ -51,7 +51,7 @@ func TestKubeCronJobsCompleteness(t *testing.T) {
 	for _, tc := range listCases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := listServer(t, "/apis/batch/v1/cronjobs", tc.status, tc.body)
-			_, complete := kubeCronJobs(srv.Client(), &kubeConf{Server: srv.URL}, nil, time.Now())
+			_, complete := kubeCronJobs(srv.Client(), &kubeConf{Server: srv.URL}, nil, time.Now(), &kubeLater{})
 			if complete != tc.complete {
 				t.Fatalf("complete=%v want %v", complete, tc.complete)
 			}
