@@ -494,9 +494,14 @@ async def set_alert_config(
 
 async def _locked_json(session: AsyncSession, key: str) -> dict:
     """Сохраненное значение под замком до commit: читаем, меняем часть и пишем обратно, а соседний
-    запрос ждет и видит уже записанное."""
-    row = await session.get(AppSetting, key, with_for_update=True)
-    data = json.loads(row.value) if row is not None and row.value else {}
+    запрос ждет и видит уже записанное. Строки еще нет - вставка on_conflict: второй ждет первого
+    на ней, иначе из двух первых записей одна падала на ключе (500)."""
+    insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+    await session.execute(insert(AppSetting).values(key=key, value="")
+                          .on_conflict_do_nothing(index_elements=["key"]))
+    row = await session.scalar(select(AppSetting).where(AppSetting.key == key)
+                               .with_for_update().execution_options(populate_existing=True))
+    data = json.loads(row.value) if row.value else {}
     return data if isinstance(data, dict) else {}
 
 
