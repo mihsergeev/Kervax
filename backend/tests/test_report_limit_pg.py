@@ -1,10 +1,12 @@
 """Предел отчета: большая нода проходит с запасом, а отказ виден в карточке сервера, а не выглядит
 простой недоступностью. Файл *_pg.py: в CI идет и на PostgreSQL (pytest -m pg)."""
+import asyncio
 import gzip
 import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import select
 
 from app import gzip_request, report_refused
 from app.models import Server
@@ -85,6 +87,25 @@ async def test_other_agent_endpoints_keep_their_limits(client, auth_headers):
         assert r.status_code != 413
 
 
+async def test_simultaneous_refusals_are_all_kept(client, auth_headers, monkeypatch):
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+    await asyncio.gather(*(report_refused.note(factory, i, f"why {i}") for i in range(1, 9)),
+                         *(report_refused.note(factory, i, "again") for i in range(1, 9)))
+    async with factory() as s:
+        assert {k: v["why"] for k, v in (await report_refused.load(s)).items()} == {str(i): f"why {i}" for i in range(1, 9)}
+
+    # база не приняла запись - следующий отказ пробует снова, а не молчит минуту
+    async def down(*a):
+        raise RuntimeError("no database")
+
+    with monkeypatch.context() as m:
+        m.setattr(report_refused.settings_store, "set_raw", down)
+        await report_refused.note(factory, 9, "lost")
+    await report_refused.note(factory, 9, "kept")
+    async with factory() as s:
+        assert (await report_refused.load(s))["9"]["why"] == "kept"
+
+
 async def test_refusals_are_not_written_every_request(client, auth_headers):
     factory = client._transport.app.state.session_factory  # noqa: SLF001
     await report_refused.note(factory, 7, "a")
@@ -97,3 +118,25 @@ async def test_refusals_are_not_written_every_request(client, auth_headers):
     assert report_refused.issue(Server(id=7, last_seen=now + timedelta(seconds=5)), notes) is None
     assert report_refused.issue(Server(id=7, last_seen=now - timedelta(minutes=5)), notes)["level"] == 2
     assert report_refused.issue(Server(id=9), notes) is None
+
+
+async def test_offline_alert_says_the_panel_refuses_the_report(tmp_path, monkeypatch):
+    from app import collector
+    from app.alerts import full_text
+    from tests.test_alert_repeat import _env
+
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        now = datetime.now(timezone.utc)
+        async with factory() as s:
+            srv = (await s.scalars(select(Server))).one()
+            srv.last_seen, sid = now - timedelta(minutes=40), srv.id
+            await s.commit()
+        await report_refused.note(factory, sid, "больше 400000 значений")
+        await collector.evaluate_servers(factory, cfg, now)
+        await collector.evaluate_servers(factory, cfg, now + timedelta(minutes=5))
+        assert len(sent) == 1
+        for text in (str(sent[0]), full_text(sent[0])):
+            assert "не принимает отчет агента" in text and "400000" in text and "не шлёт" not in text
+    finally:
+        await engine.dispose()

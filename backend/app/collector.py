@@ -29,7 +29,7 @@ from app import alerts, audit, backup, backup_growth, checks as checks_exec, cus
 from app import backup_command_result, backup_state, backup_verify
 from app import bg_tasks, instance_lock
 from app.dump_lifecycle import dump_paused, paused_dump_targets
-from app import report_data, report_progress
+from app import report_data, report_progress, report_refused
 from app import backup_transfer, bsrv_mirror
 from app import home_mute, kube_coverage, os_support
 from app import mute_watch
@@ -8409,6 +8409,20 @@ async def _evaluate_servers_serial(
         if _s.parent_id and _s.id in silent:
             kids_quiet.setdefault(_s.parent_id, []).append(_s.name)
 
+    refused: dict | None = None
+
+    async def refused_why(s: Server) -> str:
+        """Последние минуты панель отказывалась принять отчет (app/report_refused.py): почему."""
+        nonlocal refused
+        if refused is None:
+            try:
+                async with session_factory() as ses:
+                    refused = await report_refused.load(ses)
+            except Exception:
+                log.warning("не прочитал отказы в приеме отчетов", exc_info=True)
+                refused = {}
+        return report_refused.reason(s, refused, within=600)
+
     def deps_tail(sid: int) -> str:
         parts = []
         if kids_quiet.get(sid):
@@ -8509,6 +8523,8 @@ async def _evaluate_servers_serial(
             if key == "kube_expiry" and ctx.get("expired"):
                 level = max(level, 2)
             detail = _fmt_rule(default, s, ctx)
+            if key == "offline" and ctx.get("refused"):
+                detail = f"панель не принимает отчет агента: {ctx['refused']}"
             out = _server_alert_text(
                 key, s.name, detail, url, icon=srv_short.icon(key, level),
                 group=s.group_name or "", ref=f"srv:{s.id}",
@@ -8518,6 +8534,8 @@ async def _evaluate_servers_serial(
             out = _server_alert_text(key, s.name, _fmt_rule(rule['text'], s, ctx), url,
                                     group=s.group_name or '', ref=f'srv:{s.id}',
                                     level=int(ctx.get('level') or ctx.get('_lvl') or 1))
+            if key == "offline" and ctx.get("refused"):
+                out = out.tail("\n↳ " + html.escape(f"панель не принимает отчет агента: {ctx['refused']}"))
         # кнопка "заглушить" глушит вещи этого алерта, а не вид целиком (tg_buttons.ITEM_MUTE)
         out.mutes = tg_mute_keys(key, ctx)
         level = int(ctx.get("_notice_level") or ctx.get("level") or ctx.get("_lvl") or 1)
@@ -9536,6 +9554,9 @@ async def _evaluate_servers_serial(
                     except Exception:
                         log.warning("не собрал, где ошибки 5xx на %s", s.name, exc_info=True)
                 ctx["_lvl"] = ctx.get("_notice_level", level)
+                if key == "offline":
+                    # агент шлет, а панель отказывает по размеру: это не "сервер молчит"
+                    ctx["refused"] = await refused_why(s)
                 fmsg = srv_fire(s, key, rule, ctx)
                 if ctx.get("_note"):
                     fmsg = fmsg.tail("\n↳ " + html.escape(str(ctx["_note"])))
@@ -9545,7 +9566,7 @@ async def _evaluate_servers_serial(
                     # что молчит и лежит из-за него: их собственные алерты придержаны. В чате -
                     # строкой "За ним молчат: ...", без них непонятно, почему лежит соседнее
                     fmsg = fmsg.tail(tail, deps_short(s.id))
-                if key == "offline" and probes_left > 0:
+                if key == "offline" and probes_left > 0 and not ctx["refused"]:
                     # молчит агент или сам сервер: панель стучится к нему сама (app/liveness.py)
                     probes_left -= 1
                     try:
