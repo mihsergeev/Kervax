@@ -92,6 +92,8 @@ def pg_tools(scratch):
     tool(scratch, "pg_dumpall", "#!/bin/sh\n[ -z \"$FX_FAIL\" ] || exit 1\necho '-- roles'\n")
     tool(scratch, "psql", "#!/bin/sh\ncase \"$*\" in *'select 1'*) echo 1 ;; *) printf 'appdb\\0' ;; esac\n")
     tool(scratch, "pg_dump", r"""#!/bin/sh
+# PostgreSQL 9.2 of CentOS 7 has no -d
+case " $FX_PG $* " in *" 9.2 "*" -d "*) echo "pg_dump: invalid option -- 'd'" >&2; exit 1 ;; esac
 case " $* " in
   *" -C "*) cat <<'SQL'
 --
@@ -278,6 +280,48 @@ def test_owner_grants_and_settings_of_the_database_are_kept_apart(installed):
     # nothing that would connect to a live database or write into one
     assert "\\connect" not in props and "SCHEMA public" not in props
     assert b"CREATE DATABASE" not in gzip.decompress((new / "appdb.sql.gz").read_bytes())
+
+
+@pytest.mark.parametrize("container", ["", "kv-cont"])
+def test_pg_dump_9_2_without_the_d_option(installed, container):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch, FX_PG="9.2")
+    assert setup_dump(helper, scratch / "backup", container=container, engine="pg").returncode == 0
+    slot = "pg@kv-cont" if container else "pg"
+    result = run(scratch / f"lib65/dumps.d/{slot}.sh", env)
+    assert result.returncode == 0 and "invalid option" not in result.stderr, result.stderr
+    assert len(list((scratch / "backup" / slot.replace("@", "/")).glob("*/appdb.sql.gz"))) == 1
+
+
+@pytest.mark.parametrize("container", ["", "kv-cont"])
+def test_the_probe_of_postgres_calls_what_the_dump_calls(installed, container):
+    """The probe went through pg_dumpall alone: dump-setup said OK about a pg_dump that could not run"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    log = scratch / "calls"
+    for name in ("pg_dumpall", "psql", "pg_dump"):
+        path = scratch / "bin" / name
+        path.write_text(path.read_text().replace("#!/bin/sh\n", f'#!/bin/sh\necho "{name} $*" >> {log}\n', 1))
+    code = helper.read_text(encoding="utf-8").rsplit('\ncase "${1:-}" in\n', 1)[0]
+    code = code.replace("dump_probe() { return 0; }", "")
+    env = environ(scratch)
+
+    def probe():
+        log.unlink(missing_ok=True)
+        got = subprocess.run(["bash", "-s"], input=f"{code}\ndump_probe pg {container}\n", env=env, capture_output=True, text=True, timeout=60)
+        return got, log.read_text().splitlines()
+
+    got, calls = probe()
+    assert got.returncode == 0 and not got.stdout, got.stdout + got.stderr
+    assert setup_dump(helper, scratch / "backup", container=container, engine="pg").returncode == 0
+    log.unlink()
+    assert run(scratch / "lib65/dumps.d" / ("pg@kv-cont.sh" if container else "pg.sh"), env).returncode == 0
+    dumped = log.read_text().splitlines()
+    assert [c.replace("--schema-only ", "") for c in calls] == [c for c in dumped if " -C " not in c]
+    tool(scratch, "pg_dump", "#!/bin/sh\necho 'pg_dump: no such option' >&2\nexit 1\n")
+    got = subprocess.run(["bash", "-s"], input=f"{code}\ndump_probe pg {container}\n", env=env, capture_output=True, text=True, timeout=60)
+    assert got.returncode != 0 and "no such option" in got.stderr
 
 
 def test_leftovers_of_a_killed_run_are_removed_by_the_next_one(installed):

@@ -49,7 +49,8 @@ def pg_runner(installed, names):
         "    sys.stdout.write(separator.join(names) + separator); sys.exit(0)\n"
         "assert command == 'pg_dump'\n"
         # a connection string, never a bare name: one with "=" in it would be read as such by pg_dump
-        "assert args[args.index('-d')+1] == args[-1] and args[-1].startswith(\"dbname='\") and args[-1].endswith(\"'\")\n"
+        # and without -d: pg_dump 9.2 does not know it
+        "assert '-d' not in args and args[-1].startswith(\"dbname='\") and args[-1].endswith(\"'\")\n"
         "name = args[-1][8:-1].replace(\"\\\\'\", \"'\").replace('\\\\\\\\', '\\\\')\n"
         "if failure == name: sys.exit(2)\n"
         "print('-- database fixture ' + repr(name) + '\\n-- PostgreSQL database dump complete')\n",

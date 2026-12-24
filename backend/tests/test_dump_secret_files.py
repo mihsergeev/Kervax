@@ -76,7 +76,7 @@ def test_probe_and_generated_scripts_use_the_shared_snippets():
         assert "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\"" not in src
     assert 'KEX sh -c "$(my_dump_sh --no-data)"' in probe
     assert 'docker exec "$container" sh -c "$(my_dump_sh --no-data)"' in probe
-    assert 'KEX sh -c "$PG_PW_SH"' in probe
+    assert 'PGPW="$PG_PW_SH"' in SRC[SRC.index("pg_probe() ("):SRC.index("dump_probe() {")]
     script = SRC[SRC.index("dump_script() {"):SRC.index("dump_script_write() {")]
     assert "printf 'PGPW=%q\\n' \"$PG_PW_SH\"" in script and "\"$(my_dump_sh '\"$@\"')\"" in script
 

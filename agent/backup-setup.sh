@@ -215,6 +215,7 @@ AGENT_USER=kervax
 #       restic names the node's own units that lack it. A path that never was on the node no longer
 #       fails the unit. ClickHouse without a shell in its image is read by clickhouse local. A
 #       database is named to pg_dump in a connection string: "host=..." as a name led it elsewhere.
+#       The probe before a PostgreSQL dump is enabled runs the commands of the dump itself.
 KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
@@ -1647,6 +1648,15 @@ QDRANT_PY
 # Every failed check says why: its error goes to the caller (cmd_dump_setup hands it to the
 # panel). Up to 0.37 most branches sent stderr to /dev/null with the output, and the panel showed
 # an empty reason.
+# the dump of PostgreSQL without the data: the same commands, the same way in
+pg_probe() (  # $1 container, $2 pod (KEX is set by kube_enter)
+  CONT="$1"; KT="${2:-}"; PGPW="$PG_PW_SH"; set -o pipefail
+  eval "$(pg_way_body)"
+  names="$(mktemp)" || exit 1; trap 'rm -f "$names"' EXIT
+  pg_globals >/dev/null && pg_names > "$names" || exit 1
+  [ -s "$names" ] || { echo "PostgreSQL has no databases to dump" >&2; exit 1; }
+  while IFS= read -r -d '' db; do pg_one "$db" --schema-only >/dev/null || exit 1; done < "$names"
+)
 dump_probe() {
   local engine="$1" container="${2:-}" r
   if [ "$engine" = qdrant ]; then
@@ -1662,7 +1672,7 @@ dump_probe() {
   if kube_target_ok "$container"; then
     kube_enter "$container" "$engine" || return 1
     case "$engine" in
-      pg) KEX sh -c "$PG_PW_SH"' exec pg_dumpall -U "${POSTGRES_USER:-postgres}" --schema-only' >/dev/null ;;
+      pg) pg_probe "" "$container" ;;
       mysql) KEX sh -c "$(my_dump_sh --no-data)" >/dev/null ;;
       ch) ch_schema KEX >/dev/null ;;
       redis) [ "$(KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; redis-cli ping' 2>&1)" = PONG ] \
@@ -1685,14 +1695,7 @@ dump_probe() {
       fi ;;
   esac
   case "$engine" in
-    pg)
-      if [ -n "$container" ]; then
-        local pgu; pgu=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" 2>/dev/null | sed -n 's/^POSTGRES_USER=//p' | head -1)
-        [ -n "$pgu" ] || pgu=postgres
-        # the first try is quiet: an image without the postgres user (bitnami) is not an error
-        docker exec -u postgres "$container" pg_dumpall -U "$pgu" --schema-only >/dev/null 2>&1 \
-          || docker exec "$container" sh -c "$PG_PW_SH"' exec pg_dumpall -U "$1" --schema-only' sh "$pgu" >/dev/null
-      else sudo -u postgres pg_dumpall --schema-only >/dev/null; fi ;;
+    pg) pg_probe "$container" ;;
     mongo) mongo_run probe "$container" >/dev/null ;;
     mysql)
       # mariadb:11 has no mysqldump name, the generated script already prefers mariadb-dump
@@ -2195,7 +2198,10 @@ pg_db_props() {
 
 # ---- the engine part of a dump script. It leaves the finished file in $F (pg publishes a run
 # itself), a failure goes through kv_fail ----
-pg_dump_body() { cat <<'BODY'
+# How PostgreSQL is reached and asked. The probe runs this very text, so a client that does not take
+# these arguments is found when the dump is turned on. The connection string goes last without -d:
+# pg_dump has that option since 9.3, and CentOS 7 comes with 9.2.
+pg_way_body() { cat <<'BODY'
 if [ -n "$KT" ]; then
   PGU=$(KEX sh -c "printf %s \"\${POSTGRES_USER:-postgres}\"" 2>/dev/null); [ -n "$PGU" ] || PGU=postgres
   DEX() { KEX sh -c "$PGPW"' exec "$@"' sh "$@"; }
@@ -2208,20 +2214,26 @@ elif [ -n "$CONT" ]; then
     DEX() { docker exec -u postgres "$CONT" "$@"; }
   else DEX() { docker exec "$CONT" sh -c "$PGPW"' exec "$@"' sh "$@"; }; fi
 else PGU=""; DEX() { sudo -u postgres "$@"; }; fi
-RUN="$FINAL/.partial-$TS"
-mkdir -p "$RUN" || kv_fail "cannot create the temporary directory"
-DEX pg_dumpall ${PGU:+-U "$PGU"} --globals-only | $GZ > "$RUN/globals.sql.gz" || kv_fail "globals"
+pg_globals() { DEX pg_dumpall ${PGU:+-U "$PGU"} --globals-only; }
 # The maintenance database is independent of POSTGRES_USER and POSTGRES_DB. NUL records preserve
 # spaces, quotes and newlines in database names.
-DEX psql ${PGU:+-U "$PGU"} -d postgres -At0c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname" > "$RUN/.databases" || kv_fail "database list"
+pg_names() { DEX psql ${PGU:+-U "$PGU"} -d postgres -At0c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname"; }
+pg_one() { local db="$1"; shift; DEX pg_dump ${PGU:+-U "$PGU"} "$@" "$(pg_conn "$db")" < /dev/null; }
+BODY
+}
+pg_dump_body() { pg_way_body; cat <<'BODY'
+RUN="$FINAL/.partial-$TS"
+mkdir -p "$RUN" || kv_fail "cannot create the temporary directory"
+pg_globals | $GZ > "$RUN/globals.sql.gz" || kv_fail "globals"
+pg_names > "$RUN/.databases" || kv_fail "database list"
 db_count=0
 while IFS= read -r -d '' db; do
   safe=$(printf "%s" "$db" | tr -c "A-Za-z0-9._-" "_")
   [ -n "$safe" ] && [ ! -e "$RUN/$safe.sql.gz" ] || kv_fail "database dump filenames collide"
-  DEX pg_dump ${PGU:+-U "$PGU"} -d "$(pg_conn "$db")" < /dev/null | $GZ > "$RUN/$safe.sql.gz" || kv_fail "database $db"
+  pg_one "$db" | $GZ > "$RUN/$safe.sql.gz" || kv_fail "database $db"
   # the last line pg_dump writes: without it the connection was cut
   gzip -dc "$RUN/$safe.sql.gz" 2>/dev/null | tail -n 12 | grep -a "^-- PostgreSQL database dump complete" >/dev/null || kv_fail "the dump of $db is cut off"
-  DEX pg_dump ${PGU:+-U "$PGU"} -s -C -N "*" -d "$(pg_conn "$db")" < /dev/null 2>/dev/null | pg_db_props >> "$RUN/.props" || KV_WARN="$KV_WARN dbprops"
+  pg_one "$db" -s -C -N "*" 2>/dev/null | pg_db_props >> "$RUN/.props" || KV_WARN="$KV_WARN dbprops"
   db_count=$((db_count + 1))
 done < "$RUN/.databases"
 [ "$db_count" -gt 0 ] || kv_fail "no databases"
