@@ -404,6 +404,52 @@ esac
 """
 
 
+@pytest.mark.parametrize("client", [True, False])
+def test_clickhouse_image_without_a_shell_is_read_by_its_own_program(installed, client):
+    """the official image has no sh since 26.x: "printed nothing" was all the panel showed"""
+    scratch, helper = installed
+    tool(scratch, "docker", r"""#!/bin/bash
+[ "$1" = inspect ] && { case "$*" in *State.Status*) echo running ;; esac; exit 0; }
+[ "$1" = exec ] || exit 1
+shift 2
+if [ "$1" != clickhouse ] || [ -n "$FX_NOCLIENT" ]; then
+  echo "OCI runtime exec failed: exec: \"$1\": executable file not found in \$PATH"; exit 127
+fi
+case "$2" in
+  extract-from-config) echo /data/ch/ ;;
+  local) case "$*" in
+      *"select 1") echo 1 ;;
+      *"file('/data/ch/metadata/*.sql'"*"file('/data/ch/metadata/*/*.sql'"*)
+        printf '\036S\n\n\036D shop\nATTACH DATABASE _ UUID '"'u'"'\nENGINE = Atomic\n\n'
+        printf '\n\036T shop t%%2C1\nATTACH TABLE _\n(\n    `a` UInt32\n)\nENGINE = Memory\n\n' ;;
+      *) exit 9 ;; esac ;;
+  *) exit 9 ;;
+esac
+""")
+    env = environ(scratch, FX_NOCLIENT="" if client else "1")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "ch", "app-ch"], env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    got = run(scratch / "lib65/dumps.d/ch@app-ch.sh", env)
+    if not client:
+        assert got.returncode != 0 and "executable file not found" in got.stderr, got.stdout + got.stderr
+        assert not list((scratch / "backup/ch/app-ch").iterdir())
+        return
+    assert got.returncode == 0, got.stdout + got.stderr
+    (dump,) = (scratch / "backup/ch/app-ch").glob("*.sql.gz")
+    text = gzip.decompress(dump.read_bytes()).decode()
+    assert "CREATE DATABASE IF NOT EXISTS `shop` UUID 'u'" in text and "CREATE TABLE `shop`.`t,1`" in text, text
+
+
+def test_two_refreshes_at_once_do_not_take_each_others_file(installed):
+    """cron refreshes the report every minute; a command of the panel at that moment came back as failed"""
+    scratch, helper = installed
+    env = environ(scratch)
+    runs = [subprocess.Popen(["bash", str(helper), "refresh"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            for _ in range(8)]
+    assert [(p.communicate(timeout=60)[0], p.returncode) for p in runs] == [(b"", 0)] * 8
+    assert not list(scratch.rglob("backup-config.json.*"))
+
+
 def neo4j(installed, up=True):
     scratch, helper = installed
     tool(scratch, "docker", NEO4J_DOCKER)

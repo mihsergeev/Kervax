@@ -1046,34 +1046,58 @@ kube_access_maybe() {
 # S3, a dictionary source) reach the dump as they are. The dump is root-only 0600, like the files.
 # $@ - the runner: KEX (a pod), docker exec <container>, or nothing (ClickHouse on the host). The
 # runner needs only sh and cat: names are decoded and statements rewritten here, on the node.
+ch_files() {
+  local p="" c v
+  # The official image has no sh since 26.x: the server's own program reads the same files then
+  # (clickhouse local starts no server and asks for no login)
+  if [ $# -eq 0 ] || [ "$("$@" sh -c 'echo ok' 2>/dev/null)" = ok ]; then
+    "$@" sh -c '
+      p=""
+      for c in /etc/clickhouse-server/config.xml /etc/clickhouse-server/config.yaml /opt/bitnami/clickhouse/etc/config.xml; do
+        [ -f "$c" ] || continue
+        v=$(clickhouse extract-from-config --config-file "$c" --key path 2>/dev/null) && [ -n "$v" ] && { p=$v; break; }
+      done
+      [ -n "$p" ] || p=/var/lib/clickhouse
+      cd "$p/metadata" 2>/dev/null || { echo "no ClickHouse metadata directory at ${p%/}/metadata" >&2; exit 3; }
+      printf "\036S\n"
+      for e in *; do
+        case "$e" in
+          *.sql) [ -f "$e" ] || continue; db=${e%.sql} ;;
+          *) [ -d "$e" ] && [ ! -f "$e.sql" ] || continue; db=$e ;;
+        esac
+        case "$db" in system|INFORMATION_SCHEMA|information_schema) continue ;; esac
+        printf "\n\036D %s\n" "$db"
+        [ -f "$db.sql" ] && cat "$db.sql"
+        [ -d "$db" ] || continue
+        for t in "$db"/*.sql; do
+          [ -f "$t" ] || continue
+          t=${t#"$db"/}
+          printf "\n\036T %s %s\n" "$db" "${t%.sql}"
+          cat "$db/$t"
+        done
+      done'
+    return
+  fi
+  for c in /etc/clickhouse-server/config.xml /etc/clickhouse-server/config.yaml; do
+    v=$("$@" clickhouse extract-from-config --config-file "$c" --key path 2>/dev/null) && [ -n "$v" ] && { p=$v; break; }
+  done
+  p=${p:-/var/lib/clickhouse}; p=${p%/}/metadata
+  case "$p" in *[!A-Za-z0-9._/-]*) echo "the path of the ClickHouse data has unusual characters" >&2; return 3 ;; esac
+  # stderr goes first: docker and kubectl say there why the command did not start, or on stdout
+  v=$("$@" clickhouse local -q "select 1" 2>&1) || { printf '%s\n' "$v" | tail -n 1 >&2; return 3; }
+  "$@" clickhouse local --output-format TSVRaw -q "
+    select char(30) || 'S';
+    select '\n' || char(30) || 'D ' || extract(_path, '([^/]+)[.]sql\$') || '\n' || b
+      from file('$p/*.sql', RawBLOB, 'b String')
+      where extract(_path, '([^/]+)[.]sql\$') not in ('system', 'INFORMATION_SCHEMA', 'information_schema') order by _path;
+    select '\n' || char(30) || 'T ' || extract(_path, '([^/]+)/[^/]+\$') || ' ' || extract(_path, '([^/]+)[.]sql\$') || '\n' || b
+      from file('$p/*/*.sql', RawBLOB, 'b String')
+      where extract(_path, '([^/]+)/[^/]+\$') not in ('system', 'INFORMATION_SCHEMA', 'information_schema') order by _path"
+}
 ch_schema() {
   # inside the runner every database and table file goes out behind a header line "<RS>D db" or
   # "<RS>T db table", with the names escaped the way ClickHouse writes them into file names
-  "$@" sh -c '
-    p=""
-    for c in /etc/clickhouse-server/config.xml /etc/clickhouse-server/config.yaml /opt/bitnami/clickhouse/etc/config.xml; do
-      [ -f "$c" ] || continue
-      v=$(clickhouse extract-from-config --config-file "$c" --key path 2>/dev/null) && [ -n "$v" ] && { p=$v; break; }
-    done
-    [ -n "$p" ] || p=/var/lib/clickhouse
-    cd "$p/metadata" 2>/dev/null || { echo "no ClickHouse metadata directory at ${p%/}/metadata" >&2; exit 3; }
-    printf "\036S\n"
-    for e in *; do
-      case "$e" in
-        *.sql) [ -f "$e" ] || continue; db=${e%.sql} ;;
-        *) [ -d "$e" ] && [ ! -f "$e.sql" ] || continue; db=$e ;;
-      esac
-      case "$db" in system|INFORMATION_SCHEMA|information_schema) continue ;; esac
-      printf "\n\036D %s\n" "$db"
-      [ -f "$db.sql" ] && cat "$db.sql"
-      [ -d "$db" ] || continue
-      for t in "$db"/*.sql; do
-        [ -f "$t" ] || continue
-        t=${t#"$db"/}
-        printf "\n\036T %s %s\n" "$db" "${t%.sql}"
-        cat "$db/$t"
-      done
-    done' | LC_ALL=C awk '
+  ch_files "$@" | LC_ALL=C awk '
     # ClickHouse keeps [A-Za-z0-9_] in file names and writes every other byte as %XX
     function unesc(s,   o, i, c, h) {
       o = ""
@@ -2414,7 +2438,7 @@ dump_script() {  # engine slot out keep container workload minfree [mysql client
              printf 'GRAFANA_ROOTS=(%s)\n' "$(printf '%q ' "${GRAFANA_ROOTS[@]}")" ;;
     qdrant) declare -f qdrant_run kube_target_ok kube_ctl ;;
     neo4j) declare -f neo4j_up ;;
-    ch) declare -f ch_schema ;;
+    ch) declare -f ch_files ch_schema ;;
   esac
   "${engine}_dump_body"
   [ "$engine" = pg ] || dump_script_tail
