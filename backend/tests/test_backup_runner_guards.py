@@ -187,3 +187,32 @@ def test_an_untouched_backup_list_is_extended_and_replaced(installed):  # noqa: 
         out = subprocess.run(["bash", str(helper), "set-paths", *args], capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stdout + out.stderr
         assert line in script.read_text().splitlines()
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_an_unmounted_disk_with_something_written_into_its_directory(runner, known):
+    """The directory under the disk was not empty, and the backup without the data was a success"""
+    scratch, helper, start, env = runner
+    disk = scratch / "disk"
+    disk.mkdir()
+    script = scratch / "etc/backup.sh"
+    fstab = scratch / "fstab"
+    fstab.write_text(f"# old\nUUID=1 {disk if known else '/mnt/other'} ext4 defaults 0 2\n")
+    script.write_text(script.read_text().replace("/etc/fstab", str(fstab)))
+    assert start()[:2] == (0, "1")
+    seen = next(scratch.rglob("kervax-paths.seen"))
+    text = seen.read_text()
+    mount = [x for x in text.splitlines() if x.endswith(f"\t{scratch}/data-b")][0].split("\t")[0]
+    seen.write_text(text.replace(f"{mount}\t{scratch}/data-b", f"{disk}\t{scratch}/data-b"))
+    missing = seen.with_name("kervax-paths.missing")
+    if known:
+        for _ in range(2):
+            rc, ok, out, _calls = start()
+            assert rc != 0 and ok == "0" and "Fatal: gone from the backup" in out, out
+            assert f"{scratch}/data-b" in missing.read_text().split()
+        return
+    # nothing says the disk should be there: the data may have been moved here, named once
+    rc, ok, out, _calls = start()
+    assert (rc, ok) == (0, "1") and "not on the filesystem it was on" in out, out
+    assert f"{scratch}/data-b" in missing.read_text().split()
+    assert start()[:2] == (0, "1") and f"{scratch}/data-b" not in missing.read_text().split()

@@ -1681,13 +1681,19 @@ vanished_ok_block() {
 # a run is written to the metrics as failed, with the path in the reason. Lists also carry paths
 # that never were on the node: those are only noted. What has been there is remembered next to the
 # lock of the runner, with the mount point it was on: the empty directory under an unmounted disk
-# is still there.
+# is still there, and something may have been written into it meanwhile.
 LOST_PATHS_MARK='# kervax-lost-paths: 1'
 lost_paths_block() {
   printf '%s\n' "$LOST_PATHS_MARK"
   cat <<'BLOCK'
+# a mount point of the node (fstab or a mount unit) with nothing mounted on it
+kv_unmounted() {
+  [ "$(stat -c %m -- "$1" 2>/dev/null)" != "$1" ] || return 1
+  awk -v m="$1" '$1 !~ /^#/ && $2 == m { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null \
+    || systemctl cat "$(systemd-escape -p --suffix=mount -- "$1" 2>/dev/null)" >/dev/null 2>&1
+}
 kv_lost_paths() {
-  local st p a b m old lost="" none="" keep="" errs
+  local st p a b m old lost="" none="" moved="" keep="" errs
   [ "${INCLUDE_MODE:-}" = include ] && [ -n "${INCLUDES_STR:-}" ] && [ -n "${LOCKFILE:-}" ] || return 0
   st="$(dirname "$LOCKFILE")/kervax-paths"
   # the quotes of the assignment are gone in the value ("" and a path side by side); a path has no spaces
@@ -1698,15 +1704,17 @@ kv_lost_paths() {
     fi
     if [ -e "$p" ]; then
       m="$(stat -c %m -- "$p" 2>/dev/null || true)"; m="${m:-?}"
-      if [ -n "$old" ] && [ "$old" != "?" ] && [ "$old" != "$m" ] && [ -d "$p" ] && [ -z "$(ls -A -- "$p" 2>/dev/null)" ]; then
-        lost="$lost $p"; m="$old"
+      if [ -n "$old" ] && [ "$old" != "?" ] && [ "$m" != "?" ] && [ "$old" != "$m" ] && [ -d "$p" ]; then
+        if [ -z "$(ls -A -- "$p" 2>/dev/null)" ] || kv_unmounted "$old"; then lost="$lost $p"; m="$old"
+        else moved="$moved $p"; fi  # named once: the data may have been moved here on purpose
       fi
     elif [ -n "$old" ]; then lost="$lost $p"; m="$old"
     else none="$none $p"; continue; fi
     keep="$keep$m"$'\t'"$p"$'\n'
   done < <(printf '%s\n' "$INCLUDES_STR" | tr -s '" ' '\n' | grep '^/')
   { printf '%s' "$keep" > "$st.seen.tmp" && mv -f "$st.seen.tmp" "$st.seen"; } 2>/dev/null || true
-  { printf '%s\n' $lost $none > "$st.missing.tmp" && mv -f "$st.missing.tmp" "$st.missing"; } 2>/dev/null || true
+  { printf '%s\n' $lost $none $moved > "$st.missing.tmp" && mv -f "$st.missing.tmp" "$st.missing"; } 2>/dev/null || true
+  [ -z "$moved" ] || echo "kervax: not on the filesystem it was on at the last backup, make sure this is the data you expect:$moved"
   [ -z "$none" ] || echo "kervax: on the list but not on this node, not in the backup:$none"
   if [ -z "$lost" ]; then
     # restic ends with 3 for such a path alone, and the unit failed every night. The 3 stays when
