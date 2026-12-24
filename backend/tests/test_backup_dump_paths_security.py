@@ -5,6 +5,7 @@ No real unit, account, backup, or system configuration is changed: every writabl
 system path is relocated and systemctl/the database availability probe are stubs.
 """
 
+import json
 import os
 import re
 import shutil
@@ -195,45 +196,42 @@ def test_safe_default_and_custom_dump_directories_still_work(installed):
     assert (data / "redis/db-b").is_dir()
 
 
+def _old_script(scratch, name, slot, out):
+    """A script a released helper wrote (tests/fixtures/dump_scripts), moved into the scratch tree."""
+    text = (Path(__file__).parent / "fixtures/dump_scripts" / name).read_text(encoding="utf-8")
+    text = text.replace("/lib65/kervax", str(scratch / "lib65")).replace("kv-cont", slot.partition("@")[2])
+    text = re.sub(r"^OUT=/.*$", f"OUT={out}", text, count=1, flags=re.M)
+    script = scratch / "lib65/dumps.d" / f"{slot}.sh"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(text, encoding="utf-8")
+    script.chmod(0o700)
+    return script
+
+
 def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     scratch, helper = installed
-    # Use a complete generated atomic runner, not a shortened stand-in: OUT is
-    # assigned once to its destination and again to its temporary .partial directory.
     result = setup_dump(helper, scratch / "backup", container="", engine="mysql")
     assert result.returncode == 0, result.stdout + result.stderr
     dumps = scratch / "lib65/dumps.d"
-    script = dumps / "mysql.sh"
-    legacy = re.sub(
-        r"# kervax-dump-path-guard: 1\n.*?\nfi\n", "", script.read_text(), flags=re.S,
-    )
+    script = _old_script(scratch, "mysql@v19.sh", "mysql", scratch / "backup/mysql")
+    legacy = script.read_text()
     assert '# kervax-dump-path-guard: 1' not in legacy
     assert 'OUT="$OUT/.partial"' in legacy
-    script.write_text(legacy, encoding="utf-8")
-    script.chmod(0o700)
     default = scratch / "backup"
     data = scratch / "backup-data"
     default.rename(data)
     default.symlink_to(data, target_is_directory=True)
     out = data / "mysql"
     out.chmod(0o777)
-    safe_out = data / "safe/mysql"
-    safe_out.mkdir(parents=True)
-    safe_script = dumps / "mysql-safe.sh"
-    safe_legacy = re.sub(r"^OUT=.*$", f"OUT={default}/safe/mysql", legacy, count=1, flags=re.M)
-    safe_script.write_text(safe_legacy, encoding="utf-8")
-    safe_script.chmod(0o700)
     manual = dumps / "manual.sh"
     manual_text = '#!/bin/sh\n# manually maintained\nOUT=/tmp\nexit 0\n'
     manual.write_text(manual_text, encoding="utf-8")
     manual.chmod(0o700)
     foreign = dumps / "foreign.sh"
-    foreign_text = script.read_text()
+    foreign_text = legacy
     foreign.write_text(foreign_text, encoding="utf-8")
     os.chown(foreign, 65534, 65534)
     foreign.chmod(0o700)
-    paused = dumps / "paused.sh"
-    paused.write_text(safe_legacy, encoding="utf-8")
-    paused.chmod(0o600)
 
     result = subprocess.run(
         ["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=30,
@@ -242,7 +240,6 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     assert "# kervax-dump-path-guard: 1" in script.read_text()
     assert manual.read_text() == manual_text
     assert foreign.read_text() == foreign_text
-    assert stat.S_IMODE(paused.stat().st_mode) == 0o600
     once = script.read_text()
     result = subprocess.run(
         ["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=30,
@@ -253,36 +250,10 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     assert result.returncode != 0
     assert "unsafe dump directory" in result.stderr
     assert not list(out.iterdir())
-    result = subprocess.run(
-        ["bash", "-c", 'mysqldump() { echo "-- MySQL dump of db-a"; }; '
-         'export -f mysqldump; bash "$1"', "test", str(safe_script)],
-        capture_output=True, text=True, timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert list(safe_out.glob("mysqldump-all-*.sql.gz"))
 
 
-REDIS_CONT = 'elif [ -n "$CONT" ]; then docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && '
-REDIS_CP = 'docker cp "$CONT":/tmp/kervax.rdb "$F" >/dev/null && docker exec "$CONT" rm -f /tmp/kervax.rdb'
-
-
-def _redis_form(script, form):
-    """Скрипт дампа redis в виде, который создавали прежние версии: "elif" - 1.4.37..0.56, "if" -
-    1.0.0..1.4.36 (без ветки пода); оба с docker cp и прежней строкой gzip."""
-    if form == "current":
-        return
-    out = []
-    for line in script.read_text().split("\n"):
-        if line.startswith(REDIS_CONT):
-            line = REDIS_CONT + REDIS_CP
-            if form == "if":
-                line = line[2:]
-        elif line.startswith(('$GZF "$F"', 'rc=$?; [ $rc = 0 ] && [ -s "$F" ] && $GZF')):
-            line = '$GZF "$F" 2>/dev/null; F="$F.gz"'
-        elif form == "if" and line.startswith('if [ -n "$KT" ]; then KEX sh -c'):
-            continue
-        out.append(line)
-    script.write_text("\n".join(out), encoding="utf-8")
+# redis scripts of 1.0.0..1.4.36 ("if") and 1.4.37..0.56 ("elif"): docker cp and the old gzip line
+REDIS_OLD = {"if": "redis@v01.sh", "elif": "redis@v32.sh"}
 
 
 def _redis_dump(scratch, helper, form, cat):
@@ -293,7 +264,9 @@ def _redis_dump(scratch, helper, form, cat):
     result = setup_dump(helper, base)
     assert result.returncode == 0, result.stdout + result.stderr
     script = scratch / "lib65/dumps.d/redis@db-a.sh"
-    _redis_form(script, form)
+    if form != "current":
+        _old_script(scratch, REDIS_OLD[form], "redis@db-a", base / "kervax-dumps/redis/db-a")
+        assert "docker cp" in script.read_text()
     refresh = subprocess.run(["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=60)
     assert refresh.returncode == 0, refresh.stdout + refresh.stderr
     victim = scratch / "host-secret"
@@ -305,6 +278,7 @@ def _redis_dump(scratch, helper, form, cat):
     docker.write_text(
         "#!/bin/bash\n"
         'case "$1 ${3:-}" in\n'
+        "  'inspect '*) echo running; exit 0 ;;\n"
         "  'exec redis-cli'|'exec rm') exit 0 ;;\n"
         f"  'exec cat') printf '%s' {cat[0]!r}; exit {cat[1]} ;;\n"
         "esac\n"
@@ -329,7 +303,7 @@ def test_container_redis_dump_does_not_follow_a_symlink_it_planted(installed, fo
     import gzip
     assert gzip.decompress(dumps[0].read_bytes()) == b"REDIS0011-synthetic-dump"
     assert victim.read_text() == "synthetic host secret\n"
-    assert "docker cp" not in script.read_text()
+    assert "docker cp \"" not in script.read_text()
 
 
 @pytest.mark.parametrize("form", ["current", "elif", "if"])
@@ -339,7 +313,7 @@ def test_container_redis_dump_without_cat_is_a_failed_dump(installed, form, cat)
     scratch, helper = installed
     script, _, result, dumps = _redis_dump(scratch, helper, form, cat)
     assert result.returncode != 0, result.stdout + result.stderr
-    assert "redis dump failed" in result.stderr
+    assert "redis@db-a dump failed" in result.stderr
     assert dumps == []
 
 
@@ -348,13 +322,14 @@ def test_refresh_names_a_dump_script_it_could_not_change(installed):
     base = scratch / "data"
     base.mkdir(mode=0o751)
     assert setup_dump(helper, base).returncode == 0
-    script = scratch / "lib65/dumps.d/redis@db-a.sh"
-    _redis_form(script, "elif")
+    script = _old_script(scratch, REDIS_OLD["elif"], "redis@db-a", base / "kervax-dumps/redis/db-a")
     script.chmod(0o720)   # группа может писать: такой скрипт refresh не трогает
     result = subprocess.run(["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "docker cp" in script.read_text()
-    assert "redis@db-a.sh" in result.stderr and "docker cp" in result.stderr
+    dump = json.loads(subprocess.run(
+        ["bash", str(helper), "get-config"], capture_output=True, text=True, timeout=60).stdout)["dumps"]
+    assert [d["legacy"] for d in dump] == ["unsafe"]
 
 
 def test_system_directory_validator_rejects_root_without_any_filesystem_writes():

@@ -18,6 +18,7 @@ def prepare(installed):
     docker = scratch/"bin/docker"
     docker.write_text("#!/usr/bin/env python3\n"
         "import gzip,os,re,sys,time\n"
+        "if sys.argv[1]=='inspect': print('running');sys.exit(0)\n"
         "js=sys.argv[-1]; secret=sys.stdin.read()\n"
         "assert secret not in js or not secret\n"
         "operation=re.search(\"const operation='(probe|dump)'\",js).group(1)\n"
@@ -47,12 +48,12 @@ def test_mongo_success_publishes_private_complete_archive_and_rotates(installed)
     scratch,helper,runner,env=prepare(installed)
     destination=scratch/"backup/mongo/db-a"
     for i in range(3):
-        (destination/f"old-{i}.archive.gz").write_bytes(gzip.compress(b"previous",mtime=0))
+        (destination/f"mongodump-standalone-2000010{i+1}-000000.archive.gz").write_bytes(gzip.compress(b"previous",mtime=0))
     result=subprocess.run(["bash",str(runner)],env=env,capture_output=True,text=True)
     assert result.returncode == 0,result.stdout+result.stderr
     files=list(destination.iterdir())
     assert len(files)==2 and all(not f.name.startswith('.') for f in files)
-    archive=next(destination.glob('mongodump-standalone-*.archive.gz'))
+    archive=max(destination.glob('mongodump-standalone-*.archive.gz'))
     assert gzip.decompress(archive.read_bytes())==b"archive-fixture"
     assert archive.stat().st_mode & 0o777==0o600
 
@@ -113,7 +114,7 @@ def test_mongo_publication_failure_keeps_previous_and_marks_error(installed):
     old=destination/'old.archive.gz';old.write_bytes(gzip.compress(b'previous',mtime=0))
     move=scratch/'bin/mv';move.write_text('#!/bin/sh\nexit 9\n');move.chmod(0o755)
     failed=subprocess.run(['bash',str(runner)],env=env,capture_output=True,text=True)
-    assert failed.returncode!=0 and 'publication failed' in failed.stderr
+    assert failed.returncode!=0 and 'dump failed: publication' in failed.stderr
     assert list(destination.iterdir())==[old]
     assert old.read_bytes()==gzip.compress(b'previous',mtime=0)
     marker=scratch/'lib65/dumps.d/mongo@db-a.error'

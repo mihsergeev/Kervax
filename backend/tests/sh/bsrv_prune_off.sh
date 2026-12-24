@@ -95,6 +95,29 @@ check "stats: a confirmed by prune-on" '[ "$(field repo-a prune_off)" = 0 ] && [
 check "prune-on refuses a name without a script" '! "$H" prune-on no-such-repo 2>/dev/null'
 check "prune-off refuses a bad name" '! "$H" prune-off "../x" 2>/dev/null'
 
+# a retention changed by hand: written anew as the helper reads it, the cleanup would remove snapshots
+n=0; edited=""
+while IFS= read -r keep; do
+  n=$((n + 1)); edited="$edited hand-$n"; script "hand-$n"
+  printf '#!/usr/bin/env bash\n%b\n"$BIN" forget "${KEEP[@]}"\n' "$keep" > "$S/restic-prune-hand-$n.sh"
+done <<'EOF'
+KEEP=(--keep-last 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --keep-yearly 5)
+KEEP=(--keep-last 3 --keep-daily 7)\nKEEP=(--keep-last 30 --keep-daily 60)
+KEEP=(--keep-last 3 --keep-daily 7)\nKEEP+=(--keep-tag audit)
+KEEP=(--keep-last 3 --keep-daily "$DAYS")
+KEEP=(--keep-last 3 --keep-daily 7 --keep-daily 30)
+KEEP=(--keep-last 3 --keep-within 90d)
+KEEP=(--keep-last 3 -d 30)
+KEEP=(--keep-last 3 --keep-daily\n  30)
+EOF
+# and one an older helper wrote, with a comment that names other numbers
+script plain; printf '#!/usr/bin/env bash\n# was --keep-daily 90 before\n"$BIN" forget --keep-last=3 --keep-daily 7 --prune\n' > "$S/restic-prune-plain.sh"
+cat "$S"/restic-prune-hand-*.sh > "$T/before"
+out="$("$H" regen-prune 2>&1)"
+check "edited retention is left alone" 'cat "$S"/restic-prune-hand-*.sh | cmp -s - "$T/before"'
+check "and named: $out" '[[ "$out" == *"NOT regenerated"*":$edited (restic-prune-"* ]]'
+check "a plain one is carried" 'grep -qx "KEEP=(--keep-last 3 --keep-daily 7 --keep-weekly 0 --keep-monthly 0)" "$S/restic-prune-plain.sh"'
+
 # adopt-legacy: the shared script does not run, so the moved repository keeps its cleanup off
 legacy_block() {
   printf '############################################%s\nset -a\nRESTIC_PASSWORD=secret-%s\nRESTIC_REPOSITORY=%s/%s\nrestic check\nrestic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6\nrestic prune\n' "$1" "$1" "$D" "$1"
@@ -112,6 +135,13 @@ legacy_block repo-n > "$T/systemd-rest.conf"
 echo "30 16 * * * /etc/systemd-rest.conf 2>&1 | tee /tmp/clean.txt" >> "$T/crontab"
 out="$("$H" adopt-legacy --apply repo-n 2>&1)"
 check "adopt with the shared script on: $out" 'active repo-n && [[ "$out" == *"every night"* ]]'
+
+# a rule the new script does not have: the block stays, the repository is not moved
+repo repo-y
+legacy_block repo-y | sed 's/--keep-monthly 6/& --keep-yearly 5/' > "$T/systemd-rest.conf"
+cp "$T/systemd-rest.conf" "$T/before"
+out="$("$H" adopt-legacy --apply repo-y 2>&1)"
+check "adopt leaves other rules alone: $out" '[ ! -e "$S/restic-prune-repo-y.sh" ] && cmp -s "$T/systemd-rest.conf" "$T/before"'
 
 [ "$fail" -eq 0 ] && echo PASS
 exit "$fail"

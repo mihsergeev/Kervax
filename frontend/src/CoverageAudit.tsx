@@ -189,7 +189,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
     opts?: { dump_dir?: string; dump_keep?: number; dump_minfree?: number },
   ) => {
     if (action === 'dump_remove' &&
-      !window.confirm(t('Выключить дампы {eng}? Локальные файлы дампов будут удалены; история останется в restic.', { eng: engine })))
+      !window.confirm(t('Выключить дампы {eng}? Локальные файлы дампов будут удалены. Останется только то, что уже попало в файловый бэкап.', { eng: engine })))
       return
     const key = `${engine}|${container}`
     const signal = closed()

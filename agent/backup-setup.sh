@@ -195,12 +195,41 @@ AGENT_USER=kervax
 #       snapshots are recognised, a job reports the directory it runs in and the compose projects it
 #       points at, and "# kervax-backup-of: <container>" in a script names the containers it backs up
 #       when their names are built at run time.
-KERVAX_SETUP_VERSION=0.61  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.62: the dump scripts come from one generator and are rebuilt on the refresh with their own
+#       settings, whatever helper made them: until now only a few exact old bodies were patched, and
+#       many nodes kept scripts from the first versions, which counted the empty dump of a stopped
+#       container as good and rotated the real ones away. The previous script stays next to the new
+#       one (.sh.kervax-prev). Rebuilt is only a script known as a whole (its sum is on the list of what
+#       the older helpers wrote) and with every setting there once and plain; any other is left as it
+#       is, gets no fixes either, and is reported ("legacy" in the config, dump-legacy, the output of
+#       this installer).
+#       A dump is published only when it is complete and not empty; only then old ones go, by name,
+#       and never the directories of other slots. k3s on SQLite is dumped (state.db and the server
+#       token), a failed snapshot is an error. MySQL: routines and events. PostgreSQL: one way into
+#       the container per dump, the owner, grants and settings of the databases in
+#       create+databases.sql.gz. Neo4j comes back up after a dump that was interrupted. A container
+#       that is stopped or gone: an error with that reason, once.
+#       Runner: a path of the list that was in the backup and is gone makes the run a failure, and
+#       the lock of a prune running on the same host is not removed.
+#       The weekly restore check reads the dumps of every slot (it looked for them in directories
+#       that did not exist). The version marker is written after the installation, not before.
+#       A backup unit of root gets HOME (restic 0.20 does not start without it), and an update of
+#       restic names the node's own units that lack it. A path that never was on the node no longer
+#       fails the unit. ClickHouse without a shell in its image is read by clickhouse local. A
+#       database is named to pg_dump in a connection string: "host=..." as a name led it elsewhere.
+#       The probe before a PostgreSQL dump is enabled runs the commands of the dump itself.
+#       A list of backup paths changed by hand is no longer read as an empty one and written over: the
+#       helper says so and leaves it. Turning off a dump whose directory is not known keeps the files.
+#       k3s on SQLite is told from etcd by db/etcd/member. A dump that itself takes the disk below the
+#       threshold is still taken while it surely fits (warn: space). Enabled again without a number, a
+#       dump keeps its KEEP. A second run of a slot waits an hour, not forever (busy). Grants and
+#       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
+#       dump cannot be judged (code: not_in_backup, newer, not_yet) instead of failing every one. The
+#       runner notices an unmounted disk also when something was written into its directory.
+KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
-echo "$KERVAX_SETUP_VERSION" > /var/lib/kervax/versions/backup-setup.ver
-chmod 0644 /var/lib/kervax/versions/backup-setup.ver  # explicit: the agent (kervax) must read it
 # the file and spool scheme needs no sudo - drop the old sudoers rule (if any)
 rm -f /etc/sudoers.d/kervax-backup 2>/dev/null || true
 # spool: the agent (kervax) drops requests (needs -wx) and reads answers (needs r-x)
@@ -233,6 +262,8 @@ set -euo pipefail
 # cron runs this with PATH=/usr/bin:/bin: runuser (in /usr/sbin) was not found and the weekly
 # restore check never started from cron, only while the installer ran
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
+# a systemd service has no HOME, and restic without it ends with "unable to locate cache directory"
+export HOME="${HOME:-/root}"
 
 HELPER_VER=1  # backup-helper version; the panel flags nodes with an old helper (reinstall it)
 REQ_DIR=/var/lib/kervax/backup-req
@@ -527,31 +558,6 @@ dump_mem_guard() { # slot
 # engines whose dump of a container runs inside it (neo4j is dumped by a container of its own while
 # the database is stopped, qdrant through its API from the host)
 DUMP_MEM_ENGINES=" pg mysql ch redis rabbitmq mongo "
-# A dump script of an older helper gets the guard on the refresh: before its first TS= line, only in
-# a generated script of an engine above root owns and nobody else can change, only when it parses
-dumps_mem_maybe() {
-  local f st m tmp guard slot e
-  [ -d "$DUMPS_D" ] || return 0
-  for f in "$DUMPS_D"/*@*.sh; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    slot=${f##*/}; slot=${slot%.sh}; e=${slot%%@*}
-    case "$DUMP_MEM_ENGINES" in *" $e "*) ;; *) continue ;; esac
-    case "$slot" in *[!A-Za-z0-9@._-]*) continue ;; esac
-    grep -qF "$DUMP_MEM_MARK" "$f" && continue
-    grep -q '^# generated by kervax - dump of ' "$f" && grep -q '^TS=' "$f" || continue
-    st="$(stat -c '%u %a' "$f")" || continue; m="${st##* }"
-    [ "${st%% *}" = 0 ] && (( (8#$m & 8#022) == 0 )) || continue
-    guard="$(mktemp "$DUMPS_D/.mem-guard.XXXXXX")" || continue
-    tmp="$(mktemp "$DUMPS_D/.dump-new.XXXXXX")" || { rm -f "$guard"; continue; }
-    dump_mem_guard "$slot" > "$guard"
-    awk -v g="$guard" '/^TS=/ && !done { while ((getline l < g) > 0) print l; close(g); done=1 } { print }' "$f" > "$tmp"
-    if bash -n "$tmp" 2>/dev/null && grep -qF "$DUMP_MEM_MARK" "$tmp"; then
-      chmod --reference="$f" "$tmp"; chown root:root "$tmp"; mv -fT "$tmp" "$f"
-    else rm -f "$tmp"; fi
-    rm -f "$guard"
-  done
-  return 0
-}
 
 # The storage permissions may change after setup. The generated root runner checks them again
 # before creating/truncating files or rotating old dumps, including scripts from an older helper.
@@ -562,144 +568,6 @@ dump_path_guard() {
   printf '%s\n' 'if dump_sys_dir "$OUT" || ! dump_path_safe "$OUT" || ! OUT="$(realpath -m -- "$OUT")" || dump_sys_dir "$OUT"; then' \
     '  echo "kervax-dump: unsafe dump directory $OUT (root ownership and no writable or foreign-owned parents are required)" >&2' \
     '  exit 1' 'fi'
-}
-dumps_pg_body() {
-  # the password snippet goes in as a literal: the generated script has no helper functions
-  printf '%s\n' 'MULTI=1' '# kervax-pg-dump: 3' "PGPW='$PG_PW_SH'"
-  cat <<'PG_DUMP_BODY'
-if [ -n "$KT" ]; then
-  PGU=$(KEX sh -c "printf %s \"\${POSTGRES_USER:-postgres}\"" 2>/dev/null); [ -n "$PGU" ] || PGU=postgres
-  DEX() { KEX sh -c "$PGPW"' exec "$@"' sh "$@"; }
-elif [ -n "$CONT" ]; then
-  PGU=$(docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" "$CONT" 2>/dev/null | sed -n "s/^POSTGRES_USER=//p" | head -1)
-  [ -n "$PGU" ] || PGU=postgres
-  DEX() { docker exec -u postgres "$CONT" "$@" 2>/dev/null || docker exec "$CONT" sh -c "$PGPW"' exec "$@"' sh "$@"; }
-else PGU=""; DEX() { sudo -u postgres "$@"; }; fi
-RUN="$FINAL/.partial-$TS"
-pg_dump_fail() { rm -rf "$OUT" "$RUN"; echo "pg dump failed: $*" >&2; exit 1; }
-rm -rf "$RUN"; mkdir -p "$RUN" || pg_dump_fail "cannot create temporary directory"
-DEX pg_dumpall ${PGU:+-U "$PGU"} --globals-only | $GZ > "$RUN/globals.sql.gz" || pg_dump_fail "globals"
-# psql's default database is the login role, which need not be a database. The
-# maintenance database is independent of POSTGRES_USER and POSTGRES_DB.
-# NUL records preserve spaces, quotes and newlines in database names.
-DEX psql ${PGU:+-U "$PGU"} -d postgres -At0c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname" > "$RUN/.databases" || pg_dump_fail "database list"
-db_count=0
-while IFS= read -r -d '' db; do
-  safe=$(printf "%s" "$db" | tr -c "A-Za-z0-9._-" "_")
-  [ -n "$safe" ] && [ ! -e "$RUN/$safe.sql.gz" ] || pg_dump_fail "database dump filenames collide"
-  DEX pg_dump ${PGU:+-U "$PGU"} -- "$db" | $GZ > "$RUN/$safe.sql.gz" || pg_dump_fail "database $db"
-  db_count=$((db_count + 1))
-done < "$RUN/.databases"
-[ "$db_count" -gt 0 ] || pg_dump_fail "no databases"
-rm -f "$RUN/.databases"
-PG_DUMP_BODY
-}
-
-# Upgrade only the exact body emitted by the older installer. Hand-maintained
-# scripts, foreign-owned paths and paused (non-executable) permissions stay intact.
-dumps_pg_maybe() {
-  local f st m old body tmp extracted
-  [ -d "$DUMPS_D" ] || return 0
-  body="$(mktemp "$DUMPS_D/.pg-body.XXXXXX")" || return 0
-  old="$(mktemp "$DUMPS_D/.pg-old.XXXXXX")" || { rm -f "$body"; return 0; }
-  dumps_pg_body > "$body"
-  cat > "$old" <<'PG_OLD_BODY'
-MULTI=1
-if [ -n "$KT" ]; then
-  PGU=$(KEX sh -c "printf %s \"\${POSTGRES_USER:-postgres}\"" 2>/dev/null); [ -n "$PGU" ] || PGU=postgres
-  DEX() { KEX sh -c "PGPASSWORD=\"\${POSTGRES_PASSWORD:-\${PGPASSWORD:-}}\"; export PGPASSWORD; exec \"\$@\"" sh "$@"; }
-elif [ -n "$CONT" ]; then
-  PGU=$(docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" "$CONT" 2>/dev/null | sed -n "s/^POSTGRES_USER=//p" | head -1)
-  [ -n "$PGU" ] || PGU=postgres
-  DEX() { docker exec -u postgres "$CONT" "$@" 2>/dev/null || docker exec "$CONT" "$@"; }
-else PGU=""; DEX() { sudo -u postgres "$@"; }; fi
-RUN="$FINAL/.partial-$TS"; rm -rf "$RUN"; mkdir -p "$RUN"
-DEX pg_dumpall ${PGU:+-U "$PGU"} --globals-only | $GZ > "$RUN/globals.sql.gz"
-DBS=$(DEX psql ${PGU:+-U "$PGU"} -Atc "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname")
-for db in $DBS; do
-  safe=$(printf "%s" "$db" | tr -c "A-Za-z0-9._-" "_")
-  DEX pg_dump ${PGU:+-U "$PGU"} "$db" | $GZ > "$RUN/$safe.sql.gz"
-done
-PG_OLD_BODY
-  for f in "$DUMPS_D/pg.sh" "$DUMPS_D"/pg@*.sh; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    st="$(stat -c '%u %a' "$f")" || continue; m="${st##* }"
-    [ "${st%% *}" = 0 ] && (( (8#$m & 8#022) == 0 )) || continue
-    grep -q '^# generated by kervax - dump of pg before the file backup$' "$f" || continue
-    extracted="$(mktemp "$DUMPS_D/.pg-extracted.XXXXXX")" || continue
-    awk '/^MULTI=1$/ { inbody=1 } /^rc=\$\?$/ { inbody=0 } inbody { print }' "$f" > "$extracted"
-    if ! cmp -s "$old" "$extracted"; then rm -f "$extracted"; continue; fi
-    rm -f "$extracted"
-    tmp="$(mktemp "$DUMPS_D/.pg-new.XXXXXX")" || continue
-    awk -v body="$body" '
-      /^MULTI=1$/ { while ((getline line < body) > 0) print line; close(body); skip=1 }
-      /^rc=\$\?$/ { skip=0 }
-      !skip { print }
-    ' "$f" > "$tmp"
-    if bash -n "$tmp" 2>/dev/null; then
-      chmod --reference="$f" "$tmp"; chown root:root "$tmp"; mv -fT "$tmp" "$f"
-    else rm -f "$tmp"; fi
-  done
-  rm -f "$body" "$old"
-}
-
-# 0.57/0.58: the docker cp of a Redis or RabbitMQ dump in a script generated before, replaced with
-# reading the file inside the container. Whatever starts the line ("elif" since 1.4.37, "if" before
-# it), only that exact tail of it; only in a generated script root owns and nobody else can change,
-# and only when the result still parses. A script that keeps a docker cp is named on stderr
-dumps_cp_maybe() {
-  local f st m tmp left=""
-  [ -d "$DUMPS_D" ] || return 0
-  for f in "$DUMPS_D/redis.sh" "$DUMPS_D"/redis@*.sh "$DUMPS_D/rabbitmq.sh" "$DUMPS_D"/rabbitmq@*.sh; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    grep -qF 'docker cp "$CONT":/tmp/kervax.' "$f" || continue
-    st="$(stat -c '%u %a' "$f")" || continue; m="${st##* }"
-    if [ "${st%% *}" != 0 ] || (( (8#$m & 8#022) != 0 )) \
-       || ! grep -qE '^# generated by kervax - dump of (redis|rabbitmq) before the file backup$' "$f"; then
-      left="$left ${f##*/}"; continue
-    fi
-    tmp="$(mktemp "$DUMPS_D/.cp-new.XXXXXX")" || continue
-    awk -v o1="$DUMP_CP_REDIS_OLD" -v n1="$DUMP_CP_REDIS_NEW" -v o2="$DUMP_CP_RABBIT_OLD" -v n2="$DUMP_CP_RABBIT_NEW" '
-      function tail(s, o, n) {
-        if (length(s) >= length(o) && substr(s, length(s) - length(o) + 1) == o) return substr(s, 1, length(s) - length(o)) n
-        return s }
-      { print tail(tail($0, o1, n1), o2, n2) }' "$f" > "$tmp"
-    if bash -n "$tmp" 2>/dev/null && ! grep -qF 'docker cp "$CONT":/tmp/kervax.' "$tmp"; then
-      chmod --reference="$f" "$tmp"; chown root:root "$tmp"; mv -fT "$tmp" "$f"
-    else rm -f "$tmp"; left="$left ${f##*/}"; fi
-  done
-  [ -z "$left" ] || echo "dump scripts that still take the dump out of the container with docker cp (not changed, set the dump again):$left" >&2
-  return 0
-}
-# the tail of the container line: the dump read inside the container into $F.part, published as $F
-# only when it starts like the dump, the file in the container removed whatever happened
-DUMP_CP_REDIS_OLD='docker cp "$CONT":/tmp/kervax.rdb "$F" >/dev/null && docker exec "$CONT" rm -f /tmp/kervax.rdb'
-DUMP_CP_REDIS_NEW='docker exec "$CONT" cat /tmp/kervax.rdb > "$F.part" && head -c 6 "$F.part" | grep -qE "^(REDIS|VALKEY)" && mv -f "$F.part" "$F"; docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1; rm -f "$F.part"'
-DUMP_CP_RABBIT_OLD='docker cp "$CONT":/tmp/kervax.json "$F" >/dev/null && docker exec "$CONT" rm -f /tmp/kervax.json'
-DUMP_CP_RABBIT_NEW='docker exec "$CONT" cat /tmp/kervax.json > "$F.part" && head -c 64 "$F.part" | grep -q "^[[:space:]]*{" && mv -f "$F.part" "$F"; docker exec "$CONT" rm -f /tmp/kervax.json >/dev/null 2>&1; rm -f "$F.part"'
-dumps_paths_maybe() {
-  local f guard tmp st m
-  for f in "$DUMPS_D"/*.sh; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    st="$(stat -c '%u %a' "$f")" || continue; m="${st##* }"
-    [ "${st%% *}" = 0 ] || continue
-    (( (8#$m & 8#022) == 0 )) || continue
-    grep -qF "$DUMP_PATH_MARK" "$f" && continue
-    grep -q '^# generated by kervax - dump of ' "$f" || continue
-    # The first OUT is the literal destination. Later assignments enter .partial
-    # for the atomic dump; they must not prevent an old generated runner's upgrade.
-    grep -m1 '^OUT=' "$f" | grep -q '^OUT=/' || continue
-    guard="$(mktemp "$DUMPS_D/.path-guard.XXXXXX")" || continue
-    tmp="$(mktemp "$DUMPS_D/.dump-new.XXXXXX")" || { rm -f "$guard"; continue; }
-    dump_path_guard > "$guard"
-    awk -v g="$guard" '{ print } /^OUT=/ && !done { while ((getline l < g) > 0) print l; close(g); done=1 }' "$f" > "$tmp"
-    if bash -n "$tmp" 2>/dev/null; then
-      chmod --reference="$f" "$tmp"; chown root:root "$tmp"; mv -fT "$tmp" "$f"
-    else
-      rm -f "$tmp"
-    fi
-    rm -f "$guard"
-  done
 }
 # Where the dumps of a directory chosen in the panel go. /backup is the helper's own and keeps its
 # layout (/backup/<engine>). Any other directory gets a kervax-dumps subdirectory, so nothing that
@@ -1010,7 +878,6 @@ grafana_dumper() {
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import sqlite3' 2>/dev/null; then echo python3; return 0; fi
   return 1
 }
-GRAFANA_PY_BACKUP='import sqlite3,sys,urllib.parse; s=sqlite3.connect("file:"+urllib.parse.quote(sys.argv[1])+"?mode=ro", uri=True); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()'
 
 # ------- databases in Kubernetes pods -------
 # A database in a pod is dumped the same way as one in a docker container; only the way in is
@@ -1111,34 +978,58 @@ kube_access_maybe() {
 # S3, a dictionary source) reach the dump as they are. The dump is root-only 0600, like the files.
 # $@ - the runner: KEX (a pod), docker exec <container>, or nothing (ClickHouse on the host). The
 # runner needs only sh and cat: names are decoded and statements rewritten here, on the node.
+ch_files() {
+  local p="" c v
+  # The official image has no sh since 26.x: the server's own program reads the same files then
+  # (clickhouse local starts no server and asks for no login)
+  if [ $# -eq 0 ] || [ "$("$@" sh -c 'echo ok' 2>/dev/null)" = ok ]; then
+    "$@" sh -c '
+      p=""
+      for c in /etc/clickhouse-server/config.xml /etc/clickhouse-server/config.yaml /opt/bitnami/clickhouse/etc/config.xml; do
+        [ -f "$c" ] || continue
+        v=$(clickhouse extract-from-config --config-file "$c" --key path 2>/dev/null) && [ -n "$v" ] && { p=$v; break; }
+      done
+      [ -n "$p" ] || p=/var/lib/clickhouse
+      cd "$p/metadata" 2>/dev/null || { echo "no ClickHouse metadata directory at ${p%/}/metadata" >&2; exit 3; }
+      printf "\036S\n"
+      for e in *; do
+        case "$e" in
+          *.sql) [ -f "$e" ] || continue; db=${e%.sql} ;;
+          *) [ -d "$e" ] && [ ! -f "$e.sql" ] || continue; db=$e ;;
+        esac
+        case "$db" in system|INFORMATION_SCHEMA|information_schema) continue ;; esac
+        printf "\n\036D %s\n" "$db"
+        [ -f "$db.sql" ] && cat "$db.sql"
+        [ -d "$db" ] || continue
+        for t in "$db"/*.sql; do
+          [ -f "$t" ] || continue
+          t=${t#"$db"/}
+          printf "\n\036T %s %s\n" "$db" "${t%.sql}"
+          cat "$db/$t"
+        done
+      done'
+    return
+  fi
+  for c in /etc/clickhouse-server/config.xml /etc/clickhouse-server/config.yaml; do
+    v=$("$@" clickhouse extract-from-config --config-file "$c" --key path 2>/dev/null) && [ -n "$v" ] && { p=$v; break; }
+  done
+  p=${p:-/var/lib/clickhouse}; p=${p%/}/metadata
+  case "$p" in *[!A-Za-z0-9._/-]*) echo "the path of the ClickHouse data has unusual characters" >&2; return 3 ;; esac
+  # stderr goes first: docker and kubectl say there why the command did not start, or on stdout
+  v=$("$@" clickhouse local -q "select 1" 2>&1) || { printf '%s\n' "$v" | tail -n 1 >&2; return 3; }
+  "$@" clickhouse local --output-format TSVRaw -q "
+    select char(30) || 'S';
+    select '\n' || char(30) || 'D ' || extract(_path, '([^/]+)[.]sql\$') || '\n' || b
+      from file('$p/*.sql', RawBLOB, 'b String')
+      where extract(_path, '([^/]+)[.]sql\$') not in ('system', 'INFORMATION_SCHEMA', 'information_schema') order by _path;
+    select '\n' || char(30) || 'T ' || extract(_path, '([^/]+)/[^/]+\$') || ' ' || extract(_path, '([^/]+)[.]sql\$') || '\n' || b
+      from file('$p/*/*.sql', RawBLOB, 'b String')
+      where extract(_path, '([^/]+)/[^/]+\$') not in ('system', 'INFORMATION_SCHEMA', 'information_schema') order by _path"
+}
 ch_schema() {
   # inside the runner every database and table file goes out behind a header line "<RS>D db" or
   # "<RS>T db table", with the names escaped the way ClickHouse writes them into file names
-  "$@" sh -c '
-    p=""
-    for c in /etc/clickhouse-server/config.xml /etc/clickhouse-server/config.yaml /opt/bitnami/clickhouse/etc/config.xml; do
-      [ -f "$c" ] || continue
-      v=$(clickhouse extract-from-config --config-file "$c" --key path 2>/dev/null) && [ -n "$v" ] && { p=$v; break; }
-    done
-    [ -n "$p" ] || p=/var/lib/clickhouse
-    cd "$p/metadata" 2>/dev/null || { echo "no ClickHouse metadata directory at ${p%/}/metadata" >&2; exit 3; }
-    printf "\036S\n"
-    for e in *; do
-      case "$e" in
-        *.sql) [ -f "$e" ] || continue; db=${e%.sql} ;;
-        *) [ -d "$e" ] && [ ! -f "$e.sql" ] || continue; db=$e ;;
-      esac
-      case "$db" in system|INFORMATION_SCHEMA|information_schema) continue ;; esac
-      printf "\n\036D %s\n" "$db"
-      [ -f "$db.sql" ] && cat "$db.sql"
-      [ -d "$db" ] || continue
-      for t in "$db"/*.sql; do
-        [ -f "$t" ] || continue
-        t=${t#"$db"/}
-        printf "\n\036T %s %s\n" "$db" "${t%.sql}"
-        cat "$db/$t"
-      done
-    done' | LC_ALL=C awk '
+  ch_files "$@" | LC_ALL=C awk '
     # ClickHouse keeps [A-Za-z0-9_] in file names and writes every other byte as %XX
     function unesc(s,   o, i, c, h) {
       o = ""
@@ -1684,6 +1575,15 @@ QDRANT_PY
 # Every failed check says why: its error goes to the caller (cmd_dump_setup hands it to the
 # panel). Up to 0.37 most branches sent stderr to /dev/null with the output, and the panel showed
 # an empty reason.
+# the dump of PostgreSQL without the data: the same commands, the same way in
+pg_probe() (  # $1 container, $2 pod (KEX is set by kube_enter)
+  CONT="$1"; KT="${2:-}"; PGPW="$PG_PW_SH"; set -o pipefail
+  eval "$(pg_way_body)"
+  names="$(mktemp)" || exit 1; trap 'rm -f "$names"' EXIT
+  pg_globals >/dev/null && pg_names > "$names" || exit 1
+  [ -s "$names" ] || { echo "PostgreSQL has no databases to dump" >&2; exit 1; }
+  while IFS= read -r -d '' db; do pg_one "$db" --schema-only >/dev/null || exit 1; done < "$names"
+)
 dump_probe() {
   local engine="$1" container="${2:-}" r
   if [ "$engine" = qdrant ]; then
@@ -1699,7 +1599,7 @@ dump_probe() {
   if kube_target_ok "$container"; then
     kube_enter "$container" "$engine" || return 1
     case "$engine" in
-      pg) KEX sh -c "$PG_PW_SH"' exec pg_dumpall -U "${POSTGRES_USER:-postgres}" --schema-only' >/dev/null ;;
+      pg) pg_probe "" "$container" ;;
       mysql) KEX sh -c "$(my_dump_sh --no-data)" >/dev/null ;;
       ch) ch_schema KEX >/dev/null ;;
       redis) [ "$(KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; redis-cli ping' 2>&1)" = PONG ] \
@@ -1722,14 +1622,7 @@ dump_probe() {
       fi ;;
   esac
   case "$engine" in
-    pg)
-      if [ -n "$container" ]; then
-        local pgu; pgu=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" 2>/dev/null | sed -n 's/^POSTGRES_USER=//p' | head -1)
-        [ -n "$pgu" ] || pgu=postgres
-        # the first try is quiet: an image without the postgres user (bitnami) is not an error
-        docker exec -u postgres "$container" pg_dumpall -U "$pgu" --schema-only >/dev/null 2>&1 \
-          || docker exec "$container" sh -c "$PG_PW_SH"' exec pg_dumpall -U "$1" --schema-only' sh "$pgu" >/dev/null
-      else sudo -u postgres pg_dumpall --schema-only >/dev/null; fi ;;
+    pg) pg_probe "$container" ;;
     mongo) mongo_run probe "$container" >/dev/null ;;
     mysql)
       # mariadb:11 has no mysqldump name, the generated script already prefers mariadb-dump
@@ -1746,7 +1639,7 @@ dump_probe() {
     rabbitmq)
       if [ -n "$container" ]; then docker exec "$container" rabbitmqctl list_vhosts >/dev/null
       else rabbitmqctl list_vhosts >/dev/null; fi ;;
-    k8s) return 0 ;;
+    k8s) k8s_kind >/dev/null ;;
     neo4j)
       # The dump is taken with the database STOPPED (see the generator), so we probe not the
       # dump itself but the presence of the tool: neo4j-admin in the container image or on the
@@ -1788,20 +1681,162 @@ vanished_ok_block() {
     'fi'
 }
 
-# Backup scripts made earlier, by the helper or by the ansible role, get the block once, right
-# before their last line "exit $RC". A script without exactly one such line, or already patched, is
-# left alone; the result is checked with bash -n before it replaces the original, and the original
-# stays next to it as .kervax-pre-vanished.bak.
-vanished_ok_maybe() {
+# A directory of the include list that used to be in the backup and is gone now: a disk that did not
+# mount, for the most part. restic only says "does not exist, skipping", the runner counted that as
+# a success, and the retention went on replacing the full snapshots with ones without the data. Such
+# a run is written to the metrics as failed, with the path in the reason. Lists also carry paths
+# that never were on the node: those are only noted. What has been there is remembered next to the
+# lock of the runner, with the mount point it was on: the empty directory under an unmounted disk
+# is still there, and something may have been written into it meanwhile.
+LOST_PATHS_MARK='# kervax-lost-paths: 1'
+lost_paths_block() {
+  printf '%s\n' "$LOST_PATHS_MARK"
+  cat <<'BLOCK'
+# a mount point of the node (fstab or a mount unit) with nothing mounted on it
+kv_unmounted() {
+  [ "$(stat -c %m -- "$1" 2>/dev/null)" != "$1" ] || return 1
+  awk -v m="$1" '$1 !~ /^#/ && $2 == m { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null \
+    || systemctl cat "$(systemd-escape -p --suffix=mount -- "$1" 2>/dev/null)" >/dev/null 2>&1
+}
+kv_lost_paths() {
+  local st p a b m old lost="" none="" moved="" keep="" errs
+  [ "${INCLUDE_MODE:-}" = include ] && [ -n "${INCLUDES_STR:-}" ] && [ -n "${LOCKFILE:-}" ] || return 0
+  st="$(dirname "$LOCKFILE")/kervax-paths"
+  # the quotes of the assignment are gone in the value ("" and a path side by side); a path has no spaces
+  while IFS= read -r p; do
+    old=""
+    if [ -f "$st.seen" ]; then
+      while IFS=$'\t' read -r a b; do [ "$b" != "$p" ] || old="$a"; done < "$st.seen"
+    fi
+    if [ -e "$p" ]; then
+      m="$(stat -c %m -- "$p" 2>/dev/null || true)"; m="${m:-?}"
+      if [ -n "$old" ] && [ "$old" != "?" ] && [ "$m" != "?" ] && [ "$old" != "$m" ] && [ -d "$p" ]; then
+        if [ -z "$(ls -A -- "$p" 2>/dev/null)" ] || kv_unmounted "$old"; then lost="$lost $p"; m="$old"
+        else moved="$moved $p"; fi  # named once: the data may have been moved here on purpose
+      fi
+    elif [ -n "$old" ]; then lost="$lost $p"; m="$old"
+    else none="$none $p"; continue; fi
+    keep="$keep$m"$'\t'"$p"$'\n'
+  done < <(printf '%s\n' "$INCLUDES_STR" | tr -s '" ' '\n' | grep '^/')
+  { printf '%s' "$keep" > "$st.seen.tmp" && mv -f "$st.seen.tmp" "$st.seen"; } 2>/dev/null || true
+  { printf '%s\n' $lost $none $moved > "$st.missing.tmp" && mv -f "$st.missing.tmp" "$st.missing"; } 2>/dev/null || true
+  [ -z "$moved" ] || echo "kervax: not on the filesystem it was on at the last backup, make sure this is the data you expect:$moved"
+  [ -z "$none" ] || echo "kervax: on the list but not on this node, not in the backup:$none"
+  if [ -z "$lost" ]; then
+    # restic ends with 3 for such a path alone, and the unit failed every night. The 3 stays when
+    # anything else could not be read, or when the journal of this run is not there to tell
+    if [ -n "$none" ] && [ "$RC" -eq 3 ] && [ -n "${INVOCATION_ID:-}" ]; then
+      errs="$(journalctl -q -o cat _SYSTEMD_INVOCATION_ID="$INVOCATION_ID" 2>/dev/null || true)"
+      if grep -aq 'does not exist, skipping' <<< "$errs" && ! grep -aq '^error:' <<< "$errs"; then RC=0; fi
+    fi
+    return 0
+  fi
+  echo "Fatal: gone from the backup, though it was there before:$lost (a disk that is not mounted? if it was removed on purpose, take it off the list)" >&2
+  return 1
+}
+if [ "$RC" -eq 0 ] || [ "$RC" -eq 3 ]; then
+  kv_lost_paths || { RC=3; ! declare -F write_metrics >/dev/null || write_metrics 0 0 "${dur:-0}"; }
+fi
+BLOCK
+}
+
+# Backup scripts made earlier, by the helper or by the ansible role, get a block once, right before
+# their last line "exit $RC". A script without exactly one such line, or already patched, is left
+# alone; the result is checked with bash -n before it replaces the original, and the original stays
+# next to it as .kervax-pre-<name>.bak.
+runner_tail_maybe() {  # $1 marker, $2 the function with the block, $3 name of the copy
   local f; f="$(find_script)" || return 0
   [ -n "$f" ] && [ -f "$f" ] || return 0
-  grep -qF "$VANISHED_MARK" "$f" && return 0
+  grep -qF "$1" "$f" && return 0
   [ "$(grep -c '^exit \$RC$' "$f")" = 1 ] || return 0
-  vanished_ok_block > "$f.blk"
+  "$2" > "$f.blk"
   awk -v bf="$f.blk" '/^exit \$RC$/ { while ((getline l < bf) > 0) print l; close(bf) } { print }' "$f" > "$f.tmp"
   rm -f "$f.blk"
-  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$VANISHED_MARK" "$f.tmp"; then
-    cp -a "$f" "$f.kervax-pre-vanished.bak"
+  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$1" "$f.tmp"; then
+    cp -a "$f" "$f.kervax-pre-$3.bak"
+    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
+  else
+    rm -f "$f.tmp"
+  fi
+}
+vanished_ok_maybe() { runner_tail_maybe "$VANISHED_MARK" vanished_ok_block vanished; }
+lost_paths_maybe() { runner_tail_maybe "$LOST_PATHS_MARK" lost_paths_block paths; }
+
+# systemd gives HOME only to a unit with User=, and restic 0.20 ends with "unable to locate cache
+# directory" without it: a backup unit of root made by hand or by an old role stopped working with the
+# update of restic. $1 - a service: 0 when it runs as root and nothing sets HOME for it
+unit_no_home() {
+  local u f
+  u="$(systemctl show -p User "$1" 2>/dev/null)" || return 1
+  u="${u#User=}"
+  case "$u" in ''|root) ;; *) return 1 ;; esac
+  u="$(systemctl cat "$1" 2>/dev/null)" || return 1
+  ! grep -qE '^Environment=.*(HOME|XDG_CACHE_HOME|RESTIC_CACHE_DIR)=' <<< "$u" || return 1
+  while IFS= read -r f; do
+    ! grep -qsE '^(export )?(HOME|XDG_CACHE_HOME|RESTIC_CACHE_DIR)=' "${f#-}" || return 1
+  done < <(sed -n 's/^EnvironmentFile=//p' <<< "$u")
+}
+unit_home_maybe() {
+  local svc d
+  svc="$(backup_service)" || return 0
+  d="/etc/systemd/system/$svc.d"
+  [ ! -e "$d/kervax-home.conf" ] && unit_no_home "$svc" || return 0
+  install -d -m 0755 "$d" && printf '# kervax: restic does not start without HOME\n[Service]\nEnvironment=HOME=/root\n' > "$d/kervax-home.conf" \
+    && chmod 0644 "$d/kervax-home.conf" && systemctl daemon-reload
+}
+# services of the node's own that run restic, directly or in the script they start, without HOME
+own_no_home() {
+  local f s x mine
+  mine="$(backup_service || true)"
+  for f in /etc/systemd/system/*.service; do
+    [ -f "$f" ] || continue; s="${f##*/}"
+    case "$s" in "$mine"|kervax-*) continue ;; esac
+    x="$(sed -n 's/^ExecStart=[-@:+!]*//p' "$f" | head -n 1)"
+    # shellcheck disable=SC2046  # a list of plain paths, filtered by the grep inside
+    if grep -qw restic <<< "$x" || grep -qsw restic $(tr ' ' '\n' <<< "$x" | grep -E '^/[A-Za-z0-9._/+-]+$' | grep -vE '^/(usr/)?s?bin/' | head -n 3) /dev/null; then
+      ! unit_no_home "$s" || printf ' %s' "$s"
+    fi
+  done
+}
+
+# "restic unlock" before a backup removes the locks a killed run left behind. It takes a lock of
+# this host for abandoned when it cannot signal its process, and on the backup server itself the
+# prune runs as root while the backup is another user: the lock of a running prune was removed. So
+# nothing is unlocked while a fresh exclusive lock of this host belongs to a live process; the
+# backup waits for it (--retry-lock). A lock older than half an hour is not kept alive by anyone
+# (restic refreshes its own every five minutes), whatever process has its number now.
+UNLOCK_MARK='# kervax-unlock-guard: 1'
+UNLOCK_OLD='$RESTIC unlock >/dev/null 2>&1 || true'
+unlock_block() {
+  printf '%s\n' "$UNLOCK_MARK"
+  cat <<'BLOCK'
+kv_unlock() {
+  local id j pid t
+  for id in $($RESTIC list locks --no-lock 2>/dev/null | grep -E '^[0-9a-f]{64}$' || true); do
+    j="$($RESTIC cat lock --no-lock "$id" 2>/dev/null | tr -d '\n' || true)"
+    [[ "$j" =~ \"exclusive\":\ *true ]] && [[ "$j" =~ \"hostname\":\ *\"([^\"]*)\" ]] && [ "${BASH_REMATCH[1]}" = "$(hostname)" ] || continue
+    [[ "$j" =~ \"pid\":\ *([0-9]+) ]] || continue; pid="${BASH_REMATCH[1]}"
+    [[ "$j" =~ \"time\":\ *\"([^\"]*)\" ]] || continue; t="$(date -d "${BASH_REMATCH[1]}" +%s 2>/dev/null || echo 0)"
+    if [ -d "/proc/$pid" ] && [ $(( $(date +%s) - t )) -lt 1800 ]; then
+      echo "kervax: the repository is locked by a running process of this host ($pid), waiting for it"
+      return 0
+    fi
+  done
+  $RESTIC unlock >/dev/null 2>&1 || true
+}
+kv_unlock
+BLOCK
+}
+unlock_guard_maybe() {
+  local f; f="$(find_script)" || return 0
+  [ -n "$f" ] && [ -f "$f" ] || return 0
+  grep -qF "$UNLOCK_MARK" "$f" && return 0
+  [ "$(grep -cxF "$UNLOCK_OLD" "$f")" = 1 ] || return 0
+  unlock_block > "$f.blk"
+  awk -v bf="$f.blk" -v old="$UNLOCK_OLD" '$0 == old { while ((getline l < bf) > 0) print l; close(bf); next } { print }' "$f" > "$f.tmp"
+  rm -f "$f.blk"
+  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$UNLOCK_MARK" "$f.tmp"; then
+    cp -a "$f" "$f.kervax-pre-unlock.bak"
     chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
   else
     rm -f "$f.tmp"
@@ -1922,27 +1957,686 @@ net_retry_maybe() {
   fi
 }
 
-# Scripts generated by an older helper are patched in place, once: the header goes in after
-# "set -uo pipefail", "| gzip -c >" becomes "| $GZ >", "gzip -f" becomes "$GZF". Everything else -
-# the format, the paths, the rotation - stays as it was generated. The result is checked with
-# bash -n before it replaces the original; a script that does not look like ours is left alone.
-dumps_rsyncable_maybe() {
-  local f
-  for f in "$DUMPS_D"/*.sh; do
-    [ -f "$f" ] || continue
-    grep -qF "$DUMP_GZ_MARK" "$f" && continue
-    grep -q '^set -uo pipefail$' "$f" || continue
-    {
-      sed -n '1,/^set -uo pipefail$/p' "$f"
-      dump_gz_header
-      sed '1,/^set -uo pipefail$/d' "$f" | sed -e 's/| gzip -c >/| $GZ >/g' -e 's/^gzip -f "\$F"/$GZF "$F"/'
-    } > "$f.tmp"
-    if bash -n "$f.tmp" 2>/dev/null; then
-      chmod 0700 "$f.tmp"; chown root:root "$f.tmp"; mv -f "$f.tmp" "$f"
-    else
-      rm -f "$f.tmp"
-    fi
+
+# ------- the generated dump scripts (0.62: one generator, old scripts are rebuilt with it) -------
+# Every rm here takes its path through ${VAR:?}: an empty variable stops the script instead of
+# turning the path into one at the root of the disk.
+#
+# A slot's own finished dumps, newest first, by name. Only names the helper itself gives out count:
+# the directories of container slots next to the runs of a host PostgreSQL, and anything put there
+# by hand, are never listed, so they are neither rotated nor taken for a dump of this slot.
+kv_list() {  # $1 directory, $2 engine
+  local x b re
+  case "$2" in
+    pg) re='^([0-9]{8}-[0-9]{6})$' ;;
+    mysql) re='^mysqldump-all-([0-9]{8}-[0-9]{6})\.sql\.gz$' ;;
+    mongo) re='^mongodump-[a-z]+-([0-9]{8}-[0-9]{6})\.archive\.gz$' ;;
+    ch) re='^clickhouse-([0-9]{8}-[0-9]{6})\.sql\.gz$' ;;
+    redis) re='^redis-([0-9]{8}-[0-9]{6})\.rdb\.gz$' ;;
+    rabbitmq) re='^rabbitmq-defs-([0-9]{8}-[0-9]{6})\.json\.gz$' ;;
+    k8s) re='^cluster-([0-9]{8}-[0-9]{6})\.tar\.gz$' ;;
+    grafana) re='^grafana-([0-9]{8}-[0-9]{6})\.db\.gz$' ;;
+    qdrant) re='^qdrant-([0-9]{8}-[0-9]{6})\.snapshot\.gz$' ;;
+    neo4j) re='^neo4j-([0-9]{8}-[0-9]{6})\.tar\.gz$' ;;
+    *) return 0 ;;
+  esac
+  for x in "$1"/*; do
+    b=${x##*/}
+    [ ! -L "$x" ] && [[ "$b" =~ $re ]] || continue
+    if [ "$2" = pg ]; then
+      [ -d "$x" ] || continue
+      # a container may be called like a run: its slot says whose directory this is
+      ! grep -qsxF "dir=$x" "$DUMPS_D"/pg@*.meta || continue
+    else [ -f "$x" ] || continue; fi
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "$b"
+  done | sort -r | cut -d' ' -f2-
+}
+# A database as a connection string: psql and pg_dump take a name with "=" in it (or postgresql://) for
+# one, and a database called "host=..." would send them, with the password, to a server of its owner
+pg_conn() { local q="'" b='\' s; s=${1//"$b"/"$b$b"}; s=${s//"$q"/"$b$q"}; printf "dbname='%s'" "$s"; }
+# An archive with nothing in it: an empty gzip, a tar of an empty directory, a PostgreSQL run with
+# the roles only. Older scripts published such files as good dumps. Only a small file is unpacked:
+# this runs every minute for the panel.
+kv_blank() {  # $1 a .gz file
+  [ -z "$(find "$1" -maxdepth 0 -size +4096c 2>/dev/null)" ] || return 1
+  case "$1" in
+    *.tar.gz) [ -z "$(tar -tzf "$1" 2>/dev/null | grep '[^/]$')" ] ;;
+    *) [ "$(gzip -dc "$1" 2>/dev/null | head -c 1 | wc -c)" -eq 0 ] ;;
+  esac
+}
+kv_hollow() {  # $1 file or run directory
+  local g
+  [ -d "$1" ] || { kv_blank "$1"; return; }
+  for g in "$1"/*.gz; do
+    case "${g##*/}" in globals.sql.gz|create+databases.sql.gz) continue ;; esac
+    [ -f "$g" ] && ! kv_blank "$g" && return 1
   done
+  return 0
+}
+# Called only after a verified dump was published: that one always stays, hollow ones go and do not
+# take the place of a good one, the oldest over KEEP go.
+kv_rotate() {  # $1 directory, $2 engine, $3 keep, $4 the name just published
+  local b n=1
+  while IFS= read -r b; do
+    [ "$b" != "$4" ] || continue
+    if ! kv_hollow "$1/$b"; then
+      n=$((n + 1)); [ "$n" -gt "$3" ] || continue
+    fi
+    rm -rf --one-file-system -- "${1:?}/${b:?}"
+  done < <(kv_list "$1" "$2")
+}
+# A consistent copy of a live SQLite file. The tools end with 0 on a database they could not read
+# (locked), so the copy itself is checked.
+sqlite_copy() {  # $1 source, $2 copy
+  local err="" got="" py
+  py='import sqlite3,sys,urllib.parse
+s=sqlite3.connect("file:"+urllib.parse.quote(sys.argv[1])+"?mode=ro", uri=True, timeout=60)
+if sys.argv[2:]:
+    d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close()
+else:
+    ok=s.execute("pragma quick_check").fetchone()[0]=="ok" and s.execute("select count(*) from sqlite_master").fetchone()[0]>0
+    print("ok" if ok else "bad")
+s.close()'
+  rm -f "${2:?}"
+  if sqlite3 -readonly :memory: 'select 1;' >/dev/null 2>&1; then
+    err=$(timeout 3600 sqlite3 -readonly -cmd '.timeout 60000' "$1" ".backup '$2'" 2>&1 >/dev/null) || true
+    [ -s "$2" ] && got=$(sqlite3 -readonly "$2" "select case when (select count(*) from sqlite_master) > 0 then 'ok' else 'empty' end; pragma quick_check;" 2>&1)
+    [ "$got" = $'ok\nok' ] && got=ok
+  elif python3 -c 'import sqlite3' 2>/dev/null; then
+    err=$(timeout 3600 python3 -c "$py" "$1" "$2" 2>&1 | tail -n 1) || true
+    [ -s "$2" ] && got=$(python3 -c "$py" "$2" 2>&1 | tail -n 1)
+  else err="neither sqlite3 nor python3 with sqlite3 on the host"; fi
+  # the check opens a copy of a base in WAL mode and leaves its empty companions
+  [ -s "$2-wal" ] || rm -f "${2:?}-wal" "${2:?}-shm"
+  [ "$got" = ok ] && return 0
+  rm -f "${2:?}"; echo "the SQLite copy of $1 failed: ${err:-${got:-the copy is empty}}" | cut -c1-300 >&2
+  return 1
+}
+# How the state of the cluster on this controller is saved: "k0s", "etcd <data dir>" or
+# "sqlite <data dir>". k3s keeps it in SQLite unless it was started with --cluster-init, and
+# etcd-snapshot does not work there.
+k8s_kind() {
+  local d=""
+  if command -v k0s >/dev/null 2>&1; then echo k0s; return 0; fi
+  command -v k3s >/dev/null 2>&1 || {
+    echo "no k0s/k3s found - an etcd snapshot has to be taken with etcdctl manually" >&2; return 1; }
+  d=$(sed -n 's/^[[:space:]]*"\{0,1\}data-dir"\{0,1\}[[:space:]]*:[[:space:]]*//p' /etc/rancher/k3s/config.yaml 2>/dev/null | tr -d "\"'" | sed 's/[[:space:]]*$//' | head -n 1)
+  [ -n "$d" ] || d=$(systemctl show k3s.service -p ExecStart 2>/dev/null | sed -n 's/.*--data-dir[= ]\([^ ;]*\).*/\1/p' | head -n 1)
+  d=${d:-/var/lib/rancher/k3s}
+  # k3s on SQLite keeps an etcd directory too, with nothing but a file "name" in it
+  if [ -d "$d/server/db/etcd/member" ]; then echo "etcd $d"
+  elif [ -s "$d/server/db/state.db" ]; then echo "sqlite $d"
+  else echo "the state of k3s is not on this node ($d/server/db): an agent, or an external database, which needs a dump of its own" >&2; return 1; fi
+}
+# A k0s started without a config file runs on the defaults, and "k0s backup" refuses without the file.
+# It gets one with the storage in use, in a mount namespace of its own: a real file in /etc/k0s would
+# be read by the cluster on its next start.
+k0s_bare_backup() {  # $1 directory
+  local st=etcd
+  [ ! -s /var/lib/k0s/db/state.db ] || st=kine
+  [ -d /etc/k0s ] || install -d -m 0755 /etc/k0s
+  unshare -m --propagation private sh -c 'mount -t tmpfs -o mode=0700 kervax /etc/k0s &&
+    printf "apiVersion: k0s.k0sproject.io/v1beta1\nkind: ClusterConfig\nmetadata:\n  name: k0s\nspec:\n  storage:\n    type: %s\n" "$2" > /etc/k0s/k0s.yaml &&
+    k0s backup --save-path "$1"' _ "$1" "$st"
+}
+# The snapshot goes into $1, with the server token: without it k3s does not take the state back.
+k8s_snapshot() {  # $1 directory
+  local kind err="" d
+  kind=$(k8s_kind) || return 1
+  d=${kind#* }
+  case "$kind" in
+    k0s) err=$(k0s backup --save-path "$1" 2>&1 >/dev/null) || { case "$err" in *'open /etc/k0s/k0s.yaml: no such file'*) err=$(k0s_bare_backup "$1" 2>&1 >/dev/null) ;; *) false ;; esac; } || { echo "k0s backup failed: $(printf '%s' "$err" | tail -n 1 | cut -c1-300)" >&2; return 1; } ;;
+    etcd*) err=$(k3s etcd-snapshot save --data-dir "$d" --dir "$1" 2>&1 >/dev/null) || { echo "k3s etcd-snapshot failed: $(printf '%s' "$err" | grep -a 'fatal' | tail -n 1 | cut -c1-300)" >&2; return 1; } ;;
+    sqlite*) sqlite_copy "$d/server/db/state.db" "$1/state.db" || return 1 ;;
+  esac
+  [ -n "$(find "$1" -type f -size +0 2>/dev/null | head -n 1)" ] || { echo "the cluster snapshot is empty" >&2; return 1; }
+  [ "$kind" = k0s ] || cp -L "$d/server/token" "$1/token" || { echo "no server token in $d/server: the snapshot could not be restored without it" >&2; return 1; }
+}
+# CREATE DATABASE, the owner, grants and ALTER DATABASE ... SET out of `pg_dump --create`. They are
+# kept in a file of their own: with --create in the dump of a database, loading it under another
+# name would \connect to the live one.
+pg_db_props() {
+  awk '
+    /^SET client_encoding/ { print; next }
+    /^-- Name: / {
+      keep = ($0 ~ /; Type: DATABASE( PROPERTIES)?; Schema: -/ || $0 ~ /^-- Name: DATABASE .*; Type: (ACL|COMMENT); Schema: -/)
+      if ($0 ~ /^-- Name: postgres; Type: DATABASE; /) keep = 0
+      if (keep) print ""
+    }
+    /^-- PostgreSQL database dump complete/ { keep = 0 }
+    keep && !/^\\/ && !/^--$/ && !/^$/'
+}
+
+# ---- the engine part of a dump script. It leaves the finished file in $F (pg publishes a run
+# itself), a failure goes through kv_fail ----
+# How PostgreSQL is reached and asked. The probe runs this very text, so a client that does not take
+# these arguments is found when the dump is turned on. The connection string goes last without -d:
+# pg_dump has that option since 9.3, and CentOS 7 comes with 9.2.
+pg_way_body() { cat <<'BODY'
+if [ -n "$KT" ]; then
+  PGU=$(KEX sh -c "printf %s \"\${POSTGRES_USER:-postgres}\"" 2>/dev/null); [ -n "$PGU" ] || PGU=postgres
+  DEX() { KEX sh -c "$PGPW"' exec "$@"' sh "$@"; }
+elif [ -n "$CONT" ]; then
+  PGU=$(docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" "$CONT" 2>/dev/null | sed -n "s/^POSTGRES_USER=//p" | head -1)
+  [ -n "$PGU" ] || PGU=postgres
+  # The way in is chosen once, before the dump. A second try inside the pipeline used to append a
+  # whole dump to the beginning of a broken one, and the result looked like a good file.
+  if docker exec -u postgres "$CONT" psql -U "$PGU" -d postgres -Atc "select 1" >/dev/null 2>&1; then
+    DEX() { docker exec -u postgres "$CONT" "$@"; }
+  else DEX() { docker exec "$CONT" sh -c "$PGPW"' exec "$@"' sh "$@"; }; fi
+else PGU=""; DEX() { sudo -u postgres "$@"; }; fi
+pg_globals() { DEX pg_dumpall ${PGU:+-U "$PGU"} --globals-only; }
+# The maintenance database is independent of POSTGRES_USER and POSTGRES_DB. NUL records preserve
+# spaces, quotes and newlines in database names.
+pg_names() { DEX psql ${PGU:+-U "$PGU"} -d postgres -At0c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname"; }
+# pg_dump -C before 11 leaves out the grants and the settings of the database itself: they are in
+# pg_dumpall then, between the roles and the first database
+pg_props_all() {
+  DEX pg_dumpall ${PGU:+-U "$PGU"} --schema-only | awk '/^-- Database creation/ { on = 1 } on && /^\\connect/ { on = 2 } on == 1 && !/^--( *|.*creation)$/ && !/^$/'
+}
+pg_one() { local db="$1"; shift; DEX pg_dump ${PGU:+-U "$PGU"} "$@" "$(pg_conn "$db")" < /dev/null; }
+BODY
+}
+pg_dump_body() { pg_way_body; cat <<'BODY'
+RUN="$FINAL/.partial-$TS"
+mkdir -p "$RUN" || kv_fail "cannot create the temporary directory"
+pg_globals | $GZ > "$RUN/globals.sql.gz" || kv_fail "globals"
+pg_names > "$RUN/.databases" || kv_fail "database list"
+db_count=0
+PGV=$(DEX pg_dump --version | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p'); [ -n "$PGV" ] || PGV=99
+while IFS= read -r -d '' db; do
+  safe=$(printf "%s" "$db" | tr -c "A-Za-z0-9._-" "_")
+  [ -n "$safe" ] && [ ! -e "$RUN/$safe.sql.gz" ] || kv_fail "database dump filenames collide"
+  pg_one "$db" | $GZ > "$RUN/$safe.sql.gz" || kv_fail "database $db"
+  # the last line pg_dump writes: without it the connection was cut
+  gzip -dc "$RUN/$safe.sql.gz" 2>/dev/null | tail -n 12 | grep -a "^-- PostgreSQL database dump complete" >/dev/null || kv_fail "the dump of $db is cut off"
+  [ "$PGV" -lt 11 ] || pg_one "$db" -s -C -N "*" 2>/dev/null | pg_db_props >> "$RUN/.props" || KV_WARN="$KV_WARN dbprops"
+  db_count=$((db_count + 1))
+done < "$RUN/.databases"
+[ "$db_count" -gt 0 ] || kv_fail "no databases"
+if [ "$PGV" -lt 11 ]; then pg_props_all 2>/dev/null > "$RUN/.props" && [ -s "$RUN/.props" ] || KV_WARN="$KV_WARN dbprops"; fi
+if [ -s "$RUN/.props" ]; then
+  { printf '%s\n' "-- Restore: 1. globals.sql.gz  2. this file  3. every <database>.sql.gz with psql -d <database>" \
+      "-- (1 and 2 with psql -d postgres; \"already exists\" about postgres and its role is normal)"
+    cat "$RUN/.props"; } | $GZ > "$RUN/create+databases.sql.gz" || kv_fail "database properties"
+fi
+rm -f "${RUN:?}/.databases" "${RUN:?}/.props"
+for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || kv_fail "$(basename "$gz") is corrupt"; done
+! kv_hollow "$RUN" || kv_fail "nothing but the roles in the dump"
+chmod 0700 "$RUN"; chmod 0600 "$RUN"/*.gz
+mv -T "$RUN" "$FINAL/$TS" || kv_fail "publication"   # the run is published in a single move
+kv_done "$TS" "$FINAL/$TS ($(ls -1 "$FINAL/$TS"/*.gz | wc -l) files)"
+BODY
+}
+mysql_dump_body() { cat <<'BODY'
+F="$OUT/mysqldump-all-$TS.sql.gz"
+my_dump() {
+  if [ -n "$KT" ]; then KEX sh -c "$MYSH" sh "$@"
+  elif [ -n "$CONT" ]; then docker exec "$CONT" sh -c "$MYSH" sh "$@"
+  else "$MYBIN" ${MYDEF:+"--defaults-file=$MYDEF"} --all-databases "$@"; fi
+}
+# Routines and events are not part of --all-databases. An account that may read the data but not
+# them still gets its dump, with a warning for the panel. Checked apart, without data: a failed dump
+# is never continued by a second one in the same file.
+my_try() { my_dump --single-transaction --no-data --no-create-info --skip-triggers "$@" >/dev/null 2>&1; }
+MYX=()
+if my_try --routines --events; then MYX=(--routines --events)
+else
+  if my_try --routines; then MYX+=(--routines); else KV_WARN="$KV_WARN routines"; fi
+  if my_try --events; then MYX+=(--events); else KV_WARN="$KV_WARN events"; fi
+fi
+# --single-transaction: a snapshot without locking the tables (InnoDB)
+my_dump --single-transaction --quick ${MYX[@]+"${MYX[@]}"} | $GZ > "$F" || kv_fail "mysqldump"
+BODY
+}
+redis_dump_body() { cat <<'BODY'
+F="$OUT/redis-$TS.rdb"
+# --rdb performs a full sync into a file (streaming to stdout is not supported everywhere). From a
+# container or a pod it is read back with cat inside it, never docker cp: that copies a symlink the
+# container put there, and gzip of root follows it. In a pod it is written into the first writable
+# data directory, the root filesystem is often read-only.
+if [ -n "$KT" ]; then
+  KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; for d in /data /bitnami/redis/data /var/lib/redis /tmp; do if [ -d "$d" ] && [ -w "$d" ]; then f="$d/.kervax-dump.rdb"; redis-cli --rdb "$f" >/dev/null 2>&1 && cat "$f"; rc=$?; rm -f "${f:?}"; exit $rc; fi; done; exit 1' > "$F" || kv_fail "redis-cli --rdb"
+elif [ -n "$CONT" ]; then
+  rc=0; { docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.rdb > "$F"; } || rc=$?
+  docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1
+  [ "$rc" = 0 ] || kv_fail "redis-cli --rdb"
+else redis-cli --rdb "$F" >/dev/null 2>&1 || kv_fail "redis-cli --rdb"; fi
+head -c 6 "$F" 2>/dev/null | grep -aqE "^(REDIS|VALKEY)" || kv_fail "the file is not a Redis dump"
+$GZF "$F" 2>/dev/null || kv_fail "gzip"
+F="$F.gz"
+BODY
+}
+rabbitmq_dump_body() { cat <<'BODY'
+F="$OUT/rabbitmq-defs-$TS.json"
+# users, vhosts, queues and policies; MESSAGES are not included. In a pod straight to stdout ("-"),
+# from a container read back with cat inside it, not docker cp (see redis)
+if [ -n "$KT" ]; then KEX rabbitmqctl -q export_definitions - > "$F" 2>/dev/null || kv_fail "export_definitions"
+elif [ -n "$CONT" ]; then
+  rc=0; { docker exec "$CONT" rabbitmqctl export_definitions /tmp/kervax.json >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.json > "$F"; } || rc=$?
+  docker exec "$CONT" rm -f /tmp/kervax.json >/dev/null 2>&1
+  [ "$rc" = 0 ] || kv_fail "export_definitions"
+else rabbitmqctl export_definitions "$F" >/dev/null 2>&1 || kv_fail "export_definitions"; fi
+head -c 64 "$F" 2>/dev/null | grep -q "^[[:space:]]*{" || kv_fail "the file is not a definitions export"
+$GZF "$F" 2>/dev/null || kv_fail "gzip"
+F="$F.gz"
+BODY
+}
+k8s_dump_body() { cat <<'BODY'
+F="$OUT/cluster-$TS"
+mkdir -p "$F" && k8s_snapshot "$F" || kv_fail "no snapshot"
+tar -cf - -C "$OUT" "cluster-$TS" | $GZ > "$F.tar.gz" || kv_fail "tar"
+F="$F.tar.gz"
+BODY
+}
+grafana_dump_body() { cat <<'BODY'
+F="$OUT/grafana-$TS.db"
+# The database of THIS target, found anew on every run (a pod's volume can move to a new PV)
+DB="$(grafana_db_path "${KT:-$CONT}")" || { KV_WHY=nodb; kv_fail "the Grafana database of this target was not found"; }
+sqlite_copy "$DB" "$F" || kv_fail "no copy of the database"
+$GZF "$F" 2>/dev/null || kv_fail "gzip"
+F="$F.gz"
+BODY
+}
+ch_dump_body() { cat <<'BODY'
+F="$OUT/clickhouse-$TS.sql.gz"
+# the schema, read from the metadata files of the server: no login and no password (see ch_schema).
+# The data is not dumped.
+if [ -n "$KT" ]; then ch_schema KEX; elif [ -n "$CONT" ]; then ch_schema docker exec "$CONT"; else ch_schema; fi | $GZ > "$F" || kv_fail "schema"
+BODY
+}
+mongo_dump_body() { cat <<'BODY'
+MMODE="$(mongo_run probe "$CONT")" || kv_fail "probe"
+F="$OUT/mongodump-$MMODE-$TS.archive.gz"
+mongo_run dump "$CONT" "$MMODE" > "$F" || kv_fail "mongodump"
+BODY
+}
+qdrant_dump_body() { cat <<'BODY'
+F="$OUT/qdrant-$TS.snapshot.gz"
+qdrant_run dump "${KT:-$CONT}" "$F" "$MINFREE" || kv_fail "snapshot"
+BODY
+}
+# Neo4j Community cannot do an online dump: neo4j-admin refuses to work on a live database, a hot
+# backup exists only in Enterprise. So the database is stopped for the dump and ALWAYS brought back:
+# on a failure and on a stopped service by the exit trap, after a power loss or kill -9 by the
+# refresh, from the marker on the disk (neo4j_recover_maybe). Without a marker the database was
+# down before the dump and stays down.
+# The dump is taken by a THROWAWAY container of the same image with --volumes-from. --entrypoint
+# neo4j-admin is mandatory: the image's own entrypoint drops privileges to a user that cannot write
+# into our directory. ALL databases ("*"): users and roles live in system.
+neo4j_dump_body() { cat <<'BODY'
+if [ -n "$CONT" ] && ! docker inspect "$CONT" >/dev/null 2>&1; then
+  ! docker info >/dev/null 2>&1 || KV_WHY=gone
+  kv_fail "docker knows no container $CONT"
+fi
+F="$OUT/neo4j-$TS.tar.gz"; DUMPER="kervax-neo4j-dump-$$"; UPF="${ERRF%.error}.stopped"
+if [ -n "$CONT" ]; then
+  [ "$(docker inspect -f "{{.State.Running}}" "$CONT" 2>/dev/null)" != true ] || printf "docker %s\n" "$CONT" > "$UPF"
+elif systemctl is-active --quiet neo4j; then echo "systemd neo4j" > "$UPF"; fi
+[ ! -e "$UPF" ] || sync "$UPF" 2>/dev/null || sync
+kv_cleanup() {
+  [ -z "$CONT" ] || docker rm -f "$DUMPER" >/dev/null 2>&1
+  neo4j_up "$UPF"
+}
+if [ -n "$CONT" ]; then
+  IMG=$(docker inspect -f "{{.Config.Image}}" "$CONT" 2>/dev/null)
+  # time for a checkpoint: a store killed halfway is not dumped
+  docker stop -t 180 "$CONT" >/dev/null 2>&1
+  err=$(docker run --rm --name "$DUMPER" --user root --entrypoint neo4j-admin --volumes-from "$CONT" -v "$OUT":/kvdump "$IMG" database dump "*" --to-path=/kvdump 2>&1 >/dev/null); rc=$?
+else
+  systemctl stop neo4j >/dev/null 2>&1
+  err=$(neo4j-admin database dump "*" --to-path="$OUT" 2>&1 >/dev/null); rc=$?
+fi
+kv_cleanup || echo "kervax-dump: $SLOT - the database did not start again, the next refresh tries once more" >&2
+[ "$rc" = 0 ] || kv_fail "neo4j-admin: $(printf "%s" "$err" | tr "\n" " " | cut -c1-300)"
+ls "$OUT"/*.dump >/dev/null 2>&1 || kv_fail "neo4j-admin left no files"
+(cd "$OUT" && tar -cf - ./*.dump) | $GZ > "$F" || kv_fail "tar"
+BODY
+}
+# starts a database the dump had stopped; $1 the marker "<docker|systemd> <name>". 0 - it runs, or
+# there is nothing to start any more
+neo4j_up() {
+  local kind name
+  [ -s "$1" ] || { rm -f "${1:?}"; return 0; }
+  read -r kind name < "$1"
+  if [ "$kind" = docker ]; then
+    docker start "$name" >/dev/null 2>&1 || { docker info >/dev/null 2>&1 && ! docker inspect "$name" >/dev/null 2>&1; } || return 1
+  else systemctl start "$name" >/dev/null 2>&1 || return 1; fi
+  rm -f "${1:?}"
+}
+neo4j_recover_maybe() {
+  local m
+  for m in "$DUMPS_D"/neo4j*.stopped; do
+    [ -f "$m" ] || continue
+    ( flock -n 9 || exit 0   # a dump is running, it brings the database back itself
+      if neo4j_up "$m"; then logger -t kervax-backup "Neo4j was left stopped by an interrupted dump - started again" 2>/dev/null || true; fi
+    ) 9>"${m%.stopped}.lock"
+  done
+  return 0
+}
+
+# ---- the common parts of a dump script ----
+dump_script_head() { cat <<'HEAD'
+umask 077
+KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"
+kv_cleanup() { :; }
+# "<ts>\t<why>" for the panel. A container that is down stays one event: its first time is kept
+kv_exit() {
+  local rc=$?
+  trap '' TERM INT HUP
+  kv_cleanup
+  [ "$rc" -ne 0 ] || exit 0
+  [ -z "$FINAL" ] || rm -rf "${FINAL:?}"/.partial*
+  case "$KV_WHY" in
+    stopped|gone) [ "$(cut -f2 "$ERRF" 2>/dev/null)" = "$KV_WHY" ] || printf '%s\t%s\n' "$(date +%s)" "$KV_WHY" > "$ERRF" ;;
+    *) printf '%s\t%s\n' "$(date +%s)" "$KV_WHY" > "$ERRF" ;;
+  esac
+  exit "$rc"
+}
+trap kv_exit EXIT
+trap 'exit 143' TERM INT HUP
+kv_fail() { echo "kervax-dump: $SLOT dump failed: $*" >&2; exit 1; }
+# One run per slot at a time: the timer, the file backup and a start by hand share the temporary
+# directory
+exec 9>"${ERRF%.error}.lock"
+flock -w 3600 9 || { KV_WHY=busy; echo "kervax-dump: $SLOT NOT taken - another run of it has not ended for an hour" >&2; exit 1; }
+HEAD
+}
+dump_script_running() { cat <<'RUNNING'
+KV_ST=$(docker inspect -f '{{.State.Status}}' "$CONT" 2>/dev/null) || {
+  if docker info >/dev/null 2>&1; then KV_WHY=gone; echo "kervax-dump: $SLOT NOT taken - there is no container $CONT any more" >&2
+  else echo "kervax-dump: $SLOT NOT taken - docker does not answer" >&2; fi
+  exit 1
+}
+case "$KV_ST" in
+  running|paused) ;;
+  *) KV_WHY=stopped; echo "kervax-dump: $SLOT NOT taken - the container $CONT is not running ($KV_ST)" >&2; exit 1 ;;
+esac
+RUNNING
+}
+dump_script_space() { cat <<'SPACE'
+# left by a run that was killed; nobody else is in here, the lock is ours
+rm -rf "${FINAL:?}"/.partial*
+# OVERFLOW PROTECTION: the dump does not start with less than MINFREE% of the filesystem free. The
+# size of the upcoming dump is estimated from the last one times 1.2 (for growth). When the dump
+# itself would go below the threshold it is still taken as long as it surely fits (2% stay free),
+# with a warning: no fresh dump is worse than a smaller reserve. The first dump (no estimate yet) is
+# allowed: a full disk fails the write into .partial and the fragment is removed. A skip writes the
+# SKIPF marker and ends with 0: it is DELIBERATE, not a failure.
+if [ "$MINFREE" -gt 0 ]; then
+  read -r AVAIL TOTAL <<<"$(df -kP "$FINAL" | awk 'NR==2{print $4, $2}')"
+  LAST=$(kv_list "$FINAL" "$ENGINE" | head -n 1)
+  EST=0; [ -n "$LAST" ] && EST=$(du -sk --apparent-size "$FINAL/$LAST" 2>/dev/null | cut -f1)
+  NEED=$(( ${EST:-0} * 12 / 10 )); MIN=$(( TOTAL * MINFREE / 100 ))
+  if [ "$TOTAL" -gt 0 ] && [ $(( AVAIL - NEED )) -lt "$MIN" ] \
+     && [ "$AVAIL" -ge "$MIN" ] && [ $(( AVAIL - NEED )) -ge $(( TOTAL * 2 / 100 )) ]; then
+    KV_WARN="$KV_WARN space"
+    echo "kervax-dump: $SLOT - about $(( (AVAIL - NEED) * 100 / TOTAL ))% of the filesystem stays free after this dump, less than the threshold ${MINFREE}%" >&2
+  elif [ "$TOTAL" -gt 0 ] && [ $(( AVAIL - NEED )) -lt "$MIN" ]; then
+    printf '%s|%s|%s\n' "$(date +%s)" "$(( AVAIL * 100 / TOTAL ))" "$(( NEED / 1024 ))" > "$SKIPF"
+    echo "kervax-dump: $SLOT SKIPPED - free space on the filesystem is $(( AVAIL*100/TOTAL ))%, threshold ${MINFREE}% (needs about $(( NEED/1024 )) MB)" >&2
+    exit 0
+  fi
+fi
+rm -f "${SKIPF:?}"
+kv_done() {  # the name just published, what to print
+  kv_rotate "$FINAL" "$ENGINE" "$KEEP" "$1"
+  rm -rf "${FINAL:?}"/.partial*
+  rm -f "${ERRF:?}"
+  if [ -n "$KV_WARN" ]; then printf '%s\n' "${KV_WARN# }" > "$WARNF"; else rm -f "${WARNF:?}"; fi
+  echo "kervax-dump: $SLOT -> $2"
+  exit 0
+}
+SPACE
+}
+dump_script_tail() { cat <<'TAIL'
+[ -s "$F" ] || kv_fail "no file"
+# gzip -t catches a truncation: the file is there and not empty but cannot be decompressed
+gzip -t "$F" 2>/dev/null || kv_fail "the file is corrupt (write interrupted)"
+! kv_hollow "$F" || kv_fail "the dump is empty"
+chmod 0600 "$F" && mv -f "$F" "$FINAL/" || kv_fail "publication"
+kv_done "$(basename "$F")" "$FINAL/$(basename "$F")"
+TAIL
+}
+# The marker names the generator, the last line holds the checksum of the rest: a script somebody
+# edited is told from a generated one, and is never overwritten. Raise the number with any change of the
+# text of a script: an update of the helper rebuilds only those with another one.
+DUMP_GEN=1
+DUMP_GEN_MARK="# kervax-dump-script: $DUMP_GEN"
+dump_script() {  # engine slot out keep container workload minfree [mysql client] [its options file]
+  local engine="$1" slot="$2"
+  printf '#!/usr/bin/env bash\n# generated by kervax - dump of %s before the file backup\n%s\nset -uo pipefail\n' "$engine" "$DUMP_GEN_MARK"
+  dump_gz_header
+  printf 'DUMPS_D=%q\nENGINE=%q\nSLOT=%q\nOUT=%q\nKEEP=%s\nCONT=%q\nKT=%q\nMINFREE=%s\nSKIPF=%q\nERRF=%q\n' \
+    "$DUMPS_D" "$engine" "$slot" "$3" "$4" "$5" "$6" "$7" "$DUMPS_D/$slot.skip" "$DUMPS_D/$slot.error"
+  dump_script_head
+  dump_path_guard
+  case "$engine" in
+    grafana|neo4j|k8s) ;;  # read from the volume, dumped while stopped, no container at all
+    *) [ -z "$5" ] || dump_script_running ;;
+  esac
+  case "$DUMP_MEM_ENGINES" in *" $engine "*) [ -z "$5" ] || dump_mem_guard "$slot" ;; esac
+  printf 'TS=$(date +%%Y%%m%%d-%%H%%M%%S)\nFINAL="$OUT"\n'
+  declare -f kv_list kv_blank kv_hollow kv_rotate
+  dump_script_space
+  # a pod is found anew on every run (its name changes with every restart and rollout)
+  # (Grafana in a pod is read from its volume on this node, Qdrant goes through its API)
+  if [ -n "$6" ] && [ "$engine" != qdrant ] && [ "$engine" != grafana ] && [ "$engine" != k8s ]; then
+    declare -f kube_ctl kube_pod kube_container kube_enter KEX
+    printf 'kube_enter "$KT" "$ENGINE" || { KV_WHY=stopped; kv_fail "the pod was not found"; }\n'
+  fi
+  # ATOMICITY: we write into a temporary subdirectory and move the finished result. A dump
+  # interrupted halfway (a reboot, an OOM kill) never stands next to the real ones.
+  printf 'OUT="$OUT/.partial"\nmkdir -p "$OUT" || kv_fail "cannot create the temporary directory"\n'
+  case "$engine" in
+    pg) printf 'PGPW=%q\n' "$PG_PW_SH"; declare -f pg_db_props pg_conn ;;
+    # The password is expanded INSIDE the container and handed over in MYSQL_PWD, never in argv
+    mysql) printf 'MYSH=%q\nMYBIN=%q\nMYDEF=%q\n' "$(my_dump_sh '"$@"')" "${8:-mysqldump}" "${9:-}" ;;
+    mongo) declare -f mongo_run ;;
+    k8s) declare -f sqlite_copy k8s_kind k0s_bare_backup k8s_snapshot ;;
+    grafana) declare -f sqlite_copy grafana_db_ok grafana_db_in grafana_image_ok kube_node_is_me grafana_kube_dirs \
+               grafana_csi_dir grafana_db_path kube_target_ok kube_ctl
+             printf 'GRAFANA_HOST_DBS=(%s)\n' "$(printf '%q ' "${GRAFANA_HOST_DBS[@]}")"
+             printf 'GRAFANA_ROOTS=(%s)\n' "$(printf '%q ' "${GRAFANA_ROOTS[@]}")" ;;
+    qdrant) declare -f qdrant_run kube_target_ok kube_ctl ;;
+    neo4j) declare -f neo4j_up ;;
+    ch) declare -f ch_files ch_schema ;;
+  esac
+  "${engine}_dump_body"
+  [ "$engine" = pg ] || dump_script_tail
+}
+# writes the script of a slot in one move; the checksum is its last line
+dump_script_write() {  # $1 file, then the arguments of dump_script
+  local f="$1" tmp; shift
+  tmp="$(mktemp "$DUMPS_D/.dump-new.XXXXXX")" || return 1
+  dump_script "$@" > "$tmp" && printf '# kervax-dump-sum: %s\n' "$(cksum < "$tmp" | cut -d' ' -f1)" >> "$tmp"
+  if ! bash -n "$tmp" 2>/dev/null; then rm -f "${tmp:?}"; return 1; fi
+  chmod 0700 "$tmp"; chown root:root "$tmp"
+  mv -fT "$tmp" "$f"
+}
+dump_script_intact() {  # a script with a checksum nobody edited
+  [ "$(tail -n 1 "$1")" = "# kervax-dump-sum: $(sed '$d' "$1" | cksum | cut -d' ' -f1)" ]
+}
+
+# A setting of a generated script, read as data: the literal of its first NAME= line. Anything but a
+# plain word is refused, nothing is executed.
+# a setting of a dump script; fails when it is not there, is there twice or is not a plain value
+script_val() {  # $1 file, $2 name
+  local v
+  v="$(grep "^$2=" "$1" 2>/dev/null | grep -vxF 'OUT="$OUT/.partial"')" || return 1
+  v="${v#*=}"; case "$v" in "''"|'""') v="" ;; esac
+  [[ "$v" =~ ^[A-Za-z0-9._/@-]*$ ]] || return 1
+  printf '%s' "$v"
+}
+# the same for a setting older scripts do not have: no such line is an empty value
+script_opt() { ! grep -q "^$2=" "$1" || script_val "$1" "$2"; }
+# dir, keep or minfree of a slot: from the script, that is what runs (KEEP=20 written there by hand was
+# shown and set again as the 2 of .meta), or from .meta when the script does not say it plainly
+slot_val() {  # $1 slot, $2 dir|keep|minfree
+  local v="" n
+  case "$2" in dir) n=OUT ;; keep) n=KEEP ;; *) n=MINFREE ;; esac
+  v="$(script_val "$DUMPS_D/$1.sh" "$n" || true)"
+  case "$2:$v" in dir:/*) ;; dir:*|*:*[!0-9]*) v="" ;; esac
+  [ -n "$v" ] || [ ! -f "$DUMPS_D/$1.meta" ] || v="$(sed -n "s/^$2=//p" "$DUMPS_D/$1.meta" | head -n 1)"
+  case "$2:$v" in dir:*) ;; *:*[!0-9]*) v="" ;; esac
+  if [ -z "$v" ]; then
+    case "$2" in
+      dir) v="$DUMP_DIR_BASE/${1%%@*}"; case "$1" in *@*) v="$v/${1#*@}" ;; esac ;;
+      keep) v="$DUMP_KEEP" ;;
+      *) v=10 ;;
+    esac
+  fi
+  printf '%s' "$v"
+}
+# Whether an older helper really wrote this script. The sums are of every script the helpers from 0.23
+# to 0.61 generated, and of every form their later updates left it in (made with
+# backend/tests/sh/dump_script_states.sh; those versions do not change any more, so neither does the
+# list). Compared is the whole script in a normal form: the slot and the values of the settings out,
+# functions without spaces and ";", which every bash prints its own way. A value of an unusual form
+# stays in, so a script with one is not known, like one with a line added, changed or removed.
+DUMP_OLD_SUMS="
+8865623 30789130 44191617 51440198 65836304 97441348 99245470 122701523 123360218 124408618 137245765
+197095544 202678439 208207514 213601746 218579201 240598601 241523592 242903068 244703349 246827941
+261210801 273401453 284064089 312188116 332238680 335140384 339349091 349392671 349919561 362647289
+378397798 389040453 396959243 420097296 423185092 424482589 425488151 432515633 443765729 449811212
+452360070 454366170 455078311 513792870 514426763 533200792 558946922 560967972 572375012 587159144
+597114021 605209213 629651448 635257137 636453986 679611561 681199297 693961310 699564753 702111997
+705509979 712692682 723578342 729913239 730109284 730334331 730496093 732906531 735342189 741977478
+745675691 753415859 755719014 788389385 796712540 818873053 835338000 838410719 839863881 854851490
+855654560 862687158 863882197 908062194 909158089 941825425 952215559 997675382 1006243750 1010822321
+1011908831 1037077880 1047611705 1067291219 1071543627 1081867001 1086506462 1092493962 1100915094
+1113718710 1118752602 1122731343 1123308742 1123641734 1131618365 1134629276 1135167638 1139988534
+1141468828 1178474603 1189635417 1190668273 1191597178 1198819170 1231476158 1253005472 1263451371
+1268319503 1269939744 1324219539 1326460689 1331751590 1338097537 1357610106 1359601193 1370050475
+1370203242 1385092306 1395216788 1407972363 1408128692 1421370147 1424758457 1443668228 1447896982
+1451592545 1458150962 1459947477 1464164077 1477753689 1486919087 1490168518 1494917513 1495975960
+1503407764 1508264486 1522426138 1523566128 1530515631 1546367341 1553620317 1557104952 1557212840
+1558151360 1582400351 1605158426 1612646663 1613306318 1614486380 1631147887 1631279969 1637348240
+1663465030 1664362786 1671144484 1672975088 1684836314 1686604986 1695928693 1700042685 1717101280
+1718226366 1729830547 1732878933 1759665757 1761728697 1767763396 1789868650 1790257617 1803865382
+1826173484 1831514463 1848931120 1854546735 1876944438 1877940029 1878833243 1881094050 1884216679
+1888575062 1893011224 1903442885 1906639313 1934608694 1978355387 1997628038 2029931699 2031957029
+2031973732 2033324038 2043148625 2044379318 2047415925 2059799225 2060124322 2062599194 2063118762
+2079646002 2096972412 2108717294 2118250636 2123160715 2132873197 2134060887 2142956068 2145341063
+2151792944 2179442349 2180210907 2186315311 2193192555 2241128414 2260707769 2260936251 2263803282
+2263950435 2281429558 2286949550 2292688133 2312395676 2313868132 2327644315 2340801955 2349349090
+2350753784 2359759967 2359929970 2363914037 2364838732 2387598492 2394640050 2411597024 2442256304
+2442877156 2450955724 2485862960 2497799109 2510493298 2516541490 2517817048 2546535719 2550363902
+2559313264 2568520437 2568910317 2573729107 2580078810 2584882637 2606634037 2606934546 2613272273
+2614808647 2625969306 2637738955 2655159830 2670546517 2674521068 2675409854 2679307369 2685799719
+2688415296 2692783276 2702916236 2708740657 2712981035 2713334420 2723704164 2750438117 2762368839
+2763051742 2764722581 2786859069 2786932619 2786977685 2789603889 2796524833 2807281914 2808966750
+2815860942 2861482854 2872309430 2872834307 2898227067 2907520965 2913021079 2917080396 2935596463
+2959333181 2963208483 2974839084 2978166479 2979068580 2979797634 2991294089 2996786323 2997208013
+3000900947 3001135885 3005059920 3006029777 3013249251 3016624814 3017752260 3019729151 3030802314
+3032587972 3033599877 3052044360 3054542246 3058169762 3089073015 3119730651 3128025624 3130339012
+3131046766 3131249933 3134131527 3142456221 3144539356 3146523054 3150813382 3158740638 3176075559
+3176779611 3182338565 3190318725 3191861714 3192864676 3207186685 3212575316 3213398753 3241075731
+3243903708 3261920538 3262859959 3274185835 3274210689 3275484300 3276014410 3276165945 3285799160
+3293133298 3312350619 3312763594 3316368729 3326309353 3328549447 3333092206 3334026396 3342834899
+3351682568 3382471910 3388347905 3400788383 3409094586 3410440148 3412790113 3437022081 3479484351
+3483801528 3496790734 3502382886 3506510058 3510447261 3523747399 3533192448 3540511537 3545989807
+3552460963 3554782272 3581626655 3582780439 3607294408 3620332401 3626496336 3644837687 3650264703
+3661741932 3675678287 3690121442 3693923625 3725432485 3729114400 3733589460 3733998031 3734705585
+3738075977 3739833343 3741392678 3756153332 3765403610 3770448853 3784649851 3792479062 3798107267
+3809331614 3809986815 3811323185 3812049020 3820086391 3838835111 3846893351 3869576447 3882322196
+3883042555 3888934323 3899123477 3908767004 3936223795 3937517508 3940675271 3970183069 3970390353
+3974687680 3976755794 3982187943 3995713689 3996093189 3998329050 3999780149 4022288275 4030054614
+4037959016 4041607256 4093622271 4114144457 4131899747 4137161298 4141079648 4146952770 4157549484
+4173114875 4189408614 4198585096 4200582798 4202088335 4214857236 4239178457 4243583952 4258319590
+4265836686 4266043773 4274339344 4277586991 4282050246 4292392677
+"
+dump_script_norm() {  # $1 script, $2 slot
+  LC_ALL=C awk -v slot="$2" -v dir="$DUMPS_D" '
+    function swap(s, from, to,   i, out) {
+      out = ""
+      while ((i = index(s, from)) > 0) { out = out substr(s, 1, i - 1) to; s = substr(s, i + length(from)) }
+      return out s
+    }
+    function name() { return substr($0, 1, index($0, "=")) }
+    BEGIN {
+      i = index(slot, "@"); target = i ? substr(slot, i + 1) : ""
+      print "slot " (i ? substr(slot, 1, i - 1) (target ~ /^k8s[.]/ ? "@pod" : "@container") : slot)
+    }
+    infn { if ($0 == "}") { print fn; infn = 0 } else { gsub(/[ \t;]/, ""); fn = fn $0 }; next }
+    /^[A-Za-z_][A-Za-z0-9_]* \(\) *$/ { infn = 1; fn = $1 "{"; next }
+    { v = substr($0, index($0, "=") + 1) }
+    /^OUT=/ && v ~ /^[\/][A-Za-z0-9._\/@+-]*$/ { print "OUT=/"; next }
+    /^(KEEP|MINFREE)=/ && v ~ /^[0-9]+$/ { print name() "0"; next }
+    /^(CONT|KT)=/ && target != "" && v == target { print name() "@"; next }
+    /^else MYBIN=[A-Za-z0-9._\/-]+; MYDEF=(\047[A-Za-z0-9._\/-]*\047|[A-Za-z0-9._\/-]+)$/ { print "else MYBIN=@"; next }
+    { $0 = swap($0, dir "/", "@DIR@/") }
+    target != "" { $0 = swap($0, slot, "@SLOT@") }
+    target != "" && /^if ! DB="[$][(]grafana_db_path / { $0 = swap($0, target, "@") }
+    { print }
+    END { if (infn) print "unfinished " fn }' "$1"
+}
+dump_script_known() {  # $1 script, $2 slot
+  local s; s="$(dump_script_norm "$1" "$2" | cksum)" || return 1
+  grep -qwF "${s%% *}" <<<"$DUMP_OLD_SUMS"
+}
+# Every fix of the generator has to reach the scripts that are already there: up to 0.61 only some
+# exact old bodies were patched, and the rest stayed as they were made, counting the empty dumps of
+# a stopped container as good. A script of an older helper that nobody edited is written anew with
+# its own settings; the previous one stays next to it as .sh.kervax-prev. Any doubt about that, and it
+# is left exactly as it is and named to the panel and in the output (<slot>.legacy): written anew with
+# a setting read wrong, it would dump another database and rotate the good dumps away.
+dumps_regen_maybe() {
+  local f slot e c kt target why st out keep mf bin def key
+  [ -d "$DUMPS_D" ] || return 0
+  find "$DUMPS_D" -maxdepth 1 -type f -name '.dump-new.*' -mmin +10 -delete 2>/dev/null || true  # of a killed run
+  for f in "$DUMPS_D"/*.sh; do
+    [ -f "$f" ] || [ -L "$f" ] || continue
+    slot="${f##*/}"; slot="${slot%.sh}"; e="${slot%%@*}"; c=""; kt=""; why=""
+    case "$slot" in *[!A-Za-z0-9@._-]*) continue ;; esac
+    key="$DUMP_GEN $(stat -c '%Y %s %a %u' "$f" 2>/dev/null)"
+    if [ ! -L "$f" ] && grep -qxF "$DUMP_GEN_MARK" "$f"; then
+      dump_script_intact "$f" || why=edited
+    elif [ "$(sed -n 2p "$DUMPS_D/$slot.legacy" 2>/dev/null)" = "$key" ]; then continue  # judged already
+    else
+      st="$(stat -c '%u %a' "$f")"
+      if [ -L "$f" ] || [ "${st%% *}" != 0 ] || (( (8#${st##* } & 8#022) != 0 )); then why=unsafe
+      elif ! sed -n 2p "$f" | grep -qE "^# generated by kervax (-|—) (dump of|дамп) $e "; then why=foreign
+      elif ! dump_script_intact "$f" && ! dump_script_known "$f" "$slot"; then why=edited
+      elif ! out="$(script_val "$f" OUT)" || ! keep="$(script_val "$f" KEEP)" || ! mf="$(script_val "$f" MINFREE)" \
+        || ! c="$(script_opt "$f" CONT)" || ! kt="$(script_opt "$f" KT)" \
+        || ! bin="$(script_opt "$f" MYBIN)" || ! def="$(script_opt "$f" MYDEF)"; then why=edited
+      else
+        [[ "$out" == /* && "$keep" =~ ^[0-9]+$ && "$mf" =~ ^[0-9]+$ ]] || why=edited
+        # what is dumped, and where to, must be what the slot is named after
+        target=""; case "$slot" in *@*) target="${slot#*@}" ;; esac
+        [ "$c$kt" = "$target" ] && [[ "$out" == */"$e${target:+/$target}" ]] || why=edited
+        # a pod in a slot made before pods had a way in
+        case "$c" in k8s.*.*.*) kt="$c"; c="" ;; esac
+      fi
+      # a Grafana dump without a target took the first database it found; with several of them
+      # nobody knows which one is meant
+      if [ -z "$why" ] && [ "$slot" = grafana ] && ! grep -q '^grafana_db_path ()' "$f" \
+         && grafana_db_path "" 2>&1 >/dev/null | grep '^several ' >/dev/null; then why=target; fi
+      if [ -z "$why" ]; then
+        [ -n "$bin" ] || bin="$(sed -n 's/^else MYBIN=\([A-Za-z0-9._/-]*\); MYDEF=.*$/\1/p' "$f" | head -n 1)"
+        [ -n "$def" ] || def="$(sed -n "s/^else MYBIN=[^;]*; MYDEF='\{0,1\}\([A-Za-z0-9._/-]*\)'\{0,1\}\$/\1/p" "$f" | head -n 1)"
+        cp -p "$f" "$f.kervax-prev" && dump_script_write "$f" "$e" "$slot" "$out" "$keep" "$c" "$kt" "$mf" "$bin" "$def" || why=failed
+      fi
+      if [ -z "$why" ]; then
+        # a paused slot stays paused, "enabled since" stays as it was
+        chmod --reference="$f.kervax-prev" "$f"; touch -r "$f.kervax-prev" "$f"; chmod 0600 "$f.kervax-prev"
+        [ -f "$DUMPS_D/$slot.meta" ] || { printf 'dir=%s\nkeep=%s\nminfree=%s\n' "$out" "$keep" "$mf" > "$DUMPS_D/$slot.meta"; chmod 0644 "$DUMPS_D/$slot.meta"; }
+        logger -t kervax-backup "the dump script of $slot was rebuilt by the updated helper" 2>/dev/null || true
+      fi
+    fi
+    if [ -z "$why" ]; then rm -f "${DUMPS_D:?}/${slot:?}.legacy"
+    elif [ "$(cat "$DUMPS_D/$slot.legacy" 2>/dev/null)" != "$why"$'\n'"$key" ]; then printf '%s\n%s\n' "$why" "$key" > "$DUMPS_D/$slot.legacy"; fi
+  done
+  return 0
+}
+# the slots an update could not bring up to date: "<slot> <why>", for the installer and the playbook
+cmd_dump_legacy() {
+  local m
+  for m in "$DUMPS_D"/*.legacy; do
+    [ -f "$m" ] && [ -e "${m%.legacy}.sh" ] && printf '%s %s\n' "$(basename "$m" .legacy)" "$(head -n 1 "$m")"
+  done
+  return 0
 }
 
 cmd_dump_setup() {
@@ -1968,8 +2662,12 @@ cmd_dump_setup() {
   # defaults apply). They are validated HERE rather than trusted from the panel: dir ends up in
   # rm/mkdir as root, and keep drives the rotation.
   local dir_base="${KV_DUMP_DIR:-$DUMP_DIR_BASE}"
-  local keep="${KV_DUMP_KEEP:-$DUMP_KEEP}"
-  local minfree="${KV_DUMP_MINFREE:-10}"
+  # enabled again without them, a dump keeps the settings it has
+  local keep="${KV_DUMP_KEEP:-}" minfree="${KV_DUMP_MINFREE:-}" was="" slot="$engine${container:+@$container}"
+  [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(slot_val "$slot" keep)"
+  keep="${keep:-${was:-$DUMP_KEEP}}"
+  [ -n "$minfree" ] || [ ! -f "$DUMPS_D/$slot.sh" ] || minfree="$(slot_val "$slot" minfree)"
+  minfree="${minfree:-10}"
   case "$dir_base" in
     /*) : ;; *) echo "the dump directory must be an absolute path: $dir_base" >&2; return 2 ;;
   esac
@@ -2000,11 +2698,7 @@ cmd_dump_setup() {
   # gets ITS OWN script and ITS OWN directory: otherwise the second would overwrite the first,
   # and a "keep the last N" cleanup would delete someone else's dumps. Without a container (a
   # native installation) it works as before.
-  local slot="$engine" out="$dir_base/$engine"
-  if [ -n "$container" ]; then
-    slot="$engine@$container"
-    out="$dir_base/$engine/$container"
-  fi
+  local out="$dir_base/$engine${container:+/$container}"
   local out_real; out_real="$(realpath -m -- "$out")" || return 2
   if dump_sys_dir "$out_real"; then
     echo "$out is a system directory - dumps go to /backup or to a directory of their own (/data/dumps, /mnt/backup)" >&2; return 2
@@ -2012,7 +2706,6 @@ cmd_dump_setup() {
   if ! dump_path_safe "$out"; then
     echo "$out cannot hold dumps: a part of the path belongs to another user or others may write to it, and root would follow whatever they put there" >&2; return 2
   fi
-  local skipf="$DUMPS_D/$slot.skip"   # marker: "the last run was skipped for lack of space"
   # A FAST availability probe instead of a full trial dump (see dump_probe). It catches silent
   # failures (role, password, access) in seconds without pulling data. The full dump runs on the
   # backup schedule. This used to run the whole dump: minutes on a large database, the panel
@@ -2036,201 +2729,15 @@ cmd_dump_setup() {
   install -d -m 0700 "$dir_base" "$dir_base/$engine" "$out"
   write_run_dumps
   local f="$DUMPS_D/$slot.sh"
-  {
-    printf '#!/usr/bin/env bash\n# generated by kervax - dump of %s before the file backup\nset -uo pipefail\n' "$engine"
-    dump_gz_header
-    printf 'OUT=%q\nKEEP=%s\nCONT=%q\nKT=%q\nMINFREE=%s\nSKIPF=%q\n' "$out" "$keep" "$dcont" "$kt" "$minfree" "$skipf"
-    if [[ "$engine" = mongo || "$engine" = qdrant ]]; then
-      printf 'ERRF=%q\n' "$DUMPS_D/$slot.error"
-      # One temporary directory per slot: serialize manual/timer/file-backup starts.
-      printf '%s\n' 'umask 077' 'exec 9>"${ERRF%.error}.lock"' 'flock 9 || exit 1'
-      cat <<'DUMP_ERROR_TRAP'
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then date +%s > "$ERRF"; fi' EXIT
-DUMP_ERROR_TRAP
-    fi
-    dump_path_guard
-    case "$DUMP_MEM_ENGINES" in *" $engine "*) [ -z "$dcont" ] || dump_mem_guard "$slot" ;; esac
-    printf 'TS=$(date +%%Y%%m%%d-%%H%%M%%S)\n'
-    printf 'FINAL="$OUT"\nMULTI=""\n'
-    # OVERFLOW PROTECTION: the dump does not start if less than MINFREE% would be left on the
-    # filesystem afterwards. The size of the upcoming dump is estimated from the last successful
-    # one times 1.2 (for growth). The first dump (no estimate yet) is allowed - filling the disk
-    # to zero is prevented by the atomic write into .partial (it fails with "No space" and the
-    # fragment is removed). On a skip we write the SKIPF marker and exit 0: this is a DELIBERATE
-    # skip, not a failure (otherwise run-dumps would treat it as an error).
-    printf 'if [ "$MINFREE" -gt 0 ]; then\n'
-    printf '  read -r AVAIL TOTAL <<<"$(df -kP "$FINAL" | awk %s)"\n' "'NR==2{print \$4, \$2}'"
-    printf '  LAST=$(ls -1t "$FINAL"/* 2>/dev/null | head -1)\n'
-    printf '  EST=0; [ -n "$LAST" ] && EST=$(du -sk "$LAST" 2>/dev/null | cut -f1)\n'
-    printf '  NEED=$(( EST * 12 / 10 )); MIN=$(( TOTAL * MINFREE / 100 ))\n'
-    printf '  if [ "$TOTAL" -gt 0 ] && [ $(( AVAIL - NEED )) -lt "$MIN" ]; then\n'
-    printf '    printf %s "$(date +%%s)" "$(( AVAIL * 100 / TOTAL ))" "$(( NEED / 1024 ))" > "$SKIPF"\n' "'%s|%s|%s\\n'"
-    printf '    echo "kervax-dump: %s SKIPPED - free space on the filesystem is $(( AVAIL*100/TOTAL ))%%, threshold ${MINFREE}%% (needs about $(( NEED/1024 )) MB)" >&2\n' "$slot"
-    printf '    exit 0\n  fi\nfi\n'
-    printf 'rm -f "$SKIPF"\n'   # there was enough space - clear the previous skip marker
-    # a pod is found anew on every run (its name changes with every restart and rollout)
-    # (Grafana in a pod is read from its volume on this node, Qdrant goes through its API)
-    if [ -n "$kt" ] && [ "$engine" != qdrant ] && [ "$engine" != grafana ]; then
-      declare -f kube_ctl kube_pod kube_container kube_enter KEX
-      printf 'kube_enter "$KT" %q || { echo "kervax-dump: %s - the pod was not found" >&2; exit 1; }\n' "$engine" "$slot"
-    fi
-    # ATOMICITY: we write into a temporary subdirectory and move the finished result. A dump
-    # interrupted halfway (a reboot, an OOM kill, a killed session) would otherwise leave a
-    # truncated .gz next to the real ones - the panel would count it as a dump file and restic
-    # would carry a corrupt archive into the backup. Verified in practice: an interrupted
-    # pg_dumpall does not pass `gzip -t`.
-    printf 'OUT="$OUT/.partial"\nrm -rf "$OUT"; mkdir -p "$OUT"\n'
-    case "$engine" in
-      pg)
-           # EACH database into its own file (pg_dump), plus globals.sql.gz with roles and
-           # grants (pg_dumpall --globals-only) - a per-database pg_dump does NOT include them,
-           # and without them a restore onto a clean server would give tables with no users and
-           # no GRANTs. A run goes into a timestamped subdirectory ($OUT/<TS>) and rotation is
-           # per run (MULTI=1). The role is read from the container's POSTGRES_USER (see v7);
-           # -u postgres, or the default user where that does not exist (bitnami).
-           # In a pod the role and the password come from the environment of the database container
-           # itself (POSTGRES_USER/POSTGRES_PASSWORD), expanded inside it.
-           dumps_pg_body ;;
-      mysql) printf 'F="$OUT/mysqldump-all-$TS.sql.gz"\n'
-           # --single-transaction: a snapshot without locking the tables (InnoDB).
-           # The root password is expanded INSIDE the container (sh -c) rather than passed in
-           # the docker exec arguments - otherwise it would show up in ps on the host. MYSQL_PWD
-           # rather than -p: a password in argv is visible even inside the container.
-           # mariadb:11 no longer ships the mysqldump symlink - mariadb-dump first.
-           # The user and the password (or its *_FILE) as the image sets them (MY_PW_SH).
-           my_sh="'$(my_dump_sh '--single-transaction --quick')'"
-           printf 'if [ -n "$KT" ]; then KEX sh -c %s | $GZ > "$F"\n' "$my_sh"
-           printf 'elif [ -n "$CONT" ]; then docker exec "$CONT" sh -c %s | $GZ > "$F"\n' "$my_sh"
-           # on the host: the client and the options file the probe got in with (my_host_probe)
-           printf 'else MYBIN=%q; MYDEF=%q\n' "${MY_BIN:-mysqldump}" "$MY_DEF"
-           printf '%s\n' '  "$MYBIN" ${MYDEF:+"--defaults-file=$MYDEF"} --all-databases --single-transaction --quick | $GZ > "$F"; fi' ;;
-      mongo)
-           declare -f mongo_run
-           printf 'MMODE="$(mongo_run probe "$CONT")" || { rm -rf "$OUT"; exit 1; }\n'
-           printf 'F="$OUT/mongodump-$MMODE-$TS.archive.gz"\n'
-           printf 'mongo_run dump "$CONT" "$MMODE" > "$F"\n' ;;
-      redis) printf 'F="$OUT/redis-$TS.rdb"\n'
-           # --rdb performs a full sync into a file (streaming to stdout is not supported
-           # everywhere); from a container it is read back with cat inside it, never docker cp:
-           # that copies a symlink the container put there, and gzip -f of root follows it (0.57)
-           # in a pod: kubectl cp needs tar in the image, so the file is read back with cat. It is
-           # written into the first writable data directory - the root filesystem of a pod is
-           # often read-only.
-           printf 'if [ -n "$KT" ]; then KEX sh -c %s > "$F"\n' \
-                  "'p=\"\${REDISCLI_AUTH:-\${REDIS_PASSWORD:-}}\"; [ -n \"\$p\" ] && export REDISCLI_AUTH=\"\$p\"; for d in /data /bitnami/redis/data /var/lib/redis /tmp; do if [ -d \"\$d\" ] && [ -w \"\$d\" ]; then f=\"\$d/.kervax-dump.rdb\"; redis-cli --rdb \"\$f\" >/dev/null 2>&1 && cat \"\$f\"; rc=\$?; rm -f \"\$f\"; exit \$rc; fi; done; exit 1'"
-           printf 'elif [ -n "$CONT" ]; then docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && %s\n' "$DUMP_CP_REDIS_NEW"
-           printf 'else redis-cli --rdb "$F" >/dev/null 2>&1; fi\n'
-           # gzip only after a dump command that succeeded: rc below is that of this line (0.58)
-           printf 'rc=$?; [ $rc = 0 ] && [ -s "$F" ] && $GZF "$F" 2>/dev/null && F="$F.gz"\n' ;;
-      rabbitmq) printf 'F="$OUT/rabbitmq-defs-$TS.json"\n'
-           # export_definitions covers users, vhosts, queues and policies (MESSAGES are not included)
-           # in a pod straight to stdout ("-"): its root filesystem is often read-only (erofs on /tmp);
-           # from a container read back with cat inside it, not docker cp (see redis)
-           printf 'if [ -n "$KT" ]; then KEX rabbitmqctl -q export_definitions - > "$F" 2>/dev/null\n'
-           printf 'elif [ -n "$CONT" ]; then docker exec "$CONT" rabbitmqctl export_definitions /tmp/kervax.json >/dev/null 2>&1 && %s\n' "$DUMP_CP_RABBIT_NEW"
-           printf 'else rabbitmqctl export_definitions "$F" >/dev/null 2>&1; fi\n'
-           printf 'rc=$?; [ $rc = 0 ] && [ -s "$F" ] && $GZF "$F" 2>/dev/null && F="$F.gz"\n' ;;
-      k8s) printf 'F="$OUT/cluster-$TS"\n'
-           # A cluster backup TOGETHER with etcd, using the distribution's own command, on the
-           # controller as root. No kubectl exec: k0s and k3s can do this themselves.
-           printf 'if command -v k0s >/dev/null 2>&1; then mkdir -p "$F" && k0s backup --save-path "$F" >/dev/null 2>&1\n'
-           printf 'elif command -v k3s >/dev/null 2>&1; then mkdir -p "$F" && k3s etcd-snapshot save --dir "$F" >/dev/null 2>&1\n'
-           printf 'else echo "no k0s/k3s found - an etcd snapshot has to be taken with etcdctl manually" >&2; exit 1; fi\n'
-           printf 'tar -cf - -C "$(dirname "$F")" "$(basename "$F")" 2>/dev/null | $GZ > "$F.tar.gz" && rm -rf "$F"; F="$F.tar.gz"\n' ;;
-      grafana) printf 'F="$OUT/grafana-$TS.db"\n'
-           # the standard ONLINE SQLite backup (.backup / Connection.backup): the snapshot is
-           # taken under the engine's own lock, so Grafana does not have to be stopped. A plain
-           # cp will not do - a live database is being written and the file may come out torn.
-           # The database of THIS target, found anew on every run (a pod's volume can move to a
-           # new PV). Not found - no dump: the run fails with the reason in the journal and
-           # "<ts>\tnodb" in <slot>.error for the panel, never a copy of a database left behind.
-           # The path is the resolved one (grafana_db_ok), the source opened read-only.
-           declare -f grafana_db_ok grafana_db_in grafana_image_ok kube_node_is_me grafana_kube_dirs \
-             grafana_csi_dir grafana_db_path kube_target_ok kube_ctl
-           printf 'GRAFANA_HOST_DBS=(%s)\n' "$(printf '%q ' "${GRAFANA_HOST_DBS[@]}")"
-           printf 'GRAFANA_ROOTS=(%s)\n' "$(printf '%q ' "${GRAFANA_ROOTS[@]}")"
-           printf 'GERR=%q\n' "$DUMPS_D/$slot.error"
-           printf 'if ! DB="$(grafana_db_path %q)"; then\n' "${kt:-$dcont}"
-           printf '%s\n' '  printf "%s\tnodb\n" "$(date +%s)" > "$GERR"' \
-             "  echo \"kervax-dump: $slot NOT taken - the Grafana database of this target was not found\" >&2" \
-             '  rm -rf "$OUT"; exit 1' 'fi' \
-             'case "$(cut -f2 "$GERR" 2>/dev/null)" in nodb) rm -f "$GERR" ;; esac'
-           printf 'if sqlite3 -readonly :memory: %s >/dev/null 2>&1; then sqlite3 -readonly "$DB" ".backup $F" >/dev/null 2>&1\n' "'select 1;'"
-           printf 'else python3 -c %s "$DB" "$F" >/dev/null 2>&1; fi\n' "'$GRAFANA_PY_BACKUP'"
-           printf '$GZF "$F" 2>/dev/null; F="$F.gz"\n' ;;
-      qdrant) printf 'F="$OUT/qdrant-$TS.snapshot.gz"\n'
-              declare -f qdrant_run kube_target_ok kube_ctl
-              printf 'qdrant_run dump "${KT:-$CONT}" "$F" "$MINFREE"\n' ;;
-      neo4j) printf 'F="$OUT/neo4j-$TS.tar.gz"\n'
-           # Neo4j Community cannot do an online dump: neo4j-admin refuses to work on a live
-           # database ("The database is in use"), and a hot backup exists only in Enterprise. So
-           # the database is stopped for the duration of the dump and ALWAYS brought back up -
-           # even if the dump failed (otherwise a single failure would leave the service down
-           # until morning).
-           #
-           # The dump is taken by a THROWAWAY container from the same image with
-           # --volumes-from: the container itself is stopped at that moment while its data stays
-           # reachable through its volumes. --entrypoint neo4j-admin is mandatory: the image's
-           # normal entrypoint drops privileges to the neo4j user, which then cannot write into
-           # our directory (verified: AccessDeniedException on /kvdump).
-           #
-           # ALL databases are taken ("*"): users and roles live in system, and without it a
-           # restore yields data with no access rights.
-           printf 'if [ -n "$CONT" ]; then\n'
-           printf '  IMG=$(docker inspect -f "{{.Config.Image}}" "$CONT" 2>/dev/null)\n'
-           printf '  WASUP=$(docker inspect -f "{{.State.Running}}" "$CONT" 2>/dev/null)\n'
-           printf '  [ "$WASUP" = "true" ] && docker stop "$CONT" >/dev/null 2>&1\n'
-           printf '  docker run --rm --user root --entrypoint neo4j-admin --volumes-from "$CONT" \\\n'
-           printf '    -v "$OUT":/kvdump "$IMG" database dump "*" --to-path=/kvdump >/dev/null 2>&1\n'
-           printf '  rc2=$?\n'
-           printf '  [ "$WASUP" = "true" ] && docker start "$CONT" >/dev/null 2>&1\n'
-           printf 'else\n'
-           printf '  WASUP=$(systemctl is-active neo4j 2>/dev/null)\n'
-           printf '  [ "$WASUP" = "active" ] && systemctl stop neo4j >/dev/null 2>&1\n'
-           printf '  neo4j-admin database dump "*" --to-path="$OUT" >/dev/null 2>&1; rc2=$?\n'
-           printf '  [ "$WASUP" = "active" ] && systemctl start neo4j >/dev/null 2>&1\n'
-           printf 'fi\n'
-           # each database produces its own .dump - the run is packed into a single archive
-           printf 'if [ "$rc2" = "0" ] && ls "$OUT"/*.dump >/dev/null 2>&1; then\n'
-           printf '  tar -cf - -C "$OUT" $(cd "$OUT" && ls *.dump) 2>/dev/null | $GZ > "$F" && rm -f "$OUT"/*.dump\n'
-           # else false: rc below is read from $?, and without an explicit failure a broken
-           # dump would look successful - the if branch would simply not run and return 0
-           printf 'else false; fi\n' ;;
-      ch)  printf 'F="$OUT/clickhouse-$TS.sql.gz"\n'
-           # the schema, read from the server's metadata files: no login and no password (see
-           # ch_schema). The data is not dumped.
-           declare -f ch_schema
-           printf 'if [ -n "$KT" ]; then ch_schema KEX\nelif [ -n "$CONT" ]; then ch_schema docker exec "$CONT"\nelse ch_schema\nfi | $GZ > "$F"\n' ;;
-    esac
-    printf 'rc=$?\n'
-    # Two finishing modes. MULTI (pg): a run is the subdirectory $FINAL/<TS> holding a set of
-    # files - each is checked with gzip -t, the finished subdirectory is published as is (it was
-    # written straight into $FINAL/$TS, not into .partial) and rotation happens per RUN.
-    # Single-file engines behave as before: one $F, an atomic move out of .partial, rotation by
-    # file.
-    fin_multi='if [ -n "$MULTI" ]; then
-  if [ -z "$(ls -A "$RUN" 2>/dev/null)" ]; then rm -rf "$OUT" "$RUN"; echo "pg dump: no file was produced" >&2; exit 1; fi
-  for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || { rm -rf "$RUN"; echo "pg dump is corrupt: $(basename "$gz")" >&2; exit 1; }; done
-  chmod 0700 "$RUN"; chmod 0600 "$RUN"/*.gz; rm -rf "$OUT"
-  mv -f "$RUN" "$FINAL/$TS"   # the run is published in a single move
-  ls -1dt "$FINAL"/*/ 2>/dev/null | tail -n +$((KEEP+1)) | xargs -r rm -rf
-  echo "kervax-dump: pg -> $FINAL/$TS ($(ls -1 "$FINAL/$TS"/*.gz 2>/dev/null | wc -l) files)"
-  exit 0
-fi
-'
-    printf '%s' "$fin_multi"
-    printf 'if [ $rc -ne 0 ] || [ ! -s "$F" ]; then rm -rf "$OUT"; echo "%s dump failed (rc=$rc)" >&2; exit 1; fi\n' "$engine"
-    # gzip -t catches exactly a truncation: the file is there and not empty but cannot be decompressed
-    printf 'case "$F" in *.gz) gzip -t "$F" 2>/dev/null || { rm -rf "$OUT"; echo "%s dump is corrupt (write interrupted)" >&2; exit 1; } ;; esac\n' "$engine"
-    printf 'chmod 0600 "$F" || { rm -rf "$OUT"; echo "dump permissions failed" >&2; exit 1; }\n'
-    # publication: the finished file is moved in one go and the temporary directory is removed
-    printf 'mv -f "$F" "$FINAL/" || { rm -rf "$OUT"; echo "dump publication failed" >&2; exit 1; }; F="$FINAL/$(basename "$F")"; rm -rf "$OUT"; OUT="$FINAL"\n'
-    [[ "$engine" != mongo && "$engine" != qdrant ]] || printf 'rm -f "$ERRF"\n'
-    # rotation: only the last KEEP are kept, otherwise the history eats the local disk
-    printf 'ls -1t "$OUT"/*.gz 2>/dev/null | tail -n +$((KEEP+1)) | xargs -r rm -f\n'
-    printf 'echo "kervax-dump: %s → $F"\n' "$engine"
-  } > "$f"
-  chmod 0700 "$f"; chown root:root "$f"
+  local note=""
+  if [ -f "$f" ] && ! dump_script_intact "$f"; then
+    cp -p "$f" "$f.kervax-prev" && chmod 0600 "$f.kervax-prev" || return 2
+    dump_script_known "$f" "$slot" || note=" WARNING: the script of this dump had been changed by hand, it is kept as $f.kervax-prev"
+  fi
+  [ -z "$was" ] || [ "$was" -le "$keep" ] || note="$note WARNING: it kept $was dumps, now it is $keep - the next run removes the older ones"
+  dump_script_write "$f" "$engine" "$slot" "$out" "$keep" "$dcont" "$kt" "$minfree" "${MY_BIN:-}" "${MY_DEF:-}" \
+    || { echo "the dump script of $slot could not be written to $DUMPS_D" >&2; return 2; }
+  rm -f "${DUMPS_D:?}/${slot:?}.legacy"
   # slot metadata: get-config reads it from here rather than parsing the generated script.
   # dir is configurable, so it can no longer be derived from a fixed DUMP_DIR_BASE.
   printf 'dir=%s\nkeep=%s\nminfree=%s\n' "$out" "$keep" "$minfree" > "$DUMPS_D/$slot.meta"
@@ -2248,9 +2755,8 @@ fi
   fi
   if [ -n "$script" ]; then
     local cur_mode inc
-    cur_mode="$(sed -n 's/^INCLUDE_MODE="\(.*\)".*/\1/p' "$script" | head -1)"
-    if [ "$cur_mode" = include ]; then
-      inc="$(sed -n 's/^INCLUDES_STR="\(.*\)"$/\1/p' "$script" | head -1)"
+    cur_mode="$(runner_val "$script" INCLUDE_MODE)" || cur_mode=""
+    if [ "$cur_mode" = include ] && inc="$(runner_val "$script" INCLUDES_STR)"; then
       # line format: "/etc" "/var/www". The value is built in a SEPARATE variable and only
       # then handed to sed - otherwise the quote escaping inside the sed command itself drifts
       # and the runner receives a path like \"/backup\" (verified: restic then looks for a
@@ -2262,6 +2768,9 @@ fi
         sed -i "s|^INCLUDES_STR=\".*\"|INCLUDES_STR=\"$esc\"|" "$script"
         added=" ($dir_base was added to the backup list)"
       fi
+    elif [ "$cur_mode" != exclude ] && grep -q INCLUDE_MODE "$script"; then
+      # a list read as empty would be replaced with the dump directory alone
+      added=" WARNING: the backup list in $script was changed by hand and is not touched - make sure $dir_base is on it, or the dumps will not reach the backup"
     else
       # exclude mode: make sure the dump directory is not thrown out by an exclusion
       local exc; exc="$(sed -n 's/^EXCLUDES_STR="\(.*\)"$/\1/p' "$script" | head -1)"
@@ -2275,12 +2784,13 @@ fi
   # every backup" would be a lie, since its own timer runs there
   local when="before every backup"
   systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 || when="daily, on its own timer (this node has no file backup - the copy is local only)"
-  echo "OK $engine dumps enabled -> $out ($when, keeping $keep, space threshold ${minfree}%)$added$trial_note"
+  echo "OK $engine dumps enabled -> $out ($when, keeping $keep, space threshold ${minfree}%)$added$note$trial_note"
 }
 
 # Disable the dump of ONE engine. Both the script and the accumulated files are removed:
-# otherwise restic would keep carrying the same stale dump into the backup forever. No history
-# is lost - previous dumps already sit in restic snapshots on the backup server.
+# otherwise restic would keep carrying the same stale dump into the backup forever. Dumps that
+# reached the backup server stay there until its retention removes them; on a node without a file
+# backup these files are the only copy.
 # The ExecStartPre drop-in is left alone: run-dumps.sh on an empty directory simply exits 0, and
 # re-enabling needs no extra work.
 cmd_dump_remove() {
@@ -2294,19 +2804,17 @@ cmd_dump_remove() {
   [ -n "$container" ] && slot="$engine@$container"
   local f="$DUMPS_D/$slot.sh"
   [ -f "$f" ] || { echo "$slot dumps were not enabled anyway" >&2; return 2; }
-  # the dump directory comes from .meta: it may have been configured non-standard. With no meta
-  # (an older slot) the old DUMP_DIR_BASE scheme applies.
-  local out="$DUMP_DIR_BASE/$engine"; [ -n "$container" ] && out="$DUMP_DIR_BASE/$engine/$container"
-  local base="$DUMP_DIR_BASE"
-  if [ -f "$DUMPS_D/$slot.meta" ]; then
-    out="$(sed -n 's/^dir=//p' "$DUMPS_D/$slot.meta" | head -1)"
-    base="$(dirname "$(dirname "$out")")"; [ -z "$container" ] && base="$(dirname "$out")"
-  fi
+  # the dump directory may have been configured non-standard
+  local out base
+  out="$(slot_val "$slot" dir)"
+  base="$(dirname "$(dirname "$out")")"; [ -z "$container" ] && base="$(dirname "$out")"
   # Only a directory the helper itself lays out is removed: <base>/<engine>[/<container>] with
   # a base that is not a system directory. 0.42 and older trusted dir= from .meta, and a dump
   # set up on /var/lib turned dump-remove into rm -rf /var/lib/mysql.
   local want="$base/$engine"; [ -n "$container" ] && want="$base/$engine/$container"
   local keepfiles=""
+  # no .meta and a directory the script does not say plainly: the default one may be another slot's
+  grep -qs '^dir=/' "$DUMPS_D/$slot.meta" || script_val "$f" OUT >/dev/null || keepfiles=1
   case "$out" in /*) ;; *) keepfiles=1 ;; esac
   case "$out" in *..*|*[!A-Za-z0-9._/-]*) keepfiles=1 ;; esac
   [ "$out" = "$want" ] || keepfiles=1
@@ -2316,30 +2824,50 @@ cmd_dump_remove() {
   # Old slots may predate the setup checks. No recursive removal through untrusted symlinks,
   # foreign-owned or writable intermediate directories, even under the default /backup.
   [ -z "$keepfiles" ] && ! dump_path_safe "$out" && keepfiles=1
-  rm -f "$f" "$DUMPS_D/$slot.meta" "$DUMPS_D/$slot.skip" "$DUMPS_D/$slot.error"
+  local x stem="${DUMPS_D:?}/${slot:?}"
   if [ -n "$keepfiles" ]; then
+    rm -f "$stem.sh" "$stem.sh.kervax-prev" "$stem.meta" "$stem.skip" "$stem.error" "$stem.warn" "$stem.legacy"
     refresh_config
     echo "OK $slot dumps disabled; the files in $out were left in place: it is not a dump directory this helper lays out"
     return 0
   fi
-  rm -rf --one-file-system "${out:?}"
+  # only the dumps of this slot, by name: the directory of a dump on the host also holds the
+  # directories of the container slots, and those have dumps of their own
+  while IFS= read -r x; do rm -rf --one-file-system -- "${out:?}/${x:?}"; done < <(kv_list "$out" "$engine")
+  rm -rf --one-file-system "${out:?}"/.partial*
+  rm -f "$stem.sh" "$stem.sh.kervax-prev" "$stem.meta" "$stem.skip" "$stem.error" "$stem.warn" "$stem.legacy"
+  rmdir "$out" 2>/dev/null || true
   # the engine directory is removed only if no dumps of another container remain in it
   rmdir "$(dirname "$out")" 2>/dev/null || true
   refresh_config
-  echo "OK $slot dumps disabled, local files removed (the history stays in restic)"
+  local note="copies that reached the backup server stay there"
+  systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 || note="this node has no file backup, so there is no other copy of them"
+  echo "OK $slot dumps disabled, local files removed ($note)"
 }
 
 # which dumps are enabled - the panel shows this under Coverage
 cmd_dump_status() {
-  local j="" e f n sz
+  local j="" f e
   for f in "$DUMPS_D"/*.sh; do
     [ -f "$f" ] || continue
     e="$(basename "$f" .sh)"
-    n=$(find "$DUMP_DIR_BASE/$e" -maxdepth 1 -type f -name '*.gz' 2>/dev/null | wc -l)
-    sz=$(du -sb "$DUMP_DIR_BASE/$e" 2>/dev/null | cut -f1); [ -z "$sz" ] && sz=0
-    j="${j:+$j,}{\"engine\":\"$(json_escape "$e")\",\"files\":$n,\"size_bytes\":$sz}"
+    slot_files "$e"
+    j="${j:+$j,}{\"engine\":\"$(json_escape "$e")\",\"files\":$SF_N,\"size_bytes\":$SF_SIZE}"
   done
   printf '[%s]\n' "$j"
+}
+# the finished dumps of a slot: SF_N files, SF_SIZE bytes, SF_TS of the newest. An empty archive an
+# older script left counts for nothing: it must not look like a fresh dump
+slot_files() {  # $1 slot
+  local dir b sz ts
+  SF_N=0; SF_SIZE=0; SF_TS=0
+  dir="$(slot_val "$1" dir)"
+  while IFS= read -r b; do
+    ! kv_hollow "$dir/$b" || continue
+    while read -r sz ts; do
+      ts="${ts%%.*}"; SF_N=$((SF_N + 1)); SF_SIZE=$((SF_SIZE + sz)); [ "$ts" -le "$SF_TS" ] || SF_TS="$ts"
+    done < <(find "$dir/$b" -type f -name '*.gz' -printf '%s %T@\n' 2>/dev/null)
+  done < <(kv_list "$dir" "${1%%@*}")
 }
 
 cmd_get_config() {
@@ -2361,6 +2889,15 @@ cmd_get_config() {
     ex_json="${ex_json:+$ex_json,}\"$(json_escape "$p")\""; done
   for p in $(printf '%s\n' "$inc" | grep -oE '"[^"]+"' | tr -d '"'); do
     in_json="${in_json:+$in_json,}\"$(json_escape "$p")\""; done
+  # paths of the list the last run did not find (the runner's file belongs to the backup user: it is
+  # only asked about the paths of the list, nothing of it goes further)
+  local miss="" lockf missf
+  lockf="$( [ -z "$script" ] || sed -n 's/^LOCKFILE="\{0,1\}\([A-Za-z0-9._/-]*\)"\{0,1\}$/\1/p' "$script" | head -1)"
+  missf="$(dirname "${lockf:-/}")/kervax-paths.missing"
+  if [ "$mode" = include ] && [ -f "$missf" ] && [ ! -L "$missf" ]; then
+    for p in $(printf '%s\n' "$inc" | grep -oE '"[^"]+"' | tr -d '"'); do
+      ! grep -qxF -- "$p" "$missf" || miss="${miss:+$miss,}\"$(json_escape "$p")\""; done
+  fi
   # the backup destination comes from the env, WITHOUT the password or htpasswd (the config file is world-readable!)
   local repo_masked=""
   if [ -f "$PROV_ENV" ]; then
@@ -2372,27 +2909,15 @@ cmd_get_config() {
   # looks exactly the same after enabling as before it.
   # A slot is either "engine" or "engine@container": the panel shows the state of EACH database
   # separately, otherwise a second postgres would look covered by the first one's dump
-  local dumps_json="" slot de dcont ddir dn dsz dts dkeep dminfree skipped skip_ts skip_free enabled_ts error_ts error_why
+  local dumps_json="" slot de dcont dkeep dminfree skipped skip_ts skip_free enabled_ts error_ts error_why warn legacy
   for slot in "$DUMPS_D"/*.sh; do
     [ -f "$slot" ] || continue
     slot="$(basename "$slot" .sh)"
     de="${slot%%@*}"; dcont=""
     case "$slot" in *@*) dcont="${slot#*@}" ;; esac
     enabled_ts=$(stat -c %Y "$DUMPS_D/$slot.sh" 2>/dev/null || echo 0)  # when the dump was enabled
-    # dir/keep/minfree come from .meta (dir is configurable and cannot be derived from
-    # DUMP_DIR_BASE). Older slots without .meta (before this version) fall back to the defaults
-    # and the old path scheme.
-    ddir="$DUMP_DIR_BASE/$de"; [ -n "$dcont" ] && ddir="$DUMP_DIR_BASE/$de/$dcont"
-    dkeep="$DUMP_KEEP"; dminfree=10
-    if [ -f "$DUMPS_D/$slot.meta" ]; then
-      ddir="$(sed -n 's/^dir=//p' "$DUMPS_D/$slot.meta" | head -1)"
-      dkeep="$(sed -n 's/^keep=//p' "$DUMPS_D/$slot.meta" | head -1)"
-      dminfree="$(sed -n 's/^minfree=//p' "$DUMPS_D/$slot.meta" | head -1)"
-    fi
-    dn=$(find "$ddir" -type f -name "*.gz" ! -path "*/.partial-*" ! -path "*/.partial/*" 2>/dev/null | wc -l)
-    dsz=$(du -sb "$ddir" 2>/dev/null | cut -f1); [ -z "$dsz" ] && dsz=0
-    dts=$(find "$ddir" -type f -name "*.gz" ! -path "*/.partial-*" ! -path "*/.partial/*" -printf '%T@\n' 2>/dev/null | sort -rn | head -1 | cut -d. -f1)
-    [ -z "$dts" ] && dts=0
+    dkeep="$(slot_val "$slot" keep)"; dminfree="$(slot_val "$slot" minfree)"
+    slot_files "$slot"
     # the out-of-space skip marker (written by the dump script itself): "ts|free_pct|need_mb"
     skipped=false; skip_ts=0; skip_free=0
     if [ -f "$DUMPS_D/$slot.skip" ]; then
@@ -2400,17 +2925,21 @@ cmd_get_config() {
       skip_ts="$(cut -d'|' -f1 "$DUMPS_D/$slot.skip")"; [ -z "$skip_ts" ] && skip_ts=0
       skip_free="$(cut -d'|' -f2 "$DUMPS_D/$slot.skip")"; [ -z "$skip_free" ] && skip_free=0
     fi
-    # "<ts>", or "<ts>\t<why>" from the memory guard of the dump script (memory, frozen) or from a
-    # Grafana dump that did not find the database of its target (nodb, 0.61)
+    # "<ts>", or "<ts>\t<why>": the memory guard of the dump script (memory, frozen), a Grafana dump
+    # that did not find the database of its target (nodb, 0.61), a container that is stopped or gone
     error_ts="$(head -c 64 "$DUMPS_D/$slot.error" 2>/dev/null | head -1 || true)"
     error_why="${error_ts#*$'\t'}"; error_ts="${error_ts%%$'\t'*}"
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
-    case "$error_why" in memory|frozen|nodb) ;; *) error_why="" ;; esac
-    dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$dn,\"size_bytes\":$dsz,\"last_ts\":$dts,\"keep\":${dkeep:-2},\"min_free_pct\":${dminfree:-10},\"dir\":\"$(json_escape "$ddir")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts,\"error_why\":\"$error_why\"}"
+    case "$error_why" in memory|frozen|nodb|stopped|gone|busy) ;; *) error_why="" ;; esac
+    # warn: what the last dump had to leave out (routines events dbprops), or space: it was taken with
+    # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed)
+    warn="$(head -c 64 "$DUMPS_D/$slot.warn" 2>/dev/null | head -n 1 | tr -cd 'a-z ' || true)"
+    legacy="$(head -c 32 "$DUMPS_D/$slot.legacy" 2>/dev/null | head -n 1 | tr -cd 'a-z' || true)"
+    dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$SF_N,\"size_bytes\":$SF_SIZE,\"last_ts\":$SF_TS,\"keep\":$dkeep,\"min_free_pct\":$dminfree,\"dir\":\"$(json_escape "$(slot_val "$slot" dir)")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts,\"error_why\":\"$error_why\",\"warn\":\"$warn\",\"legacy\":\"$legacy\"}"
   done
   # helper_version tells the panel that the helper on the node is outdated (it needs reinstalling)
-  printf '{"manageable":true,"helper_version":%s,"mode":"%s","schedule":"%s","includes":[%s],"excludes":[%s],"repo_dest":"%s","dumps":[%s]}\n' \
-    "$HELPER_VER" "${mode:-exclude}" "${sched:-}" "$in_json" "$ex_json" "$(json_escape "$repo_masked")" "$dumps_json"
+  printf '{"manageable":true,"helper_version":%s,"mode":"%s","schedule":"%s","includes":[%s],"missing":[%s],"excludes":[%s],"repo_dest":"%s","dumps":[%s]}\n' \
+    "$HELPER_VER" "${mode:-exclude}" "${sched:-}" "$in_json" "$miss" "$ex_json" "$(json_escape "$repo_masked")" "$dumps_json"
 }
 
 # get-creds returns the data needed for a restore (repo URL plus password). A secret: only on
@@ -2555,7 +3084,14 @@ cmd_get_creds() {
   # a single base64 line survives the spool (tr '\n'); the panel decodes it
   printf 'repo_url=%s\nrepopass=%s\ncacert_file=%s\n' "$url" "$pass" "$cacert" | base64 -w0
 }
-refresh_config() { cmd_get_config > "$CONF_JSON.tmp" 2>/dev/null && mv -f "$CONF_JSON.tmp" "$CONF_JSON" && chmod 0644 "$CONF_JSON"; }
+# A temporary file of its own: the refresh of cron and a command of the panel run at the same time, one
+# took the other's file away, and the command came back as failed though it was done
+refresh_config() {
+  local t; t="$(mktemp "$CONF_JSON.XXXXXX")" || return 1
+  find "${CONF_JSON%/*}" -maxdepth 1 -name "${CONF_JSON##*/}.*" -mmin +60 -delete 2>/dev/null || true
+  if cmd_get_config > "$t" 2>/dev/null && chmod 0644 "$t" && mv -f "$t" "$CONF_JSON"; then return 0; fi
+  rm -f "${t:?}"; return 1
+}
 
 # ---- the OLD runner: restic right in the ExecStart of the backup unit ----
 # Older layouts run restic from the unit itself (ExecStart=.../restic backup /etc /home
@@ -2811,6 +3347,23 @@ unit_covers() {  # $1 a directory
 
 UNIT_ADOPT_HINT="the backup unit runs restic itself (ExecStart), the panel's paths would not apply there - move it to the panel runner first: sudo /lib65/kervax/kervax-backup-helper adopt"
 
+# A setting of the runner: INCLUDE_MODE or one of the two lists. Fails unless there is exactly one line
+# of it and that line is as the helper writes it: read as empty, a list changed by hand would be
+# written over.
+runner_val() {  # $1 script, $2 name
+  local v re
+  case "$2" in
+    INCLUDE_MODE) re='^(include|exclude)$' ;;
+    INCLUDES_STR) re='^("[^"$`\\]*"( |$))*$' ;;
+    *) re='^(--exclude=[^ "$`\\]+( |$))*$' ;;
+  esac
+  v="$(grep -E "^[[:space:]]*(export[[:space:]]+)?$2\+?=" "$1")" || return 1
+  [ "$2" != INCLUDE_MODE ] || v="${v%%[[:space:]]*}"  # a comment after it is fine, get-config reads it too
+  [[ "$v" == "$2=\""*"\"" ]] || return 1
+  v="${v#*=\"}"; v="${v%\"}"
+  [[ "$v" =~ $re ]] || return 1
+  printf '%s' "$v"
+}
 cmd_set_paths() {
   local mode="$1"; shift
   [ "$mode" = include ] || [ "$mode" = exclude ] || { echo "bad mode" >&2; return 2; }
@@ -2818,6 +3371,9 @@ cmd_set_paths() {
   local script; script="$(find_script)" || { echo "script not found" >&2; return 2; }
   local paths=() p; for p in "$@"; do valid_path "$p" || { echo "bad path: $p" >&2; return 2; }; paths+=("$p"); done
   [ "${#paths[@]}" -gt 0 ] || { echo "no paths" >&2; return 2; }
+  local other=EXCLUDES_STR; [ "$mode" = exclude ] || other=INCLUDES_STR
+  runner_val "$script" INCLUDE_MODE >/dev/null && runner_val "$script" "$other" >/dev/null || {
+    echo "INCLUDE_MODE or $other in $script was changed by hand, the helper does not know what it would overwrite - nothing changed" >&2; return 2; }
   cp -a "$script" "$script.kervax.bak"
   if [ "$mode" = include ]; then
     local inc=""; for p in "${paths[@]}"; do inc="${inc:+$inc }\"$p\""; done
@@ -2935,7 +3491,9 @@ cmd_restic_update() {
     fi
   done
   rm -rf "$tmp"
-  echo "restic updated to $RESTIC_TARGET_VER (was ${cur:-?}):$out"
+  unit_home_maybe || true
+  local bare; bare="$(own_no_home || true)"
+  echo "restic updated to $RESTIC_TARGET_VER (was ${cur:-?}):$out${bare:+. WARNING: these services of the node run restic as root without HOME, and it does not start so any more - add Environment=HOME=/root to them:$bare}"
 }
 
 write_runner() {
@@ -2978,7 +3536,9 @@ if ! flock -n 9; then
     echo "restic_last_backup_skipped{host=\"${HOST}\"} 1"; echo "restic_last_backup_duration_seconds{host=\"${HOST}\"} ${pd}"; } > "$tmp"; mv -f "$tmp" "$METRICS_FILE"; exit 0
 fi
 source "$ENV_FILE"
-$RESTIC unlock >/dev/null 2>&1 || true
+RUNNER_BODY
+    unlock_block
+    cat <<'RUNNER_BODY'
 if [ "$INCLUDE_MODE" = include ]; then
   [ -n "$INCLUDES_STR" ] || { echo "include mode without paths" >&2; exit 2; }
   BACKUP_CMD="$RESTIC backup ${INCLUDES_STR}"
@@ -2999,6 +3559,7 @@ set -e; dur=$(( $(date +%s) - ts_start ))
 if [ $RC -eq 0 ] || [ $RC -eq 3 ]; then write_metrics 1 0 "$dur"; else write_metrics 0 0 "$dur"; fi
 RUNNER_BODY
     vanished_ok_block
+    lost_paths_block
     echo 'exit $RC'
   } > "$PROV_SCRIPT"
   chmod 0700 "$PROV_SCRIPT"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT" 2>/dev/null || true
@@ -4196,7 +4757,8 @@ verify_restic() {
   (
     verify_env
     export HOME="$VHOME"
-    # shellcheck disable=SC2086 - $restic is the binary plus an optional --cacert, split on purpose
+    # $restic is the binary plus an optional --cacert, split on purpose
+    # shellcheck disable=SC2086
     [ "$VUSER" = root ] && exec $restic "$@"
     exec runuser -p -u "$VUSER" -- $restic "$@"
   )
@@ -4249,9 +4811,58 @@ verify_locks_clear() {
   echo $((before - ${after:-0} > 0 ? before - ${after:-0} : 0))
 }
 
+# A dump of the snapshot, read back: every file of a PostgreSQL run is there and the largest few are
+# dumps, any other dump starts like one of its engine. 1 - it does not, the reason on stdout.
+# head cuts restic off after 8 MB (SIGPIPE): a dump is gigabytes, and the signature is in the first
+# kilobytes. Harmless with --no-lock: a restic that holds no lock leaves nothing behind.
+verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporary file
+  local g list="$2" re
+  if [ -d "$2" ]; then
+    list=$(find "$2" -maxdepth 1 -type f -name '*.sql.gz' ! -name 'create+databases.sql.gz' -printf '%s %p\n' | sort -rn | cut -d' ' -f2-)
+    verify_restic ls --no-lock "$3" "$2" > "$4" 2>/dev/null || true
+    while IFS= read -r g; do
+      grep -qxF -- "$g" "$4" || { echo "${g##*/} is not in the snapshot"; return 1; }
+    done <<<"$list"
+    list=$(head -n 5 <<<"$list")
+  fi
+  while IFS= read -r g; do
+    verify_restic dump --no-lock "$3" "$g" 2>/dev/null | head -c 8388608 > "$4" || true
+    [ -s "$4" ] || { echo "${g##*/} is not in the snapshot"; return 1; }
+    case "$1" in
+      pg) re='PostgreSQL database' ;;
+      mysql) re='(MySQL|MariaDB) dump' ;;
+      ch) re='ClickHouse schema|CREATE ' ;;
+      redis) re='^(REDIS|VALKEY)' ;;
+      rabbitmq) re='^[[:space:]]*\{' ;;
+      grafana) re='^SQLite format 3' ;;
+      k8s|neo4j) { tar -tzf "$4" 2>/dev/null || true; } | grep '[^/]$' >/dev/null || { echo "${g##*/}: no files in the archive"; return 1; }; continue ;;
+      *) re='' ;;
+    esac
+    # shellcheck disable=SC2094
+    { gzip -dc "$4" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$re" >/dev/null \
+      || { echo "${g##*/}: not a dump of $1"; return 1; }
+  done <<<"$list"
+}
+
+# whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify)
+verify_covers() {
+  local d x
+  for x in "$1" "$(realpath -m -- "$1")"; do
+    if [ "$mode" = include ]; then
+      for d in $incs; do
+        d=${d//\"/}; d=${d%/}
+        case "$x/" in "$d"/*) return 0 ;; esac
+        d=$(realpath -m -- "${d:-/}"); case "$x/" in "${d%/}"/*) return 0 ;; esac
+      done
+    else
+      for d in $excs; do d=${d#--exclude=}; case "$d" in /*) case "$x/" in "${d%/}"/*) return 1 ;; esac ;; esac; done
+    fi
+  done
+  [ "$mode" != include ]
+}
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc
-  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest head kind cleared=0 w
+  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w
   now=$(date +%s); t0=$now
   if ! verify_ctx; then
     printf '{"v":1,"ts":%s,"skip":"no restic backup with an env file"}\n' "$now"; return 0
@@ -4310,30 +4921,33 @@ cmd_verify() {
     done < <([ "${#dirs[@]}" -gt 0 ] && find "${dirs[@]}" -xdev -type f -size +0 -size "-$VERIFY_MAX_SIZE" ! -newermt "@$((sts - 300))" \
                2>/dev/null | grep -v -E '/(\.cache|cache|tmp|\.git)/' | head -n 20000 | shuf -n 300 2>/dev/null)
   fi
-  # the newest dump of every engine, read back from the snapshot: the first megabytes must
-  # decompress into a dump of that engine
+  # the newest dump of every slot, read back from the snapshot
   if [ -z "$err" ]; then
     for f in "$DUMPS_D"/*.sh; do
-      [ -f "$f" ] || continue
-      e=$(basename "$f" .sh); dir="$DUMP_DIR_BASE/$e"
-      case "$e" in
-        qdrant@*) dir=$(sed -n 's/^dir=//p' "$DUMPS_D/$e.meta" | head -1)
-                  [ -n "$dir" ] || continue ;;
-      esac
-      newest=$(find "$dir" -maxdepth 1 -type f -name '*.gz' ! -newermt "@$sts" -printf '%T@ %p\n' 2>/dev/null \
-               | sort -rn | head -1 | cut -d' ' -f2- || true)
-      [ -n "$newest" ] || continue
-      # head cuts restic off after 8 MB (SIGPIPE): a dump is gigabytes, and the signature is in the
-      # first kilobytes. Harmless with --no-lock: a restic that holds no lock leaves nothing behind
-      # shellcheck disable=SC2086
-      head=$(verify_restic dump $lock "$snapid" "$newest" 2>/dev/null | head -c 8388608 | gzip -dc 2>/dev/null | head -c 4096 | tr -d '\000' || true)
-      kind=bad
-      case "$head" in
-        *"PostgreSQL database"*|*"MySQL dump"*|*"MariaDB dump"*|*"CREATE TABLE"*|*"CREATE DATABASE"*|*"SET "*) kind=ok ;;
-        "") kind=bad ;;
-        *) kind=data ;;  # redis, rabbitmq, k8s: no text signature, but it decompresses
-      esac
-      dumps="${dumps:+$dumps,}{\"engine\":\"$(verify_json_str "$e")\",\"file\":\"$(verify_json_str "$newest")\",\"ok\":$([ "$kind" = bad ] && echo false || echo true)}"
+      [ -x "$f" ] || continue  # paused
+      e=$(basename "$f" .sh)
+      # not taken at all: that is reported from the state of the dump, not from here
+      [ ! -e "$DUMPS_D/$e.skip" ] && [ ! -e "$DUMPS_D/$e.error" ] || continue
+      dir=$(slot_val "$e" dir); newest=""; newer=""; why=""; code=""; got=true
+      while IFS= read -r d; do
+        ! kv_hollow "$dir/$d" || continue
+        [ -n "$(find "$dir/$d" -maxdepth 0 ! -newermt "@$sts" 2>/dev/null)" ] && { newest="$dir/$d"; break; }
+        newer="$dir/$d"
+      done < <(kv_list "$dir" "${e%%@*}")
+      # code: why it is not known (ok null), for the panel: one thing to set right, not a broken dump
+      # The snapshot is asked first: the list of paths may have been changed after this backup
+      if [ -n "$newest" ] && why=$(verify_dump "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
+      elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then
+        got=null; code=not_in_backup; why="the dump directory $dir is not in the backup"
+      elif [ -n "$newest" ]; then got=false
+      elif [ "$(stat -c %Y "$f" 2>/dev/null || echo 0)" -ge "$sts" ]; then
+        got=null; code=not_yet; why="no dump yet, it was set up after this backup"
+      elif [ -n "$newer" ]; then
+        got=null; code=newer; why="every dump on the node is newer than this backup"
+      else
+        got=false; why="no dump older than the snapshot"
+      fi
+      dumps="${dumps:+$dumps,}{\"engine\":\"$(verify_json_str "$e")\",\"file\":\"$(verify_json_str "${newest:-$dir}")\",\"ok\":$got,\"code\":\"$code\",\"why\":\"$(verify_json_str "$why")\"}"
     done
   fi
   rm -f "$errf" "$tmpf"
@@ -4390,8 +5004,9 @@ case "${1:-}" in
   inspect)       cmd_inspect ;;
   get-config)    cmd_get_config ;;
   # the scan is throttled inside (every CUSTOM_EVERY seconds): the config refresh stays per-minute
-  refresh)       dumps_paths_maybe || true; dumps_mem_maybe || true; dumps_pg_maybe || true; dumps_cp_maybe || true; refresh_config || true; unit_report_maybe || true; custom_scan_maybe || true; kube_access_maybe || true; dumps_trigger_maybe || true
-                 dumps_rsyncable_maybe || true; vanished_ok_maybe || true; retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
+  refresh)       dumps_regen_maybe || true; neo4j_recover_maybe || true
+                 refresh_config || true; unit_report_maybe || true; custom_scan_maybe || true; kube_access_maybe || true; dumps_trigger_maybe || true
+                 vanished_ok_maybe || true; lost_paths_maybe || true; unlock_guard_maybe || true; unit_home_maybe || true; retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
                  backup_runs_maybe || true; backup_perms_maybe || true; allow_seed_maybe || true; res_cleanup
                  verify_maybe || true ;;
   custom-scan)   cmd_custom_scan ;;
@@ -4409,6 +5024,7 @@ case "${1:-}" in
   dump-remove)   shift; cmd_dump_remove "$@" ;;
   deprovision)   cmd_deprovision ;;
   dump-status)   cmd_dump_status ;;
+  dump-legacy)   cmd_dump_legacy ;;
   process-spool) cmd_process_spool ;;
   *) echo "usage: $0 {get-config|custom-scan|backup-runs|set-paths <mode> <path...>|set-schedule <HH:MM>|run-now|provision <url> <repopass> <mode> <HH:MM> <delay> <ver> <cacert_b64|-> <path...>|dump-setup <engine> [container]|dump-remove <engine>|deprovision|to-https <port> <cacert_b64>|dump-status|process-spool}" >&2; exit 2 ;;
 esac
@@ -4416,8 +5032,7 @@ HELPER_EOF
 chmod 0755 "$HELPER.new" && mv -f "$HELPER.new" "$HELPER"
 chmod 0755 "$HELPER"; chown root:root "$HELPER"
 
-# one immediate run plus a cron entry every minute: the config file for the panel
-"$HELPER" refresh 2>/dev/null || true
+# a cron entry every minute: the config file for the panel (the first run is at the end)
 cat > "$CRON" <<CRON_EOF
 * * * * * root $HELPER refresh >/dev/null 2>&1
 CRON_EOF
@@ -4442,6 +5057,13 @@ WantedBy=multi-user.target
 UNIT_EOF
 systemctl daemon-reload
 systemctl enable --now kervax-backup-req.path >/dev/null 2>&1 || true
+# Everything is in place: only now the marker. Written first, as before 0.62, it made an interrupted
+# installation look finished, and nothing installed the rest later.
+echo "$KERVAX_SETUP_VERSION" > /var/lib/kervax/versions/backup-setup.ver
+chmod 0644 /var/lib/kervax/versions/backup-setup.ver  # explicit: the agent (kervax) must read it
+"$HELPER" refresh 2>/dev/null || true
+# dump scripts this update could not bring up to date (edited by hand, writable by others)
+"$HELPER" dump-legacy 2>/dev/null | sed 's/^/backup-setup: dump script not updated: /' || true
 # in case a trigger was missed, pick up any requests already waiting
 "$HELPER" process-spool >/dev/null 2>&1 || true
 

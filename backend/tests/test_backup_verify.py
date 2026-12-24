@@ -80,7 +80,7 @@ def test_alert_and_home_row():
 def test_helper_has_verify():
     """helper отдает проверку командой verify и запускает её из ежеминутного refresh"""
     src = (Path(__file__).resolve().parents[2] / "agent" / "backup-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.61" in src and "verify_bin()" in src
+    assert "KERVAX_SETUP_VERSION=0.62" in src and "verify_bin()" in src
     # настройки бэкапа - из юнита (EnvironmentFile=, User=), файл переменных читается как данные:
     # на старых нодах /etc/systemd-resta.conf - скрипт уведомления с curl, "." слал ложное
     # "бэкап с ошибкой"; под cron PATH без /usr/sbin, и runuser не находился
@@ -119,6 +119,7 @@ case "${a[0]}" in
             t=$(sed -n 's/.*"time": *"\([^"]*\)".*/\1/p' "$f")
             [ $(( $(date +%s) - $(date -d "$t" +%s) )) -gt 1800 ] && rm -f "$f"
           done; echo unlocked >> "$T/unlocks" ;;
+  ls) find "${a[2]}" ;;
   dump) cat "${a[2]}" ;;
 esac
 '''
@@ -129,13 +130,13 @@ mklock() {  # id host user exclusive age_s
     "$(date -u -d "@$(( $(date +%s) - $5 ))" +%Y-%m-%dT%H:%M:%SZ)" "$4" "$2" "$3" > "$T/locks/$1"
 }
 id64() { printf "$1%.0s" $(seq 64); }
-mkdir -p "$T/locks" "$T/data" "$T/dumps.d" "$T/dumpdir/pg@db-1"
+mkdir -p "$T/locks" "$T/data" "$T/dumps.d" "$T/dumpdir/pg/db-1/20260101-000000"
 now=$(date +%s); echo $((now - 3600)) > "$T/snapts"
 for i in 1 2 3; do echo "file $i" > "$T/data/f$i.conf"; done
-: > "$T/dumps.d/pg@db-1.sh"
+: > "$T/dumps.d/pg@db-1.sh"; chmod 0700 "$T/dumps.d/pg@db-1.sh"
 # дамп больше 8 МБ: head обрывает чтение посередине
-{ echo "-- PostgreSQL database dump"; head -c 9000000 /dev/urandom; } | gzip -1 > "$T/dumpdir/pg@db-1/all.sql.gz"
-touch -d "@$((now - 7200))" "$T"/data/* "$T/dumpdir/pg@db-1/all.sql.gz"
+{ echo "-- PostgreSQL database dump"; head -c 9000000 /dev/urandom; } | gzip -1 > "$T/dumpdir/pg/db-1/20260101-000000/app.sql.gz"
+touch -d "@$((now - 7200))" "$T"/data/* "$T/dumpdir/pg/db-1/20260101-000000"/* "$T/dumpdir/pg/db-1/20260101-000000"
 # путь от каталога теста: в полном пути есть /tmp/, а такие каталоги проверка пропускает
 printf 'INCLUDE_MODE="include"\nINCLUDES_STR="data"\nEXCLUDES_STR=""\n' > "$T/script"; cd "$T"
 echo "RESTIC_REPOSITORY=rest:https://backup.example/n1/" > "$T/env"
@@ -257,5 +258,5 @@ def test_verify_reruns_after_an_old_helper():
     # head в проверке только у restic с --no-lock
     for line in HSRC.splitlines():
         if "verify_restic" in line and "| head" in line:
-            assert "$lock" in line, line
+            assert "--no-lock" in line, line
     assert 'lock="--no-lock"' in HSRC

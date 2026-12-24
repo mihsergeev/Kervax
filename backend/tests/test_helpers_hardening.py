@@ -19,7 +19,7 @@ def _src(name: str) -> str:
 
 def test_spool_answers_are_root_only():
     # каталог ответов root (агент только читает), ответ через mktemp, без chmod по имени после mv
-    for name, ver in (("timesync-setup.sh", "0.9"), ("diskusage-setup.sh", "0.9"), ("units-setup.sh", "0.12")):
+    for name, ver in (("timesync-setup.sh", "0.10"), ("diskusage-setup.sh", "0.9"), ("units-setup.sh", "0.12")):
         s = _src(name)
         assert f"KERVAX_SETUP_VERSION={ver}  # " in s
         assert '-m 0750 "$RES_DIR"' in s and '-m 0770 "$RES_DIR"' not in s
@@ -239,3 +239,17 @@ def test_watchdog_hands_old_agent_configs_to_root(tmp_path):
     r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=dict(env, GRP="nogroup"),
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0 and not log.exists()
+
+
+def test_the_version_marker_is_the_last_thing_an_installation_writes():
+    """Written first, it made an interrupted installation look finished: nothing installed the rest later."""
+    seen = 0
+    for path in sorted(AGENT.glob("*-setup.sh")):
+        text = path.read_text(encoding="utf-8")
+        marks = list(re.finditer(rf'^.*"\$KERVAX_SETUP_VERSION" > \S*versions/{path.stem}\.ver"?$', text, re.M))
+        if not marks:
+            continue  # its own way: dockerproxy-setup, docker-origin-setup
+        seen += 1
+        assert len(marks) == 1, path.name
+        assert not re.search(r"<<|\bmv -f|\binstall -", text[marks[0].end():]), path.name
+    assert seen > 20

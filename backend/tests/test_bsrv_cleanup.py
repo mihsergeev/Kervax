@@ -216,6 +216,7 @@ set -uo pipefail
 ENV_DIR="$1"
 PRUNE_DIR="$1"
 GROUPS_DIR="$1"
+SNAP_SEEN_DIR="$1"
 RESTIC_BIN=fake_restic
 python_exe="$2"
 shift 2
@@ -504,7 +505,7 @@ def test_cleanup_off_rows_and_steps():
 def test_helper_turns_cleanup_off_and_keeps_it_off():
     """helper 0.34: prune-off / prune-on, regen-prune и adopt-legacy сохраняют выключенное состояние."""
     src = HELPER.read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.47" in src and "\r" not in src
+    assert "KERVAX_SETUP_VERSION=0.48" in src and "\r" not in src
     assert 'prune-off)        shift; with_storage cmd_prune_switch off "$@" ;;' in src
     assert 'prune-on)         shift; with_storage cmd_prune_switch on "$@" ;;' in src
     regen = src[src.index("cmd_regen_prune() {"):]
@@ -522,15 +523,16 @@ def test_helper_turns_cleanup_off_and_keeps_it_off():
         assert f'\\"{k}\\":' in stats, k
 
 
-def test_helper_scenario_in_a_shell():
-    """Сценарий tests/sh/bsrv_prune_off.sh: настоящий helper в отдельном каталоге с поддельными
-    crontab, restic и docker. Нужен Linux и root (helper меняет владельца файлов), иначе пропуск;
+@pytest.mark.parametrize("scenario", ["bsrv_prune_off.sh", "bsrv_snap_guard.sh"])
+def test_helper_scenario_in_a_shell(scenario):
+    """Сценарии tests/sh: настоящий helper в отдельном каталоге с поддельными crontab, restic и docker
+    (выключенная чистка; снимки, даты которых не сходятся). Нужен Linux и root (helper меняет владельца файлов), иначе пропуск;
     на Windows его гоняют в WSL: wsl -u root -- bash tests/sh/bsrv_prune_off.sh <корень репо>."""
     import os
     if sys.platform != "linux" or os.geteuid() != 0 or not shutil.which("python3"):
         pytest.skip("нужен Linux, root и python3")
     root = Path(__file__).resolve().parents[2]
-    r = subprocess.run(["bash", str(Path(__file__).parent / "sh" / "bsrv_prune_off.sh"), str(root)],
+    r = subprocess.run(["bash", str(Path(__file__).parent / "sh" / scenario), str(root)],
                        capture_output=True, text=True, timeout=300)
     assert r.returncode == 0 and r.stdout.strip().endswith("PASS"), r.stdout + r.stderr
 

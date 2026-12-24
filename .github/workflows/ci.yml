@@ -75,7 +75,7 @@ jobs:
         run: python -m pytest --noconftest -q ../ops/tests
       # Реальные uid/права/симлинки: установщик пишет только в изолированное дерево теста.
       - name: Backup installer security regression
-        run: sudo env PATH="$PATH" "$(command -v python)" -m pytest --noconftest -q tests/test_backup_dump_paths_security.py tests/test_backup_pg_dump_runner.py tests/test_mongo_dump_runner.py tests/test_web_config.py tests/test_recheck_helper.py
+        run: sudo env PATH="$PATH" "$(command -v python)" -m pytest --noconftest -q tests/test_backup_dump_paths_security.py tests/test_backup_pg_dump_runner.py tests/test_mongo_dump_runner.py tests/test_backup_dump_scripts.py tests/test_backup_runner_guards.py tests/test_web_config.py tests/test_recheck_helper.py
       # Аудит lock-файлов, а не окружения раннера: requirements.txt - ровно то, что уходит в образ
       - name: Dependency audit (pip-audit)
         run: pip-audit --disable-pip --require-hashes -r requirements.txt -r requirements-dev.txt
