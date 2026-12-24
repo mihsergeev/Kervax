@@ -8238,6 +8238,7 @@ const EN: Record<string, string> = {
   'Введите число: {sec}': 'Enter a number: {sec}',
   'Режим меняется: {a} -> {b}.': 'Mode changes: {a} -> {b}.',
   'В списке:': 'In the list:',
+  'стандартные исключения: {n}': 'standard exclusions: {n}',
   'Добавятся:': 'Added:',
   'Уйдут:': 'Removed:',
   'только администратор': 'administrator only',

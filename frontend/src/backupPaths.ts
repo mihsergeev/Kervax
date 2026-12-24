@@ -26,14 +26,42 @@ export const PATHS: LiveSpec<BackupPaths> = {
   }),
 }
 
+// дефолтный exclude-список (синхронен с бэкендом) — бэкапим «/» кроме мусора.
+// НЕ исключаем данные: /etc /home /root /srv /opt /var/www /var/lib/<БД> /lib65 и
+// /var/lib/docker/volumes (тома) бэкапятся. Исключаем только псевдо-ФС, temp/кэш,
+// переустанавливаемое из пакетов и слои образов контейнеров (тянутся из реестра).
+export const DEFAULT_EXCLUDES = [
+  // псевдо-ФС (не файлы)
+  '/proc', '/sys', '/dev', '/run', '/var/lib/lxcfs',
+  // temp / кэш / мусор
+  '/tmp', '/var/tmp', '/var/cache', '/var/lib/apt/lists', '/var/lib/systemd/coredump', '/lost+found',
+  // swap
+  '/swapfile', '/swap.img',
+  // переустанавливаемое из пакетов
+  '/usr', '/boot', '/snap', '/lib/modules', '/lib/firmware',
+  // слои образов docker/containerd (регенерируются; тома /var/lib/docker/volumes НЕ трогаем)
+  '/var/lib/docker/overlay2', '/var/lib/docker/containers', '/var/lib/docker/tmp',
+  '/var/lib/docker/buildkit', '/var/lib/containerd',
+  // точки монтирования внешних/сменных носителей и логи
+  '/mnt', '/media', '/var/log',
+]
+
 // Вопрос перед записью путей: что именно добавится в список и что из него уйдет. Одно число не
-// показывало, что вместе со своей правкой уходит и чужой путь
-const SHOW = 12
+// показывало, что вместе со своей правкой уходит и чужой путь. Свои пути названы все, а в длинном
+// списке стандартные исключения - числом: их больше, чем строк в окне браузера, и своих за ними не видно
+const LINES = 12
 export function pathsQuestion(next: BackupPaths, now: BackupPaths, t: T): string {
   const list = pathLines(next[next.mode])
   const was = pathLines(now[next.mode])
-  const block = (label: string, xs: string[]) => 
-    xs.length ? [label, ...xs.slice(0, SHOW), ...(xs.length > SHOW ? [t('и еще {n}', { n: xs.length - SHOW })] : [])].join('\n') : ''
+  const std = new Set(next.mode === 'exclude' ? DEFAULT_EXCLUDES : [])
+  const block = (label: string, xs: string[]) => {
+    if (!xs.length) return ''
+    const own = xs.length > LINES ? xs.filter((x) => !std.has(x)) : xs
+    return [
+      label, own.join(own.length > LINES ? ', ' : '\n'),
+      own.length < xs.length && t('стандартные исключения: {n}', { n: xs.length - own.length }),
+    ].filter(Boolean).join('\n')
+  }
   const switched = next.mode !== now.mode
   return [
     t('Применить новый список путей ({mode}, {n} шт.)?', { mode: next.mode, n: list.length }),

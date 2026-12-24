@@ -53,7 +53,7 @@ import { shq } from './shell'
 import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_STORAGE, backupStorageGuard, safeBackupDataDir } from './backupStorageCommand'
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
-import { PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
+import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
 import { readReq } from './readMark'
 import { useLive } from './useLive'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
@@ -3467,26 +3467,6 @@ function SetupProblemRow({ server: s, canAct, onRedo, onChanged, focus }: {
     </div>
   )
 }
-
-// дефолтный exclude-список (синхронен с бэкендом) — бэкапим «/» кроме мусора.
-// НЕ исключаем данные: /etc /home /root /srv /opt /var/www /var/lib/<БД> /lib65 и
-// /var/lib/docker/volumes (тома) бэкапятся. Исключаем только псевдо-ФС, temp/кэш,
-// переустанавливаемое из пакетов и слои образов контейнеров (тянутся из реестра).
-const DEFAULT_EXCLUDES = [
-  // псевдо-ФС (не файлы)
-  '/proc', '/sys', '/dev', '/run', '/var/lib/lxcfs',
-  // temp / кэш / мусор
-  '/tmp', '/var/tmp', '/var/cache', '/var/lib/apt/lists', '/var/lib/systemd/coredump', '/lost+found',
-  // swap
-  '/swapfile', '/swap.img',
-  // переустанавливаемое из пакетов
-  '/usr', '/boot', '/snap', '/lib/modules', '/lib/firmware',
-  // слои образов docker/containerd (регенерируются; тома /var/lib/docker/volumes НЕ трогаем)
-  '/var/lib/docker/overlay2', '/var/lib/docker/containers', '/var/lib/docker/tmp',
-  '/var/lib/docker/buildkit', '/var/lib/containerd',
-  // точки монтирования внешних/сменных носителей и логи
-  '/mnt', '/media', '/var/log',
-]
 
 // Состояние helper'а и список разделов приходят в очередном отчёте агента.
 function DeployServerModal({ server: s, move, onClose, onRefresh }: {

@@ -4,7 +4,7 @@
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
 import { checkToForm, checksOverview, type AllowEntry, type CheckForm, type Server } from '../src/api'
-import { PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
+import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
 import { copyText } from '../src/clipboard'
 import {
@@ -147,7 +147,10 @@ const backup = {
   order: liveDirty({ ...liveOf(del.st.v), v: { ...del.st.v, exclude: '\n/c \n' } }, PATHS),
   question: pathsQuestion({ ...start, include: '/etc\n/opt/app' }, { ...start, include: '/etc\n/srv/data' }, tr),
   mode: pathsQuestion({ ...start, mode: 'exclude', exclude: '/tmp' }, start, tr),
-  long: pathsQuestion({ ...start, include: Array.from({ length: 15 }, (_, n) => `/p${n}`).join('\n') }, start, tr).includes('и еще 3'),
+  // своих много - все, через запятую; среди стандартных исключений свой путь не теряется
+  long: pathsQuestion({ ...start, include: Array.from({ length: 15 }, (_, n) => `/p${n}`).join('\n') }, start, tr),
+  std: pathsQuestion({ ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own', '/new'].join('\n') },
+    { ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own'].join('\n') }, tr),
 }
 const services = {
   add: writes(['Spooler'], NAMES, [(x) => [...x, 'W32Time'], (x) => [...x, 'Dnscache']]).out,

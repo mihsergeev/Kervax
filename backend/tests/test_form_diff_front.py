@@ -149,7 +149,11 @@ def test_backup_question_names_the_paths(result):
     q = result["backup"]["question"]
     assert q.endswith("Добавятся:\n/opt/app\n\nУйдут:\n/srv/data\n\nВ списке:\n/etc\n/opt/app") and "(include, 2 шт.)" in q
     assert "Режим меняется: include -> exclude." in result["backup"]["mode"]
-    assert result["backup"]["mode"].endswith("В списке:\n/tmp") and result["backup"]["long"] is True
+    assert result["backup"]["mode"].endswith("В списке:\n/tmp")
+    # своих путей названо столько, сколько есть, стандартные исключения - числом
+    assert ", ".join(f"/p{n}" for n in range(15)) in result["backup"]["long"]
+    assert result["backup"]["std"].endswith(
+        "Добавятся:\n/new\n\nВ списке:\n/own\n/new\nстандартные исключения: 26")
     assert "window.confirm(pathsQuestion(what.out, what.now, t))" in components("BackupsPage.tsx")["ManageSection"]
 
 
