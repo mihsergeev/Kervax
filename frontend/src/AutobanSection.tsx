@@ -7,7 +7,8 @@ import {
   ApiError, autobanCommand, autobanSettings, backupCommandStatus, saveAutobanSettings, serverAutoban,
   type AutobanBan, type AutobanData, type AutobanSettings, type Server,
 } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
+import { mergeList } from './formDiff'
 import { useEscape } from './useEscape'
 import { isAbort, useUnmountSignal, waitCommand } from './poll'
 import { useAuth } from './auth'
@@ -24,7 +25,7 @@ const SKIP_WHY: Record<'proxy' | 'relay' | 'pending' | 'unverified', string> = {
   unverified: 'адрес не подтвержден: прокси перед панелью не задан точно',
 }
 const when = (ts: number) =>
-  new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 const MODES: { m: 'on' | 'watch' | 'off'; l: string }[] = [
   { m: 'on', l: 'банит' }, { m: 'watch', l: 'только наблюдает' }, { m: 'off', l: 'выключен' },
 ]
@@ -233,11 +234,16 @@ function AutobanSettingsModal({ onClose }: { onClose: () => void }) {
   const save = async () => {
     setSaving(true)
     try {
-      const allow = text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map((l) => {
+      const parse = (v: string) => v.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map((l) => {
         const [net, ...rest] = l.split(/\s+/)
         return { net, label: rest.join(' ').replace(/^#\s*/, '').slice(0, 40) }
       })
-      setCfg(await saveAutobanSettings({ allow, digest }))
+      // пишется целиком: поверх нынешних настроек, чтобы не вернуть измененное в другом месте
+      const now = await autobanSettings()
+      setCfg(await saveAutobanSettings({
+        allow: mergeList(parse(text), parse(loaded), now.allow, (x) => x.net),
+        digest: digest === cfg?.digest ? now.digest : digest,
+      }))
       onClose()
     } catch (e) {
       toastError(e)

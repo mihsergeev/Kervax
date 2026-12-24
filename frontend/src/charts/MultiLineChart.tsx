@@ -1,6 +1,8 @@
 // Мультисерийный SVG-график с легендой (несколько линий на общих осях).
 // Без внешних библиотек. y=null рвёт линию (пропуск данных).
 
+import { uiLocale } from '../i18n'
+
 export type Series = {
   name: string
   color: string
@@ -27,7 +29,7 @@ export function MultiLineChart({
   series,
   unit = '',
   fmtY,
-  fmtX = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  fmtX = (t) => new Date(t).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' }),
   yMin: yMinFix,
   yMax: yMaxFix,
   height = 150,

@@ -1,3 +1,4 @@
+import { uiLocale } from './i18n'
 import type { PanelRequests } from './api'
 
 // раздел "Запросы к панели" окна Пользователи: кто сейчас шлет в панель левые запросы (это же
@@ -8,7 +9,7 @@ type T = (s: string, p?: Record<string, string | number>) => string
 const when = (iso: string) => {
   const d = new Date(iso)
   const day = d.toDateString() === new Date().toDateString()
-  return d.toLocaleString([], day ? { hour: '2-digit', minute: '2-digit' } : { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return d.toLocaleString(uiLocale(), day ? { hour: '2-digit', minute: '2-digit' } : { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 export function PanelRequestsSec({ data, t }: { data: PanelRequests; t: T }) {

@@ -1,6 +1,7 @@
 import { currentLang, tr } from './i18n'
 import { trBackend, trBody } from './backendText'
 import { noteApiFailure, uiHeaders } from './errorLog'
+import { markRead, nextReq } from './readMark'
 import { getToken, isCurrentSession, setToken } from './sessionToken'
 
 // Должна совпадать с MIN_PASSWORD_LEN в backend/app/security.py: интерфейс не
@@ -332,6 +333,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   }
 
   let res: Response
+  const req = nextReq() // до отправки: что записали после этого, ответ может и не нести
   try {
     res = await fetch(path, { ...options, headers })
   } catch (e) {
@@ -384,7 +386,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     throw new ApiError(detail, res.status, invalid?.fields, method, res.status === 409 ? body : null)
   }
   // тексты проблем бэкенд пишет по-русски: английской панели переводим то, что умеем
-  return (currentLang() === 'en' ? trBody(body) : body) as T
+  return markRead((currentLang() === 'en' ? trBody(body) : body) as T, req)
 }
 
 // status: ok | degraded, db: ok | down — при недоступной базе бэкенд отвечает 503
@@ -1212,6 +1214,7 @@ export function tryCheckInside(requestId: number): Promise<CheckTryOut> {
   return api<CheckTryOut>(`/api/checks/try/${requestId}`)
 }
 
+export const getCheck = (id: number) => api<Check>(`/api/checks/${id}`)
 export function updateCheck(id: number, body: Partial<CheckForm>): Promise<Check> {
   return api<Check>(`/api/checks/${id}`, {
     method: 'PATCH',
@@ -1448,7 +1451,8 @@ export function retryAlertDeliveries(ids: number[], acknowledgeUncertain = false
   })
 }
 
-export function putAlerts(body: {
+// только измененные поля: непереданное панель оставляет как было
+export function putAlerts(body: Partial<{
   telegram_token: string
   telegram_chat: string
   telegram_api: string
@@ -1457,9 +1461,9 @@ export function putAlerts(body: {
   muted: boolean
   tg_buttons: boolean
   tz: string
-  escalation?: Escalation
-  routes?: AlertRoutes
-}): Promise<AlertConfig> {
+  escalation: Escalation
+  routes: AlertRoutes
+}>): Promise<AlertConfig> {
   return api<AlertConfig>('/api/alerts', { method: 'PUT', body: JSON.stringify(body) })
 }
 
@@ -1493,8 +1497,9 @@ export type ServerAlertRules = {
 export function getServerAlertRules(): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/server-rules')
 }
+// только измененные виды: остальные панель оставляет как были
 export function putServerAlertRules(
-  rules: Record<string, ServerAlertRule>,
+  rules: Partial<Record<string, ServerAlertRule>>,
 ): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/server-rules', {
     method: 'PUT',
@@ -1505,7 +1510,7 @@ export function getSiteAlertRules(): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/site-rules')
 }
 export function putSiteAlertRules(
-  rules: Record<string, ServerAlertRule>,
+  rules: Partial<Record<string, ServerAlertRule>>,
 ): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/site-rules', {
     method: 'PUT',
@@ -3536,6 +3541,7 @@ export type ServerForm = {
 export function listServers(signal?: AbortSignal): Promise<Server[]> {
   return api<Server[]>('/api/servers', { signal })
 }
+export const getServer = (id: number) => api<Server>(`/api/servers/${id}`)
 export function createServer(body: ServerForm): Promise<ServerEnroll> {
   return api<ServerEnroll>('/api/servers', { method: 'POST', body: JSON.stringify(body) })
 }

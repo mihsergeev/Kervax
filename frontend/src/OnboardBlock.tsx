@@ -1,3 +1,4 @@
+import { uiLocale } from './i18n'
 import { useState } from 'react'
 import { finishOnboard, type Server } from './api'
 import type { Section } from './App'
@@ -70,7 +71,7 @@ export function OnboardBlock({ server: s, t, canManage, onChanged, onOpenSection
     })
   }
   const found = srvIssues(s, t).map((i) => head(i.text))
-  const until = new Date(ob.until).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  const until = new Date(ob.until).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const finish = async () => {
     setBusy(true)
     try {

@@ -4297,7 +4297,7 @@ tr.mt-off button.mt-what-btn { color: var(--text-muted); text-decoration: line-t
   flex: 1;
   margin: 0;
 }
-.bulk-row input {
+.bulk-row > input {
   width: 9rem;
   flex-shrink: 0;
 }
@@ -6016,6 +6016,17 @@ textarea:focus {
   text-align: right;
 }
 
+/* телефон: имя и время ответа в первой строке, сообщение под ними целиком; периоды переносятся */
+@media (max-width: 640px) {
+  .loc-mon .loc-res { flex-wrap: wrap; row-gap: 0.15rem; }
+  .loc-mon .loc-res-name { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+  .loc-mon .loc-res-msg { flex: 1 0 100%; text-align: left; white-space: normal; padding-left: calc(9px + 0.6rem); }
+  .srv-main-head .win-switch { flex-wrap: wrap; max-width: 100%; }
+  .kv-k { flex-shrink: 1; }
+  .chart-stats .loc-res-name { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+}
+.win-btn, .kv-v .ghost.small { white-space: nowrap; }
+
 /* --- настройки алертов (модалка) --- */
 .settings-group {
   margin: 0.9rem 0;
@@ -6119,6 +6130,12 @@ textarea:focus {
 }
 .form-row .field {
   flex: 1;
+  min-width: 0;
+}
+/* на телефоне второе поле ряда ("Группа" в "Массово") уходило за край окна */
+@media (max-width: 600px) {
+  .form-row { flex-wrap: wrap; gap: 0 1rem; }
+  .form-row .field { flex: 1 1 12rem; }
 }
 
 /* очередь растет и не разбирается: строка под именем */
@@ -7708,10 +7725,16 @@ button.home-mute-opt:focus-visible { outline: 2px solid var(--accent); outline-o
   flex: 1;
   min-width: 0;
 }
-.bulk-modal .bulk-row input,
-.bulk-modal .bulk-row select {
+.bulk-modal .bulk-row > input,
+.bulk-modal .bulk-row > select {
   width: 12rem;
   flex-shrink: 0;
+}
+/* на телефоне поле - под названием: в одну строку названия уезжали под поля */
+@media (max-width: 600px) {
+  .bulk-modal .bulk-row { flex-wrap: wrap; }
+  .bulk-modal .bulk-check { flex: 1 1 100%; }
+  .bulk-modal .bulk-row > input, .bulk-modal .bulk-row > select { width: 100%; }
 }
 
 /* Две полосы прокрутки справа при открытой модалке: одна у страницы под ней, вторая

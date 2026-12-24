@@ -1,4 +1,4 @@
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 
 // Быстрое приглушение алертов сущности (монитор/сервер) на 1ч/1д/1нед — без
 // захода в настройки. Если уже заглушено — показывает «до …» и кнопку «Снять».
@@ -16,7 +16,7 @@ export function SnoozeControl({
   const active = until != null && until.getTime() > Date.now()
 
   if (active) {
-    const hh = until!.toLocaleString([], {
+    const hh = until!.toLocaleString(uiLocale(), {
       day: '2-digit',
       month: '2-digit',
       hour: '2-digit',

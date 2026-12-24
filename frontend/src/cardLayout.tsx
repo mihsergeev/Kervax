@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef } from 'react'
-import { useI18n } from './i18n'
-import { quietText, sinceShort, type QuietMode } from './serverUtils'
+import { uiLocale, useI18n } from './i18n'
+import { fmtSpan, quietText, sinceShort, type QuietMode } from './serverUtils'
 
 // Общая раскладка карточек (сервер, кластер, дальше Docker-нода, сервисы, бэкапы и монитор): меню
 // разделов слева по группам, на экране один раздел. На сводке строки проблем, плитки и карта по
@@ -76,7 +76,24 @@ export function markMuted(
 export function FreshChip({ since }: { since: string }) {
   const { t } = useI18n()
   const ago = sinceShort(since, t)
-  return <span className="srv-new" title={new Date(since).toLocaleString()}>{ago ? `${t('новое')} · ${ago}` : t('новое')}</span>
+  return <span className="srv-new" title={new Date(since).toLocaleString(uiLocale())}>{ago ? `${t('новое')} · ${ago}` : t('новое')}</span>
+}
+
+// Карточка молчащей ноды: цифры ниже - последние известные, а не текущие. Говорим сразу под именем,
+// иначе свежие на вид проценты читались как рабочий сервер
+export function OfflineNote({ lastSeen }: { lastSeen: string | null }) {
+  const { t } = useI18n()
+  return (
+    <div className="srv-offline-note">
+      <span className="srv-offline-ic">🔴</span>
+      <span>
+        <b>{t('Сервер недоступен')}</b>{' '}
+        {lastSeen
+          ? t('— агент молчит {ago}. Всё, что ниже, — последние данные, снятые тогда же.', { ago: fmtSpan(lastSeen) })
+          : t('— агент ещё ни разу не выходил на связь.')}
+      </span>
+    </div>
+  )
 }
 
 // Меню разделов: группы подписями, у пункта с замечаниями число цветом самого серьезного.

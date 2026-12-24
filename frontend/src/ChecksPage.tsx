@@ -24,7 +24,7 @@ import { newDiscoveredDomains, useDomainSuggestionsEnabled } from './domainDisco
 import { AddMonitor } from './AddMonitor'
 import { StatusBar } from './charts/StatusBar'
 import { ImportModal } from './ImportModal'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { MaintChip } from './MaintModal'
@@ -1089,7 +1089,7 @@ function CheckRow({
             <span
               className="uptime-badge t-degraded"
               title={t('Сбои идут вперемешку с успешными проверками, с {time}', {
-                time: new Date(c.flaky_since).toLocaleString(),
+                time: new Date(c.flaky_since).toLocaleString(uiLocale()),
               })}
             >
               🟠 {t('через раз')}

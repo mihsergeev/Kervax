@@ -1,5 +1,6 @@
-import type { AlertMode, BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
-import { tr } from './i18n'
+import { podFinished } from './api'
+import type { KubePod, AlertMode, BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
+import { uiLocale, tr } from './i18n'
 import { fmtBytes } from './units'
 
 // Запросы в минуту по access-логам ноды: блок кладёт root-хелпер webserver-setup, агент
@@ -130,6 +131,11 @@ export function sinceShort(iso: string | null | undefined, t: (k: string, p?: Re
   if (sec < 3600) return t('{n} мин', { n: Math.floor(sec / 60) })
   if (sec < 48 * 3600) return t('{n} ч', { n: Math.floor(sec / 3600) })
   return t('{n} дн', { n: Math.floor(sec / 86400) })
+}
+
+// Сколько прошло, без "назад": "молчит 5 мин". sinceShort меньше минуты не пишет вовсе
+export function fmtSpan(iso: string): string {
+  return sinceShort(iso, tr) || tr('меньше минуты')
 }
 
 // Проблемы сервера: оффлайн / CPU / RAM / диск (warn=degraded, ≥alert/crit=down).
@@ -398,7 +404,7 @@ export function backupWindowNote(s: Server, now: number = Date.now()): string | 
   if (!started && !ended) return null
   const hourOf = (ts: number) => new Date(ts * 1000).getHours()
   const hhmm = (ts: number) =>
-    new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    new Date(ts * 1000).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
   // Окно - ночь до дедлайна. Начатый днем или вечером (расписание на 18:00, запуск руками) в
   // окно и не собирался: "позже окна" про него вводило в заблуждение
   if (started && hourOf(started) >= deadline && hourOf(started) < 22) return null
@@ -431,8 +437,8 @@ export function knownText(k: KnownIssue, t: (k: string, p?: Record<string, strin
 
 // С каких пор, кто отметил и до какого числа: "с 18.10.2026, admin, до 20.10.2026"
 export function knownMeta(k: KnownIssue, t: (k: string, p?: Record<string, string | number>) => string): string {
-  const parts = [k.since ? t('с {d}', { d: new Date(k.since).toLocaleDateString() }) : '', k.by || '']
-  if (k.until) parts.push(t('до {d}', { d: new Date(k.until).toLocaleDateString() }))
+  const parts = [k.since ? t('с {d}', { d: new Date(k.since).toLocaleDateString(uiLocale()) }) : '', k.by || '']
+  if (k.until) parts.push(t('до {d}', { d: new Date(k.until).toLocaleDateString(uiLocale()) }))
   return parts.filter(Boolean).join(', ')
 }
 
@@ -526,4 +532,26 @@ export function memLimChip(x: MemLimitItem | undefined, t: (k: string, p?: Recor
     label: t('у лимита памяти {l}', { l: limText(x.v.lim) }),
     title: `${memLimFacts(x.v, t)} - ${t('тормозит, но не падает. Подробности - в карточке сервера, раздел Память')}`,
   }
+}
+
+// Сколько запущено в Docker и Kubernetes - одним счетом для главной и списков. Только ноды на связи:
+// у молчащих данные старые, и "запущено 20" по ним было бы неправдой. hosts - все ноды раздела
+export function dockerCount(servers: Server[]) {
+  const hosts = servers.filter((s) => s.last_report?.docker?.present)
+  const live = hosts.filter((s) => s.online)
+  const all = live.flatMap((s) => s.last_report?.docker?.containers ?? [])
+  return { hosts, live, all, running: all.filter((c) => c.state === 'running').length }
+}
+
+// Отработавшие поды Job и CronJob - история, в счет не идут. active - должны работать, running - из
+// них работают и готовы
+export function podCounts(pods: KubePod[]): { running: number; active: number } {
+  const active = pods.filter((p) => !podFinished(p))
+  return { running: active.filter((p) => p.phase === 'Running' && p.ready).length, active: active.length }
+}
+export function kubeCount(servers: Server[]) {
+  const hosts = servers.filter((s) => s.last_report?.kube?.present)
+  const live = hosts.filter((s) => s.online)
+  const pods = live.flatMap((s) => (s.last_report?.kube?.access ? s.last_report.kube.pods ?? [] : []))
+  return { hosts, live, pods, ...podCounts(pods) }
 }

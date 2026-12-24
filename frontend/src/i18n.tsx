@@ -1768,6 +1768,8 @@ const EN: Record<string, string> = {
   'не отмечено — доступны все': 'nothing checked — all allowed',
   'не отмечено — видны все': 'nothing checked — all visible',
   'Групп пока нет': 'No groups yet',
+  'Не удалось загрузить: {e}': 'Could not load: {e}',
+  'меньше минуты': 'less than a minute',
   'все разделы': 'all sections',
   'все группы': 'all groups',
   'разделов: {n}': 'sections: {n}',
@@ -8236,6 +8238,14 @@ const EN: Record<string, string> = {
   'Панель не смогла отрисоваться': 'The panel failed to render',
   'Ошибка уже записана в журнал ошибок панели. Перезагрузите страницу. Если ошибка повторится, сообщите администратору панели.': 'The error has already been written to the panel error log. Reload the page. If the error happens again, tell the panel administrator.',
   'Введите целое число': 'Enter a whole number',
+  'Введите число: {sec}': 'Enter a number: {sec}',
+  'Режим меняется: {a} -> {b}.': 'Mode changes: {a} -> {b}.',
+  'В списке:': 'In the list:',
+  'стандартные исключения: {n}': 'standard exclusions: {n}',
+  '{name}: расписание бэкапа не записано: {e}': '{name}: backup schedule not saved: {e}',
+  '{name}: пути бэкапа не записаны: {e}': '{name}: backup paths not saved: {e}',
+  'Добавятся:': 'Added:',
+  'Уйдут:': 'Removed:',
   'только администратор': 'administrator only',
   'Прокси локации с учетными данными может использовать только администратор': 'Only an administrator can use a location proxy with credentials',
   'Каталог дампов не в /backup задает только администратор': 'Only an administrator can set a dump directory outside /backup',
@@ -8364,6 +8374,8 @@ function storedLang(): Lang {
 let _curLang: Lang = storedLang()
 // eslint-disable-next-line react-refresh/only-export-components
 export const currentLang = (): Lang => _curLang
+// даты и числа - языком панели, а не браузера: иначе в английской панели стояло "23.12.2026"
+export const uiLocale = (): string => (_curLang === 'en' ? 'en-GB' : 'ru-RU')
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(storedLang)

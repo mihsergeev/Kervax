@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, alertHistory, type AlertEventDto, type AlertHistory, type AlertHistoryQuery, type ReportNoise } from './api'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { NoiseTable } from './NoiseTable'
@@ -188,7 +188,7 @@ export function AlertHistoryModal({ onClose, onUnauthorized, initialTarget, onOp
             {(i === 0 || day(list[i - 1].ts) !== day(e.ts)) && <div className="srv-nav-grp rt-cap">{day(e.ts)}</div>}
             <div className={`ah-row${e.recovery ? ' ah-rec' : ''}`}>
               <div className="ah-meta muted small">
-                <span className="mono">{new Date(e.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                <span className="mono">{new Date(e.ts).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })}</span>
                 {withTarget && e.target && (
                   <button className="ghost ah-link" onClick={() => (inNav(e.target) ? go(`t:${e.target}`) : setTarget(e.target))}>
                     {e.target}

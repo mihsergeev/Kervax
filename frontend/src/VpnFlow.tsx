@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { muteServerKeys, snoozeServerAlert, type Server, type VpnFlowClient, type VpnFlowInfo } from './api'
 import { useAuth } from './auth'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { TORRENT_MUTE, VPNHEAVY_MUTE } from './mutes'
 import { toastError } from './toast'
 import { fmtBytes } from './units'
@@ -15,7 +15,7 @@ const SHOW = 8
 const DOT: Record<string, string> = { 't-up': ' lk-dot-ok', 't-degraded': ' lk-dot-warn', 't-soon': '' }
 
 function fmtUntil(ts: string): string {
-  return new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 export function VpnFlowCard({ server: s, info, onChanged }: { server: Server; info: VpnFlowInfo; onChanged: () => void }) {
@@ -148,7 +148,7 @@ export function VpnFlowCard({ server: s, info, onChanged }: { server: Server; in
         {info.skipped.map((x) => (
           <div key={x.where} className="q-stuck">
             {x.why === 'toomany'
-              ? t('{w}: conntrack не прочитан, в таблице {n} потоков', { w: x.where, n: x.count.toLocaleString() })
+              ? t('{w}: conntrack не прочитан, в таблице {n} потоков', { w: x.where, n: x.count.toLocaleString(uiLocale()) })
               : t('{w}: conntrack не прочитан ({why})', { w: x.where, why: x.why })}
           </div>
         ))}

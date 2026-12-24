@@ -19,10 +19,11 @@ import {
 } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { backendFor } from './backendText'
 import { useEscape } from './useEscape'
 import { untilText } from './dupPause'
+import { changedFields, rebase, same } from './formDiff'
 import { AlertDeliveryStatus } from './AlertDeliveryStatus'
 
 type Props = {
@@ -87,6 +88,8 @@ const LEAD: Record<string, string> = {
 
 const key = (x: unknown) => JSON.stringify(x)
 
+type Saved = { f: Form | null; srv: Rules['rules'] | null; site: Rules['rules'] | null }
+
 export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryCount, onDeliveryCount }: Props) {
   const titleId = useId()
   const { t, lang } = useI18n()
@@ -97,8 +100,9 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
   const [f, setF] = useState<Form | null>(null)
   const [srv, setSrv] = useState<Rules | null>(null)
   const [site, setSite] = useState<Rules | null>(null)
-  // как сейчас сохранено: с этим сравниваем, есть ли несохраненное
-  const [saved, setSaved] = useState({ f: '', srv: '', site: '' })
+  // как было на открытии или после последней записи: уходит только то, что от этого отличается.
+  // Иначе вместе со своей правкой вернулись бы старые значения того, что поменяли в другом месте
+  const [saved, setSaved] = useState<Saved>({ f: null, srv: null, site: null })
   const [sec, setSec] = useState(initialSection || 'where')
   const initialSectionRef = useRef(initialSection)
   const [deliveryBad, setDeliveryBad] = useState(0)
@@ -119,10 +123,12 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     [onUnauthorized, t],
   )
 
-  const loaded = useCallback((c: AlertConfig) => {
+  // sent - форма, которая ушла: набранное, пока шел запрос, остается в полях и остается несохраненным
+  const loaded = useCallback((c: AlertConfig, sent?: Form) => {
+    const now = formOf(c)
     setCfg(c)
-    setF(formOf(c))
-    setSaved((s) => ({ ...s, f: key(formOf(c)) }))
+    setF((x) => (x && sent ? rebase(x, sent, now) : now))
+    setSaved((s) => ({ ...s, f: now }))
   }, [])
 
   useEffect(() => {
@@ -137,13 +143,13 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     getServerAlertRules()
       .then((r) => {
         setSrv(r)
-        setSaved((s) => ({ ...s, srv: key(r.rules) }))
+        setSaved((s) => ({ ...s, srv: r.rules }))
       })
       .catch(fail)
     getSiteAlertRules()
       .then((r) => {
         setSite(r)
-        setSaved((s) => ({ ...s, site: key(r.rules) }))
+        setSaved((s) => ({ ...s, site: r.rules }))
       })
       .catch(fail)
   }, [onUnauthorized, fail, loaded])
@@ -166,31 +172,31 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     setMsg(null)
   }
 
-  const dirtyF = f !== null && key(f) !== saved.f
-  const dirtySrv = srv !== null && key(srv.rules) !== saved.srv
-  const dirtySite = site !== null && key(site.rules) !== saved.site
+  const dirtyF = f !== null && !same(f, saved.f)
+  const dirtySrv = srv !== null && !same(srv.rules, saved.srv)
+  const dirtySite = site !== null && !same(site.rules, saved.site)
   const dirty = dirtyF || dirtySrv || dirtySite
 
   // Сохраняет каналы и возвращает актуальный конфиг
   async function persist(): Promise<AlertConfig> {
-    if (!f) throw new Error(t('загрузка…'))
-    const c = await putAlerts(f)
-    loaded(c)
+    if (!f || !saved.f) throw new Error(t('загрузка…'))
+    const c = await putAlerts(changedFields(f, saved.f))
+    loaded(c, f)
     return c
   }
 
   // все сразу: каналы и правила, что из этого менялось
   async function saveAll(): Promise<AlertConfig> {
     const c = dirtyF || !cfg ? await persist() : cfg
-    if (srv && dirtySrv) {
-      const r = await putServerAlertRules(srv.rules)
-      setSrv(r)
-      setSaved((s) => ({ ...s, srv: key(r.rules) }))
+    if (srv && saved.srv && dirtySrv) {
+      const r = await putServerAlertRules(changedFields(srv.rules, saved.srv))
+      setSrv((x) => (x ? { ...r, rules: rebase(x.rules, srv.rules, r.rules) } : r))
+      setSaved((s) => ({ ...s, srv: r.rules }))
     }
-    if (site && dirtySite) {
-      const r = await putSiteAlertRules(site.rules)
-      setSite(r)
-      setSaved((s) => ({ ...s, site: key(r.rules) }))
+    if (site && saved.site && dirtySite) {
+      const r = await putSiteAlertRules(changedFields(site.rules, saved.site))
+      setSite((x) => (x ? { ...r, rules: rebase(x.rules, site.rules, r.rules) } : r))
+      setSaved((s) => ({ ...s, site: r.rules }))
     }
     return c
   }
@@ -209,7 +215,7 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
   // проверка чата по группам: сначала сохраняем каналы, чтобы чат и его группы уже были
   async function testRoute(chat: string): Promise<string> {
     try {
-      await persist()
+      if (dirtyF) await persist()
       const r = await testAlertRoute(chat)
       return r.sent ? '' : sendErrors(r.errors) || t('Не отправлено — проверьте настройки.')
     } catch (e) {
@@ -889,7 +895,7 @@ function RoutesForm({
           {state[c.chat] && !tested[i] && (
             <p className="form-error small">
               {t('Последнее сообщение чат не принял ({at}): {err}. Такие алерты уходят в основной чат.', {
-                at: new Date(state[c.chat].at).toLocaleString(),
+                at: new Date(state[c.chat].at).toLocaleString(uiLocale()),
                 // как и ошибки "Теста": бэкенд пишет отказ чата по-русски (alerts.py _TG_HINTS)
                 err: backendFor(lang, state[c.chat].err),
               })}

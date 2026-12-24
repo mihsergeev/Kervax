@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
   ApiError,
   createApiToken,
@@ -17,6 +17,7 @@ import {
   updateUser,
   MIN_PASSWORD_LEN,
   type AccessGroups,
+  type AllowEntry,
   type ApiToken,
   type ApiTokenScope,
   type AuditEntry,
@@ -30,7 +31,9 @@ import { knownSections, ROLE_LABEL, ROLE_SHORT, ROLE_WHAT, SECTION_LABEL, SECTIO
 import { actLabel } from './auditActs'
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
+import { accessPatch, type AccessDraft as Draft } from './accessPatch'
+import { edit, mergeForm, type Edited } from './formDiff'
 import { useEscape } from './useEscape'
 import { LoginGuardSec } from './LoginGuardSec'
 import { PanelRequestsSec } from './PanelRequestsSec'
@@ -54,7 +57,6 @@ const LOGIN_ACTS = new Set(['login_ok', 'login_fail', 'login_2fa_fail', 'login_b
 const FAIL_ACTS = new Set(['login_fail', 'login_2fa_fail', 'login_blocked', 'login_lockout', 'impersonate_pw_fail'])
 
 // can_read_logs - галка учетки только для просмотра "может читать логи" (у других ролей не хранится)
-type Draft = { id: number; role: Role; sections: string[]; server_groups: string[]; site_groups: string[]; can_read_logs: boolean }
 const draftOf = (u: UserCard): Draft => ({
   id: u.id,
   role: u.role,
@@ -79,6 +81,7 @@ export function PickList({
   all,
   value,
   onChange,
+  empty,
   t,
 }: {
   title: string
@@ -86,8 +89,13 @@ export function PickList({
   all: { key: string; label: string }[]
   value: string[]
   onChange: (v: string[]) => void
+  empty?: ReactNode // что написать вместо "Групп пока нет": список еще грузится или не загрузился
   t: T
 }) {
+  // выбранное, которого нет в списке, тоже действует: группы не загрузились или группу убрали
+  const [own] = useState(value)
+  const rows = [...all]
+  for (const k of [...own, ...value]) if (!rows.some((x) => x.key === k)) rows.push({ key: k, label: k })
   const toggle = (k: string) => onChange(value.includes(k) ? value.filter((x) => x !== k) : [...value, k])
   return (
     <div className="acl-pick">
@@ -96,7 +104,7 @@ export function PickList({
         <span className="muted small">{value.length === 0 ? t(hint) : ''}</span>
       </div>
       <div className="acl-pick-items">
-        {all.map((x) => {
+        {rows.map((x) => {
           const on = value.includes(x.key)
           return (
             <button
@@ -110,7 +118,7 @@ export function PickList({
             </button>
           )
         })}
-        {all.length === 0 && <span className="muted small">{t('Групп пока нет')}</span>}
+        {empty ?? (rows.length === 0 && <span className="muted small">{t('Групп пока нет')}</span>)}
       </div>
     </div>
   )
@@ -145,11 +153,12 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   const { username: meName } = useAuth()
   const [ov, setOv] = useState<UsersOverview | null>(null)
   const [guard, setGuard] = useState<LoginGuard | null>(null)
-  const [gDraft, setGDraft] = useState<GuardDraft | null>(null)
+  const [gDraft, setGDraft] = useState<Edited<GuardDraft> | null>(null)
   const [preq, setPreq] = useState<PanelRequests | null>(null)
-  const [groups, setGroups] = useState<AccessGroups>({ servers: [], sites: [] })
+  const [groups, setGroups] = useState<AccessGroups | null>(null)
+  const [groupsErr, setGroupsErr] = useState<string | null>(null) // своя ошибка: общую стирает переход в карточку
   const [sec, setSec] = useState('over')
-  const [draft, setDraft] = useState<Draft | null>(null)
+  const [draft, setDraft] = useState<Edited<Draft> | null>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
@@ -184,6 +193,19 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   const load = useCallback(() => getUsersOverview().then(setOv).catch(fail), [fail])
   const loadGuard = useCallback(() => getLoginGuard().then(setGuard).catch(fail), [fail])
   const loadTokens = useCallback(() => listApiTokens().then(setTokens).catch(fail), [fail])
+  const loadGroups = useCallback(
+    () =>
+      listAccessGroups()
+        .then((g) => {
+          setGroups(g)
+          setGroupsErr(null)
+        })
+        .catch((e) => {
+          if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+          setGroupsErr(e instanceof Error ? e.message : t('Ошибка'))
+        }),
+    [onUnauthorized, t],
+  )
   useEffect(() => {
     load()
     loadGuard()
@@ -191,17 +213,23 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
     getPanelRequests()
       .then(setPreq)
       .catch(() => setPreq(null))
-    listAccessGroups()
-      .then(setGroups)
-      .catch(() => setGroups({ servers: [], sites: [] }))
-  }, [load, loadGuard, loadTokens])
+    loadGroups()
+  }, [load, loadGuard, loadTokens, loadGroups])
 
   const users = ov?.users ?? []
   const curUser = sec.startsWith('u') ? users.find((u) => `u${u.id}` === sec) : undefined
-  const d = curUser ? (draft && draft.id === curUser.id ? draft : draftOf(curUser)) : null
-  const gd = guard ? (gDraft ?? guardDraftOf(guard)) : null
-  const gDirty = sec === 'guard' && !!guard && !!gd && !sameGuard(gd, guardDraftOf(guard))
-  const dirty = (!!curUser && !!d && !sameDraft(d, draftOf(curUser))) || gDirty
+  // черновик помнит, какими настройки были при первой правке (formDiff.ts Edited): "Разблокировать"
+  // посреди правки приносит нынешний белый список, и чужой адрес в нем - не удаленный здесь
+  const uDraft = curUser && draft?.v.id === curUser.id ? draft : null
+  const d = uDraft?.v ?? (curUser ? draftOf(curUser) : null)
+  const gd = guard ? (gDraft?.v ?? guardDraftOf(guard)) : null
+  const gDirty = sec === 'guard' && !!gDraft && !sameGuard(gDraft.v, gDraft.was)
+  const dirty = (!!uDraft && !sameDraft(uDraft.v, uDraft.was)) || gDirty
+
+  // без списка групп выбор доступа пуст: это сбой, а не "групп пока нет"
+  const groupsNote = groupsErr
+    ? <span className="form-error small">{t('Не удалось загрузить: {e}', { e: groupsErr })}</span>
+    : groups ? undefined : <span className="muted small">{t('загрузка…')}</span>
 
   const go = (id: string) => {
     if (dirty && !window.confirm(t('Уйти без сохранения? Изменения пропадут.'))) return
@@ -212,6 +240,7 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
     setCopied('')
     setErr(null)
     setMsg(null)
+    if (groupsErr) loadGroups()
     setSec(id)
     mainRef.current?.scrollTo({ top: 0 })
   }
@@ -225,7 +254,11 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   const patch = (p: Partial<Draft>) => {
     if (!curUser) return
     setMsg(null)
-    setDraft((x) => ({ ...(x && x.id === curUser.id ? x : draftOf(curUser)), ...p }))
+    const now = draftOf(curUser)
+    setDraft((x) => {
+      const cur = x?.v.id === curUser.id ? x : null
+      return edit(cur, { ...(cur?.v ?? now), ...p }, now)
+    })
   }
 
   async function act(fn: () => Promise<string | void>) {
@@ -243,22 +276,20 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   }
   const saveAccess = () =>
     act(async () => {
-      if (!d) return
-      await updateUser(d.id, {
-        role: d.role,
-        sections: d.sections,
-        server_groups: d.server_groups,
-        site_groups: d.site_groups,
-        can_read_logs: d.role === 'viewer' && d.can_read_logs,
-      })
-      await load()
+      if (!uDraft) return
+      const saved = await updateUser(uDraft.v.id, accessPatch(uDraft.v, uDraft.was))
+      // ответ - сразу в список: не перечитается, а карточка покажет записанное
+      setOv((o) => o && { ...o, users: o.users.map((x) => (x.id === saved.id ? { ...x, ...saved } : x)) })
       setDraft(null)
+      await load()
       return t('Доступ сохранен.')
     })
   const saveGuard = () =>
     act(async () => {
-      if (!gd) return
-      setGuard(await saveLoginGuard(gd))
+      if (!gDraft) return
+      // пишется целиком: поверх нынешних настроек, чтобы не вернуть измененное в другом месте
+      const now = guardDraftOf(await getLoginGuard())
+      setGuard(await saveLoginGuard(mergeForm(gDraft.v, gDraft.was, now, { allow: (x: AllowEntry) => x.net })))
       setGDraft(null)
       return t('Защита входа сохранена.')
     })
@@ -357,10 +388,10 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   }
 
   const when = (iso: string) =>
-    new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+    new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
   // в журнале без года: записи свежие, а узкая колонка даты влезает на телефоне
   const whenShort = (iso: string) =>
-    new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const ago = (iso: string) => {
     const a = sinceShort(iso, t)
     return a ? t('{a} назад', { a }) : t('только что')
@@ -597,17 +628,21 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
                           t={t}
                         />
                         <PickList
+                          key={`s${curUser.id}`}
                           title="Группы серверов"
                           hint="не отмечено — видны все"
-                          all={groups.servers.map((g) => ({ key: g, label: g }))}
+                          all={(groups?.servers ?? []).map((g) => ({ key: g, label: g }))}
+                          empty={groupsNote}
                           value={d.server_groups}
                           onChange={(v) => patch({ server_groups: v })}
                           t={t}
                         />
                         <PickList
+                          key={`c${curUser.id}`}
                           title="Группы сайтов"
                           hint="не отмечено — видны все"
-                          all={groups.sites.map((g) => ({ key: g, label: g }))}
+                          all={(groups?.sites ?? []).map((g) => ({ key: g, label: g }))}
+                          empty={groupsNote}
                           value={d.site_groups}
                           onChange={(v) => patch({ site_groups: v })}
                           t={t}
@@ -706,7 +741,7 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
 
                 {cur.id === 'guard' &&
                   (guard && gd ? (
-                    <LoginGuardSec guard={guard} draft={gd} onDraft={(x) => (setMsg(null), setGDraft(x))} onUnban={unban} busy={busy} t={t} />
+                    <LoginGuardSec guard={guard} draft={gd} onDraft={(x) => (setMsg(null), setGDraft((g) => edit(g, x, guardDraftOf(guard))))} onUnban={unban} busy={busy} t={t} />
                   ) : (
                     <p className="muted small">{t('загрузка…')}</p>
                   ))}

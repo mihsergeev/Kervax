@@ -17,6 +17,7 @@ import {
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { CountryFlag } from './CountryFlag'
 import { useI18n } from './i18n'
+import { changedFields } from './formDiff'
 import { useEscape } from './useEscape'
 
 type Props = {
@@ -171,7 +172,9 @@ export function LocationsModal({ onClose, onUnauthorized, onOpenCheck }: Props) 
     const exit = urlChanged && test?.ok && trimmed && testedUrl === trimmed ? { exit_ip: test.exit_ip, exit_country: test.exit_country } : {}
     try {
       if (cur) {
-        await updateLocation(cur.id, { ...f, ...exit })
+        const saved = await updateLocation(cur.id, { ...changedFields(f, base), ...exit })
+        // записанное - сразу в список: не перечитается, а следующая правка сравнится с ним
+        setLocs((all) => all && all.map((x) => (x.id === saved.id ? saved : x)))
         const { l } = await reload()
         open(`l${cur.id}`, l, true)
         setMsg(t('Сохранено.'))

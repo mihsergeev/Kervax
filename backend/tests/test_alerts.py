@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from app import alerts
@@ -210,3 +212,53 @@ async def test_put_alerts_accepts_channel_values(client, auth_headers, chat, api
     r = await client.put("/api/alerts", json=empty, headers=auth_headers)
     assert r.status_code == 200, r.text
     assert r.json()["webhook"] == "" and r.json()["telegram_chat"] == ""
+
+
+async def test_put_alerts_changes_only_sent_fields(client, auth_headers):
+    """Окно, открытое до чужой правки, шлет одно свое поле: остальное остается, как его сохранили."""
+    full = {"telegram_token": "123456:TEST-token", "telegram_chat": "-100200300",
+            "webhook": "https://hook.example.test/a", "flood_threshold": 20, "muted": True,
+            "tg_buttons": True, "tz": "Asia/Almaty"}
+    assert (await client.put("/api/alerts", json=full, headers=auth_headers)).status_code == 200
+    r = await client.put("/api/alerts", json={"telegram_chat": "-100200999"}, headers=auth_headers)
+    assert r.status_code == 200, r.text
+    got = r.json()
+    assert {k: got[k] for k in full} == {**full, "telegram_chat": "-100200999"}
+    # маска и непереданное значат одно и то же, пустое по-прежнему очищает
+    r = await client.put("/api/alerts", headers=auth_headers,
+                         json={"telegram_token": "***", "webhook": "", "muted": False})
+    got = r.json()
+    assert (got["telegram_token"], got["webhook"], got["muted"]) == (full["telegram_token"], "", False)
+    assert got["flood_threshold"] == 20 and got["tz"] == "Asia/Almaty"
+    # проверка по-прежнему относится к тому, что прислали
+    r = await client.put("/api/alerts", json={"webhook": "ftp://hook.example.test"}, headers=auth_headers)
+    assert r.status_code == 400
+    # тело без единого поля ничего не меняет
+    before = (await client.get("/api/alerts", headers=auth_headers)).json()
+    assert (await client.put("/api/alerts", json={}, headers=auth_headers)).json() == before
+
+
+async def test_partial_alerts_do_not_freeze_env_values(client):
+    """Канал задан в env: правка порога не должна записать его в БД, где он перестал бы следовать env."""
+    from app import settings_store
+
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        await settings_store.update_alert_config(s, {"flood_threshold": 3})
+        raw = await settings_store.get_raw(s, settings_store.ALERTS_KEY)
+    assert json.loads(raw) == {"flood_threshold": 3}
+
+
+@pytest.mark.parametrize("path", ["server-rules", "site-rules"])
+async def test_put_rules_keeps_kinds_not_sent(client, auth_headers, path):
+    url = f"/api/alerts/{path}"
+    rules = (await client.get(url, headers=auth_headers)).json()["rules"]
+    mine, theirs = sorted(rules)[:2]
+    other = {**rules[theirs], "enabled": False, "text": "чужой текст", "scope_type": "groups", "scope": ["SHOP"]}
+    assert (await client.put(url, json={"rules": {**rules, theirs: other}}, headers=auth_headers)).status_code == 200
+    r = await client.put(url, json={"rules": {mine: {**rules[mine], "enabled": False}}}, headers=auth_headers)
+    got = r.json()["rules"]
+    assert got[theirs] == other
+    assert got[mine]["enabled"] is False
+    # полный набор по-прежнему задает все виды
+    r = await client.put(url, json={"rules": rules}, headers=auth_headers)
+    assert r.json()["rules"] == rules

@@ -1,3 +1,4 @@
+import { uiLocale } from './i18n'
 import type { Report, ReportNoise } from './api'
 import { isBackup, noiseGroups, noiseWhen, times } from './reportNoise'
 
@@ -37,9 +38,9 @@ function dur(s: number, t: T): string {
 }
 
 const when = (iso: string) =>
-  new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+  new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
 const short = (iso: string) =>
-  new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 const day = (iso: string) => `${iso.slice(8, 10)}.${iso.slice(5, 7)}`
 
 type Series = { label: string; cls: string; values: number[] }

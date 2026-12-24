@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ApiError, getServerVulns, type Server, type ServerVulns, type VulnCve, type VulnFinding } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { DEB_PKG_RE, shq } from './shell'
 
 // Важные уязвимости в пакетах сервера (backend app/vulns.py). Только справка, как и пакеты: ни
@@ -92,8 +93,8 @@ export function VulnFix({ found, proOn }: { found: VulnFinding[]; proOn: boolean
           <code className="mono">{cmd}</code>
           <button
             className="ghost small row-act"
-            onClick={() => {
-              navigator.clipboard?.writeText(cmd)
+            onClick={async () => {
+              if (!(await copyText(cmd))) return
               setCopied(true)
               window.setTimeout(() => setCopied(false), 1500)
             }}
@@ -177,7 +178,7 @@ export function VulnsCard({ server: s, onUnauthorized }: Props) {
         <>
           <div className="muted small">
             {t('Только critical и уже эксплуатируемые (CISA KEV), которые закрываются обновлением. База Canonical от {d}.', {
-              d: new Date(v.feed_gen || v.feed_ts).toLocaleDateString(),
+              d: new Date(v.feed_gen || v.feed_ts).toLocaleDateString(uiLocale()),
             })}
           </div>
           <VulnsNote v={v} />

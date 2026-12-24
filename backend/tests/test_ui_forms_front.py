@@ -153,7 +153,7 @@ def test_note_saved_with_settings_once_and_fresh(result):
     assert st["failed"] == "err" and st["afterFail"] == {"editing": True, "text": "ab", "saving": False}
     check = components("CheckDetail.tsx")["CheckDetail"]
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "const fresh = await updateCheck(check.id, body)" in check
+    assert "const fresh = await updateCheck(check.id, checkPatch(body, was, now))" in check
     assert "const fresh = await updateServer(s.id, {" in server
     for body in (check, server):
         assert "onSave={(text) => note.save(text, putNote)}" in body
@@ -168,33 +168,33 @@ def test_note_saved_with_settings_once_and_fresh(result):
 
 
 def test_window_left_open_for_the_note_counts_settings_as_saved():
-    # окно монитора: настройки записаны (PATCH шлет всю форму), а окно осталось открытым из-за заметки
+    # окно монитора: настройки записаны (PATCH шлет измененное), а окно осталось открытым из-за заметки
     # (не стали заменять чужую, 409, ошибка записи заметки): снимок "сохранено" - отправленная форма,
     # иначе "Есть несохраненные изменения" и активная "Сохранить" про уже записанное
     check = components("CheckDetail.tsx")["CheckDetail"]
-    upd = "const fresh = await updateCheck(check.id, body)"
+    upd = "const fresh = await updateCheck(check.id, checkPatch(body, was, now))"
     assert check.index(upd) < check.index("setSavedSnap(sent)") < check.index("noteDone = await saveNoteWithSettings(")
     assert check.count("setSavedSnap(") == 1
     assert "const sent = { json: JSON.stringify(body) }" in check and "savedSnap={savedSnap}" in check
     monitor = components("AddMonitor.tsx")["AddMonitor"]
-    assert "const submit = () => onSubmit(build())" in monitor
+    assert "const submit = () => onSubmit(build(), editing ? JSON.parse(snap) : base)" in monitor
     assert "const now = editing ? JSON.stringify(build()) : ''" in monitor
     assert "if (savedSnap) setSnap(savedSnap.json)" in monitor and "const dirty = editing && now !== snap" in monitor
     # окно сервера шлет разницу с эталонами (мьюты, пропуск обновлений, адрес, ретранслятор, GRE):
     # они сдвигаются на записанное вместе со снимком, иначе откат правки молча не уходил бы
     # (поведение - test_server_edit_resave_sends_diff_from_saved)
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "editBase.current = serverEditBase(s)" in server and "editSaved.current = opened" in server
+    assert "editBase.current = serverEditBase(opened)" in server and "editSaved.current = opened" in server
     submit = server[server.index("async function submitEdit"):server.index("const M = metrics")]
-    assert "const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)" in submit
+    assert "const send = serverEditSend(form, editBase.current, mutes, windows)" in submit
     wrote = submit[submit.index("const wrote = "):submit.index("const fresh = await updateServer(s.id, {")]
     assert "editBase.current = savedBase(editBase.current, form, send, step)" in wrote
     assert "editSaved.current = savedForm(editSaved.current ?? form, form, send, step)" in wrote
     assert "setSavedSnap({ json: JSON.stringify(editSaved.current) })" in wrote
     assert server.count("setSavedSnap(") == 1 and "savedSnap={savedSnap}" in server
     # шаг сдвигается, только когда его запрос прошел, и до заметки
-    order = ["const fresh = await updateServer(s.id, {", "wrote('patch')", "await setRelay(s.id, send.relay)",
-             "wrote('relay')", "await setGre(s.id, send.gre)", "wrote('gre')", "noteDone = await saveNoteWithSettings("]
+    order = ["const fresh = await updateServer(s.id, {", "wrote('patch', fresh)", "wrote('relay', await setRelay(s.id, send.relay))",
+             "wrote('gre', await setGre(s.id, send.gre))", "noteDone = await saveNoteWithSettings("]
     assert all(submit.count(x) == 1 for x in order)
     assert [submit.index(x) for x in order] == sorted(submit.index(x) for x in order)
     # сравнений со списком, который перечитывается с задержкой, и эталонов только на открытие - нет
@@ -206,28 +206,29 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
 
 
 def test_server_edit_resave_sends_diff_from_saved(result):
-    """Окно сервера осталось открытым после записи (заметка, отказ ретранслятора или GRE), список еще не
-    перечитан: повторное "Сохранить" шлет ровно разницу с записанным (serverEditBase.ts)."""
+    """Окно сервера осталось открытым после записи (заметка, отказ ретранслятора или GRE):
+    повторное "Сохранить" шлет ровно разницу с записанным (serverEditBase.ts)."""
     r = result["serverEdit"]
     assert r["first"] == {"alert_mutes": ["x", "b"], "skip_kervax_updates": True, "access_ip": "203.0.113.5",
                           "relay": {"enabled": True, "port": 0}, "gre": True}
     # откат всего: пропуск обновлений, мьют b снят, a вернулся, адрес очищен, ретранслятор и GRE выключены.
-    # Чужой мьют x остается, снятый первой записью a в старом списке не воскресает сам по себе
+    # Чужой мьют x остается
     rollback = {"skip_kervax_updates": False, "access_ip": None, "relay": {"enabled": False, "port": 0}, "gre": False}
-    assert r["second"] == {"alert_mutes": ["a", "x"], **rollback}
-    assert r["secondFresh"] == {"alert_mutes": ["x", "a"], **rollback}
+    assert r["second"] == {"alert_mutes": ["x", "a"], **rollback}
+    # снял здесь, а потом то же заглушил другой: новая правка в том же окне его не снимает
+    assert r["theirs"] == ["a", "x", "b", "c"]
     # так было без сдвига: откат сравнивался с открытием и не уходил
     assert r["unshifted"] == {"alert_mutes": ["a", "x"], "relay": None, "gre": None}
-    # повтор без правок: ничего сверх PATCH той же формы, мьют b не снимается старым списком
-    assert r["same"] == {"alert_mutes": ["x", "b"], "relay": None, "gre": None}
+    # повтор без правок: ничего сверх PATCH той же формы
+    assert r["same"] == {"alert_mutes": ["b", "x"], "relay": None, "gre": None}
     # ретранслятор отказал: PATCH записан, ретранслятор и GRE (до него не дошло) уходят повтором,
     # а откат записанного PATCH уходит как правка
-    assert r["failedBase"] == {"mutes": ["a", "b"], "skip": True, "accessIp": "203.0.113.5",
+    assert r["failedBase"] == {"mutes": ["b"], "skip": True, "accessIp": "203.0.113.5",
                                "relay": False, "relayPort": 0, "gre": False}
-    assert r["retry"] == {"alert_mutes": ["x", "b"], "relay": {"enabled": True, "port": 0}, "gre": True}
-    assert r["failedRollback"] == {"alert_mutes": ["a", "x"], "skip_kervax_updates": False, "access_ip": None,
+    assert r["retry"] == {"alert_mutes": ["b", "x"], "relay": {"enabled": True, "port": 0}, "gre": True}
+    assert r["failedRollback"] == {"alert_mutes": ["x", "a"], "skip_kervax_updates": False, "access_ip": None,
                                    "relay": None, "gre": None}
-    assert r["greRetry"] == {"alert_mutes": ["x", "b"], "relay": None, "gre": True}
+    assert r["greRetry"] == {"alert_mutes": ["b", "x"], "relay": None, "gre": True}
     assert r["portOnly"] == {"alert_mutes": ["b", "x"], "relay": {"enabled": True, "port": 9000}, "gre": None}
     # стертый порт уходит нулем один раз
     assert r["portCleared"] == {"enabled": True, "port": 0} and r["portClearedAgain"] is None
@@ -363,10 +364,10 @@ def test_note_saved_with_settings_behaviour(result):
 def test_backup_mode_switch_keeps_own_paths():
     setup = components("BackupsPage.tsx")["BackupSetupModal"]
     assert "if (m === mode) return" in setup
-    assert "curPaths.includes : curPaths.excludes" in setup
+    assert "setPaths(curPaths ? what.now[m] :" in setup
     # карточка: нажатие на уже выбранный режим не перезаписывает правку
-    assert "if (mode !== 'exclude') { setMode('exclude')" in src("BackupsPage.tsx")
-    assert "if (mode !== 'include') { setMode('include')" in src("BackupsPage.tsx")
+    assert "if (mode !== 'exclude') what.restart({ ...what.now, mode: 'exclude'" in src("BackupsPage.tsx")
+    assert "if (mode !== 'include') what.restart({ ...what.now, mode: 'include'" in src("BackupsPage.tsx")
 
 
 def test_alive_ref_survives_strict_mode():
@@ -384,7 +385,8 @@ def test_retention_shrink_asks(result):
     # группы нет в overview: текущий срок неизвестен, не считаем его нулем и спрашиваем
     assert cuts["missing"] == [{"id": "chk", "from": None, "to": 30}]
     body = components("RetentionModal.tsx")["RetentionModal"]
-    assert "retentionCuts(want, (id) => group(id)?.days)" in body
+    # спрашивает против записанного сейчас, а не против сроков на открытии окна
+    assert "retentionCuts(next, (id) => (id === 'srv' ? now.server_days : now.sample_days))" in body
     assert "текущий срок панель не сообщила" in body and "было {from} дн., станет {d} дн." in body
     assert "Math.min(...cut)" not in body
 
@@ -642,7 +644,7 @@ def test_command_wait_stops_when_card_closes(name, comp):
 
 
 @pytest.mark.parametrize(("name", "comp", "n"), [
-    ("BackupsPage.tsx", "ManageSection", 3),
+    ("BackupsPage.tsx", "ManageSection", 2),
     ("BackupsPage.tsx", "BackupModal", 1),
     ("BackupsPage.tsx", "RestServerUpdate", 1),
     ("CoverageAudit.tsx", "CoverageAudit", 1),
@@ -677,15 +679,17 @@ def test_backup_command_wait_takes_signal(name, tries):
     assert "setTimeout" not in run
     assert re.search(rf"return waitCommand\(c, [\s\S]*?, {tries}, signal, 400\)", run)
     calls = re.findall(r"await runAndWait\(([^\n]*)\)\n", src(name))
-    assert calls and all(c.rstrip(")").endswith("signal") or c.endswith("pathsDirty ? undefined : signal") for c in calls), calls
+    assert calls and all(c.rstrip(")").endswith("signal") for c in calls), calls
 
 
 def test_backup_save_finishes_after_close():
-    # расписание и пути - одно сохранение: пути уходят после ответа по расписанию, закрытие карточки
-    # не обрывает его на середине
+    # расписание и пути - одно сохранение: закрыли карточку - неотправленная команда уходит сразу, а итог
+    # обеих досматривается, пока вход тот же
     save = components("BackupsPage.tsx")["ManageSection"]
-    assert "{ action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)" in save
-    assert "{ action: 'set_paths', mode, paths: curList }, signal)" in save
+    assert "left = true\n      onChanged()" in save
+    assert "w.mark = w.sent(); post(w).catch(() => undefined)" in save
+    assert "await waitCommand(c, poll, 60, undefined, 400)" in save
+    assert "if (getToken() !== token) throw new DOMException(" in save
 
 
 def test_autoban_command_wait_takes_signal():

@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { ApiError, getRetentionOverview, putRetention, type RetentionGroup, type RetentionOverview } from './api'
+import { ApiError, getRetention, getRetentionOverview, putRetention, type RetentionGroup, type Retention, type RetentionOverview } from './api'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
+import { rebase } from './formDiff'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { fmtBytes } from './units'
@@ -129,21 +130,19 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
     setWant((w) => ({ ...w, [id]: Math.max(1, Math.min(3650, Math.round(d) || 1)) }))
   }
   async function save() {
-    // меньший срок необратимо удаляет историю: случайно стертое поле превращалось в "1 день"
-    // называем каждую группу; группы нет в overview - текущий срок неизвестен, тоже спрашиваем
-    const cuts = retentionCuts(want, (id) => group(id)?.days)
-    const list = cuts
-      .map((c) => c.from == null
-        ? t('{g}: текущий срок панель не сообщила, станет {d} дн.', { g: t(GROUP[c.id].label), d: c.to })
-        : t('{g}: было {from} дн., станет {d} дн.', { g: t(GROUP[c.id].label), from: c.from, d: c.to }))
-      .join('\n')
-    if (cuts.length && !window.confirm(t('Срок хранения уменьшается: записи старше нового срока удалятся при ближайшей чистке и не вернутся.\n{list}\nСохранить?', { list })))
-      return
     setBusy(true)
     setErr(null)
     setMsg(null)
     try {
-      await putRetention({ server_days: want.srv, sample_days: want.chk })
+      // пишется целиком, а меньший срок удаляет историю: сверяемся с нынешними сроками, их могли
+      // поменять в другом месте. Нетронутый срок остается каким стал
+      const now = await getRetention()
+      const next = rebase(want, saved, { srv: now.server_days, chk: now.sample_days })
+      if (!confirmCuts(next, now)) return
+      await putRetention({ server_days: next.srv, sample_days: next.chk })
+      // записанное - сразу в сводку: не перечитается, а следующая правка сравнится с ним
+      setOv((o) => o && { ...o, groups: o.groups.map((g) => ({ ...g, days: next[g.id as Gid] ?? g.days })) })
+      setWant(next)
       const r = await getRetentionOverview()
       setOv(r)
       setWant(daysOf(r))
@@ -154,6 +153,17 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
     } finally {
       setBusy(false)
     }
+  }
+  function confirmCuts(next: Want, now: Retention): boolean {
+    // меньший срок необратимо удаляет историю: случайно стертое поле превращалось в "1 день"
+    // называем каждую группу; группы нет в overview - текущий срок неизвестен, тоже спрашиваем
+    const cuts = retentionCuts(next, (id) => (id === 'srv' ? now.server_days : now.sample_days))
+    const list = cuts
+      .map((c) => c.from == null
+        ? t('{g}: текущий срок панель не сообщила, станет {d} дн.', { g: t(GROUP[c.id].label), d: c.to })
+        : t('{g}: было {from} дн., станет {d} дн.', { g: t(GROUP[c.id].label), from: c.from, d: c.to }))
+      .join('\n')
+    return !cuts.length || window.confirm(t('Срок хранения уменьшается: записи старше нового срока удалятся при ближайшей чистке и не вернутся.\n{list}\nСохранить?', { list }))
   }
 
   const fmt = (n: number | null | undefined) => (n == null ? '-' : fmtBytes(n, '0'))
@@ -198,7 +208,7 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
     // за сколько дней накоплено: у свежей установки меньше срока
     const span = Math.max(1, Math.round(g.span_days))
     const oldest = g.oldest
-      ? new Date(g.oldest).toLocaleDateString([], { day: '2-digit', month: '2-digit', year: 'numeric' })
+      ? new Date(g.oldest).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit', year: 'numeric' })
       : ''
     return (
       <div className="srv-sec">
@@ -242,7 +252,7 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
             {g.parts.map((p) => (
               <tr key={p.key}>
                 <td>{t(PART[p.key] ?? p.key)}</td>
-                <td className="num muted">{p.rows != null ? t('{n} записей', { n: p.rows.toLocaleString() }) : ''}</td>
+                <td className="num muted">{p.rows != null ? t('{n} записей', { n: p.rows.toLocaleString(uiLocale()) }) : ''}</td>
                 <td className="num">{fmt(p.bytes)}</td>
               </tr>
             ))}

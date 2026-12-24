@@ -17,6 +17,7 @@ import {
   retirementCandidates,
   retireApplication,
   snoozeCheck,
+  getCheck,
   updateCheck,
   type Check,
   type CheckForm,
@@ -35,8 +36,13 @@ import { SnoozeControl } from './SnoozeControl'
 import { ExpirySnoozePick, ExpirySnoozeState, expEntry, expHidden, type ExpKind } from './ExpirySnooze'
 import { StackedAreaChart } from './charts/StackedAreaChart'
 import { StatusBar, type BarStatus } from './charts/StatusBar'
-import { currentLang, useI18n } from './i18n'
+import { uiLocale, currentLang, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
+import { same } from './formDiff'
+import { readReq } from './readMark'
+import { useKnown } from './useLive'
+import { checkPatch } from './checkPatch'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
@@ -72,7 +78,7 @@ const WINDOWS: { key: string; label: string; hours: number }[] = [
 ]
 
 function fmtDateTime(ts: string): string {
-  return new Date(ts).toLocaleString([], {
+  return new Date(ts).toLocaleString(uiLocale(), {
     day: '2-digit',
     month: '2-digit',
     hour: '2-digit',
@@ -240,6 +246,8 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   useEscape(onClose, !editing && !retireOpen)
   const [snoozing, setSnoozing] = useState(false)
   const [form, setForm] = useState<CheckForm | null>(null)
+  // настройки, какими они записаны: список после сохранения еще старый (useLive.ts useKnown)
+  const stored = useKnown(checkToForm(check), { req: readReq(check) })
   const [saving, setSaving] = useState(false)
   const [savedSnap, setSavedSnap] = useState<{ json: string }>() // отправленная форма, настройки записаны
   const [saveErr, setSaveErr] = useState<string | null>(null)
@@ -248,7 +256,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   // раздел окна правки, с которого открыть: заметку - со значка заметки, алерты - из раздела алертов
   const [editSec, setEditSec] = useState<string | undefined>()
   const startEdit = (sec?: string) => {
-    setForm(checkToForm(check))
+    setForm(stored.now)
     setSaveErr(null)
     setSaveErrFields([])
     setEditSec(sec)
@@ -288,16 +296,17 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     if (m) setSaveErr(m)
   }
 
-  const submitEdit = async (next?: CheckForm) => {
-    const body = next ?? form
-    if (!body) return
+  const submitEdit = async (body: CheckForm, was: CheckForm) => {
     const sent = { json: JSON.stringify(body) }
     setSaving(true)
     setSaveErr(null)
     dropKept(note)
     setSaveErrFields([])
     try {
-      const fresh = await updateCheck(check.id, body)
+      // заглушки - поверх нынешних, а не последнего опроса: заглушенное в другом месте не пропадет
+      const now = same(body.alert_mutes, was.alert_mutes) ? stored.now : checkToForm(await getCheck(check.id))
+      const fresh = await updateCheck(check.id, checkPatch(body, was, now))
+      stored.saved(checkToForm(fresh))
       // настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
       setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала
@@ -513,9 +522,9 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   const fmtX =
     hours <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
 
   const nowMs = Date.now()
   const segments: { status: BarStatus; title: string }[] =
@@ -907,7 +916,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
 
             {cur.id === 'loc' && (
               <div className="srv-sec">
-                <div className="loc-results">
+                <div className="loc-results loc-mon">
                   {locs.map((r) => (
                     <button
                       key={r.location_id}
@@ -951,7 +960,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
                 {(check.extra_paths ?? []).length > 0 && (
                   <div className="detail-locs">
                     <div className="chart-cap">{t('Дополнительные пути')}</div>
-                    <div className="loc-results">
+                    <div className="loc-results loc-mon">
                       {paths.map((r) => (
                         <div key={r.path} className="loc-res">
                           <span className={`sdot sdot-${r.status === 'pending' || r.status === 'skipped' ? 'unknown' : r.status}`} />
@@ -975,7 +984,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
                 {check.check_all_ips && (
                   <div className="detail-locs">
                     <div className="chart-cap">{t('IP-адреса домена')}</div>
-                    <div className="loc-results">
+                    <div className="loc-results loc-mon">
                       {ips.map((r) => (
                         <button
                           key={r.ip}
@@ -1431,9 +1440,9 @@ function CheckChartModal({
   const fmtT =
     spanH <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
   const title = isCert
     ? t('Осталось дней сертификата')
     : ip
@@ -1592,7 +1601,7 @@ function RunVerdict({ run, onClose }: { run: RunState; onClose: () => void }) {
         ? t('проверено изнутри сервера {srv}', { srv: r.run_server })
         : t('проверено из панели')
     const when = r.run_at
-      ? new Date(r.run_at).toLocaleTimeString([], {
+      ? new Date(r.run_at).toLocaleTimeString(uiLocale(), {
           hour: '2-digit', minute: '2-digit', second: '2-digit',
         })
       : ''
@@ -1665,11 +1674,11 @@ function PushInfo({ check, canEdit }: { check: Check; canEdit: boolean }) {
       setBusy(false)
     }
   }
-  const copy = (s: string) => navigator.clipboard?.writeText(s)
+  const copy = (s: string) => void copyText(s)
   const last = (
     <div className="muted small">
       {check.push_at
-        ? t('Последний сигнал: {when}', { when: new Date(check.push_at).toLocaleString() })
+        ? t('Последний сигнал: {when}', { when: new Date(check.push_at).toLocaleString(uiLocale()) })
         : t('Сигнала еще не было')}
       {check.push_fail ? ` · ${t('скрипт сообщил об ошибке: {msg}', { msg: check.push_fail })}` : ''}
     </div>

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { muteServerServices, type Server } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { srvServicesMuted } from './serverUtils'
 import { toastError } from './toast'
 
@@ -30,13 +30,13 @@ export function ServicesMuteBar({ server, canEdit, onChanged, compact = false }:
     }
   }
   const fmt = (u: string) =>
-    new Date(u).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(u).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const note = t('Молчат поды, контейнеры, юниты, очереди, базы, 5xx и ошибки в логах. Недоступность, CPU, память, диски и бэкапы алертят как обычно')
   if (m) {
     return (
       <div className="snooze-bar">
         <div className="snooze-row">
-          <span className="snooze-on" title={m.at ? new Date(m.at).toLocaleString() : undefined}>
+          <span className="snooze-on" title={m.at ? new Date(m.at).toLocaleString(uiLocale()) : undefined}>
             🔕 {t('Сервисные алерты молчат')} {m.until ? t('до {t}', { t: fmt(m.until) }) : t('бессрочно')}
             {m.by ? ` · ${t('включил {who}', { who: m.by })}` : ''}
           </span>

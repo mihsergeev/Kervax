@@ -39,6 +39,7 @@ import {
   snoozeServerAlert,
   scanExposure,
   ackChanges,
+  getServer,
   updateServer,
   muteServerKeys,
   type AccessAccount,
@@ -81,7 +82,9 @@ import { agentTrialTip, diskHealth, diskUsage, fmtSetupVersion, limText, memLimF
 import { OsIcon } from './osIcon'
 import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
-import { currentLang, useI18n } from './i18n'
+import { uiLocale, tr, currentLang, useI18n } from './i18n'
+import { copyText } from './clipboard'
+import { changedFields, same } from './formDiff'
 import { readPref, savePref } from './localPref'
 import { useEscape } from './useEscape'
 import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSignal, waitCommand } from './poll'
@@ -89,7 +92,7 @@ import { ServerDeleteDialog } from './ServerDeleteDialog'
 import { toastError } from './toast'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { ServicesMuteBar } from './ServicesMute'
-import { CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { OfflineNote, CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { fmtBytes, fmtDur, rateUnits, timeUnits } from './units'
 import { systemdUnitArg } from './shell'
 import {
@@ -150,7 +153,9 @@ import { FixedDialog, FIX_KINDS } from './FixedDialog'
 import { AgentUpdRow, agentBehind, hostOf, useFleetRollout } from './FleetUpdate'
 import { MaintBanner, MaintChip } from './MaintModal'
 import { ServerEditModal, type ServerEditForm } from './ServerEdit'
-import { savedBase, savedForm, serverEditBase, serverEditSend } from './serverEditBase'
+import { savedBase, savedForm, serverEditBase, serverEditSend, serverForm, serverPatch } from './serverEditBase'
+import { readReq } from './readMark'
+import { useKnown } from './useLive'
 import { AutobanSection } from './AutobanSection'
 
 type MetricKey =
@@ -956,7 +961,7 @@ function serverSecInfo(c: {
   ok.proc = top ? t('больше всех CPU: {name}, {p}', { name: top.comm, p: `${top.cpu.toFixed(1)}%` }) : ''
   const last = s.changes?.log?.[0]
   ok.changes = last
-    ? t('последнее: {text}, {d}', { text: last.text, d: new Date(last.ts).toLocaleDateString() })
+    ? t('последнее: {text}, {d}', { text: last.text, d: new Date(last.ts).toLocaleDateString(uiLocale()) })
     : t('изменений не было')
   const wr = webRate(r)
   ok.web = wr
@@ -1003,7 +1008,7 @@ function DayBlock({ day, onMore }: { day: TimelineResult | null; onMore: () => v
   const gone = evs.filter((e) => e.cat === 'alert' && e.recovery).length
   const ch = evs.length - up - gone
   const when = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   return (
     <div className="day-box">
       <div className="day-head">
@@ -1271,7 +1276,7 @@ function OomMute({ server: s, culprit, onChanged }: { server: Server; culprit: s
       .map(([key, until]) => ({ key, until })),
   ]
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const label = (k: string) =>
     k === 'oom' ? t('любой OOM') : t('OOM из-за {n}', { n: oomCulpritLabel(k.slice(OOM_MUTE.length), t, true) })
   const mute = async (kind: string, hours: number) => {
@@ -1365,13 +1370,14 @@ function OomBlock({
 }) {
   const { t } = useI18n()
   const [legacy, setLegacy] = useState<OomEvent[] | null>(null)
+  const [legacyErr, setLegacyErr] = useState('')
   const none = eps != null && eps.length === 0
   useEffect(() => {
     if (!none) return
     let alive = true
     serverOomEvents(s.id, 50)
       .then((e) => alive && setLegacy(e))
-      .catch(() => alive && setLegacy([]))
+      .catch((e) => alive && setLegacyErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
     return () => {
       alive = false
     }
@@ -1379,9 +1385,9 @@ function OomBlock({
   useEffect(() => {
     if (open) document.getElementById(`oom-ep-${open}`)?.scrollIntoView({ block: 'center' })
   }, [open, eps])
-  if (eps == null || (!eps.length && !legacy?.length)) return null
+  if (eps == null || (!eps.length && !legacy?.length && !legacyErr)) return null
   const when = (ts: number) =>
-    new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const kb = (v?: number | null) => (v == null ? '—' : fmtBytes(v * 1024))
   return (
     <div className="chart-card net-card net-card-wide" id="mcard-oom">
@@ -1390,7 +1396,8 @@ function OomBlock({
         {eps.length > 0 && <span className="muted small">{t('за 30 дней: {n}', { n: eps.length })}</span>}
       </div>
       {eps.length > 0 && <OomMute server={s} culprit={s.oom?.culprit || eps[0].culprit || ''} onChanged={onChanged} />}
-      {!eps.length && legacy && (
+      {!eps.length && legacyErr && <div className="form-error small">{t('Не удалось загрузить: {e}', { e: legacyErr })}</div>}
+      {!eps.length && !!legacy?.length && (
         <>
           <div className="muted small du-note">
             {t('Кто занимал память и какие службы задело, видно с helper units-setup 0.5. Пока только счетчик агента:')}
@@ -1568,6 +1575,11 @@ function WebErrorList({
   const serverId = s.id
   const { isViewer } = useAuth()
   const [rows, setRows] = useState<WebErrorRow[] | null>(null)
+  const [loadErr, setLoadErr] = useState('')
+  const actFail = (e: unknown) => {
+    if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+    toastError(e)
+  }
   const [picking, setPicking] = useState<string | null>(null) // лог, для которого выбирают срок
   const [openLines, setOpenLines] = useState<string | null>(null) // у какого лога раскрыты строки
   // Все строки с 5xx лога за сутки одним файлом: смотреть ошибку, не заходя на сервер
@@ -1583,7 +1595,7 @@ function WebErrorList({
       a.click()
       URL.revokeObjectURL(url)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) onUnauthorized()
+      actFail(e)
     }
   }
   const [busy, setBusy] = useState(false)
@@ -1612,8 +1624,13 @@ function WebErrorList({
     let alive = true
     const load = () =>
       serverWebErrors(serverId, 24)
-        .then((r) => alive && setRows(r))
-        .catch(() => alive && setRows([]))
+        .then((r) => {
+          if (!alive) return
+          setRows(r)
+          setLoadErr('')
+        })
+        // не загрузилось - это не "ошибок не было": прежние строки остаются
+        .catch((e) => alive && setLoadErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
     load()
     const id = window.setInterval(load, 60000)
     return () => {
@@ -1621,16 +1638,17 @@ function WebErrorList({
       window.clearInterval(id)
     }
   }, [serverId])
-  if (rows == null) return null
+  if (rows == null && !loadErr) return null
+  const failed = loadErr && <div className="form-error small">{t('Не удалось загрузить: {e}', { e: loadErr })}</div>
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
-  if (rows.length === 0)
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  if (!rows?.length)
     return (
       <div className="chart-card net-card net-card-wide">
         <div className="net-head">
           <div className="chart-cap">{t('Ответы 5xx за сутки')}</div>
         </div>
-        <div className="muted small">{t('За сутки ответов 5xx не было.')}</div>
+        {failed || <div className="muted small">{t('За сутки ответов 5xx не было.')}</div>}
       </div>
     )
   return (
@@ -1639,6 +1657,7 @@ function WebErrorList({
         <div className="chart-cap">{t('Ответы 5xx за сутки')}</div>
         <span className="muted small">{t('по логам веб-сервера')}</span>
       </div>
+      {failed}
       {rows.map((r) => {
         const codes = Object.entries(r.codes || {}).sort((a, b) => b[1] - a[1])
         const kind = WEB_MUTE + (r.key || r.label || r.log)
@@ -2664,8 +2683,8 @@ function DkCopy({ text }: { text: string }) {
   return (
     <button
       className="dk-link"
-      onClick={() => {
-        navigator.clipboard?.writeText(text)
+      onClick={async () => {
+        if (!(await copyText(text))) return
         setOk(true)
         window.setTimeout(() => setOk(false), 1500)
       }}
@@ -3189,7 +3208,7 @@ function MemLimitsCard({ server: s, isViewer, onChanged }: { server: Server; isV
   const ml = s.mem_limits
   if (!ml || (!ml.bad.length && !ml.near.length && !ml.past.length)) return null
   const kindName = { docker: t('контейнер'), pod: t('под'), unit: t('юнит') }
-  const hm = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '')
+  const hm = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' }) : '')
   const advice = { docker: t('поднимите лимит памяти контейнера (mem_limit)'), pod: t('поднимите limit памяти пода'), unit: t('поднимите MemoryMax / MemoryHigh юнита') }
   const setDecided = async (key: string, on: boolean) => {
     if (on && !window.confirm(t('Так задумано: этот лимит памяти оставить как есть? Панель перестанет алертить по нему.'))) return
@@ -3477,7 +3496,7 @@ function MemNow({ server: s }: { server: Server }) {
           <NetTile
             label={t('OOM за 7 дней')}
             value={String(s.oom.n7)}
-            sub={s.oom.n7 > 0 && s.oom.last_at ? t('последний {d}', { d: new Date(s.oom.last_at * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }) : undefined}
+            sub={s.oom.n7 > 0 && s.oom.last_at ? t('последний {d}', { d: new Date(s.oom.last_at * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }) : undefined}
             tone={s.oom.n7 > 0 ? 'bad' : 'ok'}
           />
         )}
@@ -3792,7 +3811,7 @@ function OsUpdates({ server: s, onChanged }: { server: Server; onChanged: () => 
       .catch((e) => setAllErr(e instanceof Error ? e.message : t('Ошибка')))
       .finally(() => setBusyAll(false))
   }
-  const day = (ts?: number) => (ts ? new Date(ts * 1000).toLocaleDateString() : '')
+  const day = (ts?: number) => (ts ? new Date(ts * 1000).toLocaleDateString(uiLocale()) : '')
   const unatt = u?.unatt === 'on' ? t('включены') : u?.unatt === 'off' ? t('выключены') : u?.unatt === 'none' ? t('не установлены') : ''
   return (
     <div className="net-cards osupd-cards">
@@ -3911,7 +3930,7 @@ function ChangesFeed({ server: s, onChanged }: { server: Server; onChanged: () =
     }
   }
   const when = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' })
   return (
     <div className="chart-card net-card net-card-wide" id="mcard-changes">
       <div className="net-head">
@@ -3936,7 +3955,7 @@ function ChangesFeed({ server: s, onChanged }: { server: Server; onChanged: () =
             const hot = e.alert && e.ts > ack
             return (
               <div key={i} className={`ch-row${hot ? ' ch-row-hot' : ''}`}>
-                <span className="ch-time mono muted" title={new Date(e.ts).toLocaleString()}>{when(e.ts)}</span>
+                <span className="ch-time mono muted" title={new Date(e.ts).toLocaleString(uiLocale())}>{when(e.ts)}</span>
                 <span className={`ch-text${hot ? ' t-down' : ''}`}>
                   {CHANGE_ICON[e.kind] ?? ''} {e.text}
                 </span>
@@ -4759,7 +4778,7 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
               </div>
               <div className="acc-side">
                 <div className={`acc-last ${a.stale && !a.muted ? 't-degraded' : 'muted'}`}>
-                  {a.last ? t('вход {d}', { d: new Date(a.last * 1000).toLocaleDateString() }) : a.last === null ? t('вход неизвестен') : t('не входили')}
+                  {a.last ? t('вход {d}', { d: new Date(a.last * 1000).toLocaleDateString(uiLocale()) }) : a.last === null ? t('вход неизвестен') : t('не входили')}
                 </div>
                 {fix.length > 0 && (
                   <button className="ghost small row-act acc-act" onClick={() => setOpen(open === a.name ? '' : a.name)}>
@@ -4782,7 +4801,7 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
       )}
       <div className="net-foot">
         {t('Входы по журналу sshd видны с {d}.', {
-          d: v.seen_since ? new Date(v.seen_since * 1000).toLocaleDateString() : '-',
+          d: v.seen_since ? new Date(v.seen_since * 1000).toLocaleDateString(uiLocale()) : '-',
         })}
       </div>
     </div>
@@ -4823,7 +4842,7 @@ function NoBootUnits({ server: s, onChanged }: { server: Server; onChanged: () =
             )}
             {u.started > 0 && (
               <span className="muted small nb-since">
-                {t('работает с {d}', { d: new Date(u.started * 1000).toLocaleDateString() })}
+                {t('работает с {d}', { d: new Date(u.started * 1000).toLocaleDateString(uiLocale()) })}
               </span>
             )}
             {!isViewer && (
@@ -5012,7 +5031,7 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   // убит OOM (app/oom.py): причина и ссылка на эпизод, строка ядра в логе. Менеджер сессии
   // пользователя (user@N.service) - не служба: серым и в конце
   const oomOf = (u: FailedUnit) => s.oom?.units?.[u.unit]
@@ -6342,12 +6361,7 @@ export function InstallModal({
   }
   useEscape(close)
   const copy = async (text: string, what: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(what)
-    } catch {
-      setCopied('')
-    }
+    setCopied((await copyText(text)) ? what : '')
   }
   return (
     <div className="modal-backdrop">
@@ -6590,7 +6604,7 @@ function SnoozeBar({
   const now = Date.now()
   const labelOf = (k: string) => muteKindLabel(k, t) ?? SNOOZE_KINDS.find((x) => x.k === k)?.label ?? k
   const fmt = (u: string) =>
-    new Date(u).toLocaleString([], {
+    new Date(u).toLocaleString(uiLocale(), {
       day: '2-digit',
       month: '2-digit',
       hour: '2-digit',
@@ -6778,6 +6792,7 @@ function ServerChartModal({
   const [hours, setHours] = useState(6)
   const [zoom, setZoom] = useState<{ from: number; to: number } | null>(null)
   const [metrics, setMetrics] = useState<ServerMetric[] | null>(null)
+  const [metErr, setMetErr] = useState<string | null>(null)
   // высота развёрнутого графика — под вьюпорт (реагирует на ресайз)
   const [vh, setVh] = useState(() => window.innerHeight)
   useEffect(() => {
@@ -6789,9 +6804,12 @@ function ServerChartModal({
 
   useEffect(() => {
     setMetrics(null)
+    setMetErr(null)
     let alive = true // ответ за прошлый период или зум не перетирает выбранный
     const run = (signal: AbortSignal) =>
-      serverMetrics(server.id, hours, zoom ?? undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+      serverMetrics(server.id, hours, zoom ?? undefined, signal)
+        .then((v) => { if (alive) { setMetrics(v); setMetErr(null) } })
+        .catch((e) => { if (alive && !isAbort(e, signal)) setMetErr(e instanceof Error && e.message ? e.message : tr('Ошибка')) })
     // на зуме не автообновляем — фиксированное окно; неделя и больше - раз в минуту (poll.ts)
     const stop = startTicker(run, zoom ? null : metricsEvery(hours, 15000), browserEnv())
     return () => {
@@ -6806,9 +6824,9 @@ function ServerChartModal({
   const fmtT =
     spanH <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
   const setWindow = (h: number) => {
     setZoom(null)
     setHours(h)
@@ -6856,7 +6874,7 @@ function ServerChartModal({
         </div>
 
         {metrics == null ? (
-          <div className="chart-empty">{t('загрузка…')}</div>
+          <div className={`chart-empty${metErr ? ' form-error' : ''}`}>{metErr ? t('Не удалось загрузить: {e}', { e: metErr }) : t('загрузка…')}</div>
         ) : mc.ts.length ? (
           <StackedAreaChart
             ts={mc.ts}
@@ -6944,6 +6962,7 @@ function ServerDetail({
     }
   }
   const [metrics, setMetrics] = useState<ServerMetric[] | null>(null)
+  const [metErr, setMetErr] = useState<string | null>(null)
   const [hours, setHours] = useState(6)
   const [zoomKey, setZoomKey] = useState<MetricKey | null>(null)
   const [editing, setEditing] = useState(false)
@@ -6973,6 +6992,8 @@ function ServerDetail({
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
   // с чем сравнивать форму при записи: на открытии - сервер из списка, после записи - записанное
+  // настройки, какими они записаны: список после сохранения еще старый (useLive.ts useKnown)
+  const stored = useKnown(serverForm(s), { req: readReq(s) })
   const editBase = useRef(serverEditBase({}))
   const editSaved = useRef<ServerEditForm | null>(null) // записанная форма, на открытии - форма открытия
   const [savedSnap, setSavedSnap] = useState<{ json: string }>() // она же для окна, оно осталось открытым
@@ -6986,10 +7007,13 @@ function ServerDetail({
 
   useEffect(() => {
     setMetrics(null)
+    setMetErr(null)
     // поздний ответ за прошлый период не должен лечь на выбранный ("90д", потом сразу "1ч")
     let alive = true
     const run = (signal: AbortSignal) =>
-      serverMetrics(s.id, hours, undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+      serverMetrics(s.id, hours, undefined, signal)
+        .then((v) => { if (alive) { setMetrics(v); setMetErr(null) } })
+        .catch((e) => { if (alive && !isAbort(e, signal)) setMetErr(e instanceof Error && e.message ? e.message : tr('Ошибка')) })
     // без наложения и паузой в фоне; неделя и больше - раз в минуту (poll.ts)
     const stop = startTicker(run, metricsEvery(hours, 12000), browserEnv())
     return () => {
@@ -7114,35 +7138,9 @@ function ServerDetail({
 
   function startEdit(sec = 'srv') {
     setEditSec(sec)
-    const opened: ServerEditForm = {
-      name: s.name,
-      group_name: s.group_name,
-      agent_ip: s.agent_ip ?? '',
-      access_ip: s.access_ip ?? '',
-      agent_source_ips: (s.agent_source_ips ?? []).join('\n'),
-      cpu_alert_percent: s.cpu_alert_percent,
-      mem_alert_percent: s.mem_alert_percent,
-      disk_alert_percent: s.disk_alert_percent,
-      disk_warn_percent: s.disk_warn_percent,
-      disk_crit_percent: s.disk_crit_percent,
-      disk_autofix: !!s.disk_autofix,
-      temp_alert_c: s.temp_alert_c,
-      conntrack_alert_percent: s.conntrack_alert_percent,
-      db_conn_alert_percent: s.db_conn_alert_percent,
-      web_5xx_alert_percent: s.web_5xx_alert_percent ?? 0.05,
-      kube_expiry_warn_days: (s.kube_expiry_warn_days ?? []).join(', '),
-      disk_temp_alert_c: s.disk_temp_alert_c,
-      alert_mutes: s.alert_mutes ?? [],
-      offline_after_seconds: s.offline_after_seconds,
-      alert_sustain_min: Math.round((s.alert_sustain_seconds ?? 900) / 60),
-      relay_enabled: !!s.relay_enabled,
-      relay_port: s.relay_port ?? 0,
-      gre_enabled: !!s.gre_enabled,
-      alert_mode: s.alert_mode ?? 'prod',
-      skip_kervax_updates: !!s.skip_kervax_updates,
-    }
+    const opened = stored.now
     setForm(opened)
-    editBase.current = serverEditBase(s)
+    editBase.current = serverEditBase(opened)
     editSaved.current = opened
     setSaveErr(null)
     setEditing(true)
@@ -7154,48 +7152,30 @@ function ServerDetail({
     setSaveErr(null)
     dropKept(note)
     try {
-      // пустое поле не отправляем (остается как было), дробь в целом пороге округляем
-      const int = (x: number) => (Number.isFinite(x) ? Math.round(x) : undefined)
       // мьюты, пропуск обновлений, адрес, ретранслятор и GRE - разница с эталоном (serverEditBase.ts):
-      // мьюты поверх нынешних из списка - заглушенное за это время в другом месте не пропадет
-      const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)
+      // мьюты поверх нынешних, а не последнего опроса - заглушенное в другом месте не пропадет
+      const was = editSaved.current ?? form
+      const mutes = same(form.alert_mutes, was.alert_mutes) ? stored.now.alert_mutes : (await getServer(s.id)).alert_mutes ?? []
+      const send = serverEditSend(form, editBase.current, mutes, windows)
       // запрос прошел: записанное - новый эталон и снимок "сохранено" окна. Окно может остаться
       // открытым (отказ ретранслятора или GRE, заметка), а список перечитывается с задержкой
-      const wrote = (step: 'patch' | 'relay' | 'gre') => {
+      const wrote = (step: 'patch' | 'relay' | 'gre', fresh: Server) => {
+        stored.saved(serverForm(fresh))
         editBase.current = savedBase(editBase.current, form, send, step)
         editSaved.current = savedForm(editSaved.current ?? form, form, send, step)
         setSavedSnap({ json: JSON.stringify(editSaved.current) })
       }
       const fresh = await updateServer(s.id, {
-        name: form.name.trim(),
+        ...changedFields(serverPatch(form), serverPatch(was)),
         skip_kervax_updates: send.skip_kervax_updates,
-        group_name: form.group_name.trim(),
-        agent_ip: form.agent_ip.trim(),
         access_ip: send.access_ip,
-        agent_source_ips: form.agent_source_ips.split(/\r?\n/).map((ip) => ip.trim()).filter(Boolean),
-        cpu_alert_percent: int(form.cpu_alert_percent),
-        mem_alert_percent: int(form.mem_alert_percent),
-        disk_alert_percent: int(form.disk_alert_percent),
-        disk_warn_percent: int(form.disk_warn_percent),
-        disk_crit_percent: int(form.disk_crit_percent),
-        disk_autofix: form.disk_autofix,
-        temp_alert_c: int(form.temp_alert_c),
-        conntrack_alert_percent: int(form.conntrack_alert_percent),
-        db_conn_alert_percent: int(form.db_conn_alert_percent),
-        web_5xx_alert_percent: Number.isFinite(form.web_5xx_alert_percent) ? form.web_5xx_alert_percent : undefined,
-        kube_expiry_warn_days: form.kube_expiry_warn_days.split(/[^0-9]+/).filter(Boolean).map(Number),
-        disk_temp_alert_c: int(form.disk_temp_alert_c),
-        alert_mutes: send.alert_mutes,
-        offline_after_seconds: int(form.offline_after_seconds),
-        alert_sustain_seconds: Number.isFinite(form.alert_sustain_min) ? Math.max(0, Math.round(form.alert_sustain_min * 60)) : undefined,
-        alert_mode: form.alert_mode,
+        alert_mutes: same(form.alert_mutes, was.alert_mutes) ? undefined : send.alert_mutes,
       })
-      wrote('patch')
+      wrote('patch', fresh)
       // ретранслятор отдельно: панель проверяет, что сервер сам достает до нее, и может отказать
       if (send.relay)
         try {
-          await setRelay(s.id, send.relay)
-          wrote('relay')
+          wrote('relay', await setRelay(s.id, send.relay))
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged() // остальное уже сохранено
@@ -7205,8 +7185,7 @@ function ServerDetail({
       // GRE так же отдельно: панель проверяет, что адрес сервера известен, и выделяет сеть туннеля
       if (send.gre !== null)
         try {
-          await setGre(s.id, send.gre)
-          wrote('gre')
+          wrote('gre', await setGre(s.id, send.gre))
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged()
@@ -7246,9 +7225,9 @@ function ServerDetail({
   const fmtT =
     hours <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
   // абсолютные значения для аннотаций под графиками (текущий снимок).
   // «доступно» = сколько реально можно ещё занять (free + реклеймящийся кэш),
   // как `free -h` available — агент шлёт mem_used = total - available.
@@ -7291,7 +7270,7 @@ function ServerDetail({
           <span className="chart-expand" title={t('Открыть на весь экран')}>⤢</span>
         </button>
         {metrics == null ? (
-          <div className="chart-empty">{t('загрузка…')}</div>
+          <div className={`chart-empty${metErr ? ' form-error' : ''}`}>{metErr ? t('Не удалось загрузить: {e}', { e: metErr }) : t('загрузка…')}</div>
         ) : mc.ts.length ? (
           <StackedAreaChart
             ts={mc.ts}
@@ -7492,21 +7471,7 @@ function ServerDetail({
           </div>
         </div>
         <MaintBanner kind="server" id={s.id} />
-        {/* Карточка молчащей ноды показывала свежие на вид проценты и «обновлено N
-            назад» мелким шрифтом среди прочей меты — выглядело как рабочий сервер.
-            Говорим прямо, и сразу под именем: цифры ниже historical, а не текущие. */}
-        {s.last_report && !s.online && (
-          <div className="srv-offline-note">
-            <span className="srv-offline-ic">🔴</span>
-            <span>
-              <b>{t('Сервер недоступен')}</b>{' '}
-              {s.last_seen
-                ? t('— агент молчит {ago}. Всё, что ниже, — последние данные, снятые тогда же.',
-                    { ago: fmtRel(s.last_seen) })
-                : t('— агент ещё ни разу не выходил на связь.')}
-            </span>
-          </div>
-        )}
+        {s.last_report && !s.online && <OfflineNote lastSeen={s.last_seen} />}
         {s.last_report ? (
           <div className="srv-meta srv-meta-line">
             {s.os && <span className="srv-meta-item">{s.os}</span>}
@@ -7687,7 +7652,7 @@ function ServerDetail({
               (oomEps ?? []).map((e) => ({
                 t: e.start * 1000,
                 label: 'OOM',
-                title: `${new Date(e.start * 1000).toLocaleString()} · ${oomKillsLine(e, t)}`,
+                title: `${new Date(e.start * 1000).toLocaleString(uiLocale())} · ${oomKillsLine(e, t)}`,
                 tone: e.level >= 2 ? 'bad' : 'warn',
               })),
             )}
@@ -7929,7 +7894,7 @@ function ServerDetail({
           </div>
         )}
 
-        {active === 'units' && windows && <div className="srv-sec"><WindowsServicesCard key={`${s.id}:${JSON.stringify(s.windows_service_names ?? [])}`} server={s} isViewer={isViewer} onChanged={onChanged} /></div>}
+        {active === 'units' && windows && <div className="srv-sec"><WindowsServicesCard key={s.id} server={s} isViewer={isViewer} onChanged={onChanged} /></div>}
 
         {active === 'units' && !windows && (
           <div className="srv-sec">
@@ -8102,7 +8067,7 @@ function ServerDetail({
                     await dropServerKnown(s.id, kind)
                     onChanged()
                   } catch (e) {
-                    if (e instanceof ApiError && e.status === 401) onUnauthorized()
+                    actFail(e)
                   }
                 }}
               />

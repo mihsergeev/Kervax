@@ -1,3 +1,4 @@
+import { uiLocale } from './i18n'
 import type { ReportNoise } from './api'
 
 // Общее для "что шумело" в окне отчета и в скачанном HTML: группы по объекту, когда, сколько раз.
@@ -10,9 +11,9 @@ export function times(n: number, t: T): string {
   return few ? t('{n} раза', { n }) : t('{n} раз', { n })
 }
 
-const dd = (iso: string) => new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit' })
+const dd = (iso: string) => new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit' })
 const ddhm = (iso: string) =>
-  new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 
 // когда: один раз - день и время, иначе дни "13.10-15.10" (или один день)
 export function noiseWhen(x: ReportNoise): string {

@@ -1,6 +1,6 @@
 import type { GreView, Server } from './api'
 import { NetTile, type Tone } from './NetLinks'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { sinceShort } from './serverUtils'
 import type { KeyboardEvent } from 'react'
 import { activateHomeRow } from './homeKeyboard'
@@ -29,9 +29,9 @@ function ago(iso: string | null, t: TFn): string {
 // "14:20" сегодня, иначе "28.10 14:20"
 function at(iso: string): string {
   const d = new Date(iso)
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const hm = d.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
   if (d.toDateString() === new Date().toDateString()) return hm
-  return `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${hm}`
+  return `${d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })} ${hm}`
 }
 
 // Почему агент сейчас не в туннеле, по состоянию helper'а, хоста панели и агента

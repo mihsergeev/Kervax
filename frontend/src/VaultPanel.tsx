@@ -12,6 +12,7 @@ import {
   type VaultItemDto,
 } from './api'
 import { useI18n } from './i18n'
+import { copyText } from './clipboard'
 import {
   checkPassword,
   createMeta,
@@ -354,7 +355,7 @@ export function VaultPanel({ servers }: { servers: Server[] }) {
                 <>
                   <pre className="vault-cmds mono">{restoreCommands(r.secret, r.item.repo)}</pre>
                   <button className="svc-act" onClick={() =>
-                    navigator.clipboard.writeText(restoreCommands(r.secret!, r.item.repo))}>
+                    void copyText(restoreCommands(r.secret!, r.item.repo))}>
                     {t('скопировать')}
                   </button>
                 </>

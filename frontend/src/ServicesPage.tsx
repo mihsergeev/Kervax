@@ -27,7 +27,7 @@ import {
   type WorkerProg,
 } from './api'
 import { LlmSection } from './Gpu'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { blurField, useEscape, useEscapeHold } from './useEscape'
@@ -37,7 +37,7 @@ import { useUrlCard, useUrlParam } from './deeplink'
 import { quietMode, shortList, srvIpHit, srvIssues, srvMuted, webLogLabel, webRate } from './serverUtils'
 import { fmtRel } from './ServersPage'
 import { FixSteps, useFixDone } from './FixSteps'
-import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { OfflineNote, CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { AdoptSitesModal } from './AdoptSitesModal'
 import { adoptable } from './domainDiscovery'
 import { EngineIcon, hasEngineIcon } from './engineIcon'
@@ -898,7 +898,6 @@ function buildByServer(
 ): SrvServices[] {
   const out: SrvServices[] = []
   for (const s of servers) {
-    if (!s.online) continue
     const items: SvcItem[] = []
     const seen = new Set<string>()
     for (const svc of s.last_report?.services ?? []) {
@@ -1094,7 +1093,7 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   // порог общий по ноде и переопределения по конкретным очередям — оба живут на сервере
   const depth = server.queue_alert_depth ?? 0
   const over = server.queue_alert_over ?? {}
@@ -1342,7 +1341,7 @@ function WorkerList({ server, d, onChanged, onlyProblems }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (p: WorkerProg) => (p.mute ? 4 : p.level ? 2 - p.level : WORKER_IDLE.has(p.state) ? 3 : 2)
   const progs = d.progs
     .filter((p) => !onlyProblems || (p.level && !p.mute))
@@ -1477,7 +1476,7 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (j: CronJob) => (j.mute ? 4 : j.level ? 2 - j.level : j.n > 0 ? 2 : 3)
   const rows = jobs
     .filter((j) => filter === 'all' || (filter === 'run' ? j.n > 0 : !!j.level && !j.mute))
@@ -1587,8 +1586,8 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
 // время всплеска в логе: сегодня - часы и минуты, раньше - еще и дата
 function hm(iso: string): string {
   const d = new Date(iso)
-  const s = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  return d.toDateString() === new Date().toDateString() ? s : `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${s}`
+  const s = d.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
+  return d.toDateString() === new Date().toDateString() ? s : `${d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })} ${s}`
 }
 
 function LogErrList({ server, sources, onChanged, onlySpikes }: {
@@ -1625,7 +1624,7 @@ function LogErrList({ server, sources, onChanged, onlySpikes }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (x: LogErrSource) => (x.mute ? 3 : x.level ? 2 - x.level : 2)
   const rows = sources
     .filter((x) => !onlySpikes || (x.level && !x.mute))
@@ -1753,7 +1752,7 @@ function FpmList({ server, pools, onChanged, onlyProblems }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (x: FpmPool) => (x.mute ? 3 : x.level ? 2 - x.level : 2)
   const rows = pools
     .filter((x) => !onlyProblems || (x.level && !x.mute))
@@ -2079,7 +2078,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
     else if (!info[id].level) info[id] = { ...info[id], level: 1, line }
   }
   if (missing > 0) soft('sites', t('всего {n}, без монитора {m}', { n: siteList.length, m: missing }))
-  if (qHotN > 0) soft('queues', t('переполнены: {n} (от {m} сообщений)', { n: qHotN, m: QUEUE_HOT }))
+  if (qHotN > 0 && s.online) soft('queues', t('переполнены: {n} (от {m} сообщений)', { n: qHotN, m: QUEUE_HOT }))
   markMuted(info, [...hushed, ...srvMuted(s, t).filter((i) => i.section === 'services').map((i) => ({
     sec: SVC_SEC_IDS.has(i.sec ?? '') ? i.sec! : (SVC_SEC_OF_KIND[i.kind ?? ''] ?? 'overview'), text: i.text, dev: i.dev,
   }))], t)
@@ -2134,6 +2133,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
             <span className="srv-meta-k">{t('обновлено')}</span> {fmtRel(s.last_seen)}
           </span>
         </div>
+        {!s.online && <OfflineNote lastSeen={s.last_seen} />}
         <div className="srv-layout" ref={layoutRef}>
           <CardNav secs={secs} active={cur.id} info={info} onGo={go} />
           <div className="srv-main">
@@ -2653,12 +2653,13 @@ function HostRow({ srv, showGroup, only, hint, onOpen }: {
   const { t } = useI18n()
   const s = srv.server
   const items = only ? srv.items.filter(only) : srv.items
-  const hot = hotQueues(srv.items)
+  // у молчащей ноды данные старые: что было не так тогда, сейчас не проблема
+  const hot = s.online ? hotQueues(srv.items) : 0
   // в чипах - что именно: очереди, веб-серверы, базы, а не голые счетчики
   const hotNames = srv.items.flatMap((it) => it.svc?.queues ?? []).filter(qHot).map((q) => q.name)
-  const cfgBad = (s.web_config ?? []).filter((c) => !c.ok)
+  const cfgBad = s.online ? (s.web_config ?? []).filter((c) => !c.ok) : []
   const cfg = cfgBad.length
-  const dbBad = (s.db_health ?? []).filter((h) => h.problems.length)
+  const dbBad = s.online ? (s.db_health ?? []).filter((h) => h.problems.length) : []
   const dbp = dbBad.flatMap((h) => h.problems)
   const tone = cfg || dbp.some((p) => p.level >= 2) ? 't-down' : hot || dbp.length ? 't-degraded' : ''
   const issues = [
@@ -2834,9 +2835,9 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   // домен на двух нодах - один сайт без монитора, а не два
   const missN = missingSites(all.flatMap((r) => r.items.flatMap((it) => it.sites ?? [])), sitesCtx)
   const cfgBad = live.filter((r) => (r.server.web_config ?? []).some((c) => !c.ok)).map((r) => r.server.name)
-  // сертификаты ближе месяца - видно; алертный порог (неделя, день) - цветом плитки. Срок не
-  // устаревает, поэтому по всем нодам
-  const certs = all.flatMap((r) => (r.server.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS))
+  // сертификаты ближе месяца - видно; алертный порог (неделя, день) - цветом плитки. Тоже по нодам
+  // на связи: у молчащей сертификат могли уже продлить
+  const certs = live.flatMap((r) => (r.server.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS))
   const rabbit = svcAll.filter(({ it, s }) => !!it.svc && s.online)
   const qAll = rabbit.flatMap(({ it }) => it.svc?.queues ?? [])
   const qHotAll = qAll.filter(qHot)
@@ -2847,6 +2848,9 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   const filterEmpty: Record<SFilter | 'problems', string> = {
     db: t('Баз данных не найдено.'), web: t('Веб-серверов не найдено.'), queues: t('Очередей нет.'), problems: t('Проблем нет.'),
   }
+  // ни одной ноды с этим сервисом на связи: "все в порядке" сказать не по чему
+  const noFresh = (xs: typeof svcAll) => !live.length || (xs.length > 0 && !xs.some(({ s }) => s.online))
+  const [dbOff, webOff] = [noFresh(dbItems), noFresh(webItems)]
   const webNote = subOf(
     cfgBad.length > 0 && t('конфиг с ошибкой: {list}', { list: names(cfgBad) }),
     certs.length > 0 && t('сертификаты истекают: {list}', { list: names(certs.map((c) => c.label)) }),
@@ -2899,17 +2903,17 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
           <HomeTile
             label={t('Базы данных')}
             value={String(dbItems.length)}
-            ok={!live.length ? t('свежих данных нет') : dbBad.length || dbWarn.length
+            ok={dbOff ? t('свежих данных нет') : dbBad.length || dbWarn.length
               ? t('с замечаниями: {list}', { list: names([...dbBad, ...dbWarn]) }) : t('все в порядке')}
-            okTone={!live.length ? 'muted' : dbBad.length || dbWarn.length ? 'warn' : 'ok'}
+            okTone={dbOff ? 'muted' : dbBad.length || dbWarn.length ? 'warn' : 'ok'}
             {...tileProps('db')}
             onOpen={tileProps('db').onClick}
           />
           <HomeTile
             label={t('Веб-серверы')}
             value={String(webItems.length)}
-            ok={webNote || t('все в порядке')}
-            okTone={webNote ? 'warn' : 'ok'}
+            ok={webOff ? t('свежих данных нет') : webNote || t('все в порядке')}
+            okTone={webOff ? 'muted' : webNote ? 'warn' : 'ok'}
             foot={subOf(
               t('сайтов: {n}', { n: siteN }),
               sitesCtx.hosts != null && missN > 0 && t('без монитора: {n}', { n: missN }),

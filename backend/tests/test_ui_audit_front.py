@@ -233,7 +233,7 @@ def test_polled_requests_get_the_signal():
     home = src("HomePage.tsx")
     assert "startTicker(fetchAll, 15000, browserEnv())" in home
     assert "pollSites(signal)" in home and "pollServers(signal)" in home
-    assert src("ServersPage.tsx").count("signal).then((v) => { if (alive) setMetrics(v) })") == 2
+    assert src("ServersPage.tsx").count("signal)\n        .then((v) => { if (alive) { setMetrics(v); setMetErr(null) } })") == 2
 
 
 def test_metrics_week_windows_refresh_once_a_minute(result):

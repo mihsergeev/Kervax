@@ -1,10 +1,15 @@
 import { useState } from 'react'
-import { updateServer, type Server } from './api'
+import { getServer, updateServer, type Server } from './api'
 import { useI18n } from './i18n'
+import { NAMES } from './formDiff'
+import { readReq } from './readMark'
+import { useLive } from './useLive'
 
 export function WindowsServicesCard({ server, isViewer, onChanged }: { server: Server; isViewer: boolean; onChanged: () => void }) {
   const { t } = useI18n()
-  const [selected, setSelected] = useState<string[]>(server.windows_service_names ?? [])
+  // пока ничего не отмечали, виден нынешний список: его могли поменять в другом месте
+  const names = useLive(server.windows_service_names ?? [], { req: readReq(server) }, NAMES)
+  const selected = names.v
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -12,10 +17,15 @@ export function WindowsServicesCard({ server, isViewer, onChanged }: { server: S
   const inventory = server.windows_services
   const items = [...(inventory?.items ?? [])].sort((a, b) => Number(chosen.has(b.name.toLowerCase())) - Number(chosen.has(a.name.toLowerCase())) || a.name.localeCompare(b.name))
   const filtered = items.filter((r) => `${r.name} ${r.display_name}`.toLowerCase().includes(query.toLowerCase()))
-  const changed = JSON.stringify([...chosen].sort()) !== JSON.stringify((server.windows_service_names ?? []).map((n) => n.toLowerCase()).sort())
   const save = async () => {
     setBusy(true); setError('')
-    try { await updateServer(server.id, { windows_service_names: selected }); onChanged() }
+    try {
+      // поверх нынешнего списка, а не последнего опроса: отмеченное в другом месте не пропадет
+      const next = names.over((await getServer(server.id)).windows_service_names ?? [])
+      const fresh = await updateServer(server.id, { windows_service_names: next })
+      names.saved(selected, fresh.windows_service_names ?? next)
+      onChanged()
+    }
     catch (e) { setError(String(e)) }
     finally { setBusy(false) }
   }
@@ -28,13 +38,13 @@ export function WindowsServicesCard({ server, isViewer, onChanged }: { server: S
     <p className="small">{t('Выбрано служб: {n}', { n: selected.length })}</p>
     <div style={{ maxHeight: '26rem', overflowY: 'auto' }}>
       {filtered.map((r) => <label className="windows-service-row" key={r.name.toLowerCase()}>
-        <input type="checkbox" checked={chosen.has(r.name.toLowerCase())} disabled={isViewer || busy} onChange={(e) => setSelected((old) => e.target.checked ? [...old, r.name] : old.filter((n) => n.toLowerCase() !== r.name.toLowerCase()))} />
+        <input type="checkbox" checked={chosen.has(r.name.toLowerCase())} disabled={isViewer || busy} onChange={(e) => names.set(e.target.checked ? [...selected, r.name] : selected.filter((n) => n.toLowerCase() !== r.name.toLowerCase()))} />
         <span className="windows-service-name"><strong>{r.name}</strong><br /><span className="small muted">{r.display_name}</span></span>
         <span className={`windows-service-state small ${inventory?.complete && (r.state === 'Stopped' || r.state === 'Paused') && chosen.has(r.name.toLowerCase()) ? 'form-error' : 'muted'}`}>{t(inventory?.complete ? stateLabel(r.state) : 'Нет данных')}</span>
       </label>)}
     </div>
     {!items.length && <p className="muted small">{t('Список служб еще не получен.')}</p>}
     {error && <p className="form-error">{error}</p>}
-    {!isViewer && <button type="button" disabled={busy || !changed} onClick={save}>{t('Сохранить')}</button>}
+    {!isViewer && <button type="button" disabled={busy || !names.dirty} onClick={save}>{t('Сохранить')}</button>}
   </div>
 }

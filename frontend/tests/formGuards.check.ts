@@ -315,7 +315,7 @@ const withSettings = async () => {
 
 // Окно правки сервера осталось открытым после записи настроек (заметка, отказ ретранслятора или GRE):
 // эталоны и снимок "сохранено" сдвигаются на записанное, и повторное "Сохранить" шлет ровно разницу
-// с ним. Список (listed) перечитывается с задержкой: в нем может быть еще то, что было до записи
+// с ним. Мьюты сервера окно читает заново перед каждой записью, где их меняли
 const serverEdit = () => {
   const listed0 = { alert_mutes: ['a'], skip_kervax_updates: false, access_ip: null, relay_enabled: false, relay_port: 0, gre_enabled: false }
   const form0: ServerEditForm = {
@@ -350,29 +350,30 @@ const serverEdit = () => {
   const f1: ServerEditForm = { ...form0, skip_kervax_updates: true, relay_enabled: true, gre_enabled: true,
     access_ip: ' 203.0.113.5 ', alert_mutes: ['b'] }
   const first = save(open, f1, ['a', 'x'])
-  // 2: откатили все обратно, пока список еще прежний (a и x в нем, b нет)
-  const second = save(first.saved, form0, ['a', 'x']).send
-  // то же, когда список уже перечитан
-  const secondFresh = save(first.saved, form0, ['b', 'x']).send
+  // 2: откатили все обратно
+  const undone = save(first.saved, form0, ['b', 'x'])
+  const second = undone.send
+  // снятый здесь b заглушил другой, окно все еще открыто: своя новая правка его не снимает
+  const theirs = save(undone.saved, { ...form0, alert_mutes: ['a', 'c'] }, ['a', 'x', 'b']).send.alert_mutes
   // без сдвига эталона (как было): откат сравнивался с открытием и не уходил
   const unshifted = serverEditSend(form0, open.base, ['a', 'x'], true)
   // 3: повторное "Сохранить" без правок шлет только PATCH той же формы
-  const same = save(first.saved, f1, ['a', 'x']).send
+  const same = save(first.saved, f1, ['b', 'x']).send
   // 4: ретранслятор отказал: PATCH записан, ретранслятор и GRE (до него не дошло) - нет
   const failed = save(open, f1, ['a', 'x'], 'relay')
-  const retry = save(failed.saved, f1, ['a', 'x']).send
+  const retry = save(failed.saved, f1, ['b', 'x']).send
   // и от всего отказались: откат записанного PATCH - правка, кнопка активна, уходит
-  const failedRollback = save(failed.saved, form0, ['a', 'x']).send
+  const failedRollback = save(failed.saved, form0, ['b', 'x']).send
   // 5: GRE отказал после ретранслятора: повтор шлет только GRE
   const greFailed = save(open, f1, ['a', 'x'], 'gre')
-  const greRetry = save(greFailed.saved, f1, ['a', 'x']).send
+  const greRetry = save(greFailed.saved, f1, ['b', 'x']).send
   const portOnly = save(first.saved, { ...f1, relay_port: 9000 }, ['b', 'x']).send
   // 6: стерли порт (NaN): уходит 0 один раз, следующее "Сохранить" ретранслятор не шлет
   const on9000 = save(open, { ...f1, relay_port: 9000 }, ['a', 'x']).saved
   const portCleared = save(on9000, { ...f1, relay_port: NaN }, ['b', 'x'])
   const portClearedAgain = save(portCleared.saved, { ...f1, relay_port: NaN, cpu_alert_percent: 80 }, ['b', 'x']).send
   return {
-    first: first.send, second, secondFresh, unshifted, same, retry, failedRollback, greRetry, portOnly,
+    first: first.send, second, theirs, unshifted, same, retry, failedRollback, greRetry, portOnly,
     failedBase: failed.saved.base,
     portCleared: portCleared.send.relay, portClearedAgain: portClearedAgain.relay,
     dirty: {

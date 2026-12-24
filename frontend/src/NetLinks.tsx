@@ -15,7 +15,8 @@ import {
 } from './api'
 import { useAuth } from './auth'
 import { MultiLineChart } from './charts/MultiLineChart'
-import { useI18n } from './i18n'
+import { uiLocale, tr, useI18n } from './i18n'
+import { changedFields } from './formDiff'
 import { activateHomeRow } from './homeKeyboard'
 import { toastError } from './toast'
 import { byteUnits, trafficLimitOk } from './units'
@@ -176,16 +177,27 @@ function Spark({ points }: { points: NetLink['spark'] }) {
   )
 }
 
+// карточка не загрузилась: без нее раздел выглядел так, будто показывать нечего
+function LoadFailed({ title, err }: { title: string; err: string }) {
+  const { t } = useI18n()
+  return (
+    <div className="chart-card net-card net-card-wide">
+      <div className="chart-cap">{title}</div>
+      <div className="form-error small">{t('Не удалось загрузить: {e}', { e: err })}</div>
+    </div>
+  )
+}
+
 function LinkChart({ serverId, linkId }: { serverId: number; linkId: number }) {
   const { t } = useI18n()
   const [hours, setHours] = useState(24)
   // точки помнят, за какой период загружены: сменили период - до ответа показываем загрузку
-  const [res, setRes] = useState<{ h: number; pts: LinkPoint[] } | null>(null)
+  const [res, setRes] = useState<{ h: number; pts: LinkPoint[]; err?: string } | null>(null)
   useEffect(() => {
     let alive = true
     getLinkHistory(serverId, linkId, hours)
       .then((r) => alive && setRes({ h: hours, pts: r.points }))
-      .catch(() => alive && setRes({ h: hours, pts: [] }))
+      .catch((e) => alive && setRes({ h: hours, pts: [], err: e instanceof Error && e.message ? e.message : tr('Ошибка') }))
     return () => {
       alive = false
     }
@@ -193,7 +205,7 @@ function LinkChart({ serverId, linkId }: { serverId: number; linkId: number }) {
   const pts = res && res.h === hours ? res.pts : null
   const p = (pts ?? []).map((x) => ({ ...x, t: Date.parse(x.ts) }))
   const fmtX = hours > 24
-    ? (v: number) => new Date(v).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+    ? (v: number) => new Date(v).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
     : undefined
   return (
     <div className="lk-chart">
@@ -206,6 +218,8 @@ function LinkChart({ serverId, linkId }: { serverId: number; linkId: number }) {
       </div>
       {pts == null ? (
         <div className="muted small">{t('загрузка…')}</div>
+      ) : res?.err ? (
+        <div className="form-error small">{t('Не удалось загрузить: {e}', { e: res.err })}</div>
       ) : (
         <div className="lk-chart-grid">
           <div>
@@ -252,6 +266,7 @@ export function LinksCard({ server: s }: { server: Server }) {
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const [data, setData] = useState<NetLinksOut | null>(null)
+  const [loadErr, setLoadErr] = useState('')
   const [open, setOpen] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
   const [target, setTarget] = useState<string>('')
@@ -261,13 +276,14 @@ export function LinksCard({ server: s }: { server: Server }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const load = useCallback(() => {
-    getLinks(s.id).then(setData).catch(() => {})
+    getLinks(s.id).then((v) => { setData(v); setLoadErr('') }).catch((e) => setLoadErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
   }, [s.id])
   useEffect(() => {
     load()
     const h = window.setInterval(load, REFRESH_MS)
     return () => window.clearInterval(h)
   }, [load])
+  if (!data && loadErr) return <LoadFailed title={t('Связь с другими серверами')} err={loadErr} />
   if (!data || (!data.agent_ok && data.links.length === 0)) return null
   const prob = (s.problems ?? []).find((p) => p.kind === 'link')
   const canAdd = !isViewer && data.agent_ok && data.links.length < data.max
@@ -481,6 +497,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const [data, setData] = useState<TrafficOut | null>(null)
+  const [loadErr, setLoadErr] = useState('')
   const [edit, setEdit] = useState(false)
   const [limit, setLimit] = useState('')
   const [unit, setUnit] = useState<'gb' | 'tb'>('tb')
@@ -489,13 +506,16 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
   const [err, setErr] = useState('')
   const [saving, setSaving] = useState(false)
   const load = useCallback(() => {
-    getTraffic(s.id).then(setData).catch(() => {})
+    getTraffic(s.id).then((v) => { setData(v); setLoadErr('') }).catch((e) => setLoadErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
   }, [s.id])
   useEffect(() => {
     load()
     const h = window.setInterval(load, 10 * 60_000)
     return () => window.clearInterval(h)
   }, [load])
+  // как было на открытии правки: уходит только измененное
+  const opened = useRef<{ traffic_limit_gb: number; traffic_count: 'out' | 'both'; traffic_cycle_day: number }>({ traffic_limit_gb: 0, traffic_count: 'out', traffic_cycle_day: 1 })
+  if (!data && loadErr) return <LoadFailed title={t('Трафик за месяц')} err={loadErr} />
   if (!data || (!data.agent_ok && data.days.length === 0)) return null
   const sum = data.sum
   const prob = (s.problems ?? []).find((p) => p.kind === 'traffic')
@@ -507,6 +527,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
     setCount(data.count === 'both' ? 'both' : 'out')
     setCycle(String(data.cycle_day || 1))
     setErr('')
+    opened.current = { traffic_limit_gb: gb, traffic_count: data.count === 'both' ? 'both' : 'out', traffic_cycle_day: data.cycle_day || 1 }
     setEdit(true)
   }
   const save = async () => {
@@ -523,8 +544,10 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
     setSaving(true)
     setErr('')
     try {
-      await updateServer(s.id, { traffic_limit_gb: gb, traffic_count: count, traffic_cycle_day: cd })
+      await updateServer(s.id, changedFields({ traffic_limit_gb: gb, traffic_count: count, traffic_cycle_day: cd }, opened.current))
       setEdit(false)
+      // записанное - сразу: не перечитается, а следующая правка сравнится с ним
+      setData({ ...data, limit_gb: gb, count, cycle_day: cd })
       load()
       onChanged()
     } catch (e) {
@@ -624,7 +647,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
         {sum && !sum.full && data.since && (
           <div>
             {t('Считаем с {d}: раньше агент счетчики не отдавал, начало периода не вошло.', {
-              d: new Date(data.since).toLocaleDateString([], { day: '2-digit', month: '2-digit' }),
+              d: new Date(data.since).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' }),
             })}
           </div>
         )}

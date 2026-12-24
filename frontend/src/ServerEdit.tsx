@@ -1,11 +1,12 @@
 import { useId, useState, type ReactNode } from 'react'
 import { type AlertMode, type GreView, type RelayView } from './api'
 import { useAuth } from './auth'
-import { CardNav, type SecDef } from './cardLayout'
+import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { HelperHostWarning, helperCmd } from './FleetUpdate'
 import { FixCmd } from './FixSteps'
 import { useI18n } from './i18n'
 import { SRV_ALERT_KINDS, WINDOWS_ALERT_KINDS, kindLabel } from './mutes'
+import { emptyNumbers } from './serverEditBase'
 import { useEscape } from './useEscape'
 
 // Окно правки сервера: меню слева по областям сервера, в разделе области ее пороги и какие ее
@@ -233,7 +234,10 @@ export function ServerEditModal({
   }
   useEscape(close)
 
-  // пустое поле - NaN: при сохранении оно не уходит (раньше уходил 0 и бэкенд отвечал 422)
+  // пустое поле - NaN: об этом говорит само поле, меню и подвал, сохранить нельзя
+  const empty = emptyNumbers(form)
+  const info: Record<string, SecInfo> = {}
+  for (const { area } of empty) info[area] = { level: 2, n: (info[area]?.n ?? 0) + 1, line: '' }
   const num = (v: string) => (v === '' ? NaN : Number(v))
   const nv = (x: number) => (Number.isFinite(x) ? x : '')
   const muted = (k: string) => form.alert_mutes.includes(k)
@@ -263,6 +267,8 @@ export function ServerEditModal({
           max={o.max ?? 100}
           step={o.step}
           value={nv(v)}
+          aria-invalid={!Number.isFinite(v) || undefined}
+          className={Number.isFinite(v) ? undefined : 'field-bad'}
           onChange={(e) => set({ [key]: num(e.target.value) } as Partial<ServerEditForm>)}
         />
         <span className={`se-unit${off ? ' se-unit-off' : ''}`} title={o.off ? t('0 = выкл') : undefined}>
@@ -608,7 +614,7 @@ export function ServerEditModal({
           </button>
         </div>
         <div className="al-body">
-          <CardNav secs={secs} active={sec} info={{}} side={side} onGo={setSec} />
+          <CardNav secs={secs} active={sec} info={info} side={side} onGo={setSec} />
           <div className="al-main">
             <div className="srv-main-head">
               <h4>{t(cur.label)}</h4>
@@ -619,6 +625,10 @@ export function ServerEditModal({
         <div className="al-foot">
           {err ? (
             <span className="form-error small">{err}</span>
+          ) : empty.length ? (
+            <span className="form-error small">
+              {t('Введите число: {sec}', { sec: [...new Set(empty.map((x) => t(SECS.find((q) => q.id === x.area)!.label)))].join(', ') })}
+            </span>
           ) : dirty ? (
             <span className="al-dirty small">
               <span className="lk-dot lk-dot-warn" />
@@ -629,7 +639,7 @@ export function ServerEditModal({
             <button className="ghost" onClick={close} disabled={busy}>
               {t('Отмена')}
             </button>
-            <button onClick={onSubmit} disabled={busy || !dirty || !form.name.trim()}>
+            <button onClick={onSubmit} disabled={busy || !dirty || !form.name.trim() || empty.length > 0}>
               {busy ? t('…') : t('Сохранить')}
             </button>
           </span>

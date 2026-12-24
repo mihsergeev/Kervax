@@ -1,10 +1,10 @@
-import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
   acknowledgeBackupGrowth,
   backupCommand,
-  backupCommandStatus,
+  backupCommandStatus, getServer,
   backupCredentials,
   backupRepoArchive,
   backupRepoMute,
@@ -53,9 +53,15 @@ import { shq } from './shell'
 import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_STORAGE, backupStorageGuard, safeBackupDataDir } from './backupStorageCommand'
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
+import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
+import { readReq } from './readMark'
+import type { Sent } from './keptWrites'
+import { useLive } from './useLive'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
-import { useI18n, currentLang, tr } from './i18n'
+import { uiLocale, useI18n, currentLang, tr } from './i18n'
+import { copyText } from './clipboard'
+import { getToken } from './sessionToken'
 import { toastError } from './toast'
 import { MuteChip, collectMutes, muteRows, mutesTileSub } from './mutes'
 import { MutesPanel } from './MutesPanel'
@@ -228,7 +234,7 @@ function GrowthBars({ runs }: { runs: BackupRun[] }) {
         return (
           <rect key={r.ts} x={i * (w + gap)} y={h - bh} width={w} height={bh} rx={1}>
             <title>
-              {`${new Date(r.ts * 1000).toLocaleString()}\n` +
+              {`${new Date(r.ts * 1000).toLocaleString(uiLocale())}\n` +
                 t('добавлено {a} (после сжатия {s}), прочитано {p} за {d}', {
                   a: fmtBytes(r.add), s: fmtBytes(r.st), p: fmtBytes(r.proc), d: fmtDur(r.dur),
                 })}
@@ -346,21 +352,49 @@ function UnitPaths({ backup: b, unit: u }: { backup: BackupInfo; unit: BackupUni
 const BACKUP_ADOPT = 'sudo /lib65/kervax/kervax-backup-helper adopt'
 const BACKUP_ADOPT_DRY = 'sudo KV_ADOPT_DRYRUN=1 /lib65/kervax/kervax-backup-helper adopt'
 
-function ManageSection({ server: s, backup: b, onChanged }: { server: Server; backup: BackupInfo; onChanged: () => void }) {
+const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
+// Расписание и пути бэкапа: что записано на ноде. Из отчета, а пока он старый - то, что записали
+// отсюда, и после ухода из раздела или закрытия окна тоже
+function useBackupWritten(s: Server) {
+  const b = s.last_report?.backup
+  const report = { req: readReq(s), rep: Date.parse(s.last_seen ?? '') || 0 }
+  const sched = useLive(normHM(b?.schedule || ''), report, undefined, `${s.id}:schedule`)
+  const what = useLive<BackupPaths>({
+    mode: b?.mode === 'include' ? 'include' : 'exclude',
+    include: (b?.includes || []).join('\n'),
+    exclude: (b?.excludes || []).join('\n'),
+  }, report, PATHS, `${s.id}:paths`)
+  // нода подтвердила запись: какой отчет был последним, помним сразу, раздел могут закрыть
+  const confirmed = () => void getServer(s.id).then((x) => {
+    const rep = Date.parse(x.last_seen ?? '')
+    if (rep) {
+      sched.seen(rep)
+      what.seen(rep)
+    }
+  }).catch(() => undefined)
+  return { sched, what, confirmed }
+}
+
+function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
+  server: Server; backup: BackupInfo; onChanged: () => void
+  onUnsaved: (unsaved: boolean) => void // есть ли недописанное: окно спросит перед уходом
+}) {
   const { t } = useI18n()
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const closed = useUnmountSignal()
-  const [schedule, setSchedule] = useState(() => {
-    const [h, m] = (b.schedule || '').split(':')
-    return h && m ? `${h.padStart(2, '0')}:${m}` : ''
-  })
-  const [deadline, setDeadline] = useState(s.backup_deadline_hour ?? 8)
-  const [anytime, setAnytime] = useState(!!s.backup_anytime)
-  const [mode, setMode] = useState<'include' | 'exclude'>((b.mode as 'include' | 'exclude') || 'exclude')
-  const [paths, setPaths] = useState(() =>
-    ((mode === 'include' ? b.includes : b.excludes) || []).join('\n'),
-  )
+  // нетронутое поле следует за нодой и панелью: расписание и пути могли поменять в другом месте,
+  // пока окно открыто, и "Сохранить" не должно их вернуть
+  // расписание и пути - из отчета ноды, окно - настройка панели
+  const row = { req: readReq(s) }
+  const { sched, what, confirmed } = useBackupWritten(s)
+  const until = useLive(s.backup_deadline_hour ?? 8, row)
+  const always = useLive(!!s.backup_anytime, row)
+  const schedule = sched.v
+  const deadline = until.v
+  const anytime = always.v
+  const { mode } = what.v
+  const paths = what.v[mode]
 
   const run = async (label: string, body: Parameters<typeof backupCommand>[1]) => {
     const signal = closed()
@@ -379,24 +413,23 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
     }
   }
 
-  // исходные (сохранённые) значения — чтобы одна кнопка «Сохранить» слала только изменённое
-  const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
-  const origSchedule = normHM(b.schedule || '')
-  const origDeadline = s.backup_deadline_hour ?? 8
-  const origAnytime = !!s.backup_anytime
-  const origMode = (b.mode as 'include' | 'exclude') || 'exclude'
-  const curList = paths.split('\n').map((x) => x.trim()).filter(Boolean)
+  // список путей правили и здесь, и в другом месте: чужое добавленное и убранное сохраняется
+  const curList = pathLines(what.out[mode])
   // «стандартный мусор» (DEFAULT_EXCLUDES) в поле красим серым, всё остальное (своё) —
   // белым, чтобы нестандартные пути были видны прямо в списке. Только в exclude-режиме;
   // в include каждый путь осмысленный → все белые.
   const junkSet = mode === 'exclude' ? new Set(DEFAULT_EXCLUDES) : new Set<string>()
-  const savedListForMode = ((mode === 'include' ? b.includes : b.excludes) || []).join('\n')
-  const schedDirty = schedule !== origSchedule
-  const winDirty = deadline !== origDeadline || anytime !== origAnytime
+  const schedDirty = sched.dirty
+  const winDirty = until.dirty || always.dirty
   // старый runner: пути в юните, панель их не шлет (helper 0.45 и бэкенд тоже откажут)
   const unitRunner = b.runner === 'unit'
-  const pathsDirty = !unitRunner && (mode !== origMode || curList.join('\n') !== savedListForMode)
+  const pathsDirty = !unitRunner && what.dirty
   const dirty = schedDirty || winDirty || pathsDirty
+  const unsaved = dirty && busy !== 'save'
+  useEffect(() => {
+    onUnsaved(unsaved)
+    return () => onUnsaved(false)
+  }, [unsaved, onUnsaved])
 
   // одна кнопка на всё: расписание и пути — команды ноде (узкий helper), окно — настройка
   // панели (updateServer). Шлём последовательно только то, что изменилось.
@@ -409,27 +442,99 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
       setMsg({ ok: false, text: t('список путей пуст') }); return
     }
     // смена путей может урезать бэкап — подтверждаем только если пути реально менялись
-    if (pathsDirty && !window.confirm(t('Применить новый список путей ({mode}, {n} шт.)?', { mode, n: curList.length }))) return
+    if (pathsDirty && !window.confirm(pathsQuestion(what.out, what.now, t))) return
     const signal = closed()
     setBusy('save'); setMsg(null)
+    // Ушли из раздела, не дождавшись ноды, или она не ответила за отведенное время: команда в очереди и
+    // дойдет, вернувшись - видим ее записанной, а отказ ноды снимает ее и виден уведомлением
+    const token = getToken()
+    const written = { ...what.now, mode, [mode]: curList.join('\n') }
+    const writes = [
+      schedDirty && {
+        body: { action: 'set_schedule' as const, schedule },
+        saved: () => sched.saved(schedule), sent: () => sched.sent(schedule),
+        fail: (e: string) => t('{name}: расписание бэкапа не записано: {e}', { name: s.name, e }),
+      },
+      pathsDirty && {
+        body: { action: 'set_paths' as const, mode, paths: curList },
+        saved: () => what.saved(what.v, written), sent: () => what.sent(written),
+        fail: (e: string) => t('{name}: пути бэкапа не записаны: {e}', { name: s.name, e }),
+      },
+    ].filter((x) => !!x).map((x) => ({ ...x, cmd: undefined as Promise<BackupCommand> | undefined, mark: undefined as Sent | undefined, over: false }))
+    type Write = (typeof writes)[number]
+    const post = (w: Write) => (w.cmd ??= backupCommand(s.id, w.body))
+    let left = false
+    const leave = () => {
+      if (getToken() !== token) return // вышли из учетки
+      left = true
+      onChanged() // уже сохраненное видно без ожидания ноды
+      // неотправленное - сразу: вернувшись, могут записать следующее, и порядок команд должен быть тот же
+      for (const w of writes) if (!w.over && !w.mark) { w.mark = w.sent(); post(w).catch(() => undefined) }
+    }
+    signal.addEventListener('abort', leave)
+    const finish = (w: Write, r: BackupCommand) => {
+      if (cmdState(r) === 'wait') return
+      w.over = true
+      if (cmdState(r) === 'fail') throw new Error(helperText(r.result, t) || t('ошибка'))
+      if (w.mark) w.mark.done()
+      else w.saved()
+      confirmed()
+    }
+    const refused = (w: Write, e: unknown) => {
+      if (isAbort(e)) return
+      w.mark?.undo()
+      const text = w.fail(e instanceof Error ? e.message : t('ошибка'))
+      setMsg({ ok: false, text })
+      toastError(text)
+    }
+    const settle = async (w: Write) => {
+      const c = await post(w)
+      const poll = () => {
+        if (getToken() !== token) throw new DOMException('Session changed', 'AbortError')
+        return backupCommandStatus(s.id, c.id).catch((e) => {
+          if (!w.mark) throw e
+          return c // итог ждем дальше: панель могла перезапуститься
+        })
+      }
+      const r = await waitCommand(c, poll, 60, undefined, 400)
+      if (cmdState(r) === 'wait') {
+        w.mark ??= w.sent()
+        waitCommand(r, poll, 120, undefined, 5000).then((x) => {
+          finish(w, x)
+          if (w.over) setMsg({ ok: true, text: t('Сохранено') })
+        }).catch((e) => refused(w, e))
+      }
+      finish(w, r)
+    }
     try {
-      if (winDirty) await updateServer(s.id, { backup_deadline_hour: deadline, backup_anytime: anytime })
-      if (schedDirty) {
-        // пути уходят после ответа по расписанию: уход с раздела не обрывает сохранение на середине
-        const r = await runAndWait(s.id, { action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)
-        if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
+      if (winDirty) {
+        try {
+          await updateServer(s.id, {
+            backup_deadline_hour: until.dirty ? deadline : undefined,
+            backup_anytime: always.dirty ? anytime : undefined,
+          })
+          if (until.dirty) until.saved(deadline)
+          if (always.dirty) always.saved(anytime)
+        } catch (e) {
+          if (!left) throw e
+          toastError(e)
+        }
       }
-      if (pathsDirty) {
-        const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList }, signal)
-        if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
+      for (const w of writes) {
+        try {
+          await settle(w)
+        } catch (e) {
+          if (!left) throw e
+          refused(w, e)
+        }
       }
-      if (signal.aborted) return onChanged()
-      setMsg({ ok: true, text: t('Сохранено') })
+      if (!signal.aborted) setMsg(writes.every((w) => w.over) ? { ok: true, text: t('Сохранено') } : { ok: false, text: cmdWaitText() })
       onChanged()
     } catch (e) {
       if (isAbort(e, signal)) return onChanged()
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
+      signal.removeEventListener('abort', leave)
       if (!signal.aborted) setBusy(null)
     }
   }
@@ -449,7 +554,7 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
           type="time"
           step={60}
           value={schedule}
-          onChange={(e) => setSchedule(e.target.value)}
+          onChange={(e) => sched.set(e.target.value)}
         />
       </div>
 
@@ -460,12 +565,12 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
         <input
           className="field-inp backup-time-inp" type="number" min={0} max={23}
           value={deadline} disabled={anytime}
-          onChange={(e) => setDeadline(Math.min(23, Math.max(0, Number(e.target.value) || 0)))}
+          onChange={(e) => until.set(Math.min(23, Math.max(0, Number(e.target.value) || 0)))}
         />
       </div>
       <label className="check-toggle backup-anytime-row">
         <input type="checkbox" checked={anytime} disabled={busy != null}
-          onChange={(e) => setAnytime(e.target.checked)} />
+          onChange={(e) => always.set(e.target.checked)} />
         <span className="muted small">{t('Бэкап в любое время — не уведомлять о выходе за окно (дневные сервисы)')}</span>
       </label>
 
@@ -474,16 +579,16 @@ function ManageSection({ server: s, backup: b, onChanged }: { server: Server; ba
           <div className="backup-manage-row">
             <label className="backup-manage-label">{t('Что бэкапить')}</label>
             <div className="win-switch">
-              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'exclude') { setMode('exclude'); setPaths((b.excludes || []).join('\n')) } }}>
+              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'exclude') what.restart({ ...what.now, mode: 'exclude' }) }}>
                 {t('Всё, кроме (exclude)')}
               </button>
-              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'include') { setMode('include'); setPaths((b.includes || []).join('\n')) } }}>
+              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'include') what.restart({ ...what.now, mode: 'include' }) }}>
                 {t('Только (include)')}
               </button>
             </div>
           </div>
           {/* мусор (стандартные excludes) — серым, своё — белым; всё в одном редактируемом поле */}
-          <PathsEditor value={paths} onChange={setPaths} junkSet={junkSet} />
+          <PathsEditor value={paths} onChange={(text) => what.set({ ...what.v, [mode]: text })} junkSet={junkSet} />
           {mode === 'exclude' && (
             <div className="muted small backup-paths-hint">
               {t('Серым — стандартный мусор, белым — добавленное вами.')}
@@ -989,10 +1094,18 @@ function BackupModal({
   const [rdone, setRdone] = useState(false)
   const [active, setActive] = useState<string>(() => (BK_SEC_IDS.has(initialSec ?? '') ? initialSec! : 'overview'))
   const layoutRef = useRef<HTMLDivElement>(null)
+  // недописанные расписание и пути пропадут и при закрытии, и при переходе в другой раздел
+  const unsaved = useRef(false)
+  const onUnsaved = useCallback((on: boolean) => { unsaved.current = on }, [])
+  const leave = () => !unsaved.current || window.confirm(t('Уйти без сохранения? Изменения пропадут.'))
   const go = (id: string) => {
+    if (id !== active && !leave()) return
     setActive(id)
     const el = layoutRef.current
     if (el && el.getBoundingClientRect().top < 0) el.scrollIntoView({ block: 'start' })
+  }
+  const close = () => {
+    if (leave()) onClose()
   }
   const st = backupStatus(b)
   const stLabel: Record<BStatus, string> = {
@@ -1053,7 +1166,7 @@ function BackupModal({
   const usual = runs.length > 1 ? usualGrowth(runs.slice(0, -1)) : 0
   const dumpBytes = (b.dumps ?? []).reduce((a, d) => a + (d.size_bytes || 0), 0)
   const dumpFiles = (b.dumps ?? []).reduce((a, d) => a + (d.files || 0), 0)
-  const hm = (ts: number) => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const hm = (ts: number) => new Date(ts * 1000).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
   // full > restic заметно → показываем обе: дамп занимает время ДО restic,
   // и по одной restic-длительности не понять, когда бэкап реально закончился
   const withDumps = (b.full_duration_sec || 0) > (b.duration_sec || 0) + 2
@@ -1128,7 +1241,7 @@ function BackupModal({
     own: t('заданий: {n}, все отрабатывают', { n: own.filter((j) => !j.ignored).length }),
     restore: v
       ? t('проверено {d}: файлов совпало {n}{dumps}', {
-          d: v.ts ? new Date(v.ts).toLocaleDateString() : '?',
+          d: v.ts ? new Date(v.ts).toLocaleDateString(uiLocale()) : '?',
           n: v.files_ok,
           dumps: v.dumps_ok.length ? t(', дампы читаются: {e}', { e: v.dumps_ok.join(', ') }) : '',
         })
@@ -1189,7 +1302,7 @@ function BackupModal({
             {s.group_name && <span className="type-chip group-chip">{s.group_name}</span>}
           </div>
           <div className="detail-head-actions">
-            <button className="ghost icon-btn" onClick={onClose} title={t('Закрыть')} aria-label={t('Закрыть')}>
+            <button className="ghost icon-btn" onClick={close} title={t('Закрыть')} aria-label={t('Закрыть')}>
               ✕
             </button>
           </div>
@@ -1197,7 +1310,7 @@ function BackupModal({
         <div className="srv-meta srv-meta-line">
           {dest && (
             <span className="srv-meta-item backup-dest-meta">
-              <DestLink dest={dest} onOpen={onOpenDest} />
+              <DestLink dest={dest} onOpen={onOpenDest && ((d) => { if (leave()) onOpenDest(d) })} />
             </span>
           )}
           <span className="srv-meta-item">
@@ -1254,7 +1367,7 @@ function BackupModal({
                       <NetTile
                         label={tileLabel('restore', t('Восстановление'))}
                         value={v.level >= 2 ? t('не прошло') : v.problems.length ? t('замечания') : t('проверено')}
-                        sub={v.ts ? new Date(v.ts).toLocaleDateString() : undefined}
+                        sub={v.ts ? new Date(v.ts).toLocaleDateString(uiLocale()) : undefined}
                         tone={v.level >= 2 ? 'bad' : v.problems.length ? 'warn' : 'ok'}
                       />
                     </button>
@@ -1289,7 +1402,7 @@ function BackupModal({
                 <div className="chart-card net-card net-card-wide">
                   <div className="kv-list">
                     {row(t('Последний бэкап'), b.last_backup_ts
-                      ? `${fmtAgo(b.last_backup_ts)} · ${new Date(b.last_backup_ts * 1000).toLocaleString()}`
+                      ? `${fmtAgo(b.last_backup_ts)} · ${new Date(b.last_backup_ts * 1000).toLocaleString(uiLocale())}`
                       : '—')}
                     {row(t('Результат'), b.metric_present
                       ? (b.success === 1 ? t('успех') : t('ошибка'))
@@ -1395,7 +1508,7 @@ function BackupModal({
                 )}
                 {helperOld && <EnableManage />}
                 {canManage && b.manageable ? (
-                  <ManageSection server={s} backup={b} onChanged={onChanged} />
+                  <ManageSection server={s} backup={b} onChanged={onChanged} onUnsaved={onUnsaved} />
                 ) : (
                   <div className="net-foot">
                     {t('Статус читается без секретов. Управление доступно после установки helper на ноде (кнопка ниже).')}
@@ -1404,7 +1517,7 @@ function BackupModal({
                 {!b.manageable && <EnableManage />}
                 {canManage && onReinstall && (
                   <div className="backup-manage-actions">
-                    <button className="ghost" onClick={onReinstall}>{t('Переустановить бэкап')}</button>
+                    <button className="ghost" onClick={() => { if (leave()) onReinstall() }}>{t('Переустановить бэкап')}</button>
                     <span className="muted small">{t('настройка заново поверх этой: бэкап-сервер, пути, расписание')}</span>
                   </div>
                 )}
@@ -1433,8 +1546,8 @@ function EnableManage() {
         <pre>{cmd}</pre>
         <button
           className="ghost"
-          onClick={() => {
-            navigator.clipboard?.writeText(cmd)
+          onClick={async () => {
+            if (!(await copyText(cmd))) return
             setCopied(true)
             window.setTimeout(() => setCopied(false), 1500)
           }}
@@ -1465,14 +1578,9 @@ function RestoreInfo({ server: s }: { server: Server }) {
     }
   }
   const copy = async (v: string, key: string) => {
-    try {
-      if (!navigator.clipboard) throw new Error(t('Не удалось скопировать'))
-      await navigator.clipboard.writeText(v)
-      setCopied(key)
-      window.setTimeout(() => setCopied((current) => current === key ? '' : current), 1500)
-    } catch {
-      toastError(t('Не удалось скопировать'))
-    }
+    if (!(await copyText(v))) return
+    setCopied(key)
+    window.setTimeout(() => setCopied((current) => current === key ? '' : current), 1500)
   }
   // локальный путь репо на бэкап-сервере: из fallback (repo_local) или из URL клиента
   const localRepo = creds
@@ -1599,7 +1707,7 @@ function everyLabel(sec: number, t: (s: string, v?: Record<string, string | numb
   return t('раз в {n} дн.', { n: Math.round(h / 24) })
 }
 function fmtDay(ts: number): string {
-  return ts ? new Date(ts * 1000).toLocaleDateString() : '-'
+  return ts ? new Date(ts * 1000).toLocaleDateString(uiLocale()) : '-'
 }
 // "30 16 * * *" -> "16:30"; остальное расписание показываем как есть
 function cronTime(sched: string): string {
@@ -1632,8 +1740,8 @@ function EnableServerStats() {
         <pre>{cmd}</pre>
         <button
           className="ghost"
-          onClick={() => {
-            navigator.clipboard?.writeText(cmd)
+          onClick={async () => {
+            if (!(await copyText(cmd))) return
             setCopied(true)
             window.setTimeout(() => setCopied(false), 1500)
           }}
@@ -1669,7 +1777,7 @@ function ServerResticOld({ ver, target }: { ver: string; target: string }) {
 // там мы обязаны показать, что именно исчезнет, иначе команда копируется не глядя.
 // дата и время коротко: 27.10, 03:16
 function fmtWhen(ts: number): string {
-  return new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 /** Плитки выбранного репозитория: последний бэкап, размер, снапшоты, хранение, проверка и
@@ -1691,7 +1799,7 @@ function RepoTiles({ server: s, r, ctx, growth }: { server: Server; r: RepoStat;
   const fresh: Tone | undefined = !r.last_activity ? undefined : st === 'stale' ? 'bad'
     : (cad ? ageSec > cad + 1800 : ageSec > 2 * 86400) ? 'warn' : undefined
   const nextAt = cad > 0 && cad < 2 * 86400 && r.last_activity && st !== 'stale'
-    ? new Date((r.last_activity + cad) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    ? new Date((r.last_activity + cad) * 1000).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
     : ''
   const oldest = r.oldest_snapshot ?? 0
   const ts = r.rotation_ts ?? 0
@@ -2360,7 +2468,7 @@ function ArchivedRow({ server: s, r, entry, canAct, onChanged }: {
       setBusy(false)
     }
   }
-  const since = entry.ts ? new Date(entry.ts).toLocaleDateString() : ''
+  const since = entry.ts ? new Date(entry.ts).toLocaleDateString(uiLocale()) : ''
   return (
     <div className="loc-res docker-row repo-row repo-row-col repo-archived">
       <div className="repo-row-main">
@@ -3420,26 +3528,6 @@ function SetupProblemRow({ server: s, canAct, onRedo, onChanged, focus }: {
   )
 }
 
-// дефолтный exclude-список (синхронен с бэкендом) — бэкапим «/» кроме мусора.
-// НЕ исключаем данные: /etc /home /root /srv /opt /var/www /var/lib/<БД> /lib65 и
-// /var/lib/docker/volumes (тома) бэкапятся. Исключаем только псевдо-ФС, temp/кэш,
-// переустанавливаемое из пакетов и слои образов контейнеров (тянутся из реестра).
-const DEFAULT_EXCLUDES = [
-  // псевдо-ФС (не файлы)
-  '/proc', '/sys', '/dev', '/run', '/var/lib/lxcfs',
-  // temp / кэш / мусор
-  '/tmp', '/var/tmp', '/var/cache', '/var/lib/apt/lists', '/var/lib/systemd/coredump', '/lost+found',
-  // swap
-  '/swapfile', '/swap.img',
-  // переустанавливаемое из пакетов
-  '/usr', '/boot', '/snap', '/lib/modules', '/lib/firmware',
-  // слои образов docker/containerd (регенерируются; тома /var/lib/docker/volumes НЕ трогаем)
-  '/var/lib/docker/overlay2', '/var/lib/docker/containers', '/var/lib/docker/tmp',
-  '/var/lib/docker/buildkit', '/var/lib/containerd',
-  // точки монтирования внешних/сменных носителей и логи
-  '/mnt', '/media', '/var/log',
-]
-
 // Состояние helper'а и список разделов приходят в очередном отчёте агента.
 function DeployServerModal({ server: s, move, onClose, onRefresh }: {
   server: Server; move: boolean; onClose: () => void; onRefresh: () => Promise<void>
@@ -3687,15 +3775,15 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   const cur = hasBackup && s.last_report?.backup?.manageable ? s.last_report.backup : null
   const curSrv = cur ? backupDest(s, backupServers)?.srv : undefined
   const curRepo = cur ? backupRepoStat(cur.repo_dest, backupServers, s) : undefined
-  const curMode: 'exclude' | 'include' = cur?.mode === 'include' ? 'include' : 'exclude'
   // старый runner с неразобранным юнитом: своих путей нет, начинаем со стандартных
   const curPaths = cur && !(cur.runner === 'unit' && !cur.unit_paths?.parsed) ? cur : null
+  // только что записанное в "Расписание и пути" отчет может еще не нести
+  const { sched, what, confirmed } = useBackupWritten(s)
   const [bsId, setBsId] = useState<number>(
     curSrv && backupServers.some((x) => x.id === curSrv.id) ? curSrv.id : backupServers[0]?.id ?? 0)
-  const [mode, setMode] = useState<'exclude' | 'include'>(curMode)
-  const [paths, setPaths] = useState(
-    curPaths ? ((curMode === 'include' ? curPaths.includes : curPaths.excludes) ?? []).join('\n') : DEFAULT_EXCLUDES.join('\n'))
-  const [schedule, setSchedule] = useState(cur?.schedule || '23:00')
+  const [mode, setMode] = useState<'exclude' | 'include'>(cur ? what.now.mode : 'exclude')
+  const [paths, setPaths] = useState(curPaths ? what.now[what.now.mode] : DEFAULT_EXCLUDES.join('\n'))
+  const [schedule, setSchedule] = useState((cur && sched.now) || '23:00')
   const [tls, setTls] = useState(true)
   const [ret, setRet] = useState({
     last: curRepo?.keep_last ?? 3, daily: curRepo?.keep_daily ?? 7,
@@ -3728,8 +3816,7 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   const switchMode = (m: 'exclude' | 'include') => {
     if (m === mode) return
     setMode(m)
-    const own = curPaths ? (m === 'include' ? curPaths.includes : curPaths.excludes) ?? [] : null
-    setPaths((own ?? (m === 'exclude' ? DEFAULT_EXCLUDES : [])).join('\n'))
+    setPaths(curPaths ? what.now[m] : (m === 'exclude' ? DEFAULT_EXCLUDES : []).join('\n'))
   }
 
   const run = async () => {
@@ -3749,11 +3836,21 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
       })
       setJob(j)
       let cur = j
-      while (cur.status === 'running' && alive.current) {
+      // клиент настроен - на ноде уже новые пути и время. Окно закрыли раньше - настройка идет дальше,
+      // и до этого шага ее дожидаемся, если не вошли под другой учеткой
+      const token = getToken()
+      let wrote = false
+      while (cur.status === 'running' && (alive.current || !wrote)) {
         await new Promise((r) => setTimeout(r, 2500))
-        if (!alive.current) return
+        if (!alive.current && getToken() !== token) return
         cur = await backupSetupStatus(s.id, j.id)
         setJob(cur)
+        if (!wrote && cur.steps.some((x) => x.step === 'provision-client' && x.ok)) {
+          wrote = true
+          sched.saved(schedule)
+          what.saved(what.v, { ...what.now, mode, [mode]: list.join('\n') })
+          confirmed()
+        }
       }
       if (cur.status === 'done' && alive.current) window.setTimeout(() => alive.current && onDone(), 1400)
     } catch (e) {

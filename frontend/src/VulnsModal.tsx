@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, getFleetVulns, type FleetVulnServer, type FleetVulns, type VulnCve, type VulnFinding } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import type { Section } from './App'
@@ -161,7 +161,7 @@ export function VulnsModal({ onClose, onUnauthorized, onOpen }: Props) {
   const feedLine = (feeds: FleetVulns['feeds'], ver: Record<string, string>) => {
     const day = (f: FleetVulns['feeds'][number]) => {
       const d = f.gen || f.ts
-      return d ? new Date(d).toLocaleDateString() : '-'
+      return d ? new Date(d).toLocaleDateString(uiLocale()) : '-'
     }
     const days = new Set(feeds.map(day))
     const rel = (f: FleetVulns['feeds'][number]) => ver[f.release] ?? f.release

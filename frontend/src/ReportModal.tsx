@@ -3,7 +3,7 @@ import { ApiError, getReport, type Report, type ReportNoise } from './api'
 import { useAuth } from './auth'
 import { useBranding } from './BrandLogo'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { Inventory } from './Inventory'
 import { NetTile } from './NetLinks'
@@ -145,7 +145,7 @@ export function ReportModal({ onClose, onUnauthorized, onOpen }: Props) {
     mainRef.current?.scrollTo({ top: 0 })
   }
   const fmtDay = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const mins = (s: number) => (s ? fmtDur(s) : '0')
   const sites = data?.sites
   const servers = data?.servers

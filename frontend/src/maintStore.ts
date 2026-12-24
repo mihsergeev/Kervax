@@ -1,3 +1,4 @@
+import { uiLocale } from './i18n'
 import { useEffect, useState } from 'react'
 import { listMaint, type MaintWindow } from './api'
 import { latest } from './poll'
@@ -53,8 +54,8 @@ export function maintFor(ws: MaintWindow[], kind: 'server' | 'check', id: number
 export function maintTime(iso?: string | null): string {
   if (!iso) return ''
   const d = new Date(iso)
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const hm = d.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
   return d.toDateString() === new Date().toDateString()
     ? hm
-    : `${hm} ${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })}`
+    : `${hm} ${d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })}`
 }

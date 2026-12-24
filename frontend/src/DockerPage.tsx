@@ -29,11 +29,11 @@ import { DOCKRISK_MUTE, NOBOOT_MUTE, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
 import { CountryFlag } from './CountryFlag'
 import { FixSteps, useFixDone } from './FixSteps'
-import { dockRiskText, memLimChip, proxyBuilt, quietMode, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
+import { dockerCount, dockRiskText, memLimChip, proxyBuilt, quietMode, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
 import { fmtRel } from './ServersPage'
 import { cleanText, CONTAINER_RE, shq } from './shell'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
-import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { OfflineNote, CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
 import { HomeTile, tileIssues, usePlural, type TileIssue } from './HomeTiles'
 import { byTone, dockerProblems, probRows, srvIssueRows } from './sectionIssues'
@@ -1212,15 +1212,7 @@ function DockerHostModal({
             </button>
           </div>
         </div>
-        {!s.online && (
-          <div className="srv-offline-note">
-            <span className="srv-offline-ic">🔴</span>
-            <span>
-              <b>{t('Сервер недоступен')}</b>{' '}
-              {t('— агент молчит {ago}. Всё, что ниже, — последние данные, снятые тогда же.', { ago: fmtRel(s.last_seen) })}
-            </span>
-          </div>
-        )}
+        {!s.online && <OfflineNote lastSeen={s.last_seen} />}
         <div className="srv-meta srv-meta-line">
           <span className="srv-meta-item"><span className="srv-meta-k">Docker</span> {docker.version || '—'}</span>
           {docker.compose && <span className="srv-meta-item"><span className="srv-meta-k">compose</span> {docker.compose}</span>}
@@ -1621,8 +1613,7 @@ export function DockerPage({
   const names = (xs: DHost[]) => shortList(xs.map(({ s }) => s.name), t, 2)
   const offHosts = allHosts.filter(({ s }) => !s.online)
   const noAccHosts = live.filter(({ d }) => !d.access)
-  const cAll = live.flatMap(({ d }) => d.containers ?? [])
-  const totalRunning = cAll.filter((c) => c.state === 'running').length
+  const { all: cAll, running: totalRunning } = dockerCount(servers ?? [])
   const reach = subOf(
     noAccHosts.length > 0 && t('без доступа: {list}', { list: names(noAccHosts) }),
     offHosts.length > 0 && t('не на связи: {list}', { list: names(offHosts) }),

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { serverMetrics, type GpuSum, type LlmSvc, type Server, type ServerMetric } from './api'
 import { OvRows, type OvRow } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { fmtInt } from './units'
 
 // GPU NVIDIA (helper gpu-setup, app/gpu.py) и LLM-сервисы (агент 2.36). В карточке сервера раздел
@@ -26,8 +26,8 @@ function upText(sec: number | null | undefined, t: TFn): string {
 // время Xid: за сутки - часы и минуты, старше (ждет сброса GPU) - еще и дата
 function xidTime(ts: number, old?: boolean): string {
   const d = new Date(ts * 1000)
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  return old ? `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${hm}` : hm
+  const hm = d.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
+  return old ? `${d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })} ${hm}` : hm
 }
 
 // красная точка: аппаратный Xid уровня 2 (lv - как в app/gpu.py problems; одиночный Xid 62 желтый)
@@ -293,8 +293,8 @@ function Spark({ vals, base }: { vals: (number | null)[]; base?: number | null }
 // время всплеска: сегодня - часы и минуты, раньше - еще и дата
 function hm(iso: string): string {
   const d = new Date(iso)
-  const s = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  return d.toDateString() === new Date().toDateString() ? s : `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${s}`
+  const s = d.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
+  return d.toDateString() === new Date().toDateString() ? s : `${d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })} ${s}`
 }
 
 // Всплески задержек за сутки (app/llm_lat.py): алерт уходит только при устойчивой деградации под

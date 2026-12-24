@@ -31,7 +31,8 @@ import { useUrlCard, useUrlParam } from './deeplink'
 import { FixSteps } from './FixSteps'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { KUBE_NAME_RE } from './shell'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { readPref, savePref } from './localPref'
 import { isAbort, usePoll, waitCommand } from './poll'
 import { useEscape, useEscapeHold } from './useEscape'
@@ -40,9 +41,9 @@ import { kindLabel, KUBE_WORK_KINDS, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
 import { CountryFlag } from './CountryFlag'
 import { fmtBytes } from './units'
-import { ipHit, memLimChip, quietMode, shortList, sinceShort, srvIps, srvIssues, srvMuted } from './serverUtils'
+import { kubeCount, podCounts, ipHit, memLimChip, quietMode, shortList, sinceShort, srvIps, srvIssues, srvMuted } from './serverUtils'
 import { EnrollModal, fmtRel, InstallModal } from './ServersPage'
-import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { OfflineNote, CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
 import { HomeTile, tileIssues, usePlural } from './HomeTiles'
 import { byTone, srvIssueRows } from './sectionIssues'
@@ -130,13 +131,6 @@ function workloadTone(w: KubeWorkload): string {
   if (w.ready >= w.desired) return 't-up'
   if (w.ready === 0) return 't-down'
   return 't-degraded'
-}
-// Завершённые Job/CronJob-поды (Succeeded/Failed) — история, НЕ считаем «должны бежать».
-// active = поды, которые должны работать; running = из них реально Running+ready.
-function podCounts(pods: KubePod[]): { running: number; active: number } {
-  const active = pods.filter((p) => !podFinished(p))
-  const running = active.filter((p) => p.phase === 'Running' && p.ready).length
-  return { running, active: active.length }
 }
 
 type KAction = 'rollout_restart' | 'delete_pod' | 'logs' | 'logs_prev'
@@ -441,7 +435,7 @@ function KubeMuteBar({
     }
   }
   const fmt = (u: string) =>
-    new Date(u).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(u).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const when = (u: string | null) => (u ? t('до {t}', { t: fmt(u) }) : t('постоянно'))
   const short = (k: string) => kindLabel(k, t).replace(/^Kubernetes: /, '')
   const same =
@@ -1190,15 +1184,7 @@ function KubeHostModal({
             </button>
           </div>
         </div>
-        {!s.online && (
-          <div className="srv-offline-note">
-            <span className="srv-offline-ic">🔴</span>
-            <span>
-              <b>{t('Сервер недоступен')}</b>{' '}
-              {t('— агент молчит {ago}. Всё, что ниже, — последние данные, снятые тогда же.', { ago: fmtRel(s.last_seen) })}
-            </span>
-          </div>
-        )}
+        {!s.online && <OfflineNote lastSeen={s.last_seen} />}
         <div className="srv-meta srv-meta-line">
           <span className="srv-meta-item" title={kube.version}>
             <span className="srv-meta-k">Kubernetes</span> {(kube.version || '—').split('+')[0]}
@@ -1526,13 +1512,13 @@ function KubeHostModal({
                             <span className="type-chip">{t(EXPIRY_KIND[e.kind] ?? e.kind)}</span>
                             {mark && (
                               <span className="type-chip muted"
-                                title={t('отметил {who}, {when}', { who: mark.by || '?', when: mark.at ? new Date(mark.at).toLocaleString() : '?' })}>
+                                title={t('отметил {who}, {when}', { who: mark.by || '?', when: mark.at ? new Date(mark.at).toLocaleString(uiLocale()) : '?' })}>
                                 {t('не следим')}
                               </span>
                             )}
                           </div>
                           <div className="docker-c-img mono muted small">
-                            {new Date(e.expires * 1000).toLocaleDateString()}
+                            {new Date(e.expires * 1000).toLocaleDateString(uiLocale())}
                             {e.note ? ` · ${e.note}` : ''}
                           </div>
                           {spare ? (
@@ -1545,8 +1531,8 @@ function KubeHostModal({
                             <div className="kube-exp-cmd small">
                               <span className="muted">{t('удалить из кластера вручную:')}</span>
                               <code className="mono">{cmd}</code>
-                              <button className="linklike" onClick={() => {
-                                navigator.clipboard?.writeText(cmd)
+                              <button className="linklike" onClick={async () => {
+                                if (!(await copyText(cmd))) return
                                 setExpCopied(key)
                                 window.setTimeout(() => setExpCopied(''), 1500)
                               }}>
@@ -1883,8 +1869,7 @@ export function KuberPage({
   const nReady = nAll.filter((n) => n.ready).length
   const nPress = nAll.filter((n) => n.ready && (n.pressure ?? []).length > 0).length
   const nUnmon = live.reduce((n, { s }) => n + (s.kube_unmonitored ?? []).length, 0)
-  const pAll = live.flatMap(({ d }) => (d.access ? d.pods ?? [] : []))
-  const { running: pRun, active: pAct } = podCounts(pAll)
+  const { pods: pAll, running: pRun, active: pAct } = kubeCount(servers ?? [])
   const pBad = pAll.filter((p) => !podFinished(p) && podTone(p) === 't-down').length
   const reach = subOf(
     noAccHosts.length > 0 && t('без доступа: {list}', { list: names(noAccHosts) }),

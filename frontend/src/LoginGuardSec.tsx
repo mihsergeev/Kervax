@@ -1,3 +1,4 @@
+import { uiLocale } from './i18n'
 import { useState } from 'react'
 import type { LoginGuard } from './api'
 import { banWords, type GuardDraft } from './loginGuard'
@@ -10,7 +11,7 @@ type T = (s: string, p?: Record<string, string | number>) => string
 const hhmm = (iso: string) => {
   const d = new Date(iso)
   const day = d.toDateString() === new Date().toDateString()
-  return d.toLocaleString([], day ? { hour: '2-digit', minute: '2-digit' } : { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return d.toLocaleString(uiLocale(), day ? { hour: '2-digit', minute: '2-digit' } : { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 export function LoginGuardSec({
