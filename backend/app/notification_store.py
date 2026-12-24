@@ -99,13 +99,48 @@ def _close(stream: Stream) -> None:
 
 
 async def close(session, stream: str) -> bool:
-    """Закрыть ленту без сообщения, в транзакции вызывающего: источник снял алерт молча. Нужно лентам,
-    по которым источник сам узнает, открыт ли алерт (контейнеры, юниты в цикле, очереди). Была ли открыта."""
+    """Закрыть ленту без сообщения, в транзакции вызывающего: источник снял алерт молча. Недоставленная
+    тревога закрытого так эпизода уже не уйдет (closed_silently). Была ли открыта."""
     row = await session.get(Stream, _identity(stream), with_for_update=True)
     if row is None or row.phase != "fire":
         return False
     _close(row)
     return True
+
+
+async def closed_silently(session, stream_key: str, episode: int) -> bool:
+    """Эпизод закончился без отбоя (close, "closed" в admit): тревога из него, что еще ждет отправки,
+    рассказала бы о починенном, а отбоя к ней уже не будет."""
+    stream = await session.get(Stream, stream_key)
+    if stream is None or (stream.episode == episode and stream.phase != "recovery"):
+        return False
+    return not await session.scalar(select(exists().where(
+        Event.stream_key == stream_key, Event.episode == episode, Event.phase == "recovery")))
+
+
+async def members_said(session, stream: str) -> dict[str, datetime]:
+    """Участники тревог идущего эпизода ленты: когда о каждом сказали последний раз."""
+    row = await session.get(Stream, _identity(stream))
+    if row is None or row.phase != "fire":
+        return {}
+    out: dict[str, datetime] = {}
+    for members, at in await session.execute(select(Event.members, Event.occurred_at).where(
+            Event.stream_key == row.key, Event.episode == row.episode, Event.phase == "fire").order_by(Event.seq)):
+        out.update(dict.fromkeys(members or [], _aware(at)))
+    return out
+
+
+async def unheard(session) -> set[str]:
+    """Ленты с открытой тревогой, которая ждет отправки и ни до кого не дошла (канал лежит)."""
+    other = aliased(Event)
+    heard = exists().where(Delivery.event_id == other.id, other.stream_key == Stream.key,
+                           other.episode == Stream.episode,
+                           or_(Delivery.status.in_(("confirmed", "uncertain")), Delivery.uncertain_count > 0))
+    waiting = aliased(Delivery)
+    return set(await session.scalars(select(Event.payload["message"]["notice"]["stream"].as_string()).join(
+        waiting, waiting.event_id == Event.id).join(Stream, Stream.key == Event.stream_key).where(
+        waiting.status.in_(("pending", "attention", "sending")), Stream.phase == "fire",
+        Event.episode == Stream.episode, ~heard))) - {None}
 
 
 async def admit(factory, specs: list[dict], now: datetime, callback=None) -> list[int | None]:

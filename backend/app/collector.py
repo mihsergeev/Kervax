@@ -8514,6 +8514,7 @@ async def _evaluate_servers_serial(
             sid, kind = notice.get("source_id"), message.get("kind")
             if isinstance(instance, str) and notice.get("stream") == f"server:{sid}:{kind}:{instance}":
                 instance_phases[sid, kind, instance] = phase == "fire"
+        unheard = await notification_store.unheard(session)
         cfg = await settings_store.get_alert_config(session, settings)
         muted = await settings_store.get_muted(session)
         rules = await settings_store.get_server_alert_rules(session)
@@ -9418,7 +9419,12 @@ async def _evaluate_servers_serial(
                     prev = 0
                     ctx["_note"] = f"после отбоя вернулось и держится уже {tg_fmt.dur((now - hush).total_seconds())}"
             if prev and not level and (gone_why := _gone_why(s, key, st, ctx, now)):
-                quiet_closed.append((s, key, gone_why))
+                if f"server:{s.id}:{key}" in unheard and key not in own_mutes:
+                    # тревога до чата не дошла: закрыть молча - о беде не узнал бы никто
+                    recoveries.append(_server_alert_text(key, s.name, gone_why, srv_url(s, key), recovery=True,
+                                                         group=s.group_name or "", ref=f"srv:{s.id}"))
+                else:
+                    quiet_closed.append((s, key, gone_why))
                 rec_apply.extend((s.id, k2, v2) for k2, v2 in _closed_tail(key, st))
                 continue
             notice_level = level
@@ -9974,7 +9980,13 @@ async def _evaluate_servers_serial(
                 prev = str(was.get(f"{kind}:{name}") or "")
                 since = (_parse_iso(prev.lstrip("?")) if prev.startswith("?") == bool(lost) else None) or now
                 if (now - since).total_seconds() >= (_INST_LOST_S if lost else _INST_GONE_S):
-                    inst_closed.append((s, kind, name, "источник давно молчит" if lost else why))
+                    said = "источник давно молчит" if lost else why
+                    if f"server:{s.id}:{kind}:{name}" in unheard and kind not in own_mutes and name not in item_mutes(
+                            s, now, {"queue": queue_watch.MUTE_PREFIX, "unit_loop": "unit:"}.get(kind, f"{kind}:")):
+                        # тревога до чата не дошла: закрыть молча - о беде не узнал бы никто
+                        recoveries.append(instance_back(s, kind, name, f"{name}: {said}"))
+                    else:
+                        inst_closed.append((s, kind, name, said))
                 else:
                     left[f"{kind}:{name}"] = lost + since.isoformat()
             if left != was:
@@ -10267,10 +10279,10 @@ async def _evaluate_servers_serial(
                 return queue_watch.absent(s.last_report or {}, key, queue_threshold(s, key) * _QUEUE_CLEAR, now)
 
             gone_instances(("queue",), seen_q, "очереди больше нет", q_absent)
-            q_closed = {name for srv, kind, name, _w in inst_closed if srv is s and kind == "queue"}
+            q_open = {k.partition(":")[2] for k in st.get(_INST_GONE) or {} if k.startswith("queue:")}
             for gone in {*qstate, *qsince} - seen_q:
                 old = _parse_iso(str(qsince.get(gone) or ""))
-                if gone in q_closed or q_absent(gone) or not instance_phases.get((s.id, "queue", gone)):
+                if gone not in q_open or q_absent(gone):  # закрыта, удалена или о ней не говорили
                     qstate.pop(gone, None)
                 if gone not in qstate and (q_absent(gone) or old is None or (now - old).total_seconds() > _INST_LOST_S):
                     qsince.pop(gone, None)
@@ -10749,6 +10761,7 @@ async def _evaluate_servers_serial(
                 if any(sid == qs.id and k == qk for sid, k, _v in rec_apply if k == qk) and int(
                         cur_by_id[qs.id].get(qk) or 0):
                     continue  # отбой не записался (пачка не ушла): закроется на следующем тике
+                await notification_store.close(session, f"server:{qs.id}:{qk}")
                 session.add(AlertEvent(kind=qk[:40], target=qs.name[:255], section=_ALERT_SECTION.get(qk, "servers")[:20],
                                        grp=(qs.group_name or "")[:255], recovery=True,
                                        text=f"{qs.name}: {settings_store.SERVER_ALERT_KINDS.get(qk, (qk,))[0]} - "

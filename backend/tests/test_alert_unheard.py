@@ -13,6 +13,19 @@ from test_alert_mode import Node, node  # noqa: F401 - фикстура
 pytestmark = pytest.mark.pg
 
 
+class Telegram:
+    """Отправка, которую можно уронить."""
+
+    def __init__(self, sent):
+        self.sent, self.down = sent, False
+
+    async def __call__(self, cfg, text, parse_mode=None):
+        if self.down:
+            raise ConnectionError("telegram")
+        self.sent.append(text)
+        return []
+
+
 class Rich(Node):
     """Node, отчет которого можно дополнить."""
 
@@ -212,3 +225,86 @@ async def test_unit_past_the_end_of_a_cut_list_keeps_the_alert(n):
     n.spins = 0
     got = await n.run(30)
     assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+# --- Telegram лежал ------------------------------------------------------------------------------------
+
+def _break(n, what: str, on: bool = True) -> None:
+    n.docker = "exited" if on and what == "container" else "running"
+    n.queue = 500 if on and what == "queue" else 0
+    n.unit = on and what == "unit"
+    n.disk = 91 if on and what == "disk" else 40
+
+
+_KEYS = {"container": "docker_down:app", "queue": "qstuck:rabbitmq|//jobs", "unit": "unit:app-worker.service", "disk": "disk"}
+
+
+@pytest.fixture
+def tg(n, monkeypatch):
+    t = Telegram(n.sent)
+    monkeypatch.setattr("app.alerts.send_alert", t)
+    return t
+
+
+@pytest.mark.parametrize("minutes", [9, 60])
+@pytest.mark.parametrize("how", ["snooze", "mute"])
+@pytest.mark.parametrize("what", ["container", "queue", "unit", "disk"])
+async def test_repaired_under_a_mute_while_telegram_was_down(n, tg, what, how, minutes):
+    """Telegram лежит, вещь сломалась, ее заглушили и починили. Он вернулся - тревоги о починенном нет (самое
+    большее - "восстановилось, пока уведомления не доходили"), а новая беда той же вещи приходит."""
+    await n.run(6)
+    tg.down = True
+    _break(n, what)
+    await n.run(minutes)
+    key = _KEYS[what]
+    if how == "snooze":
+        await n.run(6, alert_snoozes={key: (n.at + timedelta(hours=1)).isoformat()})
+    else:
+        await n.run(6, alert_mutes=[key])
+    _break(n, what, False)
+    out = await n.run(30)
+    tg.down = False
+    if how == "mute":
+        out += await n.run(3, alert_mutes=[])
+    out += await n.run(360)
+    assert len(out) <= 1 and all(x.startswith("✅") and "Пока уведомления не доходили" in x for x in out), out
+    _break(n, what)
+    got = [x for x in await n.run(30) if "не разбирается" not in x]  # у застрявшей очереди свой вид
+    assert len(got) == 1 and not got[0].startswith("✅"), got
+
+
+@pytest.mark.parametrize("what", ["container", "queue", "disk"])
+async def test_still_broken_after_the_snooze_and_the_outage(n, tg, what):
+    """То же, но не починили: после снуза о беде скажут один раз."""
+    await n.run(6)
+    tg.down = True
+    _break(n, what)
+    await n.run(9)
+    out = await n.run(6, alert_snoozes={_KEYS[what]: (n.at + timedelta(hours=1)).isoformat()})
+    tg.down = False
+    out += await n.run(180)
+    out = [x for x in out if "не разбирается" not in x]
+    assert len(out) == 1 and not out[0].startswith("✅"), out
+
+
+@pytest.mark.parametrize("what", ["container", "queue", "mount"])
+async def test_thing_removed_while_telegram_was_down(n, tg, what):
+    """Сломанное убрали, пока Telegram лежал: о нем никто не слышал - приходит сводка "восстановилось"."""
+    n.mounts = {"/data": 40}
+    await n.run(6)
+    tg.down = True
+    _break(n, what)
+    if what == "mount":
+        n.mounts = {"/data": 91}
+    await n.run(30)
+    if what == "container":
+        n.extra = lambda r, ts: r["docker"].update(containers=[{"name": "x", "state": "running", "restarts": 0,
+                                                                "policy": "always"}], containers_complete=True)
+    elif what == "queue":
+        n.extra = lambda r, ts: r["services"][0].update(queues=[{"name": "other", "vhost": "/", "ready": 0}])
+    else:
+        n.mounts = {}
+    await n.run(90)
+    tg.down = False
+    got = await n.run(300)
+    assert len(got) == 1 and got[0].startswith("✅") and "Пока уведомления не доходили" in got[0], got

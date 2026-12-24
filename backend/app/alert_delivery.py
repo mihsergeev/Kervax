@@ -338,6 +338,9 @@ async def _source_policy(session, row, message, now):
     if known and (source is None or not source.enabled):
         return False
     recovery = row["phase"] == "recovery"
+    if row["phase"] == "fire" and row.get("stream_key") and await store.closed_silently(
+            session, row["stream_key"], row["episode"]):
+        return False
     if not recovery and row.get("uncertain_count") and row.get("tg_alert_id"):
         button = await session.get(TgAlert, row["tg_alert_id"])
         if button is not None and button.messages:
