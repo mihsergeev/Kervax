@@ -65,7 +65,7 @@ def _units(ts, bad):
 
 def _down(ts, bad):
     c = {"id": "c1", "name": "shop-db", "image": "postgres:18", "policy": "always", "exit": 0, "err": "",
-         "state": "running", "status": "Up 2 days", "restarts": 0}
+         "state": "running", "status": "Up 2 days", "restarts": 0, "compose": {}}
     if bad:
         c |= {"state": "created", "status": "Created", "err": "port is already allocated", "exit": 128}
     return {"docker": {"present": True, "access": True, "containers_complete": True, "containers": [c]}}
@@ -254,7 +254,7 @@ def test_every_rule_names_a_real_alert_and_field():
     assert not {k for v in unobserved._KINDS.values() for k in v.split()} - set(SERVER_ALERT_KINDS)
     assert not [p for p in ("docker.version", "docker.containers.img_ver", "autoban.store", "backup.mode")
                 if unobserved.kinds({INGEST_KEY: [p]})]
-    assert unobserved.kinds({"uncollected": ["backup", [], "llm"]}) == set(unobserved.BACKUP)
+    assert unobserved.kinds({"uncollected": ["backup", [], "llm"]}) == {*unobserved.BACKUP, "llm"}
     assert "disk" in unobserved.kinds({"uncollected": ["disks"]}) and not unobserved.kinds({"uncollected": 5})
 
 
@@ -270,7 +270,107 @@ def test_fixed_check_does_not_call_unseen_fixed():
 
 
 def test_new_fields_of_agent_283_pass_untouched():
-    rep = {"uncollected": ["backup", "llm"], "backup": {"present": True, "timer_enabled": None, "timer_active": None},
+    rep = {"uncollected": ["backup", "llm"], "backup": {"present": True, "timer_enabled": None, "timer_active": None,
+                                                        "missing": ["/srv/data"], "dumps": [
+                                                            {"engine": "pg", "error_why": "busy", "warn": "routines space", "legacy": "edited"}]},
+           "extras": {"backup-verify": {"v": 1, "dumps": [{"engine": "pg", "ok": None, "code": "not_in_backup", "why": "x"}]}},
            "kube": {"present": True, "access": True, "nodeports_complete": False, "volumes_complete": False, "routes_complete": True}}
     was = copy.deepcopy(rep)
     assert report_shape.clean(rep) == [] and rep == was
+
+
+def test_new_words_of_a_wrong_kind_are_dropped():
+    rep = {"backup": {"missing": "x", "dumps": [{"engine": "pg", "warn": [1], "legacy": {}}]},
+           "extras": {"backup-verify": {"dumps": [{"engine": "pg", "code": []}, 5]}}}
+    assert report_shape.clean(rep) and rep["backup"] == {"dumps": [{"engine": "pg"}]}
+    assert rep["extras"]["backup-verify"]["dumps"] == [{"engine": "pg"}]
+
+
+def _queue(ts, bad):
+    return {"services": [{"kind": "rabbitmq", "source": "mq", "queues": [
+        {"name": "jobs", "vhost": "/", "ready": 5000 if bad else 0, "unacked": 0, "consumers": 1}]}]}
+
+
+def _container(ts, bad):
+    c = {"name": "app", "image": "app:1", "state": "exited" if bad else "running", "policy": "always", "restarts": 0,
+         "exit": 1, "err": "port is already allocated" if bad else "", "compose": {}}
+    return {"docker": {"present": True, "access": True, "containers_complete": True, "containers": [c]}}
+
+
+def _full_disk(ts, bad):
+    gb = 10**9
+    return {"disks": [{"mount": "/", "total": 100 * gb, "used": (97 if bad else 40) * gb, "avail": (3 if bad else 60) * gb}]}
+
+
+def _silent(*names):
+    return lambda rep: rep.update(uncollected=list(names))
+
+
+LOST = {
+    "агент не узнал диски": (_full_disk, _silent("disks")),
+    "агент не узнал очереди, в отчете прежнее": (_queue, _silent("services")),
+    "поле контейнера выброшено": (_container, lambda rep: rep["docker"]["containers"][0].update(state=JUNK)),
+    "нет доступа к Docker": (_container, lambda rep: rep["docker"].update(access=False, containers=[])),
+    "блок юнитов выброшен": (_units, lambda rep: rep["extras"].update(units="x")),
+}
+
+
+@pytest.mark.parametrize("case", LOST)
+async def test_alert_of_a_long_silent_source_ends_once(tmp_path, monkeypatch, case):
+    """Источник молчит: трое суток ни отбоя, ни повтора, потом алерт закрыт без сообщения. Беда, которая
+    вернулась вместе с данными, - новая, и отбой у нее один."""
+    from sqlalchemy import select, update
+
+    from app.models import AlertEvent, Server
+
+    make, spoil = LOST[case]
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        async with factory() as s:
+            await s.execute(update(Server).values(queue_alert_depth=1000, alert_mutes=["queue_stuck", "agent_blind"]))
+            await s.commit()
+        t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: make(ts, True), 45)
+        opened = len(sent)
+        assert opened and not any(m.recovery for m in sent)
+
+        async def closed():
+            async with factory() as s:
+                return [e.text for e in await s.scalars(select(AlertEvent)) if "источник давно молчит" in e.text]
+
+        async def quiet(hours):
+            nonlocal t
+            for _ in range(hours):
+                t += timedelta(hours=1)
+                rep = make(int(t.timestamp()), True)
+                spoil(rep)
+                await _tick(factory, cfg, t, _taken(rep))
+
+        await quiet(70)
+        assert len(sent) == opened and not await closed()
+        await quiet(6)
+        assert len(sent) == opened and len(await closed()) == opened, [str(m) for m in sent]
+        await quiet(30)
+        assert len(sent) == opened and len(await closed()) == opened
+        t = await _run(factory, cfg, t, lambda ts: make(ts, True), 45)
+        assert len(sent) == 2 * opened and not any(m.recovery for m in sent)
+        await _run(factory, cfg, t, lambda ts: make(ts, False), 60)
+        assert len(sent) == 3 * opened and all(m.recovery for m in sent[2 * opened:])
+    finally:
+        await engine.dispose()
+
+
+async def test_short_silence_does_not_shorten_the_next(tmp_path, monkeypatch):
+    """Источник ответил между двумя молчаниями: трое суток считаются заново."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: _full_disk(ts, True), 45)
+        opened = len(sent)
+        for hours in (50, 50):
+            for _ in range(hours):
+                t += timedelta(hours=1)
+                await _tick(factory, cfg, t, {**_full_disk(0, True), "uncollected": ["disks"]})
+            t = await _run(factory, cfg, t, lambda ts: _full_disk(ts, True), 3)
+        await _run(factory, cfg, t, lambda ts: _full_disk(ts, False), 60)
+        assert opened and [bool(m.recovery) for m in sent[opened:]] == [True] * opened
+    finally:
+        await engine.dispose()

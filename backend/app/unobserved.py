@@ -11,7 +11,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from app import report_data
+
+# Столько вид ненаблюдаем подряд - открытый алерт по нему закрывается без сообщения: через сутки об
+# источнике уже сказал agent_blind (app/uncollected.py), а беда, которая вернется вместе с данными, -
+# новая. Тот же срок у контейнеров, юнитов и очередей (collector.gone_instances)
+LOST = 3 * 24 * 3600
+# alert_state: вид с открытым алертом -> с какого времени он ненаблюдаем
+SINCE = "blind_since"
+# неизвестность этих видов ведет их собственное состояние (flux_notice, forecast_notice)
+OWN = frozenset({"flux_down", "flux_stale", "disk_forecast"})
 
 BACKUP = ("backup_missing", "backup_failed", "backup_stale", "backup_dump", "backup_dump_space")
 BSRV = ("backup_repo", "backup_rotation", "backup_check", "backup_prune", "backup_lock", "backup_unmonitored")
@@ -100,8 +111,10 @@ _KINDS: dict[str, str] = {
 GUESS = frozenset(BACKUP + BSRV)
 
 
-# источник, которого не узнал сам агент -> виды. llm и services прием заменяет прежними (uncollected.carry)
-_SOURCES = {"backup": frozenset(BACKUP), "clock": frozenset({"clock"}), "disks": frozenset(_DISK.split())}
+# источник, которого не узнал сам агент -> виды. На месте llm и services в отчете прежнее (uncollected.carry):
+# отбоя по нему нет, а стоящая на месте глубина очереди - не "не разбирается"
+_SOURCES = {"backup": frozenset(BACKUP), "clock": frozenset({"clock"}), "disks": frozenset(_DISK.split()),
+            "llm": frozenset({"llm"}), "services": frozenset({"queue", "queue_stuck", "qdrant"})}
 
 
 def _index() -> dict[str, frozenset[str]]:
@@ -128,23 +141,44 @@ def _of(path: str) -> frozenset[str]:
     return frozenset()
 
 
+def dropped(rep: object) -> frozenset[str]:
+    """Виды, поля которых выбросил прием."""
+    out: frozenset[str] = frozenset()
+    for path in (rep.get(report_data.INGEST_KEY) or ()) if isinstance(rep, dict) else ():
+        out |= _of(str(path))
+    return out
+
+
+def lost(state: dict, blind: frozenset[str], seen: set[str], now: datetime,
+         unheard: set[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
+    """(новое значение SINCE, виды, чей открытый алерт пора закрыть). seen - виды, беда которых видна и по
+    остатку данных, unheard - тревога по ним до чата не дошла, она ждет. Виды со списком имен вместо уровня
+    ведут его сами."""
+    was = state.get(SINCE) or {}
+    since = {k: was.get(k) or now.isoformat() for k in sorted(blind - OWN - seen)
+             if isinstance(state.get(k), int) and state[k] > 0}
+    late = [k for k, at in since.items() if k not in unheard and (now - datetime.fromisoformat(at)).total_seconds() >= LOST]
+    return {k: at for k, at in since.items() if k not in late}, late
+
+
 def kinds(rep: object) -> frozenset[str]:
     """Виды алертов, которые по этому отчету не закрывать."""
-    if not isinstance(rep, dict):
-        return frozenset()
+    return dropped(rep) | uncollected_kinds(rep)
+
+
+def uncollected_kinds(rep: object) -> frozenset[str]:
+    """Виды источников, которых не узнал агент: данные по ним в отчете прежние, это не свидетельство."""
     out: frozenset[str] = frozenset()
-    for path in rep.get(report_data.INGEST_KEY) or ():
-        out |= _of(str(path))
-    miss = rep.get("uncollected")
+    miss = rep.get("uncollected") if isinstance(rep, dict) else None
     for x in miss if isinstance(miss, list) else ():
         out |= _SOURCES.get(x, frozenset()) if isinstance(x, str) else frozenset()
     return out
 
 
 def silent(rep: object) -> frozenset[str]:
-    """Из них - те, по которым и открывать нечего: блок helper'а пропал целиком или без времени (для
-    правила это "helper молчит"), либо нехватка поля сама выглядит бедой (GUESS)."""
-    out = kinds(rep) & GUESS
+    """Из них - те, по которым и открывать нечего: данные прежние, блок helper'а пропал целиком или без
+    времени (для правила это "helper молчит"), либо нехватка поля сама выглядит бедой (GUESS)."""
+    out = (kinds(rep) & GUESS) | uncollected_kinds(rep)
     for path in (rep.get(report_data.INGEST_KEY) or ()) if isinstance(rep, dict) else ():
         parts = str(path).split(".")
         if parts[0] == "extras" and (len(parts) == 2 or parts[2:] == ["ts"]):

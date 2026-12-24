@@ -6,10 +6,14 @@ routes_complete. Пустой раздел тогда значит "не зна�
 встает прежний, алерты бэкапа ждут, прогноз дисков не пересчитывается, а в карточке видно, что именно
 панель сейчас не видит. Старый агент полей не шлет - все как раньше.
 
-Прежнее держится, пока источник не ответит, а сами по нему алерты молчат. Поэтому молчание дольше суток -
-свой алерт (KIND): бэкап мог перестать сниматься, и узнать об этом больше неоткуда."""
+Прежнее держится, пока источник не ответит, а сами по нему алерты молчат (app/unobserved.py). Поэтому
+молчание дольше суток - свой алерт (KIND): бэкап мог перестать сниматься, и узнать об этом больше
+неоткуда. Туда же - поля отчета, которые панель не смогла прочитать (FIELDS): алерты по ним ждут так же.
+Открытые алерты молчащего источника живут трое суток (unobserved.LOST) и закрываются без сообщения."""
 
 from __future__ import annotations
+
+from app import report_data, unobserved
 
 KEY = "uncollected"
 # в отчете: источник -> с какого времени (часы панели) он молчит без перерыва
@@ -21,7 +25,7 @@ KEPT = "kube_kept_since"
 # прежний раздел кластера живет не вечно: доступ к нему могли и отобрать (403 каждый раз)
 KEEP = 24 * 3600
 NAMES = {"backup": "бэкап", "clock": "часы", "disks": "диски", "llm": "LLM-сервисы", "services": "очереди и базы"}
-BACKUP_KINDS = ("backup_missing", "backup_failed", "backup_stale", "backup_dump", "backup_dump_space")
+FIELDS = "fields"  # в SINCE и в алерте: прием выбросил поля, на которых держатся алерты
 # заглушили все алерты источника на этом сервере - и молчание его не интересно
 _ALERTS = {"backup": ("backup_failed", "backup_stale"), "clock": ("clock",), "disks": ("disk",), "llm": ("llm",),
            "services": ("queue", "queue_stuck")}
@@ -43,13 +47,20 @@ def carry(prev: object, rep: dict, now_ts: float) -> None:
     if miss:
         rep[KEY], old = sorted(miss), _times(prev, SINCE)
         rep[SINCE] = {k: old.get(k, now_ts) for k in rep[KEY]}
+    # вместе с прежним блоком едут и отметки о полях, которых в нем не хватило: иначе он выглядит целым
+    held: set[str] = set()
     for k in miss & {"backup", "llm", "services"}:
         if not rep.get(k) and prev.get(k):
             rep[k] = prev[k]
+            held.add(k)
     bk, bw = rep.get("backup"), prev.get("backup")
     if "backup" in miss and isinstance(bk, dict) and isinstance(bw, dict) and bw.get("ts_source") == "systemd" \
             and not bk.get("metric_present") and not bk.get("ts_source"):
         rep["backup"] = {**bk, **{k: bw[k] for k in _RUN if k in bw}}
+        held |= {f"backup.{k}" for k in _RUN}
+    _keep_marks(prev, rep, held)
+    if unobserved.dropped(rep):
+        rep[SINCE] = {**rep.get(SINCE, {}), FIELDS: _times(prev, SINCE).get(FIELDS, now_ts)}
     kube, was = rep.get("kube"), prev.get("kube")
     if not isinstance(kube, dict) or not kube.get("present") or not isinstance(was, dict):
         return
@@ -75,6 +86,14 @@ def carry(prev: object, rep: dict, now_ts: float) -> None:
         rep[KEPT] = kept
 
 
+def _keep_marks(prev: dict, rep: dict, held: set[str]) -> None:
+    was = prev.get(report_data.INGEST_KEY)
+    marks = {p for p in was if isinstance(p, str) and any(p == k or p.startswith(k + ".") for k in held)} \
+        if isinstance(was, list) else set()
+    if marks:
+        rep[report_data.INGEST_KEY] = sorted(marks | set(rep.get(report_data.INGEST_KEY) or ()))[:report_data.INGEST_MAX]
+
+
 def _times(rep: object, key: str) -> dict[str, float]:
     v = rep.get(key) if isinstance(rep, dict) else None
     return {k: t for k, t in v.items() if isinstance(t, (int, float)) and not isinstance(t, bool)} if isinstance(v, dict) else {}
@@ -94,8 +113,11 @@ def _keep_sites(now: list, was: list[dict]) -> None:
             same["sites"] = sorted({*(same.get("sites") or []), *(w.get("sites") or [])})
 
 
+_FIELDS_NAME = "часть полей отчета"
+
+
 def _names(miss) -> str:
-    return ", ".join(NAMES[k] for k in NAMES if k in miss)
+    return ", ".join([NAMES[k] for k in NAMES if k in miss] + ([_FIELDS_NAME] if FIELDS in miss else []))
 
 
 def silent(s, now_ts: float) -> dict[str, float]:
@@ -103,9 +125,12 @@ def silent(s, now_ts: float) -> dict[str, float]:
     сервере не заглушены."""
     rep, mutes = s.last_report or {}, set(s.alert_mutes or [])
     since = _times(rep, SINCE)
-    out = {k: now_ts - since[k] for k in sources(rep) if k in since and now_ts - since[k] >= ALERT_AFTER}
+    held = unobserved.dropped(rep)
+    out = {k: now_ts - since[k] for k in sources(rep) | ({FIELDS} if held else set())
+           if k in since and now_ts - since[k] >= ALERT_AFTER}
     return {k: v for k, v in out.items()
-            if not mutes.issuperset(_ALERTS[k]) and not (k == "backup" and getattr(s, "backup_not_required", False))}
+            if not mutes.issuperset(held if k == FIELDS else _ALERTS[k])
+            and not (k == "backup" and getattr(s, "backup_not_required", False))}
 
 
 def condition(s, state: dict, now_ts: float) -> tuple[int, dict] | None:
@@ -114,12 +139,18 @@ def condition(s, state: dict, now_ts: float) -> tuple[int, dict] | None:
     if not late and not state.get(KIND):
         return None
     h = int(max(late.values(), default=0) // 3600)
-    detail = (f"агент уже {h} ч не может собрать: {_names(late)} - показано прежнее, алерты по этим данным ждут"
-              "\n↳ на сервере, скорее всего, завис systemd или диск: проверьте systemctl status и df") if late else ""
+    own = {k: v for k, v in late.items() if k != FIELDS}
+    detail = [f"агент уже {int(max(own.values()) // 3600)} ч не может собрать: {_names(own)} - показано прежнее, "
+              "алерты по этим данным ждут\n↳ на сервере, скорее всего, завис systemd или диск: проверьте "
+              "systemctl status и df"] if own else []
+    if FIELDS in late:
+        detail.append(f"панель уже {int(late[FIELDS] // 3600)} ч не может прочитать часть отчета, алерты по этим данным "
+                      "ждут\n↳ обновите агент и helper'ы, пропущенные поля названы в карточке сервера")
+    detail = "\n".join(detail)
     return (1 if late else 0), {"detail": detail, "sig": sorted(late), "items": {"names": _names(late), "h": h} if late else None,
-                                "parts": [(k, NAMES[k]) for k in sorted(late)],
+                                "parts": [(k, _names((k,))) for k in sorted(late)],
                                 # источник молчит дальше, просто о нем просили не говорить
-                                "left": bool(sources(s.last_report or {}))}
+                                "left": bool(sources(s.last_report or {}) or unobserved.dropped(s.last_report))}
 
 
 def recovery_text(ctx: dict) -> str:

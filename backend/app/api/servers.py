@@ -4859,6 +4859,7 @@ async def agent_report(
         report_dict["backup"] = backup_state.clean_reasons(report_dict["backup"])
     # чего агент не узнал - из прежнего отчета, а не пустотой
     uncollected.carry(prev_rep, report_dict, now.timestamp())
+    failed += report_dict.get(report_data.INGEST_KEY) or []  # и отметки прежних блоков: _mark_failed пишет список заново
     # отчет, собранный до перевода на https, не возвращает старый http-адрес
     backup_target.carry(prev_rep, report_dict, now.timestamp())
     # убийства, которые еще не попали в точку графика (точка пишется раз в минуту)

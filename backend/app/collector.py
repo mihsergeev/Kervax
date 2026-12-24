@@ -8014,10 +8014,6 @@ def _server_conditions(s: Server, now: datetime,
                 {"engines": ", ".join(broken), "n": len(broken), "reason": reason})
         out["backup_dump_space"] = (1 if skipped else 0,
                                     {"engines": ", ".join(skipped), "free": free})
-    # агент не узнал, есть ли бэкап и чем он кончился: открытое ждет, новое не открываем
-    if "backup" in uncollected.sources(rep):
-        for k in uncollected.BACKUP_KINDS:
-            out.pop(k, None)
     # Дамп-CronJob'ы в кластере: мониторим прогоны НЕЗАВИСИМО от restic-бэкапа (kube-нода
     # часто без него). Панель раньше только детектила «дамп настроен» — теперь алертит,
     # если CronJob приостановлен или его последний прогон не завершился успехом.
@@ -8330,7 +8326,7 @@ def _server_conditions(s: Server, now: datetime,
     # от которого нет блока). Беда, видная и по остатку данных, остается, но без права на отбой.
     # У Flux и прогноза дисков неизвестность ведет их собственное состояние
     silent = unobserved.silent(rep)
-    for k in (blind - {"flux_down", "flux_stale", "disk_forecast"}) & out.keys():
+    for k in (blind - unobserved.OWN) & out.keys():
         lvl, cx = out[k]
         if lvl and lvl >= int(state.get(k, 0) or 0) and k not in silent:
             out[k] = (lvl, {**cx, "_complete": False})
@@ -8345,8 +8341,9 @@ _INST_STATE = {"docker_down": ("docker", "alerted_down"), "docker_loop": ("docke
 # с какого момента вещи с открытым алертом нет в отчете: {"docker_down:web": iso} ("?" + iso - молчит сам
 # источник), и сколько ждать
 _INST_GONE = "inst_gone"
+_LOST_WHY = "источник давно молчит"
 _INST_GONE_S = 3600
-_INST_LOST_S = 3 * 86400
+_INST_LOST_S = unobserved.LOST
 # В алерте этих видов только новые имена: репозиторий, который починили и который сломался снова, пока
 # открыт алерт по другому, - новость, хотя лента его помнит
 _NAMES_ARE_NEWS = frozenset({"backup_lock", "backup_check", "backup_mirror", "backup_prune", "backup_repo",
@@ -9004,6 +9001,19 @@ async def _evaluate_servers_serial(
         finally:
             if reset:
                 s.alert_state = original_state
+        # источник молчит трое суток: открытый по нему алерт закрывается, о самом молчании сказал agent_blind
+        if talking and (blind or st.get(unobserved.SINCE)):
+            # до чата тревога еще не дошла: закрыть молча - о беде не узнал бы никто
+            since, late = unobserved.lost(st, blind, {k for k, (lvl, _cx) in conds.items() if lvl}, now,
+                                          {k for k in blind if f"server:{s.id}:{k}" in unheard})
+            if since != (st.get(unobserved.SINCE) or {}):
+                apply(s.id, unobserved.SINCE, since or None)
+            for key in late:
+                if not st.get(f"{key}_quiet") and not st.get(f"{key}_hush"):
+                    quiet_closed.append((s, key, _LOST_WHY))
+                for state_key, value in _closed_tail(key, st) + [(f"{key}_{x}", None) for x in ("since", "from", "cool", "was", "quiet")]:
+                    if st.get(state_key):
+                        apply(s.id, state_key, value)
         offline_level[s.id] = conds.get("offline", (0, {}))[0]
         if flap_calm:
             apply(s.id, "flap_muted", 0)
@@ -10150,7 +10160,7 @@ async def _evaluate_servers_serial(
                 prev = str(was.get(f"{kind}:{name}") or "")
                 since = (_parse_iso(prev.lstrip("?")) if prev.startswith("?") == bool(lost) else None) or now
                 if (now - since).total_seconds() >= (_INST_LOST_S if lost else _INST_GONE_S):
-                    said = "источник давно молчит" if lost else why
+                    said = _LOST_WHY if lost else why
                     if f"server:{s.id}:{kind}:{name}" in unheard and kind not in own_mutes and name not in item_mutes(
                             s, now, {"queue": queue_watch.MUTE_PREFIX, "unit_loop": "unit:"}.get(kind, f"{kind}:")):
                         # тревога до чата не дошла: закрыть молча - о беде не узнал бы никто
@@ -10273,6 +10283,8 @@ async def _evaluate_servers_serial(
                            lambda _n: dk.get("containers_complete") is not False)
             if dstate != (st.get("docker") or {}):
                 apply(s.id, "docker", dstate)
+        elif online_now:  # доступа к Docker нет или список не прочитан
+            gone_instances(("docker_down", "docker_loop"), set(), "", lambda _n: False)
 
         # Юниты systemd в цикле перезапусков (helper units-setup 0.2). Состояние - на каждый юнит
         # в alert_state["unit_loops"]: приросты счетчика за окно и отметка, что алерт ушел. Блок
@@ -10325,6 +10337,8 @@ async def _evaluate_servers_serial(
                     inst_closed.append((s, "unit_loop", gone, "утих под заглушкой"))
             if ustate != (st.get("unit_loops") or {}):
                 apply(s.id, "unit_loops", ustate)
+        elif online_now:
+            gone_instances(("unit_loop",), set(), "", lambda _n: False)
 
         # Счетчики перезапусков контейнеров и подов за сутки (restarts): по ним условия
         # docker_restarts и kube_restarts на следующем тике
@@ -10364,7 +10378,7 @@ async def _evaluate_servers_serial(
                 if qw != (st.get("qwatch") or {}):
                     apply(s.id, "qwatch", qw)
             # обычные задержки LLM-сервисов: от них алерт "задержки выросли в разы" (gpu.base_update)
-            if gpu_mod.llm_list(s.last_report or {}) or st.get("llm_base"):
+            if "llm" not in blind and (gpu_mod.llm_list(s.last_report or {}) or st.get("llm_base")):
                 bstate = gpu_mod.base_update(st.get("llm_base"), s.last_report or {}, now)
                 if bstate != (st.get("llm_base") or {}):
                     apply(s.id, "llm_base", bstate)
@@ -10466,6 +10480,8 @@ async def _evaluate_servers_serial(
                 apply(s.id, "queues", qstate)
             if qsince != (st.get("queues_since") or {}):
                 apply(s.id, "queues_since", qsince or None)
+        elif online_now and "queue" in blind:
+            gone_instances(("queue",), set(), "", lambda _n: False)
 
         # Ротация: старейший снапшот пережил политику хранения. Отдельно от backup_repo —
         # там про свежесть и целостность, тут про то, что старое НЕ убирается.

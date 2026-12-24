@@ -257,3 +257,102 @@ async def test_dump_reasons_are_accepted(client, auth_headers):
     assert got["dumps"][0] == bk["dumps"][0]
     assert "error_why" not in got["dumps"][1] and len(got["dumps"][1]["warn"]) <= 70 and S not in got["dumps"][1]["legacy"]
     assert got["missing"][0] == "/srv/data" and len(got["missing"]) == 2 and len(got["missing"][1]) <= 260
+
+
+async def test_fields_the_panel_dropped_are_told_once(tmp_path, monkeypatch):
+    """Поле выбрасывает прием, а не агент: о том, что алерты по нему ждут, говорит тот же алерт, один раз."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        now, prev = datetime.now(timezone.utc) + timedelta(days=1), {}
+        for _ in range(60):
+            now += timedelta(hours=1)
+            rep = {"ingest_failed": ["docker.containers", "docker.version"], "docker": {"present": True, "access": True}}
+            uncollected.carry(prev, rep, now.timestamp())
+            prev = rep
+            await _tick(factory, cfg, now, rep)
+        assert len(sent) == 1 and "часть полей отчета" in str(sent[0]), sent
+        # поле без алертов (версия) и целый отчет - говорить не о чем
+        only = {"ingest_failed": ["docker.version"]}
+        uncollected.carry(prev, only, now.timestamp())
+        assert uncollected.SINCE not in only
+        for _ in range(20):
+            now += timedelta(minutes=1)
+            await _tick(factory, cfg, now, only)
+        assert len(sent) == 2 and sent[1].recovery
+    finally:
+        await engine.dispose()
+
+
+def test_marks_of_dropped_fields_travel_with_the_kept_block():
+    """Прежний блок без выброшенного поля - не целый блок: отметка едет с ним, пока источник не ответит."""
+    prev = {"services": [{"kind": "rabbitmq"}], "llm": [{"kind": "ollama"}], "backup": {"ts_source": "systemd"},
+            "ingest_failed": ["backup.service_result", "docker.containers", "services.queues"]}
+    rep = {"uncollected": ["services", "llm", "backup"], "backup": {"present": True}, "ingest_failed": ["kube.nodes"]}
+    uncollected.carry(prev, rep, 1000.0)
+    assert rep["ingest_failed"] == ["backup.service_result", "kube.nodes", "services.queues"]
+    assert rep["uncollected_since"]["fields"] == 1000.0
+    again = {"uncollected": ["services"]}  # молчит дальше
+    uncollected.carry(rep, again, 2000.0)
+    assert again["ingest_failed"] == ["services.queues"] and again["uncollected_since"] == {"services": 1000.0, "fields": 1000.0}
+    fresh = {"services": [{"kind": "rabbitmq", "queues": []}]}  # ответил сам
+    uncollected.carry(again, fresh, 3000.0)
+    assert set(fresh) == {"services"}
+    uncollected.carry({"services": [1], "ingest_failed": "x"}, odd := {"uncollected": ["services"]}, 1.0)
+    assert "ingest_failed" not in odd
+
+
+async def test_queue_alert_survives_a_dropped_field_and_then_silence(tmp_path, monkeypatch):
+    """Поле очередей было кривым, следом источник замолчал: отбоя нет, пока очередь не увидели разобранной."""
+    from app import report_shape
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+
+    def rep(ready, junk=False):
+        q = {"name": "jobs", "vhost": "/", "ready": ready, "unacked": 0, "consumers": 1}
+        r = {"services": [{"kind": "rabbitmq", "source": "mq", "queues": 5 if junk else [q]}]}
+        if odd := report_shape.clean(r):
+            r["ingest_failed"] = odd
+        return r
+
+    try:
+        async with factory() as s:
+            await s.execute(update(Server).values(queue_alert_depth=1000, alert_mutes=["queue_stuck"]))
+            await s.commit()
+        now, prev = datetime.now(timezone.utc) + timedelta(days=1), {}
+
+        async def run(n, make):
+            nonlocal now, prev
+            for _ in range(n):
+                now += timedelta(minutes=5)
+                r = make()
+                uncollected.carry(prev, r, now.timestamp())
+                prev = r
+                await _tick(factory, cfg, now, r)
+
+        await run(9, lambda: rep(5000))
+        assert len(sent) == 1
+        await run(6, lambda: rep(5000, junk=True))
+        await run(12, lambda: {"uncollected": ["services"], "services": []})
+        assert prev["services"][0].get("queues") is None and prev["ingest_failed"] == ["services.queues"]
+        assert len(sent) == 1
+        await run(12, lambda: rep(0))
+        assert len(sent) == 2 and sent[1].recovery
+    finally:
+        await engine.dispose()
+
+
+async def test_kept_marks_survive_when_another_part_fails(client, auth_headers):
+    """Прием пишет список отметок заново, когда не разобралась другая часть отчета: перенесенные остаются."""
+    from tests.test_api_access import _report
+    from tests.test_api_access import _server as add_server
+    sid, ah = await add_server(client, auth_headers, "web-a")
+
+    async def marks(**kw):
+        r = await client.post("/api/agent/report", headers=ah, json=_report(**kw))
+        assert r.status_code == 200, r.text
+        async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+            return (await s.get(Server, sid)).last_report.get("ingest_failed")
+
+    bad = {"kind": "rabbitmq", "source": "mq", "queues": [{"name": "q", "ready": []}]}
+    assert await marks(services=[bad]) == ["services.queues.ready"]
+    assert await marks(uncollected=["services"], extras={"units": "x"}) == ["extras.units", "services.queues.ready"]
+    assert await marks(services=[{**bad, "queues": []}]) is None
