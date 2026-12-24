@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import collector, unobserved
+from app import collector, drive_mute, unobserved
 from app.models import AlertEvent, Server
 from app.report_data import INGEST_KEY, INGEST_MAX, LOST_KEY
 from tests.test_alert_repeat import _env
@@ -188,6 +188,18 @@ def _gpus(ts, n):
         ok, {**ok, "i": 1, "bus": "00000000:02:00.0", "remap_fail": bool(n)}]}}}
 
 
+def _drives(ts, n):
+    ok = {"dev": "sda", "model": "Demo HDD", "serial": "DEMO-1", "type": "sat", "err": "", "ok": True, "health": "PASSED", "crit": ""}
+    return {"extras": {"disk-health": {"v": 1, "ts": ts, "missing": [], "raid": [], "disks": [
+        ok, {**ok, "dev": "sdb", "serial": "DEMO-2", "health": "FAILED" if n else "PASSED"}]}}}
+
+
+def _raid(ts, n):
+    ok = {"dev": "md0", "state": "active", "level": "raid1", "total": 2, "active": 2, "failed": "", "members": "sda1 sdb1"}
+    return {"extras": {"disk-health": {"v": 1, "ts": ts, "missing": [], "disks": [], "raid": [
+        ok, {**ok, "dev": "md1", "active": 1 if n else 2}]}}}
+
+
 def _dumps(ts, n):
     ok = {"engine": "pg", "container": "shop-db", "dir": "/backup/pg", "files": 3, "size_bytes": 5000, "last_ts": ts - 7200,
           "keep": 3, "enabled_ts": ts - 30 * DAY}
@@ -222,6 +234,8 @@ CASES = {
     "custom": (_custom, ("extras", "custom-backups", "jobs"), "backup_custom"),
     "certs": (_certs, ("extras", "web-certs", "certs"), "web_cert"),
     "gpus": (_gpus, ("extras", "gpu", "gpus"), "gpu"),
+    "drives": (_drives, ("extras", "disk-health", "disks"), "disk_health"),
+    "raid": (_raid, ("extras", "disk-health", "raid"), "disk_health"),
     "logs": (_logs, ("extras", "logerr", "sources"), "log_errors"),
     # счетчики контейнеров и подов не связаны
     "docker-beside-pods": (_pod_restarts, ("docker", "containers"), "kube_restarts"),
@@ -344,6 +358,13 @@ async def test_spoiled_side_block_does_not_silence_the_kind(tmp_path, monkeypatc
     log = await _fleet(tmp_path, monkeypatch, CASES[case][0], spoils, 12)
     assert {e[1] for e in log["web-a"]} == {CASES[case][2]}
     assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
+
+
+def test_mute_of_a_disk_survives_an_unread_serial():
+    block = _taken(_drives(1766570400, 1))["extras"]["disk-health"]
+    assert drive_mute.replaced(block, "GONE")
+    block["disks"][0][LOST_KEY] = ["serial"]
+    assert not drive_mute.replaced(block, "GONE")
 
 
 @pytest.mark.parametrize("case", EACH)

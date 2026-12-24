@@ -4186,7 +4186,7 @@ def disk_health_problems(block: dict, short: bool = False) -> list[tuple[int, st
     # и того же умершего диска, и "md42: 1 из 2; md43: 1 из 2" - это одна новость
     degraded: dict[str, list[str]] = {}
     for r in block.get("raid") or []:
-        if not isinstance(r, dict):
+        if not isinstance(r, dict) or unobserved.lost(r) & {"dev", "state", "total", "active"}:
             continue
         dev = str(r.get("dev") or "md?")
         tot, act = _int(r.get("total")), _int(r.get("active"))
@@ -4210,7 +4210,8 @@ def disk_health_problems(block: dict, short: bool = False) -> list[tuple[int, st
         out.append((3, "", f"RAID {', '.join(devs)}{tail}"))
 
     for d in block.get("disks") or []:
-        if not isinstance(d, dict):
+        # имя или серийник выброшены: о каком диске речь, неизвестно, и старая беда пришла бы как новая
+        if not isinstance(d, dict) or unobserved.lost(d) & {"dev", "serial"}:
             continue
         name = str(d.get("dev") or "?") if short else _disk_title(d)
         ser = str(d.get("serial") or d.get("dev") or "?")
@@ -9063,7 +9064,7 @@ async def _evaluate_servers_serial(
         if dm_on or st.get(disk_mute.STATE):
             dm_ctx = conds.get(disk_mute.KEY, (0, {}))[1]
             dm_anc, dm_gone = disk_mute.step(
-                st.get(disk_mute.STATE), dm_on, disk_health_block(s.last_report or {}) if talking else None,
+                st.get(disk_mute.STATE), dm_on, disk_health_block(s.last_report or {}) if talking and "disk_health" not in blind else None,
                 st.get(f"{disk_mute.KEY}_sig"), dm_ctx.get("sig"), now, io_held=bool(dm_ctx.get("since")))
             if dm_gone:
                 dm_anc = None
