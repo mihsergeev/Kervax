@@ -31,7 +31,16 @@ def result(tmp_path_factory):
 
 def test_server_form_sends_only_what_changed(result):
     assert result["server"] == {
-        "none": {}, "one": {"temp_alert_c": 70}, "sameText": {}, "empty": {"mem_alert_percent": 80}}
+        "none": {}, "one": {"temp_alert_c": 70}, "sameText": {},
+        "empty": [{"key": "cpu_alert_percent", "area": "load"}, {"key": "web_5xx_alert_percent", "area": "web"}],
+        "filled": []}
+
+
+def test_cleared_number_is_not_silently_kept():
+    """Стертый порог не уходил, а окно закрывалось как после записи: прежнее значение оставалось молча"""
+    edit = components("ServerEdit.tsx")["ServerEditModal"]
+    assert "className={Number.isFinite(v) ? undefined : 'field-bad'}" in edit and "info={info}" in edit
+    assert "|| empty.length > 0}" in edit and "t('Введите число: {sec}'" in edit
 
 
 def test_monitor_form_sends_changes_with_linked_fields(result):

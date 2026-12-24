@@ -8235,6 +8235,7 @@ const EN: Record<string, string> = {
   'Панель не смогла отрисоваться': 'The panel failed to render',
   'Ошибка уже записана в журнал ошибок панели. Перезагрузите страницу. Если ошибка повторится, сообщите администратору панели.': 'The error has already been written to the panel error log. Reload the page. If the error happens again, tell the panel administrator.',
   'Введите целое число': 'Enter a whole number',
+  'Введите число: {sec}': 'Enter a number: {sec}',
   'Режим меняется: {a} -> {b}.': 'Mode changes: {a} -> {b}.',
   'В списке:': 'In the list:',
   'Добавятся:': 'Added:',

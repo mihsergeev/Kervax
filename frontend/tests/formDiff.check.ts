@@ -11,7 +11,7 @@ import {
   NAMES, rebase, type Live, type LiveSpec,
 } from '../src/formDiff'
 import type { ServerEditForm } from '../src/ServerEdit'
-import { serverPatch } from '../src/serverEditBase'
+import { emptyNumbers, serverPatch } from '../src/serverEditBase'
 import { dockerCount, fmtSpan, kubeCount } from '../src/serverUtils'
 
 const srv = {
@@ -26,8 +26,9 @@ const server = {
   none: sent({}),
   one: sent({ temp_alert_c: 70 }),
   sameText: sent({ kube_expiry_warn_days: '7,1', name: ' web-1 ' }),
-  // пустое число не уходит вовсе: прежнее значение остается
-  empty: JSON.parse(JSON.stringify(sent({ cpu_alert_percent: NaN, mem_alert_percent: 80 }))),
+  // стертое число: окно называет поле и раздел и не сохраняет; пустой порт ретранслятора - по умолчанию
+  empty: emptyNumbers({ ...srv, cpu_alert_percent: NaN, web_5xx_alert_percent: NaN, relay_port: NaN }),
+  filled: emptyNumbers({ ...srv, cpu_alert_percent: 0 }),
 }
 
 const mon = {

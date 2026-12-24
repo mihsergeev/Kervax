@@ -65,7 +65,7 @@ export const serverEditBase = (s: Listed): ServerEditBase => ({
 
 // остальные настройки, как они уходят в PATCH. Отправляется разница этого у формы и у записанной
 // формы (changedFields): пороги, группа и адреса, которые поменяли в другом месте, пока окно было
-// открыто, остаются. Пустое число - undefined, оно не уходит; дробь в целом пороге округляется
+// открыто, остаются. Пустое число окно не отправляет (emptyNumbers); дробь в целом пороге округляется
 const int = (x: number) => (Number.isFinite(x) ? Math.round(x) : undefined)
 export const serverPatch = (form: ServerEditForm) => ({
   name: form.name.trim(),
@@ -88,6 +88,17 @@ export const serverPatch = (form: ServerEditForm) => ({
   alert_sustain_seconds: Number.isFinite(form.alert_sustain_min) ? Math.max(0, Math.round(form.alert_sustain_min * 60)) : undefined,
   alert_mode: form.alert_mode,
 })
+
+// стертое число (NaN): окно не сохраняет, пока его не введут, - иначе поле молча оставалось прежним.
+// Значение - раздел окна, где это поле. Пустой порт ретранслятора - это порт по умолчанию
+const NUM_AREA = {
+  offline_after_seconds: 'srv',
+  alert_sustain_min: 'load', cpu_alert_percent: 'load', mem_alert_percent: 'load', temp_alert_c: 'load',
+  disk_warn_percent: 'disk', disk_alert_percent: 'disk', disk_crit_percent: 'disk', disk_temp_alert_c: 'disk',
+  conntrack_alert_percent: 'net', web_5xx_alert_percent: 'web', db_conn_alert_percent: 'db',
+} as const
+export const emptyNumbers = (form: ServerEditForm): { key: string; area: string }[] =>
+  Object.entries(NUM_AREA).filter(([k]) => !Number.isFinite(form[k as keyof typeof NUM_AREA])).map(([key, area]) => ({ key, area }))
 
 // что отправить: relay и gre - отдельными запросами, null - их не трогали
 export type ServerEditSend = {
