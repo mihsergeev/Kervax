@@ -11,7 +11,9 @@ import {
   changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
   NAMES, rebase, type Live, type LiveSpec, type Mark,
 } from '../src/formDiff'
+import { KEEP, forgetWrite, keepWrite, keptWrite } from '../src/keptWrites'
 import { markRead, nextReq, readReq } from '../src/readMark'
+import { setToken } from '../src/sessionToken'
 import type { ServerEditForm } from '../src/ServerEdit'
 import { emptyNumbers, serverPatch } from '../src/serverEditBase'
 import { dockerCount, fmtSpan, kubeCount } from '../src/serverUtils'
@@ -163,6 +165,43 @@ const resaved = {
   first: first.alert_mutes,
   second: checkPatch({ ...opened, alert_mutes: ['ssl'] }, { ...opened, alert_mutes: [] }, stored.now).alert_mutes,
 }
+// память о записанном вне раздела (useLive.ts keep): ушли до отчета и вернулись - следующая запись несет
+// и предыдущую. Свой ключ у каждого сервера, другая учетка чужого не видит
+const paths = (key: string) => {
+  const x = keptWrite<BackupPaths>(key)
+  return x && x.now.include
+}
+const clock = Date.now
+const kept = (() => {
+  setToken('user-a')
+  const one = writes(start, PATHS, [put('/1')]).st
+  keepWrite('1:paths', one.known)
+  const known = keptWrite<BackupPaths>('1:paths')!
+  const back = liveStep({ v: known.now, from: known.now, known }, start, rep(1), PATHS)
+  const next = pathLines(liveOut({ ...back, v: put('/2')(back.v) }, PATHS).include)
+  const other = paths('2:paths')
+  // показ с тем же ожиданием срок не продлевает: молчащая нода не держит память вечно
+  const t0 = clock()
+  Date.now = () => t0 + KEEP - 1000
+  keepWrite('1:paths', back.known)
+  const inTime = paths('1:paths')
+  Date.now = () => t0 + KEEP + 1000
+  const silent = paths('1:paths')
+  Date.now = clock
+  // отчету уже можно верить - памяти нет
+  keepWrite('1:paths', one.known)
+  keepWrite('1:paths', reports(one, PATHS, [15, inc('/etc', '/1')], [LATE, inc('/etc', '/1')]).known)
+  const trusted = paths('1:paths')
+  keepWrite('1:paths', one.known)
+  setToken('user-b')
+  const stranger = paths('1:paths')
+  setToken('user-a')
+  const again = paths('1:paths')
+  keepWrite('1:paths', one.known)
+  forgetWrite('1:paths')
+  return { next, other, inTime, silent, trusted, stranger, again, forgot: paths('1:paths') }
+})()
+
 // служба, отмеченная другим сразу после моей записи: своя правка ложится поверх прочитанного перед записью
 const win = writes(['Spooler'], NAMES, [(x) => [...x, 'W32Time']]).st
 const over = liveOut({ ...win, v: [...win.v, 'Dnscache'] }, NAMES, ['Spooler', 'W32Time', 'Alien'])
@@ -220,7 +259,7 @@ const clip = async () => {
 
 clip().then((clipboard) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, guard, maint, access,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

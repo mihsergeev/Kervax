@@ -52,7 +52,10 @@ export type Mark = { req: number; rep?: number }
 export type Known<T> = { now: T; hist: T[]; wait: { req: number; base?: number; first?: number } | null }
 // Отчет новее записи - принятый не раньше чем через HOLD после первого, который точно пришел после
 // нее: helper обновляет backup-config.json уже после ответа на команду, а cron - раз в минуту. Обе
-// метки ставит панель (last_seen): часы ноды и браузера не участвуют
+// метки ставит панель (last_seen): часы ноды и браузера не участвуют.
+// Чего правило не ловит: другой за это время поставил ровно то, что здесь только что убрали, - это не
+// отличить от старого отчета. А у строк БД между чтением перед записью и самой записью остаются доли
+// секунды: закрыть их может только backend, записью разницы вместо всего списка
 export const HOLD = 90_000
 export const knownOf = <T,>(live: T): Known<T> => ({ now: live, hist: [], wait: null })
 export function knownStep<T>(k: Known<T>, live: T, mark: Mark, spec: LiveSpec<T>): Known<T> {

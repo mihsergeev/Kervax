@@ -364,7 +364,7 @@ def test_note_saved_with_settings_behaviour(result):
 def test_backup_mode_switch_keeps_own_paths():
     setup = components("BackupsPage.tsx")["BackupSetupModal"]
     assert "if (m === mode) return" in setup
-    assert "curPaths.includes : curPaths.excludes" in setup
+    assert "setPaths(curPaths ? what.now[m] :" in setup
     # карточка: нажатие на уже выбранный режим не перезаписывает правку
     assert "if (mode !== 'exclude') what.restart({ ...what.now, mode: 'exclude'" in src("BackupsPage.tsx")
     assert "if (mode !== 'include') what.restart({ ...what.now, mode: 'include'" in src("BackupsPage.tsx")

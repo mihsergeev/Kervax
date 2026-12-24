@@ -60,6 +60,7 @@ import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { uiLocale, useI18n, currentLang, tr } from './i18n'
 import { copyText } from './clipboard'
+import { getToken } from './sessionToken'
 import { toastError } from './toast'
 import { MuteChip, collectMutes, muteRows, mutesTileSub } from './mutes'
 import { MutesPanel } from './MutesPanel'
@@ -350,6 +351,22 @@ function UnitPaths({ backup: b, unit: u }: { backup: BackupInfo; unit: BackupUni
 const BACKUP_ADOPT = 'sudo /lib65/kervax/kervax-backup-helper adopt'
 const BACKUP_ADOPT_DRY = 'sudo KV_ADOPT_DRYRUN=1 /lib65/kervax/kervax-backup-helper adopt'
 
+const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
+// Расписание и пути бэкапа: что записано на ноде. Из отчета, а пока он старый - то, что записали
+// отсюда, и после ухода из раздела или закрытия окна тоже
+function useBackupWritten(s: Server) {
+  const b = s.last_report?.backup
+  const report = { req: readReq(s), rep: Date.parse(s.last_seen ?? '') || 0 }
+  return {
+    sched: useLive(normHM(b?.schedule || ''), report, undefined, `${s.id}:schedule`),
+    what: useLive<BackupPaths>({
+      mode: b?.mode === 'include' ? 'include' : 'exclude',
+      include: (b?.includes || []).join('\n'),
+      exclude: (b?.excludes || []).join('\n'),
+    }, report, PATHS, `${s.id}:paths`),
+  }
+}
+
 function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   server: Server; backup: BackupInfo; onChanged: () => void
   onUnsaved: (unsaved: boolean) => void // есть ли недописанное: окно спросит перед уходом
@@ -360,18 +377,11 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   const closed = useUnmountSignal()
   // нетронутое поле следует за нодой и панелью: расписание и пути могли поменять в другом месте,
   // пока окно открыто, и "Сохранить" не должно их вернуть
-  const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
   // расписание и пути - из отчета ноды, окно - настройка панели
   const row = { req: readReq(s) }
-  const report = { ...row, rep: Date.parse(s.last_seen ?? '') || 0 }
-  const sched = useLive(normHM(b.schedule || ''), report)
+  const { sched, what } = useBackupWritten(s)
   const until = useLive(s.backup_deadline_hour ?? 8, row)
   const always = useLive(!!s.backup_anytime, row)
-  const what = useLive<BackupPaths>({
-    mode: b.mode === 'include' ? 'include' : 'exclude',
-    include: (b.includes || []).join('\n'),
-    exclude: (b.excludes || []).join('\n'),
-  }, report, PATHS)
   const schedule = sched.v
   const deadline = until.v
   const anytime = always.v
@@ -427,6 +437,16 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
     if (pathsDirty && !window.confirm(pathsQuestion(what.out, what.now, t))) return
     const signal = closed()
     setBusy('save'); setMsg(null)
+    const schedDone = () => sched.saved(schedule)
+    const pathsDone = () => what.saved(what.v, { ...what.now, mode, [mode]: curList.join('\n') })
+    // ушли, не дождавшись ноды: команды до нее все равно дойдут, вернувшись - видим их записанными
+    let left = false
+    const leave = () => {
+      left = true
+      if (schedDirty) schedDone()
+      if (pathsDirty) pathsDone()
+    }
+    signal.addEventListener('abort', leave)
     try {
       if (winDirty) {
         await updateServer(s.id, {
@@ -440,20 +460,26 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
         // пути уходят после ответа по расписанию: уход с раздела не обрывает сохранение на середине
         const r = await runAndWait(s.id, { action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
-        sched.saved(schedule)
+        if (!left) schedDone()
       }
       if (pathsDirty) {
         const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList }, signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
-        what.saved(what.v, { ...what.now, mode, [mode]: curList.join('\n') })
+        pathsDone()
       }
       if (signal.aborted) return onChanged()
       setMsg({ ok: true, text: t('Сохранено') })
       onChanged()
     } catch (e) {
+      if (left && !isAbort(e)) { // записать не вышло, а раздела уже нет
+        sched.forget()
+        what.forget()
+        toastError(e)
+      }
       if (isAbort(e, signal)) return onChanged()
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
+      signal.removeEventListener('abort', leave)
       if (!signal.aborted) setBusy(null)
     }
   }
@@ -3709,15 +3735,15 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   const cur = hasBackup && s.last_report?.backup?.manageable ? s.last_report.backup : null
   const curSrv = cur ? backupDest(s, backupServers)?.srv : undefined
   const curRepo = cur ? backupRepoStat(cur.repo_dest, backupServers, s) : undefined
-  const curMode: 'exclude' | 'include' = cur?.mode === 'include' ? 'include' : 'exclude'
   // старый runner с неразобранным юнитом: своих путей нет, начинаем со стандартных
   const curPaths = cur && !(cur.runner === 'unit' && !cur.unit_paths?.parsed) ? cur : null
+  // только что записанное в "Расписание и пути" отчет может еще не нести
+  const { sched, what } = useBackupWritten(s)
   const [bsId, setBsId] = useState<number>(
     curSrv && backupServers.some((x) => x.id === curSrv.id) ? curSrv.id : backupServers[0]?.id ?? 0)
-  const [mode, setMode] = useState<'exclude' | 'include'>(curMode)
-  const [paths, setPaths] = useState(
-    curPaths ? ((curMode === 'include' ? curPaths.includes : curPaths.excludes) ?? []).join('\n') : DEFAULT_EXCLUDES.join('\n'))
-  const [schedule, setSchedule] = useState(cur?.schedule || '23:00')
+  const [mode, setMode] = useState<'exclude' | 'include'>(cur ? what.now.mode : 'exclude')
+  const [paths, setPaths] = useState(curPaths ? what.now[what.now.mode] : DEFAULT_EXCLUDES.join('\n'))
+  const [schedule, setSchedule] = useState((cur && sched.now) || '23:00')
   const [tls, setTls] = useState(true)
   const [ret, setRet] = useState({
     last: curRepo?.keep_last ?? 3, daily: curRepo?.keep_daily ?? 7,
@@ -3750,8 +3776,7 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   const switchMode = (m: 'exclude' | 'include') => {
     if (m === mode) return
     setMode(m)
-    const own = curPaths ? (m === 'include' ? curPaths.includes : curPaths.excludes) ?? [] : null
-    setPaths((own ?? (m === 'exclude' ? DEFAULT_EXCLUDES : [])).join('\n'))
+    setPaths(curPaths ? what.now[m] : (m === 'exclude' ? DEFAULT_EXCLUDES : []).join('\n'))
   }
 
   const run = async () => {
@@ -3771,11 +3796,20 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
       })
       setJob(j)
       let cur = j
-      while (cur.status === 'running' && alive.current) {
+      // клиент настроен - на ноде уже новые пути и время. Окно закрыли раньше - настройка идет дальше,
+      // и до этого шага ее дожидаемся, если не вошли под другой учеткой
+      const token = getToken()
+      let wrote = false
+      while (cur.status === 'running' && (alive.current || !wrote)) {
         await new Promise((r) => setTimeout(r, 2500))
-        if (!alive.current) return
+        if (!alive.current && getToken() !== token) return
         cur = await backupSetupStatus(s.id, j.id)
         setJob(cur)
+        if (!wrote && cur.steps.some((x) => x.step === 'provision-client' && x.ok)) {
+          wrote = true
+          sched.saved(schedule)
+          what.saved(what.v, { ...what.now, mode, [mode]: list.join('\n') })
+        }
       }
       if (cur.status === 'done' && alive.current) window.setTimeout(() => alive.current && onDone(), 1400)
     } catch (e) {

@@ -38,8 +38,9 @@ export function pathsQuestion(next: BackupPaths, now: BackupPaths, t: T): string
   return [
     t('Применить новый список путей ({mode}, {n} шт.)?', { mode: next.mode, n: list.length }),
     switched && t('Режим меняется: {a} -> {b}.', { a: now.mode, b: next.mode }),
-    // при смене режима действует весь новый список, а не разница с прежним того же режима
-    block(switched ? t('В списке:') : t('Добавятся:'), switched ? list : list.filter((x) => !was.includes(x))),
+    !switched && block(t('Добавятся:'), list.filter((x) => !was.includes(x))),
     block(t('Уйдут:'), was.filter((x) => !list.includes(x))),
+    // и список целиком: по нему видно путь, которого панель не знает
+    block(t('В списке:'), list),
   ].filter(Boolean).join('\n\n')
 }

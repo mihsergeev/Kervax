@@ -98,9 +98,27 @@ def test_same_value_set_by_someone_else_is_not_an_old_report(result):
     api = src("api.ts")
     assert api.index("const req = nextReq()") < api.index("res = await fetch(path, { ...options, headers })")
     assert "return markRead((currentLang() === 'en' ? trBody(body) : body) as T, req)" in api
-    manage = components("BackupsPage.tsx")["ManageSection"]
-    assert "const report = { ...row, rep: Date.parse(s.last_seen ?? '') || 0 }" in manage
-    assert "normHM(b.schedule || ''), report)" in manage and "}, report, PATHS)" in manage
+    written = components("BackupsPage.tsx")["useBackupWritten"]
+    assert "const report = { req: readReq(s), rep: Date.parse(s.last_seen ?? '') || 0 }" in written
+    assert "normHM(b?.schedule || ''), report," in written and "}, report, PATHS," in written
+
+
+def test_written_paths_survive_leaving_the_section(result):
+    """Записал путь, ушел в другой раздел или закрыл окно, до отчета ноды вернулся и добавил еще: список
+    снова брался из старого отчета, и первый путь пропадал"""
+    k = result["kept"]
+    assert k["next"] == ["/etc", "/1", "/2"] and k["inTime"] == "/etc\n/1"
+    # другой сервер, отчет уже новый, молчащая нода, другая учетка, снятое явно - памяти нет
+    assert [k[x] for x in ("other", "trusted", "silent", "stranger", "again", "forgot")] == [None] * 6
+    parts = components("BackupsPage.tsx")
+    both = parts["useBackupWritten"]
+    assert "`${s.id}:schedule`" in both and "`${s.id}:paths`" in both
+    manage, setup = parts["ManageSection"], parts["BackupSetupModal"]
+    assert "useBackupWritten(s)" in manage and "signal.addEventListener('abort', leave)" in manage
+    # "Переустановить бэкап" пишет пути и время целиком: начинает с записанного и само его запоминает
+    assert "useBackupWritten(s)" in setup and "what.now[what.now.mode]" in setup and "sched.now" in setup
+    assert "x.step === 'provision-client' && x.ok" in setup and "sched.saved(schedule)" in setup
+    assert "if (!alive.current && getToken() !== token) return" in setup
 
 
 def test_report_between_two_writes_keeps_the_second(result):
@@ -123,7 +141,7 @@ def test_mutes_are_merged_with_what_is_stored_right_now(result):
 
 def test_backup_question_names_the_paths(result):
     q = result["backup"]["question"]
-    assert q.endswith("Добавятся:\n/opt/app\n\nУйдут:\n/srv/data") and "(include, 2 шт.)" in q
+    assert q.endswith("Добавятся:\n/opt/app\n\nУйдут:\n/srv/data\n\nВ списке:\n/etc\n/opt/app") and "(include, 2 шт.)" in q
     assert "Режим меняется: include -> exclude." in result["backup"]["mode"]
     assert result["backup"]["mode"].endswith("В списке:\n/tmp") and result["backup"]["long"] is True
     assert "window.confirm(pathsQuestion(what.out, what.now, t))" in components("BackupsPage.tsx")["ManageSection"]
