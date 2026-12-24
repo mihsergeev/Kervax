@@ -462,6 +462,24 @@ echo "-- MySQL dump"; echo "-- called with $*"
     assert slots(helper, env)["mysql@app-db"]["warn"] == warn
 
 
+def test_mysql_dump_has_its_last_line_whatever_my_cnf_says(installed):
+    """skip-comments in a my.cnf: a whole dump had no "Dump completed" and was reported as cut off"""
+    scratch, helper = installed
+    tool(scratch, "docker", DOCKER)
+    for name in ("mysqldump", "mariadb-dump"):
+        tool(scratch, name, """#!/bin/bash
+case " $* " in *" --comments "*) c=1 ;; *) c= ;; esac
+[ -z "$c" ] || echo "-- MySQL dump 10.13"
+echo "CREATE TABLE t (i int);"
+[ -z "$c" ] || echo "-- Dump completed on 2026-01-01"
+""")
+    assert setup_dump(helper, scratch / "backup", container="app-db", engine="mysql").returncode == 0
+    result = run(scratch / "lib65/dumps.d/mysql@app-db.sh", environ(scratch))
+    assert result.returncode == 0, result.stderr
+    text = gzip.decompress(next((scratch / "backup/mysql/app-db").iterdir()).read_bytes()).decode()
+    assert text.startswith("-- MySQL dump") and text.endswith("-- Dump completed on 2026-01-01\n")
+
+
 # ---------------------------------------------------------------- Neo4j
 
 NEO4J_DOCKER = r"""#!/bin/bash
@@ -1274,6 +1292,8 @@ SQL = b"-- MySQL dump 10.13\n" + b"INSERT INTO t VALUES (1);\n" * 2000 + b"-- Du
     ("whole", None), ("cut", "cut off or damaged"), ("no end", "the end of the dump is missing"),
     ("big", None), ("big cut", "cut off or damaged"), ("big no end", "the end of the dump is missing"),
     ("big short in snapshot", "bytes in the snapshot"),
+    # taken before --comments, with skip-comments in a my.cnf: there is no last line to ask for
+    ("bare", None), ("bare cut", "cut off or damaged"), ("bare other", "not a dump of mysql"), ("big bare", None),
 ])
 def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
     """Only the first 4 KB were looked at: a dump cut in half was reported as good"""
@@ -1281,6 +1301,10 @@ def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
     pg_tools(scratch)
     assert setup_dump(helper, scratch / "backup", container="", engine="mysql").returncode == 0
     sql = SQL if "no end" not in case else SQL[:-40]
+    if "bare" in case:
+        sql = b"\n/*!40101 SET NAMES utf8mb4 */;\n" + b"\n".join(SQL.splitlines()[1:-1]) + b"\n"
+    if case == "bare other":
+        sql = b"something else\n" * 1000
     data = gzip.compress(sql)
     if case.startswith("big"):
         head, tail = sql[:len(sql) // 2], sql[len(sql) // 2:]

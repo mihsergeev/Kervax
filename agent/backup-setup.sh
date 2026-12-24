@@ -2219,8 +2219,9 @@ else
   if my_try --routines; then MYX+=(--routines); else KV_WARN="$KV_WARN routines"; fi
   if my_try --events; then MYX+=(--events); else KV_WARN="$KV_WARN events"; fi
 fi
-# --single-transaction: a snapshot without locking the tables (InnoDB)
-my_dump --single-transaction --quick ${MYX[@]+"${MYX[@]}"} | $GZ > "$F" || kv_fail "mysqldump"
+# --single-transaction: a snapshot without locking the tables (InnoDB). --comments: the last line tells
+# a whole dump from a cut one, and skip-comments in a my.cnf would leave it out
+my_dump --single-transaction --quick --comments ${MYX[@]+"${MYX[@]}"} | $GZ > "$F" || kv_fail "mysqldump"
 BODY
 }
 redis_dump_body() { cat <<'BODY'
@@ -5002,11 +5003,16 @@ verify_locks_clear() {
 #
 # A dump is whole when gzip gets to its end and, for SQL, the last line of the tool is there.
 verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
-  local re="" rc=0 last
-  case "$1" in pg) re='^-- PostgreSQL database (cluster )?dump complete' ;; mysql) re='^-- Dump completed' ;; esac
+  local first="" re="" rc=0 last
+  case "$1" in
+    pg) re='^-- PostgreSQL database (cluster )?dump complete' ;;
+    mysql) first='^-- (MySQL|MariaDB) dump'; re='^-- Dump completed' ;;
+  esac
   last=$(set -o pipefail; timeout "$3" nice -n 19 gzip -dc "$2" 2>/dev/null | tail -c 4096 | tr -d '\000') || rc=$?
   [ "$rc" -ne 124 ] || return 0  # not enough time: not judged
   [ "$rc" -eq 0 ] || { echo "$4: cut off or damaged"; return 1; }
+  # taken without comments (skip-comments in a my.cnf): there is no last line to ask for
+  [ -z "$first" ] || { { gzip -dc "$2" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$first" >/dev/null; } || return 0
   [ -z "$re" ] || LC_ALL=C grep -a -E "$re" >/dev/null <<<"$last" || { echo "$4: the end of the dump is missing"; return 1; }
 }
 # A large one is not downloaded for that: it must be as long in the snapshot as on the node, and the
@@ -5036,7 +5042,7 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
     else verify_end "$1" "$4" 60 "${g##*/}" || return 1; fi
     case "$1" in
       pg) re='PostgreSQL database' ;;
-      mysql) re='(MySQL|MariaDB) dump' ;;
+      mysql) re='(MySQL|MariaDB) dump|^/\*M?!|^(CREATE DATABASE|USE|SET) ' ;;  # the others: without comments
       ch) re='ClickHouse schema|CREATE ' ;;
       redis) re='^(REDIS|VALKEY)' ;;
       rabbitmq) re='^[[:space:]]*\{' ;;
