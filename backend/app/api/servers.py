@@ -419,8 +419,6 @@ def _out(
         bad = (server.last_report or {}).get(report_data.INGEST_KEY)
         if bad:
             o.problems = [*o.problems, report_data.ingest_problem(bad)]
-        if miss := uncollected.problem(server.last_report):
-            o.problems = [*o.problems, miss]
         extras = (server.last_report or {}).get("extras")
         if isinstance(extras, dict) and not isinstance(extras.get("changes", {}), dict):
             # без снимка пустеют и доступы, и SSH: молча это выглядело бы как "замечаний нет"

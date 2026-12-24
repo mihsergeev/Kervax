@@ -75,6 +75,7 @@ export const SRV_ALERT_KINDS: { k: string; label: string }[] = [
   { k: 'vpn_torrent', label: 'Похоже, клиент VPN качает торрент' },
   { k: 'vpn_heavy', label: 'Клиент VPN качает очень много' },
   { k: 'gre_down', label: 'GRE до панели не работает' },
+  { k: 'agent_blind', label: 'Агент не видит часть сервера' },
   { k: 'gitlab', label: 'GitLab устарел' },
   { k: 'autoban', label: 'Автобан сканеров не в порядке' },
   { k: 'cpu_spin', label: 'CPU: процессы в пустом цикле' },

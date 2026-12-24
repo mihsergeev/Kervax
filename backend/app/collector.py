@@ -2536,6 +2536,7 @@ _SRV_LABEL = {
     "net_health": "сеть ноды",
     "link": "связь между серверами",
     "gre_down": "GRE до панели",
+    uncollected.KIND: "данные с сервера",
     "traffic": "трафик",
     "kube_node": "ноды kubernetes",
     "backup_restore": "проверка восстановления",
@@ -2632,6 +2633,8 @@ def _recovery_detail(key: str, st: dict, ctx: dict) -> str:
         return "PHP-FPM снова в норме: запросы не ждут воркеров и не убиваются по таймауту, воркеры не падают"
     if key == "vpn_torrent":
         return "клиенты VPN больше не похожи на торрент: сотен пиров на высоких портах нет"
+    if key == uncollected.KIND:
+        return uncollected.recovery_text(ctx)
     if key == "gre_down":
         return "GRE до панели снова работает: агент ходит в панель через туннель"
     if key == "vpn_heavy":
@@ -5308,6 +5311,8 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     gd = gre_mod.down(s, now)
     if gd and _held_long(s, state, gre_mod.DOWN_KIND, now, gre_mod.DOWN_HOLD):
         add("gre_down", gd["level"], gd["text"], "gre", "gre_down", state.get("gre_down_since"))
+    if blind := uncollected.problem(rep):
+        add("agent_blind", 1, blind, "", "agent_blind")
     tl, tt = traffic_mod.problem(getattr(s, "traffic_sum", None), now)
     if tl and _held_long(s, state, "traffic", now):
         add("traffic", tl, tt, "traffic", "traffic", state.get("traffic_since"))
@@ -7983,6 +7988,9 @@ def _server_conditions(s: Server, now: datetime,
                     {"detail": gd["text"] + "\n↳ сервер жив, лежит только GRE: на прямом пути DPI режет"
                                             f" соединения, отчеты могут теряться; {gre_mod.DOWN_CHECK}" if gd else "",
                      "items": gd}, hold_s=gre_mod.DOWN_HOLD)
+    # Агент сутки не видит часть сервера (app/uncollected.py): данные в панели прежние, алерты по ним ждут
+    if online and (ub := uncollected.condition(s, state, now.timestamp())) is not None:
+        sustain_lvl(uncollected.KIND, *ub)
     # Трафик против лимита тарифа (app/traffic.py): прогноз ходит у границы, поэтому отбой только
     # после полусуток спокойствия
     tl, tt = traffic_mod.problem(getattr(s, "traffic_sum", None), now)
@@ -9274,7 +9282,7 @@ async def _evaluate_servers_serial(
                        "web_config", "web_cert", "webfiles", "listen_gone", "docker_risk", "access_risk", "link", "gpu",
                        "cf_realip", "kube_cron", "kube_pod", "kube_node", "backup_cron", "cpu_spin", "docker_sock",
                        "queue_stuck", "queue_failed", "workers", "cron_stuck", "log_errors", "fpm", "gitlab", "autoban",
-                       "vpn_torrent", "vpn_heavy")
+                       "vpn_torrent", "vpn_heavy", uncollected.KIND)
             lvk = f"{key}_told_lvl"
             told_lvl = max(prev, int(st.get(lvk) or 0)) if prev else 0
             if tracks_members:

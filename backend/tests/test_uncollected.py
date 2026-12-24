@@ -132,9 +132,9 @@ def test_odd_values():
     for odd in ("x", 5, {"a": 1}, [None, 7, "nope"], None):
         rep = {"uncollected": odd, "kube": dict(SILENT)}
         uncollected.carry({"kube": "x", uncollected.KEPT: "x"}, rep, 1000)
-        assert "uncollected" not in rep and uncollected.problem(rep) is None
+        assert "uncollected" not in rep and uncollected.problem(rep) == ""
     uncollected.carry(None, {}, 1000)
-    assert uncollected.problem(None) is None
+    assert uncollected.problem(None) == ""
 
 
 async def test_report_keeps_known_and_shows_the_gap(client, auth_headers):
@@ -151,12 +151,71 @@ async def test_report_keeps_known_and_shows_the_gap(client, auth_headers):
         rep = (await s.scalars(select(Server))).one().last_report
     assert rep["backup"]["metric_present"] and rep["services"] and rep["llm"] and rep["kube"]["nodeports"] == KUBE["nodeports"]
     assert rep["uncollected"] == ["backup", "disks", "llm", "services"] and rep["web_services"] == WEB[:1]
+    assert set(rep[uncollected.SINCE]) == set(rep["uncollected"])
     texts = [p["text"] for p in (await client.get(f"/api/servers/{sid}", headers=auth_headers)).json()["problems"]]
     assert "агент давно не может собрать: бэкап, диски, LLM-сервисы, очереди и базы - показано прежнее" in texts, texts
     assert (await client.post("/api/agent/report", json=ok, headers=head)).status_code == 200
     async with factory() as s:
         rep = (await s.scalars(select(Server))).one().last_report
-    assert "uncollected" not in rep and uncollected.KEPT not in rep
+    assert not {"uncollected", uncollected.SINCE, uncollected.KEPT} & set(rep)
+
+
+def _late(now, h, *src):
+    return {"uncollected": list(src), uncollected.SINCE: {k: now.timestamp() - h * 3600 for k in src}}
+
+
+async def test_a_day_of_silence_is_an_alert(tmp_path, monkeypatch):
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+
+    async def ticks(rep, n=17):
+        nonlocal now
+        for _ in range(n):
+            now += timedelta(minutes=1)
+            await _tick(factory, cfg, now, rep(now))
+        return (await _server(factory)).alert_state.get(uncollected.KIND)
+
+    try:
+        now = datetime.now(timezone.utc) + timedelta(days=1)
+        async with factory() as s:
+            await s.execute(update(Server).values(backup_not_required=False))
+            await s.commit()
+        ok = _rep(now)["disks"][0] | {"used": 40 * GB, "avail": 60 * GB}
+
+        def rep(h, *src):
+            return lambda t: _rep(t, disks=[ok], backup=None, **(_late(t, h, *src) if src else {}))
+
+        assert not await ticks(rep(23, "backup", "llm")) and not [x for x in sent if "не видит" in str(x)]
+        assert await ticks(rep(25, "backup", "llm")) == 1
+        said = [str(x) for x in sent if "не видит" in str(x)]
+        assert len(said) == 1 and "бэкап, LLM-сервисы" in said[0], sent
+        assert await ticks(rep(26, "backup", "llm")) == 1 and len([x for x in sent if "не видит" in str(x)]) == 1
+        n = len(sent)
+        assert not await ticks(rep(0))
+        assert any("снова собирает" in str(x) for x in sent[n:]), sent[n:]
+        # заглушенный вид молчит, "не требуется бэкап" и заглушенные алерты источника - тоже
+        n = len(sent)
+        async with factory() as s:
+            await s.execute(update(Server).values(alert_mutes=[uncollected.KIND]))
+            await s.commit()
+        await ticks(rep(30, "backup"))
+        async with factory() as s:
+            await s.execute(update(Server).values(alert_mutes=["llm"], backup_not_required=True))
+            await s.commit()
+        assert not await ticks(rep(30, "backup", "llm"))
+        assert not [x for x in sent[n:] if "не видит" in str(x)], sent[n:]
+    finally:
+        await engine.dispose()
+
+
+def test_silence_is_counted_from_its_start():
+    a = {"uncollected": ["backup", "llm"]}
+    uncollected.carry({}, a, 1000)
+    b = {"uncollected": ["backup", "clock"], uncollected.SINCE: {"backup": 1}}  # чужому сроку в отчете не верим
+    uncollected.carry(a, b, 5000)
+    assert b[uncollected.SINCE] == {"backup": 1000, "clock": 5000}
+    c = {}
+    uncollected.carry(b, c, 9000)
+    assert uncollected.SINCE not in c
 
 
 def test_run_of_a_unit_without_metric_is_kept():

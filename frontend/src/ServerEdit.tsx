@@ -52,7 +52,7 @@ export const RELAY_DEFAULT_PORT = 8790
 // Области сервера: виды алертов SRV_ALERT_KINDS по разделам окна. Вид, которого здесь нет,
 // попадает в "Сервер" - новый вид не пропадет из окна, даже если его забыли разложить
 const AREAS: { id: string; label: string; kinds: string[] }[] = [
-  { id: 'srv', label: 'Сервер', kinds: ['offline', 'reboot', 'listen_gone'] },
+  { id: 'srv', label: 'Сервер', kinds: ['offline', 'agent_blind', 'reboot', 'listen_gone'] },
   { id: 'load', label: 'Нагрузка и память', kinds: ['cpu', 'mem', 'temp', 'throttle', 'cpu_cap', 'pressure', 'cpu_spin', 'oom', 'mem_leak', 'mem_limit'] },
   { id: 'disk', label: 'Диск', kinds: ['disk', 'disk_forecast', 'inode', 'disk_health', 'fs_readonly', 'disk_slow', 'disktemp', 'backup_transfer'] },
   { id: 'net', label: 'Сеть', kinds: ['conntrack', 'net_health', 'link', 'traffic', 'vpn_torrent', 'vpn_heavy', 'gre_down', 'port_new', 'exposed', 'cf_realip'] },
