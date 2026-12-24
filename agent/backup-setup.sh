@@ -4935,10 +4935,11 @@ cmd_verify() {
         newer="$dir/$d"
       done < <(kv_list "$dir" "${e%%@*}")
       # code: why it is not known (ok null), for the panel: one thing to set right, not a broken dump
-      if ! verify_covers "$dir"; then
+      # The snapshot is asked first: the list of paths may have been changed after this backup
+      if [ -n "$newest" ] && why=$(verify_dump "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
+      elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then
         got=null; code=not_in_backup; why="the dump directory $dir is not in the backup"
-      elif [ -n "$newest" ]; then
-        why=$(verify_dump "${e%%@*}" "$newest" "$snapid" "$tmpf") || got=false
+      elif [ -n "$newest" ]; then got=false
       elif [ "$(stat -c %Y "$f" 2>/dev/null || echo 0)" -ge "$sts" ]; then
         got=null; code=not_yet; why="no dump yet, it was set up after this backup"
       elif [ -n "$newer" ]; then
