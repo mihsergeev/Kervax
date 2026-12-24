@@ -568,16 +568,20 @@ else
     else
         caddy_build="--build"
     fi
+    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null); }
+    # сборка из нового файла до того, как он встанет на место прежнего: оборванный здесь запуск соберет снова
+    caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
         say "caddy-docker-proxy в $CADDY_DIR уже свежий"
+        # оборванный после сборки запуск оставил контейнер на прежнем образе; иначе ничего не меняется
+        caddy_up || echo "  docker compose up в $CADDY_DIR не удался, caddy работает как есть"
     elif [ -n "$caddy_line" ]; then
         say "Обновляю caddy-docker-proxy в $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
-        # сборка идет до пересоздания контейнеров: неудачная оставляет caddy работать
-        if (cd "$CADDY_DIR" && docker compose up -d --build </dev/null >/dev/null); then
+        if caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; then
             rm -f "$CADDY_DIR/compose.yml.prev"
         else
+            rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
             (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
             say "ВНИМАНИЕ: caddy обновить не удалось, остается прежний"
@@ -586,9 +590,9 @@ else
         fi
     else
         say "Поднимаю caddy-docker-proxy (TLS и сертификаты)"
+        caddy_make || die "caddy не собрался"
         [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
-        # измененный файл собирается заново: иначе поднялся бы образ, оставшийся от прежнего
-        (cd "$CADDY_DIR" && docker compose up -d $caddy_build </dev/null >/dev/null) || die "caddy не поднялся"
+        caddy_up || die "caddy не поднялся"
     fi
 fi
 

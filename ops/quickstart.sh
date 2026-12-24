@@ -567,16 +567,20 @@ else
     else
         caddy_build="--build"
     fi
+    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null); }
+    # built from the new file before it takes the place of the old one: a run cut short here builds again next time
+    caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
         say "caddy-docker-proxy in $CADDY_DIR is up to date"
+        # a run cut short after the build left the container on the previous image; otherwise nothing changes
+        caddy_up || echo "  docker compose up failed in $CADDY_DIR, caddy goes on as it is"
     elif [ -n "$caddy_line" ]; then
         say "Updating caddy-docker-proxy in $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
-        # the build goes before the containers are recreated: a failed one leaves caddy running
-        if (cd "$CADDY_DIR" && docker compose up -d --build </dev/null >/dev/null); then
+        if caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; then
             rm -f "$CADDY_DIR/compose.yml.prev"
         else
+            rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
             (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
             say "WARNING: caddy could not be updated, the previous one stays"
@@ -585,9 +589,9 @@ else
         fi
     else
         say "Starting caddy-docker-proxy (TLS and certificates)"
+        caddy_make || die "caddy could not be built"
         [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
-        # a changed file is built anew: an image left from an older file would start otherwise
-        (cd "$CADDY_DIR" && docker compose up -d $caddy_build </dev/null >/dev/null) || die "caddy failed to start"
+        caddy_up || die "caddy failed to start"
     fi
 fi
 

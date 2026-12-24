@@ -761,6 +761,11 @@ def _caddy_up(c: Path, build: str = "") -> str:
     return f"docker compose up -d {build + ' ' if build else ''}[epoch={week}] @{c.as_posix()}"
 
 
+def _caddy_rebuilt(c: Path, log: str) -> bool:
+    """caddy в $c собран из нового файла и поднят без повторной сборки."""
+    return "docker compose -f compose.yml.new build" in log and _caddy_up(c, "--no-build") in log
+
+
 def _caddy_dir(tmp_path: Path, text: str) -> Path:
     c = tmp_path / "srv-caddy"
     c.mkdir(exist_ok=True)
@@ -795,11 +800,11 @@ def test_quickstart_rerun_updates_its_own_caddy(name, tmp_path):
     assert "lucaslorentz/caddy-docker-proxy:2.10" not in new and "image: local/kervax-caddy-docker-proxy:" in new
     # сеть caddy с IPv6 (заглушка): порты без привязки к IPv4, плейсхолдеры подставлены
     assert 'ports: ["80:80", "443:443"]' in new and "__" not in new
-    assert _caddy_up(c, "--build") in log
+    assert _caddy_rebuilt(c, log)
     assert not (c / "compose.yml.prev").exists()
     # свой файл узнается и в следующий раз, а без изменений caddy не пересобирается
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
-    assert r.returncode == 0 and f"@{c.as_posix()}" not in log, r.stdout + r.stderr
+    assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stdout + r.stderr
     assert (c / "compose.yml").read_text() == new and not (c / "compose.yml.new").exists()
 
 
@@ -858,7 +863,7 @@ def test_quickstart_rerun_updates_caddy_of_a_previous_release(name, when, tmp_pa
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "WARNING: caddy-docker-proxy" not in r.stdout and "ВНИМАНИЕ: caddy-docker-proxy" not in r.stdout
-    assert _caddy_up(c, "--build") in log
+    assert _caddy_rebuilt(c, log)
     assert (c / "compose.yml").read_text() != prev and "__" not in (c / "compose.yml").read_text()
 
 
@@ -896,13 +901,13 @@ def test_quickstart_first_caddy_is_recognized_later(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     first = (c / "compose.yml").read_text()
-    assert _caddy_up(c, "--build") in log and "__PORTS__" not in first
+    assert _caddy_rebuilt(c, log) and "__PORTS__" not in first
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()})
-    assert r.returncode == 0 and f"@{c.as_posix()}" not in log, r.stdout + r.stderr
+    assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stdout + r.stderr
     assert (c / "compose.yml").read_text() == first
     # caddy остановлен: свой неизмененный файл поднимается без сборки
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
-    assert r.returncode == 0 and _caddy_up(c) in log, r.stdout + r.stderr
+    assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stderr
 
 
 @posix
@@ -916,7 +921,7 @@ def test_quickstart_with_caddy_stopped_rewrites_only_its_own_file(name, own, tmp
     assert r.returncode == 0, r.stdout + r.stderr
     if own:
         assert "image: local/kervax-caddy-docker-proxy:" in (c / "compose.yml").read_text()
-        assert _caddy_up(c, "--build") in log
+        assert _caddy_rebuilt(c, log)
     else:
         assert (c / "compose.yml").read_text() == text and f"@{c.as_posix()}" not in log
         assert ("WARNING: caddy-docker-proxy" in r.stdout) or ("ВНИМАНИЕ: caddy-docker-proxy" in r.stdout)
@@ -1568,12 +1573,12 @@ def test_quickstart_rebuilds_its_caddy_once_a_week(name, tmp_path):
     c = _caddy_dir(tmp_path, OLD_CADDY)
     extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
-    assert r.returncode == 0 and _caddy_up(c, "--build") in log, r.stderr
+    assert r.returncode == 0 and _caddy_rebuilt(c, log), r.stderr
     text = (c / "compose.yml").read_text()
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
-    assert r.returncode == 0 and f"@{c.as_posix()}" not in log, r.stderr
+    assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stderr
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**extra, "CADDY_WEEK": "2026-01"})
-    assert r.returncode == 0 and _caddy_up(c, "--build") in log, r.stderr
+    assert r.returncode == 0 and _caddy_rebuilt(c, log), r.stderr
     assert (c / "compose.yml").read_text() == text and not list(c.glob("compose.yml.*"))
 
 
@@ -1736,6 +1741,25 @@ def test_quickstart_names_the_container_that_holds_the_port(name, tmp_path):
     assert "network create" not in log and "docker compose" not in log
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"PORT_CT": "caddy-ct"})
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_finishes_a_caddy_update_that_was_cut_short(name, tmp_path):
+    # Было: kill между сборкой и пересозданием - образ уже этой недели, и caddy оставался на прежнем до следующей
+    c = tmp_path / "caddy"
+    env = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**env, "NO_CADDY": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=env)
+    assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and " build" not in log, log
+    # сборка идет из нового файла, пока прежний на месте
+    (c / "compose.yml").write_text((c / "compose.yml").read_text().replace("socket-proxy:1.14.0@sha256:"
+                                   "fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045", "socket-proxy:1.13.1"))
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=env)
+    assert r.returncode == 0 and "docker compose -f compose.yml.new build" in log, log
+    assert log.index("compose.yml.new build") < log.index(_caddy_up(c, "--no-build"))
+    assert not list(c.glob("compose.yml.*"))
 
 
 def _code(name: str) -> list[str]:
