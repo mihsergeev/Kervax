@@ -127,6 +127,7 @@ fi
 #       (--keep-yearly, a second KEEP=, a variable) is left as it is and named by regen-prune.
 #       A restic check running next to the cleanup makes it busy, not failed; prune-suspects shows
 #       the host of every snapshot.
+#       Requests of one batch run by command number: by the text of the name 100 came before 99.
 KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
@@ -2684,7 +2685,8 @@ cmd_process_spool() {
   local req id action name hpass repopass client_ip kl kd kw km san_ip san_dns port out ok k v line pubkey storage_mount
   local -a repos
   find "$RES_DIR" -maxdepth 1 -type f -name '*.res' -mmin +10 -delete 2>/dev/null || true
-  for req in "$REQ_DIR"/*.req; do
+  # by command number; the glob then takes what is named otherwise, and what is done is gone by then
+  for req in $(ls "$REQ_DIR" | sort -t- -k1,1n -k2,2n | sed -n "s|^[0-9][0-9]*-[0-9][0-9]*\.req\$|$REQ_DIR/&|p") "$REQ_DIR"/*.req; do
     [ -e "$req" ] || [ -L "$req" ] || continue
     id="$(basename "$req" .req)"
     # the agent names requests <command id>-<nanoseconds>; a symlink or anything else is not a request

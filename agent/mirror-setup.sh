@@ -51,7 +51,9 @@ fi
 #      runs it: an agent config with "url=-o /etc/cron.d/x http://..." wrote a file as root. Only
 #      the first url= that is http(s):// with no white space is taken now, and it goes after --url.
 #      A spool request is read once, without following a symlink and without waiting on a FIFO.
-KERVAX_SETUP_VERSION=0.7  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.8: requests of one batch run by command number: by the text of the name 100 came before 99, and
+#      the older list of repositories won.
+KERVAX_SETUP_VERSION=0.8  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Only where the panel made this server a mirror (Backups -> Mirror servers). Being a mirror is a
 # decision of a person, not a property of the node: the playbook and the installer ask the panel.
 KERVAX_SETUP_WHEN="sed -n s/^token=//p /etc/kervax-agent.conf | curl -fsS -m 15 --data-binary @- --url $(sed -n -e /^url=https*:[/][/]/!d -e /[[:space:]]/d -e s/^url=//p -e q /etc/kervax-agent.conf 2>/dev/null)/api/agent/mirror-wanted | grep -qx yes"
@@ -850,7 +852,8 @@ res_write() {  # $1 id, $2 ok, $3 output
 cmd_process_spool() {
   local req id action line k v out ok list
   find "$RES_DIR" -maxdepth 1 -type f -name '*.res' -mmin +10 -delete 2>/dev/null || true
-  for req in "$REQ_DIR"/*.req; do
+  # by command number; the glob then takes what is named otherwise, and what is done is gone by then
+  for req in $(ls "$REQ_DIR" | sort -t- -k1,1n -k2,2n | sed -n "s|^[0-9][0-9]*-[0-9][0-9]*\.req\$|$REQ_DIR/&|p") "$REQ_DIR"/*.req; do
     [ -e "$req" ] || [ -L "$req" ] || continue
     id="$(basename "$req" .req)"
     if [ -L "$req" ] || [ ! -f "$req" ] || [[ ! "$id" =~ ^[0-9A-Za-z_-]{1,64}$ ]]; then rm -f "$req"; continue; fi

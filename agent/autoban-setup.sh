@@ -42,9 +42,11 @@
 # believed, and the ones believed only for coming from a container, are counted in the report, so
 # the panel can say why nobody is banned and whom it trusts. A request of the panel is read once,
 # without following a symlink and without waiting on a FIFO.
+# 0.5: requests of one batch run by command number: by the text of the name 100 came before 99, and
+# the older one won.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
 # Where nginx runs (on the host, in a container or a pod: pgrep sees them all) - the same sign
 # webserver-setup builds its log map by, and caddy:* lines have no log to read anyway. Not the map
 # itself: its timer writes it only minutes after the install, and a node installed in one pass got
@@ -554,7 +556,8 @@ unban() {
 process_spool() {
   local req id line k v op mode ip nets out ok
   find "$RES_DIR" -maxdepth 1 -type f -mmin +10 -delete 2>/dev/null || true
-  for req in "$REQ_DIR"/*.req; do
+  # by command number; the glob then takes what is named otherwise, and what is done is gone by then
+  for req in $(ls "$REQ_DIR" | sort -t- -k1,1n -k2,2n | sed -n "s|^[0-9][0-9]*-[0-9][0-9]*\.req\$|$REQ_DIR/&|p") "$REQ_DIR"/*.req; do
     [ -e "$req" ] || [ -L "$req" ] || continue
     id=$(basename "$req" .req)
     if [ -L "$req" ] || [ ! -f "$req" ]; then rm -f "$req"; continue; fi

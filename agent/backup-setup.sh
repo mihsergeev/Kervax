@@ -226,6 +226,8 @@ AGENT_USER=kervax
 #       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
 #       dump cannot be judged (code: not_in_backup, newer, not_yet) instead of failing every one. The
 #       runner notices an unmounted disk also when something was written into its directory.
+#       Requests of one batch run by command number: by the text of the name 100 came before 99, and
+#       the older setting won.
 KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
@@ -3767,7 +3769,8 @@ cmd_process_spool() {
   local req id action mode schedule paths out ok k v line repo_url repopass delay ver cacert_b64 engine container port
   local dump_dir dump_keep dump_minfree
   res_cleanup
-  for req in "$REQ_DIR"/*.req; do
+  # by command number; the glob then takes what is named otherwise, and what is done is gone by then
+  for req in $(ls "$REQ_DIR" | sort -t- -k1,1n -k2,2n | sed -n "s|^[0-9][0-9]*-[0-9][0-9]*\.req\$|$REQ_DIR/&|p") "$REQ_DIR"/*.req; do
     [ -e "$req" ] || [ -L "$req" ] || continue
     id="$(basename "$req" .req)"
     # the agent names requests <command id>-<nanoseconds>; a symlink or anything else is not a request

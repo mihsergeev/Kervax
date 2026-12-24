@@ -53,9 +53,11 @@
 # with a quote) and of --password x / --token x (a flag and its value apart). Both are hidden now.
 # A spool request is read once, without following a symlink and without waiting on a FIFO:
 # swapped in between the check and the read, either one held the helper.
+#
+# 0.13: requests of one batch run by command number: by the text of the name 100 came before 99.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.12  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.13  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: it only reads systemctl and the journal
 
 HELPER_DIR=/lib65/kervax
@@ -369,7 +371,8 @@ process_spool() {
   local req id line k v op unit ok out rc state result tmp since lines prio changed=0
   # answers the agent did not take (it timed out): the directory is root's, the agent cannot remove them
   find "$RES_DIR" -maxdepth 1 -type f -mmin +10 -delete 2>/dev/null || true
-  for req in "$REQ_DIR"/*.req; do
+  # by command number; the glob then takes what is named otherwise, and what is done is gone by then
+  for req in $(ls "$REQ_DIR" | sort -t- -k1,1n -k2,2n | sed -n "s|^[0-9][0-9]*-[0-9][0-9]*\.req\$|$REQ_DIR/&|p") "$REQ_DIR"/*.req; do
     [ -e "$req" ] || [ -L "$req" ] || continue
     id=$(basename "$req" .req)
     # a symlink or a fifo the agent left would make root read whatever it points at

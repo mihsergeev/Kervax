@@ -46,6 +46,7 @@
 # exits 2 on the missing /etc/kervax-agent-*.conf of a node with one agent, and with pipefail the
 # fallback was never reached there.
 # 0.10: the version marker is written after the installation: an interrupted one looked finished.
+# Requests of one batch run by command number: by the text of the name 100 came before 99.
 set -euo pipefail
 
 HELPER_DIR=/lib65/kervax
@@ -221,7 +222,8 @@ cmd_process_spool() {
   local req id panel line k v out ok t
   # answers the agent did not take (it timed out): the directory is root's, the agent cannot remove them
   find "$RES_DIR" -maxdepth 1 -type f -mmin +10 -delete 2>/dev/null || true
-  for req in "$REQ_DIR"/*.req; do
+  # by command number; the glob then takes what is named otherwise, and what is done is gone by then
+  for req in $(ls "$REQ_DIR" | sort -t- -k1,1n -k2,2n | sed -n "s|^[0-9][0-9]*-[0-9][0-9]*\.req\$|$REQ_DIR/&|p") "$REQ_DIR"/*.req; do
     [ -e "$req" ] || [ -L "$req" ] || continue
     id="$(basename "$req" .req)"
     # a symlink or a fifo the agent left would make root read whatever it points at

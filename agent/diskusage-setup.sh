@@ -25,9 +25,10 @@
 # report of the node was broken by anyone who can make a directory on a filling filesystem.
 # Since 0.9 a spool request is read once, without following a symlink and without waiting on a FIFO:
 # swapped in between the check and the read, either one held the fixer (and every request after it).
+# Since 0.10 requests of one batch run by command number: by the text of the name 100 came before 99.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: while disks have room it only reads df
 
 HELPER_DIR=/lib65/kervax
@@ -643,7 +644,8 @@ process_spool() {
   local req id line k v act mode cont mnt tmpd first b n sample ok out refresh="" t
   # answers the agent did not take (it timed out): the directory is root's, the agent cannot remove them
   find "$RES_DIR" -maxdepth 1 -type f -mmin +10 -delete 2>/dev/null || true
-  for req in "$REQ_DIR"/*.req; do
+  # by command number; the glob then takes what is named otherwise, and what is done is gone by then
+  for req in $(ls "$REQ_DIR" | sort -t- -k1,1n -k2,2n | sed -n "s|^[0-9][0-9]*-[0-9][0-9]*\.req\$|$REQ_DIR/&|p") "$REQ_DIR"/*.req; do
     [ -e "$req" ] || [ -L "$req" ] || continue
     id=$(basename "$req" .req)
     # a symlink or a fifo the agent left would make root read whatever it points at
