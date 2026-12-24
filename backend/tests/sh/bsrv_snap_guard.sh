@@ -69,7 +69,7 @@ check "a backup that ran for days while the cleanup waited" 'ok && have 7'
 for i in 11 12 13 14; do snap $i "+$i months"; done
 prune
 check "future snapshots stop it" '! ok && [ ! -e "$T/pruned" ] && have 5 && have 6 && have 7'
-check "the panel gets the reason" '"$H" stats >/dev/null; grep -q "cleanup on hold, 4 new snapshot" "$T/var/report.d/backup-server.json"'
+check "the panel gets the reason" '"$H" stats >/dev/null; grep -q "\"ERROR: cleanup on hold, 4 new snapshot.*prune-suspects" "$T/var/report.d/backup-server.json"'
 prune
 check "and keep it stopped" '! ok && have 5'
 rm -f "$S"/*1[1-4]

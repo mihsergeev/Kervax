@@ -1023,9 +1023,10 @@ repo_size() { du -sb "$RESTIC_REPOSITORY" 2>/dev/null | awk '{print $1}'; }
       fi
       if [ -n "$held" ]; then
         if [[ "$held" =~ ^[0-9a-f]{64}\  ]]; then
-          held="$(wc -l <<<"$held") new snapshot(s) dated in the future or before the last cleanup (${held:0:8} ...), look: $HELPER prune-suspects $CLIENT"
+          held="$(wc -l <<<"$held") new snapshot(s) with a time that does not fit (${held:0:8} ...), see: ${HELPER##*/} prune-suspects $CLIENT"
         fi
-        echo "SAFETY: cleanup on hold, $held"
+        # not SAFETY: the panel reads that word as an empty policy
+        echo "ERROR: cleanup on hold, $held"
       elif [ "$forget_rc" -ne 0 ] && printf '%s' "$forget_out" | grep -qi "already locked"; then
         busy=1
       else
