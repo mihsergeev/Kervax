@@ -123,6 +123,8 @@ fi
 #       Requests from the panel run with HOME set: restic 0.20 does not start without it, and
 #       connecting an existing client again was refused as "the password does not open it"; any
 #       other reason restic gives is passed on now.
+#       A prune script whose retention was changed by hand to something the new script would lose
+#       (--keep-yearly, a second KEEP=, a variable) is left as it is and named by regen-prune.
 KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
@@ -322,6 +324,24 @@ keep_of() {
   [ -f "$2" ] || { echo 0; return 0; }
   local v; v=$(grep -oE -- "--$1[= ]+[0-9]+" "$2" 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
   echo "${v:-0}"
+}
+# The whole policy of a prune script (or of a block of the monolith) on stdin: "<last> <daily> <weekly>
+# <monthly>". Fails when something of it would be lost on the way into a new script: another kind of
+# --keep-*, a count that is not a number, two different counts of one kind, more than one KEEP=. Lost,
+# it would make the next cleanup remove snapshots the owner keeps.
+prune_policy() {
+  grep -vE '^[[:space:]]*#' | awk '
+    /^[[:space:]]*(export[[:space:]]+|declare[^=]*[[:space:]]|local[^=]*[[:space:]])?KEEP(\[[^]]*\])?\+?=/ { sets++ }
+    /KEEP|forget/ && / -[lHdwmy][ =]*[0-9]/ { bad = 1; exit }  # the short names of the same flags
+    { gsub(/["\047()]/, " ")
+      while ((i = index($0, "--keep-")) > 0) {
+        $0 = substr($0, i + 7); k = $0; sub(/[^a-z-].*$/, "", k)
+        v = substr($0, length(k) + 1); sub(/^[ \t]*=?[ \t]*/, "", v); sub(/[ \t;|&>\\].*$/, "", v)
+        if (v ~ /^\]/) continue  # [ "$x" = "--keep-last" ] of the scripts of 0.2x
+        if (k !~ /^(last|daily|weekly|monthly)$/ || v !~ /^[0-9]+$/ || (k in n && n[k] != v)) { bad = 1; exit }
+        n[k] = v
+      } }
+    END { if (bad || sets > 1) exit 1; print n["last"] + 0, n["daily"] + 0, n["weekly"] + 0, n["monthly"] + 0 }'
 }
 # LEGACY (read only, for display): on servers brought up by hand or by ansible the cleanup is
 # sometimes a single monolith - repositories appear as blocks "RESTIC_REPOSITORY=<data>/<name>"
@@ -777,7 +797,7 @@ set +a
 ENVEOF
   chown root:root "$ENV_DIR/$name.env"; chmod 0600 "$ENV_DIR/$name.env"
   umask 022
-  write_prune_script "$name" "$kl" "$kd" "$kw" "$km" "$state"
+  [ "$state" = asis ] || write_prune_script "$name" "$kl" "$kd" "$kw" "$km" "$state"
 }
 
 # The hour of the repository's cleanup: 12 hours away from when its client backs up. prune holds
@@ -1305,15 +1325,15 @@ else:
 # env is left alone. The previous script is kept next to it with a .bak-<date> suffix, so there
 # is something to return to if the new template turns out worse.
 cmd_regen_prune() {
-  local n=0 off="" f name kl kd kw km
+  local n=0 off="" left="" f name pol kl kd kw km
   [ -d "$PRUNE_DIR" ] || { echo "no prune scripts ($PRUNE_DIR)"; return 0; }
   for f in "$PRUNE_DIR"/restic-prune-*.sh; do
     [ -f "$f" ] || continue
     case "$f" in *.bak-*) continue;; esac
     name="${f##*/restic-prune-}"; name="${name%.sh}"
     [ -n "$name" ] || continue
-    kl=$(keep_of keep-last "$f"); kd=$(keep_of keep-daily "$f")
-    kw=$(keep_of keep-weekly "$f"); km=$(keep_of keep-monthly "$f")
+    pol="$(prune_policy < "$f")" || { left="$left $name"; continue; }
+    read -r kl kd kw km <<<"$pol"
     # The retention is carried over as it stands, so regeneration never changes the policy
     # silently. keep-last is often 0 here - the scripts of an older generation did not pass the
     # flag at all - and that is fine: the script body prunes as long as ANY keep-* is set.
@@ -1324,6 +1344,7 @@ cmd_regen_prune() {
     n=$((n+1))
   done
   echo "prune scripts regenerated: $n${off:+, cleanup left off:$off}"
+  [ -z "$left" ] || echo "NOT regenerated, the retention in them was changed by hand and would be lost:$left (restic-prune-<name>.sh in $PRUNE_DIR stays as it is)"
 }
 
 # ------- moving repositories off the legacy shared script (/etc/systemd-rest.conf) -------
@@ -1454,7 +1475,7 @@ legacy_comment_out() {
 }
 
 cmd_adopt_legacy() {  # [--apply] [name...]   no names = every repository of the monolith
-  local apply=0 names=() a n r start end kl kd kw km ranges="" moved=0 dropped=0 pstate=on pwhy=""
+  local apply=0 names=() a n r start end pol kl kd kw km ranges="" moved=0 dropped=0 pstate=on pwhy=""
   for a in "$@"; do
     case "$a" in
       --apply) apply=1 ;;
@@ -1487,8 +1508,9 @@ cmd_adopt_legacy() {  # [--apply] [name...]   no names = every repository of the
       echo "$n: already has its own prune script, the block cleans it a second time - the block will be commented out"
       ranges="$ranges $start:$end:dup"; dropped=$((dropped + 1)); continue
     fi
-    kl=$(keep_of_legacy keep-last "$n"); kd=$(keep_of_legacy keep-daily "$n")
-    kw=$(keep_of_legacy keep-weekly "$n"); km=$(keep_of_legacy keep-monthly "$n")
+    pol="$(sed -n "${start},${end}p" "$LEGACY_PRUNE" | prune_policy)" || {
+      echo "$n: its block keeps snapshots by rules the new script does not have - left as is"; continue; }
+    read -r kl kd kw km <<<"$pol"
     if [ $(( kl + kd + kw + km )) -eq 0 ]; then
       echo "$n: its block has no keep-* policy - left as is"; continue
     fi
@@ -1958,7 +1980,7 @@ cmd_provision_client() {
     echo "repository provisioning is already running; retry later" >&2
     return 2
   fi
-  local existing=0 envf="$ENV_DIR/$name.env"
+  local existing=0 pstate=on envf="$ENV_DIR/$name.env"
   if [ "$policy" = new ]; then
     local existing_user=""
     if [ -e "$HTPASSWD" ] || [ -L "$HTPASSWD" ]; then
@@ -2000,9 +2022,10 @@ cmd_provision_client() {
     # the retention of an existing repository is left alone - it is set at first provisioning
     local ps="$PRUNE_DIR/restic-prune-$name.sh"
     if [ -f "$ps" ]; then
-      local okl okd okw okm
-      okl="$(keep_of keep-last "$ps")"; okd="$(keep_of keep-daily "$ps")"
-      okw="$(keep_of keep-weekly "$ps")"; okm="$(keep_of keep-monthly "$ps")"
+      local pol okl okd okw okm
+      # rules of the owner this script would lose: it stays as it is, only the env is renewed
+      pol="$(prune_policy < "$ps")" || pstate=asis
+      read -r okl okd okw okm <<<"${pol:-0 0 0 0}"
       [ "${okl:-0}" -ge 1 ] 2>/dev/null && kl="$okl"
       [ "${okd:-0}" -ge 1 ] 2>/dev/null && kd="$okd"
       [ "${okw:-0}" -ge 1 ] 2>/dev/null && kw="$okw"
@@ -2064,9 +2087,9 @@ cmd_provision_client() {
   # 4) prune env, script and cron with retention (for an existing repository with the same,
   # CORRECT password: this also repairs an env that a previous re-provisioning corrupted). A new
   # repository gets its cleanup on; an existing one whose cleanup was turned off keeps it off.
-  local pstate=on
-  [ "$existing" -eq 1 ] && [ -f "$PRUNE_DIR/restic-prune-$name.sh" ] && pstate=keep
+  [ "$existing" -eq 1 ] && [ "$pstate" = on ] && [ -f "$PRUNE_DIR/restic-prune-$name.sh" ] && pstate=keep
   install_prune "$name" "$kl" "$kd" "$kw" "$km" "$repopass" "$pstate"
+  [ "$pstate" != asis ] || echo "the retention in restic-prune-$name.sh was changed by hand, the script stays as it is" >&2
   refresh_stats
   ufw_docker_note >&2 || true
   if [ "$existing" -eq 1 ]; then
