@@ -420,3 +420,59 @@ async def test_dead_hypervisor_is_not_an_intake_outage(fleet):
     assert await _beat(n, ids, 15) == []
     got = await _beat(n, ["h1", "h2"], 30)
     assert len(got) == 1 and "h0" in got[0] and "не получает" not in got[0], got
+
+
+# --- одно и то же имя ------------------------------------------------------------------------------------
+
+def _repos(box: dict):
+    def put(r, ts):
+        names = ("a", "b", "c")
+        r["backup_server"] = {"present": True, "repos": [
+            {"name": x, "valid": x not in box.get("bad", ()), "last_activity": ts - 3600, "snapshots": 5,
+             "locked": x in box.get("lock", ()), "lock_ts": ts - 3 * 86400 if x in box.get("lock", ()) else 0}
+            for x in names]}
+        r["extras"]["backup-server"] = {"v": 1, "ts": ts, "helper": "0.43", "repos": {
+            x: {"check_ts": ts - 3600, "check_ok": 0 if x in box.get("check", ()) else 1} for x in names}}
+    return put
+
+
+@pytest.mark.parametrize("what", ["lock", "check", "bad"])
+async def test_flapping_repository_beside_a_broken_one(n, what):
+    """Репозиторий c сломан постоянно, a мигает каждые полчаса почти сутки: первый раз - сразу, дальше не чаще
+    раза в шесть часов. b сломался впервые - скажут тут же. Отбой - когда целы все."""
+    box = {what: ("c",)}
+    n.extra = _repos(box)
+    assert len(await n.run(12)) == 1
+    box[what] = ("a", "c")
+    assert len(await n.run(27)) == 1
+    out = []
+    for _ in range(22):
+        box[what] = ("c",)
+        out += await n.run(27)
+        box[what] = ("a", "c")
+        out += await n.run(27)
+    assert 2 <= len(out) <= 4, out
+    box[what] = ("a", "b", "c")
+    got = await n.run(9)
+    assert len(got) == 1 and "b" in got[0], got
+    box[what] = ()
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+async def test_repository_broken_again_for_good_is_told(n):
+    """a починился и через час сломался насовсем, пока лежит c: о нем скажут, когда выйдет выдержка; c починили
+    раньше - отбоя нет, пока сломан a."""
+    box = {"check": ("a", "c")}
+    n.extra = _repos(box)
+    assert len(await n.run(12)) == 1
+    box["check"] = ("c",)
+    assert await n.run(60) == []
+    box["check"] = ("a", "c")
+    assert await n.run(60) == []
+    box["check"] = ("a",)
+    got = await n.run(60 * 6)
+    assert len(got) == 1 and not got[0].startswith("✅"), got
+    box["check"] = ()
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got

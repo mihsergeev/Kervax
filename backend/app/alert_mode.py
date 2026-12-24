@@ -114,7 +114,8 @@ def is_open(st: dict, key: str) -> bool:
         return kind == "queue" and bool((st.get("queues") or {}).get(name))
     value = st.get(_STATE.get(kind, kind))
     if isinstance(value, dict):
-        value = value.get("repos") or value.get("keys")
+        # told - о ком сказали: сломанный сейчас мог быть придержан (collector.names_step)
+        value = value.get("repos") or value.get("keys") or value.get("told")
     return bool(value)
 
 

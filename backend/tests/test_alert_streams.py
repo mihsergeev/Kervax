@@ -124,7 +124,8 @@ async def test_repo_breaks_again_while_another_is_broken(n, what):
     box[what] = {"a"}
     assert await n.run(60) == []
     box[what] = {"a", "b"}
-    got = await n.run(60)
+    assert await n.run(60) == []  # о b уже говорили, отбоя не было
+    got = await n.run(60 * 5)
     assert len(got) == 1, (got, await n.state())
 
 
