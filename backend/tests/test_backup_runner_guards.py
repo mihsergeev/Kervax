@@ -141,3 +141,49 @@ esac
     code = helper.read_text(encoding="utf-8").rsplit('\ncase "${1:-}" in\n', 1)[0] + "\nown_no_home\n"
     got = subprocess.run(["bash", "-s"], input=code, env=env, capture_output=True, text=True, timeout=60)
     assert got.stdout == " nightly.service", got.stdout + got.stderr
+
+
+RUNNER_EDITS = [
+    ('INCLUDES_STR=""@A@" "@B@""', 'INCLUDES_STR=""@A@" "@B@"" # both disks'),
+    ('INCLUDES_STR=""@A@" "@B@""', 'INCLUDES_STR=""@A@" "@B@""\nINCLUDES_STR="$INCLUDES_STR /srv/more"'),
+    ('INCLUDES_STR=""@A@" "@B@""', 'INCLUDES_STR="$(cat /etc/backup-list)"'),
+    ('INCLUDES_STR=""@A@" "@B@""', "INCLUDES_STR='\"@A@\" \"@B@\"'"),
+]
+
+
+@pytest.mark.parametrize("old,new", RUNNER_EDITS)
+def test_a_backup_list_changed_by_hand_is_not_replaced(installed, old, new):  # noqa: F811
+    """Read as empty, the list became the dump directory alone and the rest left the backup"""
+    scratch, helper = installed
+    script = scratch / "etc/backup.sh"
+    text = OLD.replace("@T@", str(scratch))
+    fill = (("@A@", "/srv/a"), ("@B@", "/srv/b"))
+    for mark, path in fill:
+        old, new = old.replace(mark, path), new.replace(mark, path)
+    assert old in text
+    text = text.replace(old, new)
+    script.write_text(text, encoding="utf-8")
+    script.chmod(0o700)
+    out = subprocess.run(["bash", str(helper), "dump-setup", "redis", "db-a"], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "KV_DUMP_DIR": str(scratch / "dumps"), "KV_DUMP_MINFREE": "0"})
+    assert out.returncode == 0 and "WARNING: the backup list" in out.stdout, out.stdout + out.stderr
+    line = [x for x in text.splitlines() if x.startswith("INCLUDES_STR")]
+    assert [x for x in script.read_text().splitlines() if x.startswith("INCLUDES_STR")] == line
+    out = subprocess.run(["bash", str(helper), "set-paths", "include", "/srv/c"], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 2 and "changed by hand" in out.stderr, out.stdout + out.stderr
+    assert [x for x in script.read_text().splitlines() if x.startswith("INCLUDES_STR")] == line
+
+
+def test_an_untouched_backup_list_is_extended_and_replaced(installed):  # noqa: F811
+    scratch, helper = installed
+    script = scratch / "etc/backup.sh"
+    script.write_text(OLD.replace("@T@", str(scratch)), encoding="utf-8")
+    script.chmod(0o700)
+    out = subprocess.run(["bash", str(helper), "dump-setup", "redis", "db-a"], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "KV_DUMP_DIR": str(scratch / "dumps"), "KV_DUMP_MINFREE": "0"})
+    assert out.returncode == 0 and "was added to the backup list" in out.stdout, out.stdout + out.stderr
+    assert '\nINCLUDES_STR=""/srv/a" "/srv/b" "' in script.read_text()
+    for args, line in ((["include", "/srv/c"], 'INCLUDES_STR=""/srv/c""'), (["exclude", "/proc", "/x"], 'EXCLUDES_STR="--exclude=/proc --exclude=/x"')):
+        out = subprocess.run(["bash", str(helper), "set-paths", *args], capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stdout + out.stderr
+        assert line in script.read_text().splitlines()

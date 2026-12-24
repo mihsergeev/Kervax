@@ -641,17 +641,102 @@ def test_paused_slot_stays_paused_and_edited_ones_are_reported(installed):
     assert slots(helper, env)["pg@edited"]["legacy"] == ""
 
 
-def test_every_line_the_old_generators_wrote_is_known():
-    """The hashes in the helper are those of the lines in the fixture, all of them and no others"""
-    def line_hash(line):
-        value = 7
-        for byte in line.encode():
-            value = (value * 131 + byte) % 4294967291
-        return str(value)
+def _drop(pattern):
+    def change(text):
+        out = re.sub(pattern, "", text, count=1, flags=re.M)
+        assert out != text
+        return out
+    return change
 
-    lines = (FIXTURES / "known_lines.txt").read_text(encoding="utf-8").split("\n")[:-1]
-    hashes = SRC.split('DUMP_OLD_LINES="', 1)[1].split('"', 1)[0].split()
-    assert hashes == [line_hash(x) for x in lines]
+
+def _swap(old, new):
+    def change(text):
+        assert old in text, old
+        return text.replace(old, new, 1)
+    return change
+
+
+EDITS = {
+    "container found by a command": _swap("CONT=kv-cont\n", "CONT=$(docker ps -q -f name=kv-cont | head -1)\n"),
+    "container in quotes": _swap("CONT=kv-cont\n", 'CONT="kv-cont"\n'),
+    "another container": _swap("CONT=kv-cont\n", "CONT=kv-other\n"),
+    "no container": _swap("CONT=kv-cont\n", "CONT=''\n"),
+    "container line gone": _drop(r"^CONT=.*\n"),
+    "container set again": _swap("KT=''\n", "KT=''\nCONT=kv-other\n"),
+    "keep set again": _swap("KEEP=5\n", "KEEP=5\nKEEP=30\n"),
+    "keep set again further on": _swap("TS=$(date", "KEEP=30\nTS=$(date"),
+    "keep with a comment": _swap("KEEP=5\n", "KEEP=5  # weekly copies elsewhere\n"),
+    "directory set again": _swap("KEEP=5\n", "KEEP=5\nOUT=/srv/other/pg/kv-cont\n"),
+    "directory of another slot": lambda t: re.sub(r"^OUT=(/.*)/kv-cont$", r"OUT=\1/kv-other", t, count=1, flags=re.M),
+    "rotation gone": _drop(r"^ *ls -1dt .*rm -rf.*\n"),
+    "rotation changed": lambda t: re.sub(r"^( *ls -1dt .*KEEP)(.*rm -rf.*)$", r"\1+20\2", t, count=1, flags=re.M),
+    "inside a function": _swap("    [ \"$depth\" -lt 40 ]", "    [ \"$depth\" -lt 4 ]"),
+    "a line inside a function": _swap("dump_sys_dir () \n{ \n", "dump_sys_dir () \n{ \n    return 1;\n"),
+    "lines in another order": lambda t: re.sub(r"^(KEEP=.*\n)(CONT=.*\n)", r"\2\1", t, count=1, flags=re.M),
+    "a line at the end": lambda t: t + "curl -fsS https://monitor.example/ping\n",
+    "exit at the start": _swap("set -uo pipefail\n", "set -uo pipefail\nexit 0\n"),
+}
+
+
+@pytest.mark.parametrize("edit", EDITS)
+def test_a_script_edited_in_any_way_is_left_alone_and_reported(installed, edit):
+    """A setting read wrong turned the dump of a container into one of the host, or 30 kept dumps into 5"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+    for day in range(1, 13):
+        pg_run_dir(out, f"202601{day:02d}-000000")
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", out)
+    text = EDITS[edit](script.read_text())
+    assert text != script.read_text()
+    script.write_text(text)
+    for _ in range(2):
+        refresh(helper, env)
+    assert script.read_text() == text
+    assert not script.with_name(script.name + ".kervax-prev").exists()
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == "edited"
+    assert len(list(out.iterdir())) == 12
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in FIXTURES.glob("*@v*.sh") if not p.name.startswith("runner")))
+def test_an_untouched_script_is_known_with_any_settings(installed, name):
+    scratch, helper = installed
+    env = environ(scratch)
+    slot = name.split("@")[0] + ("" if name.startswith("mysql") else "@kv-cont")
+    out = scratch / "data/kervax-dumps" / slot.replace("@", "/")
+    script = old_script(scratch, name, slot, out, keep=17)
+    script.write_text(re.sub(r"^MINFREE=.*$", "MINFREE=0", script.read_text(), flags=re.M))
+    refresh(helper, env)
+    text = script.read_text()
+    assert "# kervax-dump-script: " in text and f"OUT={out}\nKEEP=17\n" in text and "MINFREE=0\n" in text
+    assert slots(helper, env)[slot]["legacy"] == ""
+
+
+def test_enabling_an_edited_dump_again_keeps_the_edited_script_next_to_it(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    script.write_text(script.read_text() + "curl -fsS https://monitor.example/ping\n")
+    text = script.read_text()
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    prev = script.with_name(script.name + ".kervax-prev")
+    assert prev.read_text() == text and stat.S_IMODE(prev.stat().st_mode) == 0o600
+    assert "monitor.example" not in script.read_text()
+
+
+def test_turning_off_a_dump_with_an_unknown_directory_removes_no_files(installed):
+    """Without .meta the directory comes from the script; not readable, it was taken for the default one"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+    pg_run_dir(out, "20260101-000000")
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", out)
+    script.write_text(re.sub(r"^OUT=/.*$", 'OUT="$(cat /etc/dump-dir)"', script.read_text(), count=1, flags=re.M))
+    result = subprocess.run(["bash", str(helper), "dump-remove", "pg", "kv-cont"], env=env, capture_output=True, text=True)
+    assert result.returncode == 0 and "left in place" in result.stdout, result.stdout + result.stderr
+    assert (out / "20260101-000000").is_dir() and not script.exists()
 
 
 # ---------------------------------------------------------------- the restore check

@@ -5,6 +5,7 @@ No real unit, account, backup, or system configuration is changed: every writabl
 system path is relocated and systemctl/the database availability probe are stubs.
 """
 
+import json
 import os
 import re
 import shutil
@@ -222,12 +223,6 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     default.symlink_to(data, target_is_directory=True)
     out = data / "mysql"
     out.chmod(0o777)
-    safe_out = data / "safe/mysql"
-    safe_out.mkdir(parents=True)
-    safe_script = dumps / "mysql-safe.sh"
-    safe_legacy = re.sub(r"^OUT=.*$", f"OUT={default}/safe/mysql", legacy, count=1, flags=re.M)
-    safe_script.write_text(safe_legacy, encoding="utf-8")
-    safe_script.chmod(0o700)
     manual = dumps / "manual.sh"
     manual_text = '#!/bin/sh\n# manually maintained\nOUT=/tmp\nexit 0\n'
     manual.write_text(manual_text, encoding="utf-8")
@@ -237,9 +232,6 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     foreign.write_text(foreign_text, encoding="utf-8")
     os.chown(foreign, 65534, 65534)
     foreign.chmod(0o700)
-    paused = dumps / "paused.sh"
-    paused.write_text(safe_legacy, encoding="utf-8")
-    paused.chmod(0o600)
 
     result = subprocess.run(
         ["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=30,
@@ -248,7 +240,6 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     assert "# kervax-dump-path-guard: 1" in script.read_text()
     assert manual.read_text() == manual_text
     assert foreign.read_text() == foreign_text
-    assert stat.S_IMODE(paused.stat().st_mode) == 0o600
     once = script.read_text()
     result = subprocess.run(
         ["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=30,
@@ -259,14 +250,6 @@ def test_refresh_adds_runtime_guard_to_legacy_dump_script(installed):
     assert result.returncode != 0
     assert "unsafe dump directory" in result.stderr
     assert not list(out.iterdir())
-    result = subprocess.run(
-        ["bash", "-c", 'mysqldump() { case " $* " in *" --no-data "*) ;; *) echo "-- MySQL dump of db-a"; '
-         'echo "-- Dump completed on 2026-01-01  0:00:00" ;; esac; }; '
-         'export -f mysqldump; bash "$1"', "test", str(safe_script)],
-        capture_output=True, text=True, timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert list(safe_out.glob("mysqldump-all-*.sql.gz"))
 
 
 # redis scripts of 1.0.0..1.4.36 ("if") and 1.4.37..0.56 ("elif"): docker cp and the old gzip line
@@ -344,7 +327,9 @@ def test_refresh_names_a_dump_script_it_could_not_change(installed):
     result = subprocess.run(["bash", str(helper), "refresh"], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "docker cp" in script.read_text()
-    assert "redis@db-a.sh" in result.stderr and "docker cp" in result.stderr
+    dump = json.loads(subprocess.run(
+        ["bash", str(helper), "get-config"], capture_output=True, text=True, timeout=60).stdout)["dumps"]
+    assert [d["legacy"] for d in dump] == ["unsafe"]
 
 
 def test_system_directory_validator_rejects_root_without_any_filesystem_writes():
