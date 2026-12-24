@@ -139,8 +139,8 @@ def test_quickstart_local_ca(name):
     assert "$CURL_CA \"https://$DOMAIN$health\"" in s
     assert "curl -k" not in s and "--insecure" not in s
     # CADDY_CT нужен до чтения корня
-    assert s.index("CADDY_CT=$(docker ps") < s.index('docker exec "$CADDY_CT"')
-    assert s.count("CADDY_CT=$(docker ps") == 1
+    assert s.index("CADDY_CT=$(caddy_running") < s.index('docker exec "$CADDY_CT"')
+    assert s.count("CADDY_CT=$(caddy_running") == 1
     # лимит Let's Encrypt к внутреннему CA отношения не имеет
     assert 'if [ "$LOCAL_CA" != "1" ] && [ -n "$CADDY_CT" ] && docker logs' in s
 

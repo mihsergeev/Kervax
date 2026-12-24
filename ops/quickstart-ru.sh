@@ -397,11 +397,18 @@ caddy_network() {   # сеть, в которой ищет caddy $1, если э
     echo "  Он ищет сайты в сети $CADDY_NET: панель войдет в нее."
 }
 
+# "имя образ каталог" запущенного caddy-docker-proxy. Образ - тот, из которого создан контейнер:
+# docker ps показывает вместо имени голый id, когда пересборка перенесла имя на другой образ,
+# и caddy считался незапущенным.
+caddy_running() {
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+}
+
 # Повторный запуск обновляет и caddy, если он наш: compose-файл в $CADDY_DIR написал этот
 # скрипт, и запущенный caddy поднят из него. Иначе caddy первой установки так и оставался
 # прежним. Чужой caddy не трогаем, только называем.
-caddy_line=$(docker ps --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.project.working_dir"}}' \
-    | grep caddy-docker-proxy | head -n 1)
+caddy_line=$(caddy_running)
 caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
 if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
     say "ВНИМАНИЕ: caddy-docker-proxy запущен, но не из $CADDY_DIR/compose.yml этого скрипта"
@@ -927,7 +934,7 @@ done
 
 # Публичный адрес, заодно проверка сертификата. С белым списком запрос с самого сервера обречен
 # (см. выше), кроме путей агентов: туда caddy пускает всех.
-CADDY_CT=$(docker ps --format '{{.Names}} {{.Image}}' | grep caddy-docker-proxy | head -1 | cut -d' ' -f1)
+CADDY_CT=$(caddy_running | cut -d' ' -f1)
 
 # Локальная сеть: корень внутреннего CA caddy кладем в data/panel-ca.crt. Панель вставляет
 # его в команду установки агента (install.sh --ca-file доверяет ему на ноде), а проверка https

@@ -383,13 +383,15 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            # каталоги, из которых подняты контейнеры проекта ($PROJECT_DIRS)
                            '  ps) case "$*" in *service=scheduler*) [ -z "$OLD_SCHEDULER" ] || echo old-scheduler; exit 0 ;;\n'
                            '      "ps -a "*compose.project=*) printf "%s" "$PROJECT_DIRS"; exit 0 ;; esac\n'
-                           '    [ -n "$NO_CADDY" ] || echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
+                           # docker ps называет образ caddy голым id, как после пересборки с тем же именем
+                           '    [ -n "$NO_CADDY" ] || case "$*" in "ps -q") echo caddy-id ;; *) echo "caddy-ct 0c712a09a06e $CADDY_WD" ;; esac ;;\n'
                            # контейнер базы ($DB_ID, или поднятый отдельно при $DB_START); сбой ps
                            # при $DB_PS_FAIL; up, который падает в каталоге $UP_FAIL
                            # метка config-hash запущенной db ($DB_HASH_RUN) и образ базы на диске ($DB_IMG_LOCAL)
                            # окружение и сети чужого caddy ($CADDY_ENV, $CADDY_NETS), проект compose и команда
                            # оставшегося планировщика ($OLD_SCHEDULER)
                            '  inspect) case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;;\n'
+                           '    *Config.Image*caddy-id*) echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
                            '    *Config.Env*) [ -z "$CADDY_ENV" ] || echo "$CADDY_ENV" ;;\n'
                            '    *NetworkSettings*) echo "$CADDY_NETS" ;;\n'
                            '    *compose.project*) echo kervax ;;\n'

@@ -396,11 +396,18 @@ caddy_network() {   # the network that caddy $1 looks in, if it is not "caddy"
     echo "  It looks in the network '$CADDY_NET': the panel joins that one."
 }
 
+# "name image directory" of the running caddy-docker-proxy. The image is the one the container was
+# created from: docker ps shows a bare id instead of it once a rebuild has moved the name to
+# another image, and caddy was taken for one that is not running.
+caddy_running() {
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+}
+
 # A repeated run updates caddy too, when it is ours: the compose file in $CADDY_DIR that this
 # script wrote, and the running caddy started from it. Otherwise the caddy of the first install
 # stayed as it was for good. Someone else's caddy is not touched, only named.
-caddy_line=$(docker ps --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.project.working_dir"}}' \
-    | grep caddy-docker-proxy | head -n 1)
+caddy_line=$(caddy_running)
 caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
 if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
     say "WARNING: caddy-docker-proxy is running, but not from this script's $CADDY_DIR/compose.yml"
@@ -928,7 +935,7 @@ done
 
 # The public address, which doubles as a certificate check. With an allow-list a request from the
 # server is doomed (see above), except for the agents' paths: caddy lets everyone in there.
-CADDY_CT=$(docker ps --format '{{.Names}} {{.Image}}' | grep caddy-docker-proxy | head -1 | cut -d' ' -f1)
+CADDY_CT=$(caddy_running | cut -d' ' -f1)
 
 # Local network: the root of caddy's internal CA goes to data/panel-ca.crt. The panel
 # puts it into the agent install command (install.sh --ca-file trusts it on the node),
