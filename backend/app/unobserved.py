@@ -28,6 +28,11 @@ LOST = 3 * 24 * 3600
 SINCE = "blind_since"
 # неизвестность этих видов ведет их собственное состояние (flux_notice, forecast_notice)
 OWN = frozenset({"flux_down", "flux_stale", "disk_forecast"})
+# эти по сроку не закрываются: массив, диск только на чтение, место на исходе и упавший бэкап ждут
+# настоящих данных сколько угодно
+KEEP = frozenset({"disk_health", "fs_readonly", "disk", "inode", "backup_failed"})
+# Docker есть, а контейнеров агент не прочитал. Счетчик памяти (mem_leak) полноту списка смотрит сам
+_DOCKER_SILENT = frozenset({"docker_down", "docker_loop", "docker_restarts", "docker_sock", "docker_risk"})
 
 BACKUP = ("backup_missing", "backup_failed", "backup_stale", "backup_dump", "backup_dump_space")
 BSRV = ("backup_repo", "backup_rotation", "backup_check", "backup_prune", "backup_lock", "backup_unmonitored")
@@ -172,7 +177,8 @@ def _index() -> dict[str, frozenset[str]]:
 _BY_PATH = _index()
 
 
-def _of(path: str) -> frozenset[str]:
+def of(path: str) -> frozenset[str]:
+    """Виды алертов, которые держатся на этом поле отчета."""
     if path in _BY_PATH:
         return _BY_PATH[path]
     # поле внутри блока, который держит вид целиком: "extras.backup-server.repos.check_ts"
@@ -187,25 +193,43 @@ def dropped(rep: object) -> frozenset[str]:
     """Виды, поля которых выбросил прием."""
     out: frozenset[str] = frozenset()
     for path in (rep.get(report_data.INGEST_KEY) or ()) if isinstance(rep, dict) else ():
-        out |= _of(str(path))
+        out |= of(str(path))
     return out
 
 
 def overdue(state: dict, blind: frozenset[str], seen: set[str], now: datetime,
             unheard: set[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
     """(новое значение SINCE, виды, чей открытый алерт пора закрыть). seen - виды, беда которых видна и по
-    остатку данных, unheard - тревога по ним до чата не дошла, она ждет. Виды со списком имен вместо уровня
+    остатку данных, unheard - тревога по ним до чата не дошла, она ждет. KEEP не закрываются никогда, но
+    срок ведем и им: по нему agent_blind знает, что источник молчит. Виды со списком имен вместо уровня
     ведут его сами."""
     was = state.get(SINCE) or {}
     since = {k: was.get(k) or now.isoformat() for k in sorted(blind - OWN - seen)
              if isinstance(state.get(k), int) and state[k] > 0}
-    late = [k for k, at in since.items() if k not in unheard and (now - datetime.fromisoformat(at)).total_seconds() >= LOST]
+    late = [k for k, at in since.items() if k not in unheard and k not in KEEP and (now - datetime.fromisoformat(at)).total_seconds() >= LOST]
     return {k: at for k, at in since.items() if k not in late}, late
 
 
-def kinds(rep: object) -> frozenset[str]:
-    """Виды алертов, которые по этому отчету не закрывать."""
-    return dropped(rep) | uncollected_kinds(rep)
+def docker_silent(rep: object) -> bool:
+    dk = rep.get("docker") if isinstance(rep, dict) else None
+    return isinstance(dk, dict) and bool(dk) and dk.get("present") is not False and not (
+        dk.get("access") and (dk.get("containers") or dk.get("containers_complete")))
+
+
+def kinds(rep: object, state: dict | None = None, now: datetime | None = None) -> frozenset[str]:
+    """Виды алертов, которые по этому отчету не закрывать: поле выбросил прием, источника не узнал агент,
+    молчит Docker или брокер. Брокера, о котором отчет промолчал, знает только открытый алерт (state)."""
+    out = dropped(rep) | uncollected_kinds(rep)
+    if docker_silent(rep):
+        # пустой список от агента без containers_complete - это и удаленный последний контейнер: виды одной строкой
+        # на сервер по нему закрываются как раньше, со своей выдержкой (docker_risk)
+        dk = rep["docker"]
+        out |= _DOCKER_SILENT if not dk.get("access") or "containers_complete" in dk else {"docker_down", "docker_loop"}
+    if state and now is not None and state.get("queue_stuck_sig"):
+        from app import queue_watch
+        if queue_watch.missing(rep, state["queue_stuck_sig"], now)[0]:
+            out |= {"queue_stuck"}
+    return out
 
 
 def uncollected_kinds(rep: object) -> frozenset[str]:
@@ -253,7 +277,7 @@ def silent(rep: object) -> frozenset[str]:
     for path in map(str, rep.get(report_data.INGEST_KEY) or ()):
         parts = path.split(".")
         if parts[0] == "extras" and (len(parts) == 2 or parts[2:] == ["ts"]):
-            out |= _of(path)
+            out |= of(path)
         for root in (path, ".".join(parts[:2])):
             out |= frozenset(_GUESS.get(root, "").split())
         if path == "backup_server.repos" and not (rep.get("backup_server") or {}).get("repos") or (

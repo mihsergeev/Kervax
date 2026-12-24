@@ -7508,7 +7508,7 @@ def _server_conditions(s: Server, now: datetime,
         out[key] = (lvl, ctx)
 
     rep = s.last_report or {}
-    blind = unobserved.kinds(rep)  # поля этих видов прием выбросил: ни срабатываний, ни отбоев
+    blind = unobserved.kinds(rep, state, now)  # источник молчит: ни срабатываний, ни отбоев
     if rep.get("platform") == "windows" and (windows_services.names(s) or state.get("windows_service_sig")):
         out["windows_service"] = windows_services.conditions(s, now)
     backup_host = _bsrv_role(rep, s) or bsrv_mirror.is_mirror(s)
@@ -8250,6 +8250,15 @@ def _server_conditions(s: Server, now: datetime,
                               {"detail": "; ".join(x["text"] for x in qs[:3])
                                          + (f"; и еще {len(qs) - 3}" if len(qs) > 3 else ""),
                                "sig": [x["key"] for x in qs], "items": qs, "parts": [(x["key"], x["text"]) for x in qs]})
+        # очередь удалили: не "снова разбирается". Час ждем (список мог прийти неполным) и закрываем молча
+        told = {str(k) for k in state.get("queue_stuck_sig") or []}
+        gone = queue_watch.missing(rep, told, now)[1]
+        if gone and not out["queue_stuck"][0]:
+            seen = [int((state["qwatch"].get(k) or {}).get("seen") or 0) for k in gone]
+            if now.timestamp() - max(seen) < _INST_GONE_S:
+                del out["queue_stuck"]
+            elif gone == told:
+                out["queue_stuck"][1]["_unknown"] = "очереди больше нет"
     # Всплеск упавших задач: окно в час уже в правиле, выдержка не нужна. sig - какие брокеры
     if online and queue_watch.helper_brokers(rep):
         fp = queue_watch.failed_problems(s, now)
@@ -8380,7 +8389,7 @@ _INST_STATE = {"docker_down": ("docker", "alerted_down"), "docker_loop": ("docke
 # с какого момента вещи с открытым алертом нет в отчете: {"docker_down:web": iso} ("?" + iso - молчит сам
 # источник), и сколько ждать
 _INST_GONE = "inst_gone"
-_LOST_WHY = "источник давно молчит"
+_LOST_WHY = "источник молчит"
 _INST_GONE_S = 3600
 _INST_LOST_S = unobserved.LOST
 # В алерте этих видов только новые имена: репозиторий, который починили и который сломался снова, пока
@@ -8394,9 +8403,10 @@ _NAMES_ARE_NEWS = frozenset({"backup_lock", "backup_check", "backup_mirror", "ba
 _NAME_AGAIN_S = 6 * 3600
 
 
-def names_step(prev, names, now: datetime, field: str = "repos") -> tuple[list[str], dict]:
+def names_step(prev, names, now: datetime, field: str = "repos",
+               wait: dict[str, float] | None = None) -> tuple[list[str], dict]:
     """(о ком сказать, запись без них). prev - {field: о ком сказано и кто сломан, "ts", "told": {имя:
-    когда сказали}}. Придержанное имя (_NAME_AGAIN_S) в field не попадает: держится дольше - придет."""
+    когда сказали}, "blind": {имя: с какого времени о нем молчит отчет}}. Придержанное имя (_NAME_AGAIN_S) в field не попадает: держится дольше - придет."""
     prev = prev if isinstance(prev, dict) else {field: prev} if isinstance(prev, list) and prev else {}
     ts, said = float(prev.get("ts") or 0), [str(n) for n in prev.get(field) or []]
     told = {**dict.fromkeys(said, ts), **(prev.get("told") or {})}
@@ -8404,20 +8414,27 @@ def names_step(prev, names, now: datetime, field: str = "repos") -> tuple[list[s
     fresh = [n for n in names if n not in said and at - float(told.get(n) or 0) >= _NAME_AGAIN_S]
     keep = {field: [n for n in names if n in said], "ts": ts,
             "told": {n: t for n, t in told.items() if n in cur or at - float(t or 0) < _NAME_AGAIN_S}}
+    if wait and prev:
+        keep["blind"] = wait
     return fresh, keep if prev else {}
 
 
-def names_held(prev, names, field: str = "repos") -> list[str]:
-    """Имена вместе с объявленными: о них отчет в этот раз не говорит (app/unobserved.py), это не отбой."""
-    said = prev.get(field) if isinstance(prev, dict) else prev
-    return sorted({*names, *map(str, said or [])})
+def names_held(prev, names, now: datetime, field: str = "repos") -> tuple[list[str], dict[str, float]]:
+    """(имена вместе с объявленными, о которых отчет в этот раз не говорит, с какого времени он о них
+    молчит). Молчание - не отбой, но и не навсегда: через unobserved.LOST имя уходит из записи без слов."""
+    prev = prev if isinstance(prev, dict) else {field: prev or []}
+    was, at = prev.get("blind") or {}, now.timestamp()
+    wait = {str(n): float(was.get(str(n)) or at) for n in prev.get(field) or [] if n not in names}
+    wait = {n: t for n, t in wait.items() if at - t < unobserved.LOST}
+    return sorted({*names, *wait}), wait
 
 
 def names_said(keep: dict, fresh: list[str], now: datetime, field: str = "repos") -> dict:
     """Запись после того, как о fresh сказали."""
     at = now.timestamp()
     return {field: sorted({*(keep.get(field) or []), *fresh}), "ts": at,
-            "told": {**(keep.get("told") or {}), **dict.fromkeys(fresh, at)}}
+            "told": {**(keep.get("told") or {}), **dict.fromkeys(fresh, at)},
+            **({"blind": keep["blind"]} if keep.get("blind") else {})}
 
 
 def _tell_again(st: dict, sid: int, kind: str, name: str, apply) -> None:
@@ -9008,7 +9025,7 @@ async def _evaluate_servers_serial(
         if progress is not None and progress != st.get(report_progress.KEY):
             apply(s.id, report_progress.KEY, progress)
         rep = s.last_report or {}
-        blind = unobserved.kinds(rep)  # что отчет не показал: состояние этих видов не трогаем
+        blind = unobserved.kinds(rep, st, now)  # что отчет не показал: состояние этих видов не трогаем
         backup_host = _bsrv_role(rep, s) or bsrv_mirror.is_mirror(s)
         reset = {}
         if talking and report_fresh:
@@ -9059,6 +9076,12 @@ async def _evaluate_servers_serial(
                 for state_key, value in _closed_tail(key, st) + [(f"{key}_{x}", None) for x in ("since", "from", "cool", "was", "quiet")]:
                     if st.get(state_key):
                         apply(s.id, state_key, value)
+        elif not talking and st.get("offline"):
+            # сервер лежит целиком: об этом свой алерт, а срок молчания источника пойдет заново
+            if st.get(unobserved.SINCE):
+                apply(s.id, unobserved.SINCE, None)
+            if any(str(v).startswith("?") for v in (st.get(_INST_GONE) or {}).values()):
+                apply(s.id, _INST_GONE, {k: v for k, v in st[_INST_GONE].items() if not str(v).startswith("?")} or None)
         offline_level[s.id] = conds.get("offline", (0, {}))[0]
         if flap_calm:
             apply(s.id, "flap_muted", 0)
@@ -10209,14 +10232,14 @@ async def _evaluate_servers_serial(
                 lost = "" if absent(name) else "?"  # "?" - источник молчит: отсчет свой
                 prev = str(was.get(f"{kind}:{name}") or "")
                 since = (_parse_iso(prev.lstrip("?")) if prev.startswith("?") == bool(lost) else None) or now
-                if (now - since).total_seconds() >= (_INST_LOST_S if lost else _INST_GONE_S):
-                    said = _LOST_WHY if lost else why
-                    if f"server:{s.id}:{kind}:{name}" in unheard and kind not in own_mutes and name not in item_mutes(
-                            s, now, {"queue": queue_watch.MUTE_PREFIX, "unit_loop": "unit:"}.get(kind, f"{kind}:")):
-                        # тревога до чата не дошла: закрыть молча - о беде не узнал бы никто
-                        recoveries.append(instance_back(s, kind, name, f"{name}: {said}"))
+                # тревога до чата не дошла: закрыть молча - о беде не узнал бы никто
+                waits = f"server:{s.id}:{kind}:{name}" in unheard and kind not in own_mutes and name not in item_mutes(
+                    s, now, {"queue": queue_watch.MUTE_PREFIX, "unit_loop": "unit:"}.get(kind, f"{kind}:"))
+                if (now - since).total_seconds() >= (_INST_LOST_S if lost else _INST_GONE_S) and not (lost and waits):
+                    if waits:
+                        recoveries.append(instance_back(s, kind, name, f"{name}: {why}"))
                     else:
-                        inst_closed.append((s, kind, name, said))
+                        inst_closed.append((s, kind, name, _LOST_WHY if lost else why))
                 else:
                     left[f"{kind}:{name}"] = lost + since.isoformat()
             if left != was:
@@ -10229,6 +10252,7 @@ async def _evaluate_servers_serial(
             sustain_s = _SUSTAIN_DEFAULT if _ss is None else max(int(_ss), 0)
             dstate = dict(st.get("docker") or {})
             seen_names: set[str] = set()
+            judged_c: dict[str, set[str]] = {"docker_down": set(), "docker_loop": set()}  # о ком есть что сказать
             # заглушенные поштучно (кнопкой под алертом): docker_down:<имя>, docker_loop:<имя>
             dm_down, dm_loop = item_mutes(s, now, "docker_down:"), item_mutes(s, now, "docker_loop:")
             for c in dk.get("containers") or []:
@@ -10236,6 +10260,14 @@ async def _evaluate_servers_serial(
                 if not name:
                     continue
                 seen_names.add(name)
+                # выброшенное приемом или не прочитанное агентом: о том, что на нем держится, не судим
+                gaps = unobserved.lost(c) | ({"restarts"} if uninspected(dk, c) else set())
+                mute_down = bool(gaps & {"state", "policy", "err", "exit"}
+                                 or "restarts" in gaps and str(c.get("policy") or "").lower() == "on-failure")
+                unsure = uninspected(dk, c) and str(c.get("state") or "").lower() != "running"
+                for kind, no in (("docker_down", mute_down or unsure), ("docker_loop", "restarts" in gaps or unsure)):
+                    if not no:
+                        judged_c[kind].add(name)
                 cs = dict(dstate.get(name) or {})
                 for kind, flag in (("docker_down", "alerted_down"), ("docker_loop", "alerted_loop")):
                     canonical = instance_phases.get((s.id, kind, name))
@@ -10244,14 +10276,10 @@ async def _evaluate_servers_serial(
                         if kind == "docker_down" and not canonical and cs.get(flag):
                             cs["down_since"] = None
                         cs[flag] = canonical
-                # поля, которые прием выбросил: о том, что на них держится, по этому контейнеру не судим
-                gaps = unobserved.lost(c)
                 rc = int(c.get("restarts") or 0) if "restarts" not in gaps else cs.get("rc")
                 state = (c.get("state") or "").lower()
-                if uninspected(dk, c):  # inspect не ответил: счетчик и restart policy неизвестны
-                    if state != "running":
-                        continue  # руками остановлен или упал, не узнать: что было известно, остается
-                    rc = cs.get("rc")
+                if unsure:
+                    continue  # руками остановлен или упал, не узнать: что было известно, остается
                 policy = (c.get("policy") or "").lower()
                 # crash-loop: копим моменты прироста RestartCount, чистим старше окна
                 loops = [
@@ -10300,7 +10328,7 @@ async def _evaluate_servers_serial(
                 down_rec = (r_down and r_down["enabled"] and "docker_down" not in own_mutes and _rule_scope_ok(r_down, s)
                             and name not in dm_down)
                 down_ok = down_rec and "docker_down" not in mutes
-                if gaps & {"state", "policy", "err", "exit"} or "restarts" in gaps and policy == "on-failure":
+                if mute_down:
                     pass  # лежит ли он, не узнать: состояние прежнее
                 elif is_down:
                     since = cs.get("down_since") or now.isoformat()
@@ -10334,8 +10362,9 @@ async def _evaluate_servers_serial(
             nameless = unobserved.nameless(s.last_report or {}, "docker.containers", "name")
             for gone in [n for n in dstate if n not in seen_names and not nameless]:
                 dstate.pop(gone, None)
-            gone_instances(("docker_down", "docker_loop"), seen_names, "контейнера больше нет",
-                           lambda _n: dk.get("containers_complete") is not False and not nameless)
+            for kind, judged_n in judged_c.items():
+                gone_instances((kind,), judged_n, "контейнера больше нет",
+                               lambda n: n not in seen_names and dk.get("containers_complete") is not False and not nameless)
             if dstate != (st.get("docker") or {}):
                 apply(s.id, "docker", dstate)
         elif online_now:  # доступа к Docker нет или список не прочитан
@@ -10356,11 +10385,13 @@ async def _evaluate_servers_serial(
                         and not st.get(f"{alert_mode.MARK}unit_loop:{name}"):
                     ustate[name] = {**(ustate.get(name) or {}), "alerted": phase}
             seen_u: set[str] = set()
+            judged_u: set[str] = set()
             for u in rs:
                 name = str(u["unit"])
                 seen_u.add(name)
                 if "n" in unobserved.lost(u):
                     continue
+                judged_u.add(name)
                 cs = unit_loop_step(ustate.get(name), _int(u.get("n")), now)
                 if warm and not cs["alerted"]:
                     cs["hits"] = []  # перезапуски на прогреве - загрузка, не цикл (как у контейнеров)
@@ -10389,10 +10420,12 @@ async def _evaluate_servers_serial(
             cut = max(seen_u) if len(seen_u) >= _UNITS_RESTART_MAX else None
             for gone in [n for n in ustate if n not in seen_u and not nameless and (cut is None or n < cut)]:
                 cs = ustate.pop(gone)
+                judged_u.add(gone)
                 if cs.get("alerted") and ul_rec and gone not in muted_u:
                     recoveries.append(instance_back(s, "unit_loop", gone, f"{gone} больше не перезапускается"))
                 elif cs.get("alerted"):
                     inst_closed.append((s, "unit_loop", gone, "утих под заглушкой"))
+            gone_instances(("unit_loop",), judged_u, "", lambda _n: False)
             if ustate != (st.get("unit_loops") or {}):
                 apply(s.id, "unit_loops", ustate)
         elif online_now:
@@ -10475,6 +10508,8 @@ async def _evaluate_servers_serial(
             # соседних тиках (у queue_stuck это лечили выдержкой в 1.8.9)
             qsince = dict(st.get("queues_since") or {})
             seen_q: set[str] = set()
+            judged_q: set[str] = set()
+            stale_q = "queue" in unobserved.uncollected_kinds(s.last_report)  # в отчете прежнее, не судим
             qmuted = queue_watch.muted_keys(s, now)
             for b in queue_watch.brokers(s.last_report or {}):
                 src = b["source"]
@@ -10483,8 +10518,9 @@ async def _evaluate_servers_serial(
                         continue
                     key = queue_key(src, q)
                     seen_q.add(key)
-                    if b.get("lost") or unobserved.lost(q) & queue_watch.NEED:
+                    if stale_q or b.get("lost") or unobserved.lost(q) & queue_watch.NEED:
                         continue  # глубина, имя или брокер неизвестны
+                    judged_q.add(key)
                     thr = queue_threshold(s, key)
                     depth = queue_depth(q)
                     was = bool(qstate.get(key))
@@ -10527,9 +10563,10 @@ async def _evaluate_servers_serial(
             # удалили: держим, иначе живая тревога закрывалась и приходила второй раз; прием выбросил имя или
             # источник - не узнать, чья это очередь
             def q_absent(key: str) -> bool:
-                return "queue" not in blind and queue_watch.absent(s.last_report or {}, key, queue_threshold(s, key) * _QUEUE_CLEAR, now)
+                return "queue" not in blind and key not in seen_q and queue_watch.absent(
+                    s.last_report or {}, key, queue_threshold(s, key) * _QUEUE_CLEAR, now)
 
-            gone_instances(("queue",), seen_q, "очереди больше нет", q_absent)
+            gone_instances(("queue",), judged_q, "очереди больше нет", q_absent)
             q_open = {k.partition(":")[2] for k in st.get(_INST_GONE) or {} if k.startswith("queue:")}
             for gone in {*qstate, *qsince} - seen_q:
                 old = _parse_iso(str(qsince.get(gone) or ""))
@@ -10575,6 +10612,23 @@ async def _evaluate_servers_serial(
         def bsrv_kept(old) -> dict:
             """Счетчики репозиториев, о которых сейчас не судим"""
             return {k: v for k, v in (old or {}).items() if bsrv_blind and k not in bsrv_seen_now}
+
+        def lost_names(kind: str, key: str) -> None:
+            """Обо всем объявленном отчет молчит трое суток (names_held): алерт закрыт без сообщения"""
+            quiet_closed.append((s, kind, _LOST_WHY))
+            apply(s.id, key, {})
+
+        def rotation_lost() -> None:
+            """То же для ротации: имен в ее записи нет, срок - общий"""
+            if not st.get("rotation_stale"):
+                return
+            at = _parse_iso(str(st.get("rotation_blind") or ""))
+            if at is None:
+                apply(s.id, "rotation_blind", now.isoformat())
+            elif (now - at).total_seconds() >= unobserved.LOST:
+                apply(s.id, "rotation_blind", None)
+                quiet_closed.append((s, "backup_rotation", _LOST_WHY))
+                apply(s.id, "rotation_stale", 0)
         if bsrv_obs and bsrv_repos:
             if len(bsrv_repos) != st.get("bsrv_repos_n"):
                 apply(s.id, "bsrv_repos_n", len(bsrv_repos))
@@ -10607,11 +10661,15 @@ async def _evaluate_servers_serial(
             stale = merge_rotation([x for x in rotation_stale_repos(bsrv_rot, now, rot_ext, rot_arch) + over
                                     if x.split(" (")[0] not in set(s.backup_repo_mutes or [])])
             was_stale = bool(st.get("rotation_stale"))
+            if st.get("rotation_blind") and (stale or not bsrv_blind):
+                apply(s.id, "rotation_blind", None)
             if stale and not was_stale:
                 shown = ", ".join(stale[:6]) + (f" и ещё {len(stale) - 6}" if len(stale) > 6 else "")
                 fires.append(srv_fire(s, "backup_rotation", rot_r, {"repos": shown, "names": [x.split(" (")[0] for x in stale]}))
                 fire_apply.append((s.id, "rotation_stale", 1))
-            elif not stale and was_stale and not bsrv_blind:
+            elif not stale and was_stale and bsrv_blind:
+                rotation_lost()
+            elif not stale and was_stale:
                 # Набор опустел, потому что человек убрал репозитории из учета (архив, мьют), а не
                 # потому что ротация заработала: отбой "снова вычищает" был бы неправдой
                 raw_over, _seen = rotation_overflow(bsrv_rot, dict(st.get("rotation_over") or {}), now, rot_ext, {})
@@ -10632,8 +10690,8 @@ async def _evaluate_servers_serial(
                 and bsrv_mirror.bsrv_report(s, now) is not None and "backup_lock" not in mutes):
             locks = long_locked_repos(bsrv, set(s.backup_repo_mutes or []), now)
             names = [n for n, _d in locks]
-            names = names_held(st.get("backup_locks"), names) if bsrv_blind else names
-            fresh, keep = names_step(st.get("backup_locks"), names, now)
+            names, wait = names_held(st.get("backup_locks"), names, now) if bsrv_blind else (names, None)
+            fresh, keep = names_step(st.get("backup_locks"), names, now, wait=wait)
             lock_ok = lr and lr["enabled"] and _rule_scope_ok(lr, s)
             if fresh and lock_ok:
                 items = [f"{n} ({d} дн)" for n, d in locks if n in fresh]
@@ -10648,14 +10706,16 @@ async def _evaluate_servers_serial(
                     "backup_lock", s.name, "висячих локов в репозиториях больше нет",
                     srv_url(s, "backup_lock"), recovery=True, group=s.group_name or ""))
                 rec_apply.append((s.id, "backup_locks", {}))
+            elif not names and keep:
+                lost_names("backup_lock", "backup_locks")
 
         # Не прошла недельная проверка целостности. Сообщаем о новых сбоях, отбой — когда все прошли.
         cr = rules.get("backup_check")
         if bsrv_known and "backup_check" not in mutes:
             bad = failed_checks(bsrv, bsrv_extra(s.last_report or {}), set(s.backup_repo_mutes or []), now,
                                 s.backup_repo_archive)
-            bad = names_held(st.get("backup_checks"), bad) if bsrv_blind else sorted(bad)
-            fresh, keep = names_step(st.get("backup_checks"), bad, now)
+            bad, wait = names_held(st.get("backup_checks"), bad, now) if bsrv_blind else (sorted(bad), None)
+            fresh, keep = names_step(st.get("backup_checks"), bad, now, wait=wait)
             if fresh and cr and cr["enabled"] and _rule_scope_ok(cr, s):
                 shown = ", ".join(fresh[:6]) + (f" и еще {len(fresh) - 6}" if len(fresh) > 6 else "")
                 fires.append(srv_fire(s, "backup_check", cr, {"repos": shown, "names": fresh}))
@@ -10667,6 +10727,8 @@ async def _evaluate_servers_serial(
                     "backup_check", s.name, "проверка целостности репозиториев снова проходит",
                     srv_url(s, "backup_check"), recovery=True, group=s.group_name or ""))
                 rec_apply.append((s.id, "backup_checks", {}))
+            elif not bad and keep:
+                lost_names("backup_check", "backup_checks")
 
         # Резервный сервер бэкапов: копия отстала (две суток без удачной перекачки), заморожена
         # (на основном разом пропало многое) или в ней испортились файлы. Сообщаем о новых проблемах,
@@ -10675,8 +10737,8 @@ async def _evaluate_servers_serial(
         mirror_report = bsrv_mirror.mirror_report(s, now)
         if online_now and report_fresh and mirror_report is not None and "backup_mirror" not in mutes:
             mp = bsrv_mirror.copy_problems(mirror_report, now)
-            keys = names_held(st.get("backup_mirror"), mp, "keys") if "backup_mirror" in blind else sorted(mp)
-            fresh, keep = names_step(st.get("backup_mirror"), keys, now, "keys")
+            keys, wait = names_held(st.get("backup_mirror"), mp, now, "keys") if "backup_mirror" in blind else (sorted(mp), None)
+            fresh, keep = names_step(st.get("backup_mirror"), keys, now, "keys", wait)
             if fresh and mr and mr["enabled"] and _rule_scope_ok(mr, s):
                 txt = [t for _l, t in sorted((mp[k] for k in fresh), key=lambda x: -x[0])]
                 fires.append(srv_fire(s, "backup_mirror", mr, {
@@ -10689,6 +10751,8 @@ async def _evaluate_servers_serial(
                     "backup_mirror", s.name, "копии на резервном снова в порядке",
                     srv_url(s, "backup_mirror"), recovery=True, group=s.group_name or ""))
                 rec_apply.append((s.id, "backup_mirror", {}))
+            elif not keys and keep:
+                lost_names("backup_mirror", "backup_mirror")
 
         # Чистка репозитория не работает: не открывает репозиторий, падает, пропущена или не
         # запускается. Как с локом: сообщаем о новых сбоях. Упавшую - только если
@@ -10705,8 +10769,8 @@ async def _evaluate_servers_serial(
             shown_now = {n: r for n, (k, r) in cur.items()
                          if k != "failed" or now.timestamp() - fails[n] >= _PRUNE_FAIL_HOLD}
             names = sorted(shown_now)
-            names = names_held(st.get("backup_prunes"), names) if bsrv_blind else names
-            fresh, keep = names_step(st.get("backup_prunes"), names, now)
+            names, wait = names_held(st.get("backup_prunes"), names, now) if bsrv_blind else (names, None)
+            fresh, keep = names_step(st.get("backup_prunes"), names, now, wait=wait)
             if fresh and pr and pr["enabled"] and _rule_scope_ok(pr, s):
                 items = [f"{n} ({shown_now[n]})" for n in fresh]
                 shown = ", ".join(items[:6]) + (f" и еще {len(items) - 6}" if len(items) > 6 else "")
@@ -10719,6 +10783,8 @@ async def _evaluate_servers_serial(
                     "backup_prune", s.name, "чистка репозиториев снова работает",
                     srv_url(s, "backup_prune"), recovery=True, group=s.group_name or ""))
                 rec_apply.append((s.id, "backup_prunes", {}))
+            elif not names and keep:
+                lost_names("backup_prune", "backup_prunes")
 
         # Новый клиент бэкап-сервера без агента в панели. Алерт только про новых: тех, кто
         # уже писал сюда, когда проверка появилась, запоминаем молча (их видно в окне
@@ -10756,8 +10822,8 @@ async def _evaluate_servers_serial(
             repo_ext = bsrv_extra(s.last_report or {})
             probs = _backup_problem_repos(bsrv, set(s.backup_repo_mutes or []), now, repo_ext,
                                           panel_names, s.backup_repo_archive or {})
-            probs = names_held(st.get("backup_repos"), probs) if bsrv_blind else sorted(probs)
-            new_names, keep = names_step(st.get("backup_repos"), probs, now)
+            probs, wait = names_held(st.get("backup_repos"), probs, now) if bsrv_blind else (sorted(probs), None)
+            new_names, keep = names_step(st.get("backup_repos"), probs, now, wait=wait)
             repo_ok = rr and rr["enabled"] and _rule_scope_ok(rr, s)
             if new_names and repo_ok:
                 n = len(new_names)
@@ -10784,6 +10850,25 @@ async def _evaluate_servers_serial(
                         "backup_repo", s.name, "все репозитории снова в норме",
                         srv_url(s, "backup_repo"), recovery=True, group=s.group_name or ""))
                 rec_apply.append((s.id, "backup_repos", []))
+            elif not probs and keep:
+                lost_names("backup_repo", "backup_repos")
+
+        # Списка нет целиком (или его не узнать): блоки выше не судили, а срок молчания идет и тут
+        if online_now and report_fresh:
+            gone = unobserved.silent(s.last_report)
+            for kind, key, field in (("backup_lock", "backup_locks", "repos"), ("backup_check", "backup_checks", "repos"),
+                                     ("backup_prune", "backup_prunes", "repos"), ("backup_repo", "backup_repos", "repos"),
+                                     ("backup_mirror", "backup_mirror", "keys")):
+                if kind not in gone or not (prev := st.get(key)) or kind in mutes:
+                    continue
+                held, wait = names_held(prev, [], now, field)
+                keep = names_step(prev, held, now, field, wait)[1]
+                if not held:
+                    lost_names(kind, key)
+                elif keep != prev:
+                    apply(s.id, key, keep)
+            if "backup_rotation" in gone:
+                rotation_lost()
 
     # Сервер, на котором оценка упала, пропускаем целиком: его переходы этого тика откатываются,
     # остальные серверы оцениваются как обычно. Ошибка - в журнал ошибок панели (log.exception

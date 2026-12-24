@@ -151,7 +151,7 @@ async def test_queue_that_is_really_gone_closes(n, how):
         r["services"][0]["source"] = "контейнер mq"
         r["docker"].update(containers_complete=True)
         if not on["gone"]:
-            r["docker"]["containers"].append({"name": "mq", "state": "running", "restarts": 0, "policy": "always"})
+            r["docker"]["containers"].append({"name": "mq", "state": "running", "restarts": 0, "policy": "always", "compose": {}})
         elif how == "broker_removed":
             r["services"] = []
         else:
@@ -171,7 +171,7 @@ async def test_queue_that_is_really_gone_closes(n, how):
 
 
 async def test_source_silent_for_days_does_not_swallow_a_new_trouble(n):
-    """Брокер молчал неделю и вернулся с переполненной очередью: о ней скажут снова."""
+    """Брокер молчал неделю и вернулся с переполненной очередью: о ней скажут снова. О молчании - один раз."""
     st = {"ok": True}
 
     def put(r, ts):
@@ -185,7 +185,8 @@ async def test_source_silent_for_days_does_not_swallow_a_new_trouble(n):
     out = []
     for _ in range(7 * 24):
         out += await n.tick(60)
-    assert out == [] and (await n.state()).get("queues") == {}
+    assert len(out) == 1 and "Нет данных 24 ч: очереди rabbitmq" in out[0], out
+    assert (await n.state()).get("queues") == {}
     st["ok"] = True
     assert len(await n.run(30)) == 1
 
@@ -301,7 +302,7 @@ async def test_thing_removed_while_telegram_was_down(n, tg, what):
     await n.run(30)
     if what == "container":
         n.extra = lambda r, ts: r["docker"].update(containers=[{"name": "x", "state": "running", "restarts": 0,
-                                                                "policy": "always"}], containers_complete=True)
+                                                                "policy": "always", "compose": {}}], containers_complete=True)
     elif what == "queue":
         n.extra = lambda r, ts: r["services"][0].update(queues=[{"name": "other", "vhost": "/", "ready": 0}])
     else:
@@ -553,7 +554,7 @@ async def test_repeats_stop_when_the_container_is_gone(n, how):
     assert await state() == (True, False)
     if how == "deleted":
         n.extra = lambda r, ts: r["docker"].update(containers=[{"name": "x", "state": "running", "restarts": 0,
-                                                                "policy": "always"}], containers_complete=True)
+                                                                "policy": "always", "compose": {}}], containers_complete=True)
         await n.run(30)
         assert await state() == (True, True)  # час ждем, не пересоздадут ли
         await n.run(60)
@@ -706,3 +707,61 @@ def test_digest_reads_in_the_order_of_events():
     assert alerts._digest([msg(back, 0, True), msg(fire, 0)]).split("\n") == [fire, back]
     many = [msg(f"✅ {i}", i, True) for i in range(5)] + [msg("🚨 web-a: диск 99%", 9)]
     assert "🚨 web-a: диск 99%" in alerts._digest(many)
+
+
+@pytest.mark.parametrize("how", ["broker", "list"])
+async def test_stuck_queue_of_a_silent_broker_gets_no_recovery(n, how):
+    """Очередь не разбирается, алерт открыт, брокер замолчал: ни "снова разбираются", ни вечной тревоги."""
+    box = {"off": False, "d": 500}
+
+    def extra(r, ts):
+        r["services"][0]["source"] = "rabbitmq"
+        q = r["services"][0]["queues"][0]
+        if box["off"]:
+            if how == "broker":
+                r["services"] = []
+            else:
+                r["services"][0]["queues"] = []
+            return
+        box["d"] += 5
+        q.update(ready=box["d"], consumers=0, delivered=0, published=box["d"])
+
+    n.extra = extra
+    await n.run(3, queue_alert_depth=0)
+    got = await n.run(90)
+    assert len(got) == 1 and "jobs" in got[0], got
+    box["off"] = True
+    assert await n.run(300) == []
+
+    async def closed():
+        async with n.factory() as s:
+            return [e.text for e in await s.scalars(select(AlertEvent)) if "закрыто без отбоя" in e.text]
+
+    if how == "list":  # брокер ответил, что очередей нет: ее удалили
+        assert len(await closed()) == 1 and "очереди больше нет" in (await closed())[0]
+        return
+    got = []
+    for _ in range(80):
+        got += await n.tick(60)
+    assert len(got) == 1 and "очереди rabbitmq" in got[0], got  # сутки молчания - сказали об источнике, раз
+    assert [t for t in await closed() if "источник молчит" in t]
+    box["off"] = False
+    got = await n.run(120)
+    assert len(got) == 1 and not got[0].startswith("✅"), got  # беда на месте - новая тревога
+
+
+async def test_unheard_alarm_of_a_silent_source_is_not_recovered(n, monkeypatch):
+    """Тревога об очереди не дошла (Telegram лежал), источник молчит четвертые сутки: "восстановилось" было бы
+    ложью. Канал вернулся - приходит сама тревога."""
+    d = Posts(n.sent)
+    monkeypatch.setattr("app.alerts.send_alert", d)
+    await n.run(6)
+    d.answer = lambda _t: httpx.ConnectError("x")
+    n.queue = 500
+    await n.run(60)
+    n.extra = lambda r, ts: r.update(services=[])
+    for _ in range(90):
+        await n.tick(60)
+    d.answer = lambda _t: None
+    got = await n.run(120)
+    assert any("jobs" in x for x in got) and not any(x.startswith("✅") for x in got), got

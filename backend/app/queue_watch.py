@@ -255,6 +255,14 @@ def absent(rep: dict, key: str, low: float, now: datetime) -> bool:
     return False
 
 
+def missing(rep: dict, keys, now: datetime) -> tuple[set[str], set[str]]:
+    """Очереди открытого алерта (keys), которых нет в отчете: (их брокер молчит, их правда больше нет)."""
+    left = {str(k) for k in keys or ()}
+    left -= {q["key"] for q in queues(rep)} if left else set()
+    gone = {k for k in left if absent(rep, k, MIN_DEPTH // 2, now)}
+    return left - gone, gone
+
+
 def queues(rep: dict) -> list[dict]:
     """Очереди ноды: {"key", "name", "vhost", "source", "kind", "depth", "consumers", "oldest"}"""
     out = []

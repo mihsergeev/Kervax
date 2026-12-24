@@ -139,7 +139,7 @@ def update(state: dict | None, rep: dict, now: datetime) -> dict:
     pods = _pods(rep)
     new = {k: step(old.get(k), rc, now, _last_of(pods.get(k)), k.startswith("pod:")) for k, rc in targets(rep).items()}
     dk = (rep or {}).get("docker") or {}
-    lost = unobserved.kinds(rep)  # у кого-то выброшен счетчик: его прежние перезапуски остаются
+    lost = unobserved.dropped(rep)  # у кого-то выброшен счетчик: его прежние перезапуски остаются
     has_docker = bool(dk.get("access")) and dk.get("containers_complete") is not False and "docker_restarts" not in lost
     blind = {"docker:" + str(c["name"]) for c in dk.get("containers") or []
              if isinstance(c, dict) and c.get("name") and compose_cmd.uninspected(dk, c)}

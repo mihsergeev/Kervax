@@ -187,7 +187,8 @@ async def test_temporary_snooze_defers_without_spending_attempts_or_ambiguity(pa
     assert len(p.calls) == 1 and held.status == first.status
     assert (held.event_id, held.attempts, held.uncertain_count) == (
         first.event_id, first.attempts, first.uncertain_count)
-    assert alert_delivery._utc(held.next_attempt_at) == until
+    # снуз могли снять раньше срока: пока он идет, строку перепроверяют
+    assert alert_delivery._utc(held.next_attempt_at) <= until
     assert await history(p) == []
     await restart(p)
     await alert_delivery.drain(p.factory, p.cfg, until + timedelta(seconds=1))
@@ -240,7 +241,7 @@ async def test_item_snooze_wakes_at_first_available_fact_and_preserves_neighbor_
     held = next(job for job in current if job.event_id == mapping[0][0])
     sent = next(job for job in current if job.event_id == mapping[1][0])
     assert held.status == "pending" and held.attempts == 0 and held.uncertain_count == 0
-    assert alert_delivery._utc(held.next_attempt_at) == first_until
+    assert alert_delivery._utc(held.next_attempt_at) <= first_until
     assert sent.status == "confirmed" and sent.attempts == 1
     assert len(p.calls) == 1 and len(await history(p)) == 1
     await alert_delivery.drain(p.factory, p.cfg, first_until + timedelta(seconds=1))

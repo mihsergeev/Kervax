@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from app import collector, fixed, report_shape, schemas, unobserved
-from app.report_data import INGEST_KEY
+from app.report_data import INGEST_KEY, LOST_KEY
 from app.settings_store import SERVER_ALERT_KINDS
 from tests.test_alert_repeat import _env, _tick
 
@@ -309,8 +309,8 @@ def test_new_fields_of_agent_283_pass_untouched():
 def test_new_words_of_a_wrong_kind_are_dropped():
     rep = {"backup": {"missing": "x", "dumps": [{"engine": "pg", "warn": [1], "legacy": {}}]},
            "extras": {"backup-verify": {"dumps": [{"engine": "pg", "code": []}, 5]}}}
-    assert report_shape.clean(rep) and rep["backup"] == {"dumps": [{"engine": "pg"}]}
-    assert rep["extras"]["backup-verify"]["dumps"] == [{"engine": "pg"}]
+    assert report_shape.clean(rep) and rep["backup"] == {"dumps": [{"engine": "pg", LOST_KEY: ["warn", "legacy"]}]}
+    assert rep["extras"]["backup-verify"]["dumps"] == [{"engine": "pg", LOST_KEY: ["code"]}]
 
 
 def _queue(ts, bad):
@@ -329,16 +329,25 @@ def _full_disk(ts, bad):
     return {"disks": [{"mount": "/", "total": 100 * gb, "used": (97 if bad else 40) * gb, "avail": (3 if bad else 60) * gb}]}
 
 
+def _loop(ts, bad):
+    return {"extras": {"units": {"v": 1, "ts": ts, "units": [], "restarting": [
+        {"unit": "app-worker.service", "n": ts // 300, "result": "exit-code"}] if bad else []}}}
+
+
 def _silent(*names):
     return lambda rep: rep.update(uncollected=list(names))
 
 
 LOST = {
-    "агент не узнал диски": (_full_disk, _silent("disks")),
     "агент не узнал очереди, в отчете прежнее": (_queue, _silent("services")),
     "поле контейнера выброшено": (_container, lambda rep: rep["docker"]["containers"][0].update(state=JUNK)),
     "нет доступа к Docker": (_container, lambda rep: rep["docker"].update(access=False, containers=[])),
     "блок юнитов выброшен": (_units, lambda rep: rep["extras"].update(units="x")),
+    # приостановлена одна запись, а не вид: срок тот же
+    "глубина очереди выброшена": (_queue, lambda rep: rep["services"][0]["queues"][0].update(ready=JUNK)),
+    "счетчик юнита выброшен": (_loop, lambda rep: rep["extras"]["units"]["restarting"][0].update(n=JUNK)),
+    "поле репозитория выброшено": (_bsrv, _put((*REPO, 0, "last_activity"), JUNK)),
+    "репозитории выброшены": (_bsrv, _put(REPO, "x")),
 }
 
 
@@ -362,7 +371,7 @@ async def test_alert_of_a_long_silent_source_ends_once(tmp_path, monkeypatch, ca
 
         async def closed():
             async with factory() as s:
-                return [e.text for e in await s.scalars(select(AlertEvent)) if "источник давно молчит" in e.text]
+                return [e.text for e in await s.scalars(select(AlertEvent)) if "источник молчит" in e.text]
 
         async def quiet(hours):
             nonlocal t
@@ -386,18 +395,41 @@ async def test_alert_of_a_long_silent_source_ends_once(tmp_path, monkeypatch, ca
         await engine.dispose()
 
 
-async def test_short_silence_does_not_shorten_the_next(tmp_path, monkeypatch):
-    """Источник ответил между двумя молчаниями: трое суток считаются заново."""
+async def test_alert_that_must_wait_for_real_data(tmp_path, monkeypatch):
+    """Место на исходе по сроку не закрывается: молчат диски хоть пять суток, отбой - по настоящим данным."""
     engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
     try:
         t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: _full_disk(ts, True), 45)
         opened = len(sent)
+        for _ in range(120):
+            t += timedelta(hours=1)
+            await _tick(factory, cfg, t, {**_full_disk(0, True), "uncollected": ["disks"]})
+        t = await _run(factory, cfg, t, lambda ts: _full_disk(ts, True), 45)
+        assert opened and len(sent) == opened
+        await _run(factory, cfg, t, lambda ts: _full_disk(ts, False), 60)
+        assert len(sent) == 2 * opened and all(m.recovery for m in sent[opened:])
+    finally:
+        await engine.dispose()
+
+
+async def test_short_silence_does_not_shorten_the_next(tmp_path, monkeypatch):
+    """Источник ответил между двумя молчаниями: трое суток считаются заново."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    from sqlalchemy import update
+
+    from app.models import Server
+    try:
+        async with factory() as s:
+            await s.execute(update(Server).values(alert_mutes=["agent_blind"]))
+            await s.commit()
+        t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: _units(ts, True), 45)
+        opened = len(sent)
         for hours in (50, 50):
             for _ in range(hours):
                 t += timedelta(hours=1)
-                await _tick(factory, cfg, t, {**_full_disk(0, True), "uncollected": ["disks"]})
-            t = await _run(factory, cfg, t, lambda ts: _full_disk(ts, True), 3)
-        await _run(factory, cfg, t, lambda ts: _full_disk(ts, False), 60)
+                await _tick(factory, cfg, t, _taken({"extras": {"units": "x"}}))
+            t = await _run(factory, cfg, t, lambda ts: _units(ts, True), 3)
+        await _run(factory, cfg, t, lambda ts: _units(ts, False), 60)
         assert opened and [bool(m.recovery) for m in sent[opened:]] == [True] * opened
     finally:
         await engine.dispose()

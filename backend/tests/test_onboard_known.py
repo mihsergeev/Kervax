@@ -85,7 +85,7 @@ async def test_known_container_does_not_hide_a_new_one(n):  # noqa: F811
     """app известен, упал db: о нем алерт. app подняли - он уходит из отметки, а упал снова - алерт."""
     box = {"app": "exited", "db": "running", "old": "exited"}
     n.extra = lambda r, ts: r["docker"].update(containers_complete=True, containers=[
-        {"name": k, "state": v, "restarts": 0, "policy": "always"} for k, v in box.items()])
+        {"name": k, "state": v, "restarts": 0, "policy": "always", "compose": {}} for k, v in box.items()])
     await _onboard(n)
     assert await n.run(24) == [] and await _close(n) == []
     assert (await _server(n)).known_issues["docker_down"]["sig"] == ["app", "old"]

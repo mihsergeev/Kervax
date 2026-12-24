@@ -93,7 +93,7 @@ class Node:
                 for m, u in {"/": self.disk, **self.mounts}.items()],
             "mem_total": 8 * GB, "mem_used": 4 * GB, "swap_total": 0, "extras": extras, **self.psi,
             "docker": {"access": True, "containers": [{"name": "app", "state": self.docker, "restarts": 0,
-                                                       "policy": "unless-stopped"}]},
+                                                       "policy": "unless-stopped", "compose": {}}]},
             "services": [{"kind": "rabbitmq", "source": "rabbitmq", "queues": [{"name": "jobs", "vhost": "/", "ready": self.queue}]}],
         }
 
