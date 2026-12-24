@@ -425,3 +425,33 @@ def test_migration_upgrade_downgrade_and_notice_default(tmp_path):
             assert "notice_queued" not in {column["name"] for column in inspect(connection).get_columns("check_incidents")}
     finally:
         engine.dispose()
+
+
+async def test_older_alarm_is_not_revived_after_a_worse_one(db):
+    """Диск 85% не дошел, потом дошло "95%": старое не досылаем. Другая вещь в той же ленте - досылаем."""
+    _, factory, _ = db
+
+    async def fail(rows, at):
+        for row in rows:
+            await store.claim(factory, [row["id"]], "worker", at)
+            await store.finish(factory, [row["id"]], "worker", "retry", at, error="HTTP_500")
+
+    for name in ("disk", "repos"):
+        await store.admit(factory, [spec(stream=name, recipients=[{"key": "r", "transport": name, "target": {}}])], T0)
+    at = T0
+    for _ in range(store.MAX_ATTEMPTS):
+        await fail(await store.due(factory, at), at)
+        at += timedelta(hours=1)
+    assert {d.status for d in await deliveries(factory)} == {"attention"}
+    await store.admit(factory, [spec(stream="disk", level=2, observed_at=at, recipients=[{"key": "r", "transport": "disk", "target": {}}]),
+                                spec(stream="repos", members=["disk:a", "disk:b"], observed_at=at,
+                                     recipients=[{"key": "r", "transport": "repos", "target": {}}])], at)
+    news = {d.id for d in await deliveries(factory)} - {1, 2}
+    for row in await store.due(factory, at):
+        if row["id"] in news:
+            await store.claim(factory, [row["id"]], "worker", at)
+            await store.finish(factory, [row["id"]], "worker", "confirmed", at, message_id=5)
+    at += timedelta(hours=2)
+    (left,) = await store.due(factory, at)
+    assert left["stream_key"] == store.key("repos") and store.revived(left["target"])
+    assert sorted(d.status for d in await deliveries(factory)) == ["confirmed", "confirmed", "pending", "superseded"]

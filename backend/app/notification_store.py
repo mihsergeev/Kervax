@@ -43,7 +43,7 @@ REMIND_FOR = timedelta(days=30)
 REVIVE_DELAY, REVIVE_ALIVE_DELAY, REVIVE_SPLIT_DELAY = 15 * 60, 60 * 60, 5 * 60
 REVIVE_SOLO = 3 * 60 * 60
 # ответа не было (могло и дойти): каждая следующая копия реже, часы по числу неясных попыток
-_UNCLEAR_HOURS = (1, 1, 1, 2, 4, 8, 8, 24)
+_UNCLEAR_HOURS = (1, 1, 1, 2, 4)
 _PREPARE_MARKS = frozenset({"prepare_failures", "solo_until"})
 _READY = ("pending", "uncertain")
 
@@ -309,6 +309,40 @@ def revived(target: dict | None) -> bool:
     return bool((target or {}).get("revived"))
 
 
+def _behind(event: Event) -> tuple[str, list[str]]:
+    """Сводка о стоящем за заглушенным сервером (app/behind.py): (какая, ленты всего, что в ней названо)."""
+    notice = (((event.payload or {}).get("envelope") or {}).get("notice")) or {}
+    return str(notice.get("behind") or ""), [_identity(m["stream"]) for m in (notice.get("view") or {}).get("members") or []]
+
+
+async def _covered(session, row: Delivery, now: datetime) -> bool:
+    """Тому же получателю положено более новое сообщение, где это уже сказано: та же вещь серьезнее или
+    полная сводка о стоящем за сервером. Старое после него читалось бы как новость, поэтому ждет, а когда
+    новое дошло - закрывается вместе с ним."""
+    event = await session.get(Event, row.event_id)
+    gid, _names = _behind(event)
+    later = select(Delivery, Event).join(Event, Event.id == Delivery.event_id).where(
+        Delivery.recipient_key == row.recipient_key, Event.id > event.id, Event.phase == "fire",
+        Delivery.status.not_in(("rejected", "superseded")), Delivery.reviewed_at.is_(None)).order_by(Event.id.desc())
+    if not gid:
+        later = later.where(Event.stream_key == event.stream_key, Event.episode == event.episode)
+    for newer, other in (await session.execute(later)).all():
+        if gid:
+            group, named = _behind(other)
+            if group != gid or event.stream_key not in named:
+                continue
+        elif other.members != event.members or other.level < event.level:
+            continue
+        if newer.status != "confirmed":
+            row.next_attempt_at = now + timedelta(seconds=PREPARE_DELAY)
+        elif gid:  # названо в дошедшем: последствия (история) допишет _reconcile_confirmed
+            row.status, row.message_id, row.last_error, row.effects_pending = "confirmed", newer.message_id, "", True
+        else:
+            row.status, row.target = "superseded", {**(row.target or {}), "superseded_by": other.id}
+        return True
+    return False
+
+
 async def _revive(factory, now: datetime) -> None:
     """Не доставленное из идущего эпизода ленты: беда жива, а о ней не сказали. По одной новой попытке на
     каждую отсрочку, при неудаче строка снова attention.
@@ -327,6 +361,8 @@ async def _revive(factory, now: datetime) -> None:
                            exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
                                           Stream.episode == Event.episode)))).with_for_update(skip_locked=True)))
         for row in rows:
+            if await _covered(session, row, now):
+                continue
             row.status, row.attempts = "pending", MAX_ATTEMPTS - 1
             row.target = {**(row.target or {}), "revived": True}
 
@@ -338,13 +374,12 @@ async def alive(factory, transport_key: str) -> bool:
 
 
 async def wake(factory, transport_key: str, now: datetime) -> None:
-    """Канал вернулся: не дошедшее раньше пробовали вразнобой, а прийти должно вместе - срок всем сейчас.
-    Дальняя отсрочка (на прошлые копии не было ответа) остается."""
+    """Канал вернулся: не дошедшее раньше пробовали вразнобой, а прийти должно вместе - срок всем сейчас."""
     async with factory() as session, session.begin():
         await session.execute(update(Delivery).where(
             Delivery.transport_key == transport_key, Delivery.reviewed_at.is_(None),
             Delivery.target["revived"].as_boolean().is_(True), Delivery.status.in_((*_READY, "attention")),
-            Delivery.next_attempt_at > now, Delivery.next_attempt_at <= now + timedelta(seconds=REVIVE_ALIVE_DELAY),
+            Delivery.next_attempt_at > now,
         ).values(next_attempt_at=now))
 
 

@@ -2,6 +2,7 @@
 import re
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -593,3 +594,35 @@ async def test_switched_off_rule_is_the_same_as_a_mute(net, monkeypatch):
     await net.fall()
     got = await net.run(8)
     assert len(got) == 1 and "2 сайта" in got[0][1], got
+
+
+@pytest.mark.parametrize("minutes", [90, 300])
+async def test_older_summary_does_not_follow_a_newer_one(net, minutes):
+    """Telegram лежал, пока за шлюзом падали один за другим. Придет одна полная сводка, и старая, где
+    меньше имен, следом за ней не идет. Отбой - один, обо всех."""
+    down = {"on": True}
+
+    def answer(_url, _payload):
+        if down["on"]:
+            raise httpx.ConnectError("x")
+        net.http.next_id += 1
+        return Response({"ok": True, "result": {"message_id": net.http.next_id}})
+
+    net.http.answer = staticmethod(answer)
+    try:
+        await net.fall(GW, "node-a", sites=("site-a",))
+        await net.run(30)
+        net.down.add("node-b")
+        await net.run(minutes // 3)
+        down["on"] = False
+        got = await net.run(60)
+        assert len(got) == 1 and "2 сервера и 1 сайт" in got[0][1], got
+        net.down.clear()
+        await net.site("site-a", False)
+        back = await net.run(20)
+        assert len(back) == 1 and "снова доступны 2 сервера и 1 сайт" in back[0][1], back
+        assert "Раньше не сообщали" not in back[0][1]
+        async with net.factory() as s:
+            assert len(list(await s.scalars(select(AlertEvent).where(AlertEvent.text.like("%Не на связи%"))))) == 2
+    finally:
+        net.http.answer = None
