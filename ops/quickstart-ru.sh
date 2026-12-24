@@ -186,10 +186,10 @@ esac
 # compose называет проект по имени каталога: и /opt/kervax, и /srv/kervax - "kervax". Панель,
 # запущенная из второго, забирала контейнеры первой и поднималась пустой, а данные оставались в
 # первом каталоге. Проверяется до любых изменений.
-name=$(grep '^COMPOSE_PROJECT_NAME=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)
+name=$(env_get COMPOSE_PROJECT_NAME)
 [ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
 other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
-    --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | sort -u)
+    --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | grep . | sort -u || true)
 here=$(readlink -f "$DIR" || echo "$DIR")
 for d in $other; do
     [ "$(readlink -f "$d" || echo "$d")" != "$here" ] || other=""
@@ -207,7 +207,37 @@ if [ -n "$other" ]; then
   Обновить ту панель:  этот скрипт с --dir $other
   Перенести ее в $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
     и запустить снова с --dir $DIR
-  Второй панели рядом нужен каталог с другим именем, например --dir ${DIR}2"
+  Второй панели рядом нужны свой каталог и свой домен: --dir ${DIR}2 --domain <другое имя>"
+fi
+
+# Два PostgreSQL на одном каталоге портят данные, и в логе об этом ни слова. Под другим именем проекта compose не
+# видит контейнеры, поднятые из этого каталога под прежним именем (mv без docker compose down) или по
+# другому пути (symlink), и запускает вторую базу на тех же файлах. Каталог сравнивается по устройству и
+# inode: работающий контейнер видит свой и после mv, остановленный ищется по пути, его может поднять
+# перезагрузка.
+pg_id=$(stat -Lc %d:%i "$DIR/data/postgres" 2>/dev/null || true)
+if [ -n "$pg_id" ]; then
+    # shellcheck disable=SC2046  # a list of ids
+    used=$(docker inspect -f '{{$c := .}}{{range .Mounts}}{{$c.Name}}|{{$c.State.Pid}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{.Source}}|{{.Destination}}|{{json $c.Config.Env}}{{println}}{{end}}' \
+        $(docker ps -aq </dev/null) </dev/null 2>/dev/null | grep '"PGDATA=' | while IFS='|' read -r ct pid proj wd src dst _; do
+            [ "$proj" != "$name" ] || continue
+            id=""
+            [ "$pid" = 0 ] || id=$(stat -Lc %d:%i "/proc/$pid/root$dst" 2>/dev/null || true)
+            [ -n "$id" ] || id=$(stat -Lc %d:%i "$src" 2>/dev/null || true)
+            [ "$id" != "$pg_id" ] || { printf '%s|%s|%s\n' "${ct#/}" "$proj" "$wd"; break; }
+        done)
+    if [ -n "$used" ]; then
+        ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        if [ -n "$wd" ] && [ "$(readlink -f "$wd")" = "$here" ]; then
+            die "база из $DIR уже принадлежит контейнеру $ct: $wd - тот же каталог, а два PostgreSQL
+  на нем испортили бы данные. Ничего не изменено. Запустите скрипт с --dir $wd"
+        fi
+        [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+        die "база из $DIR уже принадлежит контейнеру $ct (запущен из ${wd:-неизвестного каталога}), а два PostgreSQL
+  на одном каталоге испортили бы данные. Ничего не изменено.
+  Если каталог переименовали: уберите контейнеры прежнего имени, данные останутся в $DIR, и запустите снова:
+    $down"
+    fi
 fi
 
 # ── 3. Домен ─────────────────────────────────────────────────────────────────
@@ -289,6 +319,33 @@ if ! valid_host "$DOMAIN"; then
     [ "$DOMAIN_FROM_ENV" = 1 ] || die "домен - имя хоста или IPv4-адрес (буквы, цифры, - и .)"
     say "ВНИМАНИЕ: KERVAX_DOMAIN в $DIR/.env - не просто имя хоста или IPv4-адрес: $DOMAIN"
     echo "  Обновление идет с ним, caddy берет его из .env, как и раньше. Если панель не откроется, исправьте его там."
+fi
+
+# Домен, который есть у двух контейнеров, caddy отдает обоим по очереди: две панели под одним именем отвечают
+# 401 на каждый второй вход. Новая панель не берет имя, которое уже кто-то обслуживает; стоящая
+# ищет только другой Kervax, в том числе остановленный: свои контейнеры могут добавлять пути к ее сайту.
+[ -f "$DIR/.env" ] && new=0 || new=1
+# shellcheck disable=SC2046  # a list of ids
+used=$(docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
+    $(docker ps -aq </dev/null) </dev/null 2>/dev/null | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
+        $3 == ENVIRON["N"] { next }
+        $5 == "caddy.handle_1.@denied.not.remote_ip" { panel[$1] = 1 }
+        $5 ~ /^caddy(_[0-9]+)?$/ {
+            n = split(tolower($6), site, /[ ,]+/)
+            for (i = 1; i <= n; i++) {
+                sub(/^https:\/\//, "", site[i]); sub(/(:443)?(\/.*)?$/, "", site[i])
+                if (site[i] == tolower(ENVIRON["H"])) hit[$1] = substr($1, 2) "|" $3 "|" $4
+            }
+            up[$1] = $2
+        }
+        END { for (c in hit) if (panel[c] || (ENVIRON["NEW"] == 1 && up[c] == "true")) { print hit[c]; exit } }')
+if [ -n "$used" ]; then
+    ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+    [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+    die "домен $DOMAIN уже принадлежит контейнеру $ct (запущен из ${wd:-неизвестного каталога}): caddy отдавал бы
+  запросы обоим по очереди, и вход не удавался бы через раз. Ничего не изменено.
+  Новой панели нужно свое имя: --domain <другое имя>
+  Если та больше не нужна (например, ее каталог перенесли), уберите ее контейнеры: $down"
 fi
 
 # Номер недели: слои пакетов ОС (caddy, --build) пересобираются, когда он меняется.

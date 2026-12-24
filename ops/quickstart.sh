@@ -186,10 +186,10 @@ esac
 # compose names a project after its directory: /opt/kervax and /srv/kervax are both "kervax". A
 # panel started from the second one took the containers of the first and came up empty, while the
 # data stayed in the first directory. Checked before anything is changed.
-name=$(grep '^COMPOSE_PROJECT_NAME=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)
+name=$(env_get COMPOSE_PROJECT_NAME)
 [ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
 other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
-    --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | sort -u)
+    --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | grep . | sort -u || true)
 here=$(readlink -f "$DIR" || echo "$DIR")
 for d in $other; do
     [ "$(readlink -f "$d" || echo "$d")" != "$here" ] || other=""
@@ -207,7 +207,37 @@ if [ -n "$other" ]; then
   To upgrade that panel:  run this with --dir $other
   To move it to $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
     and run this again with --dir $DIR
-  A second panel next to it needs a directory of another name, for example --dir ${DIR}2"
+  A second panel next to it needs a directory and a domain of its own: --dir ${DIR}2 --domain <another name>"
+fi
+
+# Two PostgreSQL servers on one data directory destroy it without a word in the log. Under another project name
+# compose does not see the containers started from this directory by its previous name (mv without docker
+# compose down) or by its other path (a symlink), and starts a second database on the same files. The directory is
+# compared by device and inode: a running container keeps seeing its own after mv, a stopped one is
+# looked up by path, a reboot may start it again.
+pg_id=$(stat -Lc %d:%i "$DIR/data/postgres" 2>/dev/null || true)
+if [ -n "$pg_id" ]; then
+    # shellcheck disable=SC2046  # a list of ids
+    used=$(docker inspect -f '{{$c := .}}{{range .Mounts}}{{$c.Name}}|{{$c.State.Pid}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{.Source}}|{{.Destination}}|{{json $c.Config.Env}}{{println}}{{end}}' \
+        $(docker ps -aq </dev/null) </dev/null 2>/dev/null | grep '"PGDATA=' | while IFS='|' read -r ct pid proj wd src dst _; do
+            [ "$proj" != "$name" ] || continue
+            id=""
+            [ "$pid" = 0 ] || id=$(stat -Lc %d:%i "/proc/$pid/root$dst" 2>/dev/null || true)
+            [ -n "$id" ] || id=$(stat -Lc %d:%i "$src" 2>/dev/null || true)
+            [ "$id" != "$pg_id" ] || { printf '%s|%s|%s\n' "${ct#/}" "$proj" "$wd"; break; }
+        done)
+    if [ -n "$used" ]; then
+        ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        if [ -n "$wd" ] && [ "$(readlink -f "$wd")" = "$here" ]; then
+            die "the database of $DIR already belongs to the container $ct: $wd is the same directory, and two
+  PostgreSQL servers on it would destroy the data. Nothing was changed. Run this with --dir $wd"
+        fi
+        [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+        die "the database of $DIR already belongs to the container $ct (started from ${wd:-an unknown directory}), and two
+  PostgreSQL servers on one directory would destroy the data. Nothing was changed.
+  If the directory was renamed: stop the containers of the old name, the data stays in $DIR, and run this again:
+    $down"
+    fi
 fi
 
 # ── 3. Domain ────────────────────────────────────────────────────────────────
@@ -289,6 +319,33 @@ if ! valid_host "$DOMAIN"; then
     [ "$DOMAIN_FROM_ENV" = 1 ] || die "the domain must be a host name or an IPv4 address (letters, digits, - and .)"
     say "WARNING: KERVAX_DOMAIN in $DIR/.env is not a plain host name or IPv4 address: $DOMAIN"
     echo "  The upgrade goes on with it, caddy takes it from .env as before. If the panel does not open, fix it there."
+fi
+
+# caddy gives a domain of two containers to both in turn: two panels under one name answer every other sign-in
+# with 401. A new panel does not take a name anyone serves; an installed one only checks for another
+# Kervax, stopped ones too: extra containers of your own may add paths to its site.
+[ -f "$DIR/.env" ] && new=0 || new=1
+# shellcheck disable=SC2046  # a list of ids
+used=$(docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
+    $(docker ps -aq </dev/null) </dev/null 2>/dev/null | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
+        $3 == ENVIRON["N"] { next }
+        $5 == "caddy.handle_1.@denied.not.remote_ip" { panel[$1] = 1 }
+        $5 ~ /^caddy(_[0-9]+)?$/ {
+            n = split(tolower($6), site, /[ ,]+/)
+            for (i = 1; i <= n; i++) {
+                sub(/^https:\/\//, "", site[i]); sub(/(:443)?(\/.*)?$/, "", site[i])
+                if (site[i] == tolower(ENVIRON["H"])) hit[$1] = substr($1, 2) "|" $3 "|" $4
+            }
+            up[$1] = $2
+        }
+        END { for (c in hit) if (panel[c] || (ENVIRON["NEW"] == 1 && up[c] == "true")) { print hit[c]; exit } }')
+if [ -n "$used" ]; then
+    ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+    [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+    die "the domain $DOMAIN already belongs to the container $ct (started from ${wd:-an unknown directory}): caddy would send
+  the requests to both in turn, and signing in would fail every other time. Nothing was changed.
+  A new panel needs a name of its own: --domain <another name>
+  If that one is not needed any more (its directory was moved, for example), remove its containers: $down"
 fi
 
 # The week number: the layers of OS packages (caddy, --build) are rebuilt when it changes.

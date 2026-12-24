@@ -351,7 +351,7 @@ TAGS = ["v1.8.155", "v1.9.9", "v1.10.0", "v1.10.1-rc1", "v2.0.0-rc1", "v01.2.3",
 
 
 def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor: bool = True, missing: str = "",
-                env_extra: dict | None = None):
+                env_extra: dict | None = None, where: Path | None = None):
     """quickstart целиком на заглушках: docker, git, curl и прочее только пишут, что их вызвали."""
     b = tmp_path / "bin"
     log = tmp_path / "log"
@@ -367,7 +367,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         (tpl / "ops" / "agent-proxy-peers-setup.sh").write_text("exit 0\n")
         real_cp = shutil.which("cp")
         _stub(b, "id", 'echo 0\n')
-        _stub(b, "ss", 'exit 0\n')
+        _stub(b, "ss", '[ -z "$PORT_CT" ] || echo "LISTEN 0 4096 0.0.0.0:80 0.0.0.0:*"\n')
         _stub(b, "sleep", 'exit 0\n')
         _stub(b, "openssl", 'echo synthetic00secret00\n')
         # режим .env В МОМЕНТ создания копией, до любых chmod
@@ -379,20 +379,25 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  --version) echo "Docker version 0.0.0-test" ;;\n'
                            # сети $NO_NET нет
                            '  network) [ -z "$NO_NET" ] || [ "$3" != "$NO_NET" ] || exit 1\n'
-                           '    case "$*" in *EnableIPv6*) echo true ;; *Gateway*) case "$*" in *" web "*) echo "192.0.2.9 " ;;\n'
+                           '    case "$*" in *EnableIPv6*) echo "${NET_IPV6:-true}" ;; *Gateway*) case "$*" in *" web "*) echo "192.0.2.9 " ;;\n'
                            '    *) echo "192.0.2.1 " ;; esac ;; esac ;;\n'
                            # запущенный caddy и каталог compose, из которого он поднят ($CADDY_WD)
                            # каталоги, из которых подняты контейнеры проекта ($PROJECT_DIRS)
                            '  ps) case "$*" in *service=scheduler*) [ -z "$OLD_SCHEDULER" ] || echo old-scheduler; exit 0 ;;\n'
                            '      "ps -a "*compose.project=*) printf "%s" "$PROJECT_DIRS"; exit 0 ;; esac\n'
                            # docker ps называет образ caddy голым id, как после пересборки с тем же именем
+                           '    [ -z "$PORT_CT" ] || case "$*" in *.Ports*) echo "$PORT_CT 0.0.0.0:80->80/tcp"; exit 0 ;; esac\n'
                            '    [ -n "$NO_CADDY" ] || case "$*" in "ps -q") echo caddy-id ;; *) echo "caddy-ct 0c712a09a06e $CADDY_WD" ;; esac ;;\n'
                            # контейнер базы ($DB_ID, или поднятый отдельно при $DB_START); сбой ps
                            # при $DB_PS_FAIL; up, который падает в каталоге $UP_FAIL
                            # метка config-hash запущенной db ($DB_HASH_RUN) и образ базы на диске ($DB_IMG_LOCAL)
                            # окружение и сети чужого caddy ($CADDY_ENV, $CADDY_NETS), проект compose и команда
                            # оставшегося планировщика ($OLD_SCHEDULER)
-                           '  inspect) case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;;\n'
+                           # каталоги данных ($MOUNTS) и метки ($LABELS) всех контейнеров, адреса портов caddy ($HOST_IPS),
+                           # образ контейнера backend ($RUN_IMG)
+                           '  inspect) case "$*" in *.Mounts*) printf "%s\\n" "$MOUNTS"; exit 0 ;; *"range \\$k"*) printf "%s\\n" "$LABELS"; exit 0 ;;\n'
+                           '    *HostIp*) echo "$HOST_IPS"; exit 0 ;; "inspect -f {{.Config.Image}} backend-id") echo "$RUN_IMG"; exit 0 ;; esac\n'
+                           '    case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;;\n'
                            '    *Config.Image*caddy-id*) echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
                            '    *Config.Env*) [ -z "$CADDY_ENV" ] || echo "$CADDY_ENV" ;;\n'
                            '    *NetworkSettings*) echo "$CADDY_NETS" ;;\n'
@@ -413,6 +418,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '      printf "db\\nbackend\\nfrontend\\n" ;;\n'
                            '    *" config --images db"*) echo postgres:fixture ;;\n'
                            '    *" pull"*) [ -z "$PULL_FAIL" ] || exit 1 ;;\n'
+                           '    *" ps -aq backend"*) [ -z "$RUN_IMG" ] || echo backend-id ;;\n'
                            '    *" ps -q db"*) [ -z "$DB_PS_FAIL" ] || exit 1\n'
                            '      if [ -n "$DB_ID" ]; then echo "$DB_ID"; elif [ -f "$LOG.dbup" ]; then echo db-started; fi ;;\n'
                            '    *" up -d --no-deps db"*) [ -z "$DB_START" ] || : > "$LOG.dbup" ;;\n'
@@ -451,8 +457,12 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                MODES=(tmp_path / "modes").as_posix(), TAGS=(tmp_path / "tags").as_posix(),
                TPL=(tmp_path / "tpl").as_posix(), ANCESTOR="0" if ancestor else "1", MISSING=missing,
                **(env_extra or {}))
-    r = subprocess.run(["sh", "-c", 'umask 022; exec sh "$0" "$@"', (ROOT / "ops" / name).as_posix(),
-                        "--domain", "panel.example.test", "--dir", d.as_posix(), *args],
+    # скрипт смотрит и в /opt/kervax: на машине с настоящей панелью он нашел бы ее
+    script = tmp_path / name
+    script.write_text((ROOT / "ops" / name).read_text(encoding="utf-8").replace("/opt/kervax", f"{tmp_path}/default/kervax"),
+                      encoding="utf-8", newline="\n")
+    r = subprocess.run(["sh", "-c", 'umask 022; exec sh "$0" "$@"', script.as_posix(),
+                        "--domain", "panel.example.test", "--dir", (where or d).as_posix(), *args],
                        capture_output=True, text=True, encoding="utf-8", timeout=60, env=env, stdin=subprocess.DEVNULL)
     return r, d, (log.read_text() if log.exists() else "")
 
@@ -1565,6 +1575,93 @@ def test_quickstart_rebuilds_its_caddy_once_a_week(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**extra, "CADDY_WEEK": "2026-01"})
     assert r.returncode == 0 and _caddy_up(c, "--build") in log, r.stderr
     assert (c / "compose.yml").read_text() == text and not list(c.glob("compose.yml.*"))
+
+
+# --- quickstart: чужая база, домен, шлюз, панель без caddy (ревью 24.12.2026) ---
+
+
+def _pg(ct: str, project: str, wd: Path | str, src: Path | str, pid: int = 0, dst: str = "/var/lib/postgresql", env: str = "PGDATA=/x"):
+    return f'/{ct}|{pid}|{project}|{wd}|{src}|{dst}|["PATH=/bin","{env}"]'
+
+
+def _stopped_before_changes(r, d: Path, log: str, before: bytes) -> None:
+    assert r.returncode == 1 and not re.search(r"docker compose .*\b(up|pull|build|stop)\b", log), r.stdout + r.stderr
+    assert "docker network create" not in log and "git" not in log and (d / ".env").read_bytes() == before
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_start_a_second_database_on_the_same_files(name, tmp_path):
+    # Было: каталог переименовали без down или указали через symlink - имя проекта другое, контейнеры не
+    # находятся, и на том же каталоге поднимался второй PostgreSQL. Данные терялись, код выхода 0
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    pg = d / "data" / "postgres"
+    pg.mkdir(parents=True)
+    before = (d / ".env").read_bytes()
+    # symlink: контейнер (и остановленный: его поднимет перезагрузка) запущен из настоящего каталога
+    link = tmp_path / "mypanel"
+    link.symlink_to(d)
+    mounts = _pg("kervax-db-1", "kervax", d, pg)
+    r, _, log = _quickstart(name, tmp_path, [], env_extra={"MOUNTS": mounts}, where=link)
+    _stopped_before_changes(r, d, log, before)
+    assert "kervax-db-1" in r.stderr and f"--dir {d}" in r.stderr and " down" not in r.stderr
+    # mv: прежнего пути уже нет, работающий контейнер видит каталог через /proc/PID/root
+    moved = tmp_path / "opt" / "renamed"
+    d.rename(moved)
+    mounts = _pg("kervax-db-1", "kervax", d, pg, pid=os.getpid(), dst=str(moved / "data" / "postgres"))
+    r, _, log = _quickstart(name, tmp_path, [], env_extra={"MOUNTS": mounts}, where=moved)
+    _stopped_before_changes(r, moved, log, before)
+    assert "docker compose -p kervax down" in r.stderr and "kervax-db-1" in r.stderr
+    # не мешают: свой контейнер, база другого каталога, бэкап того же каталога (не PostgreSQL)
+    other = tmp_path / "other"
+    other.mkdir()
+    fine = [_pg("renamed-db-1", "renamed", moved, moved / "data" / "postgres"), _pg("x-db-1", "x", other, other),
+            _pg("backup", "backup", other, moved / "data" / "postgres", env="CRON=1")]
+    r, _, log = _quickstart(name, tmp_path, [], env_extra={"MOUNTS": "\n".join(fine)}, where=moved)
+    assert r.returncode == 0 and " up -d" in log, r.stdout + r.stderr
+
+
+def _site(ct: str, project: str, domain: str, panel: bool, running: str = "true", key: str = "caddy"):
+    head = f"/{ct}|{running}|{project}|/srv/{project}|"
+    return "\n".join([f"{head}{key}|{domain}", *([f"{head}caddy.handle_1.@denied.not.remote_ip|::1/128"] if panel else [])])
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_share_a_domain_with_another_project(name, tmp_path):
+    # Было: вторая панель брала домен первой, caddy делил запросы, и каждый второй вход получал 401
+    mine = "panel.example.test"
+    for site in (_site("kervax-frontend-1", "kervax1", mine, True), _site("web", "shop", f"a.example.test, https://{mine}:443", False),
+                 _site("web", "shop", mine.upper(), False, key="caddy_1"), _site("web", "", mine, False)):
+        r, d, log = _quickstart(name, tmp_path, [], env_extra={"LABELS": site})
+        assert r.returncode == 1 and "--domain" in r.stderr and mine in r.stderr, (site, r.stdout + r.stderr)
+        assert not d.exists() and " up " not in log and "git clone" not in log
+    # другое имя, другой порт, остановленный чужой сайт и свой проект не мешают
+    fine = "\n".join([_site("a", "a", f"x.{mine}", True), _site("b", "b", f"{mine}:8443", False), _site("c", "c", mine, False, "false"),
+                      _site("kervax-frontend-1", "kervax", mine, True), _site("e", "e", f"http://{mine}", False)])
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"LABELS": fine})
+    assert r.returncode == 0, r.stdout + r.stderr
+    # стоящей панели мешает другой Kervax (и остановленный), но не свой контейнер с путем на том же сайте
+    before = (d / ".env").read_bytes()
+    for running in ("true", "false"):
+        r, d, log = _quickstart(name, tmp_path, [], env_extra={"LABELS": _site("old-frontend-1", "old", mine, True, running)})
+        _stopped_before_changes(r, d, log, before)
+        assert "docker compose -p old down" in r.stderr
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"LABELS": _site("grafana", "mon", mine, False)})
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_hint_for_a_second_panel_names_a_domain(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    other = tmp_path / "srv" / "kervax"
+    r, _, _ = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"{d.as_posix()}\n"}, where=other)
+    assert r.returncode == 1 and f"--dir {other}2 --domain " in r.stderr, r.stderr
+    # контейнер проекта без метки каталога (docker ps печатает пустую строку) не дает пустых путей в подсказке
+    r, _, _ = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"\n{d.as_posix()}\n"}, where=other)
+    assert r.returncode == 1 and f"--dir {d}" in r.stderr and "mv  " not in r.stderr, r.stderr
 
 
 def _code(name: str) -> list[str]:
