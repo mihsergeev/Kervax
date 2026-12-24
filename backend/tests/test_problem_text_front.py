@@ -194,6 +194,10 @@ def test_every_problem_text_is_translated(tmp_path):
     if not node or not CLI.exists():
         pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
     texts = problem_texts() | monitor_texts() | {m: "checks.py" for m in MONITORS}
+    # причины отказа приходят из gzip_request.py переменной, сборщик их не видит
+    texts |= {f"панель не принимает отчет агента: {why}. Данные сервера не обновляются": "gzip_request.py"
+              for why in ("больше 8 МБ", "больше 2 МБ в сжатом виде", "отчет слишком большой",
+                          "в нем 900000 значений при пределе 500000")}
     # сборщик видит и простые строки, и куски из помощников, и варианты
     for part in ("RAID 5 не собран (inactive)", "диск 5 не отвечает", "учетка 5 с uid 0 - это второй root",
                  "порт 5 слушался"):
