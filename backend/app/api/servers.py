@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from sqlalchemy import delete as sa_delete, func, select, update as sa_update
+from sqlalchemy import and_, delete as sa_delete, func, or_, select, update as sa_update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app import windows_services
@@ -79,7 +79,14 @@ from app import dump_reason
 from app import fleet_rollout
 from app import oom as oom_mod
 from app import software as software_mod
-from app.collector import BACKUP_DEPLOY_TIMEOUT, CONTAINER_COMMAND_TIMEOUT, _muted, _ver_tuple, command_expired
+from app.collector import (
+    BACKUP_DEPLOY_TIMEOUT,
+    COMMAND_NO_ANSWER,
+    CONTAINER_COMMAND_TIMEOUT,
+    _muted,
+    _ver_tuple,
+    command_expired,
+)
 from app.collector import GRAFANA_IMAGE as _GRAFANA_IMAGE, db_image_is as _image_is
 from app.disk_forecast import disk_inventory
 from app.collector import (
@@ -3117,11 +3124,13 @@ def _cmd_visible(user, c) -> bool:
 
 
 async def _claim_commands(session, model, server_id: int) -> list:
-    """Отметить команды за один запрос, чтобы два опроса не выдали одну и ту же."""
+    """Отметить команды за один запрос, чтобы два опроса не выдали одну и ту же. Время выдачи - в
+    done_at: от него, а не от постановки в очередь, идет срок ответа."""
+    now = datetime.now(timezone.utc)
     candidates = (
         select(model.id)
         .where(model.server_id == server_id, model.status == "pending",
-               ~command_expired(model, datetime.now(timezone.utc)))
+               ~command_expired(model, now))
         .order_by(model.created_at, model.id)
         .limit(20)
         .with_for_update(skip_locked=True)
@@ -3129,16 +3138,25 @@ async def _claim_commands(session, model, server_id: int) -> list:
     claimed = await session.scalars(
         sa_update(model)
         .where(model.id.in_(candidates), model.status == "pending")
-        .values(status="running")
+        .values(status="running", done_at=now)
         .returning(model)
     )
     return sorted(claimed, key=lambda c: (c.created_at, c.id))
 
 
-async def _transition_running_command(session, command, **values) -> bool:
+def _awaits_answer(command) -> bool:
+    """Ответ ноды еще нужен: команда идет или панель перестала ждать раньше, чем нода ответила."""
+    return command.status == "running" or (command.status == "error" and command.result == COMMAND_NO_ANSWER)
+
+
+async def _transition_running_command(session, command, late: bool = False, **values) -> bool:
+    """late - настоящий ответ ноды: он заменяет и таймаут панели."""
     model = type(command)
+    state = model.status == "running"
+    if late:
+        state = or_(state, and_(model.status == "error", model.result == COMMAND_NO_ANSWER))
     return await session.scalar(
-        sa_update(model).where(model.id == command.id, model.server_id == command.server_id, model.status == "running")
+        sa_update(model).where(model.id == command.id, model.server_id == command.server_id, state)
         .values(**values).returning(model.id)
     ) is not None
 
@@ -3146,11 +3164,11 @@ async def _transition_running_command(session, command, **values) -> bool:
 async def _expire_running_command(session, command, timeout: int = CONTAINER_COMMAND_TIMEOUT) -> bool:
     now = datetime.now(timezone.utc)
     if command.status != "running" or (
-        now - _aware_dt(command.created_at)
+        now - _aware_dt(command.done_at or command.created_at)
     ).total_seconds() <= timeout:
         return False
     expired = await _transition_running_command(
-        session, command, status="error", ok=False, result="агент не ответил (таймаут)", done_at=now,
+        session, command, status="error", ok=False, result=COMMAND_NO_ANSWER, done_at=now,
     )
     await session.commit()
     if not expired:
@@ -5252,8 +5270,8 @@ def _no_nul(text: str) -> str:
 
 
 async def _save_container_command_result(session, request, server, kind, command, body):
-    if command.status != "running" or not await _transition_running_command(
-        session, command, ok=body.ok, status="done" if body.ok else "error",
+    if not _awaits_answer(command) or not await _transition_running_command(
+        session, command, late=True, ok=body.ok, status="done" if body.ok else "error",
         # NUL из docker/kube logs бинарного вывода PostgreSQL в text не принимает: 500, а команда
         # так и висела "идет"
         result=_no_nul(body.output or "")[-20_000_000:], done_at=datetime.now(timezone.utc),
@@ -5285,11 +5303,12 @@ async def agent_backup_result(
     ))
     if c is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Команда не найдена")
-    if c.status != "running":
+    if not _awaits_answer(c):
         return {"ok": True}
     done_at = datetime.now(timezone.utc)
     result_status = "done" if body.ok else "error"
     if c.action in backup_command_result.PRIVATE_ACTIONS:
+        # опоздавший пароль не сохраняем: ждавшая его задача уже закончилась
         if await _transition_running_command(
             session, c, ok=body.ok, status=result_status, done_at=done_at,
             result=backup_command_result.seal(c.id, body.output), payload=None,
@@ -5301,7 +5320,7 @@ async def agent_backup_result(
     out = dump_reason.fill_dump_reason(c.action, body.ok, _no_nul(body.output or ""), c.payload,
                                        (server.last_report or {}).get("setup_versions"))
     if not await _transition_running_command(
-        session, c, ok=body.ok, status=result_status, done_at=done_at, result=out[-100_000:],
+        session, c, late=True, ok=body.ok, status=result_status, done_at=done_at, result=out[-100_000:],
     ):
         return {"ok": True}
     if c.action == "deprovision" and body.ok:

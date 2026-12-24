@@ -1252,6 +1252,7 @@ class BackupCommand(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
+    # пока команда running, здесь время, когда ее забрала нода: срок ответа идет от него
     done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # кто поставил команду из панели (пусто - планировщик): провал такой команды идет в журнал
     # ошибок панели (app/panel_errors.py)
