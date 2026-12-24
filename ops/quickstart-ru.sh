@@ -29,7 +29,8 @@
 #   --domain <имя>       домен вместо <IP>.sslip.io
 #   --local-ca           локальная сеть: внутренний CA caddy вместо Let's Encrypt,
 #                        адрес в локалке вместо sslip.io (docs/install.ru.md)
-#   --allow-ips "A B"    пускать к панели только с этих адресов (у стоящей - новый список)
+#   --allow-ips "A B"    пускать к панели только с этих адресов (у стоящей - новый список,
+#                        "" открывает ее всем)
 #   --build              собирать образы из исходников вместо готовых из GHCR
 #                        (повторный запуск собирает снова)
 #   --no-build           повторный запуск после --build: снова образы из GHCR
@@ -45,6 +46,7 @@ set -eu
 DOMAIN=""
 DOMAIN_FROM_ENV=0
 ALLOW_IPS=""
+ALLOW_SET=0
 BUILD=0
 NO_BUILD=0
 LOCAL_CA=0
@@ -58,7 +60,7 @@ CADDY_DIR="${KERVAX_CADDY_DIR:-/srv/caddy}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain) DOMAIN="$2"; shift 2 ;;
-        --allow-ips) ALLOW_IPS="$2"; shift 2 ;;
+        --allow-ips) ALLOW_IPS="$2"; ALLOW_SET=1; shift 2 ;;
         --build) BUILD=1; NO_BUILD=0; shift ;;
         --no-build) NO_BUILD=1; BUILD=0; shift ;;
         --local-ca) LOCAL_CA=1; shift ;;
@@ -66,7 +68,7 @@ while [ $# -gt 0 ]; do
         --version) VERSION="$2"; shift 2 ;;
         --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
         --no-dump) NO_DUMP=1; shift ;;
-        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
         *) echo "неизвестный аргумент: $1" >&2; exit 2 ;;
     esac
 done
@@ -88,9 +90,46 @@ valid_ipv4() {
     case "$1" in ''|*[!0-9.]*) return 1 ;; esac
     printf '%s\n' "$1" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}'
 }
-case "$ALLOW_IPS" in
-    *[!0-9A-Fa-f.:/\ ]*) die "--allow-ips - адреса и сети через пробел: \"203.0.113.10 198.51.100.0/24\"" ;;
-esac
+# Что в списке $1 не адрес и не сеть. caddy загружает один конфиг на все сайты и из-за одного неверного
+# адреса отвергает его целиком: панель перестает открываться, а после перезапуска caddy и все
+# остальные сайты за ним. Правила те же, что у caddy: без ведущих нулей, маски 0-32 и 0-128.
+bad_ips() {
+    L="$1" awk 'function v4(s,  p, i) {
+            if (split(s, p, ".") != 4) return 0
+            for (i = 1; i <= 4; i++) if (p[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || p[i] + 0 > 255) return 0
+            return 1
+        }
+        function v6(s,  p, i, n, c, g, t) {
+            if (s !~ /:/ || s ~ /:::|^:[^:]|[^:]:$/) return 0
+            n = split(s, p, ":")
+            if (p[n] ~ /[.]/) { if (!v4(p[n])) return 0; p[n] = 0; g = 1 }
+            for (i = 1; i <= n; i++) if (p[i] != "") { if (p[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0; g++ }
+            t = s; c = gsub(/::/, "", t)
+            return c ? c == 1 && g < 8 : g == 8
+        }
+        BEGIN {
+            n = split(ENVIRON["L"], l, " ")
+            for (i = 1; i <= n; i++) {
+                k = split(l[i], c, "/"); four = v4(c[1])
+                if (c[1] ~ /:.*%./) sub(/%.*/, "", c[1])
+                if (!(four || v6(c[1])) || k > 2 || (k == 2 && (c[2] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || c[2] + 0 > (four ? 32 : 128)))) print l[i]
+            }
+        }'
+}
+IPS_HELP="Адрес выглядит как 203.0.113.10 или 2001:db8::10, у сети после него маска: 198.51.100.0/24 (0-32)
+  или 2001:db8::/32 (0-128). Разделяются пробелами, без запятых и ведущих нулей"
+wrong=$(bad_ips "$ALLOW_IPS" | tr '\n' ' ')
+# a newline is a separator for awk and a new line of .env for the rest
+case "$ALLOW_IPS" in *[!0-9A-Fa-f.:/\ ]*) wrong=${wrong:-$ALLOW_IPS} ;; esac
+[ -z "$wrong" ] || die "в --allow-ips не адрес и не сеть: $wrong
+  $IPS_HELP. Ничего не изменено"
+ALLOW_IPS=$(printf '%s\n' "$ALLOW_IPS" | sed 's/  */ /g; s/^ //; s/ $//')
+
+# Одно значение .env, как его читает compose: последняя строка, без кавычек, комментария и CR из Windows
+env_get() {
+    sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" "$DIR/.env" 2>/dev/null | tail -n 1 |
+        tr -d '\r' | sed "s/[[:space:]]#.*//; s/^[[:space:]]*//; s/[[:space:]]*\$//; s/^[\"']//; s/[\"']\$//"
+}
 
 # Скрипт часто запускают сразу после сноса панели — из каталога, которого уже
 # нет. Тогда git и docker падают невнятным «Unable to read current working
@@ -178,6 +217,15 @@ fi
 # То же с --build: такая панель уходила на образы GHCR, в которых нет ее KERVAX_AGENT_PUBKEY,
 # и самообновление агентов молча выключалось.
 if [ -f "$DIR/.env" ]; then
+    # та же проверка списка, который уже лежит в .env: его правили руками или записала прежняя версия скрипта.
+    # Ссылку на другую переменную ($) проверит сам caddy перед запуском
+    if [ "$ALLOW_SET" = 0 ]; then
+        wrong=$(bad_ips "$(env_get KERVAX_ALLOW_IPS)" | grep -vxF -e private_ranges | grep -vF '$' | tr '\n' ' ')
+        [ -z "$wrong" ] || die "в KERVAX_ALLOW_IPS в $DIR/.env не адрес и не сеть: $wrong
+  caddy из-за этого отвергает весь конфиг, и не открываются ни панель, ни остальные его сайты.
+  $IPS_HELP. Ничего не изменено.
+  Исправьте эту строку или запустите снова с --allow-ips \"верный список\" (--allow-ips \"\" открывает панель всем)"
+    fi
     grep -q '^COMPOSE_FILE=.*compose\.localca\.yml' "$DIR/.env" && LOCAL_CA=1
     if [ "$BUILD" = 0 ] && [ "$NO_BUILD" = 0 ]; then
         prev_files=$(grep '^COMPOSE_FILE=' "$DIR/.env" | tail -n 1)
@@ -194,7 +242,7 @@ if [ -f "$DIR/.env" ]; then
     # Домен, который записал первый запуск. Правленое руками значение очищается от кавычек и CR
     # редактора из Windows, остальное странное в нем дает только предупреждение ниже: здесь оно не
     # попадает ни в sed, ни в awk, ни в текст команд, а caddy берет его из .env, как и раньше
-    env_domain=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/^[\"']//; s/[\"']\$//")
+    env_domain=$(env_get KERVAX_DOMAIN)
     if [ -z "$DOMAIN" ]; then
         DOMAIN=$env_domain
         [ -z "$DOMAIN" ] || DOMAIN_FROM_ENV=1
@@ -371,10 +419,10 @@ OLD
 # сайты в сети caddy, чужой может искать в другой, и панель из сети caddy работала бы, но была
 # недоступна. Свое имя в .env или в окружении скрипта остается.
 CADDY_NET=${KERVAX_CADDY_NETWORK:-}
-if [ -z "$CADDY_NET" ] && [ -f "$DIR/.env" ]; then
-    CADDY_NET=$(grep '^KERVAX_CADDY_NETWORK=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d "\r\"' ")
-fi
+[ -n "$CADDY_NET" ] || CADDY_NET=$(env_get KERVAX_CADDY_NETWORK)
 CADDY_NET=${CADDY_NET:-caddy}
+docker network inspect "$CADDY_NET" >/dev/null 2>&1 || die "сети docker $CADDY_NET нет, а панель должна в нее войти (KERVAX_CADDY_NETWORK в $DIR/.env).
+  Впишите туда сеть, в которой ваш caddy ищет сайты (docker network ls). Панель не тронута"
 caddy_network() {   # сеть, в которой ищет caddy $1, если это не caddy
     [ "$CADDY_NET" = caddy ] || return 0
     nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
@@ -567,7 +615,6 @@ cd "$DIR"
 # Набор оверлеев решаем ЗДЕСЬ, потому что его нужно записать в .env (см. ниже). Стоящая панель
 # сохраняет свой набор и порядок - режим масштабирования, ваши файлы, - а переключаются только
 # оверлеи, за которые отвечает этот скрипт: готовые образы или сборка, caddy, внутренний CA.
-env_get() { grep "^$1=" .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/[[:space:]]#.*//; s/^[\"']//; s/[\"']\$//"; }
 OLD_LIST=$(env_get COMPOSE_FILE || true)
 case "$OLD_LIST" in
     *[!A-Za-z0-9._/:@+=,-]*) die "в COMPOSE_FILE в $DIR/.env есть символы, которые скрипт не может передать дальше: $OLD_LIST
@@ -624,7 +671,7 @@ if [ -f .env ]; then
     # --allow-ips заменяет список (запись ниже, после дампа), без него действует список из .env, и
     # проверки и сообщения в конце идут по нему
     OLD_IPS=$(env_get KERVAX_ALLOW_IPS)
-    if [ -n "$ALLOW_IPS" ] && [ "$ALLOW_IPS" != "$OLD_IPS" ]; then
+    if [ "$ALLOW_SET" = 1 ] && [ "$ALLOW_IPS" != "$OLD_IPS" ]; then
         IPS_CHANGED=1
     else
         ALLOW_IPS=$OLD_IPS
@@ -645,6 +692,26 @@ else
     set_env KERVAX_ALLOW_IPS "$ALLOW_IPS"
     mv -f .env.first .env
     ENV_FILE=.env
+fi
+
+# Запущенный caddy спрашиваем, примет ли он метки, которые сейчас получит панель, - такие, какими их
+# подставит compose из .env: домен, белый список, ссылки на другие переменные. Отказ останавливает запуск,
+# пока панель и соседние сайты еще открыты. Если caddy спросить нельзя (нет команды, не запущен), идем дальше.
+caddy_refuses() {   # $1 - site, $2 - list
+    printf '%s {\n@denied not remote_ip 127.0.0.1/32 %s\nabort @denied\n}\n' "$1" "$2" |
+        docker exec -i "$ct" caddy validate --adapter caddyfile --config - 2>&1 |
+        sed -n 's/^Error: \(.*remote_ip: \)\{0,1\}//p' | head -n 1
+}
+ct=$(caddy_running | cut -d' ' -f1)
+if [ -n "$ct" ] && [ -z "$(caddy_refuses kervax.example.com "")" ]; then
+    labels=$([ "$IPS_CHANGED" = 0 ] || export KERVAX_ALLOW_IPS="$ALLOW_IPS"
+        KERVAX_PROXY_GATEWAY="" docker compose $FILES config --format json </dev/null 2>/dev/null) || labels=""
+    label() { printf '%s\n' "$labels" | sed -n "s/^ *\"$1\": \"\(.*\)\",\{0,1\}\$/\1/p" | head -n 1; }
+    site=$(label caddy)
+    [ -z "$site" ] || why=$(caddy_refuses "$site" "$(label 'caddy\.handle_1\.@denied\.not\.remote_ip')")
+    [ -z "${why:-}" ] || die "caddy не принимает настройки панели и может перестать из-за них отдавать все сайты:
+  $why
+  Проверьте KERVAX_DOMAIN и KERVAX_ALLOW_IPS в $DIR/.env и запустите снова. Контейнеры не тронуты"
 fi
 
 # Перед обновлением снимаем дамп базы: backend мигрирует ее при старте (alembic upgrade head),
@@ -810,7 +877,7 @@ if [ "$IPS_CHANGED" = 1 ]; then
     set_env KERVAX_ALLOW_IPS "$ALLOW_IPS"
     say "KERVAX_ALLOW_IPS в .env изменен по --allow-ips"
     echo "  было:  ${OLD_IPS:-(пусто, открыто всем)}"
-    echo "  стало: $ALLOW_IPS"
+    echo "  стало: ${ALLOW_IPS:-(пусто, открыто всем)}"
 fi
 
 # ── 7. Запуск ────────────────────────────────────────────────────────────────
@@ -981,6 +1048,20 @@ while [ $i -lt 30 ]; do
     sleep 2
 done
 
+# caddy отвергает конфиг целиком и работает на прежнем: тогда дело не в ожидании сертификата. Считается
+# последнее, что он сказал о конфиге: отвергнутый раньше мог быть уже исправлен. Причиной может быть
+# и другой сайт за тем же caddy
+REFUSED=""
+if [ -n "$CADDY_CT" ]; then
+    REFUSED=$(docker logs --tail 5000 "$CADDY_CT" 2>&1 | grep -F -e 'Successfully configured' \
+        -e 'Failed to send configuration to' -e 'Error response from server' | tail -n 1 |
+        grep -vF 'Successfully configured' | sed 's/\\"/"/g; s/.*remote_ip: //; s/.*"error":"//; s/"}$//' || true)
+    # a site it cannot even read is thrown out alone, the rest is accepted
+    [ -n "$REFUSED" ] || [ "$code" = 200 ] || REFUSED=$(docker logs --tail 5000 "$CADDY_CT" 2>&1 |
+        grep -F 'Removing invalid block: ' | grep -F "\\n$DOMAIN {" | tail -n 1 |
+        sed 's/.*Removing invalid block: //; s/\\n.*//' || true)
+fi
+
 # Let's Encrypt считает выпуски по НАБОРУ имён: пять штук на одно и то же имя за
 # 168 часов. Переустановка панели с удалением каталога caddy выбрасывает уже
 # выданный сертификат и просит новый — на шестой раз выпуск запрещён, и панель
@@ -991,7 +1072,12 @@ if [ "$LOCAL_CA" != "1" ] && [ -n "$CADDY_CT" ] && docker logs "$CADDY_CT" --sin
 fi
 
 printf '\n\033[32m════════════════════════════════════════════════════════\033[0m\n'
-if [ "$RATE_LIMITED" = "1" ]; then
+if [ -n "$REFUSED" ] && [ "$code" != 200 ]; then
+    printf '  \033[31mcaddy отверг конфиг, поэтому панель не открывается:\033[0m\n  %s\n' "$REFUSED"
+    printf '  Причина в KERVAX_DOMAIN или KERVAX_ALLOW_IPS в %s/.env или в метках другого\n' "$DIR"
+    printf '  сайта за этим caddy: docker logs %s --tail=50\n' "$CADDY_CT"
+    printf '  Исправьте скорее: после перезапуска caddy могут не открыться и другие его сайты. Затем запустите скрипт снова.\n'
+elif [ "$RATE_LIMITED" = "1" ]; then
     printf '  Панель работает, но сертификат на %s\n' "$DOMAIN"
     printf '  \033[33mне выпущен: Let'"'"'s Encrypt отказал по лимиту\033[0m (5 сертификатов на одно\n'
     printf '  имя за 168 часов — обычно так выходит после переустановок).\n'
@@ -1014,6 +1100,10 @@ else
     printf '  Контейнеры подняты, но панель пока не отвечает изнутри.\n'
     printf '  Адрес: https://%s\n' "$DOMAIN"
     printf '  Смотрите: docker compose %s logs --tail=50\n' "$FILES"
+fi
+if [ -n "$REFUSED" ] && [ "$code" = 200 ]; then
+    printf '\n  \033[31mВНИМАНИЕ: caddy отверг последний конфиг и работает на прежнем:\033[0m\n  %s\n' "$REFUSED"
+    printf '  После его перезапуска не откроется ни один сайт. Причина: docker logs %s --tail=50\n' "$CADDY_CT"
 fi
 if [ "$UPGRADE" = 1 ]; then
     # при обновлении пароль не печатается: он остается в истории терминала и логах CI, а в .env
@@ -1055,14 +1145,14 @@ ssh_from() {
         p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null || true)
     done
 }
-ip_listed() {       # адрес $1 в списке $2 (для сетей IPv6 - всегда да, они тут не считаются)
+ip_listed() {       # адрес $1 в списке $2 (для сетей IPv6 и private_ranges - всегда да, они тут не считаются)
     A="$1" L="$2" awk '
         function num(s, p) { split(s, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
         BEGIN {
             a = ENVIRON["A"]; n = split(ENVIRON["L"], l, " ")
             for (i = 1; i <= n; i++) {
                 split(l[i], c, "/")
-                if (c[1] == a || (a ~ /:/ && l[i] ~ /:.*\//)) exit 0
+                if (c[1] == a || l[i] == "private_ranges" || (a ~ /:/ && l[i] ~ /:.*\//)) exit 0
                 if (a ~ /:/ || l[i] ~ /:/ || c[2] == "") continue
                 size = 2 ^ (32 - c[2])
                 if (int(num(c[1]) / size) == int(num(a) / size)) exit 0
@@ -1081,14 +1171,13 @@ fi
 if [ -z "$ALLOW_IPS" ] && [ "$LOCAL_CA" = "1" ]; then
     printf '\n\033[33m  ВНИМАНИЕ: к панели пускают всю локальную сеть, ее защищает только\n'
     printf '  пароль. Ограничьте доступ:\n'
-    printf '    KERVAX_ALLOW_IPS="ваш.ip" в %s/.env, затем\n' "$DIR"
-    printf '    docker compose %s up -d frontend\033[0m\n' "$FILES"
+    printf '    ... | sudo sh -s -- --allow-ips "ваш.ip"\033[0m\n'
 elif [ -z "$ALLOW_IPS" ]; then
     printf '\n\033[33m  ВНИМАНИЕ: панель открыта всему интернету (список разрешённых\n'
     printf '  адресов пуст) — её защищает только пароль. Ограничьте доступ:\n'
-    printf '    KERVAX_ALLOW_IPS="ваш.ip" в %s/.env, затем\n' "$DIR"
-    printf '    docker compose %s up -d frontend\033[0m\n' "$FILES"
+    printf '    ... | sudo sh -s -- --allow-ips "ваш.ip"\033[0m\n'
 fi
 printf '\033[32m════════════════════════════════════════════════════════\033[0m\n\n'
 printf 'Дальше: смените пароль, включите 2FA в меню ⚙, добавьте первый сервер\n'
 printf 'кнопкой «Добавить сервер» — панель покажет команду установки агента.\n'
+[ -z "$REFUSED" ] || [ "$code" = 200 ] || exit 1

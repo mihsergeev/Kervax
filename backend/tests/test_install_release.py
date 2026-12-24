@@ -377,7 +377,9 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         _stub(b, "docker", 'echo "docker $*${KERVAX_DEPS_EPOCH:+ [epoch=$KERVAX_DEPS_EPOCH]} @$PWD" >> "$LOG"\n'
                            'case "$1" in\n'
                            '  --version) echo "Docker version 0.0.0-test" ;;\n'
-                           '  network) case "$*" in *EnableIPv6*) echo true ;; *Gateway*) case "$*" in *" web "*) echo "192.0.2.9 " ;;\n'
+                           # сети $NO_NET нет
+                           '  network) [ -z "$NO_NET" ] || [ "$3" != "$NO_NET" ] || exit 1\n'
+                           '    case "$*" in *EnableIPv6*) echo true ;; *Gateway*) case "$*" in *" web "*) echo "192.0.2.9 " ;;\n'
                            '    *) echo "192.0.2.1 " ;; esac ;; esac ;;\n'
                            # запущенный caddy и каталог compose, из которого он поднят ($CADDY_WD)
                            # каталоги, из которых подняты контейнеры проекта ($PROJECT_DIRS)
@@ -400,7 +402,13 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  image) case "$*" in *deps-epoch*) echo "${CADDY_WEEK-$(date -u +%G-%V)}" ;;\n'
                            '    *) [ -z "$DB_IMG_LOCAL" ] || echo sha256:fixture ;; esac ;;\n'
                            # хеш определения db в файлах ($DB_HASH), pull, который падает при $PULL_FAIL
-                           '  compose) case "$*" in *" config --hash db"*) [ -z "$DB_HASH" ] || echo "db $DB_HASH" ;;\n'
+                           # метки панели, какими их видит compose: переменная окружения важнее .env
+                           '  compose) case "$*" in *" config --format json"*)\n'
+                           '      ips=${KERVAX_ALLOW_IPS-$(sed -n "s/^KERVAX_ALLOW_IPS=//p" .env)}\n'
+                           '      dom=$(sed -n "s/^KERVAX_DOMAIN=//p" .env)\n'
+                           '      printf \'        "caddy": "%s",\\n        "caddy.handle_1.@denied.not.remote_ip": "::1/128  %s",\\n\' \\\n'
+                           '        "$dom" "${LABEL_IPS-$ips}"; exit 0 ;; esac\n'
+                           '    case "$*" in *" config --hash db"*) [ -z "$DB_HASH" ] || echo "db $DB_HASH" ;;\n'
                            '    *" config --services"*) [ -z "$SERVICES_FAIL" ] || exit 1\n'
                            '      printf "db\\nbackend\\nfrontend\\n" ;;\n'
                            '    *" config --images db"*) echo postgres:fixture ;;\n'
@@ -411,11 +419,16 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '    *" up -d"*) [ -n "$UP_FAIL" ] && [ "$PWD" = "$UP_FAIL" ] && exit 1 ;; esac ;;\n'
                            # дамп выходит только с паролем в окружении; номер миграции базы - $DB_REV,
                            # размер базы - $DB_SIZE; база не отвечает при $PG_NOT_READY
-                           '  exec) case "$*" in *pg_dump*) [ -z "$DUMP_FAIL" ] || exit 1\n'
+                           # caddy validate: отказ с причиной $CADDY_WHY (кроме пробного сайта), $NO_VALIDATE - не умеет
+                           '  exec) case "$*" in *"caddy validate"*) f=$(cat); echo "asked: $f" >> "$LOG"\n'
+                           '      [ -z "$NO_VALIDATE" ] || echo "Error: open -: no such file or directory"\n'
+                           '      case "$f" in "kervax.example.com {"*) ;; *) [ -z "$CADDY_WHY" ] || echo "Error: $CADDY_WHY" ;; esac ;; esac\n'
+                           '    case "$*" in *pg_dump*) [ -z "$DUMP_FAIL" ] || exit 1\n'
                            '      [ -n "$PGPASSWORD" ] && printf "PGDMP synthetic dump" ;;\n'
                            '    *pg_isready*) [ -z "$PG_NOT_READY" ] || exit 1 ;;\n'
                            '    *pg_database_size*) echo "${DB_SIZE:-8192}" ;;\n'
                            '    *psql*) [ -z "$DB_REV" ] || echo "$DB_REV" ;; esac ;;\n'
+                           '  logs) [ -z "$CADDY_LOG" ] || printf "%s\\n" "$CADDY_LOG" ;;\n'
                            # образ в реестре есть, если его нет в $MISSING (имя:версия через пробел)
                            '  manifest) case " $MISSING " in *" ${3##*/} "*) exit 1 ;; esac ;;\n'
                            'esac\nexit 0\n')
@@ -1284,6 +1297,113 @@ def test_quickstart_warns_when_the_list_leaves_out_who_runs_it(name, ssh, ips, w
         assert f'--allow-ips "{ips} {ssh}"' in r.stdout
 
 
+BAD_IPS = ["192.0.2.0/99", "192.0.2", "192.0.2.256", "192.0.2.4.5", "10.0.0.04", "192.0.2.4/08", "192.0.2.4/", "192.0.2.4/24/24", "/24",
+           "203.0.113.10,198.51.100.7", "203.0.113.10,", ",", "192.0.2.4/33", "2001:db8::1/129", "1::2::3", ":::1", "12345::1",
+           "1:2:3:4:5:6:7", "1:2:3:4:5:6:7::8", "::ffff:192.0.2.256", "::ffff:192.0.2", "2001:db8::/064", "1:", "office"]
+GOOD_IPS = ["203.0.113.10", "0.0.0.0/0 ::/0", "198.51.100.0/24", "203.0.113.10/32", "::1", "2001:DB8::a/128", "1:2:3:4:5:6:7::",
+            "::2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8", "::ffff:203.0.113.10", "::ffff:203.0.113.10/120", "1:2:3:4:5:6:192.0.2.4"]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_refuses_a_wrong_address_before_any_change(name, tmp_path):
+    # Было: проверялся только набор символов. 192.0.2.0/99 попадал в .env, и caddy отвергал весь конфиг:
+    # не открывались ни панель, ни (после его перезапуска) соседние сайты, а код выхода был 0
+    r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", "203.0.113.10"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    before = (d / ".env").read_bytes()
+    for bad in [*BAD_IPS, "private_ranges", "203.0.113.10\n198.51.100.7", "$(id)"]:
+        for ips in (bad, f"198.51.100.7 {bad}"):
+            r, d, log = _quickstart(name, tmp_path, ["--allow-ips", ips])
+            assert r.returncode == 1 and bad in r.stderr, (ips, r.stdout, r.stderr)
+            assert "docker" not in log and "git" not in log and (d / ".env").read_bytes() == before, ips
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_refuses_a_wrong_list_of_env_and_repairs_it(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    for bad in BAD_IPS:
+        for line in (bad, f'"203.0.113.10 {bad}"', f"{bad}   # office"):
+            _set_env(d, "KERVAX_ALLOW_IPS", line)
+            before = (d / ".env").read_bytes()
+            r, d, log = _quickstart(name, tmp_path, [])
+            assert r.returncode == 1 and f"{bad} \n" in r.stderr and "--allow-ips" in r.stderr, (line, r.stderr)
+            assert "git clone" not in log and " up " not in log and "pull" not in log, line
+            assert (d / ".env").read_bytes() == before, line
+    for ips, want in (("  198.51.100.7   198.51.100.0/24 ", "198.51.100.7 198.51.100.0/24"), ("", ""), (" ", "")):
+        _set_env(d, "KERVAX_ALLOW_IPS", "192.0.2.0/99")
+        r, d, log = _quickstart(name, tmp_path, ["--allow-ips", ips])
+        assert r.returncode == 0 and " up -d" in log, r.stdout + r.stderr
+        assert _env_lines(d, "KERVAX_ALLOW_IPS") == ["KERVAX_ALLOW_IPS=" + want]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_takes_every_list_caddy_takes(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    for ips in GOOD_IPS:
+        r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", ips])
+        assert r.returncode == 0 and _env_lines(d, "KERVAX_ALLOW_IPS") == ["KERVAX_ALLOW_IPS=" + ips], (ips, r.stderr)
+    # в .env руками можно и то, чего ключ не берет, но понимает caddy или подставит compose
+    for line in ("private_ranges 203.0.113.10", "${OFFICE_IPS} 203.0.113.10", "fe80::1%eth0", "'203.0.113.10' # office", ""):
+        _set_env(d, "KERVAX_ALLOW_IPS", line)
+        r, d, _ = _quickstart(name, tmp_path, [])
+        assert r.returncode == 0 and _env_lines(d, "KERVAX_ALLOW_IPS") == ["KERVAX_ALLOW_IPS=" + line], (line, r.stderr)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_asks_caddy_about_the_labels_before_the_start(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", "203.0.113.10"])
+    why = {"CADDY_WHY": "adapting config using caddyfile: parsing key: port 99999 is out of range"}
+    before = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, ["--allow-ips", "198.51.100.7"], env_extra=why)
+    assert r.returncode == 1 and "port 99999 is out of range" in r.stderr, r.stdout + r.stderr
+    assert "asked: panel.example.test {" in log and "::1/128  198.51.100.7" in log, log
+    assert " up " not in log and " pull" not in log and (d / ".env").read_bytes() == before
+    # caddy, которого так спросить нельзя, ничего не останавливает
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**why, "NO_VALIDATE": "1"})
+    assert r.returncode == 0 and " up -d" in log, r.stdout + r.stderr
+
+
+CADDY_OK = '{"level":"info","msg":"Successfully configured","server":"localhost"}'
+CADDY_BAD = ('{"level":"error","msg":"Failed to send configuration to","server":"localhost","error":"loading new config: '
+             "module name 'remote_ip': provision http.matchers.remote_ip: parsing CIDR expression '192.0.2.0/99': prefix length out of range\"}")
+CADDY_THROWN = ('{"level":"info","msg":"Process Caddyfile","logs":"[ERROR]  Removing invalid block: parsing key: port 99999 '
+                'is out of range\\nDOMAIN {\\n\\treverse_proxy 192.0.2.5:8080\\n}\\n\\n"}')
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("log_lines,code,rc,said", [
+    ([CADDY_OK, CADDY_BAD], "000", 1, "192.0.2.0/99': prefix length out of range"),
+    ([CADDY_BAD, CADDY_OK], "000", 0, ""),            # уже исправлено, сертификат еще выпускается
+    ([CADDY_OK], "000", 0, ""),
+    ([], "000", 0, ""),
+    ([CADDY_OK, CADDY_BAD], "200", 0, "192.0.2.0/99': prefix length out of range"),    # панель открылась: предупреждение
+    ([CADDY_THROWN.replace("DOMAIN", "panel.example.test"), CADDY_OK], "000", 1, "port 99999 is out of range\n"),
+    ([CADDY_THROWN.replace("DOMAIN", "other.example.test"), CADDY_OK], "000", 0, ""),
+])
+def test_quickstart_fails_when_caddy_refused_the_configuration(name, log_lines, code, rc, said, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"CADDY_LOG": "\n".join(log_lines), "HTTPS_CODE": code})
+    assert r.returncode == rc, r.stdout + r.stderr
+    assert said in r.stdout and ("refused" in r.stdout or "отверг" in r.stdout) == bool(said), r.stdout
+    waits = "takes up to a minute" if name == "quickstart.sh" else "до минуты"
+    assert (waits in r.stdout) == (code == "000" and rc == 0), r.stdout
+    assert _env_lines(d, "KERVAX_ADMIN_PASSWORD")[0].split("=", 1)[1] in r.stdout    # пароль первой установки не теряется
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_stops_without_the_docker_network_of_env(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    _set_env(d, "KERVAX_CADDY_NETWORK", "wbe")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"NO_NET": "wbe"})
+    assert r.returncode == 1 and "wbe" in r.stderr and "git" not in log.replace("git ls-remote", ""), r.stderr
+    assert " up " not in log
+
+
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
 def test_quickstart_does_not_change_the_domain_of_an_installed_panel(name, tmp_path):
@@ -1446,7 +1566,7 @@ def _code(name: str) -> list[str]:
     s = (ROOT / "ops" / name).read_text(encoding="utf-8")
     s = "\n".join(x for x in s[s.index("\nset -eu\n"):].splitlines() if not x.lstrip().startswith("#"))
     s = re.sub(r"[ \t]+# .*", "", s)
-    s = re.sub(r"""(die|say|echo|dump_warn|BACK=|stay=) ?"(?:[^"\\]|\\.|(?<=C )"\$DIR")*\"""", r"\1 MSG", s)
+    s = re.sub(r"""(die|say|echo|dump_warn|BACK=|stay=|IPS_HELP=) ?"(?:[^"\\]|\\.|(?<=C )"\$DIR")*\"""", r"\1 MSG", s)
     s = re.sub(r"""printf '(?:[^']|'"'"')*'""", "printf MSG", s)
     s = re.sub(r"<[^<>]*caddy[^<>]*>", "<caddy>", s)
     return re.sub(r"[ \t]+", " ", s).splitlines()
