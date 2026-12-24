@@ -908,7 +908,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
 
             {cur.id === 'loc' && (
               <div className="srv-sec">
-                <div className="loc-results">
+                <div className="loc-results loc-mon">
                   {locs.map((r) => (
                     <button
                       key={r.location_id}
@@ -952,7 +952,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
                 {(check.extra_paths ?? []).length > 0 && (
                   <div className="detail-locs">
                     <div className="chart-cap">{t('Дополнительные пути')}</div>
-                    <div className="loc-results">
+                    <div className="loc-results loc-mon">
                       {paths.map((r) => (
                         <div key={r.path} className="loc-res">
                           <span className={`sdot sdot-${r.status === 'pending' || r.status === 'skipped' ? 'unknown' : r.status}`} />
@@ -976,7 +976,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
                 {check.check_all_ips && (
                   <div className="detail-locs">
                     <div className="chart-cap">{t('IP-адреса домена')}</div>
-                    <div className="loc-results">
+                    <div className="loc-results loc-mon">
                       {ips.map((r) => (
                         <button
                           key={r.ip}

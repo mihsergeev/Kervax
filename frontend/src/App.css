@@ -6016,6 +6016,17 @@ textarea:focus {
   text-align: right;
 }
 
+/* телефон: имя и время ответа в первой строке, сообщение под ними целиком; периоды переносятся */
+@media (max-width: 640px) {
+  .loc-mon .loc-res { flex-wrap: wrap; row-gap: 0.15rem; }
+  .loc-mon .loc-res-name { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+  .loc-mon .loc-res-msg { flex: 1 0 100%; text-align: left; white-space: normal; padding-left: calc(9px + 0.6rem); }
+  .srv-main-head .win-switch { flex-wrap: wrap; max-width: 100%; }
+  .kv-k { flex-shrink: 1; }
+  .chart-stats .loc-res-name { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+}
+.win-btn, .kv-v .ghost.small { white-space: nowrap; }
+
 /* --- настройки алертов (модалка) --- */
 .settings-group {
   margin: 0.9rem 0;
