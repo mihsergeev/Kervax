@@ -391,8 +391,11 @@ Right after that:
 2. **Turn on 2FA** in the same window ("App code"). The panel governs access to your
    infrastructure; one password is not enough for it.
 3. If you left `KERVAX_ALLOW_IPS` empty, put your address in and apply:
-   `sudo docker compose up -d frontend`. The quickstart command with `--allow-ips "..."` does the
-   same on an installed panel: it replaces the whole list and prints the previous one.
+   `sudo docker compose up -d frontend`. Safer on an installed panel is the quickstart command with
+   `--allow-ips "..."`: it checks every address, replaces the whole list and prints the previous one
+   (`--allow-ips ""` opens the panel to everyone). A typo made by hand, such as `198.51.100.0/99` or a
+   comma, makes Caddy refuse its whole configuration: the panel stops opening, and after a restart
+   of Caddy so do the other sites behind it.
 
 ## Your first monitored server
 
@@ -728,6 +731,7 @@ lifts.
 | No certificate for your own domain | the A record has not propagated | wait for DNS, check `dig +short <domain>` |
 | The domain will not open, Caddy logs say `rateLimited` | Let's Encrypt limit spent: 5 issuances per name per 168 hours (usually after several reinstalls) | use another name or wait for the time in the message; stop deleting `/srv/caddy/data` |
 | Connection drops: empty reply, `curl` reports code `000` | your address is not in `KERVAX_ALLOW_IPS` — Caddy drops the connection silently, without revealing that a panel is here | add your IP, or clear the list |
+| The panel and agents get `000` right after an edit of `.env`, `docker logs <caddy>` says `Failed to send configuration` | Caddy refused its whole configuration over a wrong address or domain, the reason is at the end of that line. After a restart of Caddy its other sites do not open either | run quickstart with `--allow-ips "the right list"`, or fix `.env` and run `sudo docker compose up -d frontend` |
 | The `backend` container keeps restarting | a weak or empty secret in `.env` | `docker compose logs backend \| tail -20` says which one |
 | The build dies without a clear error | out of memory | use the prebuilt images (`compose.ghcr.yml`) |
 | The agent installed but the node is missing | the node cannot reach the panel | on the node: `systemctl status kervax-agent`, `journalctl -u kervax-agent -n 30` |
