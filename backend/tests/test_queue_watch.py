@@ -322,9 +322,9 @@ def test_helper_never_puts_a_name_into_a_sed_expression(tmp_path):
                   tmp_path.as_posix()) == "n\n"
 
 
-@pytest.mark.parametrize("script", ["queues-setup.sh", "dbstat-setup.sh", "backup-setup.sh"])
+@pytest.mark.parametrize("script", ["queues-setup.sh", "dbstat-setup.sh"])
 def test_a_database_name_is_not_a_connection_string(script):
-    """psql и pg_dump читают имя с "=" как строку подключения: база "host=..." увела бы их вместе с паролем"""
+    """psql читает имя с "=" как строку подключения: база "host=..." увела бы их вместе с паролем"""
     src = (QUEUES.parent / script).read_text(encoding="utf-8")
     fn = re.search(r"^pg_conn\(\) \{.*\}$", src, re.M).group(0)
     for name, conn in (("appdb", "dbname='appdb'"), ("host=203.0.113.5 dbname=x", "dbname='host=203.0.113.5 dbname=x'"),

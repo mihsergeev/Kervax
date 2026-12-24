@@ -958,7 +958,7 @@ cfg_host() {
     if [ -n "$gs" ]; then as+=(--groups "$gs"); else as+=(--clear-groups); fi
     # an old setpriv, or the one of busybox, does not know these options, and its complaint would pass
     # for a broken config: tried first, no verdict where it does not work
-    "${as[@]}" true >/dev/null 2>&1 || return 125
+    ${as[@]+"${as[@]}"} true >/dev/null 2>&1 || return 125
   fi
   # shellcheck disable=SC2016
   timeout 30 ${as[@]+"${as[@]}"} bash -c 'while IFS= read -r -d "" kv <&9; do [ -z "$kv" ] || export "$kv"; done
