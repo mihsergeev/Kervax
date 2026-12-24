@@ -2469,6 +2469,8 @@ class AgentReportIn(BaseModel):
     trial: bool = False
     # агент 2.75+: с какой версии идет проба - к ней вернется нода, если проба сорвется
     trial_from: str = Field(default="", max_length=32, pattern=r"^(\d+(\.\d+)*)?$")
+    # агент 2.83+: источники, которых он не узнал (app/uncollected.py); список без схемы - кривой не роняет отчет
+    uncollected: object = None
     docker: dict | None = None  # снимок Docker: {present,access,version,compose,containers}
     kube: dict | None = None  # снимок Kubernetes: {present,access,flavor,version,nodes,pods,…}
     backup: dict | None = None  # статус restic-бэкапа: {present,success,last_backup_ts,skipped,…}

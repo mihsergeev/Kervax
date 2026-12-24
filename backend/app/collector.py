@@ -103,6 +103,7 @@ from app import usage as usage_mod
 from app import disk_forecast as dfc
 from app import flux_notice, forecast_notice
 from app import tg_buttons
+from app import uncollected
 from app import tg_fmt
 from app import srv_short
 from app.setup_scripts import current_setup_versions, gaps
@@ -7889,6 +7890,10 @@ def _server_conditions(s: Server, now: datetime,
                 {"engines": ", ".join(broken), "n": len(broken), "reason": reason})
         out["backup_dump_space"] = (1 if skipped else 0,
                                     {"engines": ", ".join(skipped), "free": free})
+    # агент не узнал, есть ли бэкап и чем он кончился: открытое ждет, новое не открываем
+    if "backup" in uncollected.sources(rep):
+        for k in uncollected.BACKUP_KINDS:
+            out.pop(k, None)
     # Дамп-CronJob'ы в кластере: мониторим прогоны НЕЗАВИСИМО от restic-бэкапа (kube-нода
     # часто без него). Панель раньше только детектила «дамп настроен» — теперь алертит,
     # если CronJob приостановлен или его последний прогон не завершился успехом.

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
-from app import docker_risk, fixed, fs_readonly, home_mute, probe_scope, tamper
+from app import docker_risk, fixed, fs_readonly, home_mute, probe_scope, tamper, uncollected
 from app.collector import _ALERT_SECTION, _aware, seen_online
 from app.models import AlertRecheck, Check, Server
 from app.secret_masks import clean_helper_report
@@ -267,6 +267,9 @@ def apply_snapshot(server, job, snapshot: dict) -> None:
             raise ValueError("уже получен более свежий список пакетов")
         server.sw_host = new
         rep["pkgs"] = snapshot["pkgs"]
+    # разовый снимок узнал то, чего не знал отчет, и наоборот: раздел кластера, который он не дочитал, - прежний
+    rep[uncollected.KEY] = sorted(uncollected.sources(rep) - set(allowed))
+    uncollected.carry(server.last_report or {}, rep, datetime.now(timezone.utc).timestamp())
     server.last_report = rep
 
 

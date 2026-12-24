@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import tg_fmt
+from app import tg_fmt, uncollected
 from app.models import Server, ServerMetric
 
 log = logging.getLogger(__name__)
@@ -214,8 +214,8 @@ async def update_disk_forecasts(session_factory: async_sessionmaker[AsyncSession
         n = 0
         for _ts, sid in due[:BATCH]:
             srv = await s.get(Server, sid)
-            if srv is None:
-                continue
+            if srv is None or "disks" in uncollected.sources(srv.last_report):
+                continue  # диски агент не видит: прежний прогноз протухнет сам, а не "разделов больше нет"
             hist = (await s.execute(
                 select(ServerMetric.ts, ServerMetric.disks)
                 .where(ServerMetric.server_id == sid,
