@@ -4,6 +4,7 @@ import {
   exportBackup,
   getBackupFile,
   getBackupOverview,
+  getBackupConfig,
   putBackupConfig,
   restoreBackup,
   runBackup,
@@ -12,6 +13,7 @@ import {
 } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { uiLocale, useI18n } from './i18n'
+import { rebase } from './formDiff'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { sinceShort } from './serverUtils'
@@ -159,7 +161,9 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
   }
   const save = () =>
     act(async () => {
-      await putBackupConfig({ interval_hours: want.interval, keep: want.keep })
+      // пишется целиком: нетронутое поле - из нынешних настроек, его могли поменять в другом месте
+      const now = await getBackupConfig()
+      await putBackupConfig(rebase({ interval_hours: want.interval, keep: want.keep }, { interval_hours: saved.interval, keep: saved.keep }, now))
       await load(true)
       return t('Сохранено.')
     })

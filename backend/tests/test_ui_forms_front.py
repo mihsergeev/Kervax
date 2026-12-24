@@ -384,7 +384,8 @@ def test_retention_shrink_asks(result):
     # группы нет в overview: текущий срок неизвестен, не считаем его нулем и спрашиваем
     assert cuts["missing"] == [{"id": "chk", "from": None, "to": 30}]
     body = components("RetentionModal.tsx")["RetentionModal"]
-    assert "retentionCuts(want, (id) => group(id)?.days)" in body
+    # спрашивает против записанного сейчас, а не против сроков на открытии окна
+    assert "retentionCuts(next, (id) => (id === 'srv' ? now.server_days : now.sample_days))" in body
     assert "текущий срок панель не сообщила" in body and "было {from} дн., станет {d} дн." in body
     assert "Math.min(...cut)" not in body
 

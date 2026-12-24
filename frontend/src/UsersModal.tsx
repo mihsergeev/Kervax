@@ -31,6 +31,7 @@ import { actLabel } from './auditActs'
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
 import { uiLocale, useI18n } from './i18n'
+import { changedFields, mergeList, rebase } from './formDiff'
 import { useEscape } from './useEscape'
 import { LoginGuardSec } from './LoginGuardSec'
 import { PanelRequestsSec } from './PanelRequestsSec'
@@ -242,22 +243,23 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   }
   const saveAccess = () =>
     act(async () => {
-      if (!d) return
-      await updateUser(d.id, {
-        role: d.role,
-        sections: d.sections,
-        server_groups: d.server_groups,
-        site_groups: d.site_groups,
-        can_read_logs: d.role === 'viewer' && d.can_read_logs,
-      })
+      if (!d || !curUser) return
+      const changed = changedFields(d, draftOf(curUser))
+      // галка логов живет вместе с ролью: у других ролей ее нет
+      if ('role' in changed || 'can_read_logs' in changed)
+        Object.assign(changed, { role: d.role, can_read_logs: d.role === 'viewer' && d.can_read_logs })
+      await updateUser(d.id, changed)
       await load()
       setDraft(null)
       return t('Доступ сохранен.')
     })
   const saveGuard = () =>
     act(async () => {
-      if (!gd) return
-      setGuard(await saveLoginGuard(gd))
+      if (!gd || !guard) return
+      // пишется целиком: поверх нынешних настроек, чтобы не вернуть измененное в другом месте
+      const was = guardDraftOf(guard)
+      const now = guardDraftOf(await getLoginGuard())
+      setGuard(await saveLoginGuard({ ...rebase(gd, was, now), allow: mergeList(gd.allow, was.allow, now.allow, (x) => x.net) }))
       setGDraft(null)
       return t('Защита входа сохранена.')
     })

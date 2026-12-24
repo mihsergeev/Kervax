@@ -16,6 +16,7 @@ import {
 import { useAuth } from './auth'
 import { MultiLineChart } from './charts/MultiLineChart'
 import { uiLocale, tr, useI18n } from './i18n'
+import { changedFields } from './formDiff'
 import { activateHomeRow } from './homeKeyboard'
 import { toastError } from './toast'
 import { byteUnits, trafficLimitOk } from './units'
@@ -498,6 +499,8 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
     const h = window.setInterval(load, 10 * 60_000)
     return () => window.clearInterval(h)
   }, [load])
+  // как было на открытии правки: уходит только измененное
+  const opened = useRef<{ traffic_limit_gb: number; traffic_count: 'out' | 'both'; traffic_cycle_day: number }>({ traffic_limit_gb: 0, traffic_count: 'out', traffic_cycle_day: 1 })
   if (!data || (!data.agent_ok && data.days.length === 0)) return null
   const sum = data.sum
   const prob = (s.problems ?? []).find((p) => p.kind === 'traffic')
@@ -509,6 +512,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
     setCount(data.count === 'both' ? 'both' : 'out')
     setCycle(String(data.cycle_day || 1))
     setErr('')
+    opened.current = { traffic_limit_gb: gb, traffic_count: data.count === 'both' ? 'both' : 'out', traffic_cycle_day: data.cycle_day || 1 }
     setEdit(true)
   }
   const save = async () => {
@@ -525,7 +529,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
     setSaving(true)
     setErr('')
     try {
-      await updateServer(s.id, { traffic_limit_gb: gb, traffic_count: count, traffic_cycle_day: cd })
+      await updateServer(s.id, changedFields({ traffic_limit_gb: gb, traffic_count: count, traffic_cycle_day: cd }, opened.current))
       setEdit(false)
       load()
       onChanged()

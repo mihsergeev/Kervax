@@ -15,6 +15,7 @@ import {
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
 import { uiLocale, useI18n } from './i18n'
+import { changedFields } from './formDiff'
 import { useEscape } from './useEscape'
 import { maintFor, maintReload, maintTime, useMaint } from './maintStore'
 import { NetTile } from './NetLinks'
@@ -260,10 +261,13 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
       setBusy(false)
     }
   }
+  // окно пишется целиком: берем его нынешнее, чтобы не вернуть то, что за это время поменяли
+  // в другом месте. Окна уже нет - отказ даст сам PUT
+  const current = async (w: MaintWindow) => formOf((await listMaint()).find((x) => x.id === w.id) ?? w)
   const save = () =>
     act(async () => {
       if (!curW || !form) return
-      await updateMaint(curW.id, form)
+      await updateMaint(curW.id, { ...(await current(curW)), ...changedFields(form, formOf(curW)) })
       await load()
       maintReload()
       setDraft(null)
@@ -281,7 +285,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   // разовое идущее окно: закончить сейчас или продлить на час
   const shift = (w: MaintWindow, end: Date, done: string) =>
     act(async () => {
-      await updateMaint(w.id, { ...formOf(w), ends_at: end.toISOString() })
+      await updateMaint(w.id, { ...(await current(w)), ends_at: end.toISOString() })
       await load()
       maintReload()
       setDraft(null)
