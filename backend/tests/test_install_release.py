@@ -398,7 +398,8 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  inspect) case "$*" in *.Mounts*) printf "%s\\n" "$MOUNTS"; exit 0 ;; *"range \\$k"*) printf "%s\\n" "$LABELS"; exit 0 ;;\n'
                            '    *HostIp*) echo "$HOST_IPS"; exit 0 ;; "inspect -f {{.Config.Image}} backend-id") echo "$RUN_IMG"; exit 0 ;; esac\n'
                            '    case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;;\n'
-                           '    *Config.Image*caddy-id*) echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
+                           # образ, порты и команда этого caddy ($CADDY_IMG, $CADDY_HOLDS, $CADDY_ARGS)
+                           '    *Config.Image*caddy-id*) printf "%s\\n" "caddy-ct ${CADDY_IMG:-lucaslorentz/caddy-docker-proxy:test}|$CADDY_WD|${CADDY_HOLDS-80 443 }|${CADDY_ARGS:-[\\"docker-proxy\\"]}" ;;\n'
                            '    *Config.Env*) [ -z "$CADDY_ENV" ] || echo "$CADDY_ENV" ;;\n'
                            '    *NetworkSettings*) echo "$CADDY_NETS" ;;\n'
                            '    *compose.project*) echo kervax ;;\n'
@@ -1744,6 +1745,32 @@ def test_quickstart_names_the_container_that_holds_the_port(name, tmp_path):
     assert "network create" not in log and "docker compose" not in log
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"PORT_CT": "caddy-ct"})
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("here,args,holds,caddy", [
+    (False, '["docker-proxy"]', "80 443 ", True),
+    (False, '["-c","exec caddy docker-proxy\\n"]', "80 443 ", True),
+    (True, '["/start.sh"]', "80 443 ", True),
+    (True, '["-allowfrom=caddy-docker-proxy"]', "", False),    # посредник к сокету docker из того же каталога
+    (True, '["/start.sh"]', "8080 ", False),
+    (False, '["/start.sh"]', "80 443 ", False),
+])
+def test_quickstart_knows_a_caddy_of_your_own_build(name, here, args, holds, caddy, tmp_path):
+    # Было: caddy узнавался только по caddy-docker-proxy в имени образа, и панель за своей сборкой не обновлялась
+    text = "services:\n  caddy:\n    image: local/caddy-cloudflare:1\n"
+    c = _caddy_dir(tmp_path, text)
+    env = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix() if here else "/srv/proxy", "PORT_CT": "caddy-ct",
+           "CADDY_IMG": "local/caddy-cloudflare:1", "CADDY_ARGS": args, "CADDY_HOLDS": holds}
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=env)
+    assert (c / "compose.yml").read_text() == text and f"@{c.as_posix()}" not in log
+    if not caddy:
+        assert r.returncode == 1 and "caddy-ct" in r.stderr and not d.exists(), r.stdout + r.stderr
+        return
+    assert r.returncode == 0 and "up -d --pull always" in log, r.stdout + r.stderr
+    assert ("WARNING: caddy-docker-proxy" in r.stdout) or ("ВНИМАНИЕ: caddy-docker-proxy" in r.stdout)
+    assert "asked: panel.example.test {" in log and "docker logs --tail 5000 caddy-ct" in log    # и дальше это caddy
 
 
 def _path_without(tmp_path: Path, *tools: str) -> str:

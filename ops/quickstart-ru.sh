@@ -168,10 +168,14 @@ esac
 
 # "имя образ каталог" запущенного caddy-docker-proxy. Образ - тот, из которого создан контейнер:
 # docker ps показывает вместо имени голый id, когда пересборка перенесла имя на другой образ,
-# и caddy считался незапущенным.
+# и caddy считался незапущенным. У образа своей сборки имя любое: его выдает команда
+# (caddy docker-proxy) или то, что он держит 80/443 из $CADDY_DIR.
 caddy_running() {
-    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
-        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}|{{json .Args}}' \
+        $(docker ps -q) 2>/dev/null | D="$CADDY_DIR" awk -F'|' '
+            $1 ~ / .*caddy-docker-proxy/ || /\|.*[" ]docker-proxy[" \\]/ { ct = $1 " " $2; exit }
+            $2 == ENVIRON["D"] && $3 ~ /(^| )(80|443) / { own = $1 " " $2 }
+            END { if (ct own != "") print (ct != "" ? ct : own) }'
 }
 
 # ── 1. Порты ─────────────────────────────────────────────────────────────────
