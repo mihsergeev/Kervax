@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import re
 
+from app import report_data
+
 STALE = 900  # блок helper'а старше 15 минут: таймер не идет или docker exec завис
 ONLINE_S = 180  # handshake WireGuard свежее 3 минут - клиент на связи (keepalive 25 с, rekey 2 мин)
 MAX_CLIENTS = 500  # в одном сервисе на ответ: таблица в карточке, а не выгрузка базы
@@ -159,6 +161,8 @@ def _client(c: dict, ts: int) -> dict | None:
         # helper знает сам (OpenVPN, Headscale), иначе по свежести handshake на момент снимка
         "on": bool(on) if isinstance(on, bool) else bool(hs and ts and ts - hs <= ONLINE_S),
     }
+    if report_data.LOST_KEY in c:
+        out[report_data.LOST_KEY] = c[report_data.LOST_KEY]  # счетчику трафика: прием выбросил поле
     return out if out["name"] or out["ip"] or out["ep"] else None
 
 

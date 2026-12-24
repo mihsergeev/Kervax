@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, FailFast, Field, PlainSerializer, field_serializer, field_validator, model_validator
 
-from app import disk_fix, report_data
+from app import disk_fix, report_data, report_shape
 from app.deps import ALL_SECTIONS
 from app.mute_limits import MUTE_KEY_MAX, MUTES_CHARS, MUTES_LIST_MAX, MUTES_MAX
 from app.secret_masks import mask_probe_urls
@@ -2344,17 +2344,12 @@ class AgentReportIn(FromNode):
     @model_validator(mode="before")
     @classmethod
     def _storable(cls, data):
-        if isinstance(data, dict):
-            # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
-            # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,
-            # имя, платформа) не трогаем: число там - кривой отчет, и 422 лучше, чем отчет с
-            # умолчаниями, который затер бы версию агента и снял цель обновления
-            for k in [k for k, v in data.items() if k in _REPORT_NUMBERS
-                      and isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > report_data.I64]:
-                del data[k]
         # NaN/Infinity в любом блоке: last_report в PostgreSQL (json) их не принимает, и терялся весь отчет.
-        return report_data.finite(report_data.nul_free(data), _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
+        out, lost = report_shape.storable(data, _REPORT_NUMBERS, _REPORT_FLOAT_LISTS)
+        return {**out, "nulled": lost} if isinstance(out, dict) else out
 
+    # что обнулила чистка выше; от ноды не принимается
+    nulled: _Strs = Field(default=[], exclude=True)
     windows_services: dict | None = None
     platform: Literal["linux", "windows"] = "linux"
     hostname: str = Field(default="", max_length=255)

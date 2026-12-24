@@ -140,3 +140,14 @@ async def test_offline_alert_says_the_panel_refuses_the_report(tmp_path, monkeyp
             assert "не принимает отчет агента" in text and "400000" in text and "не шлёт" not in text
     finally:
         await engine.dispose()
+
+
+async def test_deleted_server_leaves_no_refusal(client, auth_headers):
+    sid, _ah = await _server(client, auth_headers, "node-big")
+    other, _ = await _server(client, auth_headers, "node-ok")
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+    for i in (sid, other):
+        await report_refused.note(factory, i, "a")
+    assert (await client.delete(f"/api/servers/{sid}", headers=auth_headers)).status_code == 204
+    async with factory() as s:
+        assert set(await report_refused.load(s)) == {str(other)}

@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta
 import math
 from zoneinfo import ZoneInfo
 
-from app import podnames, tg_fmt
+from app import podnames, tg_fmt, unobserved
 from app.models import Server
 
 LEAK_DAYS = 4  # суток подряд растет дно: 5 точек
@@ -46,6 +46,10 @@ def _cache_db(name: str) -> bool:
     return any(x in low for x in _BUFFER_POOL)
 
 
+# Без этих полей не узнать, чья это память (app/unobserved.py)
+_NEED = {"ns", "mem", "image", "user", "rss", "shared"}
+
+
 def targets(rep: dict) -> dict[str, int]:
     """Память сейчас, МБ: контейнеры Docker, поды этой ноды (СУБД-поды агент помечает образом -
     их пропускаем), процессы из топа по приватной памяти (самый большой из одноименных)."""
@@ -54,18 +58,18 @@ def targets(rep: dict) -> dict[str, int]:
     dk = dk if isinstance(dk, dict) else {}
     if dk.get("access"):
         for c in dk.get("containers") or []:
-            if not isinstance(c, dict) or c.get("state") != "running" or not c.get("name"):
+            if not isinstance(c, dict) or c.get("state") != "running" or not c.get("name") or unobserved.lost(c) & _NEED:
                 continue
             if int(c.get("mem") or 0) >= 2**20 and not _cache_db(str(c.get("image") or "")):
                 out["docker:" + str(c["name"])] = int(c["mem"]) >> 20
     for p in podnames.inventory(rep):
-        if p.get("owner") not in _POD_OWNERS or not p.get("name") or p.get("image"):
+        if p.get("owner") not in _POD_OWNERS or not p.get("name") or p.get("image") or unobserved.lost(p) & _NEED:
             continue
         mem = int(p.get("mem") or ((p.get("use") or {}).get("mem") if isinstance(p.get("use"), dict) else 0) or 0)
         if mem >= 2**20:
             out[f"pod:{p.get('ns') or '?'}/{p['name']}"] = mem >> 20
     for p in (rep or {}).get("top_mem") or []:
-        if not isinstance(p, dict) or not p.get("comm") or _cache_db(str(p["comm"])):
+        if not isinstance(p, dict) or not p.get("comm") or _cache_db(str(p["comm"])) or unobserved.lost(p) & _NEED:
             continue
         private = (int(p.get("rss") or 0) - int(p.get("shared") or 0)) >> 20
         key = f"proc:{p['comm']}@{p.get('user') or '?'}"
@@ -259,7 +263,7 @@ def update(state: dict | None, rep: dict, now: datetime, tz: str | None = None) 
         if k not in new and isinstance(v, dict) and (not inventory_complete(rep, k.partition(":")[0])
                 or k in current or str(v.get("d") or "") >= keep_from):
             new[k] = v
-    return new
+    return unobserved.carry(old, new) if "mem_leak" in unobserved.kinds(rep) else new
 
 
 def leak(cs: dict | None) -> dict | None:

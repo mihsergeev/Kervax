@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import math
 
+from app import report_data
+from app.report_data import LOST_KEY
+
 # путь -> поля. s - строка, n - число, o - список объектов, l - список строк, m - объект с объектами
 # внутри, r - поле, без которого элемент списка не нужен. "x[]" - каждый объект списка x, "x{}" - каждый
 # объект внутри объекта x
@@ -61,7 +64,8 @@ _FIELDS: dict[str, dict[str, str]] = {
     "extras.disk-health.disks[]": {"s": "dev model serial type err health crit"},
     "extras.disk-health.missing[]": {"s": "dev"},
     "extras.disk-usage": {"o": "fs items"},
-    "extras.units": {"o": "units"},
+    "extras.units": {"o": "units restarting"},
+    "extras.units.restarting[]": {"s": "unit", "n": "n"},
     "extras.web-rate": {"o": "logs"},
     "extras.queues": {"o": "brokers"},
     "extras.queues.brokers[]": {"o": "queues"},
@@ -115,7 +119,8 @@ def _fit(v, kind: str):
     if kind == "m":
         if type(v) is not dict:
             return _GONE
-        return v if all(type(x) is dict for x in v.values()) else {k: x for k, x in v.items() if type(x) is dict}
+        return v if all(type(x) is dict for x in v.values()) else {
+            k: x if type(x) is dict else {LOST_KEY: ["*"]} for k, x in v.items()}
     if type(v) is not list:
         return _GONE
     want = dict if kind == "o" else str
@@ -133,7 +138,15 @@ def _lacks(x: dict, need: tuple[str, ...]) -> bool:
     return any(x.get(f) is None or x[f] == "__proto__" for f in need)
 
 
-def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
+def _mark(rec: dict | None, field: str) -> None:
+    """Записи списка - какое ее поле выброшено: по ней не судят, соседние - как обычно (app/unobserved.py)."""
+    if rec is not None:
+        was = rec.get(LOST_KEY)
+        rec[LOST_KEY] = [*(was if type(was) is list else []), field][-60:]
+
+
+def _walk(obj: dict, node: dict, path: str, bad: list[str], rec: dict | None = None, top: str = "") -> None:
+    """rec - запись списка, внутри которой мы сейчас, top - ее поле, в которое спустились."""
     for f, kind in node["kinds"].items():
         if f not in obj:
             continue
@@ -148,21 +161,66 @@ def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
             if kind in "sn":
                 continue  # число строкой и наоборот: данные на месте
         bad.append(path + f)
+        _mark(rec, top or f)
     for part, sub in node["sub"].items():
         v = obj.get(part)
         if type(v) is dict:
-            _walk(v, sub, f"{path}{part}.", bad)
+            _walk(v, sub, f"{path}{part}.", bad, rec, top or part)
             for x in v.values() if "{}" in sub["sub"] else ():
                 if type(x) is dict:
-                    _walk(x, sub["sub"]["{}"], f"{path}{part}.", bad)
+                    _walk(x, sub["sub"]["{}"], f"{path}{part}.", bad, x)
         elif type(v) is list and "[]" in sub["sub"]:
             item = sub["sub"]["[]"]
             for x in v:
                 if type(x) is dict:
-                    _walk(x, item, f"{path}{part}.", bad)
+                    _walk(x, item, f"{path}{part}.", bad, x)
             if item["need"] and any(type(x) is dict and _lacks(x, item["need"]) for x in v):
                 obj[part] = [x for x in v if type(x) is not dict or not _lacks(x, item["need"])]
                 bad.append(path + part)
+
+
+def mark(rep: dict, paths: list[tuple]) -> list[str]:
+    """Обнуленные значения (report_data.nulled) - теми же именами, что у clean, и с той же отметкой в самих
+    записях: число вне диапазона или слишком глубокий блок - такая же потеря, как поле не того вида."""
+    names: dict[str, None] = {}
+    for path in paths:
+        node, cur, rec, top, parts = _ROOT, rep, None, "", []
+        for p in path:
+            sub = (node or {}).get("sub") or {}
+            if type(p) is int:
+                node = sub.get("[]")
+                cur = cur[p] if type(cur) is list and p < len(cur) else None
+                rec, top = (cur, "") if type(cur) is dict else (rec, top)
+            else:
+                key = "{}" if "{}" in sub and p not in sub else p
+                cur = cur.get(p) if type(cur) is dict else None
+                if key == "{}":  # имя записи, а не поля
+                    rec, top = (cur, "") if type(cur) is dict else (rec, top)
+                else:
+                    parts.append(str(p)[:40])
+                    top = top or str(p)[:40]
+                node = sub.get(key)
+        _mark(rec, top)
+        names[".".join(parts[:6])] = None
+    return list(names)
+
+
+def storable(data, drop=frozenset(), zero=frozenset()) -> tuple[object, list[str]]:
+    """Отчет, который примет PostgreSQL (report_data.nul_free, finite), и имена того, что обнулено."""
+    hit: list = []
+    lost = []
+    if isinstance(data, dict):
+        # число числового поля верхнего уровня вне BIGINT (2**70, 1e300): 422 или переполнение
+        # колонки теряли весь отчет. Такое поле - как не присланное. Поля других типов (версия,
+        # имя, платформа) не трогаем: число там - кривой отчет, и 422 лучше, чем отчет с
+        # умолчаниями, который затер бы версию агента и снял цель обновления
+        lost = [(k,) for k, v in data.items() if k in drop and isinstance(v, (int, float))
+                and not isinstance(v, bool) and abs(v) > report_data.I64]
+        data = {k: v for k, v in data.items() if (k,) not in lost} if lost else data
+    out = report_data.finite(report_data.nul_free(data, hit), drop, zero, hit)
+    if hit:
+        lost += report_data.nulled(data, out)
+    return out, mark(out, lost) if lost and isinstance(out, dict) else []
 
 
 def clean(rep: dict) -> list[str]:

@@ -33,6 +33,8 @@ helper остановлен, удален или узел больше не уп
 
 from datetime import datetime
 
+from app import unobserved
+
 GONE_S = 86400
 MAX_ITEMS = 500
 BLOCK = "kube-dates"
@@ -139,7 +141,8 @@ def live(s, rep: dict) -> list[dict]:
     """Сроки, за которыми следим: без отмеченных "не следить" и без секретов, которые никто не берет."""
     items = rep.get("kube_expiry") or []
     act = active(s, rep)
-    return [it for it in items if key(it) not in act and not unused(it, rep)]
+    return [it for it in items if key(it) not in act and not unused(it, rep)
+            and not unobserved.lost(it) & {"kind", "where", "expires", "ingress"}]
 
 
 def view(s) -> dict[str, dict] | None:
@@ -164,10 +167,11 @@ def step(ign: dict | None, rep: dict, now: datetime) -> dict[str, dict | None]:
     разом весь кластер."""
     if not ign:
         return {}
-    items = {key(it): it for it in rep.get("kube_expiry") or []}
+    items = {key(it): it for it in rep.get("kube_expiry") or [] if not unobserved.lost(it) - {"note", "ingress"}}
     if not items:
         return {}
-    unknown = lost(rep, now)
+    # у какой-то записи выброшено поле: пропавшая могла быть ею
+    unknown = {k.split("|")[0] for k in ign} if "kube_expiry" in unobserved.kinds(rep) else lost(rep, now)
     out: dict[str, dict | None] = {}
     for k, e in ign.items():
         if not isinstance(e, dict):

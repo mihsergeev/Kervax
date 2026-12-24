@@ -33,7 +33,7 @@ from app import maint
 from app import notes
 from app import mute_limits, mute_watch
 from app import drive_mute
-from app import report_data, report_refused, report_shape, request_watch
+from app import report_data, report_refused, report_shape, request_watch, unobserved
 from app.shared_work import SharedWork
 from app import client_ip as client_ip_mod
 from app import install_watch
@@ -2513,6 +2513,7 @@ async def delete_server(
         .values(parent_server_id=None, parent_mode="auto"))
     await timeline_mod.forget(session, server_id)
     await netlinks.forget(session, server_id)
+    await report_refused.forget(session, server_id)
     windows_gone = await maint.forget(session, servers=(server_id,))
     await session.execute(sa_delete(ServerTraffic).where(ServerTraffic.server_id == server_id))
     await session.execute(sa_delete(ServerUsage).where(ServerUsage.server_id == server_id))
@@ -2898,7 +2899,7 @@ def _mark_failed(server: Server, failed: list[str]) -> None:
     rep = server.last_report if isinstance(server.last_report, dict) else None
     if failed and rep is not None:
         # новым словарем: изменение того же объекта после присваивания JSON-колонке может не уйти в базу
-        server.last_report = {**rep, report_data.INGEST_KEY: sorted(set(failed))[:report_data.INGEST_MAX]}
+        server.last_report = {**rep, report_data.INGEST_KEY: unobserved.keep(failed)}
 
 
 async def _store_web_errors(session, server: Server, body, now: datetime) -> None:
@@ -4853,7 +4854,8 @@ async def agent_report(
     await _part(session, server, failed, autoban_mod.store, session, server, body.extras, now)
     report_dict = body.model_dump()
     # поля, которые разделы панели читают без проверки: негодное выброшено и названо в карточке
-    odd = report_shape.clean(report_dict)
+    # и то, что обнулил разбор тела: для алертов это такая же потеря
+    odd = list(dict.fromkeys([*body.nulled, *report_shape.clean(report_dict)]))
     report_data.dropped(server, odd)
     failed += odd
     if odd:

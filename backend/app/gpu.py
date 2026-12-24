@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from app import tg_fmt
+from app import tg_fmt, unobserved
 
 STALE = 600  # блок helper'а старше 10 минут: nvidia-smi завис или таймер не идет
 XID_HOLD = 3600  # ошибка Xid держится проблемой час: за это время ее разберут или она повторится
@@ -348,7 +348,8 @@ def problems(rep: dict, now: datetime) -> list[tuple[int, str, str, str | None]]
     xids = _xids(b, now)
     blind = _blind(b, xids)
     lost: set[str] = set()  # у пропавшей карты ее Xid 79 уже в строке "пропала", второй строкой не повторяем
-    for p in pci_list(rep) if ok else []:
+    # шина у какой-то карты не прочитана: пропавшей может показаться она
+    for p in pci_list(rep) if ok and not any("bus" in unobserved.lost(g) for g in _gpus(b)) else []:
         drv = str(p.get("drv") or "")
         k = bus_key(p["bus"])
         if drv not in ("nvidia", "") or k in seen:
@@ -360,6 +361,8 @@ def problems(rep: dict, now: datetime) -> list[tuple[int, str, str, str | None]]
         lost.add(k)
         out.append((2, txt, f"gpu:lost:{k}", datetime.fromtimestamp(x79["ts"], timezone.utc).isoformat() if x79 else None))
     for g in _gpus(b):
+        if "i" in unobserved.lost(g):
+            continue
         i = _i(g.get("i"))
         if g.get("remap_fail"):
             out.append((2, f"GPU {i}: не удалось исключить сбойную память - карту под замену", f"gpu:rf:{i}", None))

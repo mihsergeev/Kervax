@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from app import custom_backups, job_logs
+from app import custom_backups, job_logs, unobserved
 
 STATE_KEY = "cron_sched"
 # «в процессе» с запасом: запланированный прогон не считаем упавшим ещё 2 ч (длительный дамп)
@@ -57,6 +57,8 @@ def track(prev: dict | None, rep: dict | None, now: datetime) -> dict:
     p = prev if isinstance(prev, dict) else {}
     out = {}
     for cj in cronjobs(rep):
+        if unobserved.lost(cj) & NEED:
+            continue
         k, s = key(cj), str(cj.get("schedule") or "")
         was = p.get(k)
         if isinstance(was, dict) and was.get("s") == s:
@@ -73,7 +75,11 @@ def track(prev: dict | None, rep: dict | None, now: datetime) -> dict:
             else:
                 rec.pop("bad", None)
         out[k] = rec
-    return out
+    return unobserved.carry(p, out) if "kube_cron" in unobserved.kinds(rep) else out
+
+
+# Без этих полей о CronJob не судить (app/unobserved.py)
+NEED = {"ns", "name", "schedule", "image", "last_schedule", "last_success", "active", "suspend", "last"}
 
 
 # Вердикты, которые держатся, пока идет следующий прогон: упал и давно нет успеха. "Не запускается"

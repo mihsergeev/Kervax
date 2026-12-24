@@ -3,8 +3,13 @@
 Прием выбрасывает поле не того вида (app/report_shape.py) и называет его в report_data.INGEST_KEY.
 Поля нет - для правила это выглядело как "беды нет": по открытому алерту уходило "снова в норме",
 а накопленное для выдержки терялось. Теперь вид, который держится на выброшенном поле, ненаблюдаем:
-открытое остается открытым, состояние не меняется, а новое открывается, только если беда видна и по
-остатку данных. Поле пришло целым - вид судится как обычно, со своей выдержкой отбоя.
+открытое остается открытым, а новое открывается, если беда видна и по остатку данных. Поле пришло
+целым - вид судится как обычно, со своей выдержкой отбоя.
+
+Ждет только та запись, у которой поля нет: они названы в ней самой (lost). Где у каждой записи свой
+алерт (контейнер, очередь, цикл юнита, упавший Job), остальные и открываются, и закрываются как
+обычно. Где алерт один на вид (поды, сроки, репозитории), он ждет с отбоем, а новую беду у целой
+записи открывает. Выброшено само имя - неизвестно, чья это запись (nameless): закрытия вида ждут.
 
 Сюда же - источники, которых не узнал сам агент 2.83 (поле uncollected, app/uncollected.py): признак
 "вид ненаблюдаем" у панели один. Кластер, который не прочитан целиком, называет collector.mute_unknown."""
@@ -33,53 +38,78 @@ _DISK = "disk inode disk_forecast fs_readonly"
 # Поля одного вида: "путь под корнем" -> виды. Выброшен родитель поля - вид тоже ненаблюдаем. Полей,
 # от которых алерты не зависят (версии, подписи), здесь нет: из-за них алерты молчать не должны
 _KINDS: dict[str, str] = {
+    "docker.access": _DOCKER,
     "docker.containers.name": _DOCKER,
-    "docker.containers.state": "docker_down docker_sock docker_risk",
+    "docker.containers.state": "docker_down docker_sock docker_risk mem_leak",
     "docker.containers.policy": "docker_down",
     "docker.containers.err": "docker_down",
     "docker.containers.exit": "docker_down",
+    "docker.containers.max_retry": "docker_down",
     "docker.containers.restarts": "docker_down docker_loop docker_restarts",
     "docker.containers.mem": "mem_leak",
-    "docker.containers.image": "docker_sock docker_risk",
+    "docker.containers.image": "docker_sock docker_risk mem_leak",
     "docker.containers.binds": "docker_sock docker_risk",
     "docker.containers.ro": "docker_sock docker_risk",
     "docker.containers.caps": "docker_risk",
+    "docker.containers.priv": "docker_risk",
+    "kube.access": f"kube_node kube_job kube_cron backup_cron {_POD}",
     "kube.nodes.name": "kube_node",
     "kube.nodes.pressure": "kube_node",
-    **{f"kube.pods.{f}": _POD for f in ("phase", "reason", "owner", "u", "restarts")},
+    "kube.nodes.ready": "kube_node",
+    "kube.pods.owner": _POD,
+    "kube.pods.phase": "kube_pod kube_restarts mem_leak",
+    "kube.pods.ready": "kube_pod kube_restarts",
+    "kube.pods.restarts": "kube_restarts",
+    "kube.pods.last": "kube_restarts",
+    "kube.pods.u": "mem_leak",
     **{f"kube.pods.{f}": f"{_POD} mem_limit" for f in ("ns", "name", "ctrl")},  # по ним узнается ворклоад
-    "kube.pods.image": "kube_pod",
+    "kube.pods.image": "mem_leak",
     "kube.pods.mem": "mem_leak",
+    "kube.pods.use": "mem_leak",
     **{f"kube.cronjobs.{f}": "kube_cron backup_cron" for f in (
-        "ns", "name", "schedule", "image", "active_job", "policy", "last_schedule", "last_success", "active")},
+        "ns", "name", "schedule", "image", "last_schedule", "last_success", "active", "suspend", "last")},
     **{f"kube.failed_jobs.{f}": "kube_job" for f in ("ns", "name", "ts")},
-    "backup.service_result": " ".join(BACKUP),
-    "backup.last_backup_ts": " ".join(BACKUP),
-    "backup.started_ts": " ".join(BACKUP),
-    "backup.ts_source": " ".join(BACKUP),
+    **{f"backup.{f}": " ".join(BACKUP) for f in ("present", "configured", "restic_found", "metric_present")},
+    "backup.success": "backup_failed backup_dump backup_dump_space",
+    "backup.service_result": "backup_failed backup_dump backup_dump_space",
+    "backup.last_backup_ts": "backup_stale backup_dump",
+    "backup.started_ts": "backup_dump",
+    "backup.duration_sec": "backup_dump",
+    "backup.ts_source": "backup_failed backup_stale backup_dump backup_dump_space",
     "backup.dumps": "backup_dump backup_dump_space",
-    **{f"backup.dumps.{f}": "backup_dump backup_dump_space" for f in ("engine", "container", "files", "last_ts")},
-    **{f"backup_server.repos.{f}": " ".join(BSRV) for f in (
-        "name", "size_bytes", "snapshots", "last_activity", "lock_ts", "oldest_snapshot")},
+    **{f"backup.dumps.{f}": "" for f in ("dir", "size_bytes", "keep")},
+    "backup_server.present": " ".join((*BSRV, "backup_missing")),
+    "backup_server.repos": " ".join(BSRV),
+    "backup_server.repos.size_bytes": "",
     **{f"backup_server.{f}": "disk" for f in ("data_dir", "disk_total", "disk_used", "disk_free")},
     "extras.backup-server": " ".join(BSRV),
-    "services.kind": "queue queue_stuck",
-    "services.source": "queue queue_stuck qdrant",
-    "services.queues": "queue queue_stuck",
+    **{f"services.{f}": "queue queue_stuck qdrant" for f in ("kind", "source")},
+    **{f"services.queues.{f}": "queue queue_stuck" for f in ("name", "vhost", "ready", "unacked")},
+    "services.queues.consumers": "queue_stuck",
     "services.qdrant": "qdrant",
-    "db_stats.engine": "db_conn",
-    "db_stats.container": "db_conn",
-    "db_stats.conn_used": "db_conn",
-    "kube_expiry": "kube_expiry",
-    "flux": "flux_down flux_stale",
-    "dns": "dns",
-    **{f"disks.{f}": _DISK for f in ("mount", "used", "total", "avail", "inodes", "inodes_used")},
-    "disk_devs": "disktemp disk_slow backup_transfer",
-    "net_ifaces": "net_health",
+    "services.qdrant.version": "",
+    "services.qdrant.collections.points_count": "",
+    **{f"db_stats.{f}": "db_conn" for f in ("conn_used", "conn_max")},
+    **{f"kube_expiry.{f}": "kube_expiry" for f in ("kind", "where", "expires", "ingress")},
+    **{f"flux.{f}": "flux_down flux_stale" for f in ("kind", "where", "reason", "ready")},
+    **{f"dns.{f}": "dns" for f in ("miss_err", "miss_ms", "miss_ts", "ts", "servers.addr", "servers.ms")},
+    **{f"disks.{f}": _DISK for f in ("mount", "used", "total", "avail", "inodes", "inodes_used", "ro")},
+    "disk_devs.dev": "disktemp disk_slow backup_transfer",
+    "disk_devs.util": "disk_slow backup_transfer",
+    "disk_devs.await": "disk_slow backup_transfer",
+    "disk_devs.temp": "disktemp",
+    **{f"net_ifaces.{f}": "net_health" for f in ("if", "errs", "drops")},
     "tcp": "net_health",
-    "top_mem": "mem_leak",
-    "cpu_groups": "cpu_spin",
-    "dstate": "pressure",
+    "llm": "llm",
+    **{f"top_mem.{f}": "mem_leak" for f in ("comm", "user", "rss", "shared")},
+    **{f"cpu_groups.{f}": "cpu_spin" for f in ("comm", "kind", "owner", "spin")},
+    "mem_limits": "mem_limit",
+    **{f: "pressure" for f in ("dstate", "psi", "fds", "majflt")},
+    **{f: "cpu" for f in ("cpu_percent", "cpu_iowait")},
+    **{f: "mem" for f in ("mem_used", "mem_total")},
+    **{f: "conntrack" for f in ("conntrack_count", "conntrack_max")},
+    "cpu_temp": "temp",
+    "cpu_throttle": "throttle",
     "extras.autoban": "autoban",
     "extras.backup-mirror": "backup_mirror",
     "extras.backup-runs": "backup_growth",
@@ -96,8 +126,9 @@ _KINDS: dict[str, str] = {
     "extras.kube-flux": "flux_down flux_stale",
     "extras.logerr": "log_errors",
     "extras.oom": "units",
-    "extras.queues": "queue_failed queue_stuck",
-    "extras.units": "units unit_loop",
+    "extras.queues": "queue queue_failed queue_stuck",
+    "extras.units.units": "units",
+    "extras.units.restarting": "unit_loop",
     "extras.vpn": "vpn_torrent vpn_heavy",
     "extras.vpnflow": "vpn_torrent vpn_heavy",
     "extras.web-certs": "web_cert",
@@ -107,8 +138,16 @@ _KINDS: dict[str, str] = {
 }
 
 
-# Здесь нет поля - сама беда ("бэкапа не было", "репозиторий пуст"): по остатку не открываем тоже
-GUESS = frozenset(BACKUP + BSRV)
+# Без этих полей сама нехватка выглядит бедой ("бэкапа нет", "дамп не обновляется"): по остатку данных
+# такой вид не открываем тоже. Репозитории и дампы, которым не хватает поля, просто не судим (lost)
+_GUESS: dict[str, str] = {
+    **{f"backup.{f}": "backup_dump backup_dump_space" for f in (
+        "service_result", "ts_source", "started_ts", "duration_sec", "success")},
+    **{p: " ".join(BACKUP) for p in ("backup", "backup.present", "backup.configured", "backup.restic_found",
+                                     "backup.metric_present")},
+    "extras.gpu.ok": "gpu gpu_heat",
+    **{p: "backup_missing" for p in ("extras.custom-backups", "backup_server", "backup_server.present")},
+}
 
 
 # источник, которого не узнал сам агент -> виды. На месте llm и services в отчете прежнее (uncollected.carry):
@@ -120,7 +159,10 @@ _SOURCES = {"backup": frozenset(BACKUP), "clock": frozenset({"clock"}), "disks":
 def _index() -> dict[str, frozenset[str]]:
     """Путь -> виды, вместе с родителями: выброшенный "docker.containers" - это все поля контейнеров."""
     out: dict[str, set[str]] = {}
-    for path, kinds in _KINDS.items():
+    # блок helper'а без времени - как без блока: "extras.units.ts"
+    ages = {f"extras.{p.split('.')[1]}.ts": k for p, k in _KINDS.items() if p.startswith("extras.")}
+    ages["extras.units.ts"] = "units unit_loop"
+    for path, kinds in (_KINDS | ages).items():
         parts = path.split(".")
         for n in range(len(parts), 0, -1):
             out.setdefault(".".join(parts[:n]), set()).update(kinds.split())
@@ -149,8 +191,8 @@ def dropped(rep: object) -> frozenset[str]:
     return out
 
 
-def lost(state: dict, blind: frozenset[str], seen: set[str], now: datetime,
-         unheard: set[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
+def overdue(state: dict, blind: frozenset[str], seen: set[str], now: datetime,
+            unheard: set[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
     """(новое значение SINCE, виды, чей открытый алерт пора закрыть). seen - виды, беда которых видна и по
     остатку данных, unheard - тревога по ним до чата не дошла, она ждет. Виды со списком имен вместо уровня
     ведут его сами."""
@@ -175,15 +217,80 @@ def uncollected_kinds(rep: object) -> frozenset[str]:
     return out
 
 
+def _ext(rep: dict, name: str) -> dict:
+    ext = rep.get("extras")
+    b = ext.get(name) if isinstance(ext, dict) else None
+    return b if isinstance(b, dict) else {}
+
+
+UNKNOWN_MAX = 20
+
+
+def keep(paths) -> list[str]:
+    """Что помнить из выброшенного (report_data.INGEST_MAX): сперва то, от чего зависят алерты, иначе сотня
+    чужих блоков вытеснила бы его из списка. Незнакомых блоков extras - не больше UNKNOWN_MAX."""
+    first, second, rest, strange = [], [], [], []
+    roots = set()
+    for p in sorted(set(paths)):
+        root = next((r for n in range(p.count(".") + 1) if (r := p.rsplit(".", n)[0]) in _KINDS), "")
+        if p in _BY_PATH or root and root not in roots:
+            first.append(p)
+            roots.add(root)
+        elif root:
+            second.append(p)
+        else:
+            (strange if p.startswith("extras.") else rest).append(p)
+    return (first + rest[:100] + second + strange[:UNKNOWN_MAX])[:report_data.INGEST_MAX]
+
+
 def silent(rep: object) -> frozenset[str]:
-    """Из них - те, по которым и открывать нечего: данные прежние, блок helper'а пропал целиком или без
-    времени (для правила это "helper молчит"), либо нехватка поля сама выглядит бедой (GUESS)."""
-    out = (kinds(rep) & GUESS) | uncollected_kinds(rep)
-    for path in (rep.get(report_data.INGEST_KEY) or ()) if isinstance(rep, dict) else ():
-        parts = str(path).split(".")
+    """Из них - те, по которым и открывать нечего: данные прежние, блок helper'а пропал целиком или без времени (для
+    правила это "helper молчит"), список репозиториев не пришел вовсе либо нехватка поля сама выглядит
+    бедой (_GUESS)."""
+    out = uncollected_kinds(rep)
+    if not isinstance(rep, dict):
+        return out
+    for path in map(str, rep.get(report_data.INGEST_KEY) or ()):
+        parts = path.split(".")
         if parts[0] == "extras" and (len(parts) == 2 or parts[2:] == ["ts"]):
-            out |= _of(str(path))
+            out |= _of(path)
+        for root in (path, ".".join(parts[:2])):
+            out |= frozenset(_GUESS.get(root, "").split())
+        if path == "backup_server.repos" and not (rep.get("backup_server") or {}).get("repos") or (
+                path == "extras.backup-server.repos" and not (_ext(rep, "backup-server").get("repos"))):
+            out |= frozenset(BSRV)
     return out
+
+
+def lost(rec: object) -> frozenset[str]:
+    """Поля, которые прием выбросил из этой записи списка: по ним о ней не судить, соседние - как обычно."""
+    v = rec.get(report_data.LOST_KEY) if isinstance(rec, dict) else None
+    return frozenset(x for x in v if isinstance(x, str)) if isinstance(v, list) else frozenset()
+
+
+def nameless(rep: dict, path: str, *names: str) -> bool:
+    """В списке path есть запись, о которой не узнать, чья она: выброшена целиком или без имени. Пропавшее
+    из такого списка могло быть ею - закрывать его нельзя."""
+    bad = rep.get(report_data.INGEST_KEY) or ()
+    parts = path.split(".")
+    return any(".".join(parts[:n]) in bad for n in range(1, len(parts) + 1)) or any(f"{path}.{x}" in bad for x in names)
+
+
+def carry(old: object, new: dict, limit: int = 2000) -> dict:
+    """Счетчики по записям (new) вместе с прежними (old) у тех, которых в этот раз не видно."""
+    for k, v in old.items() if isinstance(old, dict) else ():
+        if k not in new and len(new) < limit:
+            new[k] = v
+    return new
+
+
+def whole_repos(rep: dict) -> dict:
+    """Блок backup_server без репозиториев, у которых прием выбросил поле в нем самом или у helper'а."""
+    bs = rep.get("backup_server") or {}
+    ext = _ext(rep, "backup-server").get("repos")
+    ext = ext if isinstance(ext, dict) else {}
+    left = [r for r in bs.get("repos") or [] if not lost(r) - {"size_bytes"} and not lost(ext.get(r.get("name")))]
+    return {**bs, "repos": left} if len(left) != len(bs.get("repos") or []) else bs
 
 
 def reread(rep: dict, fields: tuple[str, ...], extras: tuple[str, ...] = ()) -> None:

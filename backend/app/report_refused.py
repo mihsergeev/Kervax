@@ -59,6 +59,12 @@ async def load(session) -> dict[str, dict]:
     return out
 
 
+async def forget(session, server_id: int) -> None:
+    """Сервер удаляют: его отказа больше некому показать."""
+    _noted.pop(server_id, None)
+    await session.execute(delete(AppSetting).where(AppSetting.key == f"{PREFIX}{server_id}"))
+
+
 def reason(server: Server, notes: dict[str, dict], within: float = 0) -> str:
     """Почему не принят отчет, если после отказа принятых не было. within - отказ не старше, секунд."""
     n = notes.get(str(server.id))

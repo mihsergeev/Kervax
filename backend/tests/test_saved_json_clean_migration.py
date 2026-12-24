@@ -51,6 +51,8 @@ def _check(conn) -> None:
             for i, (text, want) in SAVED.items():
                 if (table, i) == ("notification_events", 4) and typ == "json":
                     continue  # числа в сообщениях не ищем
+                if (col, i) == ("last_report", 4):
+                    want = {**want, "ingest_failed": ["kube.e", "kube.n"]}
                 assert (got[i] == text) if want is None else (json.loads(got[i]) == want), (table, col, i, got[i])
             assert got.get(9) is None
             if col == "last_report":
