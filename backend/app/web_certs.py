@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from app import tg_fmt
+from app import tg_fmt, unobserved
 
 # Алерт за неделю и за день, как у сроков сайтов и Kubernetes. Let's Encrypt продлевает за 30 дней:
 # за неделю продление уже точно не идет, а времени разобраться еще хватает. Сертификаты ближе
@@ -57,7 +57,7 @@ def problems(rep: dict, now: datetime) -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
     seen = set()
     for c in (b or {}).get("certs") or []:
-        if not isinstance(c, dict):
+        if not isinstance(c, dict) or unobserved.lost(c) & {"where", "file", "end"}:
             continue
         key = f"{c.get('where')}:{c.get('file')}"
         if key in seen:

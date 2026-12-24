@@ -85,7 +85,7 @@ async def test_nan_and_infinity_are_dropped(client, auth_headers):
     assert rep["cpu_percent"] == 0.0 and rep["net_rx"] == 0.0
     # позиции в списках не съезжают: load - [1м, 5м, 15м], cpu_cores_pct - по ядрам
     assert rep["load"] == [0.0, 1.0, 2.0] and rep["cpu_cores_pct"] == [5.0, 0.0, 7.0]
-    assert rep["extras"]["x"] == {"v": None, "w": 1, "l": [1, None, {"z": None}]}
+    assert rep["extras"]["x"] == {"v": None, "w": 1, "l": [1, None, {"z": None, report_data.LOST_KEY: ["z"]}]}
     assert (await client.get("/api/servers", headers=auth_headers)).status_code == 200
 
 

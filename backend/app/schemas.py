@@ -2347,7 +2347,7 @@ class AgentReportIn(FromNode):
         return {**out, "nulled": lost} if isinstance(out, dict) else out
 
     # что обнулила чистка выше; от ноды не принимается
-    nulled: list[str] = Field(default=[], exclude=True)
+    nulled: _Strs = Field(default=[], exclude=True)
     windows_services: dict | None = None
     platform: Literal["linux", "windows"] = "linux"
     hostname: str = Field(default="", max_length=255)

@@ -140,6 +140,8 @@ def test_malformed_body_does_not_build_an_error_per_element(name):
 
 def test_every_list_of_the_report_stops_at_the_first_bad_item():
     for name, f in AgentReportIn.model_fields.items():
+        if name == "nulled":  # не из тела: заполняет разбор
+            continue
         if "list[" in str(f.annotation) or "List[" in str(f.annotation):
             with pytest.raises(ValidationError) as e:
                 AgentReportIn.model_validate({name: [None] * N})

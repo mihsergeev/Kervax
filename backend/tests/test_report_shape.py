@@ -53,6 +53,15 @@ CASES = [
 ]
 
 
+def _bare(v):
+    """Без отметок о выброшенном (report_data.LOST_KEY): "*" - от записи ничего не осталось."""
+    if isinstance(v, list):
+        return [_bare(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _bare(x) for k, x in v.items() if k != report_data.LOST_KEY and x != {report_data.LOST_KEY: ["*"]}}
+    return v
+
+
 @pytest.mark.parametrize("n", range(len(CASES)))
 def test_odd_value_is_dropped_and_named(n):
     rep, path, left, name = CASES[n]
@@ -60,7 +69,7 @@ def test_odd_value_is_dropped_and_named(n):
     bad = report_shape.clean(rep)
     for part in path.split("."):
         rep = (rep or {}).get(part)
-    assert rep == left and (name in bad if name else not bad)
+    assert _bare(rep) == left and (name in bad if name else not bad)
 
 
 async def test_card_names_the_dropped_field(client, auth_headers, caplog):

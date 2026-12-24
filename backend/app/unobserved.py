@@ -89,6 +89,7 @@ _KINDS: dict[str, str] = {
     "disk_devs.temp": "disktemp",
     **{f"net_ifaces.{f}": "net_health" for f in ("if", "errs", "drops")},
     "tcp": "net_health",
+    "llm": "llm",
     **{f"top_mem.{f}": "mem_leak" for f in ("comm", "user", "rss", "shared")},
     **{f"cpu_groups.{f}": "cpu_spin" for f in ("comm", "kind", "owner", "spin")},
     "mem_limits": "mem_limit",

@@ -175,6 +175,19 @@ def _logs(ts, n):
         ok, {**ok, "where": "container api", **({"h1": 40000, "d1": 40100, "hb": [7000] * 6} if n else {})}]}}}
 
 
+def _certs(ts, n):
+    ok = {"where": "container web", "file": "/etc/nginx/a.crt", "names": "a.example.test", "end": ts + 80 * DAY}
+    return {"extras": {"web-certs": {"v": 1, "ts": ts, "renew": "none", "certs": [
+        ok, {**ok, "file": "/etc/nginx/b.crt", "names": "b.example.test", "end": ts + (2 if n else 80) * DAY}]}}}
+
+
+def _gpus(ts, n):
+    ok = {"i": 0, "bus": "00000000:01:00.0", "name": "NVIDIA A10", "temp": 50, "util": 5, "mem": 1, "mem_total": 9, "frz": 0}
+    pci = [{"bus": b, "drv": "nvidia"} for b in ("0000:01:00.0", "0000:02:00.0")]
+    return {"extras": {"gpu": {"v": 1, "ts": ts, "smi": True, "ok": True, "xid": [], "pci": pci, "gpus": [
+        ok, {**ok, "i": 1, "bus": "00000000:02:00.0", "remap_fail": bool(n)}]}}}
+
+
 def _dumps(ts, n):
     ok = {"engine": "pg", "container": "shop-db", "dir": "/backup/pg", "files": 3, "size_bytes": 5000, "last_ts": ts - 7200,
           "keep": 3, "enabled_ts": ts - 30 * DAY}
@@ -207,6 +220,8 @@ CASES = {
     "units": (_failed_units, ("extras", "units", "units"), "units"),
     "workers": (_workers, ("extras", "workers", "daemons", 0, "progs"), "workers"),
     "custom": (_custom, ("extras", "custom-backups", "jobs"), "backup_custom"),
+    "certs": (_certs, ("extras", "web-certs", "certs"), "web_cert"),
+    "gpus": (_gpus, ("extras", "gpu", "gpus"), "gpu"),
     "logs": (_logs, ("extras", "logerr", "sources"), "log_errors"),
     # счетчики контейнеров и подов не связаны
     "docker-beside-pods": (_pod_restarts, ("docker", "containers"), "kube_restarts"),
