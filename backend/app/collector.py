@@ -7277,6 +7277,26 @@ def _pending(cx: dict) -> bool:
     return bool(cx.get("since") or cx.get("eps"))
 
 
+def _calm_resumed(st: dict, blind: frozenset[str], now: datetime) -> dict:
+    """Выдержки отбоя видов, данные которых снова целые, сдвинутые на время паузы (<вид>_blind)."""
+    out: dict = {}
+    for token in [x for x in st if x.endswith("_blind") and st[x] and x[:-6] not in blind]:
+        kind, since = token[:-6], _parse_iso(str(st[token])) or now
+        out[token] = None
+
+        def moved(v):
+            at = _parse_iso(str(v or ""))
+            return (at + (now - max(at, since))).isoformat() if at else v
+
+        for key in (f"{kind}_cool", f"{kind}_calm"):
+            if st.get(key):
+                out[key] = moved(st[key])
+        hold = st.get(f"{kind}_hold")
+        if kind in _OWN_SETTLE and isinstance(hold, dict):  # у юнита [с какого момента, уровень]
+            out[f"{kind}_hold"] = {n: [moved(v[0]), *v[1:]] if isinstance(v, list) and v else moved(v) for n, v in hold.items()}
+    return out
+
+
 def _server_conditions(s: Server, now: datetime,
                        web_err: tuple[float, float, int, dict, float] | None = None,
                        pod_names: dict[str, str] | None = None,
@@ -8739,6 +8759,11 @@ async def _evaluate_servers_serial(
         blind = unobserved.kinds(rep)  # что отчет не показал: состояние этих видов не трогаем
         backup_host = _bsrv_role(rep, s) or bsrv_mirror.is_mirror(s)
         reset = {}
+        if talking and report_fresh and not report_epoch:
+            # данные вида снова целые: время без них в выдержку отбоя не идет, накопленное до них остается
+            for state_key, value in _calm_resumed(st, blind, now).items():
+                apply(s.id, state_key, value)
+                reset[state_key] = value
         if talking and report_fresh:
             retired = ["disk_slow"] if backup_host else ["backup_transfer"]
             if backup_host and st.get("pressure_res") == "io":
@@ -8844,8 +8869,17 @@ async def _evaluate_servers_serial(
         # "снова в норме" ровно тогда, когда нода пропала (и после каждого деплоя панели).
         # Unknown time cannot fill the recovery hold. Missing/stale helper data,
         # an incomplete source and an offline node break continuous confirmation.
+        # Поле вида выброшено приемом, а беды по остальным данным не видно - выдержка на паузе
+        # (<вид>_blind - с какого момента): иначе запись, кривая через раз, не дала бы отбоя никогда
+        paused = {k for k in blind if st.get(k) and talking and report_fresh and not report_epoch
+                  and (k in _OWN_SETTLE or k not in conds or conds[k][1].get("cool")
+                       or not conds[k][0] and not _pending(conds[k][1]))}
+        for k in blind | {x[:-6] for x in st if x.endswith("_blind")}:
+            at = (st.get(f"{k}_blind") or now.isoformat()) if k in paused else None
+            if k in settings_store.SERVER_ALERT_KINDS and st.get(f"{k}_blind") != at:
+                apply(s.id, f"{k}_blind", at)
         for state_key in list(st):
-            if not st.get(state_key):
+            if not st.get(state_key) or state_key[:-5] in paused:
                 continue
             kind = (state_key[:-5] if state_key.endswith(("_calm", "_cool"))
                     else "web_5xx" if state_key == "web_5xx_since" else "")
@@ -8952,8 +8986,12 @@ async def _evaluate_servers_serial(
             if "avg" in cx and st.get(f"{k}_avg") != cx["avg"]:
                 apply(s.id, f"{k}_avg", cx["avg"])
             # выдержка отбоя упавших юнитов: с какого момента юнита нет среди упавших
-            if "hold" in cx and (st.get(f"{k}_hold") or {}) != cx["hold"]:
-                apply(s.id, f"{k}_hold", cx["hold"] or None)
+            if "hold" in cx:
+                hold = dict(cx["hold"])
+                if k in paused:  # выдержка пропавших - на паузе, а не вышла
+                    hold |= {n: v for n, v in (st.get(f"{k}_hold") or {}).items() if n not in hold and n not in cx.get("sig", ())}
+                if (st.get(f"{k}_hold") or {}) != hold:
+                    apply(s.id, f"{k}_hold", hold or None)
             # виды сроков кластера, о которых открыт алерт (kube_expiry.near_kinds)
             if "kinds" in cx and (st.get(f"{k}_kinds") or []) != cx["kinds"]:
                 apply(s.id, f"{k}_kinds", cx["kinds"] or None)
@@ -8990,7 +9028,7 @@ async def _evaluate_servers_serial(
         # These kinds own their per-object recovery hold and bypass _SETTLE_S.
         # A missing source must invalidate that hold as well as the common calm.
         for key in _OWN_SETTLE:
-            if st.get(f"{key}_hold") and (
+            if st.get(f"{key}_hold") and key not in paused and (
                 not talking or not report_fresh or key not in conds
                 or not conds[key][1].get("_complete", True)
             ):

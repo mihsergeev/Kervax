@@ -276,7 +276,7 @@ async def _fleet(tmp_path, monkeypatch, make, spoils, ticks, back=0, since=0, un
                     if srv.name in spoils and since <= i < until:
                         spoils[srv.name](rep)
                         rep = _taken(rep)
-                        assert rep.get(INGEST_KEY), srv.name
+                        assert rep.get(INGEST_KEY) or srv.name in ("odd", "even"), srv.name
                     srv.last_seen, srv.last_report = t, rep
                 await s.commit()
             await collector.evaluate_servers(factory, cfg, t)
@@ -378,6 +378,45 @@ async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, 
 
     assert any(e[2] for e in each("web-a"))
     assert {n: each(n) for n in spoils if each(n) != each("web-a")} == {}
+
+
+# у вида один алерт на сервер (или своя выдержка внутри вида)
+WHOLE = [c for c in CASES if c not in EACH and c not in ("brokers", "jobs")]
+
+
+def _first(spoils):
+    return next((v for k, v in spoils.items() if k.startswith("bad-")), next(iter(spoils.values())))
+
+
+def _each_other(bad, when=0):
+    """Порча через отчет."""
+    seen = []
+
+    def do(rep):
+        seen.append(1)
+        if len(seen) % 2 == when:
+            bad(rep)
+    return do
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("case", WHOLE)
+async def test_neighbour_spoiled_every_other_report_only_delays_the_recovery(tmp_path, monkeypatch, case):
+    """Время кривых отчетов в выдержку отбоя не идет, но и накопленного по целым не сбрасывает."""
+    make, bad = CASES[case][0], _first(_spoils(case))
+    log = await _fleet(tmp_path, monkeypatch, make, {"odd": _each_other(bad), "even": _each_other(bad, 1)}, 27, back=60)
+    ends = {n: {e[1]: e[0] for e in log[n] if e[2]} for n in log}
+    assert ends["web-a"] and set(ends["odd"]) == set(ends["even"]) == set(ends["web-a"])
+    assert all(ends[n][k] >= at for n in ("odd", "even") for k, at in ends["web-a"].items())
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("case", WHOLE)
+async def test_trouble_seen_in_whole_reports_never_closes(tmp_path, monkeypatch, case):
+    """Кривая через отчет - сама больная запись: в целых отчетах беда видна, отбоя нет."""
+    make, bad = CASES[case][0], _first(_spoils(case, 1, -1))
+    log = await _fleet(tmp_path, monkeypatch, make, {"odd": _each_other(bad), "even": _each_other(bad, 1)}, 80, since=BEFORE + 27)
+    assert {n: log[n] for n in ("odd", "even") if log[n] != log["web-a"]} == {}
 
 
 async def _post(client, ah, rep):
