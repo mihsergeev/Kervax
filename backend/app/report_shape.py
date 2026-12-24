@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import math
 
+from app.report_data import LOST_KEY
+
 # путь -> поля. s - строка, n - число, o - список объектов, l - список строк, m - объект с объектами
 # внутри, r - поле, без которого элемент списка не нужен. "x[]" - каждый объект списка x, "x{}" - каждый
 # объект внутри объекта x
@@ -61,7 +63,8 @@ _FIELDS: dict[str, dict[str, str]] = {
     "extras.disk-health.disks[]": {"s": "dev model serial type err health crit"},
     "extras.disk-health.missing[]": {"s": "dev"},
     "extras.disk-usage": {"o": "fs items"},
-    "extras.units": {"o": "units"},
+    "extras.units": {"o": "units restarting"},
+    "extras.units.restarting[]": {"s": "unit", "n": "n"},
     "extras.web-rate": {"o": "logs"},
     "extras.queues": {"o": "brokers"},
     "extras.queues.brokers[]": {"o": "queues"},
@@ -113,7 +116,8 @@ def _fit(v, kind: str):
     if kind == "m":
         if type(v) is not dict:
             return _GONE
-        return v if all(type(x) is dict for x in v.values()) else {k: x for k, x in v.items() if type(x) is dict}
+        return v if all(type(x) is dict for x in v.values()) else {
+            k: x if type(x) is dict else {LOST_KEY: ["*"]} for k, x in v.items()}
     if type(v) is not list:
         return _GONE
     want = dict if kind == "o" else str
@@ -131,7 +135,15 @@ def _lacks(x: dict, need: tuple[str, ...]) -> bool:
     return any(x.get(f) is None or x[f] == "__proto__" for f in need)
 
 
-def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
+def _mark(rec: dict | None, field: str) -> None:
+    """Записи списка - какое ее поле выброшено: по ней не судят, соседние - как обычно (app/unobserved.py)."""
+    if rec is not None:
+        was = rec.get(LOST_KEY)
+        rec[LOST_KEY] = [*(was if type(was) is list else []), field][-20:]
+
+
+def _walk(obj: dict, node: dict, path: str, bad: list[str], rec: dict | None = None, top: str = "") -> None:
+    """rec - запись списка, внутри которой мы сейчас, top - ее поле, в которое спустились."""
     for f, kind in node["kinds"].items():
         if f not in obj:
             continue
@@ -146,18 +158,19 @@ def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
             if kind in "sn":
                 continue  # число строкой и наоборот: данные на месте
         bad.append(path + f)
+        _mark(rec, top or f)
     for part, sub in node["sub"].items():
         v = obj.get(part)
         if type(v) is dict:
-            _walk(v, sub, f"{path}{part}.", bad)
+            _walk(v, sub, f"{path}{part}.", bad, rec, top or part)
             for x in v.values() if "{}" in sub["sub"] else ():
                 if type(x) is dict:
-                    _walk(x, sub["sub"]["{}"], f"{path}{part}.", bad)
+                    _walk(x, sub["sub"]["{}"], f"{path}{part}.", bad, x)
         elif type(v) is list and "[]" in sub["sub"]:
             item = sub["sub"]["[]"]
             for x in v:
                 if type(x) is dict:
-                    _walk(x, item, f"{path}{part}.", bad)
+                    _walk(x, item, f"{path}{part}.", bad, x)
             if item["need"] and any(type(x) is dict and _lacks(x, item["need"]) for x in v):
                 obj[part] = [x for x in v if type(x) is not dict or not _lacks(x, item["need"])]
                 bad.append(path + part)

@@ -1,7 +1,7 @@
 """Opt-in Qdrant monitoring using the agent's bounded, read-only metadata."""
 from __future__ import annotations
 
-from app import tg_fmt
+from app import tg_fmt, unobserved
 
 
 def observe(rep: dict, previous: list | None = None) -> tuple[list[tuple[int, str, str]], bool]:
@@ -12,6 +12,9 @@ def observe(rep: dict, previous: list | None = None) -> tuple[list[tuple[int, st
     complete = True
     for service in items:
         if not isinstance(service, dict) or service.get("kind") != "qdrant":
+            continue
+        if "source" in unobserved.lost(service):
+            complete = False  # чей это Qdrant, неизвестно
             continue
         source = str(service.get("source") or "")[:256]
         key = source or "Qdrant"

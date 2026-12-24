@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from app import tg_fmt
+from app import tg_fmt, unobserved
 from app import vpn as vpn_mod
 from app.models import Server
 
@@ -148,7 +148,7 @@ def update(state: dict | None, rep: dict, now: datetime) -> dict:
     seen = set()
     for c in _clients(rep):
         k = _ckey(c)
-        if k.endswith("|") or k in seen:
+        if k.endswith("|") or k in seen or unobserved.lost(c):
             continue
         seen.add(k)
         tot = _total(c)

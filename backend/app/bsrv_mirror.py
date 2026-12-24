@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import String, cast, or_, select
 
-from app import report_data
+from app import report_data, unobserved
 from app.models import BackupCommand, Server
 
 AGENT_MIN = "2.57"        # агент знает команды mirror_allow и mirror
@@ -271,7 +271,7 @@ def copy_problems(rep: dict, now: datetime) -> dict[str, tuple[int, str]]:
     ts = now.timestamp()
     cur = str(rep.get("current") or "") if rep.get("running") else ""
     for c in rep.get("copies") or []:
-        if not isinstance(c, dict):
+        if not isinstance(c, dict) or unobserved.lost(c):
             continue
         key = f"{c.get('src')}/{c.get('repo')}"
         if c.get("frozen"):

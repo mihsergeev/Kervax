@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from app import fixed, podnames, tg_fmt
+from app import fixed, podnames, tg_fmt, unobserved
 from app.models import Server
 from app.queue_watch import times_usual, where_short, where_text
 
@@ -248,7 +248,7 @@ def update(st: dict | None, rep: dict, now: datetime) -> dict:
         k = key(x)
         seen.add(k)
         e = st.get(k) or {}
-        if e.get("t") == minute:
+        if e.get("t") == minute or unobserved.lost(x):
             continue
         evs = [dict(v) for v in (e.get("ev") or []) if isinstance(v, dict)]
         hot = e.get("hot") if _hot(x) else None
@@ -266,7 +266,8 @@ def update(st: dict | None, rep: dict, now: datetime) -> dict:
             last["lvl"] = max(int(last.get("lvl") or 0), lvl)
         evs = [v for v in evs if (now - (_ts(v.get("to")) or now)).total_seconds() <= EV_KEEP][-EV_MAX:]
         st[k] = {"t": minute, "hot": hot, "ev": evs}
-    for k in [k for k in st if k not in seen]:
+    blind = "log_errors" in unobserved.kinds(rep)  # какой-то лог не прочитан: пропавший мог быть им
+    for k in [k for k in st if k not in seen and not blind]:
         # лог пропал из отчета: ошибок за сутки нет, авария кончилась
         evs = [v for v in st[k].get("ev") or [] if isinstance(v, dict)
                and (now - (_ts(v.get("to")) or now)).total_seconds() <= EV_KEEP]

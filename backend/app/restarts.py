@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-from app import fixed, podnames
+from app import fixed, podnames, unobserved
 from app.models import Server
 
 WINDOW = 86400  # сутки
@@ -55,10 +55,10 @@ def targets(rep: dict) -> dict[str, int]:
     dk = (rep or {}).get("docker") or {}
     if dk.get("access"):
         for c in dk.get("containers") or []:
-            if isinstance(c, dict) and c.get("name"):
+            if isinstance(c, dict) and c.get("name") and "restarts" not in unobserved.lost(c):
                 out["docker:" + str(c["name"])] = int(c.get("restarts") or 0)
     for p in podnames.inventory(rep):
-        if p.get("owner") in _POD_OWNERS and p.get("name"):
+        if p.get("owner") in _POD_OWNERS and p.get("name") and not unobserved.lost(p) & {"ns", "restarts"}:
             out[f"pod:{p.get('ns') or '?'}/{p['name']}"] = int(p.get("restarts") or 0)
     return out
 
@@ -135,8 +135,9 @@ def update(state: dict | None, rep: dict, now: datetime) -> dict:
     old = state if isinstance(state, dict) else {}
     pods = _pods(rep)
     new = {k: step(old.get(k), rc, now, _last_of(pods.get(k)), k.startswith("pod:")) for k, rc in targets(rep).items()}
-    has_docker = bool(((rep or {}).get("docker") or {}).get("access"))
-    has_pods = podnames.inventory_known((rep or {}).get("kube") or {})
+    blind = unobserved.kinds(rep)  # у кого-то выброшен счетчик: его прежние перезапуски остаются
+    has_docker = bool(((rep or {}).get("docker") or {}).get("access")) and "docker_restarts" not in blind
+    has_pods = podnames.inventory_known((rep or {}).get("kube") or {}) and "kube_restarts" not in blind
     for k, v in old.items():
         if k not in new and ((k.startswith("docker:") and not has_docker) or (k.startswith("pod:") and not has_pods)):
             new[k] = v

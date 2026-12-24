@@ -2563,13 +2563,16 @@ _POD_OWNERS = frozenset({"Deployment", "StatefulSet", "ReplicaSet", "DaemonSet"}
 _POD_FINISHED = frozenset({"Succeeded", "Failed"})
 
 
+_POD_NEED = {"ns", "name", "ctrl", "phase", "ready"}  # без них о поде не судить (app/unobserved.py)
+
+
 def kube_bad_pods(rep: dict) -> list[dict]:
     """Поды, которые должны работать и не работают: не поднялись, падают в цикле или
     работают, но не готовы. Выдержка (alert_sustain_seconds) отсекает обычный выкат:
     новый под несколько минут не готов, и это не авария."""
     out = []
     for p in podnames.inventory(rep):
-        if p.get("owner") not in _POD_OWNERS or p.get("phase") in _POD_FINISHED:
+        if p.get("owner") not in _POD_OWNERS or p.get("phase") in _POD_FINISHED or unobserved.lost(p) & _POD_NEED:
             continue
         # ready is False, а не falsy: агент, который поля не шлёт, иначе дал бы алерт
         # про каждый работающий под
@@ -3216,7 +3219,7 @@ def cron_job_items(rep: dict, now: datetime, dumps: bool, state: dict | None = N
     поломка). state - alert_state сервера: по нему видно, что расписание недавно сменилось."""
     out: dict[str, dict] = {}
     for cj in kube_cron.cronjobs(rep):
-        if _looks_dump_cron(cj) != dumps:
+        if unobserved.lost(cj) & kube_cron.NEED or _looks_dump_cron(cj) != dumps:
             continue
         try:
             it = kube_cron.issue(rep, cj, now, state, dumps)
@@ -4338,7 +4341,7 @@ def dns_slow_servers(d: dict) -> list[dict]:
     """Резолверы, которые отвечают дольше порога или не отвечают."""
     out = []
     for x in d.get("servers") or []:
-        if not isinstance(x, dict) or not x.get("addr"):
+        if not isinstance(x, dict) or not x.get("addr") or "ms" in unobserved.lost(x):
             continue
         ms = int(x.get("ms") if x.get("ms") is not None else -1)
         if ms < 0 or ms > _DNS_SLOW_MS:
@@ -4630,6 +4633,8 @@ def kube_node_problems(rep: dict) -> list[str]:
     for n in kube.get("nodes") or []:
         if not isinstance(n, dict):
             continue
+        if "name" in unobserved.lost(n):
+            continue
         name = n.get("name") or "?"
         if n.get("ready") is False:
             out.append(f"нода {name} не готова (NotReady)")
@@ -4786,7 +4791,9 @@ def net_problems(rep: dict) -> list[tuple[int, str, str]]:
     # за VPN на ноде-входе давал "28% сегментов уходят повторно" при чистой сети (агент 2.30+)
     syn = min(_num(tcp.get("syn_retrans")), again)
     sent, again = max(sent - syn, 0.0), again - syn
-    if sent >= _RETRANS_MIN_OUT and again / sent * 100 >= _RETRANS_PCT:
+    # без адреса или счета получателя не понять, не один ли он дает все потери
+    who = not unobserved.nameless(rep, "tcp.peers", "ip", "retrans")
+    if who and sent >= _RETRANS_MIN_OUT and again / sent * 100 >= _RETRANS_PCT:
         peers, top = retrans_peers(tcp)
         if not (peers and top >= _PEER_DOMINANT):
             txt = f"TCP теряет пакеты: {again / sent * 100:.0f}% уходит повторно"
@@ -4799,7 +4806,7 @@ def net_problems(rep: dict) -> list[tuple[int, str, str]]:
         out.append((1, "listen", f"сервис не успевает принимать соединения: очередь accept "
                                  f"переполняется {n} {_plural(n, 'раз', 'раза', 'раз')} в секунду"))
     for i in rep.get("net_ifaces") or []:
-        if not isinstance(i, dict):
+        if not isinstance(i, dict) or "if" in unobserved.lost(i):
             continue
         name = str(i.get("if") or "?")
         errs, drops = _num(i.get("errs")), _num(i.get("drops"))
@@ -6182,7 +6189,8 @@ def group_owner(g: dict, pod_names: dict[str, str] | None = None) -> str:
 
 def spin_groups(rep: dict) -> list[dict]:
     return [g for g in (rep.get("cpu_groups") or [])
-            if isinstance(g, dict) and int(g.get("spin") or 0) >= _SPIN_MIN]
+            if isinstance(g, dict) and int(g.get("spin") or 0) >= _SPIN_MIN
+            and not unobserved.lost(g) & {"comm", "kind", "owner"}]
 
 
 def spin_text(groups: list[dict], pod_names: dict[str, str] | None = None, with_age: bool = True) -> str:
@@ -7239,7 +7247,8 @@ def dump_issues(rep: dict, now: datetime) -> tuple[list[str], str, list[str], in
     bk = rep.get("backup") or {}
     # Keep configured dumps and their saved files intact. A graceful stop suspends
     # monitoring; a missing/crashed target and a subsequent restart do not.
-    bk = {**bk, "dumps": [d for d in bk.get("dumps") or [] if not dump_paused(rep, d)]}
+    bk = {**bk, "dumps": [d for d in bk.get("dumps") or []
+                          if not dump_paused(rep, d) and not unobserved.lost(d) - {"dir", "size_bytes", "keep"}]}
     failed = sorted(_dump_label(d) for d in bk.get("dumps", []) if d.get("error_ts"))
     error_reason = dump_error_reason(bk.get("dumps", []))
     from_systemd = bk.get("ts_source") == "systemd"
@@ -7558,7 +7567,11 @@ def _server_conditions(s: Server, now: datetime,
 
     # В чат попадает устойчивый отказ конкретного ресурса, а не короткий retry.
     # Unknown прерывает pending, но не доказывает восстановление объявленного.
-    flux_items = None if "flux_down" in blind else rep.get("flux")
+    flux_items = rep.get("flux")
+    if "flux_down" in blind and isinstance(flux_items, list):
+        # ресурс, о котором не судить, - как непрочитанный: остальные открываются и закрываются сами
+        flux_items = [None if unobserved.lost(f) - {"message"} else f for f in flux_items]
+        flux_items += [None] * unobserved.nameless(rep, "flux", "kind", "where")
     if flux_items is not None or state.get("flux_down") or state.get("flux_stale") \
             or state.get("flux_down_eps") or state.get("flux_stale_eps"):
         for key, helm_only, hold in (("flux_down", False, flux_notice.DOWN_HOLD),
@@ -9756,8 +9769,8 @@ async def _evaluate_servers_serial(
         # Список Job не прочитан (403, таймаут, jobs_complete=false) - не "упавших нет": иначе
         # kube_jobs_seen опустел бы, и после сбоя упавшее за неделю пришло бы заново
         k_rep = s.last_report or {}
-        if "kube_job" not in blind and kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
-            jobs = kube_failed_jobs(k_rep)
+        if kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
+            jobs = [j for j in kube_failed_jobs(k_rep) if not unobserved.lost(j) & {"ns", "name", "ts"}]
             keys = sorted(job_logs.job_key(j) for j in jobs)
             seen = st.get("kube_jobs_seen")
             pend: dict[str, str] = {}  # ждут выдержку: {ключ: начало}, в kube_jobs_seen их еще нет
@@ -9797,6 +9810,10 @@ async def _evaluate_servers_serial(
                         fire_apply.append((s.id, "kube_jobs_tick", now.isoformat() if rest else None))
                 # остальные новые (алерт не положен) - молча в seen, старые, ушедшие из списка, - из него
                 quiet = [k for k in keys if k not in pend]
+                if "kube_job" in blind:
+                    # чья-то запись не читается: не видеть ее - не значит, что Job удалили
+                    pend = {**{k: v for k, v in was.items() if k not in keys}, **pend}
+                    quiet = sorted({*quiet, *seen} - pend.keys())
                 if quiet != sorted(seen):
                     apply(s.id, "kube_jobs_seen", quiet)
             # пропавшие до конца выдержки (удален, пересоздан, снесли namespace) уходят молча
@@ -9839,7 +9856,7 @@ async def _evaluate_servers_serial(
         # наличии restart-policy, держится ≥ sustain). Многоинстансно — своё состояние
         # на контейнер в alert_state["docker"][name]. Только онлайн-серверы с доступом к
         # сокету (у оффлайна данные протухли — это покрывает offline-алерт).
-        dk = {} if blind & {"docker_down", "docker_loop"} else (s.last_report or {}).get("docker") or {}
+        dk = (s.last_report or {}).get("docker") or {}
         online_now = seen_online(s, now)
         if dk.get("access") and online_now and (dk.get("containers") or []):
             r_down, r_loop = rules.get("docker_down"), rules.get("docker_loop")
@@ -9862,7 +9879,9 @@ async def _evaluate_servers_serial(
                         if kind == "docker_down" and not canonical and cs.get(flag):
                             cs["down_since"] = None
                         cs[flag] = canonical
-                rc = int(c.get("restarts") or 0)
+                # поля, которые прием выбросил: о том, что на них держится, по этому контейнеру не судим
+                gaps = unobserved.lost(c)
+                rc = int(c.get("restarts") or 0) if "restarts" not in gaps else cs.get("rc")
                 state = (c.get("state") or "").lower()
                 policy = (c.get("policy") or "").lower()
                 # crash-loop: копим моменты прироста RestartCount, чистим старше окна
@@ -9871,7 +9890,7 @@ async def _evaluate_servers_serial(
                     if (p := _parse_iso(ts)) and (now - p).total_seconds() <= _DOCKER_LOOP_WINDOW
                 ]
                 prev_rc = cs.get("rc")
-                if prev_rc is not None and rc > int(prev_rc) and not warm:
+                if prev_rc is not None and rc is not None and rc > int(prev_rc) and not warm:
                     # был ≥1 рестарт с прошлого тика. На прогреве после включения не считаем:
                     # контейнер падал, пока не встала база, - это загрузка, не цикл
                     loops.append(now.isoformat())
@@ -9894,7 +9913,7 @@ async def _evaluate_servers_serial(
                            "_instance": name}
                     fires.append(srv_fire(s, "docker_loop", r_loop, ctx))
                     cs["alerted_loop"] = True
-                elif was_loop and not loops:  # рестарты прекратились
+                elif was_loop and not loops and "restarts" not in gaps:  # рестарты прекратились
                     # Отметку снимаем всегда, отбой шлем только по живому правилу: иначе контейнер,
                     # заглушенный посреди алерта, навсегда оставался "в цикле" на главной.
                     if loop_rec:
@@ -9910,7 +9929,9 @@ async def _evaluate_servers_serial(
                 down_rec = (r_down and r_down["enabled"] and "docker_down" not in own_mutes and _rule_scope_ok(r_down, s)
                             and name not in dm_down)
                 down_ok = down_rec and "docker_down" not in mutes
-                if is_down:
+                if gaps & {"state", "policy", "err", "exit"} or "restarts" in gaps and policy == "on-failure":
+                    pass  # лежит ли он, не узнать: состояние прежнее
+                elif is_down:
                     since = cs.get("down_since") or now.isoformat()
                     cs["down_since"] = since
                     started = _parse_iso(since)
@@ -9935,7 +9956,8 @@ async def _evaluate_servers_serial(
                         cs["alerted_down"] = False
                 dstate[name] = cs
             # контейнеры, пропавшие из списка (удалены/пересозданы) — чистим состояние
-            for gone in [n for n in dstate if n not in seen_names]:
+            nameless = unobserved.nameless(s.last_report or {}, "docker.containers", "name")
+            for gone in [n for n in dstate if n not in seen_names and not nameless]:
                 dstate.pop(gone, None)
             if dstate != (st.get("docker") or {}):
                 apply(s.id, "docker", dstate)
@@ -9943,7 +9965,7 @@ async def _evaluate_servers_serial(
         # Юниты systemd в цикле перезапусков (helper units-setup 0.2). Состояние - на каждый юнит
         # в alert_state["unit_loops"]: приросты счетчика за окно и отметка, что алерт ушел. Блок
         # протух или helper старый - состояние не трогаем: молчание не значит, что цикл кончился.
-        rs = units_restarting(s.last_report or {}) if online_now and "unit_loop" not in blind else None
+        rs = units_restarting(s.last_report or {}) if online_now else None
         if rs is not None:
             ul_rule = rules.get("unit_loop")
             ul_rec = bool(ul_rule and ul_rule["enabled"] and "unit_loop" not in own_mutes and _rule_scope_ok(ul_rule, s))
@@ -9958,6 +9980,8 @@ async def _evaluate_servers_serial(
             for u in rs:
                 name = str(u["unit"])
                 seen_u.add(name)
+                if "n" in unobserved.lost(u):
+                    continue
                 cs = unit_loop_step(ustate.get(name), _int(u.get("n")), now)
                 if warm and not cs["alerted"]:
                     cs["hits"] = []  # перезапуски на прогреве - загрузка, не цикл (как у контейнеров)
@@ -9979,7 +10003,8 @@ async def _evaluate_servers_serial(
                     cs["alerted"] = False
                 ustate[name] = cs
             # юнит пропал из списка: счетчик обнулили ручным restart, юнит убрали, перезагрузка
-            for gone in [n for n in ustate if n not in seen_u]:
+            nameless = unobserved.nameless(s.last_report or {}, "extras.units.restarting", "unit")
+            for gone in [n for n in ustate if n not in seen_u and not nameless]:
                 cs = ustate.pop(gone)
                 if cs.get("alerted") and ul_rec and gone not in muted_u:
                     recoveries.append(instance_back(s, "unit_loop", gone, f"{gone} больше не перезапускается"))
@@ -9989,13 +10014,12 @@ async def _evaluate_servers_serial(
         # Счетчики перезапусков контейнеров и подов за сутки (restarts): по ним условия
         # docker_restarts и kube_restarts на следующем тике
         if online_now:
-            if not blind & {"docker_restarts", "kube_restarts"}:
-                rstate = srv_restarts.update(st.get("restarts"), s.last_report or {}, now)
-                if rstate != (st.get("restarts") or {}):
-                    apply(s.id, "restarts", rstate)
+            rstate = srv_restarts.update(st.get("restarts"), s.last_report or {}, now)
+            if rstate != (st.get("restarts") or {}):
+                apply(s.id, "restarts", rstate)
             # расписания CronJob: сменившееся расписание - не "не отработал" (kube_cron.track).
             # Неполный список (403, таймаут, нет доступа) - не "все CronJob удалены": cron_sched не трогаем
-            if "kube_cron" not in blind and kube_cron.complete(s.last_report) and (kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY)):
+            if kube_cron.complete(s.last_report) and (kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY)):
                 cstate = kube_cron.track(st.get(kube_cron.STATE_KEY), s.last_report, now)
                 if cstate != (st.get(kube_cron.STATE_KEY) or {}):
                     apply(s.id, kube_cron.STATE_KEY, cstate)
@@ -10004,21 +10028,20 @@ async def _evaluate_servers_serial(
             if lstate is not None and lstate != (st.get("listen_hist") or {}):
                 apply(s.id, "listen_hist", lstate)
             # суточные минимумы памяти контейнеров, подов и процессов (mem_trend)
-            if "mem_leak" not in blind:
-                mstate = mem_trend.update(st.get("mem_trend"), s.last_report or {}, now, cfg.get("tz") or "Europe/Moscow")
-                if mstate != (st.get("mem_trend") or {}):
-                    apply(s.id, "mem_trend", mstate)
+            mstate = mem_trend.update(st.get("mem_trend"), s.last_report or {}, now, cfg.get("tz") or "Europe/Moscow")
+            if mstate != (st.get("mem_trend") or {}):
+                apply(s.id, "mem_trend", mstate)
             # эпизоды у лимита памяти по каждому контейнеру и поду (mem_limit)
-            mlstate = None if "mem_limit" in blind else mem_limit.update(st.get("memlim"), s.last_report or {}, now, pod_names)
+            mlstate = mem_limit.update(st.get("memlim"), s.last_report or {}, now, pod_names)
             if mlstate is not None and mlstate != (st.get("memlim") or {}):
                 apply(s.id, "memlim", mlstate)
             # счетчики трафика клиентов VPN раз в 5 минут: сколько клиент прокачал за 3 часа (vpn_flow)
-            if "vpn_torrent" not in blind and (vpn_flow.has_clients(s.last_report or {}) or st.get(vpn_flow.STATE_KEY)):
+            if vpn_flow.has_clients(s.last_report or {}) or st.get(vpn_flow.STATE_KEY):
                 vstate = vpn_flow.update(st.get(vpn_flow.STATE_KEY), s.last_report or {}, now)
                 if vstate != (st.get(vpn_flow.STATE_KEY) or {}):
                     apply(s.id, vpn_flow.STATE_KEY, vstate)
             # ход очередей: растет и не разбирается (queue_watch)
-            if "queue_stuck" not in blind and (queue_watch.queues(s.last_report or {}) or st.get("qwatch")):
+            if queue_watch.queues(s.last_report or {}) or st.get("qwatch"):
                 qw = queue_watch.update(st.get("qwatch"), s.last_report or {}, now,
                                         {str(k) for k in st.get("queue_stuck_sig") or []})
                 if qw != (st.get("qwatch") or {}):
@@ -10033,8 +10056,10 @@ async def _evaluate_servers_serial(
                 if lat != (st.get("llm_lat") or {}):
                     apply(s.id, "llm_lat", lat)
             # с какого момента воркеры падают и поднимаются: алерт только после выдержки (workers.loop_update)
-            if "workers" not in blind and (workers_mod.block(s.last_report or {}) is not None or st.get(workers_mod.LOOP_STATE)):
+            if workers_mod.block(s.last_report or {}) is not None or st.get(workers_mod.LOOP_STATE):
                 wl = workers_mod.loop_update(st.get(workers_mod.LOOP_STATE), s, now)
+                if "workers" in blind:
+                    wl = unobserved.carry(st.get(workers_mod.LOOP_STATE), wl)
                 if wl != (st.get(workers_mod.LOOP_STATE) or {}):
                     apply(s.id, workers_mod.LOOP_STATE, wl)
             # прогоны дампов баз: сколько и когда дамп обычно идет (db_health.dump_update)
@@ -10044,7 +10069,7 @@ async def _evaluate_servers_serial(
                 if dstate != (st.get(db_health.DUMP_STATE) or {}):
                     apply(s.id, db_health.DUMP_STATE, dstate)
             # всплески ошибок в логах за сутки и сколько держится авария (log_errors.update)
-            if "log_errors" not in blind and (log_errors.block(s.last_report or {}) is not None or st.get("logerr_ev")):
+            if log_errors.block(s.last_report or {}) is not None or st.get("logerr_ev"):
                 lev = log_errors.update(st.get("logerr_ev"), s.last_report or {}, now)
                 if lev != (st.get("logerr_ev") or {}):
                     apply(s.id, "logerr_ev", lev)
@@ -10052,7 +10077,7 @@ async def _evaluate_servers_serial(
         # Очереди RabbitMQ: алертим те, что переросли свой порог. Состояние — на
         # КАЖДУЮ очередь: очередей десятки, и одна разбухшая не должна глушить
         # остальные, а вернувшаяся в норму обязана дать отбой сама по себе.
-        qr = None if "queue" in blind else rules.get("queue")
+        qr = rules.get("queue")
         # под заглушкой сервисных (svc_mute) блок идет ради отбоя объявленного, новое не шлется
         if online_now and qr and qr["enabled"] and "queue" not in own_mutes and _rule_scope_ok(qr, s):
             qstate = dict(st.get("queues") or {})
@@ -10064,10 +10089,12 @@ async def _evaluate_servers_serial(
             for b in queue_watch.brokers(s.last_report or {}):
                 src = b["source"]
                 for q in b["queues"]:
-                    if not isinstance(q, dict):
+                    if not isinstance(q, dict) or not q.get("name"):
                         continue
                     key = queue_key(src, q)
                     seen_q.add(key)
+                    if b.get("lost") or unobserved.lost(q) & queue_watch.NEED:
+                        continue  # глубина, имя или брокер неизвестны
                     thr = queue_threshold(s, key)
                     # порога нет — очередь не сторожим; заглушенная (насовсем или на время) молчит,
                     # состояние держим: после мьюта переполненная не придет второй раз
@@ -10099,9 +10126,9 @@ async def _evaluate_servers_serial(
                             f"очередь {q.get('name') or '?'} снова в норме, {depth}"))
                         qstate[key] = False
             # очередь удалили/переименовали — состояние по ней больше не нужно
-            for gone in [k for k in qstate if k not in seen_q]:
+            for gone in [k for k in qstate if k not in seen_q and "queue" not in blind]:
                 qstate.pop(gone, None)
-            for gone in [k for k in qsince if k not in seen_q]:
+            for gone in [k for k in qsince if k not in seen_q and "queue" not in blind]:
                 qsince.pop(gone, None)
             if qstate != (st.get("queues") or {}):
                 apply(s.id, "queues", qstate)
@@ -10130,7 +10157,17 @@ async def _evaluate_servers_serial(
         bsrv_ext_ts = ((s.last_report or {}).get("extras") or {}).get(BSRV_EXTRA_KEY) or {}
         bsrv_ext_ts = bsrv_ext_ts.get("ts") if isinstance(bsrv_ext_ts, dict) else None
         bsrv_clock = (s.last_report or {}).get("clock_unix")
-        bsrv_obs = online_now and report_fresh and bool(bsrv_rot.get("present")) and "backup_repo" not in blind
+        bsrv_obs = (online_now and report_fresh and bool(bsrv_rot.get("present"))
+                    and "backup_repo" not in unobserved.silent(s.last_report))
+        # у каких-то репозиториев прием выбросил поля: их не судим, а отбой вида ждет (names дополняем
+        # объявленными)
+        bsrv_blind = "backup_repo" in blind
+        bsrv_rot = unobserved.whole_repos(s.last_report or {})
+        bsrv_seen_now = {r.get("name") for r in bsrv_rot.get("repos") or []}
+
+        def bsrv_kept(old) -> dict:
+            """Счетчики репозиториев, о которых сейчас не судим"""
+            return {k: v for k, v in (old or {}).items() if bsrv_blind and k not in bsrv_seen_now}
         if bsrv_obs and bsrv_repos:
             if len(bsrv_repos) != st.get("bsrv_repos_n"):
                 apply(s.id, "bsrv_repos_n", len(bsrv_repos))
@@ -10156,6 +10193,7 @@ async def _evaluate_servers_serial(
             rot_arch = s.backup_repo_archive or {}
             over, seen_over = rotation_overflow(
                 bsrv_rot, dict(st.get("rotation_over") or {}), now, rot_ext, rot_arch)
+            seen_over = {**bsrv_kept(st.get("rotation_over")), **seen_over}
             if seen_over != (st.get("rotation_over") or {}):
                 apply(s.id, "rotation_over", seen_over)
             # одна строка на репозиторий: старье и "удалений нет" у него обычно одна беда
@@ -10166,7 +10204,7 @@ async def _evaluate_servers_serial(
                 shown = ", ".join(stale[:6]) + (f" и ещё {len(stale) - 6}" if len(stale) > 6 else "")
                 fires.append(srv_fire(s, "backup_rotation", rot_r, {"repos": shown, "names": [x.split(" (")[0] for x in stale]}))
                 fire_apply.append((s.id, "rotation_stale", 1))
-            elif not stale and was_stale:
+            elif not stale and was_stale and not bsrv_blind:
                 # Набор опустел, потому что человек убрал репозитории из учета (архив, мьют), а не
                 # потому что ротация заработала: отбой "снова вычищает" был бы неправдой
                 raw_over, _seen = rotation_overflow(bsrv_rot, dict(st.get("rotation_over") or {}), now, rot_ext, {})
@@ -10181,7 +10219,7 @@ async def _evaluate_servers_serial(
         # Висячий лок дольше суток: чистка и проверка репозитория не идут. Раньше он был
         # одной из причин backup_repo и терялся в общем списке, без возраста и без того,
         # что из него следует. Шлем при появлении нового залоченного репозитория.
-        bsrv = (s.last_report or {}).get("backup_server") or {}
+        bsrv = bsrv_rot
         lr = rules.get("backup_lock")
         if (bsrv_obs and not bsrv.get("storage_unavailable")
                 and bsrv_mirror.bsrv_report(s, now) is not None and "backup_lock" not in mutes):
@@ -10189,6 +10227,7 @@ async def _evaluate_servers_serial(
             names = [n for n, _d in locks]
             prev = st.get("backup_locks") if isinstance(st.get("backup_locks"), dict) else {}
             prev_names = list(prev.get("repos") or [])
+            names = sorted({*names, *prev_names}) if bsrv_blind else names
             prev_ts = float(prev.get("ts") or 0)
             lock_ok = lr and lr["enabled"] and _rule_scope_ok(lr, s)
             fresh = set(names) - set(prev_names)
@@ -10197,10 +10236,10 @@ async def _evaluate_servers_serial(
                 shown = ", ".join(items[:6]) + (f" и еще {len(items) - 6}" if len(items) > 6 else "")
                 fires.append(srv_fire(s, "backup_lock", lr, {"repos": shown, "names": sorted(fresh)}))
                 fire_apply.append((s.id, "backup_locks", {"repos": names, "ts": now.timestamp()}))
-            elif locks and prev_names and names != prev_names:
+            elif names and prev_names and names != prev_names:
                 # набор сузился: запоминаем молча, иначе вернувшийся лок не считался бы новым
                 apply(s.id, "backup_locks", {"repos": names, "ts": prev_ts})
-            elif not locks and prev_names:
+            elif not names and prev_names:
                 recoveries.append(_server_alert_text(
                     "backup_lock", s.name, "висячих локов в репозиториях больше нет",
                     srv_url(s, "backup_lock"), recovery=True, group=s.group_name or ""))
@@ -10213,6 +10252,7 @@ async def _evaluate_servers_serial(
                                 s.backup_repo_archive)
             prev = st.get("backup_checks") if isinstance(st.get("backup_checks"), dict) else {}
             prev_names = list(prev.get("repos") or [])
+            bad = sorted({*bad, *prev_names}) if bsrv_blind else bad
             prev_ts = float(prev.get("ts") or 0)
             fresh = sorted(set(bad) - set(prev_names))
             if fresh and cr and cr["enabled"] and _rule_scope_ok(cr, s):
@@ -10232,22 +10272,21 @@ async def _evaluate_servers_serial(
         # отбой - когда все копии снова в порядке.
         mr = rules.get("backup_mirror")
         mirror_report = bsrv_mirror.mirror_report(s, now)
-        if (online_now and report_fresh and mirror_report is not None and "backup_mirror" not in blind
-                and "backup_mirror" not in mutes):
+        if online_now and report_fresh and mirror_report is not None and "backup_mirror" not in mutes:
             mp = bsrv_mirror.copy_problems(mirror_report, now)
             prev = st.get("backup_mirror") if isinstance(st.get("backup_mirror"), dict) else {}
             prev_keys = list(prev.get("keys") or [])
             prev_ts = float(prev.get("ts") or 0)
-            keys = sorted(mp)
+            keys = sorted({*mp, *prev_keys} if "backup_mirror" in blind else mp)
             fresh = sorted(set(keys) - set(prev_keys))
             if fresh and mr and mr["enabled"] and _rule_scope_ok(mr, s):
                 txt = [t for _l, t in sorted((mp[k] for k in fresh), key=lambda x: -x[0])]
                 fires.append(srv_fire(s, "backup_mirror", mr, {
                     "copies": "; ".join(txt[:4]) + (f" и еще {len(txt) - 4}" if len(txt) > 4 else ""), "names": fresh}))
                 fire_apply.append((s.id, "backup_mirror", {"keys": keys, "ts": now.timestamp()}))
-            elif mp and prev_keys and keys != prev_keys:
+            elif keys and prev_keys and keys != prev_keys:
                 apply(s.id, "backup_mirror", {"keys": keys, "ts": prev_ts})
-            elif not mp and prev_keys:
+            elif not keys and prev_keys:
                 recoveries.append(_server_alert_text(
                     "backup_mirror", s.name, "копии на резервном снова в порядке",
                     srv_url(s, "backup_mirror"), recovery=True, group=s.group_name or ""))
@@ -10262,6 +10301,7 @@ async def _evaluate_servers_serial(
                                  set(s.backup_repo_mutes or []), s.backup_repo_archive or {})
             held = st.get("prune_fail") if isinstance(st.get("prune_fail"), dict) else {}
             fails = {n: float(held.get(n) or now.timestamp()) for n, (k, _r) in cur.items() if k == "failed"}
+            fails = {**bsrv_kept(held), **fails}
             if fails != held:
                 apply(s.id, "prune_fail", fails)
             shown_now = {n: r for n, (k, r) in cur.items()
@@ -10269,6 +10309,7 @@ async def _evaluate_servers_serial(
             names = sorted(shown_now)
             prev = st.get("backup_prunes") if isinstance(st.get("backup_prunes"), dict) else {}
             prev_names = list(prev.get("repos") or [])
+            names = sorted({*names, *prev_names}) if bsrv_blind else names
             prev_ts = float(prev.get("ts") or 0)
             fresh = sorted(set(names) - set(prev_names))
             if fresh and pr and pr["enabled"] and _rule_scope_ok(pr, s):
@@ -10292,8 +10333,11 @@ async def _evaluate_servers_serial(
             cur_un = backup_unmonitored(bsrv, set(s.backup_repo_mutes or []), panel_names, now,
                                         s.backup_repo_archive or {})
             known = st.get("bsrv_clients")
+            if bsrv_blind and isinstance(known, list):
+                cur_un = sorted({*cur_un, *known})
             if not isinstance(known, list):
-                apply(s.id, "bsrv_clients", cur_un)
+                if not bsrv_blind:  # точка отсчета - только по целому списку
+                    apply(s.id, "bsrv_clients", cur_un)
             else:
                 new = [n for n in cur_un if n not in set(known)]
                 if new and ur and ur["enabled"] and _rule_scope_ok(ur, s):
@@ -10313,6 +10357,7 @@ async def _evaluate_servers_serial(
             prev = st.get("backup_repos")
             prev_names = set(prev.get("repos") or []) if isinstance(prev, dict) else set(
                 prev if isinstance(prev, list) else [])
+            probs = sorted({*probs, *prev_names}) if bsrv_blind else probs
             repo_ok = rr and rr["enabled"] and _rule_scope_ok(rr, s)
             new_names = sorted(set(probs) - prev_names)
             if new_names and repo_ok:

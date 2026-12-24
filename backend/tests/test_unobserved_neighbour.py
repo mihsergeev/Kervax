@@ -16,6 +16,15 @@ from tests.test_unobserved import _KUBE, DAY, JUNK, _taken
 STEP, BEFORE = 5, 6  # минут между отчетами; отчетов до новой беды - поле у соседа уже кривое
 
 
+def _pods(ts, n):
+    ok = {"ns": "shop", "name": "web-5d8f7c9b6d-abcde", "phase": "Running", "ready": True, "node": "w1", "reason": "",
+          "owner": "ReplicaSet", "image": "", "ctrl": "deployment/web", "msg": "", "u": "u1", "restarts": 0, "mem": 0, "cpu": 0}
+    bad = {**ok, "name": "api-7c5ddbdf54-fghij", "ctrl": "deployment/api", "u": "u2"}
+    if n:
+        bad |= {"phase": "Pending", "ready": False, "reason": "ImagePullBackOff"}
+    return {"kube": {**_KUBE, "pods": [ok, bad]}}
+
+
 def _nodes(ts, n):
     ok = {"name": "w1", "roles": "worker", "version": "v1.34.1", "ip": "10.0.0.1", "ready": True, "pressure": []}
     return {"kube": {**_KUBE, "nodes": [ok, {**ok, "name": "w2", "ip": "10.0.0.2", "ready": not n}]}}
@@ -30,6 +39,12 @@ def _expiry(ts, n):
 def _db(ts, n):
     ok = {"engine": "pg", "container": "shop-db", "version": "18", "conn_used": 5, "conn_max": 100, "dbs": [], "users": []}
     return {"db_stats": [ok, {**ok, "container": "api-db", "conn_used": 95 if n else 5}]}
+
+
+def _dns(ts, n):
+    ok = {"addr": "192.0.2.53", "err": "", "ms": 9}
+    return {"dns": {"mode": "resolved", "miss_err": "", "miss_ms": 9000 if n else 40, "miss_ts": ts - 30, "ts": ts - 5,
+                    "servers": [ok, {**ok, "addr": "198.51.100.53", "ms": 9000 if n else 9}]}}
 
 
 def _net(ts, n):
@@ -54,17 +69,113 @@ def _spin(ts, n):
     return {"cpu_groups": [ok] + ([{**ok, "comm": "chrome", "n": 47, "cpu": 4500.0, "spin": 45, "spin_age": 9 * DAY}] if n else [])}
 
 
+def _docker(ts, n):
+    ok = {"id": "c1", "name": "shop-web", "image": "nginx:1.29", "policy": "always", "exit": 0, "err": "", "state": "running",
+          "status": "Up 2 days", "health": "", "restarts": 0, "mem": 0, "cpu": 0, "img_ver": "", "unit": "", "img_created": 0,
+          "compose": {}, "ports": [], "binds": [], "caps": [], "ro": [], "vols": []}
+    down, loop, slow = ({**ok, "id": x, "name": x} for x in ("shop-db", "shop-cron", "shop-mail"))
+    if n:
+        down |= {"state": "created", "status": "Created", "err": "port is already allocated", "exit": 128}
+    # у одного счетчик растет каждый отчет, у другого раз в 20 минут
+    return {"docker": {"present": True, "access": True, "containers_complete": True, "version": "29.1", "containers": [
+        ok, down, {**loop, "restarts": 100 + n}, {**slow, "restarts": 100 + (n + 3) // 4}]}}
+
+
+def _pod_restarts(ts, n):
+    pod = {"ns": "shop", "name": "db-0", "phase": "Running", "ready": True, "node": "w1", "reason": "", "owner": "StatefulSet",
+           "image": "", "ctrl": "statefulset/db", "msg": "", "u": "u1", "restarts": 100 + (n + 3) // 4, "mem": 0, "cpu": 0,
+           "last": {"c": "db", "r": "Error", "x": 1, "t": 1766000000 + (n + 3) // 4}}
+    return {"kube": {**_KUBE, "pods": [pod]}, **_docker(ts, 0)}
+
+
+def _queues(ts, n):
+    ok = {"name": "mail", "vhost": "/", "ready": 5, "unacked": 0, "consumers": 1}
+    return {"services": [{"kind": "rabbitmq", "source": "container mq", "total": 2,
+                          "queues": [ok, {**ok, "name": "pay", "ready": 5000 if n else 5}]}]}
+
+
+def _brokers(ts, n):
+    q = {"name": "mail", "vhost": "/", "ready": 5, "unacked": 0, "consumers": 1}
+    ok = {"kind": "rabbitmq", "source": "container mq", "total": 1, "queues": [q]}
+    return {"services": [ok, {**ok, "source": "container mq2", "queues": [{**q, "ready": 5000 if n else 5}]}]}
+
+
+def _qdrant(ts, n):
+    col = {"name": "docs", "status": "green", "optimizer_status": "ok", "points_count": 5}
+    ok = {"kind": "qdrant", "source": "container vec", "total": 1, "qdrant": {
+        "state": "ok", "reason": "", "version": "1.16", "collections_total": 1, "collections": [col]}}
+    return {"services": [ok, {**ok, "source": "container vec2",
+                              "qdrant": {"state": "unavailable", "reason": "api"} if n else ok["qdrant"]}]}
+
+
+def _loops(ts, n):
+    ok = {"unit": "worker.service", "n": 1, "active": "activating", "sub": "auto-restart", "result": "exit-code",
+          "status": 3, "started": 0, "log": ["boom"]}
+    return {"extras": {"units": {"v": 1, "ts": ts, "units": [], "restarting": [ok, {**ok, "unit": "api.service", "n": 7 + n}]}}}
+
+
+def _jobs(ts, n):
+    ok = {"ns": "shop", "name": "migrate", "reason": "BackoffLimitExceeded", "ts": 1766500000}
+    return {"kube": {**_KUBE, "failed_jobs": [ok] + ([{**ok, "name": "import", "ts": 1766600000}] if n else [])}}
+
+
+def _crons(ts, n):
+    ok = {"ns": "shop", "name": "report", "schedule": "*/5 * * * *", "suspend": False, "image": "app:1", "active": 0,
+          "active_job": "", "last_schedule": ts - 120, "last_success": ts - 100, "policy": "Allow"}
+    return {"kube": {**_KUBE, "cronjobs": [ok, {**ok, "name": "sync", "last_success": ts - (2 * DAY if n else 100)}]}}
+
+
+def _flux(ts, n):
+    ok = {"kind": "Kustomization", "where": "flux-system/shop", "ready": True, "reason": "Succeeded", "message": "ok"}
+    return {"kube": _KUBE, "extras": {"kube-flux": {"v": 1, "ts": ts}}, "flux": [ok, {**ok, "where": "flux-system/api", "ready": not n,
+                                         "reason": "BuildFailed" if n else "Succeeded"}]}
+
+
+def _repos(ts, n):
+    ok = {"name": "web-a", "valid": True, "size_bytes": 10**9, "snapshots": 5, "oldest_snapshot": ts - 9 * DAY,
+          "last_activity": ts - 3600, "locked": False, "lock_ts": 0}
+    bad = {**ok, "name": "web-b", "last_activity": ts - (10 * DAY if n else 3600), "locked": bool(n),
+           "lock_ts": ts - 3 * DAY if n else 0}
+    chk = {"check_ok": 1, "check_ts": ts - 3600}
+    return {"backup_server": {"present": True, "running": True, "repos": [ok, bad]},
+            "extras": {"backup-server": {"v": 1, "ts": ts, "repos": {
+                "web-a": chk, "web-b": {**chk, "check_ok": 0 if n else 1}}}}}
+
+
+def _dumps(ts, n):
+    ok = {"engine": "pg", "container": "shop-db", "dir": "/backup/pg", "files": 3, "size_bytes": 5000, "last_ts": ts - 7200,
+          "keep": 3, "enabled_ts": ts - 30 * DAY}
+    return {"backup": {"present": True, "configured": True, "restic_found": True, "metric_present": True, "success": 1,
+                       "last_backup_ts": ts - 3600, "started_ts": ts - 7300, "duration_sec": 3700,
+                       "dumps": [ok, {**ok, "engine": "mysql", "last_ts": ts - (5 * DAY if n else 7200)}]}}
+
+
 # вид беды -> (отчет, список, записи которого по очереди портим в первой записи)
-AGGREGATE = {
-    "nodes": (_nodes, ("kube", "nodes")),
-    "expiry": (_expiry, ("kube_expiry",)),
-    "db-conn": (_db, ("db_stats",)),
-    "net": (_net, ("net_ifaces",)),
-    "disk-devs": (_disk_devs, ("disk_devs",)),
-    "disks": (_disks, ("disks",)),
-    "cpu-spin": (_spin, ("cpu_groups",)),
+CASES = {
+    "pods": (_pods, ("kube", "pods"), "kube_pod"),
+    "nodes": (_nodes, ("kube", "nodes"), "kube_node"),
+    "expiry": (_expiry, ("kube_expiry",), "kube_expiry"),
+    "db-conn": (_db, ("db_stats",), "db_conn"),
+    "dns": (_dns, ("dns", "servers"), "dns"),
+    "net": (_net, ("net_ifaces",), "net_health"),
+    "disk-devs": (_disk_devs, ("disk_devs",), "disktemp disk_slow"),
+    "disks": (_disks, ("disks",), "disk"),
+    "cpu-spin": (_spin, ("cpu_groups",), "cpu_spin"),
+    "docker": (_docker, ("docker", "containers"), "docker_down docker_loop docker_restarts"),
+    "queues": (_queues, ("services", 0, "queues"), "queue queue_stuck"),
+    "unit-loops": (_loops, ("extras", "units", "restarting"), "unit_loop"),
+    "brokers": (_brokers, ("services",), "queue queue_stuck"),
+    "qdrant": (_qdrant, ("services",), "qdrant"),
+    "jobs": (_jobs, ("kube", "failed_jobs"), "kube_job"),
+    "crons": (_crons, ("kube", "cronjobs"), "kube_cron"),
+    "flux": (_flux, ("flux",), "flux_down"),
+    "repos": (_repos, ("backup_server", "repos"), "backup_repo backup_lock backup_check"),
+    "dumps": (_dumps, ("backup", "dumps"), "backup_dump"),
+    # счетчики контейнеров и подов не связаны
+    "docker-beside-pods": (_pod_restarts, ("docker", "containers"), "kube_restarts"),
 }
-CASES = dict(AGGREGATE)
+# свой алерт у каждой записи: закрывается и он, хотя соседняя кривая. Поля, без которых не узнать, чья она
+EACH = {"docker": {"name"}, "queues": {"name", "vhost"}, "unit-loops": {"unit"}}
 SETTINGS = {"db_conn_alert_percent": 80, "disk_temp_alert_c": 60, "queue_alert_depth": 100, "qdrant_monitor_enabled": True,
             "disk_warn_percent": 80, "disk_alert_percent": 85}
 
@@ -75,8 +186,8 @@ def _at(rep, path):
     return rep
 
 
-async def _fleet(tmp_path, monkeypatch, make, spoils, ticks, back=0):
-    """Сервер на каждую порчу и целый рядом: {имя: [(отчет, вид, отбой, текст)]}."""
+async def _fleet(tmp_path, monkeypatch, make, spoils, ticks, back=0, since=0, until=999):
+    """Сервер на каждую порчу (с отчета since до until) и целый рядом: {имя: [(отчет, вид, отбой, текст)]}."""
     engine, factory, cfg, _sent = await _env(tmp_path, monkeypatch)
     monkeypatch.setattr(collector, "panel_just_started", lambda now: False)
     log = {}
@@ -96,7 +207,7 @@ async def _fleet(tmp_path, monkeypatch, make, spoils, ticks, back=0):
                 for srv in await s.scalars(select(Server)):
                     n = i - BEFORE + 1 if BEFORE <= i < BEFORE + ticks else 0
                     rep = {"uptime_seconds": 100000, "agent_version": "2.90", "clock_unix": ts, **copy.deepcopy(make(ts, n))}
-                    if srv.name in spoils:
+                    if srv.name in spoils and since <= i < until:
                         spoils[srv.name](rep)
                         rep = _taken(rep)
                         assert rep.get(INGEST_KEY), srv.name
@@ -112,23 +223,66 @@ async def _fleet(tmp_path, monkeypatch, make, spoils, ticks, back=0):
     return log
 
 
-def _junk(path, field):
+def _junk(path, field, at=0):
     def do(rep):
-        rec = _at(rep, path)[0]
+        rec = _at(rep, path)[at]
         rec[field] = 5 if isinstance(rec[field], (dict, list)) else JUNK
     return do
 
 
+def _spoiled(make, path, field) -> bool:
+    probe = make(1766570400, 0)
+    _junk(path, field)(probe)
+    return bool(_taken(probe).get(INGEST_KEY))
+
+
 @pytest.mark.parametrize("case", CASES)
 async def test_new_trouble_of_an_intact_record_comes_in_time(tmp_path, monkeypatch, case):
-    make, path = CASES[case]
-    spoils = {}
-    for f in _at(make(1766570400, 0), path)[0]:
-        probe = make(1766570400, 0)
-        _junk(path, f)(probe)
-        if _taken(probe).get(INGEST_KEY):
-            spoils[f"bad-{f}"] = _junk(path, f)
+    make, path, kinds = CASES[case]
+    spoils = {f"bad-{f}": _junk(path, f) for f in _at(make(1766570400, 0), path)[0] if _spoiled(make, path, f)}
     assert spoils
     log = await _fleet(tmp_path, monkeypatch, make, spoils, 24)
-    assert log["web-a"] and not any(e[2] for e in log["web-a"])
+    assert {e[1] for e in log["web-a"]} == set(kinds.split()) and not any(e[2] for e in log["web-a"])
     assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
+
+
+@pytest.mark.parametrize("case", CASES)
+async def test_record_in_trouble_neither_closes_nor_repeats(tmp_path, monkeypatch, case):
+    """Поле выброшено у той самой записи, о которой алерт: ни отбоя, ни второго алерта (о ней же без имени
+    или когда поле вернулось)."""
+    make, path, _kinds = CASES[case]
+    spoils = {f"bad-{f}": _junk(path, f, -1) for f in _at(make(1766570400, 1), path)[-1] if _spoiled(make, path, f)}
+    log = await _fleet(tmp_path, monkeypatch, make, spoils, 42, since=BEFORE + 24, until=BEFORE + 34)
+    assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
+
+
+async def test_backup_alert_depends_only_on_its_own_fields(tmp_path, monkeypatch):
+    """Кривое время старта (по нему судят дампы) не глушит "бэкап упал" и "бэкап не свежий"."""
+    def make(ts, n):
+        rep = _dumps(ts, 0)
+        rep["backup"] |= {"metric_present": False, "ts_source": "systemd", "service_result": "exit-code" if n else "success",
+                          "last_backup_ts": ts - (3 * DAY if n else 3600)}
+        return rep
+
+    def spoil(field):
+        return lambda rep: rep["backup"].update({field: JUNK})
+
+    spoils = {f"bad-{f}": spoil(f) for f in ("started_ts", "duration_sec", "mode", "schedule")}
+    log = await _fleet(tmp_path, monkeypatch, make, spoils, 6)
+    assert {e[1] for e in log["web-a"]} == {"backup_failed", "backup_stale"}
+    assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
+
+
+@pytest.mark.parametrize("case", EACH)
+async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, case):
+    (make, path, _kinds), who = CASES[case], EACH[case]
+    spoils = {f"bad-{f}": _junk(path, f) for f in _at(make(1766570400, 0), path)[0]
+              if f not in who and _spoiled(make, path, f)}
+    log = await _fleet(tmp_path, monkeypatch, make, spoils, 8, back=12)
+    ours = {"docker_down", "docker_loop", "queue", "unit_loop"}
+
+    def each(name):
+        return [e for e in log.get(name, []) if e[1] in ours]
+
+    assert any(e[2] for e in each("web-a"))
+    assert {n: each(n) for n in spoils if each(n) != each("web-a")} == {}

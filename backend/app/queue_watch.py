@@ -64,7 +64,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from app import podnames, tg_fmt
+from app import podnames, tg_fmt, unobserved
 from app.models import Server
 
 STUCK_S = 1800  # растет полчаса
@@ -175,7 +175,8 @@ def helper_brokers(rep: dict) -> list[dict]:
             src = f"{wt}, {label}{tail}"
             where = f"{ENGINE_LABEL.get(engine, engine)}, {wt}{tail}"
         out.append({"kind": system, "label": label, "engine": engine, "source": src, "where": where,
-                    "ns": ns, "db": db, "queues": qs, "total": int(b.get("total") or len(qs)), "failed": _failed(b)})
+                    "ns": ns, "db": db, "queues": qs, "total": int(b.get("total") or len(qs)), "failed": _failed(b),
+                    "lost": bool(unobserved.lost(b) - {"queues", "total", "failed"})})
     return out
 
 
@@ -208,11 +209,16 @@ def db_skipped(rep: dict) -> list[dict]:
 
 
 def brokers(rep: dict) -> list[dict]:
-    """Все брокеры ноды: RabbitMQ (агент) и очереди от helper'а (Redis, таблицы баз): {"kind", "source", "queues"}"""
-    out = [{"kind": "rabbitmq", "source": str(svc.get("source") or ""), "queues": svc.get("queues") or []}
+    """Все брокеры ноды: RabbitMQ (агент) и очереди от helper'а (Redis, таблицы баз): {"kind", "source", "queues",
+    "lost" (чей это брокер, прием не принял)}"""
+    out = [{"kind": "rabbitmq", "source": str(svc.get("source") or ""), "queues": svc.get("queues") or [],
+            "lost": "source" in unobserved.lost(svc)}
            for svc in (rep or {}).get("services") or []
            if isinstance(svc, dict) and svc.get("kind") == "rabbitmq"]
     return out + helper_brokers(rep)
+
+
+NEED = {"name", "vhost", "ready", "unacked"}  # без них об очереди не судить (app/unobserved.py)
 
 
 def queues(rep: dict) -> list[dict]:
@@ -221,7 +227,7 @@ def queues(rep: dict) -> list[dict]:
     for b in brokers(rep):
         src = b["source"]
         for q in b["queues"]:
-            if not isinstance(q, dict) or not q.get("name"):
+            if not isinstance(q, dict) or not q.get("name") or b.get("lost") or unobserved.lost(q) & {*NEED, "consumers"}:
                 continue
             c, o = q.get("consumers"), q.get("oldest")
             out.append({"key": _key(src, q), "name": str(q["name"]), "vhost": str(q.get("vhost") or "/"),
@@ -304,6 +310,10 @@ def update(state: dict | None, rep: dict, now: datetime, held: set[str] | None =
     held = held or set()
     st = {k: v for k, v in (state or {}).items() if isinstance(v, dict) and ts - int(v.get("seen") or 0)
           <= (BASE_DAYS * 86400 if v.get("dm") or v.get("zc") else KEEP_S)}
+    if "queue_stuck" in unobserved.kinds(rep):
+        # у какой-то очереди выброшено поле: ее ход ждет, а не прерывается (GAP_S)
+        now_seen = {q["key"] for q in queues(rep)}
+        st = {k: v if k in now_seen else {**v, "seen": ts} for k, v in st.items()}
     for q in queues(rep):
         e = step(st.get(q["key"]), q["depth"], ts, q["oldest"], q["consumers"])
         h = q["key"] in held

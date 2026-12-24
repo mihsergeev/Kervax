@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from app import podnames, tg_fmt
+from app import podnames, tg_fmt, unobserved
 from app.models import Server
 
 HOT_RATIO = 0.95  # занято от лимита (memory.current, с кэшем)
@@ -127,7 +127,7 @@ def update(state: dict | None, rep: dict, now: datetime, pod_names: dict[str, st
         return None
     old = state if isinstance(state, dict) else {}
     t = now.timestamp()
-    ctrls = _ctrls(rep)
+    ctrls, blind = _ctrls(rep), "mem_limit" in unobserved.kinds(rep)
     new: dict[str, dict] = {}
     for k, cs in old.items():
         last = _ts(cs.get("l")) if isinstance(cs, dict) else None
@@ -137,6 +137,8 @@ def update(state: dict | None, rep: dict, now: datetime, pod_names: dict[str, st
         if not hot(x):
             continue
         name = name_of(x, pod_names)
+        if blind and x.get("kind") == "pod" and name not in ctrls:
+            continue  # чей это под, сейчас не узнать
         k = key_of(x, name, ctrls)
         cs = dict(new.get(k) or {})
         last = _ts(cs.get("l"))

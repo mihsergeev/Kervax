@@ -12,7 +12,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
-from app import tg_fmt
+from app import tg_fmt, unobserved
 from app.schemas import CustomBackupDb, CustomBackupOut
 
 EXTRA_KEY = "custom-backups"
@@ -417,8 +417,8 @@ def evaluate(job: dict, now: datetime, ignored: set[str], fresh: bool = True) ->
     status, problem = "unknown", ""
     if job.get("id") in ignored:
         status = "ignored"
-    elif not fresh:
-        pass  # снимок застыл: ни «работает», ни «упал» по нему утверждать нельзя
+    elif not fresh or unobserved.lost(job) - {"desc", "script", "next_ts"}:
+        pass  # снимок застыл или поле выброшено: ни «работает», ни «упал» по нему утверждать нельзя
     elif job.get("running"):
         status = "running"
     elif job.get("kind") == "systemd" and job.get("enabled") is False:

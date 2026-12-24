@@ -3,8 +3,13 @@
 Прием выбрасывает поле не того вида (app/report_shape.py) и называет его в report_data.INGEST_KEY.
 Поля нет - для правила это выглядело как "беды нет": по открытому алерту уходило "снова в норме",
 а накопленное для выдержки терялось. Теперь вид, который держится на выброшенном поле, ненаблюдаем:
-открытое остается открытым, состояние не меняется, а новое открывается, только если беда видна и по
-остатку данных. Поле пришло целым - вид судится как обычно, со своей выдержкой отбоя.
+открытое остается открытым, а новое открывается, если беда видна и по остатку данных. Поле пришло
+целым - вид судится как обычно, со своей выдержкой отбоя.
+
+Ждет только та запись, у которой поля нет: они названы в ней самой (lost). Где у каждой записи свой
+алерт (контейнер, очередь, цикл юнита, упавший Job), остальные и открываются, и закрываются как
+обычно. Где алерт один на вид (поды, сроки, репозитории), он ждет с отбоем, а новую беду у целой
+записи открывает. Выброшено само имя - неизвестно, чья это запись (nameless): закрытия вида ждут.
 
 Сюда же - источники, которых не узнал сам агент 2.83 (поле uncollected, app/uncollected.py): признак
 "вид ненаблюдаем" у панели один. Кластер, который не прочитан целиком, называет collector.mute_unknown."""
@@ -23,51 +28,57 @@ _DISK = "disk inode disk_forecast fs_readonly"
 # от которых алерты не зависят (версии, подписи), здесь нет: из-за них алерты молчать не должны
 _KINDS: dict[str, str] = {
     "docker.containers.name": _DOCKER,
-    "docker.containers.state": "docker_down docker_sock docker_risk",
+    "docker.containers.state": "docker_down docker_sock docker_risk mem_leak",
     "docker.containers.policy": "docker_down",
     "docker.containers.err": "docker_down",
     "docker.containers.exit": "docker_down",
     "docker.containers.restarts": "docker_down docker_loop docker_restarts",
     "docker.containers.mem": "mem_leak",
-    "docker.containers.image": "docker_sock docker_risk",
+    "docker.containers.image": "docker_sock docker_risk mem_leak",
     "docker.containers.binds": "docker_sock docker_risk",
     "docker.containers.ro": "docker_sock docker_risk",
     "docker.containers.caps": "docker_risk",
     "kube.nodes.name": "kube_node",
     "kube.nodes.pressure": "kube_node",
-    **{f"kube.pods.{f}": _POD for f in ("phase", "reason", "owner", "u", "restarts")},
+    "kube.pods.owner": _POD,
+    "kube.pods.phase": "kube_pod kube_restarts mem_leak",
+    "kube.pods.restarts": "kube_restarts",
+    "kube.pods.u": "mem_leak",
     **{f"kube.pods.{f}": f"{_POD} mem_limit" for f in ("ns", "name", "ctrl")},  # по ним узнается ворклоад
-    "kube.pods.image": "kube_pod",
+    "kube.pods.image": "mem_leak",
     "kube.pods.mem": "mem_leak",
     **{f"kube.cronjobs.{f}": "kube_cron backup_cron" for f in (
-        "ns", "name", "schedule", "image", "active_job", "policy", "last_schedule", "last_success", "active")},
+        "ns", "name", "schedule", "image", "last_schedule", "last_success", "active")},
     **{f"kube.failed_jobs.{f}": "kube_job" for f in ("ns", "name", "ts")},
-    "backup.service_result": " ".join(BACKUP),
-    "backup.last_backup_ts": " ".join(BACKUP),
-    "backup.started_ts": " ".join(BACKUP),
-    "backup.ts_source": " ".join(BACKUP),
+    "backup.service_result": "backup_failed backup_dump backup_dump_space",
+    "backup.last_backup_ts": "backup_stale backup_dump",
+    "backup.started_ts": "backup_dump",
+    "backup.duration_sec": "backup_dump",
+    "backup.ts_source": "backup_failed backup_stale backup_dump backup_dump_space",
     "backup.dumps": "backup_dump backup_dump_space",
     **{f"backup.dumps.{f}": "backup_dump backup_dump_space" for f in ("engine", "container", "files", "last_ts")},
     **{f"backup_server.repos.{f}": " ".join(BSRV) for f in (
-        "name", "size_bytes", "snapshots", "last_activity", "lock_ts", "oldest_snapshot")},
+        "name", "snapshots", "last_activity", "lock_ts", "oldest_snapshot")},
     **{f"backup_server.{f}": "disk" for f in ("data_dir", "disk_total", "disk_used", "disk_free")},
     "extras.backup-server": " ".join(BSRV),
-    "services.kind": "queue queue_stuck",
-    "services.source": "queue queue_stuck qdrant",
-    "services.queues": "queue queue_stuck",
-    "services.qdrant": "qdrant",
-    "db_stats.engine": "db_conn",
-    "db_stats.container": "db_conn",
+    **{f"services.{f}": "queue queue_stuck qdrant" for f in ("kind", "source")},
+    **{f"services.queues.{f}": "queue queue_stuck" for f in ("name", "vhost", "ready", "unacked")},
+    "services.queues.consumers": "queue_stuck",
+    **{f"services.qdrant.{f}": "qdrant" for f in (
+        "state", "reason", "collections.name", "collections.status", "collections.optimizer_status")},
     "db_stats.conn_used": "db_conn",
-    "kube_expiry": "kube_expiry",
-    "flux": "flux_down flux_stale",
-    "dns": "dns",
+    **{f"kube_expiry.{f}": "kube_expiry" for f in ("kind", "where", "expires")},
+    **{f"flux.{f}": "flux_down flux_stale" for f in ("kind", "where", "reason")},
+    **{f"dns.{f}": "dns" for f in ("miss_err", "miss_ms", "miss_ts", "ts", "servers.addr", "servers.ms")},
     **{f"disks.{f}": _DISK for f in ("mount", "used", "total", "avail", "inodes", "inodes_used")},
-    "disk_devs": "disktemp disk_slow backup_transfer",
-    "net_ifaces": "net_health",
+    "disk_devs.dev": "disktemp disk_slow backup_transfer",
+    "disk_devs.util": "disk_slow backup_transfer",
+    "disk_devs.await": "disk_slow backup_transfer",
+    "disk_devs.temp": "disktemp",
+    **{f"net_ifaces.{f}": "net_health" for f in ("if", "errs", "drops")},
     "tcp": "net_health",
-    "top_mem": "mem_leak",
-    "cpu_groups": "cpu_spin",
+    **{f"top_mem.{f}": "mem_leak" for f in ("comm", "user", "rss")},
+    **{f"cpu_groups.{f}": "cpu_spin" for f in ("comm", "kind", "owner")},
     "dstate": "pressure",
     "extras.autoban": "autoban",
     "extras.backup-mirror": "backup_mirror",
@@ -85,8 +96,9 @@ _KINDS: dict[str, str] = {
     "extras.kube-flux": "flux_down flux_stale",
     "extras.logerr": "log_errors",
     "extras.oom": "units",
-    "extras.queues": "queue_failed queue_stuck",
-    "extras.units": "units unit_loop",
+    "extras.queues": "queue queue_failed queue_stuck",
+    "extras.units.units": "units",
+    "extras.units.restarting": "unit_loop",
     "extras.vpn": "vpn_torrent vpn_heavy",
     "extras.vpnflow": "vpn_torrent vpn_heavy",
     "extras.web-certs": "web_cert",
@@ -96,8 +108,12 @@ _KINDS: dict[str, str] = {
 }
 
 
-# Здесь нет поля - сама беда ("бэкапа не было", "репозиторий пуст"): по остатку не открываем тоже
-GUESS = frozenset(BACKUP + BSRV)
+# Без этих полей сама нехватка выглядит бедой ("бэкапа нет", "дамп не обновляется"): по остатку данных
+# такой вид не открываем тоже. Репозитории и дампы, которым не хватает поля, просто не судим (lost)
+_GUESS: dict[str, str] = {
+    **{f"backup.{f}": "backup_dump backup_dump_space" for f in ("service_result", "ts_source", "started_ts", "duration_sec")},
+    "extras.custom-backups": "backup_missing",
+}
 
 
 # источник, которого не узнал сам агент -> виды. llm и services прием заменяет прежними (uncollected.carry)
@@ -107,7 +123,10 @@ _SOURCES = {"backup": frozenset(BACKUP), "clock": frozenset({"clock"}), "disks":
 def _index() -> dict[str, frozenset[str]]:
     """Путь -> виды, вместе с родителями: выброшенный "docker.containers" - это все поля контейнеров."""
     out: dict[str, set[str]] = {}
-    for path, kinds in _KINDS.items():
+    # блок helper'а без времени - как без блока: "extras.units.ts"
+    ages = {f"extras.{p.split('.')[1]}.ts": k for p, k in _KINDS.items() if p.startswith("extras.")}
+    ages["extras.units.ts"] = "units unit_loop"
+    for path, kinds in (_KINDS | ages).items():
         parts = path.split(".")
         for n in range(len(parts), 0, -1):
             out.setdefault(".".join(parts[:n]), set()).update(kinds.split())
@@ -141,15 +160,61 @@ def kinds(rep: object) -> frozenset[str]:
     return out
 
 
+def _ext(rep: dict, name: str) -> dict:
+    ext = rep.get("extras")
+    b = ext.get(name) if isinstance(ext, dict) else None
+    return b if isinstance(b, dict) else {}
+
+
 def silent(rep: object) -> frozenset[str]:
     """Из них - те, по которым и открывать нечего: блок helper'а пропал целиком или без времени (для
-    правила это "helper молчит"), либо нехватка поля сама выглядит бедой (GUESS)."""
-    out = kinds(rep) & GUESS
-    for path in (rep.get(report_data.INGEST_KEY) or ()) if isinstance(rep, dict) else ():
-        parts = str(path).split(".")
+    правила это "helper молчит"), список репозиториев не пришел вовсе либо нехватка поля сама выглядит
+    бедой (_GUESS)."""
+    out: frozenset[str] = frozenset()
+    if not isinstance(rep, dict):
+        return out
+    for path in map(str, rep.get(report_data.INGEST_KEY) or ()):
+        parts = path.split(".")
         if parts[0] == "extras" and (len(parts) == 2 or parts[2:] == ["ts"]):
-            out |= _of(str(path))
-    return out
+            out |= _of(path)
+        for root in (path, ".".join(parts[:2])):
+            out |= frozenset(_GUESS.get(root, "").split())
+        if path == "backup_server.repos" and not (rep.get("backup_server") or {}).get("repos") or (
+                path == "extras.backup-server.repos" and not (_ext(rep, "backup-server").get("repos"))):
+            out |= frozenset(BSRV)
+    miss = rep.get("uncollected")
+    return out | frozenset(BACKUP) if isinstance(miss, list) and "backup" in miss else out
+
+
+def lost(rec: object) -> frozenset[str]:
+    """Поля, которые прием выбросил из этой записи списка: по ним о ней не судить, соседние - как обычно."""
+    v = rec.get(report_data.LOST_KEY) if isinstance(rec, dict) else None
+    return frozenset(x for x in v if isinstance(x, str)) if isinstance(v, list) else frozenset()
+
+
+def nameless(rep: dict, path: str, *names: str) -> bool:
+    """В списке path есть запись, о которой не узнать, чья она: выброшена целиком или без имени. Пропавшее
+    из такого списка могло быть ею - закрывать его нельзя."""
+    bad = rep.get(report_data.INGEST_KEY) or ()
+    parts = path.split(".")
+    return any(".".join(parts[:n]) in bad for n in range(1, len(parts) + 1)) or any(f"{path}.{x}" in bad for x in names)
+
+
+def carry(old: object, new: dict, limit: int = 2000) -> dict:
+    """Счетчики по записям (new) вместе с прежними (old) у тех, которых в этот раз не видно."""
+    for k, v in old.items() if isinstance(old, dict) else ():
+        if k not in new and len(new) < limit:
+            new[k] = v
+    return new
+
+
+def whole_repos(rep: dict) -> dict:
+    """Блок backup_server без репозиториев, у которых прием выбросил поле в нем самом или у helper'а."""
+    bs = rep.get("backup_server") or {}
+    ext = _ext(rep, "backup-server").get("repos")
+    ext = ext if isinstance(ext, dict) else {}
+    left = [r for r in bs.get("repos") or [] if not lost(r) - {"size_bytes"} and not lost(ext.get(r.get("name")))]
+    return {**bs, "repos": left} if len(left) != len(bs.get("repos") or []) else bs
 
 
 def reread(rep: dict, fields: tuple[str, ...], extras: tuple[str, ...] = ()) -> None:
