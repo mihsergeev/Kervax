@@ -78,6 +78,7 @@ publish() {
 IPS=$(snapshot "$IPS_FILE") || exit 0
 
 CHANGED=0
+REFUSED=""    # addresses firewalld would not take: not reported as open
 
 have_ufw() { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "^Status: active"; }
 have_fwd() { command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; }
@@ -99,20 +100,28 @@ del_ufw() {
   ufw route delete allow proto tcp from "$ip" to any port 80,443 >/dev/null 2>&1 || true
 }
 
+# the family of address $1 in a rich rule. It was ipv4 for everything: firewalld refuses such a rule for
+# an IPv6 address, and the script reported the address as open and reloaded the firewall every run
+fwd_family() { case "$1" in *:*) echo ipv6 ;; *) echo ipv4 ;; esac; }
+
 add_firewalld() {
   ip="$1"
   for port in 80 443; do
-    rule="rule family=ipv4 source address=$ip port port=$port protocol=tcp accept"
+    rule="rule family=$(fwd_family "$ip") source address=$ip port port=$port protocol=tcp accept"
     firewall-cmd --query-rich-rule="$rule" >/dev/null 2>&1 && continue
-    firewall-cmd --permanent --add-rich-rule="$rule" >/dev/null 2>&1 || true
-    CHANGED=1
+    if firewall-cmd --permanent --add-rich-rule="$rule" >/dev/null 2>&1; then
+      CHANGED=1
+    else
+      logger -t kervax-agent-fw "firewalld refused to open port $port for $ip" 2>/dev/null || true
+      case " $REFUSED " in *" $ip "*) ;; *) REFUSED="$REFUSED $ip" ;; esac
+    fi
   done
 }
 
 del_firewalld() {
   ip="$1"
   for port in 80 443; do
-    rule="rule family=ipv4 source address=$ip port port=$port protocol=tcp accept"
+    rule="rule family=$(fwd_family "$ip") source address=$ip port port=$port protocol=tcp accept"
     firewall-cmd --permanent --remove-rich-rule="$rule" >/dev/null 2>&1 || true
     CHANGED=1
   done
@@ -190,7 +199,7 @@ else
   # firewalld is not queried: what is wanted plus what was opened and not closed in this run, so
   # an empty list or the prune cap does not drop the addresses still open from the state
   for ip in $DESIRED $OPENED; do
-    case " $CLOSED " in *" $ip "*) ;; *) printf '%s\n' "$ip" ;; esac
+    case " $CLOSED $REFUSED " in *" $ip "*) ;; *) printf '%s\n' "$ip" ;; esac
   done | sort -u > "$STATE.tmp" 2>/dev/null || true
 fi
 mv -f "$STATE.tmp" "$STATE" 2>/dev/null || true

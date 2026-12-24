@@ -29,7 +29,8 @@
 #   --domain <имя>       домен вместо <IP>.sslip.io
 #   --local-ca           локальная сеть: внутренний CA caddy вместо Let's Encrypt,
 #                        адрес в локалке вместо sslip.io (docs/install.ru.md)
-#   --allow-ips "A B"    пускать к панели только с этих адресов (см. ниже)
+#   --allow-ips "A B"    пускать к панели только с этих адресов (у стоящей - новый список,
+#                        "" открывает ее всем)
 #   --build              собирать образы из исходников вместо готовых из GHCR
 #                        (повторный запуск собирает снова)
 #   --no-build           повторный запуск после --build: снова образы из GHCR
@@ -45,6 +46,7 @@ set -eu
 DOMAIN=""
 DOMAIN_FROM_ENV=0
 ALLOW_IPS=""
+ALLOW_SET=0
 BUILD=0
 NO_BUILD=0
 LOCAL_CA=0
@@ -58,7 +60,7 @@ CADDY_DIR="${KERVAX_CADDY_DIR:-/srv/caddy}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain) DOMAIN="$2"; shift 2 ;;
-        --allow-ips) ALLOW_IPS="$2"; shift 2 ;;
+        --allow-ips) ALLOW_IPS="$2"; ALLOW_SET=1; shift 2 ;;
         --build) BUILD=1; NO_BUILD=0; shift ;;
         --no-build) NO_BUILD=1; BUILD=0; shift ;;
         --local-ca) LOCAL_CA=1; shift ;;
@@ -66,7 +68,7 @@ while [ $# -gt 0 ]; do
         --version) VERSION="$2"; shift 2 ;;
         --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
         --no-dump) NO_DUMP=1; shift ;;
-        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
         *) echo "неизвестный аргумент: $1" >&2; exit 2 ;;
     esac
 done
@@ -88,9 +90,46 @@ valid_ipv4() {
     case "$1" in ''|*[!0-9.]*) return 1 ;; esac
     printf '%s\n' "$1" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}'
 }
-case "$ALLOW_IPS" in
-    *[!0-9A-Fa-f.:/\ ]*) die "--allow-ips - адреса и сети через пробел: \"203.0.113.10 198.51.100.0/24\"" ;;
-esac
+# Что в списке $1 не адрес и не сеть. caddy загружает один конфиг на все сайты и из-за одного неверного
+# адреса отвергает его целиком: панель перестает открываться, а после перезапуска caddy и все
+# остальные сайты за ним. Правила те же, что у caddy: без ведущих нулей, маски 0-32 и 0-128.
+bad_ips() {
+    L="$1" awk 'function v4(s,  p, i) {
+            if (split(s, p, ".") != 4) return 0
+            for (i = 1; i <= 4; i++) if (p[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || p[i] + 0 > 255) return 0
+            return 1
+        }
+        function v6(s,  p, i, n, c, g, t) {
+            if (s !~ /:/ || s ~ /:::|^:[^:]|[^:]:$/) return 0
+            n = split(s, p, ":")
+            if (p[n] ~ /[.]/) { if (!v4(p[n])) return 0; p[n] = 0; g = 1 }
+            for (i = 1; i <= n; i++) if (p[i] != "") { if (p[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0; g++ }
+            t = s; c = gsub(/::/, "", t)
+            return c ? c == 1 && g < 8 : g == 8
+        }
+        BEGIN {
+            n = split(ENVIRON["L"], l, " ")
+            for (i = 1; i <= n; i++) {
+                k = split(l[i], c, "/"); four = v4(c[1])
+                if (c[1] ~ /:.*%./) sub(/%.*/, "", c[1])
+                if (!(four || v6(c[1])) || k > 2 || (k == 2 && (c[2] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || c[2] + 0 > (four ? 32 : 128)))) print l[i]
+            }
+        }'
+}
+IPS_HELP="Адрес выглядит как 203.0.113.10 или 2001:db8::10, у сети после него маска: 198.51.100.0/24 (0-32)
+  или 2001:db8::/32 (0-128). Разделяются пробелами, без запятых и ведущих нулей"
+wrong=$(bad_ips "$ALLOW_IPS" | tr '\n' ' ')
+# a newline is a separator for awk and a new line of .env for the rest
+case "$ALLOW_IPS" in *[!0-9A-Fa-f.:/\ ]*) wrong=${wrong:-$ALLOW_IPS} ;; esac
+[ -z "$wrong" ] || die "в --allow-ips не адрес и не сеть: $wrong
+  $IPS_HELP. Ничего не изменено"
+ALLOW_IPS=$(printf '%s\n' "$ALLOW_IPS" | sed 's/  */ /g; s/^ //; s/ $//')
+
+# Одно значение .env, как его читает compose: последняя строка, без кавычек, комментария и CR из Windows
+env_get() {
+    sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=//p" "$DIR/.env" 2>/dev/null | tail -n 1 |
+        tr -d '\r' | sed "s/[[:space:]]#.*//; s/^[[:space:]]*//; s/[[:space:]]*\$//; s/^[\"']//; s/[\"']\$//"
+}
 
 # Скрипт часто запускают сразу после сноса панели — из каталога, которого уже
 # нет. Тогда git и docker падают невнятным «Unable to read current working
@@ -102,6 +141,38 @@ case "$DIR" in
     *) DIR="$(pwd 2>/dev/null || echo /root)/$DIR" ;;
 esac
 cd / || die "не удалось перейти в /"
+[ "$DIR" = / ] || DIR=${DIR%/}
+
+# Готовые образы есть только для amd64: говорим до того, как скачан Docker или что-либо еще.
+case "$(uname -m)" in
+    x86_64|amd64) ;;
+    *) [ "$BUILD" = 1 ] || [ -f "$DIR/.env" ] || die "готовые образы есть только для amd64 (x86_64), а этот сервер - $(uname -m).
+  Возьмите сервер amd64. Сборка из исходников (--build) на других процессорах не проверялась" ;;
+esac
+
+# У панели без caddy (за своим прокси или прямо на порту) в COMPOSE_FILE нет compose.caddy.yml. Этот скрипт
+# добавил бы его: caddy занимает 80/443, а порт панели закрывается.
+OLD_LIST=$(env_get COMPOSE_FILE)
+case "$OLD_LIST" in
+    *[!A-Za-z0-9._/:@+=,-]*) die "в COMPOSE_FILE в $DIR/.env есть символы, которые скрипт не может передать дальше: $OLD_LIST
+  Оставьте простые имена файлов через двоеточие. Ничего не изменено" ;;
+    *compose.caddy.yml*) ;;
+    *) case "$OLD_LIST$(env_get KERVAX_BIND)" in
+        ''|127.*|localhost:*|'[::1]:'*) ;;
+        *) die "панель в $DIR опубликована без caddy: в ее .env COMPOSE_FILE=$OLD_LIST, KERVAX_BIND=$(env_get KERVAX_BIND).
+  Этот скрипт поднял бы caddy на портах 80/443 и закрыл порт, на котором панель открывается сейчас. Ничего не изменено.
+  Обновить ее как есть: команды из раздела об обновлении в docs/install.ru.md
+  Перевести за caddy: добавьте compose.caddy.yml в COMPOSE_FILE (compose.yml:compose.ghcr.yml:compose.caddy.yml) и запустите снова" ;;
+    esac ;;
+esac
+
+# "имя образ каталог" запущенного caddy-docker-proxy. Образ - тот, из которого создан контейнер:
+# docker ps показывает вместо имени голый id, когда пересборка перенесла имя на другой образ,
+# и caddy считался незапущенным.
+caddy_running() {
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
+        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+}
 
 # ── 1. Порты ─────────────────────────────────────────────────────────────────
 # Порты 80/443 нужны Caddy для выпуска сертификата. Занятый порт — самая частая
@@ -111,9 +182,11 @@ for port in 80 443; do
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"; then
         # свой же caddy на этом порту помехой не является, но docker может быть
         # ещё не установлен — тогда порт занят точно не нами
-        { command -v docker >/dev/null 2>&1 &&
-          docker ps --format '{{.Ports}}' 2>/dev/null | grep -q ":$port->"; } ||
+        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1)
+        [ -n "$holder" ] ||
             die "порт $port занят другим процессом — освободите его и повторите"
+        [ -n "$(caddy_running)" ] ||
+            die "порт $port опубликован контейнером ${holder%% *}, а он нужен caddy. Освободите его и повторите"
     fi
 done
 
@@ -136,6 +209,66 @@ case "$compose_ver" in
             die "нужен Docker Compose 2.23.1 или новее, здесь $compose_ver: обновите пакет docker-compose-plugin" ;;
 esac
 
+# compose называет проект по имени каталога: и /opt/kervax, и /srv/kervax - "kervax". Панель,
+# запущенная из второго, забирала контейнеры первой и поднималась пустой, а данные оставались в
+# первом каталоге. Проверяется до любых изменений.
+name=$(env_get COMPOSE_PROJECT_NAME)
+[ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
+other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
+    --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | grep . | sort -u || true)
+here=$(readlink -f "$DIR" || echo "$DIR")
+for d in $other; do
+    [ "$(readlink -f "$d" || echo "$d")" != "$here" ] || other=""
+done
+if [ -f "$DIR/.env" ]; then
+    # каталог перенесли сюда вместе с .env: контейнеры - этой же панели
+    for d in $other; do [ -f "$d/.env" ] || other=""; done
+elif [ -z "$other" ] && [ "$name" = kervax ] && [ "$here" != /opt/kervax ] && [ -f /opt/kervax/.env ]; then
+    other=/opt/kervax    # остановлена через docker compose down
+fi
+if [ -n "$other" ]; then
+    other=$(printf '%s\n' "$other" | head -n 1)
+    die "панель уже стоит в $other, и docker compose перепутал бы их
+  (проект он называет по имени каталога: $name). Ничего не изменено.
+  Обновить ту панель:  этот скрипт с --dir $other
+  Перенести ее в $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
+    и запустить снова с --dir $DIR
+  Второй панели рядом нужны свой каталог и свой домен: --dir ${DIR}2 --domain <другое имя>"
+fi
+
+# Два PostgreSQL на одном каталоге портят данные, и в логе об этом ни слова. Под другим именем проекта compose не
+# видит контейнеры, поднятые из этого каталога под прежним именем (mv без docker compose down) или по
+# другому пути (symlink), и запускает вторую базу на тех же файлах. Каталог сравнивается по устройству и
+# inode: работающий контейнер видит свой и после mv, остановленный ищется по пути, его может поднять
+# перезагрузка.
+pg_id=$(stat -Lc %d:%i "$DIR/data/postgres" 2>/dev/null || true)
+if [ -n "$pg_id" ]; then
+    # shellcheck disable=SC2046  # a list of ids
+    used=$(docker inspect -f '{{$c := .}}{{range .Mounts}}{{$c.Name}}|{{$c.State.Pid}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{.Source}}|{{.Destination}}|{{json $c.Config.Env}}{{println}}{{end}}' \
+        $(docker ps -aq </dev/null) </dev/null 2>/dev/null | grep '"PGDATA=' | while IFS='|' read -r ct pid proj wd src dst _; do
+            [ "$proj" != "$name" ] || continue
+            id=""
+            [ "$pid" = 0 ] || id=$(stat -Lc %d:%i "/proc/$pid/root$dst" 2>/dev/null || true)
+            [ -n "$id" ] || id=$(stat -Lc %d:%i "$src" 2>/dev/null || true)
+            [ "$id" != "$pg_id" ] || { printf '%s|%s|%s\n' "${ct#/}" "$proj" "$wd"; break; }
+        done)
+    if [ -n "$used" ]; then
+        ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        [ "$wd" != "$DIR" ] || die "контейнеры из $DIR работают в проекте docker compose '$proj' ($ct), а этот скрипт поднял бы
+  второй PostgreSQL на тех же данных в проекте '$name'. Ничего не изменено.
+  Добавьте в $DIR/.env строку COMPOSE_PROJECT_NAME=$proj и запустите снова"
+        if [ -n "$wd" ] && [ "$(readlink -f "$wd")" = "$here" ]; then
+            die "база из $DIR уже принадлежит контейнеру $ct: $wd - тот же каталог, а два PostgreSQL
+  на нем испортили бы данные. Ничего не изменено. Запустите скрипт с --dir $wd"
+        fi
+        [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+        die "база из $DIR уже принадлежит контейнеру $ct (запущен из ${wd:-неизвестного каталога}), а два PostgreSQL
+  на одном каталоге испортили бы данные. Ничего не изменено.
+  Если каталог переименовали: уберите контейнеры прежнего имени, данные останутся в $DIR, и запустите снова:
+    $down"
+    fi
+fi
+
 # ── 3. Домен ─────────────────────────────────────────────────────────────────
 # Повторный запуск (обновление: quickstart без аргументов) оставляет то, что выбрал первый.
 # Иначе панель, поставленная с --local-ca, переключалась обратно на Let's Encrypt и на
@@ -143,11 +276,19 @@ esac
 # То же с --build: такая панель уходила на образы GHCR, в которых нет ее KERVAX_AGENT_PUBKEY,
 # и самообновление агентов молча выключалось.
 if [ -f "$DIR/.env" ]; then
-    grep -q '^COMPOSE_FILE=.*compose\.localca\.yml' "$DIR/.env" && LOCAL_CA=1
+    # та же проверка списка, который уже лежит в .env: его правили руками или записала прежняя версия скрипта.
+    # Ссылку на другую переменную ($) проверит сам caddy перед запуском
+    if [ "$ALLOW_SET" = 0 ]; then
+        wrong=$(bad_ips "$(env_get KERVAX_ALLOW_IPS)" | grep -vxF -e private_ranges | grep -vF '$' | tr '\n' ' ')
+        [ -z "$wrong" ] || die "в KERVAX_ALLOW_IPS в $DIR/.env не адрес и не сеть: $wrong
+  caddy из-за этого отвергает весь конфиг, и не открываются ни панель, ни остальные его сайты.
+  $IPS_HELP. Ничего не изменено.
+  Исправьте эту строку или запустите снова с --allow-ips \"верный список\" (--allow-ips \"\" открывает панель всем)"
+    fi
+    case "$OLD_LIST" in *compose.localca.yml*) LOCAL_CA=1 ;; esac
     if [ "$BUILD" = 0 ] && [ "$NO_BUILD" = 0 ]; then
-        prev_files=$(grep '^COMPOSE_FILE=' "$DIR/.env" | tail -n 1)
-        if [ -n "$prev_files" ]; then
-            case "$prev_files" in *compose.ghcr.yml*) ;; *) BUILD=1 ;; esac
+        if [ -n "$OLD_LIST" ]; then
+            case "$OLD_LIST" in *compose.ghcr.yml*) ;; *) BUILD=1 ;; esac
         elif grep -q '^KERVAX_AGENT_PUBKEY=..*' "$DIR/.env"; then
             BUILD=1    # установка старше COMPOSE_FILE: ее ключ работает только в образе, собранном здесь
         fi
@@ -159,15 +300,23 @@ if [ -f "$DIR/.env" ]; then
     # Домен, который записал первый запуск. Правленое руками значение очищается от кавычек и CR
     # редактора из Windows, остальное странное в нем дает только предупреждение ниже: здесь оно не
     # попадает ни в sed, ни в awk, ни в текст команд, а caddy берет его из .env, как и раньше
+    env_domain=$(env_get KERVAX_DOMAIN)
     if [ -z "$DOMAIN" ]; then
-        DOMAIN=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/^[\"']//; s/[\"']\$//")
+        DOMAIN=$env_domain
         [ -z "$DOMAIN" ] || DOMAIN_FROM_ENV=1
+    elif [ -n "$env_domain" ] && [ "$DOMAIN" != "$env_domain" ]; then
+        # домен пишет первый запуск. Смена здесь оставила бы всех агентов на прежнем адресе
+        die "эта панель установлена как $env_domain, --domain это не меняет. Запустите без --domain,
+  а как дать панели другое имя - в docs/install.ru.md (Свой домен)"
     fi
     # compose передает секреты панели файлами из .env (secrets: environment) и не запускает панель,
     # если строки любого из них нет: говорим сразу, пока ни один файл не заменен
     for k in KERVAX_JWT_SECRET KERVAX_ADMIN_PASSWORD KERVAX_DB_PASSWORD; do
         grep -Eq "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*=" "$DIR/.env" ||
             die "в $DIR/.env нет строки $k, без нее панель не запустится. Верните ее (docs/install.ru.md, Секреты) и запустите снова"
+        grep -Eq "^[[:space:]]*(export[[:space:]]+)?${k}[[:space:]]*=[[:space:]\"']*[^[:space:]\"']" "$DIR/.env" ||
+            die "в $DIR/.env пустой $k: так остается после оборванного первого запуска. Если панель отсюда ни разу
+  не работала, удалите $DIR/.env и запустите снова, иначе верните значение на место"
     done
 fi
 if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then
@@ -200,6 +349,37 @@ if ! valid_host "$DOMAIN"; then
     echo "  Обновление идет с ним, caddy берет его из .env, как и раньше. Если панель не откроется, исправьте его там."
 fi
 
+# Домен, который есть у двух контейнеров, caddy отдает обоим по очереди: две панели под одним именем отвечают
+# 401 на каждый второй вход. Новая панель не берет имя, которое уже кто-то обслуживает; стоящая
+# ищет только другой Kervax, в том числе остановленный: свои контейнеры могут добавлять пути к ее сайту.
+[ -f "$DIR/.env" ] && new=0 || new=1
+# shellcheck disable=SC2046  # a list of ids
+used=$(docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
+    $(docker ps -aq </dev/null) </dev/null 2>/dev/null | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
+        $3 == ENVIRON["N"] { next }
+        $5 == "caddy.handle_1.@denied.not.remote_ip" { panel[$1] = 1 }
+        $5 ~ /^caddy(_[0-9]+)?$/ {
+            n = split(tolower($6), site, /[ ,]+/)
+            for (i = 1; i <= n; i++) {
+                sub(/^https:\/\//, "", site[i]); sub(/(:443)?(\/.*)?$/, "", site[i])
+                if (site[i] == tolower(ENVIRON["H"])) hit[$1] = substr($1, 2) "|" $3 "|" $4
+            }
+            up[$1] = $2
+        }
+        END { for (c in hit) if (panel[c] || (ENVIRON["NEW"] == 1 && up[c] == "true")) { print hit[c]; exit } }')
+if [ -n "$used" ]; then
+    ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+    [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+    die "домен $DOMAIN уже принадлежит контейнеру $ct (запущен из ${wd:-неизвестного каталога}): caddy отдавал бы
+  запросы обоим по очереди, и вход не удавался бы через раз. Ничего не изменено.
+  Новой панели нужно свое имя: --domain <другое имя>
+  Если та больше не нужна (например, ее каталог перенесли), уберите ее контейнеры: $down"
+fi
+
+# Номер недели: слои пакетов ОС (caddy, --build) пересобираются, когда он меняется.
+KERVAX_DEPS_EPOCH=$(date -u +%G-%V)
+export KERVAX_DEPS_EPOCH
+
 # ── 4. Caddy ─────────────────────────────────────────────────────────────────
 # --ipv6 здесь не для красоты. В сети без IPv6 docker проносит IPv6-соединения
 # через свой userland-прокси, и caddy видит не клиента, а адрес шлюза моста: белый
@@ -231,6 +411,10 @@ services:
     pull_policy: build
     build:
       context: .
+      args:
+        DEPS_EPOCH: ${KERVAX_DEPS_EPOCH:-}
+      labels:
+        kervax.deps-epoch: ${KERVAX_DEPS_EPOCH:-}
       dockerfile_inline: |
         FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
         FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
@@ -238,12 +422,15 @@ services:
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
               --replace golang.org/x/net=golang.org/x/net@v0.65.0 \
-              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0 && \
+              go clean -cache -modcache
         FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        ARG DEPS_EPOCH
         RUN apk upgrade --no-cache
         COPY --from=build /out/caddy /usr/bin/caddy
         CMD ["caddy", "docker-proxy"]
     restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
     ports: __PORTS__
     environment:
       CADDY_INGRESS_NETWORKS: caddy
@@ -255,6 +442,7 @@ services:
   docker-api:
     image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
     restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
     user: "65534:__DGID__"
     read_only: true
     mem_limit: 64M
@@ -298,6 +486,7 @@ caddy_ours() {
               --replace golang.org/x/net=golang.org/x/net@v0.62.0
               --replace golang.org/x/net=golang.org/x/net@v0.64.0 \
               --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
     networks: [caddy]
       - -allowHEAD=^/_ping$$
       - -allowGET=^/(v[0-9.]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9_.-]+)?)$$
@@ -311,46 +500,91 @@ OLD
     )
 }
 
+# Сеть docker, в которую панель входит ради caddy (KERVAX_CADDY_NETWORK). Caddy этого скрипта ищет
+# сайты в сети caddy, чужой может искать в другой, и панель из сети caddy работала бы, но была
+# недоступна. Свое имя в .env или в окружении скрипта остается.
+CADDY_NET=${KERVAX_CADDY_NETWORK:-}
+[ -n "$CADDY_NET" ] || CADDY_NET=$(env_get KERVAX_CADDY_NETWORK)
+CADDY_NET=${CADDY_NET:-caddy}
+docker network inspect "$CADDY_NET" >/dev/null 2>&1 || die "сети docker $CADDY_NET нет, а панель должна в нее войти (KERVAX_CADDY_NETWORK в $DIR/.env).
+  Впишите туда сеть, в которой ваш caddy ищет сайты (docker network ls). Панель не тронута"
+caddy_network() {   # сеть, в которой ищет caddy $1, если это не caddy
+    [ "$CADDY_NET" = caddy ] || return 0
+    nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
+        | sed -n 's/^CADDY_INGRESS_NETWORKS=//p' | tr ',' ' ')
+    if [ -z "$nets" ]; then
+        nets=$(docker inspect -f '{{range $n, $v := .NetworkSettings.Networks}}{{$n}} {{end}}' "$1" 2>/dev/null \
+            | tr ' ' '\n' | grep -vx -e bridge -e host -e none -e '' | tr '\n' ' ')
+        case "${nets% }" in *' '*) many=1 ;; *) many=0 ;; esac
+    else
+        many=0
+    fi
+    case " $nets " in *" caddy "*) return 0 ;; esac
+    if [ -z "$nets" ] || [ "$many" = 1 ]; then
+        say "ВНИМАНИЕ: не удалось понять, в какой сети docker этот caddy ищет сайты"
+        echo "  Его сети: ${nets:-своих нет}. Панель входит в caddy. Если она не откроется, впишите нужную"
+        echo "  в KERVAX_CADDY_NETWORK в $DIR/.env и запустите этот скрипт еще раз."
+        return 0
+    fi
+    CADDY_NET=$(echo "$nets" | awk '{ print $1 }')
+    echo "  Он ищет сайты в сети $CADDY_NET: панель войдет в нее."
+}
+
 # Повторный запуск обновляет и caddy, если он наш: compose-файл в $CADDY_DIR написал этот
 # скрипт, и запущенный caddy поднят из него. Иначе caddy первой установки так и оставался
 # прежним. Чужой caddy не трогаем, только называем.
-caddy_line=$(docker ps --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.project.working_dir"}}' \
-    | grep caddy-docker-proxy | head -n 1)
+GW_SHARED=0
+caddy_line=$(caddy_running)
 caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
 if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
     say "ВНИМАНИЕ: caddy-docker-proxy запущен, но не из $CADDY_DIR/compose.yml этого скрипта"
     echo "  (${caddy_wd:-запущен не через docker compose}). Здесь он не обновляется: обновляйте"
-    echo "  его сами, панели от него нужна только сеть caddy."
-    if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-        say "ВНИМАНИЕ: сеть caddy без IPv6, а у хоста есть публичный IPv6"
-        echo "  Клиент по IPv6 приходит к caddy с адреса шлюза моста, и белый список"
-        echo "  по IP его не остановит. Либо публикуйте порты caddy только на 0.0.0.0,"
-        echo "  либо пересоздайте сеть с IPv6: остановить все стеки в ней, затем"
-        echo "  docker network rm caddy && docker network create --ipv6 caddy."
+    echo "  его сами, панели от него нужна только сеть docker, в которой он ищет сайты."
+    caddy_network "${caddy_line%% *}"
+    # порты открыты и по IPv6, а в сети его нет: такого клиента docker передает с адреса шлюза
+    NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
+    if [ "$NET_IPV6" != "true" ] && docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{.HostIp}} {{end}}{{end}}' \
+            "${caddy_line%% *}" 2>/dev/null | grep -q ::; then
+        GW_SHARED=1
+        say "ВНИМАНИЕ: сеть docker $CADDY_NET без IPv6, а порты caddy открыты и по IPv6"
+        echo "  Любой клиент по IPv6 приходит к caddy с адреса шлюза моста. Белый список их не различает,"
+        echo "  поэтому этот адрес в него не входит: по IPv6 панель не откроется ни у кого."
+        echo "  Либо публикуйте порты caddy только на 0.0.0.0, либо пересоздайте сеть с IPv6 (остановить"
+        echo "  все стеки в ней, затем docker network rm $CADDY_NET && docker network create --ipv6 $CADDY_NET)"
+        echo "  и запустите этот скрипт еще раз."
     fi
 elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
+    [ "$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null)" = true ] || GW_SHARED=1
     say "ВНИМАНИЕ: caddy-docker-proxy не запущен, а $CADDY_DIR/compose.yml не от этого скрипта"
     echo "  Файл оставлен как есть. Поднимите свой caddy-docker-proxy сами: без него в сети"
     echo "  caddy панель не откроется по https."
 else
     mkdir -p "$CADDY_DIR"
     caddy_write "$CADDY_DIR/compose.yml.new"
-    if [ -s "$CADDY_DIR/compose.yml" ] && cmp -s "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"; then
+    # пересобирается, если изменился файл или последняя сборка была на другой неделе: пакеты Alpine
+    # в образе обновляются раз в неделю, остальное берется из кэша сборки
+    caddy_week=$(docker image inspect -f '{{index .Config.Labels "kervax.deps-epoch"}}' \
+        "$(sed -n 's/^    image: \(local\/.*\)/\1/p' "$CADDY_DIR/compose.yml.new")" 2>/dev/null || true)
+    if [ "$caddy_week" = "$KERVAX_DEPS_EPOCH" ] && cmp -s "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"; then
         rm -f "$CADDY_DIR/compose.yml.new"
         caddy_build=""
     else
         caddy_build="--build"
     fi
+    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null); }
+    # сборка из нового файла до того, как он встанет на место прежнего: оборванный здесь запуск соберет снова
+    caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
         say "caddy-docker-proxy в $CADDY_DIR уже свежий"
+        # оборванный после сборки запуск оставил контейнер на прежнем образе; иначе ничего не меняется
+        caddy_up || echo "  docker compose up в $CADDY_DIR не удался, caddy работает как есть"
     elif [ -n "$caddy_line" ]; then
         say "Обновляю caddy-docker-proxy в $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
-        # сборка идет до пересоздания контейнеров: неудачная оставляет caddy работать
-        if (cd "$CADDY_DIR" && docker compose up -d --build </dev/null >/dev/null); then
+        if caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; then
             rm -f "$CADDY_DIR/compose.yml.prev"
         else
+            rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
             (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
             say "ВНИМАНИЕ: caddy обновить не удалось, остается прежний"
@@ -359,9 +593,9 @@ else
         fi
     else
         say "Поднимаю caddy-docker-proxy (TLS и сертификаты)"
+        caddy_make || die "caddy не собрался"
         [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
-        # измененный файл собирается заново: иначе поднялся бы образ, оставшийся от прежнего
-        (cd "$CADDY_DIR" && docker compose up -d $caddy_build </dev/null >/dev/null) || die "caddy не поднялся"
+        caddy_up || die "caddy не поднялся"
     fi
 fi
 
@@ -416,22 +650,22 @@ if [ -d "$DIR/.git" ]; then
     git -C "$DIR" fetch -q origin "refs/tags/$TAG:refs/tags/$TAG" >/dev/null || die "не удалось получить $TAG в $DIR"
     # Назад сам не идет: базу уже мигрировал более новый код, и старый бэкенд падает на старте
     # на незнакомой ревизии (alembic) и перезапускается по кругу.
-    CUR=$(grep '^KERVAX_VERSION=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+    CUR=$(env_get KERVAX_VERSION)
     printf '%s\n' "$CUR" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || CUR=""
     BACK=""
     if [ -n "$CUR" ]; then
         # установленный выпуск известен: важен только его номер (обновление с бэкпорт-выпуска -
         # не потомок более нового тега, и это нормально)
-        ver_lt "${TAG#v}" "$CUR" && BACK="$TAG старше установленной $CUR.
+        ver_lt "${TAG#v}" "$CUR" && BACK="$TAG - более ранняя, чем установленная $CUR.
   В базе может быть уже более новая схема, и старая панель на ней не запустится.
   --allow-downgrade - только вместе с бэкапом базы $TAG для восстановления"
-    elif grep '^COMPOSE_FILE=' "$DIR/.env" 2>/dev/null | grep -q 'compose\.ghcr\.yml'; then
+    elif printf '%s\n' "$OLD_LIST" | grep -q 'compose\.ghcr\.yml'; then
         # Поставлена из main до закрепления на выпусках, на образах latest: база идет за образами
         # (старший выпуск), а не за файлами в $DIR. Последний выпуск с образами - он и есть;
         # явно указанный старый может оказаться ниже.
         TOP=$(stable_tags | head -n 1)
         if [ -n "$VERSION" ] && [ -n "$TOP" ] && ver_lt "${TAG#v}" "${TOP#v}"; then
-            BACK="$TAG старше $TOP - последних образов, на которых могла работать панель.
+            BACK="$TAG - более ранняя, чем $TOP, последние образы, на которых могла работать панель.
   --allow-downgrade - только вместе с бэкапом базы $TAG для восстановления"
         else
             echo "  Панель работала на образах latest: с этого запуска она закреплена на $TAG."
@@ -465,48 +699,108 @@ fi
 cd "$DIR"
 
 # ── 6. Настройки ─────────────────────────────────────────────────────────────
-# Набор оверлеев решаем ЗДЕСЬ, потому что его нужно записать в .env (см. ниже).
-if [ "$BUILD" = "1" ]; then
-    COMPOSE_LIST="compose.yml:compose.caddy.yml"
-else
-    COMPOSE_LIST="compose.yml:compose.ghcr.yml:compose.caddy.yml"
-fi
-[ "$LOCAL_CA" = "1" ] && COMPOSE_LIST="$COMPOSE_LIST:compose.localca.yml"
+# Набор оверлеев решаем ЗДЕСЬ, потому что его нужно записать в .env (см. ниже). Стоящая панель
+# сохраняет свой набор и порядок - режим масштабирования, ваши файлы, - а переключаются только
+# оверлеи, за которые отвечает этот скрипт: готовые образы или сборка, caddy, внутренний CA.
+COMPOSE_LIST=compose.yml
+[ "$BUILD" = "1" ] || COMPOSE_LIST="$COMPOSE_LIST:compose.ghcr.yml"
+[ "$LOCAL_CA" = "1" ] && localca=compose.localca.yml || localca=""
+for f in $(echo "$OLD_LIST" | tr ':' ' ') compose.caddy.yml $localca; do
+    case "$f" in
+        compose.ghcr.yml|compose.ghcr-scale.yml) continue ;;
+        compose.scale.yml) [ "$BUILD" = "1" ] || f="$f:compose.ghcr-scale.yml" ;;
+    esac
+    case ":$COMPOSE_LIST:" in *":$f:"*) ;; *) COMPOSE_LIST="$COMPOSE_LIST:$f" ;; esac
+done
 FILES=$(printf -- '-f %s ' $(echo "$COMPOSE_LIST" | tr ':' ' '))
 
+# Одна строка КЛЮЧ=значение в .env: заменяется на месте, а если ее нет - дописывается в конец. Значение
+# попадает в awk через окружение, а не в текст программы (sed "s|..|$2|" выполнял подобранное
+# значение как команду). Новый текст пишется рядом с .env целиком, с его владельцем и правами, и
+# переименовывается поверх.
+ENV_FILE=.env
+set_env() {
+    if cp -p "$ENV_FILE" "$ENV_FILE.new" && K="$1" V="$2" awk '
+            index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next } { print }
+            END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }' "$ENV_FILE" > "$ENV_FILE.new" &&
+            [ "$(wc -l < "$ENV_FILE.new")" -ge "$(wc -l < "$ENV_FILE")" ]; then
+        mv -f "$ENV_FILE.new" "$ENV_FILE"
+    else
+        rm -f "$ENV_FILE.new"
+        die "не удалось записать $1 в $DIR/.env, он остался прежним: есть ли место на диске?"
+    fi
+}
 UPGRADE=0
 OLD_VER=""
+IPS_CHANGED=0
 if [ -f .env ]; then
-    say ".env уже есть — оставляю как есть"
+    say ".env уже есть — секреты в нем остаются прежними"
     # выпуск, на котором панель работает до старта ниже (ниже сначала снимается дамп ее базы)
     UPGRADE=1
-    OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
+    ENV_FILE=$(readlink -f .env)    # ссылка остается ссылкой, пишется файл, на который она указывает
+    OLD_VER=$(env_get KERVAX_VERSION)
+    # оборванный запуск уже записал в .env новый выпуск, а контейнер еще от прежнего
+    run_ver=$(docker inspect -f '{{.Config.Image}}' "$(docker compose $FILES ps -aq backend </dev/null 2>/dev/null | head -n 1)" </dev/null 2>/dev/null |
+        sed -n 's#.*/kervax-backend:\([0-9][0-9A-Za-z.-]*\)$#\1#p' || true)
+    OLD_VER=${run_ver:-$OLD_VER}
     printf '%s\n' "$OLD_VER" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || OLD_VER=""
+    case "$(stat -Lc %a .env)" in
+        *0) ;;
+        *) chmod o-rwx .env
+           echo "  его мог прочитать любой пользователь сервера, теперь только владелец и группа" ;;
+    esac
     # compose нужна строка KERVAX_BACKUP_KEY (secrets: environment), хватит и пустой, а у установок
-    # старше 1.8.27 ее нет. Дописывается на месте: остальной .env, его права и inode не меняются
+    # старше 1.8.27 ее нет
     if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?KERVAX_BACKUP_KEY[[:space:]]*=' .env; then
-        { [ -z "$(tail -c 1 .env)" ] || echo; echo 'KERVAX_BACKUP_KEY='; } >> .env
+        set_env KERVAX_BACKUP_KEY ""
         echo "  в него дописан пустой KERVAX_BACKUP_KEY= (compose нужна эта строка)"
+    fi
+    # --allow-ips заменяет список (запись ниже, после дампа), без него действует список из .env, и
+    # проверки и сообщения в конце идут по нему
+    OLD_IPS=$(env_get KERVAX_ALLOW_IPS)
+    if [ "$ALLOW_SET" = 1 ] && [ "$ALLOW_IPS" != "$OLD_IPS" ]; then
+        IPS_CHANGED=1
+    else
+        ALLOW_IPS=$OLD_IPS
     fi
 else
     say "Готовлю .env со случайными секретами"
-    # 0600 сразу: с обычным umask копия была читаема всем до chmod ниже, а секреты
-    # пишутся в нее как раз между ними
-    (umask 077 && cp .env.example .env)
+    # Заполняется под другим именем и переименовывается готовым: обрыв или полный диск оставляли .env
+    # с пустыми значениями, и следующий запуск принимал его за готовый. 0600 сразу: с обычным umask
+    # копия была читаема всем
+    (umask 077 && cp .env.example .env.first) || die "не удалось записать $DIR/.env.first: есть ли место на диске?"
+    ENV_FILE=.env.first
     ADMIN_PW=$(openssl rand -base64 18)
-    # Значение попадает в awk через окружение, а не в текст программы (sed "s|..|$2|" выполнял
-    # подобранное значение как команду). Копия тоже 0600, а у .env остаются inode и права.
-    set_env() {
-        (umask 077 && K="$1" V="$2" awk 'index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next }
-            { print }' .env > .env.new) && cat .env.new > .env && rm -f .env.new
-    }
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
     set_env KERVAX_DOMAIN "$DOMAIN"
     set_env KERVAX_PANEL_URL "https://$DOMAIN"
     set_env KERVAX_ALLOW_IPS "$ALLOW_IPS"
-    chmod 600 .env
+    mv -f .env.first .env
+    ENV_FILE=.env
+fi
+
+# Запущенный caddy спрашиваем, примет ли он метки, которые сейчас получит панель, - такие, какими их
+# подставит compose из .env: домен, белый список, ссылки на другие переменные. Отказ останавливает запуск,
+# пока панель и соседние сайты еще открыты. Если caddy спросить нельзя (нет команды, не запущен), идем дальше.
+caddy_refuses() {   # $1 - site, $2 - list
+    # последняя строка отказа - "Error: ..." или, у более новых версий, строка журнала в json
+    printf '%s {\n@denied not remote_ip 127.0.0.1/32 %s\nabort @denied\n}\n' "$1" "$2" |
+        docker exec -i "$ct" caddy validate --adapter caddyfile --config - 2>&1 |
+        tail -n 1 | sed -n -e 's/^{"level":"error","ts":[^,]*,"msg":"\(.*\)"}$/Error: \1/' -e 's/\\"/"/g' \
+        -e 's/^Error: \(.*remote_ip: \)\{0,1\}//p'
+}
+ct=$(caddy_running | cut -d' ' -f1)
+if [ -n "$ct" ] && [ -z "$(caddy_refuses kervax.example.com "")" ]; then
+    labels=$([ "$IPS_CHANGED" = 0 ] || export KERVAX_ALLOW_IPS="$ALLOW_IPS"
+        KERVAX_PROXY_GATEWAY="" docker compose $FILES config --format json </dev/null 2>/dev/null) || labels=""
+    label() { printf '%s\n' "$labels" | sed -n "s/^ *\"$1\": \"\(.*\)\",\{0,1\}\$/\1/p" | head -n 1; }
+    site=$(label caddy)
+    [ -z "$site" ] || why=$(caddy_refuses "$site" "$(label 'caddy\.handle_1\.@denied\.not\.remote_ip')")
+    [ -z "${why:-}" ] || die "caddy не принимает настройки панели и может перестать из-за них отдавать все сайты:
+  $why
+  Проверьте KERVAX_DOMAIN и KERVAX_ALLOW_IPS в $DIR/.env и запустите снова. Контейнеры не тронуты"
 fi
 
 # Перед обновлением снимаем дамп базы: backend мигрирует ее при старте (alembic upgrade head),
@@ -538,9 +832,8 @@ db_container() {    # контейнер db панели; сбой docker compos
     printf '%s\n' "$out" | head -n 1
 }
 pre_upgrade_dump() {
-    envv() { grep "^$1=" .env | tail -n 1 | cut -d= -f2-; }
-    db_user=$(envv KERVAX_DB_USER); db_user=${db_user:-kervax}
-    db_name=$(envv KERVAX_DB_NAME); db_name=${db_name:-kervax}
+    db_user=$(env_get KERVAX_DB_USER); db_user=${db_user:-kervax}
+    db_name=$(env_get KERVAX_DB_NAME); db_name=${db_name:-kervax}
     stay="Файлы в $DIR уже на $TAG, а работающие контейнеры - еще прежнего выпуска:
   ничего не перезапущено."
     db_ct=$(db_container) || die "docker compose ps в $DIR не отработал: запущена ли база? $stay
@@ -564,7 +857,7 @@ pre_upgrade_dump() {
         done
     fi
     # пароль через окружение, а не argv: argv в ps видит любой пользователь хоста
-    PGPASSWORD=$(envv KERVAX_DB_PASSWORD)
+    PGPASSWORD=$(env_get KERVAX_DB_PASSWORD)
     export PGPASSWORD
     rev=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
         'select version_num from alembic_version' </dev/null 2>/dev/null || true)
@@ -576,7 +869,9 @@ pre_upgrade_dump() {
             unset PGPASSWORD
             return 0
         fi
-        name="pre-upgrade-$OLD_VER-$rev.dump"
+        # данные от более раннего выпуска, какого - здесь не известно
+        OLD_VER=""
+        name="pre-upgrade-schema-$rev.dump"
     else
         name="pre-upgrade-${OLD_VER:-unknown}.dump"
     fi
@@ -648,20 +943,13 @@ fi
 # не готовые образы, а сборку из исходников, и пересоздаёт контейнеры без сети
 # caddy и без его лейблов — панель молча пропадает со своего домена. Ровно это и
 # делает документированная команда обновления, у которой нет флагов -f.
-if grep -q '^COMPOSE_FILE=' .env; then
-    sed -i "s|^COMPOSE_FILE=.*|COMPOSE_FILE=$COMPOSE_LIST|" .env
-else
-    printf 'COMPOSE_FILE=%s\n' "$COMPOSE_LIST" >> .env
-fi
+set_env COMPOSE_FILE "$COMPOSE_LIST"
+echo "  COMPOSE_FILE=$COMPOSE_LIST"
 
 # KERVAX_VERSION прописываем тоже ВСЕГДА: он закрепляет образы (compose.ghcr.yml) на
 # выпуске, на который поставлен репозиторий выше. Без него образы идут за latest, и
 # файлы панели расходятся с ее образами.
-if grep -q '^KERVAX_VERSION=' .env; then
-    sed -i "s|^KERVAX_VERSION=.*|KERVAX_VERSION=${TAG#v}|" .env
-else
-    printf 'KERVAX_VERSION=%s\n' "${TAG#v}" >> .env
-fi
+set_env KERVAX_VERSION "${TAG#v}"
 
 # KERVAX_PROXY_GATEWAY прописываем тоже ВСЕГДА. Этот один адрес пускается в
 # caddy-оверлее, чтобы работала локальная проверка: агент проверяет сайт за белым
@@ -669,13 +957,22 @@ fi
 # caddy видит шлюз своей сети, а не loopback. Один адрес, а не подсеть
 # 172.16.0.0/12: подсеть пустила бы и соседние контейнеры, а в сети без IPv6 - всех,
 # кто пришёл по IPv6.
-PROXY_GW=$(docker network inspect caddy \
+PROXY_GW=$(docker network inspect "$CADDY_NET" \
     -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' 2>/dev/null \
     | sed 's/ *$//')
-if grep -q '^KERVAX_PROXY_GATEWAY=' .env; then
-    sed -i "s|^KERVAX_PROXY_GATEWAY=.*|KERVAX_PROXY_GATEWAY=$PROXY_GW|" .env
-else
-    printf 'KERVAX_PROXY_GATEWAY=%s\n' "$PROXY_GW" >> .env
+# Если с него приходят IPv6-клиенты чужого caddy (выше), в список он не попадает, о нем знает только бэкенд:
+# общий для многих адрес не принимается за адрес клиента.
+shared=""
+[ "$GW_SHARED" = 0 ] || { shared=$PROXY_GW; PROXY_GW=""; }
+set_env KERVAX_PROXY_GATEWAY "$PROXY_GW"
+[ -z "$shared$(env_get KERVAX_SHARED_GATEWAY)" ] || set_env KERVAX_SHARED_GATEWAY "$shared"
+net=$(env_get KERVAX_CADDY_NETWORK)
+[ "${net:-caddy}" = "$CADDY_NET" ] || set_env KERVAX_CADDY_NETWORK "$CADDY_NET"
+if [ "$IPS_CHANGED" = 1 ]; then
+    set_env KERVAX_ALLOW_IPS "$ALLOW_IPS"
+    say "KERVAX_ALLOW_IPS в .env изменен по --allow-ips"
+    echo "  было:  ${OLD_IPS:-(пусто, открыто всем)}"
+    echo "  стало: ${ALLOW_IPS:-(пусто, открыто всем)}"
 fi
 
 # ── 7. Запуск ────────────────────────────────────────────────────────────────
@@ -717,7 +1014,6 @@ up_failed() {
 STOPPED=""
 DB_CHANGED=0
 db_changed && DB_CHANGED=1
-EPOCH=$(date -u +%G-%V)
 # shellcheck disable=SC2086  # $FILES - список слов
 if [ "$BUILD" = "1" ]; then
     say "Собираю образы из исходников (несколько минут, нужно ~2 ГБ памяти)"
@@ -725,16 +1021,16 @@ if [ "$BUILD" = "1" ]; then
     # frontend) пересобирается раз в неделю, остальное берется из кэша сборки
     if [ "$DB_CHANGED" = 1 ]; then
         # сборка и образ базы до остановки: панель пока работает
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES build </dev/null || die "сборка не удалась"
+        docker compose $FILES build </dev/null || die "сборка не удалась"
         img=$(docker compose $FILES config --images db </dev/null 2>/dev/null | head -n 1)
         if [ -z "$img" ] || [ -z "$(docker image inspect -f '{{.Id}}' "$img" </dev/null 2>/dev/null)" ]; then
             docker compose $FILES pull db </dev/null \
                 || die "не удалось скачать образ базы - работающая панель не остановлена"
         fi
         stop_db_clients
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || up_failed
+        docker compose $FILES up -d || up_failed
     else
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --build || die "сборка не удалась"
+        docker compose $FILES up -d --build || die "сборка не удалась"
     fi
 else
     say "Тяну готовые образы из GHCR"
@@ -750,6 +1046,28 @@ else
         docker compose $FILES up -d --pull always || die "запуск не удался (образы выпуска появляются через несколько минут после его тега)"
     fi
 fi
+
+# Без режима масштабирования планировщик работает в самом backend. Контейнер scheduler, оставшийся от
+# этого режима, тогда не описан ни в одном файле: `up` его не трогает, он остается на старом коде и
+# держит блокировку, и новый выпуск не отправляет алерты. Убирается только он: --remove-orphans снес
+# бы и чужие контейнеры, запущенные под тем же проектом.
+# shellcheck disable=SC2086  # $FILES - список слов
+drop_old_scheduler() {
+    svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null) || return 0
+    if [ -z "$svcs" ] || printf '%s\n' "$svcs" | grep -qx scheduler; then return 0; fi
+    ct=$(db_container) && [ -n "$ct" ] || return 0
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null)
+    [ -n "$project" ] || return 0
+    for ct in $(docker ps -aq --filter "label=com.docker.compose.project=$project" \
+            --filter label=com.docker.compose.service=scheduler </dev/null); do
+        docker inspect -f '{{json .Config.Cmd}}' "$ct" </dev/null 2>/dev/null | grep -qF app.scheduler_run || continue
+        say "Убираю контейнер планировщика, оставшийся от режима масштабирования ($ct)"
+        echo "  Его нет в COMPOSE_FILE, поэтому он работал бы на прежнем выпуске. Теперь его работу делает backend."
+        echo "  Чтобы вернуть этот режим: допишите compose.scale.yml в COMPOSE_FILE в $DIR/.env и запустите скрипт."
+        docker stop -t 60 "$ct" </dev/null >/dev/null && docker rm "$ct" </dev/null >/dev/null || echo "  удалить не удалось: docker rm -f $ct"
+    done
+}
+drop_old_scheduler
 
 sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR" $FILES || die "не удалось обновить адреса прокси"
 say "Жду, пока панель ответит"
@@ -776,9 +1094,9 @@ while [ $i -lt 90 ]; do
     sleep 2
 done
 
-# Публичный адрес проверяем, только когда панель открыта всем: иначе запрос с
-# сервера обречён (см. выше). Это заодно проверка сертификата.
-CADDY_CT=$(docker ps --format '{{.Names}} {{.Image}}' | grep caddy-docker-proxy | head -1 | cut -d' ' -f1)
+# Публичный адрес, заодно проверка сертификата. С белым списком запрос с самого сервера обречен
+# (см. выше), кроме путей агентов: туда caddy пускает всех.
+CADDY_CT=$(caddy_running | cut -d' ' -f1)
 
 # Локальная сеть: корень внутреннего CA caddy кладем в data/panel-ca.crt. Панель вставляет
 # его в команду установки агента (install.sh --ca-file доверяет ему на ноде), а проверка https
@@ -814,15 +1132,29 @@ if [ "$LOCAL_CA" = "1" ]; then
     fi
 fi
 
+health=/api/health
+[ -z "$ALLOW_IPS" ] || health=/api/agent/install.sh
 code=""
-if [ -z "$ALLOW_IPS" ]; then
-    i=0
-    while [ $i -lt 30 ]; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' $CURL_CA "https://$DOMAIN/api/health" --max-time 5 || true)
-        [ "$code" = "200" ] && break
-        i=$((i + 1))
-        sleep 2
-    done
+i=0
+while [ $i -lt 30 ]; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' $CURL_CA "https://$DOMAIN$health" --max-time 5 || true)
+    [ "$code" = "200" ] && break
+    i=$((i + 1))
+    sleep 2
+done
+
+# caddy отвергает конфиг целиком и работает на прежнем: тогда дело не в ожидании сертификата. Считается
+# последнее, что он сказал о конфиге: отвергнутый раньше мог быть уже исправлен. Причиной может быть
+# и другой сайт за тем же caddy
+REFUSED=""
+if [ -n "$CADDY_CT" ]; then
+    REFUSED=$(docker logs --tail 5000 "$CADDY_CT" 2>&1 | grep -F -e 'Successfully configured' \
+        -e 'Failed to send configuration to' -e 'Error response from server' | tail -n 1 |
+        grep -vF 'Successfully configured' | sed 's/\\"/"/g; s/.*remote_ip: //; s/.*"error":"//; s/"}$//' || true)
+    # a site it cannot even read is thrown out alone, the rest is accepted
+    [ -n "$REFUSED" ] || [ "$code" = 200 ] || REFUSED=$(docker logs --tail 5000 "$CADDY_CT" 2>&1 |
+        grep -F 'Removing invalid block: ' | grep -F "\\n$DOMAIN {" | tail -n 1 |
+        sed 's/.*Removing invalid block: //; s/\\n.*//' || true)
 fi
 
 # Let's Encrypt считает выпуски по НАБОРУ имён: пять штук на одно и то же имя за
@@ -835,28 +1167,39 @@ if [ "$LOCAL_CA" != "1" ] && [ -n "$CADDY_CT" ] && docker logs "$CADDY_CT" --sin
 fi
 
 printf '\n\033[32m════════════════════════════════════════════════════════\033[0m\n'
-if [ "$RATE_LIMITED" = "1" ]; then
+if [ -n "$REFUSED" ] && [ "$code" != 200 ]; then
+    printf '  \033[31mcaddy отверг конфиг, поэтому панель не открывается:\033[0m\n  %s\n' "$REFUSED"
+    printf '  Причина в KERVAX_DOMAIN или KERVAX_ALLOW_IPS в %s/.env или в метках другого\n' "$DIR"
+    printf '  сайта за этим caddy: docker logs %s --tail=50\n' "$CADDY_CT"
+    printf '  Исправьте скорее: после перезапуска caddy могут не открыться и другие его сайты. Затем запустите скрипт снова.\n'
+elif [ "$RATE_LIMITED" = "1" ]; then
     printf '  Панель работает, но сертификат на %s\n' "$DOMAIN"
     printf '  \033[33mне выпущен: Let'"'"'s Encrypt отказал по лимиту\033[0m (5 сертификатов на одно\n'
     printf '  имя за 168 часов — обычно так выходит после переустановок).\n'
-    printf '  Что делать: взять другое имя (--domain other.%s)\n' "$DOMAIN"
+    printf '  Что делать: взять другое имя, например other.%s: вписать его в KERVAX_DOMAIN и\n' "$DOMAIN"
+    printf '  KERVAX_PANEL_URL в %s/.env и запустить этот скрипт снова (уже стоящие агенты ходят на прежнее),\n' "$DIR"
     printf '  или подождать снятия лимита. Точное время — в логах:\n'
     printf '    docker logs %s | grep rateLimited\n' "$CADDY_CT"
     printf '  На будущее: не удаляйте /srv/caddy/data — там лежат сертификаты.\n'
-elif [ "$ready" = "1" ] && { [ -z "$ALLOW_IPS" ] && [ "$code" = "200" ] || [ -n "$ALLOW_IPS" ]; }; then
+elif [ "$ready" = "1" ] && [ "$code" = "200" ]; then
     printf '  Панель готова:  \033[1mhttps://%s\033[0m\n' "$DOMAIN"
     if [ -n "$ALLOW_IPS" ]; then
         printf '  Открывать с разрешённых адресов: %s\n' "$ALLOW_IPS"
         printf '  С самого сервера она намеренно не отвечает — его в списке нет.\n'
     fi
 elif [ "$ready" = "1" ]; then
-    printf '  Панель работает, но https ещё не ответил (первый сертификат\n'
+    printf '  Панель работает, но по https пока не открывается (curl: %s; первый сертификат\n' "${code:-000}"
     printf '  выпускается до минуты). Адрес: https://%s\n' "$DOMAIN"
-    printf '  Если через пару минут пусто: docker compose %s logs caddy --tail=50\n' "$FILES"
+    printf '  Если через пару минут не открылась: docker logs %s --tail=50\n' "${CADDY_CT:-<контейнер caddy>}"
+    printf '  caddy должен искать сайты в сети docker %s (KERVAX_CADDY_NETWORK в .env)\n' "$CADDY_NET"
 else
     printf '  Контейнеры подняты, но панель пока не отвечает изнутри.\n'
     printf '  Адрес: https://%s\n' "$DOMAIN"
     printf '  Смотрите: docker compose %s logs --tail=50\n' "$FILES"
+fi
+if [ -n "$REFUSED" ] && [ "$code" = 200 ]; then
+    printf '\n  \033[31mВНИМАНИЕ: caddy отверг последний конфиг и работает на прежнем:\033[0m\n  %s\n' "$REFUSED"
+    printf '  После его перезапуска не откроется ни один сайт. Причина: docker logs %s --tail=50\n' "$CADDY_CT"
 fi
 if [ "$UPGRADE" = 1 ]; then
     # при обновлении пароль не печатается: он остается в истории терминала и логах CI, а в .env
@@ -888,17 +1231,54 @@ if [ "$LOCAL_CA" = "1" ]; then
             printf '  компьютере: локальный DNS или строка в /etc/hosts (см. docs/install.ru.md).\n' ;;
     esac
 fi
+# Список без адреса того, кто запустил скрипт, - чаще всего ошибка. sudo убирает SSH_CONNECTION, но у
+# родительских процессов она остается.
+ssh_from() {
+    p=$$
+    while [ "${p:-0}" -gt 1 ]; do
+        from=$(tr '\0' '\n' 2>/dev/null < "/proc/$p/environ" | sed -n 's/^SSH_CONNECTION=\(::ffff:\)\{0,1\}\([^ ]*\) .*/\2/p' | head -n 1)
+        [ -z "$from" ] || { printf '%s\n' "$from"; return 0; }
+        p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null || true)
+    done
+}
+ip_listed() {       # адрес $1 в списке $2 (для сетей IPv6 и private_ranges - всегда да, они тут не считаются)
+    A="$1" L="$2" awk '
+        function num(s, p) { split(s, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+        BEGIN {
+            a = ENVIRON["A"]; n = split(ENVIRON["L"], l, " ")
+            for (i = 1; i <= n; i++) {
+                split(l[i], c, "/")
+                if (c[1] == a || l[i] == "private_ranges" || (a ~ /:/ && l[i] ~ /:.*\//)) exit 0
+                if (a ~ /:/ || l[i] ~ /:/ || c[2] == "") continue
+                size = 2 ^ (32 - c[2])
+                if (int(num(c[1]) / size) == int(num(a) / size)) exit 0
+            }
+            exit 1
+        }'
+}
+if [ -n "$ALLOW_IPS" ]; then
+    me=$(ssh_from || true)
+    if [ -n "$me" ] && ! ip_listed "$me" "$ALLOW_IPS"; then
+        printf '\n\033[33m  ВНИМАНИЕ: вы подключены с %s, а список этот адрес не пускает:\n' "$me"
+        printf '  оттуда панель не откроется. Чтобы добавить его, запустите скрипт снова:\n'
+        printf '    ... | sudo sh -s -- --allow-ips "%s %s"\033[0m\n' "$ALLOW_IPS" "$me"
+    fi
+fi
+if [ "$GW_SHARED" = 1 ]; then
+    printf '\n\033[33m  ВНИМАНИЕ: в сети docker %s вашего caddy нет IPv6. Все клиенты по IPv6 приходят к нему\n' "$CADDY_NET"
+    printf '  с одного адреса, поэтому с белым списком панель по IPv6 не откроется ни у кого, а проверка\n'
+    printf '  панели с этого же сервера не пройдет. Что делать - выше, на шаге caddy.\033[0m\n'
+fi
 if [ -z "$ALLOW_IPS" ] && [ "$LOCAL_CA" = "1" ]; then
     printf '\n\033[33m  ВНИМАНИЕ: к панели пускают всю локальную сеть, ее защищает только\n'
     printf '  пароль. Ограничьте доступ:\n'
-    printf '    KERVAX_ALLOW_IPS="ваш.ip" в %s/.env, затем\n' "$DIR"
-    printf '    docker compose %s up -d frontend\033[0m\n' "$FILES"
+    printf '    ... | sudo sh -s -- --allow-ips "ваш.ip"\033[0m\n'
 elif [ -z "$ALLOW_IPS" ]; then
     printf '\n\033[33m  ВНИМАНИЕ: панель открыта всему интернету (список разрешённых\n'
     printf '  адресов пуст) — её защищает только пароль. Ограничьте доступ:\n'
-    printf '    KERVAX_ALLOW_IPS="ваш.ip" в %s/.env, затем\n' "$DIR"
-    printf '    docker compose %s up -d frontend\033[0m\n' "$FILES"
+    printf '    ... | sudo sh -s -- --allow-ips "ваш.ip"\033[0m\n'
 fi
 printf '\033[32m════════════════════════════════════════════════════════\033[0m\n\n'
 printf 'Дальше: смените пароль, включите 2FA в меню ⚙, добавьте первый сервер\n'
 printf 'кнопкой «Добавить сервер» — панель покажет команду установки агента.\n'
+[ -z "$REFUSED" ] || [ "$code" = 200 ] || exit 1

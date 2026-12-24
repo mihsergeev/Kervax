@@ -46,7 +46,8 @@ sees the bridge gateway and every IPv6 client looks alike - allow a docker range
 there and the panel is open to all of them. Create the network as
 `docker network create --ipv6 caddy`, or publish caddy on `0.0.0.0` only. The
 overlay allows one address of its own, `KERVAX_PROXY_GATEWAY`, which is what makes
-a local probe possible.
+a local probe possible. In front of a network without IPv6 leave it empty, unless
+caddy is published on `0.0.0.0` only: quickstart does so and warns.
 
 **The panel refuses weak secrets.** `KERVAX_JWT_SECRET`, `KERVAX_DB_PASSWORD` and
 `KERVAX_ADMIN_PASSWORD` must be set to real values or it will not start. Change

@@ -9,7 +9,8 @@ no domain of your own required, and not one line of nginx config.
 
 ## What you need
 
-- A Linux server with Docker support. **2 GB of RAM is enough** — verified on
+- A Linux server on **amd64 (x86_64)** with Docker support: the released images are built
+  for that architecture only. Agents run on arm64 servers too. **2 GB of RAM is enough** — verified on
   Ubuntu 26.04 with 2 GB: the panel builds from source and runs.
 - Docker Compose **2.23.1 or newer**: the panel's secrets go into the containers as
   Compose secrets (see [Secrets](#secrets)).
@@ -149,7 +150,10 @@ sudo docker network create --ipv6 caddy
 sudo mkdir -p /srv/caddy && cd /srv/caddy
 ```
 
-Put a `compose.yml` there:
+Put a `compose.yml` there. The socket is root on the host, so caddy, which faces the internet, does not get it: it reads
+containers and networks through a read-only proxy. This is the file quickstart writes, and a
+later quickstart run keeps it up to date. In `user:` put the group of the docker socket instead
+of 988 (`stat -c %g /var/run/docker.sock`):
 
 ```yaml
 services:
@@ -158,6 +162,10 @@ services:
     pull_policy: build
     build:
       context: .
+      args:
+        DEPS_EPOCH: ${KERVAX_DEPS_EPOCH:-}
+      labels:
+        kervax.deps-epoch: ${KERVAX_DEPS_EPOCH:-}
       dockerfile_inline: |
         FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
         FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
@@ -165,33 +173,65 @@ services:
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
               --replace golang.org/x/net=golang.org/x/net@v0.65.0 \
-              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0 && \
+              go clean -cache -modcache
         FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        ARG DEPS_EPOCH
         RUN apk upgrade --no-cache
         COPY --from=build /out/caddy /usr/bin/caddy
         CMD ["caddy", "docker-proxy"]
     restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
     ports: ["80:80", "443:443"]
     environment:
       CADDY_INGRESS_NETWORKS: caddy
+      DOCKER_HOST: tcp://docker-api:2375
+    volumes:
+      - ./data:/data
+    networks: [caddy, docker-api]
+    depends_on: [docker-api]
+  docker-api:
+    image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+    user: "65534:988"
+    read_only: true
+    mem_limit: 64M
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./data:/data
-    networks: [caddy]
+    networks: [docker-api]
+    command:
+      - -loglevel=warn
+      - -listenip=0.0.0.0
+      - -allowfrom=caddy
+      - -shutdowngracetime=5
+      - -watchdoginterval=600
+      - -stoponwatchdog
+      - -allowHEAD=/_ping
+      - -allowGET=/(v[0-9]+\.[0-9]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)
 networks:
   caddy:
     external: true
+  docker-api:
+    internal: true
 ```
 
 ```bash
-sudo docker compose up -d
+# the week number makes the image take fresh Alpine packages: repeat the command now and then
+sudo env KERVAX_DEPS_EPOCH=$(date -u +%G-%V) docker compose up -d --build
 ```
 
 ### 3. Repository and settings
 
+Take a release, not `main`: the files and the images have to be of the same one.
+
 ```bash
-sudo git clone https://github.com/mihsergeev/Kervax.git /opt/kervax
-cd /opt/kervax && sudo cp .env.example .env
+V=X.Y.Z    # the newest one: https://github.com/mihsergeev/Kervax/releases/latest
+sudo git clone --branch "v$V" https://github.com/mihsergeev/Kervax.git /opt/kervax
+cd /opt/kervax && sudo install -m 600 .env.example .env    # secrets go in here: root only
+echo "KERVAX_VERSION=$V" | sudo tee -a .env >/dev/null      # the images of the same release
 ```
 
 Fill in five lines of `.env`:
@@ -216,11 +256,32 @@ the panel host included. Compose reads the values from `.env` itself, nothing el
 is stored on disk. Each of the four lines must be in `.env` (`KERVAX_BACKUP_KEY=` may
 stay empty): Compose refuses to start the panel when one is missing, and quickstart and
 `ops/deploy.sh` add an empty `KERVAX_BACKUP_KEY=` to an older `.env` themselves. After you
-change one of them in `.env`, recreate the containers, a plain `up -d` keeps the old file:
+change `KERVAX_JWT_SECRET`, `KERVAX_ADMIN_PASSWORD` or `KERVAX_BACKUP_KEY` in `.env`, recreate
+the containers, a plain `up -d` keeps the old file:
 
 ```bash
 sudo docker compose up -d --force-recreate backend    # in scale mode: backend scheduler
 ```
+
+A new `KERVAX_JWT_SECRET` ends every session, and with an empty `KERVAX_BACKUP_KEY` the backup
+files made before need the old one.
+
+<a id="database-password"></a>**The database password** is also stored in the database itself:
+PostgreSQL takes `KERVAX_DB_PASSWORD` only when it creates an empty database. Changed in `.env`
+alone, it leaves the panel without its database (`password authentication failed`, `502`). Change
+it in the database first, then in `.env`:
+
+```bash
+cd /opt/kervax
+NEW=$(openssl rand -hex 24)
+printf "alter role kervax password '%s';\n" "$NEW" |
+  sudo docker compose exec -T db psql -q -v ON_ERROR_STOP=1 -U kervax -d kervax &&
+printf 's|^KERVAX_DB_PASSWORD=.*|KERVAX_DB_PASSWORD=%s|\n' "$NEW" | sudo sed -i -f /dev/stdin .env &&
+sudo docker compose up -d --force-recreate backend    # in scale mode: backend scheduler
+```
+
+If the password in `.env` is already the new one and the panel is down, the `alter role` line with
+that password brings it back.
 
 Running the backend image without Compose (Kubernetes, your own runner): every
 `KERVAX_*` setting can come from a file named in `KERVAX_<NAME>_FILE`, for example
@@ -290,6 +351,13 @@ silently disappears from its domain. That is exactly what an upgrade looks like,
 and one line prevents it. The quick path (`quickstart.sh`) writes it for you; the
 line must list the same files you started the panel with.
 
+To leave scale mode, remove the scheduler first (`sudo docker compose rm -sf scheduler`), then take
+`compose.scale.yml` and `compose.ghcr-scale.yml` out of `COMPOSE_FILE` and run
+`sudo docker compose up -d && sudo docker compose up -d --force-recreate frontend`. Once out of
+`COMPOSE_FILE`, the scheduler container is no longer Compose's to stop: it would stay on the old
+release and keep the new one from sending alerts. The frontend is recreated because `ops/deploy.sh`
+takes the set of files from its label: an old label would bring scale mode back.
+
 ### 5. Check
 
 From your own machine:
@@ -325,7 +393,11 @@ Right after that:
 2. **Turn on 2FA** in the same window ("App code"). The panel governs access to your
    infrastructure; one password is not enough for it.
 3. If you left `KERVAX_ALLOW_IPS` empty, put your address in and apply:
-   `sudo docker compose up -d frontend`.
+   `sudo docker compose up -d frontend`. Safer on an installed panel is the quickstart command with
+   `--allow-ips "..."`: it checks every address, replaces the whole list and prints the previous one
+   (`--allow-ips ""` opens the panel to everyone). A typo made by hand, such as `198.51.100.0/99` or a
+   comma, makes Caddy refuse its whole configuration: the panel stops opening, and after a restart
+   of Caddy so do the other sites behind it.
 
 ## Your first monitored server
 
@@ -519,8 +591,8 @@ A panel installed with `quickstart.sh` sits on a release tag with `KERVAX_VERSIO
 `.env`: run the same quickstart command again, it moves the files and the images to the
 newest release together (`git pull` does not work on a tag). It never goes back to an older
 release by itself: the database may already have a newer schema (`--allow-downgrade` overrides
-that, restore a matching backup then). The commands below are for
-a panel set up by hand from `main`.
+that, restore a matching backup then). The same command upgrades a panel set up by hand behind
+caddy-docker-proxy. The commands below do it by hand.
 
 A repeated run keeps what the first one chose: `--local-ca`, the domain and building from
 source (no need to repeat `--build`, `--no-build` moves the panel to the released images).
@@ -530,24 +602,36 @@ stay) and prints the commands to go back with it; `--no-dump` skips the dump. A 
 database is started alone for the dump; if it does not start, the upgrade goes on with a
 warning. Too little free space for the dump, or a dump that fails, stops the upgrade before the
 restart. The caddy-docker-proxy in `/srv/caddy` that quickstart installed is updated by the same
-run, and rebuilt only when its file changes. A caddy of your own, or a file with your changes,
-is left alone with a warning.
+run: rebuilt when its file changes, and once a week for the fresh packages of Alpine. A caddy of
+your own, or a file with your changes, is left alone with a warning, and the panel joins the
+docker network that caddy looks for sites in (`KERVAX_CADDY_NETWORK`).
 
-On prebuilt images:
+`COMPOSE_FILE` is kept too: scale mode and overlay files of your own stay in place. A panel without
+`compose.caddy.yml` in it (behind your own proxy) is not touched: upgrade it by hand, below. The domain
+cannot be changed by a repeated run, see "Your own domain" above.
+
+A panel in another directory of the same name (`/srv/kervax` next to `/opt/kervax`) is one and the
+same project for Compose, and quickstart stops before touching anything. To move the panel, stop
+it (`docker compose down`), move the directory and run quickstart with `--dir <new path>`.
+Without `down` the containers of the old name would go on using the moved database, and quickstart
+stops then as well. A second panel on the same server needs a directory of another name and a
+domain of its own: `--dir /opt/kervax2 --domain <name>`.
+
+Dump the database first (see [Moving the panel](#moving-the-panel)): there is no way back to the old
+release without it. Then move the files and the images to the same release. New files with old
+images, or the other way round, may not start at all.
 
 ```bash
-cd /opt/kervax && sudo git pull && sudo docker compose pull && sudo docker compose up -d
+V=X.Y.Z    # the newest one: https://github.com/mihsergeev/Kervax/releases/latest
+cd /opt/kervax && sudo git fetch origin tag "v$V" && sudo git checkout "v$V" &&
+sudo sed -i '/^KERVAX_VERSION=/d' .env && echo "KERVAX_VERSION=$V" | sudo tee -a .env >/dev/null &&
+sudo docker compose pull && sudo docker compose up -d
 ```
 
-From source:
+A panel built from source needs `sudo docker compose up -d --build` instead of the last line.
 
-```bash
-cd /opt/kervax && sudo git pull && sudo docker compose up -d --build
-```
-
-The `docker compose pull` is not optional: `up -d` on its own starts the image
-already on disk, so only the repository files change — the panel stays on the
-old version without saying a word.
+The `docker compose pull` is not optional without `KERVAX_VERSION`: `up -d` on its own starts the
+`latest` image already on disk, and the panel stays on the old version without saying a word.
 
 Both commands rely on the `COMPOSE_FILE` line in `.env` (see "Start"). If it is
 missing, add it — otherwise the upgrade rebuilds the panel from source and brings
@@ -570,13 +654,52 @@ Database migrations run themselves at startup. Your data lives in `./data` and i
 untouched by upgrades.
 
 **Backups.** ⚙ → "Backup" exports the configuration (monitors, servers, locations,
-settings) and schedules automatic copies. Back up metric history together with the
-`data/` directory.
+settings) and schedules automatic copies. Metric history, users and everything else live in the
+database: dump it with `ops/panel-pgdump.sh` (nightly from cron, checks the dump and keeps `.env`
+next to it) and try the dump with `ops/panel-restore-test.sh`. How to install them is at the top
+of each script. A copy of the files in `data/postgres` made while the panel runs is not a backup:
+PostgreSQL may not start on it.
 
 Accounts are **not** part of a backup: there is no reason to keep passwords and
 second-factor secrets in a downloadable file. Keep that in mind when restoring onto a
 new server — monitors and settings come back, but users, their roles and permissions
 have to be created again.
+
+<a id="moving-the-panel"></a>**Moving the panel to another server.** Everything moves: history, users,
+agent tokens. The agents keep the panel's address, so it has to stay the same: your own domain
+(point the A record at the new server) or, with `--local-ca`, the same IP. A
+`<server-ip>.sslip.io` name belongs to the old server, and with a new name every agent has to be
+installed again.
+
+On the old server stop everything but the database and pack the panel:
+
+```bash
+cd /opt/kervax && sudo grep ^KERVAX_VERSION= .env
+sudo docker compose stop $(sudo docker compose config --services | grep -vx db)
+sudo sh -c 'umask 077 && docker compose exec -T db pg_dump -U kervax -d kervax -Fc > kervax.dump &&
+  tar czpf /root/kervax-move.tgz --exclude=data/postgres .env data kervax.dump -C /srv/caddy data/caddy --transform="s,^data/caddy,caddy-data/caddy,"'
+```
+
+If `COMPOSE_FILE` in `.env` names compose files of your own, add them after `.env` in the list.
+
+Copy `/root/kervax-move.tgz` to the new server. It holds every secret of the panel: `scp` it and
+delete it afterwards. On the new server:
+
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+V=X.Y.Z    # the release of the old panel, printed above
+sudo git clone --branch "v$V" https://github.com/mihsergeev/Kervax.git /opt/kervax
+cd /opt/kervax && sudo tar xzpf /root/kervax-move.tgz --numeric-owner
+sudo mkdir -p /srv/caddy/data && sudo cp -a caddy-data/caddy /srv/caddy/data/ && sudo rm -rf caddy-data
+sudo docker compose up -d --wait db
+sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump'
+curl -fsSL https://github.com/mihsergeev/Kervax/releases/latest/download/quickstart.sh | sudo sh -s -- --version "v$V"
+sudo rm kervax.dump /root/kervax-move.tgz
+```
+
+Check the servers and the history, then upgrade as usual. Keep the old panel stopped: two running
+copies send every alert twice. To go back, `sudo docker compose start` on the old server and the
+old A record.
 
 **Removing it.**
 
@@ -614,6 +737,7 @@ lifts.
 | No certificate for your own domain | the A record has not propagated | wait for DNS, check `dig +short <domain>` |
 | The domain will not open, Caddy logs say `rateLimited` | Let's Encrypt limit spent: 5 issuances per name per 168 hours (usually after several reinstalls) | use another name or wait for the time in the message; stop deleting `/srv/caddy/data` |
 | Connection drops: empty reply, `curl` reports code `000` | your address is not in `KERVAX_ALLOW_IPS` — Caddy drops the connection silently, without revealing that a panel is here | add your IP, or clear the list |
+| The panel and agents get `000` right after an edit of `.env`, `docker logs <caddy>` says `Failed to send configuration` | Caddy refused its whole configuration over a wrong address or domain, the reason is at the end of that line. After a restart of Caddy its other sites do not open either | run quickstart with `--allow-ips "the right list"`, or fix `.env` and run `sudo docker compose up -d frontend` |
 | The `backend` container keeps restarting | a weak or empty secret in `.env` | `docker compose logs backend \| tail -20` says which one |
 | The build dies without a clear error | out of memory | use the prebuilt images (`compose.ghcr.yml`) |
 | The agent installed but the node is missing | the node cannot reach the panel | on the node: `systemctl status kervax-agent`, `journalctl -u kervax-agent -n 30` |

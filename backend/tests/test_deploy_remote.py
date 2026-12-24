@@ -26,6 +26,9 @@ s = pathlib.Path(os.environ['DEPLOY_FIXTURE_STATE'])
 with (s/'calls').open('a') as f: f.write(json.dumps(a)+'\n')
 mode = os.environ.get('DEPLOY_FIXTURE_MODE', '')
 if a[0] == 'inspect':
+    if 'slice .Name' in a[2]:
+        print('proxy-caddy-1 fixture/caddy-docker-proxy:latest' if a[-1] == 'caddy-id' else '')
+        sys.exit(0)
     if 'config-hash' in a[2]:
         print('db-hash')
         sys.exit(0)
@@ -33,12 +36,17 @@ if a[0] == 'inspect':
         from datetime import datetime, timezone
         print(datetime.fromtimestamp(time.time()-1, timezone.utc).isoformat())
         sys.exit(0)
-    if a[-1] == 'kervax-scheduler-1': sys.exit(1)
+    if a[-1] == 'kervax-scheduler-1':
+        if mode not in ('old-scheduler', 'foreign-scheduler') or (s/'scheduler-gone').exists(): sys.exit(1)
+        print('["python","-m","app.scheduler_run"]' if mode == 'old-scheduler' else '["cron","-f"]')
+        sys.exit(0)
     service = a[-1].removeprefix('kervax-').removesuffix('-1')
     print('fixture-'+service+':latest' if 'Config.Image' in a[2] else 'sha256:old-'+service)
 elif a[:2] == ['image', 'inspect']:
     if a[-1] == 'postgres:fixture' and mode in ('db-pull-fail', 'db-pulled'): sys.exit(0)
     print('sha256:older-image')
+elif a[0] == 'ps':
+    if mode.startswith('caddy-'): print('caddy-id')
 elif a[0] == 'tag':
     if mode == 'tag-fail' and a[-1].endswith(':prev'): sys.exit(23)
 elif a[0] == 'compose':
@@ -49,6 +57,9 @@ elif a[0] == 'compose':
         print('postgres:fixture')
     elif 'pull' in a:
         if mode == 'db-pull-fail': print('manifest unknown', file=sys.stderr); sys.exit(27)
+    elif 'config' in a and mode.startswith('caddy-') and not (s/'asked').exists():
+        print(json.dumps({'services':{'frontend':{'labels':{'caddy':'panel.example.test',
+                          'caddy.handle_1.@denied.not.remote_ip':'::1/128  192.0.2.0/99'}}}}, indent=2))
     elif 'config' in a:
         print(json.dumps({'services':{'backend':{'environment':{'KERVAX_AGENT_SOURCE_GUARD':'1'}}}}))
     elif a[1:] == ['version', '--short']:
@@ -65,7 +76,15 @@ elif a[0] == 'compose':
         if mode in ('changed-schema', 'rollback-db-fail', 'rollback-db-empty'):
             (s/'health').write_text('broken')
 elif a[0] == 'exec':
-    if a[1] == 'kervax-scheduler-1' and a[2] == 'sed':
+    if 'validate' in a:
+        text = sys.stdin.read()
+        if mode == 'caddy-cannot': print('Error: open -: no such file or directory')
+        elif 'panel.example.test {' in text and '192.0.2.0/99' in text:
+            (s/'asked').touch()
+            why = "loading: provision http.matchers.remote_ip: parsing CIDR expression '192.0.2.0/99': out of range"
+            if mode == 'caddy-refuses': print('Error: ' + why)
+            if mode == 'caddy-refuses-json': print('{"level":"error","ts":1.5,"msg":"' + why + '"}')
+    elif a[1] == 'kervax-scheduler-1' and a[2] == 'sed':
         print((s/'health').read_text() if (s/'health').exists() else '1.8.80')
     elif 'agent_source_guard' in a[-1]:
         print('0' if mode == 'agent-runtime-off' else '1')
@@ -85,6 +104,8 @@ elif a[0] == 'exec':
     else:
         version = (s/'health').read_text() if (s/'health').exists() else '1.8.80'
         print(json.dumps({'version':version, 'db':'ok'}, separators=(',', ':')))
+elif a[:3] == ['rm', '-f', 'kervax-scheduler-1']:
+    (s/'scheduler-gone').touch()
 elif a[0] == 'logs':
     if mode == 'snapshot-logs-fail': sys.exit(27)
     print('fixture service running')
@@ -458,3 +479,34 @@ def test_scheduler_gets_30_seconds_since_up_including_earlier_checks(deployment,
     read = next(i for i, c in enumerate(calls) if c[:3] == ['exec', 'kervax-scheduler-1', 'sed'])
     up = max(i for i, c in enumerate(calls) if c[0] == 'compose' and 'up' in c)
     assert all(up < i < read for i, c in enumerate(calls) if c[0] == 'sleep')
+
+
+@pytest.mark.parametrize('mode', ['old-scheduler', 'foreign-scheduler'])
+def test_scheduler_left_from_scale_mode_does_not_stay_on_the_old_code(deployment, mode):
+    # Было: scale-режим сняли, контейнер scheduler остался вне compose-файлов: up его не пересоздает,
+    # а он на старом коде держит блокировку, и новый выпуск не отправляет алерты
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode == 0 and status == 'ok', result.stdout + result.stderr
+    gone = [c for c in calls if c[-1] == 'kervax-scheduler-1' and c[0] in ('stop', 'rm')]
+    assert gone == ([['stop', '-t', '60', 'kervax-scheduler-1'], ['rm', '-f', 'kervax-scheduler-1']]
+                    if mode == 'old-scheduler' else [])
+    if gone:
+        up = max(i for i, c in enumerate(calls) if c[0] == 'compose' and 'up' in c)
+        assert calls.index(gone[0]) > up
+    assert not any('--remove-orphans' in c for c in calls)
+
+
+@pytest.mark.parametrize('mode', ['caddy-refuses', 'caddy-refuses-json', 'caddy-takes', 'caddy-cannot'])
+def test_labels_caddy_would_refuse_stop_the_deploy_before_any_change(deployment, mode):
+    # .env правят руками: из-за 192.0.2.0/99 в белом списке caddy отвергает весь конфиг, вместе с соседними сайтами
+    panel, run, state, env, old, protected = deployment
+    result, status, calls = execute(deployment, mode)
+    if not mode.startswith('caddy-refuses'):
+        assert result.returncode == 0 and status == 'ok', result.stdout + result.stderr
+        assert (state / 'asked').exists() == (mode == 'caddy-takes')
+        return
+    assert result.returncode != 0 and status == 'failed'
+    assert "'192.0.2.0/99': out of range" in result.stdout and 'KERVAX_ALLOW_IPS' in result.stdout
+    assert not any(c[0] == 'tag' or 'build' in c or 'up' in c for c in calls)
+    for name, value in {**old, **protected}.items():
+        assert (panel / name).read_text() == value
