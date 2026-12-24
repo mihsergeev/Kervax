@@ -49,6 +49,20 @@ def _uncovered(d: dict) -> str:
     return m.group(1) if m else posixpath.dirname(str(d.get("file") or "").rstrip("/")) or "?"
 
 
+def _outside(d: dict) -> bool:
+    """Каталога дампа нет в бэкапе: читать нечего, сам дамп не поврежден. ok бывает и null, и false."""
+    return d.get("ok") is not True and d.get("code") == "not_in_backup"
+
+
+def proven(rep: dict) -> bool:
+    """Восстановление подтверждено делом, можно слать отбой: есть проверенное, и ничего не провалилось.
+    Когда есть дампы, судим по ним: совпавшие файлы не говорят, что дамп снова читается."""
+    b = block(rep) or {}
+    files = b.get("files") if isinstance(b.get("files"), dict) else {}
+    oks = [d.get("ok") for d in b.get("dumps") or [] if isinstance(d, dict)]
+    return not files.get("bad") and False not in oks and (True in oks if oks else bool(files.get("ok")))
+
+
 def problems(rep: dict, now: datetime) -> list[tuple[int, str]]:
     """(уровень, текст): 2 - бэкап не восстанавливается, 1 - проверка не прошла или давно не шла."""
     b = block(rep)
@@ -63,14 +77,14 @@ def problems(rep: dict, now: datetime) -> list[tuple[int, str]]:
                        f"{'не совпал' if _plural(n, 1, 2, 2) == 1 else 'не совпали'} с диском ({', '.join(bad[:3])})"))
     dumps = [d for d in b.get("dumps") or [] if isinstance(d, dict)]
     for d in dumps:
-        if d.get("ok") is False:
+        if d.get("ok") is False and not _outside(d):
             out.append((2, f"дамп {d.get('engine') or '?'} из снапшота не читается ({d.get('file') or '?'})"))
-    # ok: null - проверить не вышло, причина в code (helper 0.62). Каталог дампов вне бэкапа - одна правка
-    # списка путей на весь сервер, а не беда каждого дампа
-    unknown = [(d, str(d.get("code") or "")) for d in dumps if d.get("ok") is None]
-    if dirs := sorted({_uncovered(d) for d, code in unknown if code == "not_in_backup"}):
+    # Каталог дампов вне бэкапа - одна правка списка путей на весь сервер, а не беда каждого дампа
+    if dirs := sorted({_uncovered(d) for d in dumps if _outside(d)}):
         out.append((1, "каталог дампов не входит в бэкап, копии дампов есть только на самой ноде: "
                        + ", ".join(dirs[:3]) + (f" и еще {len(dirs) - 3}" if len(dirs) > 3 else "")))
+    # ok: null - проверить не вышло, причина в code (helper 0.62)
+    unknown = [(d, str(d.get("code") or "")) for d in dumps if d.get("ok") is None]
     for d, code in unknown:
         if code and code != "not_in_backup" and code not in _QUIET:
             out.append((1, f"дамп {d.get('engine') or '?'} не проверен: {code}"))

@@ -94,6 +94,39 @@ def test_alert_and_home_row():
     assert "backup_restore" not in collector._server_conditions(s, NOW)
 
 
+@pytest.mark.parametrize("ok", [None, False])
+def test_dump_directory_outside_the_backup_is_not_a_damaged_dump(ok):
+    """not_in_backup приходит и с ok: null, и с ok: false: один общий пункт, а не "дамп не читается"."""
+    s = _srv(_rep(dumps=[{"engine": e, "file": f"/data/dumps/{e}/all.sql.gz", "ok": ok, "code": "not_in_backup",
+                          "why": "the dump directory /data/dumps is not in the backup"} for e in ("pg@a", "pg@b")]))
+    text = "каталог дампов не входит в бэкап, копии дампов есть только на самой ноде: /data/dumps"
+    assert backup_verify.problems(s.last_report, NOW) == [(1, text)]
+    s.alert_state = {"backup_restore": 2}  # был поврежденный дамп: это не отбой
+    lvl, ctx = collector._server_conditions(s, NOW)["backup_restore"]
+    assert lvl == 1 and ctx["detail"] == text
+
+
+def test_recovery_needs_something_proven():
+    """Открытый алерт закрывает проверенное (ok: true) без проваленного. Пустой итог и "судить рано" - не отбой."""
+    def d(ok, code=""):
+        return {"engine": "pg", "file": "/backup/x.gz", "ok": ok, "code": code}
+
+    def closes(**kw):
+        s = _srv(_rep(**kw))
+        assert collector._server_conditions(s, NOW).get("backup_restore", (0,))[0] <= 1
+        s.alert_state = {"backup_restore": 2}
+        return collector._server_conditions(s, NOW).get("backup_restore", (None,))[0] == 0
+
+    empty = {"ok": 0, "bad": []}
+    for dumps in ([d(None, "newer")], [d(None, "not_yet")], [d(None, "newer"), d(None, "not_yet")]):
+        assert not closes(files=empty, dumps=dumps)
+        assert not closes(dumps=dumps)  # файлы совпали, а о дампах по-прежнему ничего не известно
+    assert not closes(files=empty, dumps=[])
+    assert not closes(dumps=[d(True), d(False, "not_in_backup")])
+    assert closes(dumps=[d(True), d(None, "newer")])
+    assert closes(dumps=[])  # дампов на сервере нет, файлы восстановились
+
+
 def test_helper_has_verify():
     """helper отдает проверку командой verify и запускает её из ежеминутного refresh"""
     src = (Path(__file__).resolve().parents[2] / "agent" / "backup-setup.sh").read_text(encoding="utf-8")

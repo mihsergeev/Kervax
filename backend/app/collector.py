@@ -8324,7 +8324,9 @@ def _server_conditions(s: Server, now: datetime,
     # Проверка восстановления: итог недельной проверки держится до следующей, выдержка не нужна
     if online and backup_verify.block(rep) is not None:
         bv = backup_verify.problems(rep, now)
-        out["backup_restore"] = (bv[0][0] if bv else 0, {"detail": "; ".join(t for _l, t in bv[:3]), "items": bv})
+        # бед не видно, но и не проверено ничего (дампы новее бэкапа, пусто) - открытый алерт ждет
+        if bv or not state.get("backup_restore") or backup_verify.proven(rep):
+            out["backup_restore"] = (bv[0][0] if bv else 0, {"detail": "; ".join(t for _l, t in bv[:3]), "items": bv})
     # Ноды кластера: NotReady или под давлением дольше выдержки (перезагрузка ноды - минуты)
     if online and (rep.get("kube") or {}).get("access") and "nodes" not in rep["kube"]:
         # список нод не пришел (у кластера нода есть всегда): не "все ноды готовы"
