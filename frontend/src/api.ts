@@ -3981,6 +3981,9 @@ export function cmdState(c: { status: string; ok: boolean | null }): 'ok' | 'wai
   if (c.status === 'done' && c.ok !== false) return 'ok'
   return c.status === 'pending' || c.status === 'running' ? 'wait' : 'fail'
 }
+// запрос оборвался, или вместо панели ответил прокси: приняла его панель или нет, неизвестно
+export const noAnswer = (e: unknown): boolean =>
+  e instanceof ApiError && (e.status === 0 || e.status === 502 || e.status === 504 || (e.status >= 200 && e.status < 300))
 export const cmdWaitText = () => tr('Агент еще выполняет команду, итог появится позже')
 
 export type BackupCommand = {

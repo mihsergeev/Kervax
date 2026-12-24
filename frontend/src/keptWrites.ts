@@ -68,8 +68,9 @@ export function keepWrite<T>(key: string, now: Known<T>, written: T, req: number
 }
 
 // Команда в очереди ноды, итога еще нет, а ждать его некому: считаем записанной. done - нода
-// подтвердила, undo - отказала: остается то, что было бы без этой записи
-export type Sent = { done: () => void; undo: () => void }
+// подтвердила, undo - отказала: остается то, что было бы без этой записи, lost - панель не ответила, и
+// ушла ли команда, неизвестно
+export type Sent = { done: () => void; undo: () => void; lost: () => void }
 export function sendWrite<T>(key: string, now: Known<T>, written: T): Sent {
   const token = getToken()
   const chain = (entryOf(key)?.chain ?? [now]) as Known<T>[]
@@ -102,6 +103,13 @@ export function sendWrite<T>(key: string, now: Known<T>, written: T): Sent {
       // осталось только то, с чего начинали, и ждать нечего
       if (x.chain.length === 1 && !known.wait) kept.delete(key)
       tell(key, known)
+    },
+    lost: () => {
+      const x = token === getToken() ? entryOf(key) : undefined
+      const i = place(x, req)
+      if (!x || i < 0) return
+      x.chain[i] = { ...x.chain[i], wait: { ...x.chain[i].wait, req, lost: true } }
+      if (i === x.chain.length - 1) tell(key, top(x))
     },
   }
 }

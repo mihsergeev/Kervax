@@ -50,7 +50,8 @@ export const DEFAULT_EXCLUDES = [
 // показывало, что вместе со своей правкой уходит и чужой путь. Свои пути названы все, а в длинном
 // списке стандартные исключения - числом: их больше, чем строк в окне браузера, и своих за ними не видно
 const LINES = 12
-export function pathsQuestion(next: BackupPaths, now: BackupPaths, t: T): string {
+// lost - записано ли прошлое, неизвестно: разницу считать не с чем, и список назван целиком
+export function pathsQuestion(next: BackupPaths, now: BackupPaths, t: T, lost = false): string {
   const list = pathLines(next[next.mode])
   const was = pathLines(now[next.mode])
   const std = new Set(next.mode === 'exclude' ? DEFAULT_EXCLUDES : [])
@@ -61,6 +62,15 @@ export function pathsQuestion(next: BackupPaths, now: BackupPaths, t: T): string
       label, own.join(own.length > LINES ? ', ' : '\n'),
       own.length < xs.length && t('стандартные исключения: {n}', { n: xs.length - own.length }),
     ].filter(Boolean).join('\n')
+  }
+  if (lost) {
+    const own = list.filter((x) => !std.has(x))
+    const rest = list.filter((x) => std.has(x))
+    return [
+      t('Применить новый список путей ({mode}, {n} шт.)?', { mode: next.mode, n: list.length }),
+      t('Записано ли прошлое изменение, пока неизвестно. На ноде останется только этот список:'),
+      own.join(own.length > LINES ? ', ' : '\n'), rest.join(', '),
+    ].filter(Boolean).join('\n\n')
   }
   const switched = next.mode !== now.mode
   return [

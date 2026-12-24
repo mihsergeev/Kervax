@@ -28,6 +28,8 @@ export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = TEXT, keep?:
     // своя правка поверх только что прочитанного
     over: (fresh: T) => liveOut(cur, spec, fresh),
     dirty: liveDirty(cur, spec),
+    // записано ли последнее, неизвестно: сохранить можно и то, что уже в поле
+    lost: !!known.wait?.lost,
     set: (v: T) => setSt((s) => ({ ...s, v })),
     // начать правку заново, от записанного сейчас
     restart: (v: T) => setSt((s) => ({ ...s, v, from: s.known.now })),

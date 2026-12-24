@@ -33,7 +33,7 @@ import {
   type Server,
   muteServerKeys,
   cmdState,
-  cmdWaitText,
+  noAnswer, cmdWaitText,
   type BackupAudit,
 } from './api'
 import { BACKUP_HTTP_MUTE, backupServerToHttps, backupToHttps, updateServer } from './api'
@@ -440,6 +440,8 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   const unitRunner = b.runner === 'unit'
   const pathsDirty = !unitRunner && what.dirty
   const dirty = schedDirty || winDirty || pathsDirty
+  const pathsLost = !unitRunner && what.lost
+  const lost = sched.lost || pathsLost
   const unsaved = dirty && busy !== 'save'
   useEffect(() => {
     onUnsaved(unsaved)
@@ -449,15 +451,18 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   // одна кнопка на всё: расписание и пути — команды ноде (узкий helper), окно — настройка
   // панели (updateServer). Шлём последовательно только то, что изменилось.
   const saveAll = async () => {
-    if (!dirty) { setMsg({ ok: true, text: t('нет изменений') }); return }
-    if (schedDirty && !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(schedule)) {
+    if (!dirty && !lost) { setMsg({ ok: true, text: t('нет изменений') }); return }
+    // менять нечего, но записано ли прошлое, неизвестно: отправляем его еще раз
+    const schedSend = schedDirty || (!dirty && sched.lost)
+    const pathsSend = pathsDirty || (!dirty && pathsLost)
+    if (schedSend && !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(schedule)) {
       setMsg({ ok: false, text: t('время в формате ЧЧ:ММ') }); return
     }
-    if (pathsDirty && curList.length === 0) {
+    if (pathsSend && curList.length === 0) {
       setMsg({ ok: false, text: t('список путей пуст') }); return
     }
     // смена путей может урезать бэкап — подтверждаем только если пути реально менялись
-    if (pathsDirty && !window.confirm(pathsQuestion(what.out, what.now, t))) return
+    if (pathsSend && !window.confirm(pathsQuestion(what.out, what.now, t, what.lost))) return
     const signal = closed()
     setBusy('save'); setMsg(null)
     // Ушли из раздела, не дождавшись ноды, или она не ответила за отведенное время: команда в очереди и
@@ -465,17 +470,19 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
     const token = getToken()
     const written = { ...what.now, mode, [mode]: curList.join('\n') }
     const writes = [
-      schedDirty && {
+      schedSend && {
         body: { action: 'set_schedule' as const, schedule },
         saved: () => sched.saved(schedule), sent: () => sched.sent(schedule),
         fail: (e: string) => t('{name}: расписание бэкапа не записано: {e}', { name: s.name, e }),
+        lost: () => t('{name}: панель не ответила. Записано ли расписание бэкапа, покажет следующий отчет ноды', { name: s.name }),
       },
-      pathsDirty && {
+      pathsSend && {
         body: { action: 'set_paths' as const, mode, paths: curList },
         saved: () => what.saved(what.v, written), sent: () => what.sent(written),
         fail: (e: string) => t('{name}: пути бэкапа не записаны: {e}', { name: s.name, e }),
+        lost: () => t('{name}: панель не ответила. Записаны ли пути бэкапа, покажет следующий отчет ноды', { name: s.name }),
       },
-    ].filter((x) => !!x).map((x) => ({ ...x, cmd: undefined as Promise<BackupCommand> | undefined, mark: undefined as Sent | undefined, over: false }))
+    ].filter((x) => !!x).map((x) => ({ ...x, cmd: undefined as Promise<BackupCommand> | undefined, mark: undefined as Sent | undefined, over: false, noReply: false }))
     type Write = (typeof writes)[number]
     const post = (w: Write) => (w.cmd ??= sendCommand(s.id, w.body))
     let left = false
@@ -503,12 +510,23 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       toastError(text)
     }
     const settle = async (w: Write) => {
-      const c = await post(w)
+      let c: BackupCommand
+      try {
+        c = await post(w)
+      } catch (e) {
+        if (!noAnswer(e)) throw e
+        // панель могла команду принять: отказом это не назвать, записанной тоже
+        w.over = w.noReply = true
+        w.mark ??= w.sent()
+        w.mark?.lost()
+        if (left) toastError(w.lost())
+        return
+      }
       const poll = () => {
         if (getToken() !== token) throw new DOMException('Session changed', 'AbortError')
         return backupCommandStatus(s.id, c.id).catch((e) => {
-          if (!w.mark) throw e
-          return c // итог ждем дальше: панель могла перезапуститься
+          if (!w.mark && !noAnswer(e)) throw e
+          return c // команда в очереди, итог ждем дальше: панель могла перезапуститься
         })
       }
       const r = await waitCommand(c, poll, 60, undefined, 400)
@@ -543,7 +561,8 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
           refused(w, e)
         }
       }
-      if (!signal.aborted) setMsg(writes.every((w) => w.over) ? { ok: true, text: t('Сохранено') } : { ok: false, text: cmdWaitText() })
+      // о записи без ответа раздел пишет сам, пока отчет ее не прояснит (lost)
+      if (!signal.aborted) setMsg(writes.some((w) => w.noReply) ? null : writes.every((w) => w.over) ? { ok: true, text: t('Сохранено') } : { ok: false, text: cmdWaitText() })
       onChanged()
     } catch (e) {
       if (isAbort(e, signal)) return onChanged()
@@ -614,13 +633,14 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       {/* одна кнопка «Сохранить» на всё (расписание + окно + пути); шлёт только изменённое.
           «Запустить сейчас» намеренно приглушён — бэкап и так идёт ночью по расписанию. */}
       <div className="backup-manage-actions">
-        <button disabled={busy != null || !dirty} onClick={saveAll}>
+        <button disabled={busy != null || (!dirty && !lost)} onClick={saveAll}>
           {busy === 'save' ? '…' : t('Сохранить')}
         </button>
         <button className="backup-runnow-link" disabled={busy != null} onClick={runNow}>
           {busy === 'now' ? t('идёт…') : t('запустить сейчас')}
         </button>
       </div>
+      {lost && busy !== 'save' && <div className="small form-error">{t('Панель не ответила. Записано ли изменение, покажет следующий отчет ноды')}</div>}
       {msg && <div className={`small ${msg.ok ? 't-up' : 'form-error'}`}>{msg.text}</div>}
       <div className="muted small">
         {t('Изменения пишутся прямо в конфиг бэкапа на ноде через узкий helper. Внимание: повторный прогон Ansible может их перезаписать.')}

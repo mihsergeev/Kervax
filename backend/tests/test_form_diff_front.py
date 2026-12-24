@@ -146,6 +146,20 @@ def test_refused_write_keeps_the_previous_one(result):
     assert "w.mark?.undo()" in save and "toastError(text)" in save
 
 
+def test_no_answer_from_the_panel_is_not_a_refusal(result):
+    """Запрос оборвался, а панель его приняла: окно говорило "не записаны" и не давало сохранить прежний
+    список, хотя на ноде уже был новый"""
+    assert result["silentErr"] == [True] * 4 + [False] * 5
+    # неизвестно, пока отчет точно не новее записи; следующая запись это перекрывает, ее отказ - возвращает
+    assert result["kept"]["lost"] == {
+        "lostAt": [True, False, True], "early": [True, "/etc"], "sure": [False, "/etc\n/srv"]}
+    q = result["backup"]["lost"]
+    assert "Добавятся" not in q and "/own\n\n/proc, /sys" in q and q.endswith("/var/log")
+    save = components("BackupsPage.tsx")["ManageSection"]
+    assert "pathsQuestion(what.out, what.now, t, what.lost)" in save and "w.mark?.lost()" in save
+    assert "disabled={busy != null || (!dirty && !lost)}" in save
+
+
 def test_commands_go_to_one_node_in_turn(result):
     """Первый запрос задержался, второй его обогнал: нода получала пути в обратном порядке"""
     assert result["turns"] == {"out": ["a", "b", "! c", "d", "x"], "one": "a a. b b. c c. d d.", "other": True}
@@ -181,7 +195,7 @@ def test_backup_question_names_the_paths(result):
     assert ", ".join(f"/p{n}" for n in range(15)) in result["backup"]["long"]
     assert result["backup"]["std"].endswith(
         "Добавятся:\n/new\n\nВ списке:\n/own\n/new\nстандартные исключения: 26")
-    assert "window.confirm(pathsQuestion(what.out, what.now, t))" in components("BackupsPage.tsx")["ManageSection"]
+    assert "window.confirm(pathsQuestion(what.out, what.now, t, what.lost))" in components("BackupsPage.tsx")["ManageSection"]
 
 
 def test_unban_in_the_middle_keeps_foreign_address(result):

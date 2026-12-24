@@ -3,12 +3,12 @@
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
-import { checkToForm, checksOverview, type AllowEntry, type CheckForm, type Server } from '../src/api'
+import { ApiError, checkToForm, checksOverview, noAnswer, type AllowEntry, type CheckForm, type Server } from '../src/api'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
 import { copyText } from '../src/clipboard'
 import {
-  changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
+  changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveAt, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
   NAMES, rebase, type Live, type LiveSpec, type Mark,
 } from '../src/formDiff'
 import { inTurn } from '../src/inTurn'
@@ -150,6 +150,8 @@ const backup = {
   mode: pathsQuestion({ ...start, mode: 'exclude', exclude: '/tmp' }, start, tr),
   // своих много - все, через запятую; среди стандартных исключений свой путь не теряется
   long: pathsQuestion({ ...start, include: Array.from({ length: 15 }, (_, n) => `/p${n}`).join('\n') }, start, tr),
+  lost: pathsQuestion({ ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own'].join('\n') },
+    { ...start, mode: 'exclude', exclude: '/own' }, tr, true),
   std: pathsQuestion({ ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own', '/new'].join('\n') },
     { ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own'].join('\n') }, tr),
 }
@@ -205,6 +207,8 @@ const save = (...xs: string[]) => {
   keepWrite('1:paths', knownOf(start), inc1(...xs), nextReq())
   return keptWrite<BackupPaths>('1:paths')!
 }
+// обрыв, срок и ответ прокси - ответа панели нет; отказ самой панели - ответ
+const silentErr = [0, 200, 502, 504, 400, 403, 409, 500, 503].map((n) => noAnswer(new ApiError('x', n)))
 const kept = (() => {
   setToken('user-a')
   const known = save('/etc', '/1')
@@ -262,6 +266,21 @@ const kept = (() => {
   const shown = paths('1:paths')
   bad.undo()
   off()
+  // панель не ответила: записано или нет, неизвестно, пока отчет не покажет, а отказ следующей записи
+  // к этому состоянию и возвращает
+  const none = sendWrite('4:paths', knownOf(inc1('/etc', '/srv')), inc1('/etc'))
+  none.lost()
+  const isLost = () => !!keptWrite<BackupPaths>('4:paths')?.wait?.lost
+  const lostAt = [isLost()]
+  const more = sendWrite('4:paths', knownOf(start), inc1('/etc', '/b'))
+  lostAt.push(isLost())
+  more.undo()
+  lostAt.push(isLost())
+  let view = liveAt(liveOf(start), keptWrite<BackupPaths>('4:paths')!, PATHS)
+  for (const sec of [0, 15, LATE - 1]) view = liveStep(view, inc('/etc', '/srv'), rep(sec, nextReq()), PATHS)
+  const early = [!!view.known.wait?.lost, view.v.include]
+  view = liveStep(view, inc('/etc', '/srv'), rep(LATE, nextReq()), PATHS)
+  const lost = { lostAt, early, sure: [!!view.known.wait?.lost, view.v.include] }
   const undone = [shown, paths('1:paths'), ...heard]
   // поверх записали следующее: итог прежней его не трогает
   const slow = sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/1\n/s' })
@@ -278,7 +297,7 @@ const kept = (() => {
   wait.done()
   seenWrite('1:paths', rep(0).rep!)
   const closed = [reopen(60), reopen(2 * HOLD / 1000)]
-  return { next, other, inTime, silent, trusted, held, refused, stranger, again, undone, above, pending, closed }
+  return { next, other, inTime, silent, trusted, held, refused, lost, stranger, again, undone, above, pending, closed }
 })()
 
 // служба, отмеченная другим сразу после моей записи: своя правка ложится поверх прочитанного перед записью
@@ -353,7 +372,7 @@ const turn = async () => {
 
 Promise.all([clip(), overview(), turn()]).then(([clipboard, ov, turns]) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, kept, guard, maint, access,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

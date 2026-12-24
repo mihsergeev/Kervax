@@ -51,8 +51,9 @@ export function mergeForm<T extends object>(mine: T, base: T, fresh: T, lists: {
 // данные могут быть и старыми, и новыми: берется только то, чего до записи не было
 export type Mark = { req?: number; rep?: number }
 export type Known<T> = { now: T; hist: T[]; wait: Wait | null }
-// ok - нода запись подтвердила, base - последний отчет, который видели после записи, first - первый после него
-type Wait = { req: number; ok?: boolean; base?: number; first?: number }
+// ok - нода запись подтвердила, base - последний отчет, который видели после записи, first - первый после него,
+// lost - на запрос не было ответа, и записано ли хоть что-то, покажет только отчет
+type Wait = { req: number; ok?: boolean; lost?: boolean; base?: number; first?: number }
 // Отчет новее записи - принятый не раньше чем через HOLD после первого, который точно пришел после
 // нее: helper обновляет backup-config.json уже после ответа на команду, а cron - раз в минуту. Обе
 // метки ставит панель (last_seen): часы ноды и браузера не участвуют. Раздел был закрыт, и first никто
