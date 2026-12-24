@@ -5282,6 +5282,16 @@ async def _save_container_command_result(session, request, server, kind, command
         panel_errors.command_failed(request.app.state.session_factory, kind, command, server_name=server.name or "")
 
 
+def _setup_failed_after(err: dict | None, when: datetime) -> bool:
+    """Настройка упала уже после команды снять прежнюю: поздний ответ на ту команду ее ошибку не
+    стирает. Доли секунды не считаются: SQLite хранит время команды без них."""
+    try:
+        ts = _aware_dt(datetime.fromisoformat(str((err or {}).get("ts"))))
+    except ValueError:
+        return False
+    return ts.replace(microsecond=0) > _aware_dt(when)
+
+
 @agent_router.post("/backup-result")
 async def agent_backup_result(
     body: BackupResultIn,
@@ -5323,7 +5333,7 @@ async def agent_backup_result(
         session, c, late=True, ok=body.ok, status=result_status, done_at=done_at, result=out[-100_000:],
     ):
         return {"ok": True}
-    if c.action == "deprovision" and body.ok:
+    if c.action == "deprovision" and body.ok and not _setup_failed_after(server.backup_setup_err, c.created_at):
         server.backup_setup_err = None  # настройку сняли - упавшей больше нет
     if c.action == "to_https" and body.ok:
         # бэкап уже на https: адрес в отчете сразу, не дожидаясь следующего отчета агента
