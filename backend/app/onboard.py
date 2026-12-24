@@ -15,14 +15,19 @@
 - события (перезагрузка, новый порт, доступ, бэкап-сервер) не отправляются, но их отметка
   двигается, как будто сообщение ушло: после закрытия старое не придет;
 - при закрытии то, что все еще сломано, становится известной проблемой ("было при
-  подключении", app/known.py): алерт придет, если станет хуже или сломается новое."""
+  подключении", app/known.py): алерт придет, если станет хуже или сломается новое. Так же лежащие
+  контейнеры, контейнеры и юниты в цикле и переполненные очереди, о которых промолчали: по именам
+  (INST). Поднялся - имя уходит из отметки без отбоя, упал снова - обычный алерт;
+- критичное (critical) известным не становится: после закрытия о нем приходит обычный алерт."""
 
 from datetime import datetime, timedelta, timezone
 
-from app import alert_mode
+from app import alert_mode, fs_readonly
 
 ONBOARD_MAX = timedelta(days=1)
 KNOWN_TEXT = "было при подключении"
+# виды с алертом на каждую вещь, о которых промолчали при подключении: alert_state {вид: [имена]}
+INST = "known_inst"
 # виды, которые уходят алертом и во время подключения
 _SEND = frozenset({"offline", "disk", "inode", "fs_readonly"})
 # их отметки в состоянии остаются в очереди вместе с сообщением (запишутся, когда дошло)
@@ -71,11 +76,34 @@ def state_kept(key: str) -> bool:
     return key in _SEND_STATE
 
 
-def known_entry(by: str, now: datetime, level: int, sig=None) -> dict:
+def critical(key: str, level: int, ctx: dict) -> bool:
+    """Это прятать в известные нельзя: место на диске, массивы и умершие диски, память сервера, раздел
+    только для чтения (недоступность известной не бывает вовсе)."""
+    return (key in ("mem", fs_readonly.KIND) or (key in ("disk", "inode") and level >= 2)
+            or (key == "disk_health" and any(str(x).startswith("raid") for x in ctx.get("sig") or []))
+            or alert_mode.loud(key, level, ctx))
+
+
+def silenced(st: dict, kind: str) -> tuple[list[str], str | None]:
+    """Вещи вида с открытым алертом, о которых промолчали, и с какого времени они сломаны."""
+    names = [n for n in alert_mode.open_items(st, kind) if st.get(f"{alert_mode.MARK}{kind}:{n}")]
+    since = []
+    for n in names:
+        if kind == "queue":
+            since.append((st.get("queues_since") or {}).get(n))
+            continue
+        cs = (st.get("unit_loops" if kind == "unit_loop" else "docker") or {}).get(n) or {}
+        first = (cs.get("hits") or [[None]])[0]
+        since.append(cs.get("down_since") if kind == "docker_down" else
+                     (cs.get("loops") or [None])[0] if kind == "docker_loop" else first[0] if first else None)
+    return names, min((str(x) for x in since if x), default=None)
+
+
+def known_entry(by: str, now: datetime, level: int, sig=None, since: str | None = None) -> dict:
     """Известная проблема из того, что было при подключении. Уровень и что именно сломано пишем
     сразу: снимок на следующем тике принял бы за "как было" и то, что успело стать хуже."""
     return {"text": KNOWN_TEXT, "by": by or "авто", "at": now.isoformat(), "until": None, "onboard": True,
-            "level": int(level), "sig": sorted(map(str, sig)) if sig else None}
+            "level": int(level), "sig": sorted(map(str, sig)) if sig else None, "since": since or now.isoformat()}
 
 
 def split(sid: int, msgs: list, states: list, now_apply: list) -> tuple[list, list]:

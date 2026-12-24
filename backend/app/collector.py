@@ -5074,6 +5074,10 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         out.append({"kind": kind, "level": level, "text": text, "sec": sec, "mute": mute,
                     "since": since or state.get(f"{kind}_from"), **route})
 
+    def known_names(kind: str) -> set[str]:
+        ent = (s.known_issues or {}).get(kind)
+        return set((state.get(onboard_mod.INST) or {}).get(kind) or []) if isinstance(ent, dict) else set()
+
     for svc in windows_services.sample(s, now)[0]:
         add("windows_service", 2, f"{svc['name']}: служба не работает", "units",
             windows_services.PREFIX + svc["name"].casefold())
@@ -5140,7 +5144,8 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         count, why = unit_loop_text(u, hits)
         add("unit_loop", 2, f"{name} перезапускается в цикле: {count} за {_UNIT_LOOP_WINDOW // 60} минут{why}",
             "unitloop", f"unit:{name}", str(hits[0][0]), unit=name,
-            log=[str(x)[:200] for x in (u.get("log") or [])[-5:]])
+            log=[str(x)[:200] for x in (u.get("log") or [])[-5:]],
+            **({"fresh": True} if (old := known_names("unit_loop")) and name not in old else {}))
     for g in spin_groups(rep):
         # крутится почти всю жизнь (так он и попал в группу), поэтому начало - возраст процесса
         age = int(g.get("spin_age") or 0)
@@ -5277,10 +5282,14 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
             q_held = bool((state.get("queues") or {}).get(key)) or (
                 q_from is not None and (now - q_from).total_seconds() >= _QUEUE_HOLD_S)
             if thr > 0 and queue_depth(q) >= thr and key not in qmuted and q_held:
-                hot.append(f"{q.get('name') or '?'} ({queue_depth(q)})")
-    if hot:
-        add("queue", 2, "переполнены очереди: " + ", ".join(hot[:3])
-            + (f" и еще {len(hot) - 3}" if len(hot) > 3 else ""), "queues", "queue", section="services")
+                hot.append((key, f"{q.get('name') or '?'} ({queue_depth(q)})"))
+    # fresh - сломалось после отметки "известная проблема" (лежало при подключении): она его не прячет
+    old = known_names("queue")
+    for part, fresh in (([t for k, t in hot if k not in old], bool(old)), ([t for k, t in hot if k in old], False)):
+        if part:
+            add("queue", 2, "переполнены очереди: " + ", ".join(part[:3])
+                + (f" и еще {len(part) - 3}" if len(part) > 3 else ""), "queues", "queue", section="services",
+                **({"fresh": True} if fresh else {}))
     # Очередь растет и не разбирается (ход - в alert_state qwatch, ведет цикл алертов)
     for x in queue_watch.problems(s, now):
         add("queue_stuck", x["level"], x["text"], "queues", queue_watch.MUTE_PREFIX + x["key"], x["since"],
@@ -8333,6 +8342,15 @@ def names_said(keep: dict, fresh: list[str], now: datetime, field: str = "repos"
             "told": {**(keep.get("told") or {}), **dict.fromkeys(fresh, at)}}
 
 
+def _tell_again(st: dict, sid: int, kind: str, name: str, apply) -> None:
+    """Об открытой беде промолчали, а молчать больше нельзя: состояние - как до алерта, он придет."""
+    where, flag = _INST_STATE[kind]
+    box = dict(st.get(where) or {})
+    box[name] = {**(box.get(name) or {}), flag: False} if flag else False
+    apply(sid, where, box)
+    apply(sid, f"{alert_mode.MARK}{kind}:{name}", None)
+
+
 def _rule_scope_ok(rule: dict, s: Server) -> bool:
     st = rule.get("scope_type", "all")
     if st == "all":
@@ -9273,8 +9291,34 @@ async def _evaluate_servers_serial(
         # сама или вышел срок, и напоминание раз в неделю, что она все еще висит
         known_now: dict[str, dict] = {}
         reminds: list[tuple[str, dict]] = []
+        # Лежавшее при подключении (app/onboard.py INST): отметка держится, пока вещь не поднималась. Кто
+        # сломался потом, в ней не значится - о нем обычный алерт
+        inst = dict(st.get(onboard_mod.INST) or {}) if talking else {}
+        for kk, names in list(inst.items()):
+            ent = (s.known_issues or {}).get(kk)
+            left = [n for n in onboard_mod.silenced(st, kk)[0] if n in names]
+            new_k, what = known_mod.step_items(ent, left, now) if isinstance(ent, dict) else (None, "dropped")
+            if kk == "docker_loop" and isinstance(st.get("restarts"), dict):
+                # известный цикл утих: его перезапуски не повод для "часто перезапускается"
+                old = {f"docker:{x}" for x in names if x not in left}
+                apply(s.id, "restarts", {k: {**v, "ev": []} if k in old else v for k, v in st["restarts"].items()})
+            if new_k is None:
+                inst.pop(kk)
+                for name in left:  # отметку сняли или вышел срок, а беда осталась: алерт как обычно
+                    _tell_again(st, s.id, kk, name, apply)
+            else:
+                inst[kk], known_now[kk] = left, new_k
+            k_dev = what == "remind" and (alert_mode.quiet(mode, kk, 2) or kk in svc_mute)
+            if isinstance(ent, dict) and new_k != ent:
+                (known_remind if what == "remind" and not k_dev else known_upd).append(
+                    (s.id, kk, ent.get("at"), new_k, what))
+            if what == "remind" and not k_dev:
+                reminds.append((kk, new_k))
+        inst_kinds = set(st.get(onboard_mod.INST) or {}) if talking else set()
+        if talking and inst != (st.get(onboard_mod.INST) or {}):
+            apply(s.id, onboard_mod.INST, inst or None)
         for kk, ent in (s.known_issues or {}).items():
-            if not isinstance(ent, dict):
+            if not isinstance(ent, dict) or kk in inst_kinds:
                 continue
             if not talking:
                 # нода молчит: что с ее диском, неизвестно, и "проблема ушла" было бы неправдой
@@ -9305,8 +9349,11 @@ async def _evaluate_servers_serial(
         if reminds:
             # Отмеченные разом (что было при подключении) напоминают о себе в один тик: одним
             # сообщением на сервер, а не по сообщению на каждую
-            lines = [known_mod.remind_text(settings_store.SERVER_ALERT_KINDS.get(kk, (kk,))[0], e, now)
-                     for kk, e in reminds]
+            def known_what(kk: str) -> str:
+                names = [n.rpartition("/")[2] if kk == "queue" else n for n in inst.get(kk) or []]
+                return settings_store.SERVER_ALERT_KINDS.get(kk, (kk,))[0] + (": " + tg_fmt.names(names) if names else "")
+
+            lines = [known_mod.remind_text(known_what(kk), e, now) for kk, e in reminds]
             k_what, k_facts = known_mod.remind_short(lines[0])
             if len(lines) > 1:
                 k_facts = k_facts[:1] + [f"и еще {len(lines) - 1}"]
@@ -9332,12 +9379,24 @@ async def _evaluate_servers_serial(
                 if key == "offline" or level <= 0 or int(st.get(key, 0)) or key in known_now:
                     continue
                 rule = rules.get(key) or _fallback_rule(key)
-                if not rule["enabled"] or not _rule_scope_ok(rule, s) or _muted(key, level, mutes):
+                if not rule["enabled"] or not _rule_scope_ok(rule, s) or _muted(key, level, mutes) \
+                        or onboard_mod.critical(key, level, k_ctx):
                     continue
-                ent = onboard_mod.known_entry(s.onboard_by, now, level, k_ctx.get("sig"))
+                ent = onboard_mod.known_entry(s.onboard_by, now, level, k_ctx.get("sig"), st.get(f"{key}_from"))
                 known_now[key] = ent
                 known_add.append((s.id, key, ent))
                 made.append(key)
+            inst = {}
+            for key in _INST_STATE:
+                names, since = onboard_mod.silenced(st, key)
+                if not names or key in known_now:
+                    continue
+                ent = onboard_mod.known_entry(s.onboard_by, now, 2, names, since)
+                inst[key], known_now[key] = names, ent
+                known_add.append((s.id, key, ent))
+                made.append(key)
+            if inst:
+                apply(s.id, onboard_mod.INST, inst)
             apply(s.id, "onboard", 0)
             if s.onboard_done_at is None:
                 onboard_closed[s.id] = made

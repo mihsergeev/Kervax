@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-from app import fixed, podnames
+from app import fixed, onboard, podnames
 from app.models import Server
 
 WINDOW = 86400  # сутки
@@ -491,19 +491,21 @@ def problems(s: Server, now: datetime) -> list[dict]:
     а мьют переживает деплой, после которого у подов новые имена. У пода в тексте причина прошлого
     завершения (агент 2.43), пороги - по ней (_pod_rows); пачки - одна строка про ноду (ключ
     bursts). Без заглушенных ("restarts:<ключ>", в том числе старый мьют на под того же
-    ворклоада) и без контейнеров, по которым уже ушел алерт о быстром цикле (docker_loop)."""
+    ворклоада) и без контейнеров, по которым уже ушел алерт о быстром цикле (docker_loop) или чей цикл
+    известен с подключения сервера (app/onboard.py)."""
     st = s.alert_state or {}
     rs = st.get("restarts") if isinstance(st.get("restarts"), dict) else {}
     # отметили "починили" (app/fixed.py): перезапуски до отметки не в счет
     rs = _after(_after(rs, "docker:", fixed.after(s, "docker_restarts")), "pod:", fixed.after(s, "kube_restarts"))
     dk = st.get("docker") if isinstance(st.get("docker"), dict) else {}
+    known = (st.get(onboard.INST) or {}).get("docker_loop") or []
     muted = muted_keys(s)
     groups: dict[str, list[tuple[str, int, datetime | None, str]]] = {}
     for key in sorted(rs):
         if not key.startswith("docker:") or key in muted:
             continue
         n, last = count(rs[key], now)
-        if n < MIN or (dk.get(key[7:]) or {}).get("alerted_loop"):
+        if n < MIN or key[7:] in known or (dk.get(key[7:]) or {}).get("alerted_loop"):
             continue
         groups[key] = [(key[7:], n, last, "")]
     rows, bl = _pod_rows(s, now, rs)

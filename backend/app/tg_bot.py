@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from app import alert_category, alert_mode, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons, tg_fmt
+from app import alert_category, alert_mode, alerts, audit, fixed, known, listen_watch, maint, onboard, settings_store, tg_buttons, tg_fmt
 from app import kube_expiry as kube_expiry_mod
 from app.config import Settings, get_settings
 from app.db import LIKE_ESCAPE, like_escape
@@ -763,7 +763,10 @@ async def status_text(session, user: User | None, now: datetime) -> str:
             mark = "🔕 " if (snoozed or k in mutes or alert_mode.quiet_now(s, k, int(st[k]))) else ("📌 " if k in kn else "")
             parts.append(mark + _label(k))
         for k, (names, off) in items.items():
-            mark = "🔕 " if snoozed or off or k in mutes or alert_mode.quiet_now(s, k, 2) else "📌 " if k in kn else ""
+            # отметка по именам (лежало при подключении, app/onboard.py) новое не закрывает
+            old = set((st.get(onboard.INST) or {}).get(k) or [])
+            pin = k in kn and (not old or set(names) <= old)
+            mark = "🔕 " if snoozed or off or k in mutes or alert_mode.quiet_now(s, k, 2) else "📌 " if pin else ""
             parts.append(mark + _label(k) + (f" ({tg_fmt.names(names, 3)})" if names else ""))
         lines.append(("🚧 " if s.id in m_srv else "") + f"<b>{html.escape(s.name)}</b>: {html.escape(', '.join(parts))}")
     down = [c for c in checks if c.last_status == "down"]

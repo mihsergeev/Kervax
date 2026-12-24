@@ -2,7 +2,7 @@ import type { Section } from './App'
 import type { Check, Server } from './api'
 import { bsrvRepoProblems, type RepoProblemKind } from './bsrvRepos'
 import { offLines, rotationLines } from './BsrvCleanup'
-import { backupAlive, knownActive, quietMode, srvIssues, srvMutesNow } from './serverUtils'
+import { backupAlive, knownActive, knownContainers, quietMode, srvIssues, srvMutesNow } from './serverUtils'
 import { expiredDomainMuted } from './ExpirySnooze'
 
 // Строки беды по разделам: "Что сломано" и плитки главной (HomePage.tsx) и плитки в шапках
@@ -39,7 +39,9 @@ export function dockerProblems(servers: Server[], t: T): ProbItem[] {
     // режим сервера: на разработке контейнеры падают по делу, в "только аварии" молчит весь Docker
     // (backend app/alert_mode.py)
     const mode = quietMode(s)
-    const off = (kind: string, name: string) => !!mode || mn.has(kind) || mn.has(`${kind}:${name}`)
+    // известное (лежало при подключении) - в сером блоке, а не среди поломок
+    const off = (kind: 'docker_down' | 'docker_loop', name: string) =>
+      !!mode || mn.has(kind) || mn.has(`${kind}:${name}`) || knownContainers(s, kind).includes(name)
     const down = d.containers.filter((c) => al[c.name] === 'down' && !off('docker_down', c.name)).map((c) => c.name)
     const loop = d.containers.filter((c) => al[c.name] === 'loop' && !off('docker_loop', c.name)).map((c) => c.name)
     if (down.length > 0)
