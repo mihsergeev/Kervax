@@ -68,6 +68,13 @@ def tool(scratch, name, text):
     path.chmod(0o755)
 
 
+def stubs_first(scratch, helper):
+    """the helper puts the system directories first: a real sudo, pg_dump or cp there would be taken"""
+    code = helper.read_text(encoding="utf-8")
+    assert code.count('export PATH="') == 1
+    helper.write_text(code.replace('export PATH="', f'export PATH="{scratch}/bin:'), encoding="utf-8")
+
+
 def environ(scratch, **extra):
     return {**os.environ, "PATH": f"{scratch}/bin{os.pathsep}{os.environ['PATH']}", **extra}
 
@@ -155,8 +162,8 @@ printf -- '--\n-- PostgreSQL database dump\n--\nthe data\n--\n-- PostgreSQL data
 def pg_run_dir(base, name):
     d = base / name
     d.mkdir(parents=True)
-    (d / "appdb.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database dump\ngood\n"))
-    (d / "globals.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database cluster dump\n"))
+    (d / "appdb.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database dump\ngood\n-- PostgreSQL database dump complete\n"))
+    (d / "globals.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database cluster dump\n-- PostgreSQL database cluster dump complete\n"))
     return d
 
 
@@ -300,6 +307,7 @@ def test_the_probe_of_postgres_calls_what_the_dump_calls(installed, container):
     """The probe went through pg_dumpall alone: dump-setup said OK about a pg_dump that could not run"""
     scratch, helper = installed
     pg_tools(scratch)
+    stubs_first(scratch, helper)
     log = scratch / "calls"
     for name in ("pg_dumpall", "psql", "pg_dump"):
         path = scratch / "bin" / name
@@ -642,6 +650,116 @@ def test_paused_slot_stays_paused_and_edited_ones_are_reported(installed):
     assert slots(helper, env)["pg@edited"]["legacy"] == ""
 
 
+SIX = [f"db-{n}" for n in "abcdef"]
+
+
+def test_two_refreshes_at_once_rebuild_every_script_once_and_pause_none(installed):
+    """the installer ends with a refresh, cron starts one in the same minute: the mode of the new script was
+    read from the copy the other one had closed already, and the slot stayed paused for good"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    dumps = scratch / "lib65/dumps.d"
+    scripts = {name: dumps / f"pg@{name}.sh" for name in SIX}
+    bad = []
+    for attempt in range(12):
+        for path in dumps.glob("*"):
+            path.unlink()
+        before = {}
+        for name, path in scripts.items():
+            old_script(scratch, "pg@v47.sh", f"pg@{name}", scratch / f"backup/pg/{name}")
+            path.write_text(path.read_text().replace("kv-cont", name))
+            path.chmod(0o600 if name == "db-c" else 0o700)  # db-c was paused by a person
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+            before[name] = path.read_text()
+        first = subprocess.Popen(["bash", str(helper), "refresh"], env=env)
+        time.sleep(attempt * 0.04)
+        second = subprocess.Popen(["bash", str(helper), "refresh"], env=env)
+        assert (first.wait(timeout=90), second.wait(timeout=90)) == (0, 0)
+        for name, path in scripts.items():
+            old = path.with_name(path.name + ".kervax-prev")
+            got = ("# kervax-dump-script: " in path.read_text(), stat.S_IMODE(path.stat().st_mode),
+                   int(path.stat().st_mtime), old.read_text() == before[name], stat.S_IMODE(old.stat().st_mode))
+            if got != (True, 0o600 if name == "db-c" else 0o700, 1_700_000_000, True, 0o600):
+                bad.append((attempt, name, *got))
+    assert not bad
+    assert not [p.name for p in dumps.iterdir() if p.name.startswith(".")]
+
+
+def test_a_held_lock_delays_the_refresh_only_and_commands_say_nothing_was_done(installed):
+    import fcntl
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    old = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    before = old.read_text()
+    helper.write_text(helper.read_text().replace("with_lock 60 ", "with_lock 1 ").replace("with_lock 10 ", "with_lock 1 "))
+    report = scratch / "state/backup-config.json"
+    report.unlink()
+    with open(scratch / "lib65/.helper.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        refresh(helper, env)
+        assert report.exists() and old.read_text() == before
+        got = setup_dump(helper, scratch / "backup", container="new", engine="pg")
+        assert got.returncode != 0 and "nothing was changed" in got.stderr, got.stdout + got.stderr
+        assert not (scratch / "lib65/dumps.d/pg@new.sh").exists()
+        got = subprocess.run(["bash", str(helper), "dump-remove", "pg", "kv-cont"], env=env, capture_output=True, text=True)
+        assert got.returncode != 0 and "nothing was changed" in got.stderr and old.exists()
+    refresh(helper, env)
+    assert old.read_text() != before
+    assert stat.S_IMODE((scratch / "lib65/.helper.lock").stat().st_mode) == 0o600
+
+
+def test_what_a_command_starts_does_not_keep_the_lock(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    ctl = scratch / "bin/systemctl"
+    ctl.write_text(ctl.read_text().replace("#!/bin/sh\n", f"#!/bin/sh\nls -l /proc/$$/fd >> {scratch}/fds\nsleep 20 >/dev/null 2>&1 &\n"))
+    assert setup_dump(helper, scratch / "backup", container="a", engine="pg").returncode == 0
+    fds = (scratch / "fds").read_text()
+    assert "/dev/null" in fds and ".helper.lock" not in fds
+    assert subprocess.run(["flock", "-n", str(scratch / "lib65/.helper.lock"), "true"]).returncode == 0
+
+
+def test_a_flock_without_a_timeout_option_is_enough(installed):
+    """the one of busybox"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    tool(scratch, "flock", "#!/bin/sh\ncase \"$1\" in -w) echo \"flock: invalid option -- 'w'\" >&2; exit 1 ;; esac\nexec /usr/bin/flock \"$@\"\n")
+    stubs_first(scratch, helper)
+    env = environ(scratch)
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    (scratch / "backup/pg/kv-cont").mkdir(parents=True)
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text()
+    got = run(script, env)
+    assert got.returncode == 0, got.stderr
+
+
+def test_a_request_is_carried_out_once_by_two_readers_of_the_spool(installed):
+    """the path unit and the installer go through the spool at the same time"""
+    scratch, helper = installed
+    code = helper.read_text()
+    assert code.count('    case "$action" in\n') == 1
+    helper.write_text(code.replace('    case "$action" in\n', f'    echo "$id" >> {scratch}/done\n    case "$action" in\n'))
+    ids = [f"{n}-1" for n in range(150)]
+    for i in ids:
+        (scratch / f"state/backup-req/{i}.req").write_text("action=none\n")
+    runs = [subprocess.Popen(["bash", str(helper), "process-spool"]) for _ in range(3)]
+    assert [p.wait(timeout=90) for p in runs] == [0, 0, 0]
+    assert sorted((scratch / "done").read_text().split()) == sorted(ids)
+
+
+def test_a_copy_edited_by_hand_is_not_pushed_out_by_a_script_of_the_helper(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    kept = script.with_name(script.name + ".kervax-prev")
+    kept.write_text(script.read_text() + "curl -fsS https://monitor.example/ping\n")
+    refresh(helper, environ(scratch))
+    assert "# kervax-dump-script: " in script.read_text() and "monitor.example" in kept.read_text()
+
+
 def _drop(pattern):
     def change(text):
         out = re.sub(pattern, "", text, count=1, flags=re.M)
@@ -870,7 +988,7 @@ cmd_verify
     assert out.returncode == 0, out.stderr
     got = {d["engine"]: (d["ok"], d.get("code")) for d in json.loads(out.stdout)["dumps"]}
     assert got == ({"pg": (True, ""), "pg@app-pg": (None, "newer")} if covered
-                   else {"pg": (None, "not_in_backup"), "pg@app-pg": (None, "not_in_backup")}), out.stdout
+                   else {"pg": (False, "not_in_backup"), "pg@app-pg": (False, "not_in_backup")}), out.stdout
 
 
 def test_enabling_a_dump_again_does_not_lower_keep_silently(installed):
@@ -944,8 +1062,8 @@ def test_a_hung_run_does_not_hold_the_backup_forever(installed):
     env = environ(scratch)
     assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
     script = scratch / "lib65/dumps.d/pg.sh"
-    assert "flock -w 3600 9" in script.read_text()
-    script.write_text(script.read_text().replace("flock -w 3600 9", "flock -w 1 9"))
+    assert '"$KV_N" -ge 3600' in script.read_text()
+    script.write_text(script.read_text().replace("3600", "1").replace("sleep 5", "sleep 1"))
     with open(scratch / "lib65/dumps.d/pg.lock", "w") as hung:
         fcntl.flock(hung, fcntl.LOCK_EX)
         result = run(script, env, timeout=15)
@@ -962,3 +1080,243 @@ def test_a_script_left_unfinished_by_a_killed_refresh_is_removed(installed):
     os.utime(left, (time.time() - 3600,) * 2)
     refresh(helper, environ(scratch))
     assert not left.exists() and fresh.exists()
+
+
+# ---------------------------------------------------------------- the disk fills up during the dump
+
+SLOW_DUMP = r"""#!/bin/sh
+[ "$1" != --version ] || { echo "pg_dump (PostgreSQL) 16.4"; exit 0; }
+echo $$ >> "$FX_PIDS"
+echo "-- PostgreSQL database dump"
+echo "fs 1000000 0 $FX_FREE 0% /" > "$FX_DF"
+trap '' TERM
+while :; do head -c 65536 /dev/urandom | base64; sleep 0.1; done
+"""
+
+# as docker does it: the command is not a child of the client and outlives it, with the -e of the client
+DETACHED = r"""#!/usr/bin/env python3
+import os, subprocess, sys
+args = sys.argv[1:]
+if args[:2] == ["exec", "--help"]:
+    print("  -e, --env list   Set environment variables"); sys.exit(0)
+if args[0] == "inspect":
+    print("running" if ".State.Status" in " ".join(args) else "POSTGRES_USER=owner"); sys.exit(0)
+if args[0] != "exec":
+    sys.exit(0)
+args.pop(0)
+env = {k: v for k, v in os.environ.items() if k != "KV_DUMP_ID"}
+while args[0] in ("-u", "-e", "-i"):
+    if args.pop(0) == "-e":
+        k, v = args[0].split("=", 1); env[k] = v
+    if "=" in args[0] or args[0] == "postgres":
+        args.pop(0)
+args.pop(0)
+if "pg_dump" not in args or "--version" in args:
+    os.execvpe(args[0], args, env)
+r, w = os.pipe()
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        os.close(r)
+        os.execvpe(args[0], args, env)
+    os._exit(0)
+os.close(w)
+while True:
+    data = os.read(r, 65536)
+    if not data:
+        break
+    os.write(1, data)
+"""
+
+
+@pytest.mark.parametrize("container", ["", "kv-cont"])
+@pytest.mark.parametrize("free,why", [(19000, "space"), (21000, None)])
+def test_a_dump_that_fills_the_disk_is_stopped_with_everything_it_started(installed, container, free, why):
+    """The 2% were checked before the dump only: a first or a grown one took the disk down to nothing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    slot = "pg" + (f"@{container}" if container else "")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "pg", container], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "KV_DUMP_DIR": str(scratch / "backup"), "KV_DUMP_MINFREE": "10", "KV_DUMP_KEEP": "2"})
+    assert out.returncode == 0, out.stderr
+    if container:
+        tool(scratch, "docker", DETACHED)
+    tool(scratch, "pg_dump", SLOW_DUMP)
+    tool(scratch, "df", f"#!/bin/sh\necho Filesystem\ncat {scratch}/df\n")
+    (scratch / "df").write_text("fs 1000000 0 600000 0% /\n")
+    base = scratch / "backup/pg" / container
+    kept = [pg_run_dir(base, f"2026010{n}-000000") for n in (1, 2, 3)]
+    script = scratch / f"lib65/dumps.d/{slot}.sh"
+    script.write_text(script.read_text().replace('export PATH="', f'export PATH="{scratch}/bin:'))
+    env = environ(scratch, FX_PIDS=str(scratch / "pids"), FX_DF=str(scratch / "df"), FX_FREE=str(free))
+    proc = subprocess.Popen(["bash", str(script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    alive = lambda: [p for p in (scratch / "pids").read_text().split() if Path(f"/proc/{p}/cmdline").exists()
+                     and Path(f"/proc/{p}/cmdline").read_bytes()]
+    try:
+        if why:
+            err = proc.communicate(timeout=30)[1]
+            assert proc.returncode != 0 and "less than 2% of the filesystem is free" in err, err
+            assert alive() == []
+            assert (scratch / f"lib65/dumps.d/{slot}.error").read_text().split("\t")[1].strip() == "space"
+            assert slots(helper, environ(scratch))[slot]["error_why"] == "space"
+            assert sorted(p.name for p in base.iterdir()) == [k.name for k in kept]
+        else:
+            time.sleep(7)
+            assert proc.poll() is None and alive()
+    finally:
+        for p in (scratch / "pids").read_text().split() if (scratch / "pids").exists() else []:
+            try:
+                os.kill(int(p), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.communicate(timeout=30)
+
+
+# ---------------------------------------------------------------- how many dumps are kept
+
+def panel_setup(helper, scratch, keep):
+    """as the panel sends it: through the spool, the number is always there"""
+    req = scratch / "state/backup-req"
+    (req / "41.req").write_text(f"action=dump_setup\nengine=pg\ncontainer=kv-cont\ndump_keep={keep}\ndump_minfree=0\n")
+    subprocess.run(["bash", str(helper), "process-spool"], env=environ(scratch), capture_output=True, timeout=60, check=True)
+    return "".join(p.read_text() for p in (scratch / "state/backup-res").glob("41*"))
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: re.sub(r"^KEEP=.*$", 'KEEP="${KEEP_DUMPS:-40}"', s, flags=re.M),
+    lambda s: re.sub(r"^KEEP=(.*)$", r"KEEP=\1\nKEEP=40", s, flags=re.M),
+    lambda s: re.sub(r"^.*tail -n .*KEEP.*$", ":", s, flags=re.M),
+])
+def test_dumps_of_an_unclear_number_are_not_left_to_the_rotation(installed, change):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    base = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", base)
+    script.write_text(change(script.read_text()))
+    text = script.read_text()
+    for n in range(1, 9):
+        pg_run_dir(base, f"2026010{n}-000000")
+    # neither the number of the form nor the default of the helper is taken for an answer
+    for res in (panel_setup(helper, scratch, 5), panel_setup(helper, scratch, 8)):
+        assert "holds 8 dumps" in res and "Nothing was changed" in res, res
+    ask = subprocess.run(["bash", str(helper), "dump-setup", "pg", "kv-cont"], env=env, capture_output=True, text=True)
+    assert ask.returncode == 2 and "holds 8 dumps" in ask.stderr
+    assert script.read_text() == text and len(list(base.iterdir())) == 8
+    assert "keeping 9" in panel_setup(helper, scratch, 9)
+    assert run(script, env).returncode == 0
+    assert len(list(base.iterdir())) == 9
+
+
+def test_a_number_typed_on_the_node_is_an_answer(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    base = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", base)
+    script.write_text(re.sub(r"^KEEP=.*$", 'KEEP="${N:-40}"', script.read_text(), flags=re.M))
+    for n in range(1, 9):
+        pg_run_dir(base, f"2026010{n}-000000")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "pg", "kv-cont"], capture_output=True, text=True,
+                         env=environ(scratch, KV_DUMP_KEEP="3"))
+    assert out.returncode == 0 and "holds 8 dumps, the next run leaves 3" in out.stdout, out.stdout + out.stderr
+
+
+# ---------------------------------------------------------------- the restore check: the end, links
+
+VERIFY_STUB = r"""
+verify_ctx() { return 0; }
+verify_locks_clear() { echo 0; }
+verify_locks() { :; }
+VSCRIPT="$FX_RUNNER"
+# the snapshot is a tree of its own: nothing is found through a link of the node
+verify_restic() {
+  local p="${@: -1}"
+  [ "$1" = snapshots ] || [ "$(realpath -m "$FX_SNAP$p")" = "$FX_SNAP$p" ] || return 1
+  case "$1" in
+    snapshots) printf '[{"time":"%s","id":"%064d"}]' "$(date -d '-1 hour' +%FT%T%:z)" 7 ;;
+    ls) case "$*" in
+      *--json*) [ ! -f "$FX_SNAP$p" ] || printf '{"name":"x","type":"file","path":"%s","size":%s,"mode":384}\n' "$p" "$(stat -c %s "$FX_SNAP$p")" ;;
+      *) [ ! -d "$FX_SNAP$p" ] || ls -d "$FX_SNAP$p"/* | sed "s|^$FX_SNAP||" ;; esac ;;
+    dump) [ -f "$FX_SNAP$p" ] && cat "$FX_SNAP$p" || { echo "path not found in snapshot" >&2; return 1; } ;;
+  esac
+}
+cmd_verify
+"""
+
+
+def verify(scratch, helper, runner=""):
+    probe = scratch / "verify.sh"
+    probe.write_text(helper.read_text().split('case "${1:-}" in\n')[0] + VERIFY_STUB)
+    (scratch / "runner").write_text(runner)
+    out = subprocess.run(["bash", str(probe)], capture_output=True, text=True, timeout=120,
+                         env=environ(scratch, FX_SNAP=str(scratch / "snap"), FX_RUNNER=str(scratch / "runner")))
+    assert out.returncode == 0, out.stderr
+    return {d["engine"]: d for d in json.loads(out.stdout)["dumps"]}
+
+
+def snapshot_of(scratch, path):
+    """the way restic stores it: links stay links"""
+    to = Path(f"{scratch}/snap{path}")
+    to.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cp", "-a", str(path), str(to)], check=True)
+
+
+def make_old(*roots):
+    old = time.time() - 7200
+    for path in [p for r in roots for p in r.rglob("*")]:
+        os.utime(path, (old, old), follow_symlinks=False)
+
+
+SQL = b"-- MySQL dump 10.13\n" + b"INSERT INTO t VALUES (1);\n" * 2000 + b"-- Dump completed on 2026-01-01\n"
+
+
+@pytest.mark.parametrize("case,why", [
+    ("whole", None), ("cut", "cut off or damaged"), ("no end", "the end of the dump is missing"),
+    ("big", None), ("big cut", "cut off or damaged"), ("big no end", "the end of the dump is missing"),
+    ("big short in snapshot", "bytes in the snapshot"),
+])
+def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
+    """Only the first 4 KB were looked at: a dump cut in half was reported as good"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="mysql").returncode == 0
+    sql = SQL if "no end" not in case else SQL[:-40]
+    data = gzip.compress(sql)
+    if case.startswith("big"):
+        head, tail = sql[:len(sql) // 2], sql[len(sql) // 2:]
+        data = gzip.compress(head) + gzip.compress(os.urandom(9 * 1024 * 1024), 1) + gzip.compress(tail)
+    if case.endswith("cut"):
+        data = data[:-60]
+    dump = scratch / "backup/mysql/mysqldump-all-20260101-000000.sql.gz"
+    dump.write_bytes(data)
+    make_old(scratch / "backup", scratch / "lib65/dumps.d")
+    snapshot_of(scratch, scratch / "backup")
+    if case == "big short in snapshot":
+        Path(f"{scratch}/snap{dump}").write_bytes(data[:-1000])
+    got = verify(scratch, helper)["mysql"]
+    assert got["ok"] is (why is None) and (why or "") in got["why"], got
+
+
+@pytest.mark.parametrize("listed,slot_dir,ok", [
+    ("target", "link", True),
+    ("link/pg", "target", True),
+    ("target", "target", True),
+    ("link", "link", False),   # restic saves the link alone
+    ("link", "target", False),
+])
+def test_restore_check_finds_dumps_behind_a_link(installed, listed, slot_dir, ok):
+    """/backup is a link and the list of paths has what it leads to: a good dump was reported as missing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    (scratch / "data/bk").mkdir(parents=True)
+    names = {"link": scratch / "backup", "target": scratch / "data/bk", "link/pg": scratch / "backup/pg"}
+    names["link"].symlink_to(names["target"])
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    script = scratch / "lib65/dumps.d/pg.sh"
+    script.write_text(re.sub(r"^OUT=/.*$", f"OUT={names[slot_dir]}/pg", script.read_text(), count=1, flags=re.M))
+    pg_run_dir(scratch / "data/bk/pg", "20260101-000000")
+    make_old(scratch / "data", scratch / "lib65/dumps.d")
+    snapshot_of(scratch, names[listed])
+    got = verify(scratch, helper, f'INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "{names[listed]}""\n')["pg"]
+    assert (got["ok"], got["code"]) == ((True, "") if ok else (False, "not_in_backup")), got
+    assert ok or "is a link" in got["why"]

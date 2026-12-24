@@ -185,7 +185,7 @@ now=$(date +%s); echo $((now - 3600)) > "$T/snapts"
 for i in 1 2 3; do echo "file $i" > "$T/data/f$i.conf"; done
 : > "$T/dumps.d/pg@db-1.sh"; chmod 0700 "$T/dumps.d/pg@db-1.sh"
 # дамп больше 8 МБ: head обрывает чтение посередине
-{ echo "-- PostgreSQL database dump"; head -c 9000000 /dev/urandom; } | gzip -1 > "$T/dumpdir/pg/db-1/20260101-000000/app.sql.gz"
+{ echo "-- PostgreSQL database dump"; head -c 9000000 /dev/urandom; printf "\n-- PostgreSQL database dump complete\n"; } | gzip -1 > "$T/dumpdir/pg/db-1/20260101-000000/app.sql.gz"
 touch -d "@$((now - 7200))" "$T"/data/* "$T/dumpdir/pg/db-1/20260101-000000"/* "$T/dumpdir/pg/db-1/20260101-000000"
 # путь от каталога теста: в полном пути есть /tmp/, а такие каталоги проверка пропускает
 printf 'INCLUDE_MODE="include"\nINCLUDES_STR="data"\nEXCLUDES_STR=""\n' > "$T/script"; cd "$T"

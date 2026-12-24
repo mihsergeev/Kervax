@@ -353,6 +353,7 @@ def test_helper_deprovision_removes_only_its_own_files(tmp_path):
     out = _run(tmp_path, r'''
 systemctl() { :; }
 refresh_config() { :; }
+HELPER_LOCK="$T/helper.lock"
 PROV_ENV="$T/resta.conf"; PROV_SCRIPT="$T/rest.conf"; RESTIC_BIN_DIR="$T/.restic"; PROV_HOME="$T/bx"
 PROV_METRICS_DIR="$T/tc"; RUNS_JSON="$T/runs.json"
 mkdir -p "$RESTIC_BIN_DIR" "$PROV_HOME" "$PROV_METRICS_DIR"

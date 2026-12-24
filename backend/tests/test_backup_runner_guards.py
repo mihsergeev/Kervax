@@ -4,12 +4,13 @@ by the new helper and one of the previous version, patched by the update, are ru
 """
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from tests.test_backup_dump_paths_security import installed  # noqa: F401
-from tests.test_backup_dump_scripts import pytestmark  # noqa: F401
+from tests.test_backup_dump_scripts import pytestmark, stubs_first  # noqa: F401
 
 OLD = (Path(__file__).parent / "fixtures/dump_scripts/runner@v61.sh").read_text(encoding="utf-8")
 RESTIC = r"""#!/bin/bash
@@ -216,3 +217,33 @@ def test_an_unmounted_disk_with_something_written_into_its_directory(runner, kno
     assert (rc, ok) == (0, "1") and "not on the filesystem it was on" in out, out
     assert f"{scratch}/data-b" in missing.read_text().split()
     assert start()[:2] == (0, "1") and f"{scratch}/data-b" not in missing.read_text().split()
+
+
+def test_new_paths_set_during_a_refresh_are_not_lost(installed):  # noqa: F811
+    """the refresh read the script of the backup, set-paths changed it and said OK, the refresh renamed its
+    own copy over it"""
+    scratch, helper = installed
+    script = scratch / "etc/backup.sh"
+    text = OLD.replace("@T@", str(scratch))
+    script.write_text(text, encoding="utf-8")
+    script.chmod(0o700)
+    copy = scratch / "bin/cp"
+    copy.write_text(f'#!/bin/sh\ncase "$*" in *kervax-pre-*) touch {scratch}/reached; sleep 1 ;; esac\nexec /bin/cp "$@"\n')
+    copy.chmod(0o755)
+    stubs_first(scratch, helper)
+    env = dict(os.environ)
+    # the installer's refresh and the one of cron
+    runs = [subprocess.Popen(["bash", str(helper), "refresh"], env=env) for _ in range(2)]
+    for _ in range(300):
+        if (scratch / "reached").exists():
+            break
+        time.sleep(0.02)
+    assert (scratch / "reached").exists()
+    got = subprocess.run(["bash", str(helper), "set-paths", "include", "/etc", "/srv/new"], env=env,
+                         capture_output=True, text=True, timeout=90)
+    assert [p.wait(timeout=90) for p in runs] == [0, 0]
+    assert got.returncode == 0 and got.stdout == "OK\n", got.stdout + got.stderr
+    now = script.read_text(encoding="utf-8")
+    assert 'INCLUDES_STR=""/etc" "/srv/new""\n' in now
+    assert "kv_lost_paths()" in now and "kv_unlock()" in now and now.endswith("exit $RC\n")
+    assert [p.name for p in script.parent.glob("backup.sh.*") if p.suffix in (".tmp", ".blk")] == []

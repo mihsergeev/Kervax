@@ -222,9 +222,13 @@ AGENT_USER=kervax
 #       helper says so and leaves it. Turning off a dump whose directory is not known keeps the files.
 #       k3s on SQLite is told from etcd by db/etcd/member. A dump that itself takes the disk below the
 #       threshold is still taken while it surely fits (warn: space). Enabled again without a number, a
-#       dump keeps its KEEP. A second run of a slot waits an hour, not forever (busy). Grants and
+#       dump keeps its KEEP; when the old script does not say it, nothing is removed unasked. What the installer, cron and the panel's commands all rewrite (the dump
+#       scripts, the backup runner with its paths, the env, run-dumps.sh) is changed under one lock: two
+#       refreshes at once paused dumps nobody had paused, and could undo a new list of paths.
+#       A dump under way is stopped when 2% of the disk are left (space): the unfinished file goes, the
+#       earlier dumps stay. A second run of a slot waits an hour, not forever (busy). Grants and
 #       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
-#       dump cannot be judged (code: not_in_backup, newer, not_yet) instead of failing every one. The
+#       dump cannot be judged (code: not_in_backup, newer, not_yet), finds dumps behind a link and reads a dump to its end. The
 #       runner notices an unmounted disk also when something was written into its directory.
 #       Requests of one batch run by command number: by the text of the name 100 came before 99, and
 #       the older setting won.
@@ -286,6 +290,28 @@ PROV_METRICS_DIR=/var/lib/node_exporter/textfile_collector
 PROV_METRICS_FILE=restic-backup.prom
 PROV_CACERT="$RESTIC_BIN_DIR/backup-ca.pem"
 
+# ONE WRITER AT A TIME. The installer ends with a refresh, cron starts one every minute, and the panel's
+# commands run next to both. What they change by reading, editing and renaming (the dump scripts, the
+# backup runner and its paths, the env, run-dumps.sh) is changed under this lock, and read under it too.
+# The dumps themselves have a lock per slot and are not waited for. Descriptor 9 is closed for the
+# command and what it starts: a process left behind does not keep the lock. `flock -n` in a loop: the
+# flock of busybox has no -w. The directory is root's and the file 0600: nobody else can hold it.
+HELPER_LOCK=/lib65/kervax/.helper.lock
+flock_wait() {  # $1 seconds, for descriptor 9
+  local n=0
+  until flock -n 9; do [ "$n" -lt "$1" ] || return 1; n=$((n + 1)); sleep 1; done
+}
+with_lock() {  # $1 seconds to wait, the command; 75 - the lock was not given, nothing was run
+  local w="$1"; shift
+  [ -e "$HELPER_LOCK" ] || ( umask 077; : >> "$HELPER_LOCK" ) || return 75
+  { flock_wait "$w" || return 75; "$@" 9>&-; } 9>> "$HELPER_LOCK"
+}
+# for a command somebody waits for: says that nothing was done
+locked() {
+  local rc=0; with_lock 60 "$@" || rc=$?
+  [ "$rc" != 75 ] || { echo "another run of the helper is changing the same files for more than a minute, nothing was changed - try again" >&2; rc=2; }
+  return "$rc"
+}
 find_script() { for f in "${SCRIPT_CANDS[@]}"; do [ -f "$f" ] && { echo "$f"; return; }; done; }
 find_timer()  { for t in "${TIMER_CANDS[@]}"; do
   [ -e "/etc/systemd/system/$t" ] && { echo "$t"; return; }
@@ -666,7 +692,7 @@ dumps_trigger_maybe() {
     systemctl is-enabled kervax-dumps.timer >/dev/null 2>&1 && ok=true
   fi
   "$ok" && return 0
-  write_run_dumps
+  with_lock 10 write_run_dumps || return 0
   logger -t kervax-backup "enabled dumps had nothing to run them - attached to the $([ "$want" = backup ] && echo "backup service $PROV_SERVICE" || echo "own kervax-dumps.timer")" 2>/dev/null || true
 }
 
@@ -1960,6 +1986,13 @@ net_retry_maybe() {
 }
 
 
+# The runner is brought up to date under the lock: set-paths between the reading and the renaming here
+# would say OK and lose the new list
+runner_update_maybe() {
+  vanished_ok_maybe || true; lost_paths_maybe || true; unlock_guard_maybe || true
+  retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
+}
+
 # ------- the generated dump scripts (0.62: one generator, old scripts are rebuilt with it) -------
 # Every rm here takes its path through ${VAR:?}: an empty variable stops the script instead of
 # turning the path into one at the root of the disk.
@@ -2165,6 +2198,7 @@ fi
 rm -f "${RUN:?}/.databases" "${RUN:?}/.props"
 for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || kv_fail "$(basename "$gz") is corrupt"; done
 ! kv_hollow "$RUN" || kv_fail "nothing but the roles in the dump"
+kv_watch_stop || exit 1
 chmod 0700 "$RUN"; chmod 0600 "$RUN"/*.gz
 mv -T "$RUN" "$FINAL/$TS" || kv_fail "publication"   # the run is published in a single move
 kv_done "$TS" "$FINAL/$TS ($(ls -1 "$FINAL/$TS"/*.gz | wc -l) files)"
@@ -2200,8 +2234,10 @@ F="$OUT/redis-$TS.rdb"
 if [ -n "$KT" ]; then
   KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; for d in /data /bitnami/redis/data /var/lib/redis /tmp; do if [ -d "$d" ] && [ -w "$d" ]; then f="$d/.kervax-dump.rdb"; redis-cli --rdb "$f" >/dev/null 2>&1 && cat "$f"; rc=$?; rm -f "${f:?}"; exit $rc; fi; done; exit 1' > "$F" || kv_fail "redis-cli --rdb"
 elif [ -n "$CONT" ]; then
+  # also when the dump is stopped halfway
+  kv_cleanup() { docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1; }
   rc=0; { docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.rdb > "$F"; } || rc=$?
-  docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1
+  kv_cleanup; kv_cleanup() { :; }
   [ "$rc" = 0 ] || kv_fail "redis-cli --rdb"
 else redis-cli --rdb "$F" >/dev/null 2>&1 || kv_fail "redis-cli --rdb"; fi
 head -c 6 "$F" 2>/dev/null | grep -aqE "^(REDIS|VALKEY)" || kv_fail "the file is not a Redis dump"
@@ -2215,8 +2251,9 @@ F="$OUT/rabbitmq-defs-$TS.json"
 # from a container read back with cat inside it, not docker cp (see redis)
 if [ -n "$KT" ]; then KEX rabbitmqctl -q export_definitions - > "$F" 2>/dev/null || kv_fail "export_definitions"
 elif [ -n "$CONT" ]; then
+  kv_cleanup() { docker exec "$CONT" rm -f /tmp/kervax.json >/dev/null 2>&1; }
   rc=0; { docker exec "$CONT" rabbitmqctl export_definitions /tmp/kervax.json >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.json > "$F"; } || rc=$?
-  docker exec "$CONT" rm -f /tmp/kervax.json >/dev/null 2>&1
+  kv_cleanup; kv_cleanup() { :; }
   [ "$rc" = 0 ] || kv_fail "export_definitions"
 else rabbitmqctl export_definitions "$F" >/dev/null 2>&1 || kv_fail "export_definitions"; fi
 head -c 64 "$F" 2>/dev/null | grep -q "^[[:space:]]*{" || kv_fail "the file is not a definitions export"
@@ -2320,14 +2357,25 @@ neo4j_recover_maybe() {
 # ---- the common parts of a dump script ----
 dump_script_head() { cat <<'HEAD'
 umask 077
-KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"
+KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2
 kv_cleanup() { :; }
+kv_low() {  # less than KV_LOW% of the filesystem of the dumps is free
+  local a t
+  read -r a t <<<"$(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')"
+  [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ]
+}
 # "<ts>\t<why>" for the panel. A container that is down stays one event: its first time is kept
 kv_exit() {
   local rc=$?
   trap '' TERM INT HUP
+  if ! kv_watch_stop; then
+    KV_WHY=space
+    echo "kervax-dump: $SLOT dump stopped - less than ${KV_LOW}% of the filesystem is free. The unfinished file is removed, the earlier dumps stay" >&2
+  fi
   kv_cleanup
   [ "$rc" -ne 0 ] || exit 0
+  # the disk filled up between two looks at it, and the write failed first
+  [ -n "$KV_WHY" ] || [ -z "$FINAL" ] || [ "$MINFREE" -eq 0 ] || ! kv_low || KV_WHY=space
   [ -z "$FINAL" ] || rm -rf "${FINAL:?}"/.partial*
   case "$KV_WHY" in
     stopped|gone) [ "$(cut -f2 "$ERRF" 2>/dev/null)" = "$KV_WHY" ] || printf '%s\t%s\n' "$(date +%s)" "$KV_WHY" > "$ERRF" ;;
@@ -2338,10 +2386,85 @@ kv_exit() {
 trap kv_exit EXIT
 trap 'exit 143' TERM INT HUP
 kv_fail() { echo "kervax-dump: $SLOT dump failed: $*" >&2; exit 1; }
+# While the dump is written, the free space is looked at every 2 seconds: the check before it knows
+# only the size of the last dump, and the first one has none. Below KV_LOW% everything the dump has
+# started is stopped, and the exit above removes the unfinished file.
+kv_watch() {
+  [ "$MINFREE" -gt 0 ] || return 0
+  [ "$MINFREE" -ge "$KV_LOW" ] || KV_LOW="$MINFREE"
+  # A client that is killed leaves the command it ran inside a container running. The mark in its
+  # environment is how it is found from the host. docker before 1.13 has no exec -e: the command
+  # ends there with its next write
+  export KV_DUMP_ID="$SLOT.$$.$(date +%s)"
+  if [ -n "$CONT" ] && docker exec --help 2>/dev/null | grep -e '--env ' >/dev/null; then
+    docker() { if [ "$1" = exec ]; then shift; command docker exec -e "KV_DUMP_ID=$KV_DUMP_ID" "$@"; else command docker "$@"; fi; }
+  fi
+  (
+    exec 9>&-
+    while kill -0 "$$" 2>/dev/null; do
+      sleep 2
+      kv_low || continue
+      trap '' TERM INT HUP
+      kv_stop_all "$$" "$BASHPID"
+      exit 7
+    done
+  ) >/dev/null 2>&1 &
+  KV_WATCH=$!
+}
+# ends the watch; fails when it has stopped the dump
+kv_watch_stop() {
+  local rc=0
+  if [ -n "$KV_WATCH" ]; then
+    kill "$KV_WATCH" 2>/dev/null; wait "$KV_WATCH" 2>/dev/null || rc=$?
+    [ "$rc" -ne 7 ] || KV_FULL=1
+    KV_WATCH=""
+  fi
+  [ -z "$KV_FULL" ]
+}
+kv_stat() {  # $1 pid: sets KV_PP, the parent, and KV_PT, the start time; fails for one that has ended
+  local line="" f
+  { IFS= read -r -d '' line < "/proc/$1/stat"; } 2>/dev/null
+  read -r -a f <<<"${line##*) }"
+  [ -n "${f[1]:-}" ] && [ "${f[0]}" != Z ] || return 1
+  KV_PP="${f[1]}"; KV_PT="${f[19]}"
+}
+# The script itself is told first: its shell acts on that when the command it waits for is gone, and
+# nothing it does on the way out (starting a database again) is on the list any more
+kv_stop_all() {  # $1 the script, $2 the watch
+  local p n=0 more=1 all=() up=() born=() hit=() left
+  for p in /proc/[0-9]*; do
+    p="${p#/proc/}"; kv_stat "$p" || continue
+    all+=("$p"); up[p]="$KV_PP"; born[p]="$KV_PT"
+  done
+  hit[$1]=1
+  while [ "$more" = 1 ]; do
+    more=0
+    for p in "${all[@]}"; do
+      [ -z "${hit[p]:-}" ] && [ "$p" != "$2" ] && [ -n "${hit[${up[p]}]:-}" ] || continue
+      hit[p]=1; more=1
+    done
+  done
+  unset "hit[$1]"
+  kill -TERM "$1"
+  [ "${#hit[@]}" -eq 0 ] || kill -TERM "${!hit[@]}"
+  for p in $(grep -lzxF -- "KV_DUMP_ID=$KV_DUMP_ID" /proc/[0-9]*/environ 2>/dev/null); do
+    p="${p#/proc/}"; p="${p%/environ}"
+    [ -n "${born[p]:-}" ] && [ -z "${hit[p]:-}" ] && [ "$p" != "$1" ] && [ "$p" != "$2" ] || continue
+    hit[p]=1; kill -TERM "$p"
+  done
+  while [ "$n" -lt 4 ]; do
+    left=()
+    for p in "${!hit[@]}"; do kv_stat "$p" && [ "$KV_PT" = "${born[p]}" ] && left+=("$p"); done
+    [ "${#left[@]}" -gt 0 ] || return 0
+    [ "$n" -lt 3 ] || kill -KILL "${left[@]}"
+    sleep 1; n=$((n + 1))
+  done
+}
 # One run per slot at a time: the timer, the file backup and a start by hand share the temporary
 # directory
 exec 9>"${ERRF%.error}.lock"
-flock -w 3600 9 || { KV_WHY=busy; echo "kervax-dump: $SLOT NOT taken - another run of it has not ended for an hour" >&2; exit 1; }
+KV_N=0; until flock -n 9 || [ "$KV_N" -ge 3600 ]; do sleep 5; KV_N=$((KV_N + 5)); done
+[ "$KV_N" -lt 3600 ] || { KV_WHY=busy; echo "kervax-dump: $SLOT NOT taken - another run of it has not ended for an hour" >&2; exit 1; }
 HEAD
 }
 dump_script_running() { cat <<'RUNNING'
@@ -2381,6 +2504,7 @@ if [ "$MINFREE" -gt 0 ]; then
   fi
 fi
 rm -f "${SKIPF:?}"
+kv_watch
 kv_done() {  # the name just published, what to print
   kv_rotate "$FINAL" "$ENGINE" "$KEEP" "$1"
   rm -rf "${FINAL:?}"/.partial*
@@ -2396,6 +2520,7 @@ dump_script_tail() { cat <<'TAIL'
 # gzip -t catches a truncation: the file is there and not empty but cannot be decompressed
 gzip -t "$F" 2>/dev/null || kv_fail "the file is corrupt (write interrupted)"
 ! kv_hollow "$F" || kv_fail "the dump is empty"
+kv_watch_stop || exit 1
 chmod 0600 "$F" && mv -f "$F" "$FINAL/" || kv_fail "publication"
 kv_done "$(basename "$F")" "$FINAL/$(basename "$F")"
 TAIL
@@ -2447,14 +2572,15 @@ dump_script() {  # engine slot out keep container workload minfree [mysql client
   "${engine}_dump_body"
   [ "$engine" = pg ] || dump_script_tail
 }
-# writes the script of a slot in one move; the checksum is its last line
-dump_script_write() {  # $1 file, then the arguments of dump_script
-  local f="$1" tmp; shift
+# writes the script of a slot in one move; the checksum is its last line. Mode, owner and time are set
+# before it gets its name: a paused slot is not runnable for a moment, a killed run pauses nothing
+dump_script_write() {  # $1 file, $2 "<mode> <uid>:<gid> <mtime>" to keep or "", then the arguments of dump_script
+  local f="$1" st tmp; read -r -a st <<<"${2:-0700 0:0}"; shift 2
   tmp="$(mktemp "$DUMPS_D/.dump-new.XXXXXX")" || return 1
   dump_script "$@" > "$tmp" && printf '# kervax-dump-sum: %s\n' "$(cksum < "$tmp" | cut -d' ' -f1)" >> "$tmp"
-  if ! bash -n "$tmp" 2>/dev/null; then rm -f "${tmp:?}"; return 1; fi
-  chmod 0700 "$tmp"; chown root:root "$tmp"
-  mv -fT "$tmp" "$f"
+  if bash -n "$tmp" 2>/dev/null && chown "${st[1]}" "$tmp" && chmod "${st[0]}" "$tmp" \
+     && { [ -z "${st[2]:-}" ] || touch -d "@${st[2]}" "$tmp"; } && mv -fT "$tmp" "$f"; then return 0; fi
+  rm -f "${tmp:?}"; return 1
 }
 dump_script_intact() {  # a script with a checksum nobody edited
   [ "$(tail -n 1 "$1")" = "# kervax-dump-sum: $(sed '$d' "$1" | cksum | cut -d' ' -f1)" ]
@@ -2577,15 +2703,27 @@ dump_script_known() {  # $1 script, $2 slot
   local s; s="$(dump_script_norm "$1" "$2" | cksum)" || return 1
   grep -qwF "${s%% *}" <<<"$DUMP_OLD_SUMS"
 }
+# Keeps the script about to be replaced as .sh.kervax-prev, whole or not at all. A copy edited by hand is
+# not pushed out by one the helper wrote: that one can be made again, the edits cannot
+dump_prev_save() {  # $1 script, $2 slot
+  local p="$1.kervax-prev" tmp
+  if [ -f "$p" ] && ! dump_script_intact "$p" && ! dump_script_known "$p" "$2" \
+     && { dump_script_intact "$1" || dump_script_known "$1" "$2"; }; then return 0; fi
+  tmp="$(mktemp "$DUMPS_D/.dump-new.XXXXXX")" || return 1
+  if cp -p "$1" "$tmp" && chmod 0600 "$tmp" && mv -fT "$tmp" "$p"; then return 0; fi
+  rm -f "${tmp:?}"; return 1
+}
 # Every fix of the generator has to reach the scripts that are already there: up to 0.61 only some
 # exact old bodies were patched, and the rest stayed as they were made, counting the empty dumps of
 # a stopped container as good. A script of an older helper that nobody edited is written anew with
 # its own settings; the previous one stays next to it as .sh.kervax-prev. Any doubt about that, and it
 # is left exactly as it is and named to the panel and in the output (<slot>.legacy): written anew with
 # a setting read wrong, it would dump another database and rotate the good dumps away.
-dumps_regen_maybe() {
+# Under the lock (see with_lock): two refreshes at once took the mode of the new script from the copy
+# the other one had closed already, and the slot was paused with nobody having paused it.
+dumps_regen_maybe() { [ ! -d "$DUMPS_D" ] || with_lock 10 dumps_regen; }
+dumps_regen() {
   local f slot e c kt target why st out keep mf bin def key
-  [ -d "$DUMPS_D" ] || return 0
   find "$DUMPS_D" -maxdepth 1 -type f -name '.dump-new.*' -mmin +10 -delete 2>/dev/null || true  # of a killed run
   for f in "$DUMPS_D"/*.sh; do
     [ -f "$f" ] || [ -L "$f" ] || continue
@@ -2594,10 +2732,11 @@ dumps_regen_maybe() {
     key="$DUMP_GEN $(stat -c '%Y %s %a %u' "$f" 2>/dev/null)"
     if [ ! -L "$f" ] && grep -qxF "$DUMP_GEN_MARK" "$f"; then
       dump_script_intact "$f" || why=edited
-    elif [ "$(sed -n 2p "$DUMPS_D/$slot.legacy" 2>/dev/null)" = "$key" ]; then continue  # judged already
+    elif [ "$(sed -n 2p "$DUMPS_D/$slot.legacy" 2>/dev/null)" = "$key" ] \
+      && [ "$(sed -n 1p "$DUMPS_D/$slot.legacy")" != failed ]; then continue  # judged already
     else
-      st="$(stat -c '%u %a' "$f")"
-      if [ -L "$f" ] || [ "${st%% *}" != 0 ] || (( (8#${st##* } & 8#022) != 0 )); then why=unsafe
+      st="$(stat -c '%a %u:%g %Y' "$f")" || continue
+      if [ -L "$f" ] || [[ "$st" != *" 0:"* ]] || (( (8#${st%% *} & 8#022) != 0 )); then why=unsafe
       elif ! sed -n 2p "$f" | grep -qE "^# generated by kervax (-|—) (dump of|дамп) $e "; then why=foreign
       elif ! dump_script_intact "$f" && ! dump_script_known "$f" "$slot"; then why=edited
       elif ! out="$(script_val "$f" OUT)" || ! keep="$(script_val "$f" KEEP)" || ! mf="$(script_val "$f" MINFREE)" \
@@ -2618,11 +2757,10 @@ dumps_regen_maybe() {
       if [ -z "$why" ]; then
         [ -n "$bin" ] || bin="$(sed -n 's/^else MYBIN=\([A-Za-z0-9._/-]*\); MYDEF=.*$/\1/p' "$f" | head -n 1)"
         [ -n "$def" ] || def="$(sed -n "s/^else MYBIN=[^;]*; MYDEF='\{0,1\}\([A-Za-z0-9._/-]*\)'\{0,1\}\$/\1/p" "$f" | head -n 1)"
-        cp -p "$f" "$f.kervax-prev" && dump_script_write "$f" "$e" "$slot" "$out" "$keep" "$c" "$kt" "$mf" "$bin" "$def" || why=failed
+        # a paused slot (not executable) stays paused, "enabled since" stays as it was
+        dump_prev_save "$f" "$slot" && dump_script_write "$f" "$st" "$e" "$slot" "$out" "$keep" "$c" "$kt" "$mf" "$bin" "$def" || why=failed
       fi
       if [ -z "$why" ]; then
-        # a paused slot stays paused, "enabled since" stays as it was
-        chmod --reference="$f.kervax-prev" "$f"; touch -r "$f.kervax-prev" "$f"; chmod 0600 "$f.kervax-prev"
         [ -f "$DUMPS_D/$slot.meta" ] || { printf 'dir=%s\nkeep=%s\nminfree=%s\n' "$out" "$keep" "$mf" > "$DUMPS_D/$slot.meta"; chmod 0644 "$DUMPS_D/$slot.meta"; }
         logger -t kervax-backup "the dump script of $slot was rebuilt by the updated helper" 2>/dev/null || true
       fi
@@ -2641,6 +2779,20 @@ cmd_dump_legacy() {
   return 0
 }
 
+# How many dumps a script keeps. Fails when it does not say so plainly: the number is computed or set
+# twice, or somebody took the rotation out
+dump_keep_was() {  # $1 script
+  local v
+  v="$(script_val "$1" KEEP)" && [[ "$v" =~ ^[1-9][0-9]{0,3}$ ]] || return 1
+  [ "$(grep -v '^[[:space:]]*#' "$1" | grep -cE '(^|[^A-Za-z0-9_])KEEP=')" = 1 ] || return 1
+  grep -v '^[[:space:]]*#' "$1" | grep -F -e 'kv_rotate "$FINAL" "$ENGINE" "$KEEP"' -e 'tail -n +$((KEEP+1))' >/dev/null || return 1
+  printf '%s' "$v"
+}
+dump_count() {  # $1 directory, $2 engine: the dumps the rotation counts
+  local x n=0
+  while IFS= read -r x; do ! kv_hollow "$1/$x" || continue; n=$((n + 1)); done < <(kv_list "$1" "$2")
+  printf '%s' "$n"
+}
 cmd_dump_setup() {
   local engine="$1" container="${2:-}"
   case "$engine" in
@@ -2666,7 +2818,7 @@ cmd_dump_setup() {
   local dir_base="${KV_DUMP_DIR:-$DUMP_DIR_BASE}"
   # enabled again without them, a dump keeps the settings it has
   local keep="${KV_DUMP_KEEP:-}" minfree="${KV_DUMP_MINFREE:-}" was="" slot="$engine${container:+@$container}"
-  [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(slot_val "$slot" keep)"
+  [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(dump_keep_was "$DUMPS_D/$slot.sh")" || was=""
   keep="${keep:-${was:-$DUMP_KEEP}}"
   [ -n "$minfree" ] || [ ! -f "$DUMPS_D/$slot.sh" ] || minfree="$(slot_val "$slot" minfree)"
   minfree="${minfree:-10}"
@@ -2708,6 +2860,15 @@ cmd_dump_setup() {
   if ! dump_path_safe "$out"; then
     echo "$out cannot hold dumps: a part of the path belongs to another user or others may write to it, and root would follow whatever they put there" >&2; return 2
   fi
+  # Dumps nobody has said how many to keep of are not left to the rotation. The form of the panel
+  # always sends a number, filled in from the default, so only one typed on the node counts as said.
+  local have=0
+  [ -n "$was" ] || have="$(dump_count "$out" "$engine")"
+  if [ "$have" -ge "$keep" ] && { [ -z "${KV_DUMP_KEEP:-}" ] || [ -n "${KV_DUMP_FORM:-}" ]; }; then
+    local how="move the older ones away"
+    [ "$have" -ge 30 ] || how="keep more than $have (30 at most), or $how"
+    echo "$out holds $have dumps, and it is not known how many of them are to be kept: with $keep the next run leaves $keep and removes the rest. Nothing was changed: $how. To agree to the removal, run on the node: sudo KV_DUMP_KEEP=$keep${KV_DUMP_DIR:+ KV_DUMP_DIR=$KV_DUMP_DIR} KV_DUMP_MINFREE=$minfree /lib65/kervax/kervax-backup-helper dump-setup $engine${container:+ $container}" >&2; return 2
+  fi
   # A FAST availability probe instead of a full trial dump (see dump_probe). It catches silent
   # failures (role, password, access) in seconds without pulling data. The full dump runs on the
   # backup schedule. This used to run the whole dump: minutes on a large database, the panel
@@ -2729,26 +2890,36 @@ cmd_dump_setup() {
   # the chosen directory is created when missing and never chmod'ed: it may hold other things
   [ -d "$dir_req" ] || install -d -m 0755 "$dir_req"
   install -d -m 0700 "$dir_base" "$dir_base/$engine" "$out"
+  local note="" added=""
+  locked dump_setup_apply || return
+  refresh_config
+  # we report whatever actually triggers it: on a node without a file backup, promising "before
+  # every backup" would be a lie, since its own timer runs there
+  local when="before every backup" trial_note=" - the first dump will be taken with the next scheduled backup"
+  systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 || {
+    when="daily, on its own timer (this node has no file backup - the copy is local only)"
+    trial_note=" - the first dump will be taken on the next timer run"; }
+  echo "OK $engine dumps enabled -> $out ($when, keeping $keep, space threshold ${minfree}%)$added$note$trial_note"
+}
+# the part of cmd_dump_setup that writes, under the lock; works with its variables, sets note and added
+dump_setup_apply() {
   write_run_dumps
   local f="$DUMPS_D/$slot.sh"
-  local note=""
   if [ -f "$f" ] && ! dump_script_intact "$f"; then
-    cp -p "$f" "$f.kervax-prev" && chmod 0600 "$f.kervax-prev" || return 2
+    dump_prev_save "$f" "$slot" || return 2
     dump_script_known "$f" "$slot" || note=" WARNING: the script of this dump had been changed by hand, it is kept as $f.kervax-prev"
   fi
   [ -z "$was" ] || [ "$was" -le "$keep" ] || note="$note WARNING: it kept $was dumps, now it is $keep - the next run removes the older ones"
-  dump_script_write "$f" "$engine" "$slot" "$out" "$keep" "$dcont" "$kt" "$minfree" "${MY_BIN:-}" "${MY_DEF:-}" \
+  [ "$have" -lt "$keep" ] || note="$note WARNING: $out holds $have dumps, the next run leaves $keep"
+  dump_script_write "$f" "" "$engine" "$slot" "$out" "$keep" "$dcont" "$kt" "$minfree" "${MY_BIN:-}" "${MY_DEF:-}" \
     || { echo "the dump script of $slot could not be written to $DUMPS_D" >&2; return 2; }
   rm -f "${DUMPS_D:?}/${slot:?}.legacy"
   # slot metadata: get-config reads it from here rather than parsing the generated script.
   # dir is configurable, so it can no longer be derived from a fixed DUMP_DIR_BASE.
   printf 'dir=%s\nkeep=%s\nminfree=%s\n' "$out" "$keep" "$minfree" > "$DUMPS_D/$slot.meta"
   chmod 0644 "$DUMPS_D/$slot.meta"
-  local trial_note=" - the first dump will be taken with the next scheduled backup"
-  systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 || trial_note=" - the first dump will be taken on the next timer run"
   # A dump is useless if restic does not pick it up. In include mode the dump directory has to
   # be listed explicitly, otherwise the dumps would silently pile up locally and go nowhere.
-  local added=""
   local script; script="$(find_script || true)"
   if [ "$(runner_kind)" = unit ]; then
     # the old runner: its paths live in the unit, the panel does not edit them - only warn
@@ -2781,14 +2952,13 @@ cmd_dump_setup() {
       esac
     fi
   fi
-  refresh_config
-  # we report whatever actually triggers it: on a node without a file backup, promising "before
-  # every backup" would be a lie, since its own timer runs there
-  local when="before every backup"
-  systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 || when="daily, on its own timer (this node has no file backup - the copy is local only)"
-  echo "OK $engine dumps enabled -> $out ($when, keeping $keep, space threshold ${minfree}%)$added$note$trial_note"
+  return 0
 }
 
+dump_slot_forget() {
+  local s="${DUMPS_D:?}/${1:?}"
+  rm -f "$s.sh" "$s.sh.kervax-prev" "$s.meta" "$s.skip" "$s.error" "$s.warn" "$s.legacy"
+}
 # Disable the dump of ONE engine. Both the script and the accumulated files are removed:
 # otherwise restic would keep carrying the same stale dump into the backup forever. Dumps that
 # reached the backup server stay there until its retention removes them; on a node without a file
@@ -2826,9 +2996,9 @@ cmd_dump_remove() {
   # Old slots may predate the setup checks. No recursive removal through untrusted symlinks,
   # foreign-owned or writable intermediate directories, even under the default /backup.
   [ -z "$keepfiles" ] && ! dump_path_safe "$out" && keepfiles=1
-  local x stem="${DUMPS_D:?}/${slot:?}"
+  local x
   if [ -n "$keepfiles" ]; then
-    rm -f "$stem.sh" "$stem.sh.kervax-prev" "$stem.meta" "$stem.skip" "$stem.error" "$stem.warn" "$stem.legacy"
+    locked dump_slot_forget "$slot" || return
     refresh_config
     echo "OK $slot dumps disabled; the files in $out were left in place: it is not a dump directory this helper lays out"
     return 0
@@ -2837,7 +3007,7 @@ cmd_dump_remove() {
   # directories of the container slots, and those have dumps of their own
   while IFS= read -r x; do rm -rf --one-file-system -- "${out:?}/${x:?}"; done < <(kv_list "$out" "$engine")
   rm -rf --one-file-system "${out:?}"/.partial*
-  rm -f "$stem.sh" "$stem.sh.kervax-prev" "$stem.meta" "$stem.skip" "$stem.error" "$stem.warn" "$stem.legacy"
+  locked dump_slot_forget "$slot" || return
   rmdir "$out" 2>/dev/null || true
   # the engine directory is removed only if no dumps of another container remain in it
   rmdir "$(dirname "$out")" 2>/dev/null || true
@@ -2928,11 +3098,12 @@ cmd_get_config() {
       skip_free="$(cut -d'|' -f2 "$DUMPS_D/$slot.skip")"; [ -z "$skip_free" ] && skip_free=0
     fi
     # "<ts>", or "<ts>\t<why>": the memory guard of the dump script (memory, frozen), a Grafana dump
-    # that did not find the database of its target (nodb, 0.61), a container that is stopped or gone
+    # that did not find the database of its target (nodb, 0.61), a container that is stopped or gone,
+    # a dump stopped halfway because the disk was filling up (space)
     error_ts="$(head -c 64 "$DUMPS_D/$slot.error" 2>/dev/null | head -1 || true)"
     error_why="${error_ts#*$'\t'}"; error_ts="${error_ts%%$'\t'*}"
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
-    case "$error_why" in memory|frozen|nodb|stopped|gone|busy) ;; *) error_why="" ;; esac
+    case "$error_why" in memory|frozen|nodb|stopped|gone|busy|space) ;; *) error_why="" ;; esac
     # warn: what the last dump had to leave out (routines events dbprops), or space: it was taken with
     # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed)
     warn="$(head -c 64 "$DUMPS_D/$slot.warn" 2>/dev/null | head -n 1 | tr -cd 'a-z ' || true)"
@@ -2953,6 +3124,36 @@ cmd_get_config() {
 # read over https with the certificate (restic snapshots); only when that works are the env, the
 # certificate and the runner switched. A failed check changes nothing, the backup stays on http.
 # The previous env is kept next to it as .http-bak (0600) for a manual way back.
+# the part of cmd_to_https that writes, under the lock; works with its variables, sets prev_ca
+https_switch() {
+  # the switch: env (the RESTIC_REPOSITORY line plus RESTIC_CACERT), the certificate, the runner.
+  # The previous runner and certificate are kept until the check below passes
+  umask 077
+  cp -p "$PROV_ENV" "$PROV_ENV.http-bak"
+  NEW_URL="$new" awk '/^RESTIC_REPOSITORY=/ { print "RESTIC_REPOSITORY=" ENVIRON["NEW_URL"]; next } { print }' \
+    "$PROV_ENV" > "$PROV_ENV.tmp" && chown root:root "$PROV_ENV.tmp" && chmod 0600 "$PROV_ENV.tmp" \
+    && mv -f "$PROV_ENV.tmp" "$PROV_ENV" && env_cacert_set \
+    || { umask 022; rm -f "$PROV_ENV.tmp" "$ca"; mv -f "$PROV_ENV.http-bak" "$PROV_ENV"; echo "could not write the env" >&2; return 2; }
+  umask 022
+  [ -f "$PROV_CACERT" ] && { prev_ca="$PROV_CACERT.pre-https"; cp -p "$PROV_CACERT" "$prev_ca"; }
+  mv -f "$ca" "$PROV_CACERT"
+  cp -p "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak"
+  # the panel's runner keeps restic in RESTIC= and gets --cacert there too; a runner without that
+  # line (the ansible one, restic in BACKUP_CMD) is left as is - RESTIC_CACERT in the env covers it
+  local line; line="$(printf 'RESTIC=%q' "$RESTIC_BIN --cacert $PROV_CACERT")"
+  if LINE="$line" awk '/^RESTIC=/ { print ENVIRON["LINE"]; next } { print }' "$PROV_SCRIPT" > "$PROV_SCRIPT.tmp"; then
+    chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
+    mv -f "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
+  else
+    rm -f "$PROV_SCRIPT.tmp"
+  fi
+  return 0
+}
+https_back() {
+  mv -f "$PROV_ENV.http-bak" "$PROV_ENV"
+  mv -f "$PROV_SCRIPT.kervax-pre-https.bak" "$PROV_SCRIPT"
+  if [ -n "$prev_ca" ]; then mv -f "$prev_ca" "$PROV_CACERT"; else rm -f "$PROV_CACERT"; fi
+}
 cmd_to_https() {
   local port="$1" cacert_b64="$2"
   [[ "$port" =~ ^[0-9]{2,5}$ ]] || { echo "bad port" >&2; return 2; }
@@ -2992,34 +3193,12 @@ cmd_to_https() {
     return 2
   fi
   n="$(printf '%s' "$out" | grep -o '"short_id"' | wc -l | tr -d ' ')"
-  # the switch: env (the RESTIC_REPOSITORY line plus RESTIC_CACERT), the certificate, the runner.
-  # The previous runner and certificate are kept until the check below passes
-  umask 077
-  cp -p "$PROV_ENV" "$PROV_ENV.http-bak"
-  NEW_URL="$new" awk '/^RESTIC_REPOSITORY=/ { print "RESTIC_REPOSITORY=" ENVIRON["NEW_URL"]; next } { print }' \
-    "$PROV_ENV" > "$PROV_ENV.tmp" && chown root:root "$PROV_ENV.tmp" && chmod 0600 "$PROV_ENV.tmp" \
-    && mv -f "$PROV_ENV.tmp" "$PROV_ENV" && env_cacert_set \
-    || { umask 022; rm -f "$PROV_ENV.tmp" "$ca"; mv -f "$PROV_ENV.http-bak" "$PROV_ENV"; echo "could not write the env" >&2; return 2; }
-  umask 022
   local prev_ca=""
-  [ -f "$PROV_CACERT" ] && { prev_ca="$PROV_CACERT.pre-https"; cp -p "$PROV_CACERT" "$prev_ca"; }
-  mv -f "$ca" "$PROV_CACERT"
-  cp -p "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak"
-  # the panel's runner keeps restic in RESTIC= and gets --cacert there too; a runner without that
-  # line (the ansible one, restic in BACKUP_CMD) is left as is - RESTIC_CACERT in the env covers it
-  local line; line="$(printf 'RESTIC=%q' "$RESTIC_BIN --cacert $PROV_CACERT")"
-  if LINE="$line" awk '/^RESTIC=/ { print ENVIRON["LINE"]; next } { print }' "$PROV_SCRIPT" > "$PROV_SCRIPT.tmp"; then
-    chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
-    mv -f "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
-  else
-    rm -f "$PROV_SCRIPT.tmp"
-  fi
+  locked https_switch || { rm -f "$ca"; return 2; }
   # the check the way the night run goes: the service's user and env files, no --cacert of its own.
   # The read with --cacert above proves the server, this one proves the backup job. Fails - all back
   if ! out="$(unit_restic_check 2>&1)"; then
-    mv -f "$PROV_ENV.http-bak" "$PROV_ENV"
-    mv -f "$PROV_SCRIPT.kervax-pre-https.bak" "$PROV_SCRIPT"
-    if [ -n "$prev_ca" ]; then mv -f "$prev_ca" "$PROV_CACERT"; else rm -f "$PROV_CACERT"; fi
+    with_lock 60 https_back || https_back  # back in any case
     refresh_config
     echo "the backup job would not trust the backup server over https (checked as $PROV_SERVICE runs), the backup stays on http: $(printf '%s' "$out" | grep -a -v 'retrying after' | sed -E 's#//[^@/ ]*@#//#g' | tr '\n' ' ' | cut -c1-300)" >&2
     return 2
@@ -3379,10 +3558,10 @@ cmd_set_paths() {
   cp -a "$script" "$script.kervax.bak"
   if [ "$mode" = include ]; then
     local inc=""; for p in "${paths[@]}"; do inc="${inc:+$inc }\"$p\""; done
-    sed -i "s|^INCLUDE_MODE=\".*\"|INCLUDE_MODE=\"include\"|; s|^INCLUDES_STR=\".*\"|INCLUDES_STR=\"$inc\"|" "$script"
+    sed -i "s|^INCLUDE_MODE=\".*\"|INCLUDE_MODE=\"include\"|; s|^INCLUDES_STR=\".*\"|INCLUDES_STR=\"$inc\"|" "$script" || return 2
   else
     local exc=""; for p in "${paths[@]}"; do exc="${exc:+$exc }--exclude=$p"; done
-    sed -i "s|^INCLUDE_MODE=\".*\"|INCLUDE_MODE=\"exclude\"|; s|^EXCLUDES_STR=\".*\"|EXCLUDES_STR=\"$exc\"|" "$script"
+    sed -i "s|^INCLUDE_MODE=\".*\"|INCLUDE_MODE=\"exclude\"|; s|^EXCLUDES_STR=\".*\"|EXCLUDES_STR=\"$exc\"|" "$script" || return 2
   fi
   echo OK
 }
@@ -3563,8 +3742,10 @@ RUNNER_BODY
     vanished_ok_block
     lost_paths_block
     echo 'exit $RC'
-  } > "$PROV_SCRIPT"
-  chmod 0700 "$PROV_SCRIPT"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT" 2>/dev/null || true
+  } > "$PROV_SCRIPT.tmp" || return 2
+  chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
+  # in one move: a backup that runs now goes on reading the old one
+  mv -fT "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
 }
 
 cmd_provision() {
@@ -3612,7 +3793,7 @@ cmd_provision() {
   # backup_perms_maybe); 0.42 and older gave bx231 the whole directory
   metrics_dir_prepare 1 || true
   # 6) the backup script
-  write_runner "$mode" "${paths[@]}"
+  locked write_runner "$mode" "${paths[@]}" || return 2
   # 7) service + timer
   cat > "/etc/systemd/system/$PROV_SERVICE" <<UNIT
 [Unit]
@@ -3664,8 +3845,9 @@ cmd_deprovision() {
   systemctl daemon-reload
   systemctl reset-failed "$PROV_SERVICE" >/dev/null 2>&1 || true
   for f in "$PROV_ENV" "$PROV_SCRIPT"; do
-    [ -e "$f" ] && { rm -f "$f"; removed="$removed $f"; }
+    [ -e "$f" ] && removed="$removed $f"
   done
+  locked rm -f "$PROV_ENV" "$PROV_SCRIPT" || return  # a refresh in the middle would bring the runner back
   [ -d "$RESTIC_BIN_DIR" ] && { rm -rf "$RESTIC_BIN_DIR"; removed="$removed $RESTIC_BIN_DIR"; }
   [ -d "$PROV_HOME" ] && { rm -rf "$PROV_HOME"; removed="$removed $PROV_HOME"; }
   # metrics of this layout: ours and rk.prom of the ansible role it replaced. Only files that are
@@ -3789,11 +3971,13 @@ cmd_process_spool() {
         dump_dir) dump_dir="$v";; dump_keep) dump_keep="$v";; dump_minfree) dump_minfree="$v";;
       esac
     done < <(head -c 65536 "$req")
-    rm -f "$req"  # secrets (repopass) do not linger on disk
+    # secrets (repopass) do not linger on disk; and the installer and the path unit both go through the
+    # spool: whoever removed the request carries it out, the other one leaves it
+    rm "$req" 2>/dev/null || continue
     out=""; ok=false
     case "$action" in
       set_schedule) if out="$(cmd_set_schedule "$schedule" 2>&1)"; then ok=true; fi ;;
-      set_paths)    if out="$(cmd_set_paths "$mode" ${paths[@]+"${paths[@]}"} 2>&1)"; then ok=true; fi ;;
+      set_paths)    if out="$(locked cmd_set_paths "$mode" ${paths[@]+"${paths[@]}"} 2>&1)"; then ok=true; fi ;;
       run_now)      if out="$(cmd_run_now 2>&1)"; then ok=true; fi ;;
       restic_update) if out="$(cmd_restic_update 2>&1)"; then ok=true; fi ;;
       provision)    if out="$(cmd_provision "$repo_url" "$repopass" "$mode" "$schedule" "$delay" "$ver" "$cacert_b64" ${paths[@]+"${paths[@]}"} 2>&1)"; then ok=true; fi ;;
@@ -3801,7 +3985,7 @@ cmd_process_spool() {
       get_creds)    if out="$(cmd_get_creds 2>&1)"; then ok=true; fi ;;
       to_https)     if out="$(cmd_to_https "$port" "$cacert_b64" 2>&1)"; then ok=true; fi ;;
       # the settings of THIS request only: exported, they used to carry over to the next one
-      dump_setup)   if out="$(KV_DUMP_DIR="$dump_dir" KV_DUMP_KEEP="$dump_keep" KV_DUMP_MINFREE="$dump_minfree" cmd_dump_setup "$engine" "$container" 2>&1)"; then ok=true; fi ;;
+      dump_setup)   if out="$(KV_DUMP_DIR="$dump_dir" KV_DUMP_KEEP="$dump_keep" KV_DUMP_MINFREE="$dump_minfree" KV_DUMP_FORM=1 cmd_dump_setup "$engine" "$container" 2>&1)"; then ok=true; fi ;;
       dump_remove)  if out="$(cmd_dump_remove "$engine" "$container" 2>&1)"; then ok=true; fi ;;
       deprovision)  if out="$(cmd_deprovision 2>&1)"; then ok=true; fi ;;
       *) out="unknown action" ;;
@@ -4818,8 +5002,27 @@ verify_locks_clear() {
 # dumps, any other dump starts like one of its engine. 1 - it does not, the reason on stdout.
 # head cuts restic off after 8 MB (SIGPIPE): a dump is gigabytes, and the signature is in the first
 # kilobytes. Harmless with --no-lock: a restic that holds no lock leaves nothing behind.
+#
+# A dump is whole when gzip gets to its end and, for SQL, the last line of the tool is there.
+verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
+  local re="" rc=0 last
+  case "$1" in pg) re='^-- PostgreSQL database (cluster )?dump complete' ;; mysql) re='^-- Dump completed' ;; esac
+  last=$(set -o pipefail; timeout "$3" nice -n 19 gzip -dc "$2" 2>/dev/null | tail -c 4096 | tr -d '\000') || rc=$?
+  [ "$rc" -ne 124 ] || return 0  # not enough time: not judged
+  [ "$rc" -eq 0 ] || { echo "$4: cut off or damaged"; return 1; }
+  [ -z "$re" ] || LC_ALL=C grep -a -E "$re" >/dev/null <<<"$last" || { echo "$4: the end of the dump is missing"; return 1; }
+}
+# A large one is not downloaded for that: it must be as long in the snapshot as on the node, and the
+# file on the node is read to its end, within the time left for all of them ($end_by of cmd_verify)
+verify_big() {  # $1 engine, $2 file, $3 snapshot
+  local size left=$(( ${end_by:-0} - $(date +%s) ))
+  size=$(verify_restic ls --no-lock --json "$3" "$2" 2>/dev/null | grep -a '"type":"file"' | sed -n 's/.*"size":\([0-9]\{1,\}\).*/\1/p' | tail -n 1) || size=""
+  [ -z "$size" ] || [ "$size" = "$(stat -c %s "$2")" ] \
+    || { echo "${2##*/}: $size bytes in the snapshot, $(stat -c %s "$2") on the node"; return 1; }
+  [ "$left" -le 0 ] || verify_end "$1" "$2" "$left" "${2##*/}"
+}
 verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporary file
-  local g list="$2" re
+  local g list="$2" re rc
   if [ -d "$2" ]; then
     list=$(find "$2" -maxdepth 1 -type f -name '*.sql.gz' ! -name 'create+databases.sql.gz' -printf '%s %p\n' | sort -rn | cut -d' ' -f2-)
     verify_restic ls --no-lock "$3" "$2" > "$4" 2>/dev/null || true
@@ -4829,8 +5032,11 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
     list=$(head -n 5 <<<"$list")
   fi
   while IFS= read -r g; do
-    verify_restic dump --no-lock "$3" "$g" 2>/dev/null | head -c 8388608 > "$4" || true
+    rc=0; verify_restic dump --no-lock "$3" "$g" 2>/dev/null | head -c 8388608 > "$4" || rc=$?
     [ -s "$4" ] || { echo "${g##*/} is not in the snapshot"; return 1; }
+    if [ "$(stat -c %s "$4")" -ge 8388608 ]; then verify_big "$1" "$g" "$3" || return 1
+    elif [ "$rc" -ne 0 ]; then echo "${g##*/}: reading it from the snapshot broke off"; return 1
+    else verify_end "$1" "$4" 60 "${g##*/}" || return 1; fi
     case "$1" in
       pg) re='PostgreSQL database' ;;
       mysql) re='(MySQL|MariaDB) dump' ;;
@@ -4847,13 +5053,34 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
   done <<<"$list"
 }
 
-# whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify)
+# The same under every name the dump may have in the snapshot: /backup is a link on some nodes, and
+# the list of paths has what it leads to, or the other way round
+verify_slot() {  # as verify_dump
+  local real d r why="" p names=("$2")
+  real="$(realpath -m -- "$2")"; names+=("$real")
+  [ "$mode" != include ] || for d in $incs; do
+    d=${d//\"/}; d=${d%/}; r=$(realpath -m -- "${d:-/}"); r=${r%/}
+    case "$real" in "$r"/*) names+=("$d${real#"$r"}") ;; esac
+  done
+  while IFS= read -r p; do
+    if why=$(verify_dump "$1" "$p" "$3" "$4"); then return 0; fi
+    [[ "$why" == *" is not in the snapshot" ]] || break
+  done < <(printf '%s\n' "${names[@]}" | awk '!seen[$0]++')
+  printf '%s\n' "$why"; return 1
+}
+# whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify). A link on
+# the list itself does not count, it is named in $vlink
 verify_covers() {
   local d x
+  vlink=""
   for x in "$1" "$(realpath -m -- "$1")"; do
     if [ "$mode" = include ]; then
       for d in $incs; do
         d=${d//\"/}; d=${d%/}
+        if [ -L "$d" ]; then
+          case "$x/" in "$d"/*|"$(realpath -m -- "$d")"/*) vlink="$d" ;; esac
+          continue
+        fi
         case "$x/" in "$d"/*) return 0 ;; esac
         d=$(realpath -m -- "${d:-/}"); case "$x/" in "${d%/}"/*) return 0 ;; esac
       done
@@ -4865,7 +5092,7 @@ verify_covers() {
 }
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc
-  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w
+  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w vlink="" end_by=0
   now=$(date +%s); t0=$now
   if ! verify_ctx; then
     printf '{"v":1,"ts":%s,"skip":"no restic backup with an env file"}\n' "$now"; return 0
@@ -4926,6 +5153,7 @@ cmd_verify() {
   fi
   # the newest dump of every slot, read back from the snapshot
   if [ -z "$err" ]; then
+    end_by=$(( $(date +%s) + 180 ))
     for f in "$DUMPS_D"/*.sh; do
       [ -x "$f" ] || continue  # paused
       e=$(basename "$f" .sh)
@@ -4937,11 +5165,14 @@ cmd_verify() {
         [ -n "$(find "$dir/$d" -maxdepth 0 ! -newermt "@$sts" 2>/dev/null)" ] && { newest="$dir/$d"; break; }
         newer="$dir/$d"
       done < <(kv_list "$dir" "${e%%@*}")
-      # code: why it is not known (ok null), for the panel: one thing to set right, not a broken dump
+      # code, for the panel: not_in_backup is one thing to set right, not a broken dump of each slot;
+      # not_yet and newer (ok null): nothing to judge yet
       # The snapshot is asked first: the list of paths may have been changed after this backup
-      if [ -n "$newest" ] && why=$(verify_dump "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
+      if [ -n "$newest" ] && why=$(verify_slot "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
       elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then
-        got=null; code=not_in_backup; why="the dump directory $dir is not in the backup"
+        # false and not null: a panel that does not know the code would take null for "passes again"
+        got=false; code=not_in_backup; why="the dump directory $dir is not in the backup"
+        [ -z "$vlink" ] || why="$why: $vlink is a link, restic saves the link and not what it leads to"
       elif [ -n "$newest" ]; then got=false
       elif [ "$(stat -c %Y "$f" 2>/dev/null || echo 0)" -ge "$sts" ]; then
         got=null; code=not_yet; why="no dump yet, it was set up after this backup"
@@ -5009,13 +5240,13 @@ case "${1:-}" in
   # the scan is throttled inside (every CUSTOM_EVERY seconds): the config refresh stays per-minute
   refresh)       dumps_regen_maybe || true; neo4j_recover_maybe || true
                  refresh_config || true; unit_report_maybe || true; custom_scan_maybe || true; kube_access_maybe || true; dumps_trigger_maybe || true
-                 vanished_ok_maybe || true; lost_paths_maybe || true; unlock_guard_maybe || true; unit_home_maybe || true; retry_lock_maybe || true; net_retry_maybe || true; https_cacert_maybe || true
+                 with_lock 10 runner_update_maybe || true; unit_home_maybe || true
                  backup_runs_maybe || true; backup_perms_maybe || true; allow_seed_maybe || true; res_cleanup
                  verify_maybe || true ;;
   custom-scan)   cmd_custom_scan ;;
   backup-runs)   cmd_backup_runs ;;
   verify)        cmd_verify ;;
-  set-paths)     shift; cmd_set_paths "$@" ;;
+  set-paths)     shift; locked cmd_set_paths "$@" ;;
   set-schedule)  shift; cmd_set_schedule "$@" ;;
   run-now)       cmd_run_now ;;
   restic-update) cmd_restic_update ;;
