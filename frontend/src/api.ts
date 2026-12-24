@@ -1448,7 +1448,8 @@ export function retryAlertDeliveries(ids: number[], acknowledgeUncertain = false
   })
 }
 
-export function putAlerts(body: {
+// только измененные поля: непереданное панель оставляет как было
+export function putAlerts(body: Partial<{
   telegram_token: string
   telegram_chat: string
   telegram_api: string
@@ -1457,9 +1458,9 @@ export function putAlerts(body: {
   muted: boolean
   tg_buttons: boolean
   tz: string
-  escalation?: Escalation
-  routes?: AlertRoutes
-}): Promise<AlertConfig> {
+  escalation: Escalation
+  routes: AlertRoutes
+}>): Promise<AlertConfig> {
   return api<AlertConfig>('/api/alerts', { method: 'PUT', body: JSON.stringify(body) })
 }
 
@@ -1493,8 +1494,9 @@ export type ServerAlertRules = {
 export function getServerAlertRules(): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/server-rules')
 }
+// только измененные виды: остальные панель оставляет как были
 export function putServerAlertRules(
-  rules: Record<string, ServerAlertRule>,
+  rules: Partial<Record<string, ServerAlertRule>>,
 ): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/server-rules', {
     method: 'PUT',
@@ -1505,7 +1507,7 @@ export function getSiteAlertRules(): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/site-rules')
 }
 export function putSiteAlertRules(
-  rules: Record<string, ServerAlertRule>,
+  rules: Partial<Record<string, ServerAlertRule>>,
 ): Promise<ServerAlertRules> {
   return api<ServerAlertRules>('/api/alerts/site-rules', {
     method: 'PUT',
