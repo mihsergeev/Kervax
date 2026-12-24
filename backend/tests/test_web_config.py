@@ -136,6 +136,16 @@ def test_a_users_process_is_tested_as_that_user():
             "65534", "65534", str(out), "validate --config x y", "a b|/nonexistent|"]
 
 
+def test_case_inside_substitution_opens_its_patterns():
+    """bash 4.2 (CentOS 7) принимает ")" шаблона case за конец $( ), если case там не первое слово: helper не
+    разбирается целиком"""
+    bad = re.compile(r"\$\((?!\s*case\b)[^#]*\bcase\b.*?\bin\s+[^(\s][^()]*\)")
+    assert bad.search('out=$({ case "$1" in a|b) "$@" ;; esac; })')
+    for f in (Path(__file__).resolve().parents[2] / "agent").glob("*.sh"):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            assert line.lstrip().startswith("#") or not bad.search(line), f"{f.name}:{n}: {line.strip()[:120]}"
+
+
 def test_installers_swap_helpers_in_with_mv():
     """Helper, который запускает таймер, пишется рядом и подменяется mv: перезапись на месте
     (cat >) роняла запуск, шедший в этот момент, - bash дочитывал новый текст с середины строки"""

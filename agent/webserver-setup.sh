@@ -867,7 +867,8 @@ cfg_run() { # server where command...
   local srv="$1" where="$2" out rc err
   shift 2
   # 40 seconds for the output: what the test left running with its stdout must not hold the helper
-  out=$({ case "$1" in dxe|cfg_host) "$@" ;; *) timeout 30 "$@" ;; esac; } 2>&1 | timeout 40 head -c 65536
+  # "(" before the patterns: bash 4.2 (CentOS 7) takes the ")" of a case after "{" for the end of $( )
+  out=$({ case "$1" in (dxe|cfg_host) "$@" ;; (*) timeout 30 "$@" ;; esac; } 2>&1 | timeout 40 head -c 65536
         exit "${PIPESTATUS[0]}"); rc=$?  # dxe and cfg_host have their own timeout
   [ "$rc" -eq 124 ] && return 0  # the test did not finish in time: no verdict
   [ "$rc" -eq 125 ] && return 0  # docker, setpriv or timeout itself failed (docker before 20.10 has no --env-file)
