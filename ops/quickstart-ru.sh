@@ -237,7 +237,8 @@ if [ -n "$other" ]; then
   Обновить ту панель:  этот скрипт с --dir $other
   Перенести ее в $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
     и запустить снова с --dir $DIR
-  Второй панели рядом нужны свой каталог и свой домен: --dir ${DIR}2 --domain <другое имя>"
+  Второй панели рядом нужны свой каталог и свой домен: --dir ${DIR}2 --domain <другое имя>
+  (--local-ca на сервере может быть только у одной панели)"
 fi
 
 # Два PostgreSQL на одном каталоге портят данные, и в логе об этом ни слова. Под другим именем проекта compose не
@@ -353,13 +354,39 @@ if ! valid_host "$DOMAIN"; then
     echo "  Обновление идет с ним, caddy берет его из .env, как и раньше. Если панель не откроется, исправьте его там."
 fi
 
+all_labels() {      # имя|запущен|проект|каталог|метка|значение для каждого контейнера
+    # shellcheck disable=SC2046  # a list of ids
+    docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
+        $(docker ps -aq </dev/null) </dev/null 2>/dev/null
+}
+# default_sni, без которого панель с --local-ca не открыть по голому IP, один на весь caddy: вторая панель
+# забрала бы его, и первая отдавала бы по IP сертификат второй: ее агенты такой не принимают. Панели, у которой
+# он уже есть, это только сообщается.
+if [ "$LOCAL_CA" = 1 ]; then
+    used=$(all_labels | N="$name" awk -F'|' '
+        $3 != ENVIRON["N"] && $5 ~ /^caddy(_[0-9]+)?\.([0-9]+_)?default_sni$/ { print substr($1, 2) "|" $3 "|" $4; exit }')
+    if [ -n "$used" ]; then
+        ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+        case "$OLD_LIST" in
+            *compose.localca.yml*)
+                say "ВНИМАНИЕ: контейнер $ct (запущен из ${wd:-неизвестного каталога}) тоже задает caddy default_sni"
+                echo "  default_sni один на весь caddy, поэтому из двух панелей с --local-ca верный сертификат по голому IP отдает только одна."
+                echo "  Если та больше не нужна, уберите ее контейнеры: $down" ;;
+            *)  die "--local-ca уже занят контейнером $ct (запущен из ${wd:-неизвестного каталога}). Он задает default_sni,
+  один на весь caddy: со вторым та панель отдавала бы по своему IP сертификат новой, и ее агенты
+  не подключились бы. Ничего не изменено.
+  Поставьте новую панель с публичным доменом и без --local-ca или на другой сервер.
+  Если та больше не нужна (например, ее каталог перенесли), уберите ее контейнеры: $down" ;;
+        esac
+    fi
+fi
+
 # Домен, который есть у двух контейнеров, caddy отдает обоим по очереди: две панели под одним именем отвечают
 # 401 на каждый второй вход. Новая панель не берет имя, которое уже кто-то обслуживает; стоящая
 # ищет только другой Kervax, в том числе остановленный: свои контейнеры могут добавлять пути к ее сайту.
 [ -f "$DIR/.env" ] && new=0 || new=1
-# shellcheck disable=SC2046  # a list of ids
-used=$(docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
-    $(docker ps -aq </dev/null) </dev/null 2>/dev/null | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
+used=$(all_labels | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
         $3 == ENVIRON["N"] { next }
         $5 == "caddy.handle_1.@denied.not.remote_ip" { panel[$1] = 1 }
         $5 ~ /^caddy(_[0-9]+)?$/ {

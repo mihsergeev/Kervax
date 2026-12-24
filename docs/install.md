@@ -615,7 +615,8 @@ same project for Compose, and quickstart stops before touching anything. To move
 it (`docker compose down`), move the directory and run quickstart with `--dir <new path>`.
 Without `down` the containers of the old name would go on using the moved database, and quickstart
 stops then as well. A second panel on the same server needs a directory of another name and a
-domain of its own: `--dir /opt/kervax2 --domain <name>`.
+domain of its own: `--dir /opt/kervax2 --domain <name>`. Only one panel of a server can use
+`--local-ca`, quickstart does not install a second one.
 
 Dump the database first (see [Moving the panel](#moving-the-panel)): there is no way back to the old
 release without it. Then move the files and the images to the same release. New files with old

@@ -1663,11 +1663,36 @@ def test_quickstart_does_not_share_a_domain_with_another_project(name, tmp_path)
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_keeps_local_ca_for_one_panel_of_a_caddy(name, tmp_path):
+    # Было: вторая панель с --local-ca забирала default_sni, и первая отдавала по IP чужой сертификат
+    def sni(project: str, running: str = "true") -> str:
+        return _site("one-frontend-1", project, "192.0.2.10", True, running) + (
+            f"\n/one-frontend-1|{running}|{project}|/srv/{project}|caddy_99.default_sni|192.0.2.10")
+    for running in ("true", "false"):
+        r, d, log = _quickstart(name, tmp_path, ["--local-ca"], env_extra={"LABELS": sni("one", running)})
+        assert r.returncode == 1 and "one-frontend-1" in r.stderr and "default_sni" in r.stderr, r.stdout + r.stderr
+        assert "docker compose -p one down" in r.stderr
+        assert not d.exists() and " up " not in log and "network create" not in log and "git clone" not in log
+    # панели с публичным доменом чужой default_sni не мешает, свой - никому
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"LABELS": sni("one")})
+    assert r.returncode == 0 and "default_sni" not in r.stdout, r.stdout + r.stderr
+    before = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, ["--local-ca"], env_extra={"LABELS": sni("one")})
+    _stopped_before_changes(r, d, log, before)
+    r, d, _ = _quickstart(name, tmp_path, ["--local-ca"], env_extra={"LABELS": sni("kervax")})
+    assert r.returncode == 0 and "default_sni" not in r.stdout, r.stdout + r.stderr
+    # обе уже стоят с --local-ca: обновление идет, но о соседе сказано
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"LABELS": sni("one")})
+    assert r.returncode == 0 and " up -d" in log and "default_sni" in r.stdout and "one-frontend-1" in r.stdout, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
 def test_quickstart_hint_for_a_second_panel_names_a_domain(name, tmp_path):
     r, d, _ = _quickstart(name, tmp_path, [])
     other = tmp_path / "srv" / "kervax"
     r, _, _ = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"{d.as_posix()}\n"}, where=other)
-    assert r.returncode == 1 and f"--dir {other}2 --domain " in r.stderr, r.stderr
+    assert r.returncode == 1 and f"--dir {other}2 --domain " in r.stderr and "--local-ca" in r.stderr, r.stderr
     # контейнер проекта без метки каталога (docker ps печатает пустую строку) не дает пустых путей в подсказке
     r, _, _ = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"\n{d.as_posix()}\n"}, where=other)
     assert r.returncode == 1 and f"--dir {d}" in r.stderr and "mv  " not in r.stderr, r.stderr

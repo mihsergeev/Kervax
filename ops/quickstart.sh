@@ -237,7 +237,8 @@ if [ -n "$other" ]; then
   To upgrade that panel:  run this with --dir $other
   To move it to $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
     and run this again with --dir $DIR
-  A second panel next to it needs a directory and a domain of its own: --dir ${DIR}2 --domain <another name>"
+  A second panel next to it needs a directory and a domain of its own: --dir ${DIR}2 --domain <another name>
+  (only one panel of a server can use --local-ca)"
 fi
 
 # Two PostgreSQL servers on one data directory destroy it without a word in the log. Under another project name
@@ -353,13 +354,39 @@ if ! valid_host "$DOMAIN"; then
     echo "  The upgrade goes on with it, caddy takes it from .env as before. If the panel does not open, fix it there."
 fi
 
+all_labels() {      # name|running|project|directory|label|value of every container
+    # shellcheck disable=SC2046  # a list of ids
+    docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
+        $(docker ps -aq </dev/null) </dev/null 2>/dev/null
+}
+# default_sni, which --local-ca needs for a panel opened by a bare IP, is one for the whole caddy: a second
+# panel would take it over, and the first one would answer there with the certificate of the second: its agents
+# refuse that. A panel that already has it is only told.
+if [ "$LOCAL_CA" = 1 ]; then
+    used=$(all_labels | N="$name" awk -F'|' '
+        $3 != ENVIRON["N"] && $5 ~ /^caddy(_[0-9]+)?\.([0-9]+_)?default_sni$/ { print substr($1, 2) "|" $3 "|" $4; exit }')
+    if [ -n "$used" ]; then
+        ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+        case "$OLD_LIST" in
+            *compose.localca.yml*)
+                say "WARNING: the container $ct (started from ${wd:-an unknown directory}) sets default_sni for caddy too"
+                echo "  There is one default_sni for the whole caddy, so of two panels with --local-ca only one has the right certificate by a bare IP."
+                echo "  If that one is not needed any more, remove its containers: $down" ;;
+            *)  die "--local-ca is already used by the container $ct (started from ${wd:-an unknown directory}). It sets default_sni,
+  one for the whole caddy: with a second one that panel would answer by its IP with the certificate of the new one,
+  and its agents would not connect. Nothing was changed.
+  Install the new panel with a public domain and without --local-ca, or on another server.
+  If that one is not needed any more (its directory was moved, for example), remove its containers: $down" ;;
+        esac
+    fi
+fi
+
 # caddy gives a domain of two containers to both in turn: two panels under one name answer every other sign-in
 # with 401. A new panel does not take a name anyone serves; an installed one only checks for another
 # Kervax, stopped ones too: extra containers of your own may add paths to its site.
 [ -f "$DIR/.env" ] && new=0 || new=1
-# shellcheck disable=SC2046  # a list of ids
-used=$(docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
-    $(docker ps -aq </dev/null) </dev/null 2>/dev/null | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
+used=$(all_labels | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
         $3 == ENVIRON["N"] { next }
         $5 == "caddy.handle_1.@denied.not.remote_ip" { panel[$1] = 1 }
         $5 ~ /^caddy(_[0-9]+)?$/ {
