@@ -346,8 +346,6 @@ LOST = {
     # приостановлена одна запись, а не вид: срок тот же
     "глубина очереди выброшена": (_queue, lambda rep: rep["services"][0]["queues"][0].update(ready=JUNK)),
     "счетчик юнита выброшен": (_loop, lambda rep: rep["extras"]["units"]["restarting"][0].update(n=JUNK)),
-    "поле репозитория выброшено": (_bsrv, _put((*REPO, 0, "last_activity"), JUNK)),
-    "репозитории выброшены": (_bsrv, _put(REPO, "x")),
 }
 
 
@@ -395,19 +393,126 @@ async def test_alert_of_a_long_silent_source_ends_once(tmp_path, monkeypatch, ca
         await engine.dispose()
 
 
-async def test_alert_that_must_wait_for_real_data(tmp_path, monkeypatch):
-    """Место на исходе по сроку не закрывается: молчат диски хоть пять суток, отбой - по настоящим данным."""
+def _array(ts, bad):
+    return {"extras": {"disk-health": {"v": 1, "ts": ts, "missing": [], "disks": [], "raid": [
+        {"dev": "md0", "state": "active", "level": "raid1", "total": 2, "active": 1 if bad else 2, "failed": "",
+         "members": "sda1 sdb1"}]}}}
+
+
+def _late(ts, bad):
+    """Ежедневный бэкап опоздал на 10 часов: ритм репозитория знает только helper. Прогоны начинаются через сутки."""
+    rep = _bsrv(ts, False)
+    last = int(datetime.now(timezone.utc).timestamp()) - 16 * 3600 if bad else ts - 3600
+    rep["backup_server"]["repos"][0]["last_activity"] = last
+    rep["extras"]["backup-server"]["repos"]["web-a"]["recent"] = [last - i * DAY for i in range(6)]
+    return rep
+
+
+def _no_block(rep):
+    rep["extras"] = {"other": {"ts": 1}}
+
+
+def _frozen(rep):
+    for b in rep["extras"].values():
+        b["ts"] -= 5 * DAY + 4 * 3600
+
+
+WAIT = {
+    "диски": (_full_disk, _silent("disks")),
+    "поле репозитория выброшено": (_bsrv, _put((*REPO, 0, "last_activity"), JUNK)),
+    "репозитории выброшены": (_bsrv, _put(REPO, "x")),
+    "нет блока бэкап-сервера": (_bsrv, _no_block),
+    "блок бэкап-сервера застыл": (_bsrv, _frozen),
+    "блок бэкап-сервера застыл, бэкап опоздал": (_late, _frozen),
+    "нет блока своих бэкапов": (_custom, _no_block),
+    "блок своих бэкапов застыл": (_custom, _frozen),
+    "нет блока RAID": (_array, _no_block),
+    "блок RAID застыл": (_array, _frozen),
+}
+
+
+@pytest.mark.parametrize("case", WAIT)
+async def test_alert_that_must_wait_for_real_data(tmp_path, monkeypatch, case):
+    """Место на исходе, массив, упавший бэкап и битый репозиторий по сроку не закрываются: молчит источник хоть пять
+    суток, отбой - по настоящим данным. О самом молчании одно сообщение."""
+    from sqlalchemy import update
+
+    from app.models import Server
+
+    make, spoil = WAIT[case]
     engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
     try:
-        t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: _full_disk(ts, True), 45)
+        if make is _late:  # клиента нет в панели: о своих опоздание скажет их агент
+            async with factory() as s:
+                await s.execute(update(Server).values(name="backup-1"))
+                await s.commit()
+        t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: make(ts, True), 60)
         opened = len(sent)
         for _ in range(120):
             t += timedelta(hours=1)
-            await _tick(factory, cfg, t, {**_full_disk(0, True), "uncollected": ["disks"]})
-        t = await _run(factory, cfg, t, lambda ts: _full_disk(ts, True), 45)
-        assert opened and len(sent) == opened
-        await _run(factory, cfg, t, lambda ts: _full_disk(ts, False), 60)
-        assert len(sent) == 2 * opened and all(m.recovery for m in sent[opened:])
+            rep = make(int(t.timestamp()), True)
+            spoil(rep)
+            await _tick(factory, cfg, t, _taken(rep))
+        told = [m for m in sent[opened:] if m.kind == "agent_blind"]
+        assert opened and len(sent) == opened + len(told), [str(m) for m in sent]
+        assert len(told) == (1 if "блок" in case else 0), [str(m) for m in told]
+        del sent[opened:]
+        t = await _run(factory, cfg, t, lambda ts: make(ts, True), 45)
+        # о трехдневном опоздании говорит уже сам агент: ждать helper'а было нечему
+        assert [m.kind for m in sent[opened:]] == ["agent_blind"] * (0 if make is _late else len(told)), [str(m) for m in sent]
+        del sent[opened:]
+        await _run(factory, cfg, t, lambda ts: make(ts, False), 60)
+        assert len(sent) == 2 * opened and all(m.recovery for m in sent[opened:]), [str(m) for m in sent]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("spoil", [_no_block, _frozen])
+async def test_units_wait_for_the_silent_helper(tmp_path, monkeypatch, spoil):
+    """Helper юнитов замолчал при открытой тревоге: через сутки одно сообщение, через трое закрыта без отбоя."""
+    from sqlalchemy import select
+
+    from app.models import AlertEvent
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: _units(ts, True), 45)
+        assert [m.kind for m in sent] == ["units"]
+        for _ in range(120):
+            t += timedelta(hours=1)
+            rep = _units(int(t.timestamp()), True)
+            spoil(rep)
+            await _tick(factory, cfg, t, rep)
+        assert [(m.kind, m.recovery) for m in sent] == [("units", False), ("agent_blind", False)], [str(m) for m in sent]
+        assert "юниты systemd" in str(sent[1])
+        async with factory() as s:
+            assert sum("источник молчит" in e.text for e in await s.scalars(select(AlertEvent))) == 1
+        t = await _run(factory, cfg, t, lambda ts: _units(ts, True), 45)
+        await _run(factory, cfg, t, lambda ts: _units(ts, False), 60)
+        assert [(m.kind, m.recovery) for m in sent[2:]] == [("units", False), ("units", True)], [str(m) for m in sent]
+    finally:
+        await engine.dispose()
+
+
+async def test_repository_seen_whole_by_the_agent_recovers_without_the_helper(tmp_path, monkeypatch):
+    """Helper бэкап-сервера молчит, но новый бэкап пришел: это видит и агент, отбой ждать нечего."""
+    from sqlalchemy import update
+
+    from app.models import Server
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        async with factory() as s:
+            await s.execute(update(Server).values(name="backup-1"))
+            await s.commit()
+        t = await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), lambda ts: _late(ts, True), 30)
+        assert [m.kind for m in sent] == ["backup_repo"]
+
+        def fresh(ts):
+            rep = _late(ts, False)
+            rep["backup_server"]["repos"][0]["last_activity"] = ts - 60
+            _frozen(rep)
+            return rep
+        await _run(factory, cfg, t, fresh, 30)
+        assert [(m.kind, m.recovery) for m in sent[1:]] == [("backup_repo", True)], [str(m) for m in sent]
     finally:
         await engine.dispose()
 

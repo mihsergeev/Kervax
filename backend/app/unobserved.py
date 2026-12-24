@@ -28,9 +28,11 @@ LOST = 3 * 24 * 3600
 SINCE = "blind_since"
 # неизвестность этих видов ведет их собственное состояние (flux_notice, forecast_notice)
 OWN = frozenset({"flux_down", "flux_stale", "disk_forecast"})
-# эти по сроку не закрываются: массив, диск только на чтение, место на исходе и упавший бэкап ждут
-# настоящих данных сколько угодно
-KEEP = frozenset({"disk_health", "fs_readonly", "disk", "inode", "backup_failed"})
+# эти по сроку не закрываются: массив, диск только на чтение, место на исходе, упавший бэкап и битый
+# репозиторий ждут настоящих данных сколько угодно
+KEEP = frozenset({"disk_health", "fs_readonly", "disk", "inode", "backup_failed", "backup_custom", "backup_check", "backup_repo"})
+# вид без условия, пока молчит его helper: открытый алерт просто стоит, срок молчания ведем и ему
+HELPER = frozenset({"units", "disk_health"})
 # Docker есть, а контейнеров агент не прочитал. Счетчик памяти (mem_leak) полноту списка смотрит сам
 _DOCKER_SILENT = frozenset({"docker_down", "docker_loop", "docker_restarts", "docker_sock", "docker_risk"})
 
@@ -238,6 +240,10 @@ def kinds(rep: object, state: dict | None = None, now: datetime | None = None) -
         from app import queue_watch
         if queue_watch.missing(rep, state["queue_stuck_sig"], now)[0]:
             out |= {"queue_stuck"}
+    if state and now is not None and state.get("backup_custom"):
+        from app import custom_backups
+        if custom_backups.silent(rep, now):
+            out |= {"backup_custom"}
     return out
 
 

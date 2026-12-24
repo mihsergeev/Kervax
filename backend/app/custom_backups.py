@@ -34,6 +34,12 @@ def _block(server) -> dict:
     return block if isinstance(block, dict) else {}
 
 
+def silent(rep: dict, now: datetime) -> bool:
+    """Блока нет или он застыл: о прежних заданиях ничего не известно."""
+    b = (rep.get("extras") or {}).get(EXTRA_KEY)
+    return not isinstance(b, dict) or now.timestamp() - int(b.get("ts") or 0) > _SCAN_STALE
+
+
 # Файл-флаг для правил Prometheus, а не бэкап: restic_backup_monitoring_disabled.prom кладут, чтобы
 # заглушить алерты restic на хосте. helper видит в имени "backup" и отдает его заданием без статуса,
 # и в разделе висит вечное "не понять"

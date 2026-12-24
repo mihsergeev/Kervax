@@ -15,7 +15,7 @@ routes_complete. Пустой раздел тогда значит "не зна�
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app import alert_mode, alerts, dev_mode, report_data, unobserved
 
@@ -153,9 +153,18 @@ _FIELDS_NAME = "часть полей отчета"
 # Источник молчит, а агент об этом не говорит: видно только по открытому алерту, который его ждет
 # (alert_state: unobserved.SINCE и inst_gone). Брокеров бывает несколько: QUEUES + источник
 DOCKER, UNITS, QUEUES = "docker", "units", "queues:"
+RAID, CUSTOM, REPOS = "raid", "custom", "repos"
 _WAITING = {**dict.fromkeys(("docker_down", "docker_loop", "docker_restarts", "docker_sock", "docker_risk"), DOCKER),
-            "unit_loop": UNITS, "queue": QUEUES, "queue_stuck": QUEUES}
-_WAIT_NAMES = {DOCKER: "контейнеры Docker", UNITS: "юниты systemd"}
+            "unit_loop": UNITS, "units": UNITS, "queue": QUEUES, "queue_stuck": QUEUES, "disk_health": RAID,
+            "backup_custom": CUSTOM, **dict.fromkeys(("backup_check", "backup_repo", "backup_prune", "backup_lock",
+                                                      "backup_rotation"), REPOS)}
+_WAIT_NAMES = {DOCKER: "контейнеры Docker", UNITS: "юниты systemd", RAID: "диски и RAID", CUSTOM: "свои бэкапы",
+               REPOS: "проверка и чистка репозиториев"}
+# helper источника: блок отчета и сколько секунд ему верим
+_BLOCKS = {UNITS: ("units", 600), RAID: ("disk-health", 1800), CUSTOM: ("custom-backups", 3 * 3600), REPOS: ("backup-server", 900)}
+# эти виды помнят молчание сами: у каждого имени свое (collector.names_held)
+_NAMED = {"backup_checks": "backup_check", "backup_repos": "backup_repo", "backup_prunes": "backup_prune",
+          "backup_locks": "backup_lock"}
 
 
 def _names(miss) -> str:
@@ -164,8 +173,8 @@ def _names(miss) -> str:
                      + [f"очереди {k.removeprefix(QUEUES)}".strip() for k in sorted(miss) if k.startswith(QUEUES)])
 
 
-def _waiting(rep: object, state: dict) -> dict[str, float]:
-    """{источник: с какого времени его ждет открытый алерт} - без названных агентом и приемом."""
+def _waiting(rep: object, state: dict, mutes: set[str] = frozenset()) -> dict[str, float]:
+    """{источник: с какого времени его ждет открытый алерт} - без названных агентом и приемом и без заглушенных."""
     known = unobserved.dropped(rep) | unobserved.uncollected_kinds(rep)
     at: dict[str, str] = {}
     for kind, since in (state.get(unobserved.SINCE) or {}).items():
@@ -174,11 +183,17 @@ def _waiting(rep: object, state: dict) -> dict[str, float]:
         else:
             at[kind] = since
     at.update((k, v[1:]) for k, v in (state.get("inst_gone") or {}).items() if str(v).startswith("?"))
+    for key, kind in _NAMED.items():
+        wait = state[key].get("blind") if isinstance(state.get(key), dict) else None
+        if wait:
+            at[kind] = datetime.fromtimestamp(min(wait.values()), timezone.utc).isoformat()
+    if state.get("rotation_unseen"):
+        at["backup_rotation"] = state["rotation_unseen"]
     out: dict[str, float] = {}
     for key, since in at.items():
         kind, _, name = key.partition(":")
         src = _WAITING.get(kind)
-        if src and kind not in known:
+        if src and kind not in known and kind not in mutes:
             src += name.partition("|")[0] if src == QUEUES else ""
             ts = datetime.fromisoformat(since).timestamp()
             out[src] = min(out.get(src, ts), ts)
@@ -190,8 +205,10 @@ def _mute(rep: object, k: str) -> bool:
     rep = rep if isinstance(rep, dict) else {}
     if k == DOCKER:
         return unobserved.docker_silent(rep) or not rep.get("docker")
-    if k == UNITS:
-        return not isinstance((rep.get("extras") or {}).get("units"), dict)
+    if k in _BLOCKS:
+        name, limit = _BLOCKS[k]
+        b, clock = (rep.get("extras") or {}).get(name), rep.get("clock_unix")
+        return not isinstance(b, dict) or bool(clock) and float(clock) - float(b.get("ts") or 0) > limit
     from app import queue_watch
     return not any(QUEUES + b["source"] == k and b["queues"] for b in queue_watch.brokers(rep))
 
@@ -207,7 +224,7 @@ def silent(s, now_ts: float, state: dict | None = None) -> dict[str, float]:
     bad = _unread(rep)
     if "due" in bad and bad["due"] <= now_ts // 3600 * 3600:
         out[FIELDS] = now_ts - bad["since"]
-    out |= {k: now_ts - at for k, at in _waiting(rep, state or {}).items() if now_ts - at >= ALERT_AFTER}
+    out |= {k: now_ts - at for k, at in _waiting(rep, state or {}, mutes).items() if now_ts - at >= ALERT_AFTER}
     return {k: v for k, v in out.items()
             if not mutes.issuperset(_alerts(rep, k)) and not (k == "backup" and getattr(s, "backup_not_required", False))
             and not _dev_quiet(s, k)}
@@ -275,7 +292,9 @@ def some(items: list[str], limit: int) -> str:
 def _alerts(rep: object, k: str) -> tuple[str, ...]:
     if k == FIELDS:
         return tuple({k for path, _who in _unread(rep).get("who") or () for k in unobserved.of(path)})
-    return _ALERTS.get(k) or {DOCKER: ("docker_down", "docker_loop"), UNITS: ("unit_loop",)}.get(k, _ALERTS["services"])
+    return _ALERTS.get(k) or {
+        DOCKER: ("docker_down", "docker_loop"), UNITS: ("unit_loop", "units"), RAID: ("disk_health",), CUSTOM: ("backup_custom",),
+        REPOS: ("backup_check", "backup_repo", "backup_prune", "backup_lock", "backup_rotation")}.get(k, _ALERTS["services"])
 
 
 def _dev_quiet(s, k: str) -> bool:
