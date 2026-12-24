@@ -462,6 +462,24 @@ echo "-- MySQL dump"; echo "-- called with $*"
     assert slots(helper, env)["mysql@app-db"]["warn"] == warn
 
 
+def test_mysql_dump_has_its_last_line_whatever_my_cnf_says(installed):
+    """skip-comments in a my.cnf: a whole dump had no "Dump completed" and was reported as cut off"""
+    scratch, helper = installed
+    tool(scratch, "docker", DOCKER)
+    for name in ("mysqldump", "mariadb-dump"):
+        tool(scratch, name, """#!/bin/bash
+case " $* " in *" --comments "*) c=1 ;; *) c= ;; esac
+[ -z "$c" ] || echo "-- MySQL dump 10.13"
+echo "CREATE TABLE t (i int);"
+[ -z "$c" ] || echo "-- Dump completed on 2026-01-01"
+""")
+    assert setup_dump(helper, scratch / "backup", container="app-db", engine="mysql").returncode == 0
+    result = run(scratch / "lib65/dumps.d/mysql@app-db.sh", environ(scratch))
+    assert result.returncode == 0, result.stderr
+    text = gzip.decompress(next((scratch / "backup/mysql/app-db").iterdir()).read_bytes()).decode()
+    assert text.startswith("-- MySQL dump") and text.endswith("-- Dump completed on 2026-01-01\n")
+
+
 # ---------------------------------------------------------------- Neo4j
 
 NEO4J_DOCKER = r"""#!/bin/bash
@@ -708,6 +726,18 @@ def test_a_held_lock_delays_the_refresh_only_and_commands_say_nothing_was_done(i
     refresh(helper, env)
     assert old.read_text() != before
     assert stat.S_IMODE((scratch / "lib65/.helper.lock").stat().st_mode) == 0o600
+
+
+def test_a_lock_that_cannot_be_written_is_named(installed):
+    """a read-only /lib65 was reported as another run of the helper"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    (scratch / "lib65/.helper.lock").unlink(missing_ok=True)
+    (scratch / "lib65/.helper.lock").mkdir()
+    got = setup_dump(helper, scratch / "backup", container="new", engine="pg")
+    assert got.returncode != 0 and "another run" not in got.stderr, got.stderr
+    assert f"cannot write to {scratch}/lib65 (Is a directory), nothing was changed" in got.stderr
+    assert not (scratch / "lib65/dumps.d/pg@new.sh").exists()
 
 
 def test_what_a_command_starts_does_not_keep_the_lock(installed):
@@ -1172,6 +1202,88 @@ def test_a_dump_that_fills_the_disk_is_stopped_with_everything_it_started(instal
         proc.communicate(timeout=30)
 
 
+def left_alive(scratch):
+    pids = (scratch / "pids").read_text().split() if (scratch / "pids").exists() else []
+    return [p for p in pids if Path(f"/proc/{p}/cmdline").exists() and Path(f"/proc/{p}/cmdline").read_bytes()]
+
+
+def wait_for(what, seconds):
+    end = time.time() + seconds
+    while not what() and time.time() < end:
+        time.sleep(0.2)
+    return what()
+
+
+@pytest.mark.parametrize("container,minfree", [("", "10"), ("kv-cont", "10"), ("", "0")])
+def test_a_killed_script_leaves_nothing_writing(installed, container, minfree):
+    """kill -9 or the OOM killer: pg_dump | gzip went on filling the disk with nobody to watch it"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    slot = "pg" + (f"@{container}" if container else "")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "pg", container], capture_output=True, text=True, timeout=60,
+                         env=environ(scratch, KV_DUMP_DIR=str(scratch / "backup"), KV_DUMP_MINFREE=minfree, KV_DUMP_KEEP="2"))
+    assert out.returncode == 0, out.stderr
+    if container:
+        tool(scratch, "docker", DETACHED)
+    tool(scratch, "pg_dump", SLOW_DUMP)
+    script = scratch / f"lib65/dumps.d/{slot}.sh"
+    script.write_text(script.read_text().replace('export PATH="', f'export PATH="{scratch}/bin:'))
+    proc = subprocess.Popen(["bash", str(script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=environ(scratch, FX_PIDS=str(scratch / "pids"), FX_DF=str(scratch / "df"), FX_FREE="600000"))
+    other = subprocess.Popen(["sleep", "60"], env={**os.environ, "KV_DUMP_ID": f"{slot}.1.1"})
+    try:
+        assert wait_for(lambda: left_alive(scratch), 20)
+        proc.kill()
+        proc.wait(timeout=10)
+        assert wait_for(lambda: not left_alive(scratch), 20)
+        assert other.poll() is None
+        lock = ["flock", "-n", str(scratch / f"lib65/dumps.d/{slot}.lock"), "true"]
+        assert wait_for(lambda: subprocess.run(lock).returncode == 0, 10)
+    finally:
+        other.kill()
+        other.wait()
+        for p in left_alive(scratch):
+            os.kill(int(p), signal.SIGKILL)
+
+
+def test_a_loop_of_a_killed_script_ends_too(installed):
+    """a loop before a pipe is a fork of the script: it has no mark and would start the next command"""
+    scratch, helper = installed
+    probe = scratch / "head.sh"
+    probe.write_text(helper.read_text().split('case "${1:-}" in\n')[0] + "\ndump_script_head\n")
+    head = subprocess.run(["bash", str(probe)], capture_output=True, text=True, check=True).stdout
+    tool(scratch, "tick", f"#!/bin/sh\necho >> {scratch}/ticks\nsleep 0.3\n")
+    script = scratch / "loop.sh"
+    script.write_text(f"#!/bin/bash\nset -euo pipefail\nSLOT=x CONT= MINFREE=0 ERRF={scratch}/x.error\n{head}\n"
+                      f"FINAL={scratch}/out; mkdir -p $FINAL; kv_watch\nwhile :; do tick; done | cat > $FINAL/.partial\n")
+    proc = subprocess.Popen(["bash", str(script)], env=environ(scratch), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ticks = lambda: len((scratch / "ticks").read_text()) if (scratch / "ticks").exists() else 0
+    try:
+        assert wait_for(lambda: ticks() > 3, 20)
+        proc.kill()
+        proc.wait(timeout=10)
+        time.sleep(9)
+        seen = ticks()
+        time.sleep(2)
+        assert ticks() == seen
+    finally:
+        subprocess.run(["pkill", "-9", "-f", str(script)])
+
+
+def test_dump_scripts_need_no_room_in_tmp(installed):
+    """bash before 5.1 keeps a here-string in a file in /tmp: with a full /tmp the free space read as nothing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    for engine in ("pg", "mysql", "redis", "rabbitmq", "ch", "neo4j", "k8s"):
+        setup_dump(helper, scratch / "backup", container="app", engine=engine)
+        setup_dump(helper, scratch / "backup", container="", engine=engine)
+    scripts = list((scratch / "lib65/dumps.d").glob("*.sh"))
+    assert len(scripts) > 3
+    for script in scripts:
+        code = [line for line in script.read_text().splitlines() if not line.lstrip().startswith("#")]
+        assert [line for line in code if "<<" in line] == [], script.name
+
+
 # ---------------------------------------------------------------- how many dumps are kept
 
 def panel_setup(helper, scratch, keep):
@@ -1244,11 +1356,11 @@ cmd_verify
 """
 
 
-def verify(scratch, helper, runner=""):
+def verify(scratch, helper, runner="", within=()):
     probe = scratch / "verify.sh"
     probe.write_text(helper.read_text().split('case "${1:-}" in\n')[0] + VERIFY_STUB)
     (scratch / "runner").write_text(runner)
-    out = subprocess.run(["bash", str(probe)], capture_output=True, text=True, timeout=120,
+    out = subprocess.run([*within, "bash", str(probe)], capture_output=True, text=True, timeout=120,
                          env=environ(scratch, FX_SNAP=str(scratch / "snap"), FX_RUNNER=str(scratch / "runner")))
     assert out.returncode == 0, out.stderr
     return {d["engine"]: d for d in json.loads(out.stdout)["dumps"]}
@@ -1274,6 +1386,8 @@ SQL = b"-- MySQL dump 10.13\n" + b"INSERT INTO t VALUES (1);\n" * 2000 + b"-- Du
     ("whole", None), ("cut", "cut off or damaged"), ("no end", "the end of the dump is missing"),
     ("big", None), ("big cut", "cut off or damaged"), ("big no end", "the end of the dump is missing"),
     ("big short in snapshot", "bytes in the snapshot"),
+    # taken before --comments, with skip-comments in a my.cnf: there is no last line to ask for
+    ("bare", None), ("bare cut", "cut off or damaged"), ("bare other", "not a dump of mysql"), ("big bare", None),
 ])
 def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
     """Only the first 4 KB were looked at: a dump cut in half was reported as good"""
@@ -1281,6 +1395,10 @@ def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
     pg_tools(scratch)
     assert setup_dump(helper, scratch / "backup", container="", engine="mysql").returncode == 0
     sql = SQL if "no end" not in case else SQL[:-40]
+    if "bare" in case:
+        sql = b"\n/*!40101 SET NAMES utf8mb4 */;\n" + b"\n".join(SQL.splitlines()[1:-1]) + b"\n"
+    if case == "bare other":
+        sql = b"something else\n" * 1000
     data = gzip.compress(sql)
     if case.startswith("big"):
         head, tail = sql[:len(sql) // 2], sql[len(sql) // 2:]
@@ -1295,6 +1413,60 @@ def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
         Path(f"{scratch}/snap{dump}").write_bytes(data[:-1000])
     got = verify(scratch, helper)["mysql"]
     assert got["ok"] is (why is None) and (why or "") in got["why"], got
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_restore_check_without_time_for_the_end_is_not_a_good_dump(installed, damaged):
+    """and what was found wrong in another file of the same dump counts more"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    assert helper.read_text().count("date +%s) + 180 ))") == 1
+    helper.write_text(helper.read_text().replace("date +%s) + 180 ))", "date +%s) - 1 ))"))
+    dump = pg_run_dir(scratch / "backup/pg", "20260101-000000")
+    big = gzip.compress(b"-- PostgreSQL database dump\n") + gzip.compress(os.urandom(9 * 1024 * 1024), 1)
+    (dump / "big.sql.gz").write_bytes(big)
+    small = gzip.compress(b"-- PostgreSQL database dump\n" * 500 + b"-- PostgreSQL database dump complete\n")
+    (dump / "small.sql.gz").write_bytes(small[:-20] if damaged else small)
+    for f in dump.glob("*.sql.gz"):
+        if f.name not in ("big.sql.gz", "small.sql.gz"):
+            f.unlink()
+    make_old(scratch / "backup", scratch / "lib65/dumps.d")
+    snapshot_of(scratch, scratch / "backup")
+    got = verify(scratch, helper)["pg"]
+    if damaged:
+        assert got["ok"] is False and "small.sql.gz: cut off or damaged" in got["why"], got
+    else:
+        assert (got["ok"], got["code"]) == (None, "not_checked") and "no time" in got["why"], got
+
+
+@pytest.mark.parametrize("listed,slot_dir,saved,ok", [
+    ("source", "mount", True, True),
+    ("mount", "source", True, True),
+    ("other", "mount", False, False),
+])
+def test_restore_check_finds_dumps_of_a_bind_mount(installed, listed, slot_dir, saved, ok):
+    """/backup is a bind mount and the list of paths has its source: a good dump was reported as missing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    names = {"source": scratch / "data/bk", "mount": scratch / "backup", "other": scratch / "other"}
+    for path in names.values():
+        path.mkdir(parents=True, exist_ok=True)
+    unshare = ["unshare", "-m"] if os.geteuid() == 0 else ["unshare", "-rm"]
+    if subprocess.run([*unshare, "mount", "--bind", str(names["source"]), str(names["mount"])], capture_output=True).returncode:
+        pytest.skip("no mounts here")
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    script = scratch / "lib65/dumps.d/pg.sh"
+    script.write_text(re.sub(r"^OUT=/.*$", f"OUT={names[slot_dir]}/pg", script.read_text(), count=1, flags=re.M))
+    pg_run_dir(names["source"] / "pg", "20260101-000000")
+    make_old(scratch / "data", scratch / "lib65/dumps.d")
+    if saved:
+        subprocess.run(["mkdir", "-p", f"{scratch}/snap{names[listed]}"], check=True)
+        subprocess.run(["cp", "-a", f"{names['source']}/pg", f"{scratch}/snap{names[listed]}/"], check=True)
+    before = ("mount", "--bind", str(names["source"]), str(names["mount"]))
+    got = verify(scratch, helper, f'INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "{names[listed]}""\n', [*unshare, "sh", "-c",
+                 f'{" ".join(before)} && exec "$@"', "sh"])["pg"]
+    assert (got["ok"], got["code"]) == ((True, "") if ok else (False, "not_in_backup")), got
 
 
 @pytest.mark.parametrize("listed,slot_dir,ok", [

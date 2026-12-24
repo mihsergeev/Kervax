@@ -228,7 +228,7 @@ AGENT_USER=kervax
 #       A dump under way is stopped when 2% of the disk are left (space): the unfinished file goes, the
 #       earlier dumps stay. A second run of a slot waits an hour, not forever (busy). Grants and
 #       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
-#       dump cannot be judged (code: not_in_backup, newer, not_yet), finds dumps behind a link and reads a dump to its end. The
+#       dump cannot be judged (code: not_in_backup, newer, not_yet, not_checked), finds dumps behind a link and reads a dump to its end. The
 #       runner notices an unmounted disk also when something was written into its directory.
 #       Requests of one batch run by command number: by the text of the name 100 came before 99, and
 #       the older setting won.
@@ -301,15 +301,17 @@ flock_wait() {  # $1 seconds, for descriptor 9
   local n=0
   until flock -n 9; do [ "$n" -lt "$1" ] || return 1; n=$((n + 1)); sleep 1; done
 }
-with_lock() {  # $1 seconds to wait, the command; 75 - the lock was not given, nothing was run
-  local w="$1"; shift
-  [ -e "$HELPER_LOCK" ] || ( umask 077; : >> "$HELPER_LOCK" ) || return 75
+with_lock() {  # $1 seconds to wait, the command; nothing was run: 75 - the lock was not given, 76 - no way to write there
+  local w="$1" why; shift
+  why="$( { umask 077; : >> "$HELPER_LOCK"; } 2>&1 )" \
+    || { echo "cannot write to ${HELPER_LOCK%/*} (${why##*: }), nothing was changed" >&2; return 76; }
   { flock_wait "$w" || return 75; "$@" 9>&-; } 9>> "$HELPER_LOCK"
 }
 # for a command somebody waits for: says that nothing was done
 locked() {
   local rc=0; with_lock 60 "$@" || rc=$?
   [ "$rc" != 75 ] || { echo "another run of the helper is changing the same files for more than a minute, nothing was changed - try again" >&2; rc=2; }
+  [ "$rc" != 76 ] || rc=2
   return "$rc"
 }
 find_script() { for f in "${SCRIPT_CANDS[@]}"; do [ -f "$f" ] && { echo "$f"; return; }; done; }
@@ -2221,8 +2223,9 @@ else
   if my_try --routines; then MYX+=(--routines); else KV_WARN="$KV_WARN routines"; fi
   if my_try --events; then MYX+=(--events); else KV_WARN="$KV_WARN events"; fi
 fi
-# --single-transaction: a snapshot without locking the tables (InnoDB)
-my_dump --single-transaction --quick ${MYX[@]+"${MYX[@]}"} | $GZ > "$F" || kv_fail "mysqldump"
+# --single-transaction: a snapshot without locking the tables (InnoDB). --comments: the last line tells
+# a whole dump from a cut one, and skip-comments in a my.cnf would leave it out
+my_dump --single-transaction --quick --comments ${MYX[@]+"${MYX[@]}"} | $GZ > "$F" || kv_fail "mysqldump"
 BODY
 }
 redis_dump_body() { cat <<'BODY'
@@ -2360,8 +2363,10 @@ umask 077
 KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2
 kv_cleanup() { :; }
 kv_low() {  # less than KV_LOW% of the filesystem of the dumps is free
-  local a t
-  read -r a t <<<"$(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')"
+  local a="" t=""
+  [ "$KV_LOW" -gt 0 ] || return 1
+  # not <<<: bash before 5.1 keeps that in a file in /tmp, and /tmp may be what is full
+  read -r a t < <(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')
   [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ]
 }
 # "<ts>\t<why>" for the panel. A container that is down stays one event: its first time is kept
@@ -2388,9 +2393,9 @@ trap 'exit 143' TERM INT HUP
 kv_fail() { echo "kervax-dump: $SLOT dump failed: $*" >&2; exit 1; }
 # While the dump is written, the free space is looked at every 2 seconds: the check before it knows
 # only the size of the last dump, and the first one has none. Below KV_LOW% everything the dump has
-# started is stopped, and the exit above removes the unfinished file.
+# started is stopped, and the exit above removes the unfinished file. The same when the script itself is
+# gone without a word (kill -9, the OOM killer): what it has started would go on writing.
 kv_watch() {
-  [ "$MINFREE" -gt 0 ] || return 0
   [ "$MINFREE" -ge "$KV_LOW" ] || KV_LOW="$MINFREE"
   # A client that is killed leaves the command it ran inside a container running. The mark in its
   # environment is how it is found from the host. docker before 1.13 has no exec -e: the command
@@ -2401,13 +2406,16 @@ kv_watch() {
   fi
   (
     exec 9>&-
-    while kill -0 "$$" 2>/dev/null; do
-      sleep 2
+    kv_stat "$$" || exit 0
+    born="$KV_PT"
+    while sleep 2; kv_stat "$$" && [ "$KV_PT" = "$born" ]; do
       kv_low || continue
       trap '' TERM INT HUP
       kv_stop_all "$$" "$BASHPID"
       exit 7
     done
+    # three times: a part of the script that was between two commands shows with the next one
+    for n in 1 2 3; do kv_stop_all "" "$BASHPID"; sleep 1; done
   ) >/dev/null 2>&1 &
   KV_WATCH=$!
 }
@@ -2424,19 +2432,28 @@ kv_watch_stop() {
 kv_stat() {  # $1 pid: sets KV_PP, the parent, and KV_PT, the start time; fails for one that has ended
   local line="" f
   { IFS= read -r -d '' line < "/proc/$1/stat"; } 2>/dev/null
-  read -r -a f <<<"${line##*) }"
+  # shellcheck disable=SC2206
+  f=(${line##*) })
   [ -n "${f[1]:-}" ] && [ "${f[0]}" != Z ] || return 1
   KV_PP="${f[1]}"; KV_PT="${f[19]}"
 }
 # The script itself is told first: its shell acts on that when the command it waits for is gone, and
 # nothing it does on the way out (starting a database again) is on the list any more
-kv_stop_all() {  # $1 the script, $2 the watch
-  local p n=0 more=1 all=() up=() born=() hit=() left
+kv_stop_all() {  # $1 the script, "" when it is gone, $2 the watch
+  local p me="" n=0 more=1 all=() up=() born=() hit=() left
   for p in /proc/[0-9]*; do
     p="${p#/proc/}"; kv_stat "$p" || continue
     all+=("$p"); up[p]="$KV_PP"; born[p]="$KV_PT"
   done
-  hit[$1]=1
+  if [ -n "$1" ]; then hit[$1]=1; else me="$(tr '\0' ' ' < "/proc/$2/cmdline")"; fi
+  for p in $(grep -lzxF -- "KV_DUMP_ID=$KV_DUMP_ID" /proc/[0-9]*/environ 2>/dev/null); do
+    p="${p#/proc/}"; p="${p%/environ}"
+    # up to the parts of the script (a loop before a pipe): they are its forks, without the mark
+    while [ -n "${born[p]:-}" ] && [ "$p" != "$2" ]; do
+      hit[p]=1; p="${up[p]}"
+      [ -n "$me" ] && [ "$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline")" = "$me" ] || break
+    done
+  done
   while [ "$more" = 1 ]; do
     more=0
     for p in "${all[@]}"; do
@@ -2444,14 +2461,8 @@ kv_stop_all() {  # $1 the script, $2 the watch
       hit[p]=1; more=1
     done
   done
-  unset "hit[$1]"
-  kill -TERM "$1"
+  [ -z "$1" ] || { unset "hit[$1]"; kill -TERM "$1"; }
   [ "${#hit[@]}" -eq 0 ] || kill -TERM "${!hit[@]}"
-  for p in $(grep -lzxF -- "KV_DUMP_ID=$KV_DUMP_ID" /proc/[0-9]*/environ 2>/dev/null); do
-    p="${p#/proc/}"; p="${p%/environ}"
-    [ -n "${born[p]:-}" ] && [ -z "${hit[p]:-}" ] && [ "$p" != "$1" ] && [ "$p" != "$2" ] || continue
-    hit[p]=1; kill -TERM "$p"
-  done
   while [ "$n" -lt 4 ]; do
     left=()
     for p in "${!hit[@]}"; do kv_stat "$p" && [ "$KV_PT" = "${born[p]}" ] && left+=("$p"); done
@@ -2489,7 +2500,7 @@ rm -rf "${FINAL:?}"/.partial*
 # allowed: a full disk fails the write into .partial and the fragment is removed. A skip writes the
 # SKIPF marker and ends with 0: it is DELIBERATE, not a failure.
 if [ "$MINFREE" -gt 0 ]; then
-  read -r AVAIL TOTAL <<<"$(df -kP "$FINAL" | awk 'NR==2{print $4, $2}')"
+  read -r AVAIL TOTAL < <(df -kP "$FINAL" | awk 'NR==2{print $4, $2}') || true
   LAST=$(kv_list "$FINAL" "$ENGINE" | head -n 1)
   EST=0; [ -n "$LAST" ] && EST=$(du -sk --apparent-size "$FINAL/$LAST" 2>/dev/null | cut -f1)
   NEED=$(( ${EST:-0} * 12 / 10 )); MIN=$(( TOTAL * MINFREE / 100 ))
@@ -5003,13 +5014,19 @@ verify_locks_clear() {
 # head cuts restic off after 8 MB (SIGPIPE): a dump is gigabytes, and the signature is in the first
 # kilobytes. Harmless with --no-lock: a restic that holds no lock leaves nothing behind.
 #
-# A dump is whole when gzip gets to its end and, for SQL, the last line of the tool is there.
+# A dump is whole when gzip gets to its end and, for SQL, the last line of the tool is there. 3 - there
+# was no time to read that far
 verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
-  local re="" rc=0 last
-  case "$1" in pg) re='^-- PostgreSQL database (cluster )?dump complete' ;; mysql) re='^-- Dump completed' ;; esac
+  local first="" re="" rc=0 last
+  case "$1" in
+    pg) re='^-- PostgreSQL database (cluster )?dump complete' ;;
+    mysql) first='^-- (MySQL|MariaDB) dump'; re='^-- Dump completed' ;;
+  esac
   last=$(set -o pipefail; timeout "$3" nice -n 19 gzip -dc "$2" 2>/dev/null | tail -c 4096 | tr -d '\000') || rc=$?
-  [ "$rc" -ne 124 ] || return 0  # not enough time: not judged
+  [ "$rc" -ne 124 ] || return 3  # not enough time
   [ "$rc" -eq 0 ] || { echo "$4: cut off or damaged"; return 1; }
+  # taken without comments (skip-comments in a my.cnf): there is no last line to ask for
+  [ -z "$first" ] || { { gzip -dc "$2" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$first" >/dev/null; } || return 0
   [ -z "$re" ] || LC_ALL=C grep -a -E "$re" >/dev/null <<<"$last" || { echo "$4: the end of the dump is missing"; return 1; }
 }
 # A large one is not downloaded for that: it must be as long in the snapshot as on the node, and the
@@ -5019,10 +5036,11 @@ verify_big() {  # $1 engine, $2 file, $3 snapshot
   size=$(verify_restic ls --no-lock --json "$3" "$2" 2>/dev/null | grep -a '"type":"file"' | sed -n 's/.*"size":\([0-9]\{1,\}\).*/\1/p' | tail -n 1) || size=""
   [ -z "$size" ] || [ "$size" = "$(stat -c %s "$2")" ] \
     || { echo "${2##*/}: $size bytes in the snapshot, $(stat -c %s "$2") on the node"; return 1; }
-  [ "$left" -le 0 ] || verify_end "$1" "$2" "$left" "${2##*/}"
+  [ "$left" -gt 0 ] || return 3
+  verify_end "$1" "$2" "$left" "${2##*/}"
 }
-verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporary file
-  local g list="$2" re rc
+verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporary file; 3 - not read to the end
+  local g list="$2" re rc late=""
   if [ -d "$2" ]; then
     list=$(find "$2" -maxdepth 1 -type f -name '*.sql.gz' ! -name 'create+databases.sql.gz' -printf '%s %p\n' | sort -rn | cut -d' ' -f2-)
     verify_restic ls --no-lock "$3" "$2" > "$4" 2>/dev/null || true
@@ -5034,12 +5052,13 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
   while IFS= read -r g; do
     rc=0; verify_restic dump --no-lock "$3" "$g" 2>/dev/null | head -c 8388608 > "$4" || rc=$?
     [ -s "$4" ] || { echo "${g##*/} is not in the snapshot"; return 1; }
-    if [ "$(stat -c %s "$4")" -ge 8388608 ]; then verify_big "$1" "$g" "$3" || return 1
+    if [ "$(stat -c %s "$4")" -ge 8388608 ]; then rc=0; verify_big "$1" "$g" "$3" || rc=$?
     elif [ "$rc" -ne 0 ]; then echo "${g##*/}: reading it from the snapshot broke off"; return 1
-    else verify_end "$1" "$4" 60 "${g##*/}" || return 1; fi
+    else verify_end "$1" "$4" 60 "${g##*/}" || rc=$?; fi
+    case "$rc" in 0) ;; 3) late="${late:-${g##*/}}" ;; *) return 1 ;; esac
     case "$1" in
       pg) re='PostgreSQL database' ;;
-      mysql) re='(MySQL|MariaDB) dump' ;;
+      mysql) re='(MySQL|MariaDB) dump|^/\*M?!|^(CREATE DATABASE|USE|SET) ' ;;  # the others: without comments
       ch) re='ClickHouse schema|CREATE ' ;;
       redis) re='^(REDIS|VALKEY)' ;;
       rabbitmq) re='^[[:space:]]*\{' ;;
@@ -5051,29 +5070,51 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
     { gzip -dc "$4" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$re" >/dev/null \
       || { echo "${g##*/}: not a dump of $1"; return 1; }
   done <<<"$list"
+  [ -z "$late" ] || { echo "$late starts as it should, there was no time to read it to its end"; return 3; }
 }
 
-# The same under every name the dump may have in the snapshot: /backup is a link on some nodes, and
-# the list of paths has what it leads to, or the other way round
+# Every name of a path on the node: itself, what a link in it leads to, and the same directory under the
+# other mounts of its filesystem (/backup is a bind mount of /data/backup). Those are worked out from
+# the mount table and kept only when they really are the same file (-ef)
+path_names() {  # $1 path
+  local real p
+  real="$(realpath -m -- "$1")"
+  printf '%s\n' "$1" "$real"
+  awk -v p="$real" '
+    function under(x, d) { return d == "/" || x == d || index(x, d "/") == 1 }
+    function rest(x, d) { return d == "/" ? x : substr(x, length(d) + 1) }
+    { n++; dev[n] = $3; root[n] = $4; at[n] = $5; if (under(p, $5) && length($5) >= best) { best = length($5); m = n } }
+    END {
+      if (!m) exit
+      f = (root[m] == "/" ? "" : root[m]) rest(p, at[m])
+      for (i = 1; i <= n; i++)
+        if (i != m && dev[i] == dev[m] && under(f, root[i])) print (at[i] == "/" ? "" : at[i]) rest(f, root[i])
+    }' /proc/self/mountinfo 2>/dev/null | while IFS= read -r p; do [ ! "$p" -ef "$1" ] || printf '%s\n' "$p"; done || true
+}
+# The same under every name the dump may have in the snapshot: /backup is a link or a bind mount on some
+# nodes, and the list of paths has what it leads to, or the other way round
 verify_slot() {  # as verify_dump
-  local real d r why="" p names=("$2")
-  real="$(realpath -m -- "$2")"; names+=("$real")
-  [ "$mode" != include ] || for d in $incs; do
-    d=${d//\"/}; d=${d%/}; r=$(realpath -m -- "${d:-/}"); r=${r%/}
-    case "$real" in "$r"/*) names+=("$d${real#"$r"}") ;; esac
-  done
+  local d r why="" rc=1 p names=()
   while IFS= read -r p; do
-    if why=$(verify_dump "$1" "$p" "$3" "$4"); then return 0; fi
+    names+=("$p")
+    [ "$mode" != include ] || for d in $incs; do
+      d=${d//\"/}; d=${d%/}; r=$(realpath -m -- "${d:-/}"); r=${r%/}
+      case "$p" in "$r"/*) names+=("$d${p#"$r"}") ;; esac
+    done
+  done < <(path_names "$2")
+  while IFS= read -r p; do
+    rc=0; why=$(verify_dump "$1" "$p" "$3" "$4") || rc=$?
+    [ "$rc" -ne 0 ] || return 0
     [[ "$why" == *" is not in the snapshot" ]] || break
   done < <(printf '%s\n' "${names[@]}" | awk '!seen[$0]++')
-  printf '%s\n' "$why"; return 1
+  printf '%s\n' "$why"; return "$rc"
 }
 # whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify). A link on
 # the list itself does not count, it is named in $vlink
 verify_covers() {
   local d x
   vlink=""
-  for x in "$1" "$(realpath -m -- "$1")"; do
+  while IFS= read -r x; do
     if [ "$mode" = include ]; then
       for d in $incs; do
         d=${d//\"/}; d=${d%/}
@@ -5084,11 +5125,12 @@ verify_covers() {
         case "$x/" in "$d"/*) return 0 ;; esac
         d=$(realpath -m -- "${d:-/}"); case "$x/" in "${d%/}"/*) return 0 ;; esac
       done
-    else
-      for d in $excs; do d=${d#--exclude=}; case "$d" in /*) case "$x/" in "${d%/}"/*) return 1 ;; esac ;; esac; done
+    elif [ "$x" = "$(realpath -m -- "$x")" ]; then  # what is behind a link is saved in its own place
+      for d in $excs; do d=${d#--exclude=}; case "$d" in /*) case "$x/" in "${d%/}"/*) continue 2 ;; esac ;; esac; done
+      return 0
     fi
-  done
-  [ "$mode" != include ]
+  done < <(path_names "$1")
+  return 1
 }
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc
@@ -5166,9 +5208,12 @@ cmd_verify() {
         newer="$dir/$d"
       done < <(kv_list "$dir" "${e%%@*}")
       # code, for the panel: not_in_backup is one thing to set right, not a broken dump of each slot;
-      # not_yet and newer (ok null): nothing to judge yet
+      # not_yet and newer (ok null): nothing to judge yet; not_checked (ok null): the part that was
+      # read is good, the time was over before the end
       # The snapshot is asked first: the list of paths may have been changed after this backup
-      if [ -n "$newest" ] && why=$(verify_slot "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
+      rc=1; [ -z "$newest" ] || { rc=0; why=$(verify_slot "${e%%@*}" "$newest" "$snapid" "$tmpf") || rc=$?; }
+      if [ "$rc" -eq 0 ]; then :
+      elif [ "$rc" -eq 3 ]; then got=null; code=not_checked
       elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then
         # false and not null: a panel that does not know the code would take null for "passes again"
         got=false; code=not_in_backup; why="the dump directory $dir is not in the backup"

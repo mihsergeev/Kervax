@@ -565,7 +565,7 @@ NON_EMPTY = {
         "targets": "проверка длины", "inc": "проверка длины", "dirs": "проверка длины",
         "CB_CONTAINERS": "cmd_custom_scan идет под set +u", "toks": "cmd_custom_scan идет под set +u",
         "cron_rows": "cmd_custom_scan идет под set +u", "jobs": "cmd_custom_scan идет под set +u",
-        "all": "процессы ноды, в списке есть и сам скрипт", "left": "проверка длины", "names": "первый элемент задан сразу",
+        "all": "процессы ноды, в списке есть и сам скрипт", "left": "проверка длины", "names": "path_names всегда печатает сам путь",
     },
     "backupserver-setup.sh": {
         "KEEP": "в созданном скрипте очистки всегда четыре --keep-*",

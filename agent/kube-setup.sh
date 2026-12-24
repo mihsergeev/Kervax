@@ -282,6 +282,6 @@ echo "kube-setup: verifying read access..."
 if command -v curl >/dev/null 2>&1; then
   # the token in curl's config on stdin: on its command line every user of the node sees it in ps
   code=$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS -K - -o /dev/null -w '%{http_code}' \
-        --cacert <(echo "$CA" | base64 -d) "$SERVER/api/v1/nodes" || echo 000)
+        --cacert <(echo "$CA" | base64 -d) "$SERVER/api/v1/nodes" || true)
   echo "kube-setup: GET /api/v1/nodes -> HTTP $code (200 = ok)"
 fi
