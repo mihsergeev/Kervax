@@ -2,6 +2,7 @@
 // пометкой, сломавшееся потом - среди поломок. Гоняет backend/tests/test_known_front.py
 import type { Server } from '../src/api'
 import { knownItems } from '../src/KnownDialog'
+import { uiLocale } from '../src/i18n'
 import { dockerProblems } from '../src/sectionIssues'
 import { knownMeta, knownText, srvIssues, srvKnown } from '../src/serverUtils'
 
@@ -26,6 +27,6 @@ console.log(JSON.stringify({
   docker: dockerProblems([s], t).map((p) => p.text),
   broken: srvIssues(s, t).map((i) => i.text),
   known: srvKnown(s, t).map((i) => [i.text, i.section ?? '', knownText(i.known, t)]),
-  since: knownMeta(s.known_issues!.docker_down, t) === `с ${new Date('2026-12-10T12:00:00Z').toLocaleDateString()}, admin`,
+  since: knownMeta(s.known_issues!.docker_down, t) === `с ${new Date('2026-12-10T12:00:00Z').toLocaleDateString(uiLocale())}, admin`,
   card: knownItems(s, t).map((x) => x.label),
 }))
