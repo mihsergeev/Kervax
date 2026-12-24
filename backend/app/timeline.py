@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, or_, select, update
 
 from app import changes as srv_changes
-from app import heartbeat, os_support, report_data
+from app import heartbeat, os_support, report_data, unobserved
 from app.models import Server, ServerEvent, ServerPackages, TimelineState
 
 log = logging.getLogger("kervax.timeline")
@@ -64,6 +64,7 @@ _PARTS = {
     "os": ("os",),
     "pkgs": ("pkgs",),
     "boot": ("boot",),
+    "lost": (report_data.INGEST_KEY,),
 }
 
 
@@ -99,10 +100,17 @@ def snapshot(row, rep: dict) -> dict:
     """Компактный снимок для сравнения. None в ветке - агент ее не прислал, не сравниваем."""
     cont = rep.get("containers")
     c = None
+    # контейнеры, у которых прием выбросил поле, не сравниваем; у чьего-то нет имени - и пропавших нет
+    odd: list[str] = []
     if isinstance(cont, list):
         c = {}
+        if unobserved.nameless({report_data.INGEST_KEY: rep.get("lost")}, "docker.containers", "name"):
+            odd.append("")
         for x in cont:
             if not isinstance(x, dict) or not x.get("name") or _ADHOC.match(str(x["name"])):
+                continue
+            if unobserved.lost(x) & {"state", "status", "image", "restarts"}:
+                odd.append(str(x["name"]))
                 continue
             c[str(x["name"])] = {"i": str(x.get("image") or ""), "u": uptime(x.get("status")),
                                  "r": _i(x.get("restarts")) or 0, "s": str(x.get("state") or "")}
@@ -119,7 +127,7 @@ def snapshot(row, rep: dict) -> dict:
                 p[key] = proc
     upd = rep.get("os_upd") if isinstance(rep.get("os_upd"), dict) else {}
     return {
-        "ts": _iso(row.last_seen), "c": c, "p": p, "boot": _iso(row.rebooted_at),
+        "ts": _iso(row.last_seen), "c": c, "odd": odd, "p": p, "boot": _iso(row.rebooted_at),
         # плановая перезагрузка: почему ее ждали (os_support.planned_reboot)
         "bw": os_support.planned_reboot(rep, row.rebooted_at) if row.rebooted_at else "",
         # агент считает обновления раз в час и первые полминуты после старта ветку не шлет
@@ -177,6 +185,14 @@ _OS_UPD = ("k", "kn", "upd", "upd_ts", "rb_ts", "rb_pkgs", "ua", "pkh")
 
 def diff(prev: dict | None, cur: dict, pend: dict) -> tuple[list[dict], dict]:
     """События между снимками и новый подтвержденный снимок. Первый снимок - точка отсчета."""
+    odd = cur.pop("odd", None)
+    if odd and isinstance(cur.get("c"), dict):
+        was = (prev or {}).get("c")
+        if isinstance(was, dict):
+            keep = was if "" in odd else odd
+            cur["c"] = {**cur["c"], **{k: was[k] for k in keep if k in was and k not in cur["c"]}}
+        else:
+            cur["c"] = None  # точка отсчета - только целый список
     if not prev:
         return [], cur
     if not cur.get("ou", True):
