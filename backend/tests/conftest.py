@@ -128,7 +128,7 @@ def pytest_collection_modifyitems(config, items):
 REQUIRED_TOOLS = ("sh", "bash", "dash", "busybox", "awk", "mawk", "gawk", "sed", "grep", "cut", "tr", "head", "tail",
                   "cat", "cp", "dd", "seq", "date", "timeout", "mktemp", "base64", "md5sum", "sha256sum", "gzip",
                   "tar", "git", "curl", "openssl", "python3", "restic", "flock", "readlink",
-                  "find", "cmp", "setpriv", "sleep")
+                  "find", "cmp", "setpriv", "sleep", "sort")
 # Нужны не везде, их пропуск законен: node - тесты фронта (за ними следит KERVAX_REQUIRE_FRONT),
 # systemd-run и setfacl - сценарии от root на хосте с systemd (в CI их нет)
 NOT_REQUIRED_TOOLS = ("node", "systemd-run", "setfacl")

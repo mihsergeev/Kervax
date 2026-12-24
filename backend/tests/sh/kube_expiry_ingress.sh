@@ -70,6 +70,7 @@ case "\$4" in
 esac
 EOF
 chmod 0755 "$T/bin/kubectl"
+ln -s "$(command -v python3)" "$T/bin/python3"  # it is not always in /usr/bin
 : > "$T/admin.conf"
 export PATH="$T/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 

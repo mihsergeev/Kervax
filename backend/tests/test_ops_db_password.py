@@ -47,6 +47,7 @@ def test_deploy_reads_the_database_with_password_over_stdin(tmp_path, shell):
                        "psql": '#!/bin/sh\nprintf "pw=%s sql=%s\\n" "${PGPASSWORD:-}" "$*"\n'}.items():
         (bindir / name).write_text(body)
         (bindir / name).chmod(0o755)
+    (bindir / "python3").symlink_to(sys.executable)  # бывает и не в /usr/bin
     calls = tmp_path / "calls"
     env = {"PATH": f"{bindir}:/usr/bin:/bin", "FIXTURE_CALLS": str(calls)}
     script = f"DBPW='{SECRET}'\n{remote}\nPSQL 'select version_num from alembic_version'\n"
