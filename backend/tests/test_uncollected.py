@@ -1,0 +1,259 @@
+"""Агент 2.83 говорит, чего не узнал (uncollected, nodeports_complete и соседи): открытые алерты ждут, новых
+нет, а в отчете остается прежнее, а не пустота."""
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select, update
+
+from app import disk_forecast, uncollected
+from app.models import Server
+from tests.test_alert_observation_gaps import _server
+from tests.test_alert_repeat import _env, _tick
+
+GB = 10**9
+S = "s3cr3t-example"
+
+
+def _rep(now, **kw):
+    return {"agent_version": "2.83", "disks": [{"mount": "/", "total": 100 * GB, "used": 97 * GB, "avail": 3 * GB}],
+            "backup": {"present": True, "restic_found": True, "configured": True, "timer_enabled": True, "timer_active": True,
+                       "metric_present": True, "success": 0, "last_backup_ts": int(now.timestamp()) - 3 * 86400}, **kw}
+
+
+async def _open(factory, cfg, now, rep):
+    for _ in range(45):
+        now += timedelta(minutes=1)
+        await _tick(factory, cfg, now, rep(now))
+    return now
+
+
+@pytest.mark.parametrize("blank", ["last", "null"])
+async def test_unknown_backup_keeps_alerts(tmp_path, monkeypatch, blank):
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        now = await _open(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), _rep)
+        st = (await _server(factory)).alert_state
+        assert st.get("backup_failed") and st.get("backup_stale") and st.get("disk")
+        n = len(sent)
+        for i in range(60):  # источники молчат больше суток
+            now += timedelta(minutes=30)
+            rep = _rep(now, uncollected=["backup", "clock", "disks", "llm", "services"])
+            if blank == "null":
+                rep["backup"] = None
+            await _tick(factory, cfg, now, rep)
+        st = (await _server(factory)).alert_state
+        assert sent[n:] == [] and st.get("backup_failed") and st.get("backup_stale") and st.get("disk")
+        assert not st.get("backup_missing")
+        for _ in range(45):  # узнали: бэкап прошел - отбои приходят
+            now += timedelta(minutes=1)
+            rep = _rep(now)
+            rep["backup"] |= {"success": 1, "last_backup_ts": int(now.timestamp()) - 60}
+            await _tick(factory, cfg, now, rep)
+        st = (await _server(factory)).alert_state
+        assert not st.get("backup_failed") and not st.get("backup_stale"), st
+    finally:
+        await engine.dispose()
+
+
+async def test_unknown_backup_does_not_open_missing(tmp_path, monkeypatch):
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        async with factory() as s:
+            await s.execute(update(Server).values(backup_not_required=False, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+            await s.commit()
+        now = datetime.now(timezone.utc) + timedelta(days=1)
+        for _ in range(60):
+            now += timedelta(minutes=30)
+            await _tick(factory, cfg, now, _rep(now, backup=None, uncollected=["backup"]))
+        assert not (await _server(factory)).alert_state.get("backup_missing")
+        for _ in range(60):  # а это уже "бэкапа нет"
+            now += timedelta(minutes=30)
+            await _tick(factory, cfg, now, _rep(now, backup=None))
+        assert (await _server(factory)).alert_state.get("backup_missing")
+    finally:
+        await engine.dispose()
+
+
+async def test_unknown_disks_keep_forecast(tmp_path, monkeypatch):
+    engine, factory, _cfg, _sent = await _env(tmp_path, monkeypatch)
+    try:
+        now = datetime.now(timezone.utc)
+        old = {"ts": int(now.timestamp()) - 7200, "items": [{"mount": "/", "kind": "space", "pct": 97, "rate": 1, "eta_h": 9}]}
+        async with factory() as s:
+            await s.execute(update(Server).values(disk_forecast=old, last_seen=now, last_report=_rep(now, uncollected=["disks"])))
+            await s.commit()
+        await disk_forecast.update_disk_forecasts(factory, now)
+        assert (await _server(factory)).disk_forecast == old
+        async with factory() as s:
+            await s.execute(update(Server).values(last_report=_rep(now)))
+            await s.commit()
+        await disk_forecast.update_disk_forecasts(factory, now)
+        assert (await _server(factory)).disk_forecast["ts"] == int(now.timestamp())
+    finally:
+        await engine.dispose()
+
+
+KUBE = {"present": True, "access": True, "nodeports_complete": True, "volumes_complete": True, "routes_complete": True,
+        "nodeports": [{"ns": "demo", "name": "web", "type": "NodePort", "port": 80, "node_port": 30080}],
+        "volumes": [{"name": "pv1", "kind": "hostPath", "path": "/srv/pv1"}],
+        "route_hosts": {"demo/web": {"h": ["shop.example.test"], "n": 1}}}
+WEB = [{"kind": "ingress-nginx", "source": "kubernetes", "sites": ["shop.example.test"]}, {"kind": "nginx", "sites": ["a.example.test"]}]
+SILENT = {"present": True, "access": True, "nodeports_complete": False, "volumes_complete": False, "routes_complete": False}
+
+
+def test_kube_sections_survive_silence_but_not_forever():
+    rep = {"kube": dict(SILENT), "web_services": [{"kind": "ingress-nginx"}, {"kind": "nginx", "sites": ["a.example.test"]}]}
+    uncollected.carry({"kube": KUBE, "web_services": WEB}, rep, 1000)
+    assert {k: rep["kube"][k] for k in ("nodeports", "volumes", "route_hosts")} == {
+        k: KUBE[k] for k in ("nodeports", "volumes", "route_hosts")}
+    assert rep["web_services"] == WEB and rep[uncollected.KEPT] == {"nodeports": 1000, "volumes": 1000, "route_hosts": 1000}
+    # кластер молчит дальше: срок считается от первого раза, а не от прошлого отчета
+    nxt = {"kube": dict(SILENT, access=False), "web_services": []}
+    uncollected.carry(rep, nxt, 1000 + uncollected.KEEP)
+    assert nxt["kube"]["nodeports"] == KUBE["nodeports"] and nxt["web_services"] == WEB[:1]
+    assert nxt[uncollected.KEPT]["nodeports"] == 1000
+    last = {"kube": dict(SILENT), "web_services": []}
+    uncollected.carry(nxt, last, 1001 + uncollected.KEEP)
+    assert "nodeports" not in last["kube"] and last["web_services"] == [] and uncollected.KEPT not in last
+
+
+@pytest.mark.parametrize("kube", [
+    {"present": True, "access": True, "nodeports_complete": True, "volumes_complete": True, "routes_complete": True},  # сервис удалили
+    {"present": True, "access": True},  # агент до 2.83
+    None, "x", {"present": False}])
+def test_read_sections_are_not_kept(kube):
+    rep = {"kube": kube, "web_services": []}
+    want = json.loads(json.dumps(rep))
+    uncollected.carry({"kube": KUBE, "web_services": WEB}, rep, 1000)
+    assert rep == want
+
+
+def test_odd_values():
+    for odd in ("x", 5, {"a": 1}, [None, 7, "nope"], None):
+        rep = {"uncollected": odd, "kube": dict(SILENT)}
+        uncollected.carry({"kube": "x", uncollected.KEPT: "x"}, rep, 1000)
+        assert "uncollected" not in rep and uncollected.problem(rep) == ""
+    uncollected.carry(None, {}, 1000)
+    assert uncollected.problem(None) == ""
+
+
+async def test_report_keeps_known_and_shows_the_gap(client, auth_headers):
+    r = await client.post("/api/servers", json={"name": "k1"}, headers=auth_headers)
+    sid, head = r.json()["server"]["id"] if "server" in r.json() else r.json()["id"], {"Authorization": f"Bearer {r.json()['token']}"}
+    now = datetime.now(timezone.utc)
+    ok = _rep(now, kube=KUBE, web_services=WEB, services=[{"kind": "rabbitmq", "source": "mq", "queues": []}], llm=[{"engine": "vllm", "ok": True}])
+    assert (await client.post("/api/agent/report", json=ok, headers=head)).status_code == 200
+    miss = {"agent_version": "2.83", "disks": ok["disks"], "backup": None, "kube": SILENT, "web_services": [],
+            "uncollected": ["backup", "disks", "llm", "services", "нет такого"]}
+    assert (await client.post("/api/agent/report", json=miss, headers=head)).status_code == 200
+    factory = client._transport.app.state.session_factory
+    async with factory() as s:
+        rep = (await s.scalars(select(Server))).one().last_report
+    assert rep["backup"]["metric_present"] and rep["services"] and rep["llm"] and rep["kube"]["nodeports"] == KUBE["nodeports"]
+    assert rep["uncollected"] == ["backup", "disks", "llm", "services"] and rep["web_services"] == WEB[:1]
+    assert set(rep[uncollected.SINCE]) == set(rep["uncollected"])
+    texts = [p["text"] for p in (await client.get(f"/api/servers/{sid}", headers=auth_headers)).json()["problems"]]
+    assert "агент давно не может собрать: бэкап, диски, LLM-сервисы, очереди и базы - показано прежнее" in texts, texts
+    assert (await client.post("/api/agent/report", json=ok, headers=head)).status_code == 200
+    async with factory() as s:
+        rep = (await s.scalars(select(Server))).one().last_report
+    assert not {"uncollected", uncollected.SINCE, uncollected.KEPT} & set(rep)
+
+
+def _late(now, h, *src):
+    return {"uncollected": list(src), uncollected.SINCE: {k: now.timestamp() - h * 3600 for k in src}}
+
+
+async def test_a_day_of_silence_is_an_alert(tmp_path, monkeypatch):
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+
+    async def ticks(rep, n=17):
+        nonlocal now
+        for _ in range(n):
+            now += timedelta(minutes=1)
+            await _tick(factory, cfg, now, rep(now))
+        return (await _server(factory)).alert_state.get(uncollected.KIND)
+
+    try:
+        now = datetime.now(timezone.utc) + timedelta(days=1)
+        async with factory() as s:
+            await s.execute(update(Server).values(backup_not_required=False))
+            await s.commit()
+        ok = _rep(now)["disks"][0] | {"used": 40 * GB, "avail": 60 * GB}
+
+        def rep(h, *src):
+            return lambda t: _rep(t, disks=[ok], backup=None, **(_late(t, h, *src) if src else {}))
+
+        assert not await ticks(rep(23, "backup", "llm")) and not [x for x in sent if "не видит" in str(x)]
+        assert await ticks(rep(25, "backup", "llm")) == 1
+        said = [str(x) for x in sent if "не видит" in str(x)]
+        assert len(said) == 1 and "бэкап, LLM-сервисы" in said[0], sent
+        assert await ticks(rep(26, "backup", "llm")) == 1 and len([x for x in sent if "не видит" in str(x)]) == 1
+        n = len(sent)
+        assert not await ticks(rep(0))
+        assert any("снова собирает" in str(x) for x in sent[n:]), sent[n:]
+        # заглушенный вид молчит, "не требуется бэкап" и заглушенные алерты источника - тоже
+        n = len(sent)
+        async with factory() as s:
+            await s.execute(update(Server).values(alert_mutes=[uncollected.KIND]))
+            await s.commit()
+        await ticks(rep(30, "backup"))
+        async with factory() as s:
+            await s.execute(update(Server).values(alert_mutes=["llm"], backup_not_required=True))
+            await s.commit()
+        assert not await ticks(rep(30, "backup", "llm"))
+        assert not [x for x in sent[n:] if "не видит" in str(x)], sent[n:]
+    finally:
+        await engine.dispose()
+
+
+def test_silence_is_counted_from_its_start():
+    a = {"uncollected": ["backup", "llm"]}
+    uncollected.carry({}, a, 1000)
+    b = {"uncollected": ["backup", "clock"], uncollected.SINCE: {"backup": 1}}  # чужому сроку в отчете не верим
+    uncollected.carry(a, b, 5000)
+    assert b[uncollected.SINCE] == {"backup": 1000, "clock": 5000}
+    c = {}
+    uncollected.carry(b, c, 9000)
+    assert uncollected.SINCE not in c
+
+
+def test_run_of_a_unit_without_metric_is_kept():
+    """Метрики restic нет, systemd молчит: итог прошлого прогона - из прежнего отчета"""
+    run = {"ts_source": "systemd", "service_result": "exit-code", "last_backup_ts": 500, "duration_sec": 7}
+    base = {"present": True, "configured": True, "metric_present": False}
+    rep = {"backup": dict(base), "uncollected": ["backup"]}
+    uncollected.carry({"backup": {**base, **run, "timer_enabled": True}}, rep, 1000)
+    assert rep["backup"] == {**base, **run}
+    rep = {"backup": dict(base)}  # агент ответил: юнит не запускался
+    uncollected.carry({"backup": {**base, **run}}, rep, 1000)
+    assert rep["backup"] == base
+
+
+def test_recheck_moves_or_drops_the_kept_mark():
+    prev = {"kube": {**KUBE, **SILENT, "nodeports": KUBE["nodeports"]}, "web_services": [], uncollected.KEPT: {"nodeports": 10, "volumes": 10}}
+    read = {**prev, "kube": dict(KUBE)}  # разовая проверка прочитала кластер целиком
+    uncollected.carry(prev, read, 1000)
+    assert uncollected.KEPT not in read
+    other = dict(prev)  # проверяли другое: срок идет дальше
+    uncollected.carry(prev, other, 1000)
+    assert other[uncollected.KEPT] == {"nodeports": 10, "volumes": 10}
+    # раздел замолчал снова: сутки считаются заново
+    again = {"kube": dict(SILENT), "web_services": []}
+    uncollected.carry(read, again, 50 + uncollected.KEEP)
+    assert again["kube"]["nodeports"] and again[uncollected.KEPT]["nodeports"] == 50 + uncollected.KEEP
+
+
+async def test_dump_reasons_are_accepted(client, auth_headers):
+    r = await client.post("/api/servers", json={"name": "k2"}, headers=auth_headers)
+    head = {"Authorization": f"Bearer {r.json()['token']}"}
+    bk = {"present": True, "configured": True, "missing": ["/srv/data", 5, "x" * 900], "dumps": [
+        {"engine": "pg", "error_ts": 5, "error_why": "memory", "warn": "routines dbprops", "legacy": "edited"},
+        {"engine": "mysql", "error_why": ["x"], "warn": "y" * 900, "legacy": f"psql postgres://app:{S}@192.0.2.5/app"}]}
+    assert (await client.post("/api/agent/report", json={"agent_version": "2.83", "backup": bk}, headers=head)).status_code == 200
+    async with client._transport.app.state.session_factory() as s:
+        got = (await s.scalars(select(Server))).one().last_report["backup"]
+    assert got["dumps"][0] == bk["dumps"][0]
+    assert "error_why" not in got["dumps"][1] and len(got["dumps"][1]["warn"]) <= 70 and S not in got["dumps"][1]["legacy"]
+    assert got["missing"][0] == "/srv/data" and len(got["missing"]) == 2 and len(got["missing"][1]) <= 260

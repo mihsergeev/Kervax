@@ -370,7 +370,7 @@ def observe(srv: Server, rep: dict, now: datetime, *, interval: int = 15) -> Non
         # running container cannot prove it lost host access.
         if rep["docker"].get("containers_complete") is True:
             uninspected = {_identity(name, c) for name, c in containers.items()
-                           if c["state"] == "running" and not isinstance(c.get("compose"), dict)}
+                           if c["state"] == "running" and compose_cmd.uninspected(rep["docker"], c)}
             unknown = {key for key, item in members.items() if item.get("ready") and key in uninspected}
         mutes = set(srv.alert_mutes or [])
         for item in _view(rep, []):

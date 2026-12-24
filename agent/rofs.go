@@ -308,18 +308,27 @@ func sysWord(path ...string) string {
 // вытеснены - по fsync корня раздела (открыт на чтение). У закрытой ext4 на 6.6+ он сразу дает EIO или
 // EROFS, у живой проходит и ничего на диск не пишет. На 5.15 и 6.1 он проходит и у закрытой (ее держит
 // только оборванный журнал ФС): там отвечает один журнал ядра.
+//
+// Чего не увидеть: на 5.15 раздел закрылся, его отмонтировали и смонтировали снова, а строку "mounted
+// filesystem" ядро придержало (не больше 64 таких строк за 30 с: загрузка узла с сотней томов). Ядро 5.15
+// об отмонтировании не пишет вовсе (6.1 и новее пишут), и здесь будет err у живого раздела - до
+// следующей строки о нем в журнале.
 func ext4Shut(root, dev string, ask func(urgent bool) error, kmsg func(func(string)) bool) string {
 	st := roUnknown
 	if !kmsg(func(msg string) { st = ext4Said(st, dev, msg) }) {
 		st = roUnknown
 	}
 	flagged := verCmp(sysWord(root, "/proc/sys/kernel/osrelease"), "6.6") >= 0
-	// до 6.6 без журнала ФС закрыть запись нечем: ядро пишет, что закрыло, а ext4 пишет дальше
+	// до 6.6 без журнала ФС ядро пишет, что закрыло запись, а флага ставить некуда: ext4 принимает ее дальше,
+	// и дойдет ли она до диска, отсюда не видно - ни "закрыт", ни "пишется" утверждать нельзя
 	open := !flagged && sysWord(root, "/sys/fs/ext4", dev, "journal_task") == "<none>"
-	if st == roError && !open {
+	if st == roError && !flagged && !open {
 		return roError
 	}
 	err := ask(st != roNone)
+	if st == roError && flagged && err != nil {
+		return roError // fsync не опроверг слова ядра: отказал сам, каталог не открыть, диск завис
+	}
 	var pe *os.PathError
 	switch {
 	case errors.As(err, &pe) && pe.Op == "sync" && (pe.Err == syscall.EIO || pe.Err == syscall.EROFS):
@@ -327,7 +336,7 @@ func ext4Shut(root, dev string, ask func(urgent bool) error, kmsg func(func(stri
 			return roUnknown // отказал диск, а ФС ядро не закрывало
 		}
 		return roError
-	case err == nil && flagged, (err == nil || errors.Is(err, syscall.EACCES)) && (open || st == roNone):
+	case err == nil && flagged, (err == nil || errors.Is(err, syscall.EACCES)) && (open && st != roError || st == roNone):
 		return roNone
 	}
 	return roUnknown
@@ -342,6 +351,8 @@ func ext4Said(st, dev, msg string) string {
 			return roNone
 		case strings.HasPrefix(rest, "Remounting filesystem read-only"), strings.HasPrefix(rest, "shut down requested"):
 			return roError
+		case strings.HasPrefix(rest, "unmounting filesystem"):
+			return roUnknown // дальше под этим именем уже другое монтирование, а строку о нем ядро могло придержать
 		}
 	} else if strings.HasPrefix(msg, "EXT4-fs error (device "+dev+")") && strings.Contains(msg, "Detected aborted journal") {
 		return roError

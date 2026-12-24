@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -273,6 +274,8 @@ func TestExt4Shut(t *testing.T) {
 		{"корень раздела 0700: живая", k612, "77", denied, []string{mounted, failed}, roNone},
 		{"корень раздела 0700: не узнать", k612, "77", denied, nil, roUnknown},
 		{"диск завис", k612, "77", os.ErrDeadlineExceeded, []string{mounted}, roUnknown},
+		{"6.12: строка о прежнем закрытии, а fsync проходит", k612, "77", nil, []string{mounted, shut}, roNone},
+		{"6.12: закрыта, диск завис", k612, "77", os.ErrDeadlineExceeded, []string{mounted, shut}, roError},
 		{"5.15: ошибка, errors=continue", k515, "77", nil, []string{mounted, failed}, roNone},
 		{"5.15: закрыта", k515, "77", nil, []string{mounted, failed, shut, failed}, roError},
 		{"5.15: оборван журнал ФС", k515, "77", nil, []string{mounted, aborted}, roError},
@@ -281,7 +284,9 @@ func TestExt4Shut(t *testing.T) {
 		{"5.15: то же, строку mounted ядро придержало", k515, "77", nil, []string{shut, again}, roNone},
 		{"5.15: закрылся другой раздел", k515, "77", nil, []string{mounted, other}, roNone},
 		{"5.15: ничего о разделе не осталось", k515, "77", nil, []string{other}, roUnknown},
-		{"5.15: ФС без журнала пишет и после ошибки", k515, "<none>", nil, []string{mounted, shut}, roNone},
+		{"5.15: ФС без журнала: ядро сказало, что закрыло, но запись не закрыта", k515, "<none>", nil, []string{mounted, shut}, roUnknown},
+		{"6.1: отмонтирована, строку mounted ядро придержало", "6.1.0-59-amd64", "77", nil, []string{mounted, shut, "EXT4-fs (dm-0): unmounting filesystem."}, roUnknown},
+		{"6.12: то же", k612, "77", nil, []string{mounted, shut, "EXT4-fs (dm-0): unmounting filesystem 0fa672b2-a05c."}, roNone},
 		{"6.1: ошибка, пока раздел намеренно ro, потом remount,rw", "6.1.0-59-amd64", "77", nil, []string{mounted, failed, again}, roNone},
 	} {
 		got := ext4Shut(mk(t, "2", c.kernel, c.journal), "dm-0", func(bool) error { return c.err }, func(each func(string)) bool {
@@ -367,20 +372,21 @@ func TestAskFsync(t *testing.T) {
 
 	// диск завис: второй fsync не запускаем, запоздавший ответ достается следующему отчету
 	hold := make(chan struct{})
-	hung := func(string) error { runs++; <-hold; return nil }
+	var hungRuns atomic.Int32
+	hung := func(string) error { hungRuns.Add(1); <-hold; return nil }
 	runs = 0
 	if err := askFsync(id+3, "/data", now, true, hung); err != os.ErrDeadlineExceeded {
 		t.Error(err)
 	}
-	if err := askFsync(id+3, "/data", now.Add(time.Hour), true, hung); err != os.ErrDeadlineExceeded || runs != 1 {
-		t.Error(err, runs)
+	if err := askFsync(id+3, "/data", now.Add(time.Hour), true, hung); err != os.ErrDeadlineExceeded || hungRuns.Load() != 1 {
+		t.Error(err, hungRuns.Load())
 	}
 	close(hold)
 	for i := 0; i < 100 && ask(id+3, time.Second, true) != nil; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := ask(id+3, time.Second, true); err != nil || runs != 1 {
-		t.Error(err, runs)
+	if err := ask(id+3, time.Second, true); err != nil || runs != 0 || hungRuns.Load() != 1 {
+		t.Error(err, runs, hungRuns.Load())
 	}
 	if err := fsyncDir(filepath.Join(t.TempDir(), "нет")); !os.IsNotExist(err) {
 		t.Error(err)

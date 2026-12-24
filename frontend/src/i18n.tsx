@@ -2424,6 +2424,7 @@ const EN: Record<string, string> = {
   'Похоже, клиент VPN качает торрент': 'A VPN client seems to be torrenting',
   'Клиент VPN качает очень много': 'A VPN client downloads a lot',
   'GRE до панели не работает': 'GRE to the panel is down',
+  'Агент не видит часть сервера': 'The agent cannot see part of the server',
   'торрент через VPN': 'torrent over VPN',
   'много трафика через VPN': 'heavy traffic over VPN',
   'Клиенты VPN: торрент и трафик': 'VPN clients: torrent and traffic',

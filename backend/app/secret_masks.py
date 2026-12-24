@@ -68,6 +68,15 @@ _TOKENS = [re.compile(r, re.I) for r in (
 _AWS = re.compile(r"(AKIA|ASIA)[0-9A-Z]{16}")
 _PRIVKEY = re.compile(r"(-----begin [a-z ]*private key-----)[^*-]+(?:-----end [a-z ]*private key-----)?", re.I)
 _URL_USER = re.compile(r"""(://[^/ :@"']*:)[^/ ,]+@""")
+# адрес с отрезанным концом (строку обрезали до "@"). Порт - не пароль, если за ним не многоточие;
+# $PORT, {port} и *** - тоже. Есть только в панели: helper'ы такой конец не узнают
+_URL_CUT = re.compile(r"""(://[^/ :@"'\[]*:)(?![$%{<*]|port\b|[0-9]{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))[^ "'@]+""")
+_SCHEME = re.compile(r"[a-z][a-z0-9+.-]{0,20}$", re.I)
+# docker://nginx:latest - образ и тег, file://C:/x - путь: пароля там нет
+_URL_NO_PASS = re.compile(r"(?:docker.*|oci|containerd|cri-o|podman|image|file)$", re.I)
+# у адреса сайта двоеточие и до пяти цифр - порт, и когда строку обрезали (http://x:8080...)
+_URL_SITE = re.compile(r"(?:https?|wss?|tcp[46]?|udp[46]?|grpc)$", re.I)
+_PORT_HEAD = re.compile(r"[0-9]{1,5}(?!\w)")
 _QUERY = re.compile(r"""([?&][a-z0-9_.%-]*(?:token|key|secret|password|passwd|pass|passphrase|pwd|auth|signature|sig"""
                     r"""|credential|credentials)=)[^&# "']+""", re.I)
 _HOOKS = (re.compile(r"""(hooks\.slack\.com/(?:services|workflows|triggers)/)[^ "'?#]+""", re.I),
@@ -146,6 +155,14 @@ _HERE_VAL = re.compile(r"""(?:"[^"]*"|'[^']*'|[^|;&"'])*(?:"[^"]*|'[^']*)?""")
 _DIGEST = re.compile(r"""authorization["']? *[:=] *["']?digest """, re.I)
 _DIGEST_RESP = re.compile(r"[^|;&]*[ ,]response *= *", re.I)
 _DIGEST_WORD = re.compile(r"""[^ ,"']+""")
+
+
+def _url_cut(m: re.Match) -> str:
+    sch = _SCHEME.search(m.string[max(0, m.start() - 21):m.start()])
+    s = sch.group() if sch else ""
+    if _URL_NO_PASS.match(s) or (_URL_SITE.match(s) and _PORT_HEAD.match(m.group()[len(m.group(1)):])):
+        return m.group()
+    return m.group(1) + "***"
 
 
 def _bearer(m: re.Match) -> str:
@@ -299,8 +316,27 @@ def _here(s: str) -> str:
     return "".join(out) + s
 
 
+# Сообщения и строки лога пода: там рядом с ключом чаще текст ошибки, чем команда. Те же правила, что у
+# агента 2.83 (logNotSecret, logSecretList): "flag --token is required" и --pass 1 - не пароль, а
+# ["--password","X"] и [--password X] - пароль. В командах кронов так нельзя: по их маске живут ключи заглушек
+_NOT_SECRET = re.compile(
+    r"^(?:[0-9]{1,2}|(?:is|are|was|were|has|have|had|must|should|may|can|cannot|can't|could|will|would|do|does|did"
+    r"|doesn't|isn't|wasn't|not|or|and|but|to|for|from|with|without|in|on|of|at|by|the|an|as|if|when|because|instead"
+    r"|via|given|provided|specified|required|requires|needs|missing|expected|deprecated|unsupported|option|flag"
+    r"|argument|parameter|value)[.,:;!?)\]]*)$", re.I)
+_FLAG_LIST = tuple(re.compile(
+    r"(%s--?(?:[a-z0-9-]{0,40}-)?(?:password|passwd|pass|passphrase|pwd|requirepass|masterauth|secret|token|api-key"
+    r"|apikey|access-key|secret-key)\\?%s *, *\\?%s)(?!--)([^%s]*[^%s\\])" % (q, q, q, q, q), re.I) for q in ("'", '"'))
+_FLAG_BRACKET = re.compile(r"([\[(\"'=`])(--?[a-z0-9-]+ )")
+
+
+def mask_pod_text(text: Any) -> Any:
+    """mask_secrets для сообщения и строки лога пода."""
+    return _mask(text, pod=True)
+
+
 def mask_secrets(text: Any) -> Any:
-    """Строка helper'а без секретов: user:pass@ в адресе, token=/key=/sig= в query, Bearer и Basic,
+    """Строка helper'а без секретов: user:pass@ в адресе (и адрес, обрезанный до @), token=/key=/sig= в query, Bearer и Basic,
     *PASSWORD*=, *SECRET*=, *TOKEN*=, *_KEY=, *PASSPHRASE* (env-префикс, export, конфиг, JSON), флаг
     пароля со значением через пробел, -p у клиентов MySQL и Mongo и docker login, -a у redis-cli,
     -u user:pass и -b у curl, Cookie:, sshpass -p, zip -P, 7z -p, openssl pass:, smbclient -U,
@@ -310,8 +346,21 @@ def mask_secrets(text: Any) -> Any:
     _MAX_TEXT теряет слово, на котором обрезана (одно слово без пробела - до последнего знака, без
     знаков - целиком становится ***). Не строка - как есть.
 
-    Используется миграциями 0158 и 0159 (ключи заглушек кронов, сохраненные отчеты) - не
+    Используется миграциями 0158, 0159 и 0161 (ключи заглушек кронов, сохраненные отчеты) - не
     переименовывать и не удалять."""
+    return _mask(text)
+
+
+def _flag(m: re.Match, pod: bool) -> str:
+    val = m.group(0)[len(m.group(1)):]
+    if _FLAG_KEEP.search(m.group(0).lower()) or (pod and _NOT_SECRET.match(val)):
+        return m.group(0)
+    # закрывает не значение, а то, в чем стоит ключ: [--password X]
+    end = val[-1] if pod and len(val) > 1 and val[-1] in "])" and not re.search(r"[\[(]", val) else ""
+    return m.group(1) + "***" + end
+
+
+def _mask(text: Any, pod: bool = False) -> Any:
     if not isinstance(text, str) or not text:
         return text
     s = text[:_MAX_TEXT + 1]
@@ -324,6 +373,7 @@ def mask_secrets(text: Any) -> Any:
     s = " " + s
     s = _PRIVKEY.sub(r"\1***", s)
     s = _URL_USER.sub(r"\1***@", s)
+    s = _URL_CUT.sub(_url_cut, s)
     s = _QUERY.sub(r"\1***", s)
     for rx in _HOOKS:
         s = rx.sub(r"\1***", s)
@@ -336,7 +386,13 @@ def mask_secrets(text: Any) -> Any:
         s = prog.sub(lambda seg, rx=rx, keep=keep: _segment(seg, rx, keep), s)
     s = _SSHPASS.sub(r"\1***", s)
     s = _here(_SUDO_S.sub(r"\1***", _VAULT.sub(r"\1***", s)))
-    s = _FLAG.sub(lambda m: m.group(0) if _FLAG_KEEP.search(m.group(0).lower()) else m.group(1) + "***", s)
+    if pod:  # перед ключом бывает не только пробел
+        for rx in _FLAG_LIST:
+            s = rx.sub(r"\1***", s)
+        s = _FLAG_BRACKET.sub("\\1\0 \\2", s)
+    s = _FLAG.sub(lambda m: _flag(m, pod), s)
+    if pod:
+        s = s.replace("\0 ", "")
     s = _quote_tail(_kv_all(_digest(s)))
     return s.strip(" ")
 
@@ -403,7 +459,7 @@ _HELPER_TEXTS = {
 }
 
 
-def _mask_fields(item: Any, fields: tuple, left: list[int]) -> None:
+def _mask_fields(item: Any, fields: tuple, left: list[int], mask=mask_secrets) -> None:
     """Тексты строки через маску; строка с непустым текстом тратит единицу left[0], каждый текст -
     свою длину (до _MAX_TEXT) из left[1] (оба - бюджет блока). Кончился бюджет - текст стирается: сама строка (задача,
     демон, программа) остается, и алерт про нее придет, только без текста с ноды."""
@@ -421,10 +477,10 @@ def _mask_fields(item: Any, fields: tuple, left: list[int]) -> None:
     left[0] -= 1
     for node, k in nodes:
         left[1] -= min(len(node[k]), _MAX_TEXT + 1)
-        node[k] = mask_secrets(node[k]) if left[0] >= 0 and left[1] >= 0 else ""
+        node[k] = mask(node[k]) if left[0] >= 0 and left[1] >= 0 else ""
 
 
-def _walk(node: Any, path: tuple, fields: tuple, left: list[int]) -> None:
+def _walk(node: Any, path: tuple, fields: tuple, left: list[int], mask=mask_secrets) -> None:
     """Строки списка по пути: масками не больше left[0] строк с текстом на весь блок, у остальных
     текст стирается - злая нода не займет прием разбором тысяч строк."""
     lst = node.get(path[0]) if isinstance(node, dict) else None
@@ -432,15 +488,30 @@ def _walk(node: Any, path: tuple, fields: tuple, left: list[int]) -> None:
         return
     for item in lst:
         if len(path) > 1:  # (список, None, вложенный список)
-            _walk(item, path[2:], fields, left)
+            _walk(item, path[2:], fields, left, mask)
         else:
-            _mask_fields(item, fields, left)
+            _mask_fields(item, fields, left, mask)
+
+
+# чем кончился прошлый запуск пода (kube.pods[].last): сообщение, строка лога, ответ пробы
+_POD_LAST = ("msg", "log", "pmsg")
+
+
+def clean_pod_last(last: Any) -> Any:
+    """Прошлый запуск пода без секретов (новый словарь). Используется миграцией 0161 - не
+    переименовывать и не удалять."""
+    if not isinstance(last, dict):
+        return last
+    return {k: mask_pod_text(v) if k in _POD_LAST else v for k, v in last.items()}
 
 
 def clean_helper_report(rep: dict) -> None:
     """На приеме отчета агента: тексты helper'ов cron, logerr, queues и workers без секретов -
-    helper старой версии на ноде прятал не все. Используется миграцией 0159 - не переименовывать и
-    не удалять."""
+    helper старой версии на ноде прятал не все. И прошлый запуск подов: агент до 2.83 слал его как
+    есть. Используется миграциями 0159 и 0161 - не переименовывать и не удалять."""
+    if isinstance(rep, dict):
+        _walk(rep.get("kube"), ("pods",), tuple(("last", f) for f in _POD_LAST), [_MAX_ITEMS, _MAX_CHARS],
+              mask_pod_text)
     extras = rep.get("extras") if isinstance(rep, dict) else None
     if not isinstance(extras, dict):
         return

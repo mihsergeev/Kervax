@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,7 +46,7 @@ import (
 	"time"
 )
 
-const version = "2.82"
+const version = "2.83"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -230,6 +231,9 @@ type report struct {
 	// меняет). Панель по ним подсказывает, что дописать в юнит на ноде. Расширяемо:
 	// новая фича, требующая юнита → новый ключ здесь + в install.sh + в реестре панели.
 	Caps map[string]bool `json:"caps,omitempty"`
+	// 2.83: источники (backup, clock, disks, llm, services), которые молчат дольше staleKeep или с самого
+	// старта агента. Их данных в отчете нет или они старые: по ним нельзя ни закрывать, ни открывать
+	Uncollected []string `json:"uncollected,omitempty"`
 
 	// Почему не поехало самообновление. Агент отказывает безопасно — но раньше
 	// молча: причина оставалась в journalctl ноды, а панель показывала лишь
@@ -356,9 +360,9 @@ type backupInfo struct {
 	Present       bool   `json:"present"`
 	ResticFound   bool   `json:"restic_found"`
 	ResticVersion string `json:"restic_version,omitempty"`
-	Configured    bool   `json:"configured"` // есть systemd timer/service бэкапа
-	TimerEnabled  bool   `json:"timer_enabled"`
-	TimerActive   bool   `json:"timer_active"`
+	Configured    bool   `json:"configured"`    // есть systemd timer/service бэкапа
+	TimerEnabled  *bool  `json:"timer_enabled"` // null - systemd не ответил, не знаем
+	TimerActive   *bool  `json:"timer_active"`
 	ServiceResult string `json:"service_result,omitempty"` // success/failed/… (последний прогон)
 	MetricPresent bool   `json:"metric_present"`
 	Success       *int   `json:"success,omitempty"`        // 1/0 из метрики (nil = метрики нет)
@@ -379,6 +383,7 @@ type backupInfo struct {
 	Schedule      string   `json:"schedule,omitempty"` // HH:MM
 	Includes      []string `json:"includes,omitempty"`
 	Excludes      []string `json:"excludes,omitempty"`
+	Missing       []string `json:"missing,omitempty"`        // из includes: каталога нет или его диск не смонтирован
 	RepoDest      string   `json:"repo_dest,omitempty"`      // куда бэкапится (rest://host:port/name БЕЗ пароля)
 	HelperVersion int      `json:"helper_version,omitempty"` // версия backup-helper (панель флагует старые)
 }
@@ -403,8 +408,14 @@ type kubeInfo struct {
 	CronJobsComplete bool `json:"cronjobs_complete"`
 	JobsComplete     bool `json:"jobs_complete"`
 	// сервисы NodePort и LoadBalancer: порты, открытые на каждой ноде кластера
-	NodePorts    []kubeNodePort `json:"nodeports,omitempty"`
-	ingressHosts []string       `json:"-"` // хосты из Ingress → вешаем на web_services, в отчёт не дублируем
+	NodePorts []kubeNodePort `json:"nodeports,omitempty"`
+	// 2.83: false - раздел не прочитан целиком (kube-api молчит, 403), в нем прежнее (keepKubeSections),
+	// часть или пусто: пропавшее из него не пропало
+	NodePortsComplete bool     `json:"nodeports_complete"`
+	VolumesComplete   bool     `json:"volumes_complete"`
+	RoutesComplete    bool     `json:"routes_complete"`
+	routesRead        bool     `json:"-"` // то же, но 403 - ответ: у старых прав kube-setup он постоянный
+	ingressHosts      []string `json:"-"` // хосты из Ingress → вешаем на web_services, в отчёт не дублируем
 	// хосты маршрутов (Ingress, HTTPRoute) по backend-сервису "ns/сервис": {"h": первые по
 	// алфавиту, "n": всего}. В алерте 5xx пода панель называет его сайты, а не голое имя
 	RouteHosts map[string]kubeRouteHosts `json:"route_hosts,omitempty"`
@@ -479,6 +490,8 @@ type kubeCronRun struct {
 	X      *int   `json:"x,omitempty"`   // код выхода контейнера
 	Log    string `json:"log,omitempty"` // строка из конца лога, похожая на ошибку, без секретов
 	Gone   bool   `json:"gone,omitempty"`
+
+	retry time.Time // лог не отдали: спросить не раньше
 }
 
 // kubeCronEv - событие CronJob, объясняющее, почему нет запусков: FailedCreate, MissSchedule,
@@ -2074,8 +2087,12 @@ func kubeRefreshRoutes(cl *http.Client, kc *kubeConf) {
 			} `json:"spec"`
 		} `json:"items"`
 	}
-	if kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1/httproutes", &hr) != nil {
-		_ = kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1beta1/httproutes", &hr)
+	err := kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1/httproutes", &hr)
+	if err != nil && !kubeSilent(err) {
+		err = kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1beta1/httproutes", &hr)
+	}
+	if kubeSilent(err) {
+		return // таблица без половины маршрутов хуже прежней
 	}
 	for _, r := range hr.Items {
 		ns := r.Metadata.Namespace
@@ -2149,7 +2166,11 @@ func kubeRefreshRoutes(cl *http.Client, kc *kubeConf) {
 			} `json:"spec"`
 		} `json:"items"`
 	}
-	if kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &ing) == nil {
+	err = kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &ing)
+	if kubeSilent(err) {
+		return
+	}
+	if err == nil {
 		for _, it := range ing.Items {
 			for _, rule := range it.Spec.Rules {
 				if rule.HTTP == nil {
@@ -3142,7 +3163,7 @@ func collectSiteProbes(known map[int]bool) []siteProbeResult {
 	defer siteMu.Unlock()
 	out := make([]siteProbeResult, 0, len(siteLast))
 	for id, r := range siteLast {
-		if len(known) > 0 && !known[id] {
+		if !known[id] {
 			delete(siteLast, id)
 			delete(siteRunAt, id)
 			continue
@@ -3292,10 +3313,10 @@ func round1(x float64) float64 { return float64(int64(x*10+0.5)) / 10 }
 
 // busyPct — загрузка ядра (%) по дельте: 100 - idle%.
 func busyPct(cur, prev cpuStat) float64 {
-	dt := float64(cur.total - prev.total)
-	if dt <= 0 {
+	if cur.total <= prev.total { // iowait у ядра бывает меньше прежнего, а разность беззнаковая
 		return 0
 	}
+	dt := float64(cur.total - prev.total)
 	idle := 0.0
 	if cur.idle >= prev.idle {
 		idle = float64(cur.idle-prev.idle) / dt * 100
@@ -4963,7 +4984,7 @@ func uidName(uid uint32) string {
 func enrichProc(p *procStat) {
 	dir := "/proc/" + strconv.Itoa(p.Pid)
 	// командная строка: аргументы разделены NUL
-	if b, err := os.ReadFile(dir + "/cmdline"); err == nil && len(b) > 0 {
+	if b, err := readCmdline(dir + "/cmdline"); err == nil && len(b) > 0 {
 		cl := strings.TrimRight(string(b), "\x00")
 		cl = strings.TrimSpace(strings.ReplaceAll(cl, "\x00", " "))
 		// пароли из аргументов (mysql -pXXX, sshpass -p, --password=) маскируются до обрезки
@@ -5165,11 +5186,14 @@ func snap() sample {
 	}
 }
 
-func collect(prev sample) (report, sample) {
+// collect собирает отчет не дольше срока until: источник, который к нему не ответил, уходит как "не
+// узнали" (docker и kube без доступа, как при молчащем демоне), остальные - прошлым ответом (slow.go).
+func collect(prev sample, until time.Time) (report, sample) {
 	cur := snap()
 	// разбивка CPU по дельте jiffies
 	var cpuBusy, cUser, cSys, cIo, cIrq float64
-	if dt := float64(cur.cpu.total - prev.cpu.total); dt > 0 {
+	if cur.cpu.total > prev.cpu.total {
+		dt := float64(cur.cpu.total - prev.cpu.total)
 		p := func(a, b uint64) float64 {
 			if a < b {
 				return 0
@@ -5287,11 +5311,42 @@ func collect(prev sample) (report, sample) {
 			oomVictim = readOOMVictim()
 		}
 	}
+	// друг от друга не зависят и ждут каждый своего: вместе, а не по очереди
+	waitDocker, waitKube := dockerPart.start(collectDocker), kubePart.start(collectKube)
+	waitBackup, waitUnits := backupPart.start(findBackup), unitsPart.start(askBackupUnits)
+	waitClock := clockPart.start(collectClock)
+	waitDisks := disksPart.start(disks)
 	mi := meminfo()
 	host, _ := os.Hostname()
 	memTotal := mi["MemTotal"]
 	memUsed := memTotal - mi["MemAvailable"]
-	dk := collectDocker() // один раз: нужен и для Docker, и для детекта бэкап-сервера
+	var missed []string         // report.Uncollected
+	dk, st := waitDocker(until) // один раз: нужен и для Docker, и для детекта бэкап-сервера
+	if st != partFresh {
+		was := dk
+		if dk = (&dockerInfo{Present: true}); was != nil {
+			dk.Version, dk.Compose = was.Version, was.Compose
+		}
+	}
+	bf, st := waitBackup(until)
+	bu, ust := waitUnits(until)
+	if ust == partGone {
+		bu = backupUnits{}
+	}
+	bi, known := mergeBackup(bf, bu)
+	if st == partGone || !known {
+		missed = append(missed, "backup")
+	}
+	cs, st := waitClock(until)
+	if st == partGone || !cs.known {
+		cs.ci, missed = nil, append(missed, "clock")
+	}
+	// устаревший список дисков уходит вместе с пометкой: пустой панель до 1.8.222 поняла бы как "разделов
+	// больше нет" и закрыла бы прогноз заполнения и алерт диска на сервере бэкапов
+	mounted, st := waitDisks(until)
+	if st == partGone {
+		missed = append(missed, "disks")
+	}
 	if dk != nil && procFullyVisible() {
 		dindScan(dk.Containers, cur.procs, "/proc", "/sys/fs/cgroup", procUptime())
 	}
@@ -5302,7 +5357,7 @@ func collect(prev sample) (report, sample) {
 		Uptime: uptime(), CPUPercent: cpuBusy,
 		MemUsed: memUsed, MemTotal: memTotal,
 		SwapUsed: mi["SwapTotal"] - mi["SwapFree"], SwapTotal: mi["SwapTotal"],
-		Load: loadavg(), Disks: disks(), DBEngines: collectDBEngines(),
+		Load: loadavg(), Disks: mounted, DBEngines: collectDBEngines(),
 		NetRx: netRx, NetTx: netTx,
 		DiskRead: dRead, DiskWrite: dWrite,
 		DiskReadIOPS: dRdIO, DiskWriteIOPS: dWrIO,
@@ -5322,26 +5377,49 @@ func collect(prev sample) (report, sample) {
 		Caps:          map[string]bool{"alert_recheck": true, "alert_recheck_root": rootRecheckReady(), "kmsg": canReadKmsg(), "proc_full": procFullyVisible(), "watchdog": os.Getenv("WATCHDOG_USEC") != ""},
 		UpdateError:   lastUpdateErrorText(),
 		Docker:        dk,
-		Backup:        collectBackup(),
-		BackupServer:  collectBackupServer(dk),
+		Backup:        bi,
 		SetupVersions: collectSetupVersions(),
-		Clock:         collectClock(),
+		Clock:         cs.ci,
 		DNS:           dnsLatest.Load(),
 		Extras:        collectExtras(),
 	}
 	// kube собираем в переменную: он же нужен для скрейпа сервисов (podIP есть только там)
-	r.Kube = collectKube()
+	if r.Kube, st = waitKube(until); st != partFresh {
+		r.Kube = &kubeInfo{Present: true, Flavor: kubeFlavor()}
+	}
+	now := time.Now()
+	keepKubeSections(r.Kube, now)
+	dkOK, kubeOK := dockerWhole(dk), kubeWhole(r.Kube)
+	r.BackupServer = collectBackupServer(dk)
+	if old, stale := keptBackupServer.pick(r.BackupServer, dkOK, now); stale && r.BackupServer == nil {
+		r.BackupServer = old
+	}
 	// группы процессов - после docker и kube: им нужны имена контейнеров и подов
-	cn, pn := containerNames(dk), podNames(r.Kube)
+	cn, _ := keptCts.pick(containerNames(dk), dkOK, now)
+	pn, _ := keptPods.pick(podNames(r.Kube), kubeOK, now)
 	r.CPUGroups = cpuGroups(prev, cur, cn, pn)
 	ownTopMem(r.TopMem, cn, pn)
 	r.DiskWriters, r.DiskWritersV1 = diskWriters("/sys/fs/cgroup", cn, pn, time.Now())
 	r.MemLimits = memLimits("/sys/fs/cgroup", cn, pn, time.Now())
 	r.NetUsers = netUsers("/sys/fs/cgroup", "/proc", cn, pn, time.Now())
 	r.GPUPCI = gpuOnPCI("/sys/bus/pci/devices", time.Now())
-	r.LLM = collectLLM("/proc", cn, pn, time.Now())
-	r.Services = collectServices(dk, r.Kube)
-	r.Services = append(r.Services, collectQdrantServices(dk, r.Kube, cur.procs, "/proc")...)
+	kube := r.Kube
+	waitLLM := llmPart.start(func() []llmInfo { return collectLLM("/proc", cn, pn, time.Now()) })
+	waitServices := servicesPart.start(func() []serviceInfo {
+		return append(collectServices(dk, kube), collectQdrantServices(dk, kube, cur.procs, "/proc")...)
+	})
+	if r.LLM, st = waitLLM(until); st == partGone {
+		r.LLM, missed = nil, append(missed, "llm")
+	}
+	found, st := waitServices(until)
+	if st == partGone { // прежние, как и диски: пустой список панель поймет как "очередь удалили"
+		missed = append(missed, "services")
+	}
+	r.Uncollected = missed
+	if old, stale := keptServices.pick(found, st == partFresh && dkOK && kubeOK, now); stale {
+		found = keepServices(found[:len(found):len(found)], old)
+	}
+	r.Services = found
 	r.WebServices = collectWebServices(r.Kube)
 	r.DBStats = collectDBStats()
 	r.KubeExpiry, r.Flux = collectKubeExpiry()
@@ -5360,7 +5438,14 @@ func collect(prev sample) (report, sample) {
 	r.Fds = readFds()
 	r.TCP = tcpRate(cur.tcp, prev.tcp, cur.at.Sub(prev.at).Seconds())
 	if r.TCP != nil {
-		r.TCP.Peers, r.TCP.PeersTotal = retransPeers(r.TCP)
+		tcp := *r.TCP
+		peers, st := peersPart.start(func() tcpPeers {
+			top, total := retransPeers(&tcp)
+			return tcpPeers{top, total}
+		})(until)
+		if st == partFresh {
+			r.TCP.Peers, r.TCP.PeersTotal = peers.top, peers.total
+		}
 	}
 	r.Listen = listenLatest.Load()
 	if ips := ipsLatest.Load(); ips != nil {
@@ -5540,13 +5625,13 @@ func dnsLoop(panelURL string) {
 // collectClock — статус синхронизации времени через timedatectl (read-only, unprivileged).
 // Оффсет от демона не читаем: реальный сдвиг меряет панель по clock_unix. Здесь — синхрон/
 // демон, чтобы отличить «часы уехали, но демон есть» от «синхронизировать нечем».
-func collectClock() *clockInfo {
+func collectClock() clockSeen {
 	// только через cmdOut: голый exec.Command отдаёт детям NOTIFY_SOCKET, и systemd-утилиты
 	// пишут в него, а он при NotifyAccess=main их отвергает — журнал забивался строками
 	// «Got notification message from PID …» (7 штук за цикл: timedatectl + шесть is-active)
-	out := cmdOut(5*time.Second, "timedatectl", "show")
+	out, known := busAnswer(5*time.Second, "timedatectl", "show")
 	if out == "" {
-		return nil // не systemd/нет timedatectl — блок не шлём
+		return clockSeen{known: known} // не systemd/нет timedatectl — блок не шлём
 	}
 	ci := &clockInfo{}
 	for _, ln := range strings.Split(out, "\n") {
@@ -5563,12 +5648,23 @@ func collectClock() *clockInfo {
 	}
 	// активный демон времени — для диагноза «синхронизировать нечем» (пусто = ни один не жив)
 	for _, svc := range []string{"systemd-timesyncd", "chronyd", "chrony", "ntpd", "ntpsec", "openntpd"} {
-		if cmdOut(5*time.Second, "systemctl", "is-active", svc) == "active" {
-			ci.Service = svc
+		a, ok := busAnswer(5*time.Second, "systemctl", "is-active", svc)
+		if a == "active" {
+			ci.Service, known = svc, true
 			break
 		}
+		known = known && ok
 	}
-	return ci
+	if !known {
+		return clockSeen{}
+	}
+	return clockSeen{ci, true}
+}
+
+// clockSeen - блок часов; known=false - systemd не ответил, и без блока это "не знаем", а не "его нет"
+type clockSeen struct {
+	ci    *clockInfo
+	known bool
 }
 
 const reportExtrasDir = "/var/lib/kervax/report.d"
@@ -5986,12 +6082,18 @@ func mergeSites(a, b []string) []string {
 	return out
 }
 
+var dbEngines struct {
+	sync.Mutex
+	last []string
+}
+
 // collectDBEngines — какие СУБД РЕАЛЬНО работают на ноде. Скан /proc ловит все сразу:
 // нативно установленные, в docker-контейнерах и в подах kubernetes (их процессы тоже
 // видны с хоста). Детект по образам контейнеров такого не даёт: нативные установки мимо,
 // а у подов панель вообще не знает образов.
 func collectDBEngines() []string {
 	seen := map[string]bool{}
+	blind := false // командная строка java или beam не прочиталась (readCmdline)
 	ents, _ := os.ReadDir("/proc")
 	for _, e := range ents {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
@@ -6021,8 +6123,9 @@ func collectDBEngines() []string {
 			continue
 		}
 		// java/beam.smp — смотрим cmdline (в нём NUL вместо пробелов, для поиска не важно)
-		cl, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		cl, err := readCmdline("/proc/" + e.Name() + "/cmdline")
 		if err != nil {
+			blind = blind || errors.Is(err, os.ErrDeadlineExceeded)
 			continue
 		}
 		low := strings.ToLower(string(cl))
@@ -6033,11 +6136,19 @@ func collectDBEngines() []string {
 			}
 		}
 	}
+	dbEngines.Lock()
+	defer dbEngines.Unlock()
+	if blind { // процесс жив, но не отвечает: базы, что были, не пропали
+		for _, e := range dbEngines.last {
+			seen[e] = true
+		}
+	}
 	out := make([]string, 0, len(seen))
 	for k := range seen {
 		out = append(out, k)
 	}
 	sort.Strings(out)
+	dbEngines.last = out
 	return out
 }
 
@@ -6110,7 +6221,7 @@ func dockerExec(bin string, args ...string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = cleanEnv() // без NOTIFY_SOCKET, HOME и DOCKER_CONFIG - childHome
-	out, err := cmd.Output()
+	out, err := childOut(cmd)
 	if err != nil {
 		return ""
 	}
@@ -6145,6 +6256,7 @@ func collectDocker() *dockerInfo {
 	// версии — через CLI (без демона), поэтому видны даже без доступа к сокету
 	di := &dockerInfo{Present: true, Version: dockerCLIVersion(bin), Compose: dockerExec(bin, "compose", "version", "--short")}
 	cl := dockerHTTP(3 * time.Second)
+	cl.Transport = untilTransport{cl.Transport, time.Now().Add(dockerBudget)}
 	var ver struct {
 		Version    string
 		APIVersion string `json:"ApiVersion"`
@@ -6194,10 +6306,11 @@ func collectDocker() *dockerInfo {
 			}
 			// inspect по id: RestartCount (crash-loop), restart-policy (намеренная ли
 			// остановка — бэкенд не алертит down у policy=no) и health. Ошибка inspect
-			// не критична — секция всё равно уедет с базовой инфой из списка.
-			dockerInspect(cl, c.Id, &dc)
-			di.Containers = append(di.Containers, dc)
+			// не критична — секция всё равно уедет: с прежним inspect или с базовой инфой из списка.
+			ok := dockerInspect(cl, c.Id, &dc)
+			di.Containers = append(di.Containers, inspectKept(c.Id, dc, ok, time.Now()))
 		}
+		inspectForget(di.Containers)
 		imageBuildDates(cl, di.Containers, time.Now())
 		dockerUnits(di.Containers, "/proc", "/etc/systemd/system")
 	}
@@ -6435,7 +6548,7 @@ func dockerRunUnits(proc string) map[string]string {
 		if b, err := os.ReadFile(dir + "/comm"); err != nil || strings.TrimSpace(string(b)) != "docker" {
 			continue
 		}
-		b, err := os.ReadFile(dir + "/cmdline")
+		b, err := readCmdline(dir + "/cmdline")
 		if err != nil {
 			continue
 		}
@@ -6556,6 +6669,7 @@ func parseProcPrivs(status string) *procPrivs {
 const imageListTTL = 30 * time.Minute
 
 var imageList struct {
+	mu      sync.Mutex // отчет и повторная проверка алерта собирают docker одновременно
 	at      time.Time
 	created map[string]int64
 }
@@ -6573,6 +6687,8 @@ func imageBuildDates(cl *http.Client, cs []dockerContainer, now time.Time) {
 	if !need {
 		return
 	}
+	imageList.mu.Lock()
+	defer imageList.mu.Unlock()
 	if imageList.at.IsZero() || now.Sub(imageList.at) >= imageListTTL {
 		var raw []struct {
 			Id      string
@@ -6678,12 +6794,55 @@ func cgroupStat(path, key string) uint64 {
 	return 0
 }
 
+// Последний удачный inspect по id контейнера. Без него сбой одного запроса обнулял счетчик перезапусков и
+// restart policy: панель видела пересоздание, а отчетом позже - десятки новых перезапусков сразу.
+var inspected = struct {
+	sync.Mutex
+	m map[string]kept[dockerContainer]
+}{m: map[string]kept[dockerContainer]{}}
+
+// inspectKept - контейнер с полями inspect: свежими, а не ответил - прежними, но не дольше staleKeep. Дальше
+// уходит только то, что сказал список (поля compose нет - по нему панель и видит, что inspect не прочитан).
+func inspectKept(id string, dc dockerContainer, ok bool, now time.Time) dockerContainer {
+	inspected.Lock()
+	defer inspected.Unlock()
+	k := inspected.m[id]
+	old, stale := k.pick(dc, ok, now)
+	if ok {
+		inspected.m[id] = k
+	}
+	// остановился после того inspect: почему (руками или упал), знает только новый
+	if !stale || (dc.State != old.State && dc.State != "running") {
+		return dc
+	}
+	old.Name, old.Image, old.Status, old.Ports, old.Mem, old.CPU = dc.Name, dc.Image, dc.Status, dc.Ports, dc.Mem, dc.CPU
+	if old.State != dc.State { // поднялся: код выхода и здоровье были прошлого запуска
+		old.State, old.Health, old.Err, old.Exit, old.OOM = dc.State, "", "", nil, false
+	}
+	return old
+}
+
+// inspectForget - контейнеров, которых в списке больше нет, не помним
+func inspectForget(cs []dockerContainer) {
+	live := make(map[string]bool, len(cs))
+	for _, c := range cs {
+		live[c.id] = true
+	}
+	inspected.Lock()
+	defer inspected.Unlock()
+	for id := range inspected.m {
+		if !live[id] {
+			delete(inspected.m, id)
+		}
+	}
+}
+
 // dockerInspect дополняет контейнер полями из /containers/{id}/json (RestartCount,
 // restart-policy, health). Read-only, разрешён proxy-allowlist'ом. Тихо игнорирует
 // ошибку: детект просто деградирует до данных из списка контейнеров.
-func dockerInspect(cl *http.Client, id string, dc *dockerContainer) {
+func dockerInspect(cl *http.Client, id string, dc *dockerContainer) bool {
 	if id == "" {
-		return
+		return false
 	}
 	var ins struct {
 		RestartCount int
@@ -6721,7 +6880,7 @@ func dockerInspect(cl *http.Client, id string, dc *dockerContainer) {
 		}
 	}
 	if err := dockerGet(cl, "/containers/"+url.PathEscape(id)+"/json", &ins); err != nil {
-		return
+		return false
 	}
 	if v := strings.TrimSpace(ins.Config.Labels["org.opencontainers.image.version"]); len(v) <= 64 {
 		dc.ImgVer = v
@@ -6785,19 +6944,27 @@ func dockerInspect(cl *http.Client, id string, dc *dockerContainer) {
 			break
 		}
 	}
+	return true
 }
+
+// dockerActWait - сколько ждать stop и restart: докер отвечает, когда контейнер остановился, а срок на
+// остановку (stop_grace_period) у баз и воркеров бывает больше 30 с. Панель ждет команду 90 с.
+var dockerActWait = 80 * time.Second // подменяется в тестах
 
 // runDockerCommand исполняет docker-действие из очереди панели ЧЕРЕЗ read-only proxy
 // (restart/stop/start или logs) и постит результат обратно. Запускается в отдельной
 // горутине — не блокирует цикл отчётов и вотчдог.
 func runDockerCommand(panelURL, token string, cmd dockerCommand) {
-	cl := dockerHTTP(30 * time.Second) // restart с graceful-stop может идти >10с
+	cl := dockerHTTP(dockerActWait)
 	ok, output := false, ""
 	cpath := "/containers/" + url.PathEscape(cmd.Container)
 	switch cmd.Action {
 	case "restart", "stop", "start":
 		resp, err := cl.Post("http://docker"+cpath+"/"+cmd.Action, "", nil)
-		if err != nil {
+		if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+			output = fmt.Sprintf("docker не ответил за %d с: контейнер, скорее всего, еще останавливается (stop_grace_period), "+
+				"проверьте его состояние через пару минут", int(cl.Timeout.Seconds()))
+		} else if err != nil {
 			output = err.Error()
 		} else {
 			io.Copy(io.Discard, resp.Body)
@@ -6966,20 +7133,59 @@ func runManualSiteProbe(panelURL, token string, p siteProbe) {
 }
 
 func postDockerResult(panelURL, token string, id int, ok bool, output string) {
+	postCmdResult(panelURL, token, "docker-result", id, ok, output)
+}
+
+// Пределы приема сжатого тела у панели (app/gzip_request.py): больше - 413. Лог docker бывает до 20 МБ,
+// и такой уходит несжатым, как раньше.
+const (
+	gzipMin     = 8 << 10
+	gzipMaxRaw  = 8 << 20
+	gzipMaxBody = 2 << 20
+)
+
+// gzipBody - тело ответа панели сжатым: узел за DPI не протолкнет десятки КБ (см. panelTransport)
+func gzipBody(body []byte) ([]byte, bool) {
+	if len(body) <= gzipMin || len(body) > gzipMaxRaw {
+		return body, false
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil || zw.Close() != nil || buf.Len() > gzipMaxBody || buf.Len() >= len(body) {
+		return body, false
+	}
+	return buf.Bytes(), true
+}
+
+// postCmdResult - ответ на команду панели: /api/agent/docker-result, kube-result, backup-result
+func postCmdResult(panelURL, token, what string, id int, ok bool, output string) {
 	body, _ := json.Marshal(map[string]any{"id": id, "ok": ok, "output": output})
-	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/docker-result", bytes.NewReader(body))
+	if err := postAgent(panelURL, token, what, body); err != nil {
+		fmt.Fprintf(os.Stderr, "kervax-agent: %s не отправлен: %v\n", what, err)
+	}
+}
+
+func postAgent(panelURL, token, what string, body []byte) error {
+	body, gz := gzipBody(body)
+	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/"+what, bytes.NewReader(body))
 	if err != nil {
-		return
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	if gz {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	resp, err := panelClient(15 * time.Second).Do(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "kervax-agent: docker-result не отправлен: %v\n", err)
-		return
+		return err
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("панель ответила %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // ============================ Kubernetes ============================
@@ -7135,9 +7341,19 @@ func kubeGet(cl *http.Client, kc *kubeConf, path string, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("kube api %d", resp.StatusCode)
+		return kubeCode(resp.StatusCode)
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 40_000_000)).Decode(out)
+}
+
+type kubeCode int
+
+func (c kubeCode) Error() string { return fmt.Sprintf("kube api %d", int(c)) }
+
+// kubeSilent - kube-api не ответил по делу (обрыв, срок, 5xx, 429), и спросить стоит еще раз. 403 и 404 - ответ
+func kubeSilent(err error) bool {
+	var c kubeCode
+	return err != nil && (!errors.As(err, &c) || c >= 500 || c == http.StatusTooManyRequests)
 }
 
 // collectKube — read-only снимок кластера. nil = кластера нет (секции не будет).
@@ -7153,6 +7369,8 @@ func collectKube() *kubeInfo {
 		return ki
 	}
 	cl := kubeClient(kc)
+	until := time.Now().Add(kubeBudget)
+	cl.Transport = untilTransport{cl.Transport, until}
 	var ver struct {
 		GitVersion string `json:"gitVersion"`
 	}
@@ -7220,7 +7438,8 @@ func collectKube() *kubeInfo {
 	ki.Workloads = append(ki.Workloads, kubeReplicaWorkloads(cl, kc, "deployments", "Deployment")...)
 	ki.Workloads = append(ki.Workloads, kubeReplicaWorkloads(cl, kc, "statefulsets", "StatefulSet")...)
 	ki.Workloads = append(ki.Workloads, kubeDaemonsets(cl, kc)...)
-	ki.Pods, ki.PodsComplete = kubePods(cl, kc)
+	var later kubeLater // разбор падений - последним: логи пода отдает его нода, и мертвая молчит
+	ki.Pods, ki.PodsComplete = kubePods(cl, kc, &later)
 	// использование подов и нод по metrics-server, если он есть (нет - тихо без него)
 	if podUse, nodeUse := kubeMetrics(cl, kc); podUse != nil || nodeUse != nil {
 		for i := range ki.Pods {
@@ -7236,19 +7455,115 @@ func collectKube() *kubeInfo {
 	}
 	jobs, jobsOK := kubeJobList(cl, kc)
 	ki.JobsComplete = jobsOK
-	ki.CronJobs, ki.CronJobsComplete = kubeCronJobs(cl, kc, jobs, time.Now())
+	ki.CronJobs, ki.CronJobsComplete = kubeCronJobs(cl, kc, jobs, time.Now(), &later)
 	ki.FailedJobs = kubeFailedJobs(jobs, time.Now())
-	ki.NodePorts = kubeNodePorts(cl, kc)
-	ki.Volumes = kubeVolumes(cl, kc)
+	ki.NodePorts, ki.NodePortsComplete = kubeNodePorts(cl, kc)
+	ki.Volumes, ki.VolumesComplete = kubeVolumes(cl, kc)
 	// домены маршрутов кластера: стандартный Ingress + Gateway API HTTPRoute
-	ingHosts, ingRoutes := kubeIngressHosts(cl, kc)
-	gwHosts, gwRoutes := kubeGatewayHosts(cl, kc)
-	ki.ingressHosts = mergeSites(ingHosts, gwHosts)
-	// какие из них ведут на какой сервис: панель называет сайт в алерте 5xx пода
-	ki.RouteHosts = routeHostsFinal(ingRoutes, gwRoutes)
+	ingHosts, ingRoutes, ingErr := kubeIngressHosts(cl, kc)
+	gwHosts, gwRoutes, gwErr := kubeGatewayHosts(cl, kc)
+	// 403 на HTTPRoute (права старого kube-setup) - ответ, как и 404: этих маршрутов агент не видел никогда
+	ki.RoutesComplete = ingErr == nil && !kubeSilent(gwErr)
+	// половина маршрутов - не маршруты: по ней панель назвала бы не те сайты
+	if ki.routesRead = !kubeSilent(ingErr) && !kubeSilent(gwErr); ki.routesRead {
+		ki.ingressHosts = mergeSites(ingHosts, gwHosts)
+		// какие из них ведут на какой сервис: панель называет сайт в алерте 5xx пода
+		ki.RouteHosts = routeHostsFinal(ingRoutes, gwRoutes)
+	}
 	// куда эти домены ведут — для проверки сайтов в обход шлюза (probeSiteCluster)
 	kubeRefreshRoutes(cl, kc)
+	later.run(kc, until)
 	return ki
+}
+
+// kubeLater - разбор падений (события пода, хвост лога), отложенный до конца сбора кластера: разделы
+// отчета важнее, а лог kube-api берет у ноды пода, и если она умерла, запрос висит до таймаута.
+type kubeLater struct {
+	jobs []func(cl *http.Client)
+}
+
+const (
+	kubeLogBudget = 9 * time.Second // на весь разбор за отчет
+	kubeLogWait   = 4 * time.Second // на один запрос: две мертвые ноды за отчет, третья - в следующем
+	// столько не повторяем вопрос, который завис: и к ноде, и об этом завершении
+	kubeLogRetry = 7 * time.Minute
+	// отказ быстрее этого - не зависание (kube-api перезапускается, 429): спросим в следующем отчете
+	kubeLogSlow = time.Second
+)
+
+func (l *kubeLater) run(kc *kubeConf, until time.Time) {
+	if end := time.Now().Add(kubeLogBudget); end.Before(until) {
+		until = end
+	}
+	cl := kubeClient(kc)
+	cl.Timeout, cl.Transport = kubeLogWait, untilTransport{cl.Transport, until}
+	for _, f := range l.jobs {
+		if !time.Now().Before(until) {
+			return // не разобранное не запоминается и дождется следующего отчета
+		}
+		f(cl)
+	}
+}
+
+// Ноды, чей kubelet не отдал лог, и до какого времени их не спрашивать
+var kubeNodeMute = struct {
+	sync.Mutex
+	until map[string]time.Time
+}{until: map[string]time.Time{}}
+
+func kubeNodeMuted(node string) bool {
+	kubeNodeMute.Lock()
+	defer kubeNodeMute.Unlock()
+	t, ok := kubeNodeMute.until[node]
+	if ok && !time.Now().Before(t) {
+		delete(kubeNodeMute.until, node)
+		return false
+	}
+	return ok
+}
+
+// errNodeMuted - нода уже не отдала лог, и до конца kubeLogRetry ее не спрашиваем
+var errNodeMuted = errors.New("нода не отдает логи")
+
+// kubeHung - разбор, начатый в st, не получил ответа по делу и завис, а не отказал сразу
+func kubeHung(err error, st time.Time) bool {
+	return errors.Is(err, errNodeMuted) || kubeSilent(err) && time.Since(st) >= kubeLogSlow
+}
+
+// kubeLogTail - хвост лога пода с его ноды. Нода из kubeNodeMute - без запроса; зависла - попадает туда
+func kubeLogTail(cl *http.Client, kc *kubeConf, node, path string) (string, error) {
+	if node != "" && kubeNodeMuted(node) {
+		return "", errNodeMuted
+	}
+	st := time.Now()
+	b, err := kubeText(cl, kc, path)
+	// виновата нода, если kube-api сам сказал, что до нее не достучался, или прошел весь срок запроса.
+	// Оборванный раньше - это кончился общий срок разбора
+	took, code := time.Since(st), kubeCode(0)
+	if node != "" && kubeSilent(err) && (took >= kubeLogWait*9/10 || took >= kubeLogSlow && errors.As(err, &code)) {
+		kubeNodeMute.Lock()
+		kubeNodeMute.until[node] = time.Now().Add(kubeLogRetry)
+		kubeNodeMute.Unlock()
+	}
+	return b, err
+}
+
+func kubeText(cl *http.Client, kc *kubeConf, path string) (string, error) {
+	req, err := http.NewRequest("GET", strings.TrimRight(kc.Server, "/")+path, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+kc.Token)
+	resp, err := cl.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", kubeCode(resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	return string(b), err
 }
 
 // route_hosts: на ключ "ns/сервис" первые хосты по алфавиту и их общее число - панели хватает
@@ -7391,16 +7706,18 @@ func parseHTTPRouteHosts(d *kubeHTTPRouteList) ([]string, routeSet) {
 // прочие, где маршруты не в Ingress. Пробуем v1, затем v1beta1. Нет CRD/прав → 404 → пусто.
 // Только хосты маршрутов и имена backend-сервисов, без секретов. Требует
 // gateway.networking.k8s.io/httproutes (0.14). Второе значение - хосты по сервисам (route_hosts).
-func kubeGatewayHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet) {
-	parse := func(path string) ([]string, routeSet) {
+// Ошибка 404 - Gateway API в кластере нет.
+func kubeGatewayHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet, error) {
+	parse := func(path string) ([]string, routeSet, error) {
 		var d kubeHTTPRouteList
-		if kubeGet(cl, kc, path, &d) != nil {
-			return nil, nil
+		if err := kubeGet(cl, kc, path, &d); err != nil {
+			return nil, nil, err
 		}
-		return parseHTTPRouteHosts(&d)
+		h, r := parseHTTPRouteHosts(&d)
+		return h, r, nil
 	}
-	if h, r := parse("/apis/gateway.networking.k8s.io/v1/httproutes"); len(h) > 0 {
-		return h, r
+	if h, r, err := parse("/apis/gateway.networking.k8s.io/v1/httproutes"); len(h) > 0 || kubeSilent(err) {
+		return h, r, err
 	}
 	return parse("/apis/gateway.networking.k8s.io/v1beta1/httproutes")
 }
@@ -7472,19 +7789,20 @@ func parseIngressHosts(d *kubeIngressList) ([]string, routeSet) {
 // Требует networking.k8s.io/ingresses:list (kube-setup v0.13); на старом RBAC вернёт 403 —
 // просто отдаём пусто, не ломаемся. Только ХОСТЫ маршрутов и имена сервисов, без
 // секретов/TLS-содержимого. Второе значение - хосты по сервисам (route_hosts).
-func kubeIngressHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet) {
+func kubeIngressHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet, error) {
 	var d kubeIngressList
-	if kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &d) != nil {
-		return nil, nil
+	if err := kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &d); err != nil {
+		return nil, nil, err
 	}
-	return parseIngressHosts(&d)
+	h, r := parseIngressHosts(&d)
+	return h, r, nil
 }
 
 // kubeCronJobs — расписания заданий кластера (обычно единицы). Панель по ним понимает,
 // что дамп СУБД уже настроен, и следит за прогонами. Требует batch/cronjobs:get,list (kube-setup v2);
 // на старом RBAC запрос вернёт 403 и мы просто отдадим пусто — не ломаемся.
 // Второе значение - список прочитан целиком: без него пустой кластер не отличить от 403.
-func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Time) ([]kubeCronJob, bool) {
+func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Time, later *kubeLater) ([]kubeCronJob, bool) {
 	var d struct {
 		Metadata struct {
 			Continue string `json:"continue"`
@@ -7556,7 +7874,7 @@ func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Ti
 		if e, ok := evs[key]; ok {
 			cj.Ev = &e
 		}
-		cj.Last = kubeCronLast(cl, kc, cj, byCron[key], done[key], &lookups)
+		cj.Last = kubeCronLast(kc, cj, byCron[key], done[key], &lookups, later)
 		out = append(out, cj)
 	}
 	kubeCronForget(keep)
@@ -7687,8 +8005,9 @@ func kubeCronForget(keep map[string]bool) {
 // запроса): разом упавший десяток CronJob добирается в следующих отчетах
 const kubeCronLookups = 4
 
-// kubeCronLast - последний прогон CronJob: чем кончился, у упавшего - под, код и строка лога
-func kubeCronLast(cl *http.Client, kc *kubeConf, cj kubeCronJob, jobs []kubeJobItem, done kubeCronDone, lookups *int) *kubeCronRun {
+// kubeCronLast - последний прогон CronJob: чем кончился, у упавшего - под, код и строка лога (их
+// дописывает later)
+func kubeCronLast(kc *kubeConf, cj kubeCronJob, jobs []kubeJobItem, done kubeCronDone, lookups *int, later *kubeLater) *kubeCronRun {
 	key := cj.NS + "/" + cj.Name
 	kubeCronMu.Lock()
 	mem, known := kubeCronFail[key]
@@ -7714,52 +8033,55 @@ func kubeCronLast(cl *http.Client, kc *kubeConf, cj kubeCronJob, jobs []kubeJobI
 		return &r
 	}
 	if known && mem.Job == r.Job {
-		return &mem
+		if mem.retry.IsZero() || time.Now().Before(mem.retry) {
+			return &mem
+		}
+		r = mem // что узнали раньше, не теряем: лог спросим еще раз
 	}
 	if *lookups >= kubeCronLookups {
 		return &r
 	}
 	*lookups++
-	kubeCronPod(cl, kc, cj.NS, &r)
-	kubeCronMu.Lock()
-	kubeCronFail[key] = r
-	kubeCronMu.Unlock()
+	later.jobs = append(later.jobs, func(cl *http.Client) {
+		st := time.Now()
+		err := kubeCronPod(cl, kc, cj.NS, &r)
+		if r.retry = (time.Time{}); kubeSilent(err) {
+			if !kubeHung(err, st) {
+				return // отказал сразу - спросим в следующем отчете
+			}
+			r.retry = time.Now().Add(kubeLogRetry)
+		}
+		kubeCronMu.Lock()
+		kubeCronFail[key] = r
+		kubeCronMu.Unlock()
+	})
 	return &r
 }
 
 // kubeCronPod - под упавшего Job: его причина (OOMKilled, ImagePullBackOff, Evicted), код выхода
 // и строка из конца лога. Секреты из строки вырезаются: она уходит в отчет и в алерт
-func kubeCronPod(cl *http.Client, kc *kubeConf, ns string, r *kubeCronRun) {
+func kubeCronPod(cl *http.Client, kc *kubeConf, ns string, r *kubeCronRun) error {
 	var d struct{ Items []kubeJobPod }
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=%s", url.PathEscape(ns), url.QueryEscape("job-name="+r.Job))
-	if kubeGet(cl, kc, path, &d) != nil {
-		return
+	if err := kubeGet(cl, kc, path, &d); err != nil {
+		return err
 	}
-	cname := cronPodCause(d.Items, r)
+	cname, node := cronPodCause(d.Items, r)
 	if cname == "" {
-		return // контейнер не запускался (образ не скачался): лога нет
+		return nil // контейнер не запускался (образ не скачался): лога нет
 	}
-	lp := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?tailLines=40&container=%s",
-		url.PathEscape(ns), url.PathEscape(r.Pod), url.QueryEscape(cname))
-	req, err := http.NewRequest("GET", strings.TrimRight(kc.Server, "/")+lp, nil)
+	out, err := kubeLogTail(cl, kc, node, fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?tailLines=40&container=%s",
+		url.PathEscape(ns), url.PathEscape(r.Pod), url.QueryEscape(cname)))
 	if err != nil {
-		return
+		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+kc.Token)
-	resp, err := cl.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	r.Log = scrubSecrets(prevLogLine(string(b)))
+	r.Log = prevLogLine(out)
+	return nil
 }
 
 type kubeJobPod struct {
 	Metadata struct{ Name, CreationTimestamp string }
+	Spec     struct{ NodeName string }
 	Status   struct {
 		Reason            string
 		ContainerStatuses []struct {
@@ -7776,10 +8098,10 @@ type kubeJobPod struct {
 }
 
 // cronPodCause - причина по последнему поду Job (при backoffLimit их несколько, важна последняя
-// попытка): Evicted, ImagePullBackOff, OOMKilled, код выхода. Возвращает контейнер, чей лог читать
-func cronPodCause(pods []kubeJobPod, r *kubeCronRun) string {
+// попытка): Evicted, ImagePullBackOff, OOMKilled, код выхода. Возвращает контейнер, чей лог читать, и ноду пода
+func cronPodCause(pods []kubeJobPod, r *kubeCronRun) (string, string) {
 	if len(pods) == 0 {
-		return ""
+		return "", ""
 	}
 	best := 0
 	for i, p := range pods {
@@ -7806,7 +8128,7 @@ func cronPodCause(pods []kubeJobPod, r *kubeCronRun) string {
 			}
 		}
 	}
-	return cname
+	return cname, p.Spec.NodeName
 }
 
 // kubeCronDone - из события SawCompletedJob: каким кончился Job, даже если его уже удалили
@@ -7856,7 +8178,7 @@ func cronEventsOf(items []kubeCronEvent) (map[string]kubeCronEv, map[string]kube
 			continue
 		}
 		if old, ok := evs[key]; !ok || t >= old.T {
-			evs[key] = kubeCronEv{R: e.Reason, M: truncRunes(scrubSecrets(cleanLogLine(e.Message)), 200), T: t, W: e.Type == "Warning"}
+			evs[key] = kubeCronEv{R: e.Reason, M: cleanLogLine(e.Message), T: t, W: e.Type == "Warning"}
 		}
 	}
 	return evs, done
@@ -7895,12 +8217,19 @@ var (
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	secretURL   = regexp.MustCompile(`(://[^/\s:@"]*):[^/\s"]+@`) // и без логина, и с @ в пароле; не за кавычку строки JSON
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
+
+	// адрес с отрезанным концом: "@" после пароля нет. Порт (:5432) - не пароль, если за ним не многоточие
+	secretURLCut = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)?(://[^/\s:@"'\[]*:)([^\s"'@]+)`)
+	portLike     = regexp.MustCompile(`^(?:[$%{<*]|port\b|\d{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))`)
+	// docker://nginx:latest - образ и тег, file://C:/x - путь: пароля там нет
+	urlNoPass = regexp.MustCompile(`(?i)^(?:docker.*|oci|containerd|cri-o|podman|image|file)$`)
+	// у адреса сайта двоеточие и до пяти цифр - порт, и когда строку обрезали (http://x:8080...)
+	urlSite  = regexp.MustCompile(`(?i)^(?:https?|wss?|tcp[46]?|udp[46]?|grpc)$`)
+	portHead = regexp.MustCompile(`^\d{1,5}(?:$|[^\w])`)
 )
 
 func scrubSecrets(s string) string {
-	s = secretURL.ReplaceAllString(s, "$1:***@")
-	s = secretBear.ReplaceAllString(s, "$1 ***")
-	s = secretKV.ReplaceAllString(s, "${1}***")
+	s = scrubLog(s)
 	return secretToken.ReplaceAllStringFunc(s, func(m string) string {
 		// путь или имя через дефисы - не токен: в токене вперемешку буквы и цифры
 		if strings.Count(m, "/") > 2 || !strings.ContainsAny(m, "0123456789") ||
@@ -7927,23 +8256,64 @@ var (
 	}
 )
 
+// Имя ключа с паролем в аргументах команды: password, db-password, api-key
+const logFlagName = `(?:[a-z0-9-]*-)?(?:password|passwd|pass|passphrase|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)`
+
 // Пароли в аргументах внутри строки журнала (sudo пишет COMMAND=... целиком). У sshpass -p ПАРОЛЬ
 // и -pПАРОЛЬ - только среди опций самого sshpass (getopt "+f:d:p:P:heVv"), до команды, которую он
 // запускает: у ssh -p2221 - это порт. Значение в кавычках ('a b', "x") маскируется целиком
 var (
-	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--(?:password|passwd|pass|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)[^\s"']+`)
+	logSecretFlag = regexp.MustCompile(`(?i)((?:^|[\s\[("'=\x60])--?` + logFlagName + `\s+)('[^']*'?|"[^"]*"?|[^\s"']+)`)
+	// аргументы списком: ['--password', 'X'], ["--password","X"], в том числе внутри строки JSON (\")
+	logSecretList1 = regexp.MustCompile(`(?i)('--?` + logFlagName + `\\?'\s*,\s*\\?')([^']+)`)
+	logSecretList2 = regexp.MustCompile(`(?i)("--?` + logFlagName + `\\?"\s*,\s*\\?")([^"]+)`)
+	// после ключа не значение, а слова ошибки ("flag --token is required"), другой ключ или номер прохода
+	// (--pass 1). Список закрытый: что угодно другое считаем паролем
+	logNotSecret   = regexp.MustCompile(`(?i)^(?:--[a-z].*|\d{1,2}|(?:is|are|was|were|has|have|had|must|should|may|can|cannot|can't|could|will|would|do|does|did|doesn't|isn't|wasn't|not|or|and|but|to|for|from|with|without|in|on|of|at|by|the|an|as|if|when|because|instead|via|given|provided|specified|required|requires|needs|missing|expected|deprecated|unsupported|option|flag|argument|parameter|value)[.,:;!?)\]]*)$`)
+	logFlagOff     = regexp.MustCompile(`(?i)--?(?:no|ask|skip)-[a-z-]*\s+$`) // --no-password: значения у ключа нет
 	logSecretShort = regexp.MustCompile(`(\bredis-cli\b[^\n]*?\s-a\s+)[^\s"']+`)
 	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader)\b[^\n]*?\s-p)[^\s"']+`)
 	logSshpass     = regexp.MustCompile(`(\bsshpass(?:\s+-[hVve]*[fdP]\s*(?:'[^']*'|"[^"]*"|[^\s"']+)|\s+-[hVve]+)*\s+-[hVve]*p\s*)(?:'[^']*'|"[^"]*"|[^\s"']+)`)
 )
 
-// scrubLog - журнал системы без секретов. Тот же scrubSecrets, кроме правила длинных токенов:
+// scrubLog - журнал системы без секретов. Правила длинных токенов из scrubSecrets здесь нет:
 // в журнале это id контейнеров, юнитов и сессий, а без них журнал теряет смысл
 func scrubLog(s string) string {
+	list := func(re *regexp.Regexp) {
+		s = re.ReplaceAllStringFunc(s, func(m string) string {
+			p := re.FindStringSubmatch(m)
+			if strings.HasPrefix(p[2], "--") {
+				return m // следующий ключ, а не значение
+			}
+			if strings.HasSuffix(p[2], `\`) {
+				return p[1] + `***\`
+			}
+			return p[1] + "***"
+		})
+	}
+	list(logSecretList1)
+	list(logSecretList2)
 	s = secretURL.ReplaceAllString(s, "$1:***@")
+	s = secretURLCut.ReplaceAllStringFunc(s, func(m string) string {
+		p := secretURLCut.FindStringSubmatch(m)
+		if portLike.MatchString(p[3]) || urlNoPass.MatchString(p[1]) || urlSite.MatchString(p[1]) && portHead.MatchString(p[3]) {
+			return m
+		}
+		return p[1] + p[2] + "***"
+	})
 	s = secretBear.ReplaceAllString(s, "$1 ***")
 	s = secretKV.ReplaceAllString(s, "${1}***")
-	s = logSecretFlag.ReplaceAllString(s, "${1}***")
+	s = logSecretFlag.ReplaceAllStringFunc(s, func(m string) string {
+		p := logSecretFlag.FindStringSubmatch(m)
+		if logNotSecret.MatchString(p[2]) || logFlagOff.MatchString(p[1]) {
+			return m
+		}
+		// скобка, которая закрывает не значение, а то, в чем стоит ключ: [--password X], (use --password X)
+		if n := len(p[2]) - 1; n > 0 && strings.IndexByte("])", p[2][n]) >= 0 && !strings.ContainsAny(p[2], "[(") {
+			return p[1] + "***" + p[2][n:]
+		}
+		return p[1] + "***"
+	})
 	s = logSecretShort.ReplaceAllString(s, "${1}***")
 	s = logSshpass.ReplaceAllString(s, "${1}***")
 	return logMysqlP.ReplaceAllString(s, "${1}***")
@@ -8044,7 +8414,7 @@ func sshpassOpt(w string) (out string, next, pass bool) {
 // том на nfs/csi живёт вне ноды, и файловый бэкап его не заберёт в принципе.
 // Требует "" persistentvolumes:get,list (kube-setup v3); на старом RBAC вернётся 403 —
 // отдаём пусто и не ломаемся, как и с cronjobs.
-func kubeVolumes(cl *http.Client, kc *kubeConf) []kubeVolume {
+func kubeVolumes(cl *http.Client, kc *kubeConf) ([]kubeVolume, bool) {
 	var d struct {
 		Items []struct {
 			Metadata struct{ Name string }
@@ -8070,7 +8440,7 @@ func kubeVolumes(cl *http.Client, kc *kubeConf) []kubeVolume {
 		}
 	}
 	if kubeGet(cl, kc, "/api/v1/persistentvolumes", &d) != nil {
-		return nil
+		return nil, false
 	}
 	out := make([]kubeVolume, 0, len(d.Items))
 	for _, v := range d.Items {
@@ -8106,7 +8476,7 @@ func kubeVolumes(cl *http.Client, kc *kubeConf) []kubeVolume {
 		}
 		out = append(out, kv)
 	}
-	return out
+	return out, d.Items != nil
 }
 
 // kubeReplicaWorkloads — Deployment/StatefulSet: desired=spec.replicas, ready=status.readyReplicas.
@@ -8179,7 +8549,7 @@ func secretVarLike(n string) bool {
 	return false
 }
 
-func kubePods(cl *http.Client, kc *kubeConf) ([]kubePod, bool) {
+func kubePods(cl *http.Client, kc *kubeConf, later *kubeLater) ([]kubePod, bool) {
 	var d struct {
 		Metadata struct {
 			Continue string `json:"continue"`
@@ -8354,7 +8724,7 @@ func kubePods(cl *http.Client, kc *kubeConf) ([]kubePod, bool) {
 					kp.Last.Lim = c.Resources.Limits["memory"]
 				}
 			}
-			kubeLastExtra(cl, kc, &kp, now, &lookups)
+			kubeLastExtra(kc, &kp, now, &lookups, later)
 		}
 		kp.Ready = ready && p.Status.Phase == "Running"
 		out = append(out, kp)
@@ -8382,9 +8752,15 @@ const kubeLastLookups = 6
 // текущим отчетом и в конце его становится kubeLastSeen, поэтому ушедшие поды забываются.
 var (
 	kubeLastMu   sync.Mutex
-	kubeLastSeen = map[string]kubeLast{}
-	kubeLastNew  = map[string]kubeLast{}
+	kubeLastSeen = map[string]kubeLastMem{}
+	kubeLastNew  = map[string]kubeLastMem{}
 )
+
+// kubeLastMem - что нашли по завершению; retry - kube-api или нода не ответили, спросить не раньше
+type kubeLastMem struct {
+	kubeLast
+	retry time.Time
+}
 
 type kubeEvent struct {
 	Reason, Message, LastTimestamp, EventTime string
@@ -8392,49 +8768,70 @@ type kubeEvent struct {
 
 // kubeLastExtra дополняет прошлое завершение событиями пода (убит по пробе) и строкой из конца лога
 // прошлого запуска. Только для свежих завершений (события в кластере живут час) и один раз на
-// каждое: дальше берется из kubeLastSeen.
-func kubeLastExtra(cl *http.Client, kc *kubeConf, kp *kubePod, now time.Time, lookups *int) {
+// каждое: дальше берется из kubeLastSeen. Спрашивает later, когда разделы отчета уже собраны. Сразу
+// отказали - пустое не запоминаем и спросим в следующем отчете, зависли - через kubeLogRetry.
+func kubeLastExtra(kc *kubeConf, kp *kubePod, now time.Time, lookups *int, later *kubeLater) {
 	l := kp.Last
 	key := kp.uid + "/" + l.C + "/" + strconv.FormatInt(l.T, 10)
 	kubeLastMu.Lock()
 	got, ok := kubeLastSeen[key]
-	kubeLastMu.Unlock()
-	if !ok {
-		if l.T == 0 || now.Sub(time.Unix(l.T, 0)) > time.Hour || *lookups >= kubeLastLookups {
-			return
-		}
-		*lookups++
-		got = kubeLast{}
-		got.Probe, got.PMsg = kubeProbeKill(cl, kc, kp.NS, kp.Name, l.C, time.Unix(l.T, 0))
-		if l.R != "OOMKilled" {
-			got.Log = kubePrevLogLine(cl, kc, kp.NS, kp.Name, l.C)
-		}
+	if ok {
+		kubeLastNew[key] = got
 	}
-	kubeLastMu.Lock()
-	kubeLastNew[key] = got
 	kubeLastMu.Unlock()
 	l.Probe, l.PMsg, l.Log = got.Probe, got.PMsg, got.Log
+	if ok && (got.retry.IsZero() || now.Before(got.retry)) ||
+		l.T == 0 || now.Sub(time.Unix(l.T, 0)) > time.Hour || *lookups >= kubeLastLookups {
+		return
+	}
+	*lookups++
+	ns, name, node := kp.NS, kp.Name, kp.Node
+	later.jobs = append(later.jobs, func(cl *http.Client) {
+		st := time.Now()
+		var logErr error
+		probe, pmsg, evErr := kubeProbeKill(cl, kc, ns, name, l.C, time.Unix(l.T, 0))
+		if evErr == nil {
+			l.Probe, l.PMsg = probe, pmsg
+		}
+		if l.R != "OOMKilled" {
+			var line string
+			if line, logErr = kubePrevLogLine(cl, kc, node, ns, name, l.C); logErr == nil {
+				l.Log = line
+			}
+		}
+		mem := kubeLastMem{kubeLast: kubeLast{Probe: l.Probe, PMsg: l.PMsg, Log: l.Log}}
+		if kubeSilent(evErr) || kubeSilent(logErr) {
+			if !kubeHung(evErr, st) && !kubeHung(logErr, st) {
+				return
+			}
+			mem.retry = time.Now().Add(kubeLogRetry)
+		}
+		kubeLastMu.Lock()
+		kubeLastSeen[key] = mem
+		kubeLastMu.Unlock()
+	})
 }
 
 // kubeLastRotate - конец разбора подов: завершения подов, которых больше нет, забываем
 func kubeLastRotate() {
 	kubeLastMu.Lock()
-	kubeLastSeen, kubeLastNew = kubeLastNew, map[string]kubeLast{}
+	kubeLastSeen, kubeLastNew = kubeLastNew, map[string]kubeLastMem{}
 	kubeLastMu.Unlock()
 }
 
 // kubeProbeKill: kubelet убил контейнер по пробе ("Container frr failed liveness probe, will be
 // restarted") незадолго до завершения - какая проба и что она ответила последней.
-func kubeProbeKill(cl *http.Client, kc *kubeConf, ns, pod, c string, fin time.Time) (string, string) {
+func kubeProbeKill(cl *http.Client, kc *kubeConf, ns, pod, c string, fin time.Time) (string, string, error) {
 	var ev struct {
 		Items []kubeEvent
 	}
 	path := fmt.Sprintf("/api/v1/namespaces/%s/events?fieldSelector=%s", url.PathEscape(ns),
 		url.QueryEscape("involvedObject.name="+pod))
-	if kubeGet(cl, kc, path, &ev) != nil {
-		return "", ""
+	if err := kubeGet(cl, kc, path, &ev); err != nil {
+		return "", "", err
 	}
-	return probeKillOf(ev.Items, c, fin)
+	probe, msg := probeKillOf(ev.Items, c, fin)
+	return probe, msg, nil
 }
 
 // probeKillOf - разбор событий пода для kubeProbeKill (отдельно, чтобы проверить тестом)
@@ -8475,28 +8872,14 @@ func probeKillOf(items []kubeEvent, c string, fin time.Time) (string, string) {
 			msg, mt = strings.TrimSpace(strings.TrimPrefix(e.Message, pre)), t
 		}
 	}
-	return probe, truncRunes(msg, 160)
+	return probe, truncRunes(scrubSecrets(msg), 160)
 }
 
 // kubePrevLogLine - строка из конца лога прошлого запуска, с которой процесс вышел
-func kubePrevLogLine(cl *http.Client, kc *kubeConf, ns, pod, c string) string {
-	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?previous=true&tailLines=40&container=%s",
-		url.PathEscape(ns), url.PathEscape(pod), url.QueryEscape(c))
-	req, err := http.NewRequest("GET", strings.TrimRight(kc.Server, "/")+path, nil)
-	if err != nil {
-		return ""
-	}
-	req.Header.Set("Authorization", "Bearer "+kc.Token)
-	resp, err := cl.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return ""
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	return prevLogLine(string(b))
+func kubePrevLogLine(cl *http.Client, kc *kubeConf, node, ns, pod, c string) (string, error) {
+	b, err := kubeLogTail(cl, kc, node, fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?previous=true&tailLines=40&container=%s",
+		url.PathEscape(ns), url.PathEscape(pod), url.QueryEscape(c)))
+	return prevLogLine(b), err
 }
 
 var (
@@ -8527,6 +8910,8 @@ func prevLogLine(s string) string {
 	return cleanLogLine(last)
 }
 
+// cleanLogLine - строка из лога или события для отчета: без управляющих символов и секретов. Секреты - до
+// обрезки: у обрезанного адреса с паролем нет "@", и маска его не узнала бы.
 func cleanLogLine(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '\t' {
@@ -8537,7 +8922,7 @@ func cleanLogLine(s string) string {
 		}
 		return r
 	}, s)
-	return truncRunes(strings.TrimSpace(s), 200)
+	return truncRunes(strings.TrimSpace(scrubSecrets(s)), 200)
 }
 
 // kubeMetrics - использование подов (ns/имя) и нод по metrics.k8s.io, как kubectl top. Права на
@@ -8714,28 +9099,32 @@ func podUID(name string) string {
 	return uid
 }
 
-// kubeCapPods — приоритет проблемным подам, добор здоровыми до cap (не теряем аварии).
+// kubeCapPods - не больше cap подов, сначала те, без которых не увидеть беду: не работают сейчас; Failed
+// (выселенные и упавшие Job лежат сотнями); перезапускались или работают на этой ноде (по памяти и CPU
+// идут раздел "Память" и алерты); остальные. Отработавший под Job не готов всегда, это не беда: раньше
+// такие шли первыми и вытесняли упавший сервис.
 func kubeCapPods(pods []kubePod, cap int) []kubePod {
-	res := make([]kubePod, 0, cap)
-	var good []kubePod
+	if len(pods) <= cap {
+		return pods
+	}
+	var by [4][]kubePod
 	for _, p := range pods {
-		// поды этой ноды (с памятью) тоже не теряем: по ним раздел "Память" и алерт
-		if !p.Ready || p.Restarts > 0 || p.Mem > 0 || p.CPU > 0 || (p.Phase != "Running" && p.Phase != "Succeeded") {
-			res = append(res, p)
-		} else {
-			good = append(good, p)
+		n := 3
+		switch {
+		case p.Phase == "Failed":
+			n = 1
+		case p.Phase != "Succeeded" && (!p.Ready || p.Phase != "Running"):
+			n = 0
+		case p.Restarts > 0 || p.Mem > 0 || p.CPU > 0:
+			n = 2
 		}
+		by[n] = append(by[n], p)
 	}
-	for _, p := range good {
-		if len(res) >= cap {
-			break
-		}
-		res = append(res, p)
+	res := make([]kubePod, 0, len(pods))
+	for _, ps := range by {
+		res = append(res, ps...)
 	}
-	if len(res) > cap {
-		res = res[:cap]
-	}
-	return res
+	return res[:cap]
 }
 
 var kubePlural = map[string]string{
@@ -8892,20 +9281,7 @@ func kubePodLogs(cl *http.Client, kc *kubeConf, cmd kubeCommand) (bool, string) 
 }
 
 func postKubeResult(panelURL, token string, id int, ok bool, output string) {
-	body, _ := json.Marshal(map[string]any{"id": id, "ok": ok, "output": output})
-	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/kube-result", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := panelClient(15 * time.Second).Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "kervax-agent: kube-result не отправлен: %v\n", err)
-		return
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	postCmdResult(panelURL, token, "kube-result", id, ok, output)
 }
 
 // ============================ Backup (restic) ============================
@@ -8931,6 +9307,12 @@ func cleanEnv() []string {
 }
 
 func cmdOut(timeout time.Duration, name string, args ...string) string {
+	out, _ := cmdRun(timeout, name, args...)
+	return out
+}
+
+// cmdRun - то же и "не ответила к сроку"
+func cmdRun(timeout time.Duration, name string, args ...string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -8938,8 +9320,8 @@ func cmdOut(timeout time.Duration, name string, args ...string) string {
 	// systemd, а тот при NotifyAccess=main их отвергает и засоряет журнал строками
 	// «Got notification message from PID …» (десятки в минуту, реальные ошибки в них тонут)
 	cmd.Env = cleanEnv()
-	out, _ := cmd.Output()
-	return strings.TrimSpace(string(out))
+	out, err := childOut(cmd)
+	return strings.TrimSpace(string(out)), err != nil && ctx.Err() != nil
 }
 
 func firstLine(s string) string {
@@ -8951,8 +9333,9 @@ func firstLine(s string) string {
 
 // systemctlShow - значение одного свойства юнита. Без --value: его нет в systemd до 230
 // (219 на CentOS 7), там вызов падал и значение всегда было пустым
+// "" - systemd не ответил: у ответа есть "<свойство>=", даже когда юнита нет
 func systemctlShow(unit, prop string) string {
-	v, ok := strings.CutPrefix(firstLine(cmdOut(3*time.Second, "systemctl", "show", unit, "-p", prop)), prop+"=")
+	v, ok := strings.CutPrefix(firstLine(busOut(3*time.Second, "systemctl", "show", unit, "-p", prop)), prop+"=")
 	if !ok {
 		return ""
 	}
@@ -8963,20 +9346,22 @@ func systemctlShow(unit, prop string) string {
 // её runner метрик не пишет): время и длительность последнего прогона берём из systemd.
 // Человекочитаемые метки (`Sun 2026-07-19 05:05:35 MSK`) НЕ парсим — Go не резолвит такие
 // TZ-аббревиатуры. Считаем по МОНОТОННЫМ меткам (мкс от загрузки) + аптайм.
-func backupFromSystemd(bi *backupInfo, unit string) {
-	exitMono, err1 := strconv.ParseInt(systemctlShow(unit, "ExecMainExitTimestampMonotonic"), 10, 64)
+// false - systemd о времени не ответил.
+func backupFromSystemd(bi *backupInfo, unit string) bool {
+	said := systemctlShow(unit, "ExecMainExitTimestampMonotonic")
+	exitMono, err1 := strconv.ParseInt(said, 10, 64)
 	if err1 != nil || exitMono <= 0 {
-		return // сервис ещё ни разу не отработал
+		return said != "" // сервис ещё ни разу не отработал
 	}
 	up := uptime()
 	if up <= 0 {
-		return
+		return true
 	}
 	now := time.Now().Unix()
 	ts := (now - up) + exitMono/1_000_000
 	// защита от бессмыслицы (перевод часов, кривой аптайм): в будущее и в доисторию не верим
 	if ts <= 0 || ts > now+60 {
-		return
+		return true
 	}
 	bi.LastBackupTs = ts
 	bi.TsSource = "systemd"
@@ -8984,6 +9369,7 @@ func backupFromSystemd(bi *backupInfo, unit string) {
 	if err2 == nil && startMono > 0 && exitMono > startMono {
 		bi.DurationSec = (exitMono - startMono) / 1_000_000
 	}
+	return true
 }
 
 // fullBackupTiming — полная длительность ПОСЛЕДНЕГО запуска сервиса (дампы+restic) и его
@@ -9030,10 +9416,7 @@ func metricVal(content, name string) (float64, bool) {
 // readResticMetrics — самый свежий *.prom с restic_last_backup_* (по timestamp).
 func readResticMetrics(bi *backupInfo) {
 	var best int64 = -1
-	for _, d := range []string{
-		"/var/lib/node_exporter/textfile_collector",
-		"/var/lib/prometheus/node-exporter",
-	} {
+	for _, d := range resticPromDirs {
 		ents, _ := os.ReadDir(d)
 		for _, e := range ents {
 			if !strings.HasSuffix(e.Name(), ".prom") {
@@ -9156,90 +9539,72 @@ type dumpStat struct {
 	// включения «файлов нет» — норма, а не поломка (первый дамп в ближайший бэкап).
 	EnabledTs int64 `json:"enabled_ts,omitempty"`
 	ErrorTs   int64 `json:"error_ts,omitempty"` // last failed run; cleared after successful publication
+	// слова helper'а 0.61+: почему дамп не снялся (memory, frozen, nodb, stopped...), чего в последнем нет
+	// (routines, events, dbprops...), почему скрипт слота не обновлен (edited, unsafe...). Незнакомое - как есть
+	ErrorWhy string `json:"error_why,omitempty"`
+	Warn     string `json:"warn,omitempty"`
+	Legacy   string `json:"legacy,omitempty"`
+}
+
+// helperText - текст из файла helper'а: без секретов и управляющих знаков, не длиннее n
+func helperText(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
+		}
+		return r
+	}, truncRunes(s, 4*n))
+	return truncRunes(strings.TrimSpace(scrubLog(s)), n)
 }
 
 // collectBackup — nil, если следов restic-бэкапа нет (секции в панели не будет).
-func collectBackup() *backupInfo {
-	bins := []string{"/usr/local/lib/.restic/restic", "/usr/bin/restic", "/usr/local/bin/restic"}
-	timers := []string{"systemd-rest.timer", "restic-backup.timer", "restic.timer"}
+// false - есть ли бэкап, не узнали.
+func collectBackup() (*backupInfo, bool) {
+	return mergeBackup(findBackup(), askBackupUnits())
+}
+
+// Где искать restic, юниты и метрики. var: тесты подменяют пути
+var (
+	resticBins     = []string{"/usr/local/lib/.restic/restic", "/usr/bin/restic", "/usr/local/bin/restic"}
+	backupUnitDir  = "/etc/systemd/system"
+	backupUnitDirs = []string{backupUnitDir, "/usr/lib/systemd/system", "/lib/systemd/system"}
+	resticPromDirs = []string{"/var/lib/node_exporter/textfile_collector", "/var/lib/prometheus/node-exporter"}
+)
+
+var backupTimers = []string{"systemd-rest.timer", "restic-backup.timer", "restic.timer"}
+
+// backupFound - бэкап по файлам ноды, без единой команды: виден и при зависшем systemd. Есть ли бэкап,
+// когда и чем кончился последний прогон (метрика), решается здесь.
+type backupFound struct {
+	bi                     backupInfo
+	restic, timer, service string
+	config                 bool
+}
+
+func findBackup() backupFound {
 	services := []string{"systemd-rest.service", "restic-backup.service", "restic.service"}
 	configs := []string{"/etc/systemd-resta.conf", "/etc/systemd-rest.conf", "/etc/restic.env", "/etc/restic-backup.env"}
-
-	bi := &backupInfo{}
-	for _, p := range bins {
+	var f backupFound
+	for _, p := range resticBins {
 		if fi, err := os.Stat(p); err == nil && fi.Mode()&0o111 != 0 {
-			bi.ResticFound = true
-			bi.ResticVersion = firstLine(cmdOut(3*time.Second, p, "version"))
+			f.restic = p
 			break
 		}
 	}
-	var timerUnit string
-	for _, t := range timers {
-		if fileExists("/etc/systemd/system/"+t) || strings.Contains(cmdOut(3*time.Second, "systemctl", "list-unit-files", "--no-legend", t), t) {
-			timerUnit = t
+	for _, t := range backupTimers {
+		if slices.ContainsFunc(backupUnitDirs, func(d string) bool { return fileExists(filepath.Join(d, t)) }) {
+			f.timer = t
 			break
 		}
 	}
-	if timerUnit != "" {
-		bi.Configured = true
-		bi.TimerEnabled = cmdOut(3*time.Second, "systemctl", "is-enabled", timerUnit) == "enabled"
-		bi.TimerActive = cmdOut(3*time.Second, "systemctl", "is-active", timerUnit) == "active"
-	}
-	var serviceUnit string
 	for _, s := range services {
-		if fileExists("/etc/systemd/system/" + s) {
-			serviceUnit = s
-			bi.ServiceResult = systemctlShow(s, "Result")
+		if fileExists(filepath.Join(backupUnitDir, s)) {
+			f.service = s
 			break
 		}
 	}
-	configFound := false
-	for _, f := range configs {
-		if fileExists(f) {
-			configFound = true
-			break
-		}
-	}
-	readResticMetrics(bi)
-	// метрики нет (старая ансибл-раскладка её не пишет) → берём время прогона из systemd,
-	// иначе панель показывала бы «—» и не видела протухания у полностью рабочего бэкапа
-	if !bi.MetricPresent && serviceUnit != "" {
-		backupFromSystemd(bi, serviceUnit)
-	}
-	// полная длительность (дампы + restic) — всегда из systemd, даже когда время берём из
-	// prom-метрики: та знает только restic-фазу, а нам нужно сколько шёл весь запуск
-	if serviceUnit != "" {
-		fullBackupTiming(bi, serviceUnit)
-	}
-
-	// helper может стоять и БЕЗ файлового бэкапа — тогда единственный признак это его
-	// конфиг-файл, где лежат manageable и включённые ЛОКАЛЬНЫЕ дампы (свой таймер).
-	// Раньше блок в таком случае не отправлялся вовсе: панель не видела ни helper'а,
-	// ни снятых дампов и предлагала поставить то, что уже стоит.
-	helperCfg := fileExists(backupConfigFile)
-	bi.Present = bi.ResticFound || bi.Configured || configFound || bi.MetricPresent || helperCfg
-	if !bi.Present {
-		return nil
-	}
-	// Заметки — только про СЛОМАННЫЙ файловый бэкап. Если блок отдаём лишь ради helper'а
-	// и локальных дампов, «restic не найден» читалось бы как поломка, хотя файлового
-	// бэкапа тут и не планировалось.
-	if bi.ResticFound || bi.Configured || configFound || bi.MetricPresent {
-		if !bi.ResticFound {
-			bi.Notes = append(bi.Notes, "restic бинарь не найден")
-		}
-		if timerUnit == "" {
-			bi.Notes = append(bi.Notes, "таймер бэкапа не найден")
-		}
-		if !bi.MetricPresent {
-			if bi.TsSource == "systemd" {
-				bi.Notes = append(bi.Notes,
-					"метрики restic нет (старый runner) — время и длительность взяты из systemd")
-			} else {
-				bi.Notes = append(bi.Notes, "метрика restic не найдена")
-			}
-		}
-	}
+	f.config = slices.ContainsFunc(configs, fileExists)
+	readResticMetrics(&f.bi)
 	// обогащение конфигом (Фаза 2): его пишет root-таймер (backup-setup.sh) в файл,
 	// т.к. агент под NoNewPrivileges не может sudo. Без файла — бэкап виден по статусу,
 	// просто без управления.
@@ -9251,21 +9616,153 @@ func collectBackup() *backupInfo {
 			Schedule      string     `json:"schedule"`
 			Includes      []string   `json:"includes"`
 			Excludes      []string   `json:"excludes"`
+			Missing       []string   `json:"missing"`
 			RepoDest      string     `json:"repo_dest"`
 			Dumps         []dumpStat `json:"dumps"`
 		}
 		if json.Unmarshal(b, &cfg) == nil && cfg.Manageable {
-			bi.Manageable = true
-			bi.HelperVersion = cfg.HelperVersion
-			bi.Mode = cfg.Mode
-			bi.Schedule = cfg.Schedule
-			bi.Includes = cfg.Includes
-			bi.Excludes = cfg.Excludes
-			bi.RepoDest = cfg.RepoDest
-			bi.Dumps = cfg.Dumps
+			f.bi.Manageable = true
+			f.bi.HelperVersion = cfg.HelperVersion
+			f.bi.Mode = cfg.Mode
+			f.bi.Schedule = cfg.Schedule
+			f.bi.Includes = cfg.Includes
+			f.bi.Excludes = cfg.Excludes
+			f.bi.RepoDest = cfg.RepoDest
+			f.bi.Dumps = cfg.Dumps
+			for i := range f.bi.Dumps {
+				d := &f.bi.Dumps[i]
+				d.ErrorWhy, d.Warn, d.Legacy = helperText(d.ErrorWhy, 64), helperText(d.Warn, 64), helperText(d.Legacy, 64)
+			}
+			for _, p := range cfg.Missing[:min(len(cfg.Missing), 50)] {
+				f.bi.Missing = append(f.bi.Missing, helperText(p, 256))
+			}
 		}
 	}
-	return bi
+	return f
+}
+
+// backupUnits - то, что о бэкапе говорят команды: restic и systemd. Нулевое значение - не ответили
+type backupUnits struct {
+	version         string
+	timer           string // таймер не из файлов backupUnitDirs: его видит только systemd
+	known           bool   // есть ли такой таймер, systemd ответил
+	enabled, active *bool
+	bi              backupInfo // итог и время последнего запуска юнита
+	ran             bool       // об итоге и времени systemd ответил
+}
+
+// backupRun - последний ответ systemd о запуске юнита. Метрики restic на ноде может не быть, и тогда
+// итог и время знает только он: пустые вместо них панель прочла бы как "не упал"
+var backupRun struct {
+	sync.Mutex
+	service string
+	bi      backupInfo
+}
+
+func keptBackupRun(service string) backupInfo {
+	backupRun.Lock()
+	defer backupRun.Unlock()
+	if backupRun.service != service {
+		return backupInfo{}
+	}
+	return backupRun.bi
+}
+
+func askBackupUnits() backupUnits {
+	f := findBackup()
+	u := backupUnits{timer: f.timer, known: true}
+	if f.restic != "" {
+		u.version = firstLine(cmdOut(3*time.Second, f.restic, "version"))
+	}
+	if u.timer == "" {
+		for _, t := range backupTimers {
+			out, ok := busAnswer(3*time.Second, "systemctl", "list-unit-files", "--no-legend", t)
+			if strings.Contains(out, t) {
+				u.timer, u.known = t, true
+				break
+			}
+			u.known = u.known && ok
+		}
+	}
+	if u.timer != "" {
+		u.enabled = busIs("enabled", "systemctl", "is-enabled", u.timer)
+		// ссылку, по которой таймер стартует с системой, видно и без systemd
+		if u.enabled == nil && fileExists(filepath.Join(backupUnitDir, "timers.target.wants", u.timer)) {
+			on := true
+			u.enabled = &on
+		}
+		u.active = busIs("active", "systemctl", "is-active", u.timer)
+	}
+	if f.service != "" {
+		u.bi.ServiceResult = systemctlShow(f.service, "Result")
+		// метрики нет (старая ансибл-раскладка её не пишет) → берём время прогона из systemd,
+		// иначе панель показывала бы «—» и не видела протухания у полностью рабочего бэкапа.
+		// Без итога время не отдаем: панель прочла бы пустой итог как "не упал"
+		if u.bi.ServiceResult != "" {
+			u.ran = f.bi.MetricPresent || backupFromSystemd(&u.bi, f.service)
+		} else if _, err := exec.LookPath("systemctl"); err != nil {
+			u.ran = true // systemd на ноде нет: спросить некого, и ответа не будет
+		}
+		// полная длительность (дампы + restic) — всегда из systemd, даже когда время берём из
+		// prom-метрики: та знает только restic-фазу, а нам нужно сколько шёл весь запуск
+		fullBackupTiming(&u.bi, f.service)
+		if u.ran && !f.bi.MetricPresent {
+			backupRun.Lock()
+			backupRun.service, backupRun.bi = f.service, u.bi
+			backupRun.Unlock()
+		}
+	}
+	return u
+}
+
+// mergeBackup - блок бэкапа из того, что на диске, и того, что сказал systemd. false - по файлам не видно,
+// есть ли бэкап или чем он кончился (нет метрики restic), а systemd молчит.
+func mergeBackup(f backupFound, u backupUnits) (*backupInfo, bool) {
+	bi := f.bi
+	blind := f.service != "" && !bi.MetricPresent && !u.ran
+	if blind {
+		u.bi = keptBackupRun(f.service)
+	}
+	timer := f.timer
+	if timer == "" {
+		timer = u.timer
+	}
+	bi.ResticFound, bi.ResticVersion, bi.Configured = f.restic != "", u.version, timer != ""
+	bi.TimerEnabled, bi.TimerActive = u.enabled, u.active
+	bi.ServiceResult, bi.FullDurationSec, bi.StartedTs = u.bi.ServiceResult, u.bi.FullDurationSec, u.bi.StartedTs
+	if !bi.MetricPresent && u.bi.TsSource != "" {
+		bi.LastBackupTs, bi.DurationSec, bi.TsSource = u.bi.LastBackupTs, u.bi.DurationSec, u.bi.TsSource
+	}
+	known := !blind && (u.known || bi.Configured || bi.ResticFound && bi.MetricPresent)
+	// helper может стоять и БЕЗ файлового бэкапа — тогда единственный признак это его
+	// конфиг-файл, где лежат manageable и включённые ЛОКАЛЬНЫЕ дампы (свой таймер).
+	// Раньше блок в таком случае не отправлялся вовсе: панель не видела ни helper'а,
+	// ни снятых дампов и предлагала поставить то, что уже стоит.
+	helperCfg := fileExists(backupConfigFile)
+	bi.Present = bi.ResticFound || bi.Configured || f.config || bi.MetricPresent || helperCfg
+	if !bi.Present {
+		return nil, known
+	}
+	// Заметки — только про СЛОМАННЫЙ файловый бэкап. Если блок отдаём лишь ради helper'а
+	// и локальных дампов, «restic не найден» читалось бы как поломка, хотя файлового
+	// бэкапа тут и не планировалось.
+	if bi.ResticFound || bi.Configured || f.config || bi.MetricPresent {
+		if !bi.ResticFound {
+			bi.Notes = append(bi.Notes, "restic бинарь не найден")
+		}
+		if timer == "" && u.known {
+			bi.Notes = append(bi.Notes, "таймер бэкапа не найден")
+		}
+		if !bi.MetricPresent {
+			if bi.TsSource == "systemd" {
+				bi.Notes = append(bi.Notes,
+					"метрики restic нет (старый runner) — время и длительность взяты из systemd")
+			} else {
+				bi.Notes = append(bi.Notes, "метрика restic не найдена")
+			}
+		}
+	}
+	return &bi, known
 }
 
 // Привилегированные бэкап-операции идут ЧЕРЕЗ ФАЙЛЫ, а не sudo: агент под
@@ -9273,7 +9770,8 @@ func collectBackup() *backupInfo {
 // stats/config в *-json, а команды агент кладёт в спул backup-req, где их исполняет
 // root-процессор (path-unit) и пишет ответ в backup-res. Агент остаётся полностью изолирован.
 var backupStatsFile = "/var/lib/kervax/backupserver.json" // var: тесты подменяют путь
-const backupConfigFile = "/var/lib/kervax/backup-config.json"
+
+var backupConfigFile = "/var/lib/kervax/backup-config.json" // var: тесты подменяют путь
 const backupReqDir = "/var/lib/kervax/backup-req"
 const backupResDir = "/var/lib/kervax/backup-res"
 const bsrvReqDir = "/var/lib/kervax/bsrv-req" // спул бэкап-СЕРВЕРА (провижининг клиентов/tls)
@@ -10148,32 +10646,7 @@ func spoolInFor(reqDir, resDir string, cmdID int, lines []string, helper string,
 }
 
 func postBackupResult(panelURL, token string, id int, ok bool, output string) {
-	body, _ := json.Marshal(map[string]any{"id": id, "ok": ok, "output": output})
-	// большой ответ (журнал, разбор места) - сжатым: нода за DPI не протолкнет десятки КБ
-	gz := len(body) > 8<<10
-	if gz {
-		var buf bytes.Buffer
-		zw := gzip.NewWriter(&buf)
-		zw.Write(body)
-		zw.Close()
-		body = buf.Bytes()
-	}
-	req, err := http.NewRequest("POST", strings.TrimRight(panelURL, "/")+"/api/agent/backup-result", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if gz {
-		req.Header.Set("Content-Encoding", "gzip")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := panelClient(15 * time.Second).Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "kervax-agent: backup-result не отправлен: %v\n", err)
-		return
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	postCmdResult(panelURL, token, "backup-result", id, ok, output)
 }
 
 // panelURLOK - панель только по https: токен сервера уходит в каждом запросе, а с ним панель
@@ -10283,8 +10756,23 @@ func send(url, token string, r report) (config, error) {
 	if resp.StatusCode != 200 {
 		return config{}, fmt.Errorf("панель ответила %d", resp.StatusCode)
 	}
+	return readConfigReply(resp.Body)
+}
+
+// readConfigReply - ответ панели на отчет. 200 с чужой страницей (прокси, заглушка провайдера) или
+// оборванный - не принятый отчет: иначе агент месяцами слал бы их в пустоту, а страж по результату
+// (maxSilence) молчал. Поле незнакомого типа - не повод: панель любой версии отвечает объектом, и
+// остальные поля из него берутся.
+func readConfigReply(r io.Reader) (config, error) {
 	var c config
-	json.NewDecoder(resp.Body).Decode(&c)
+	err := json.NewDecoder(r).Decode(&c)
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) && te.Field != "" {
+		err = nil
+	}
+	if err != nil {
+		return config{}, fmt.Errorf("ответ панели не разобрать: %w", err)
+	}
 	return c, nil
 }
 
@@ -10405,7 +10893,7 @@ func shutdownKind() string {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "systemctl", args...)
 		cmd.Env = cleanEnv()
-		out, err := cmd.Output()
+		out, err := childOut(cmd)
 		return string(out), err
 	}
 	// не под systemd (контейнер, другой init) - спросить некого, считаем остановкой агента
@@ -10783,11 +11271,12 @@ func main() {
 	// слепая зона, которую страж и закрывает (первая версия 1.86 на той ноде так
 	// и не сработала: цикл жил, отчёты не доходили, страж ждал своей очереди).
 	const maxSilence = 10 * time.Minute
+	// время - от старта по монотонным часам: перевод часов на час вперед не "час без отчетов"
 	lastOK := &atomic.Int64{}
-	lastOK.Store(time.Now().Unix())
+	lastOK.Store(int64(time.Since(agentStart)))
 	go func() {
 		for range time.Tick(30 * time.Second) {
-			if time.Since(time.Unix(lastOK.Load(), 0)) > maxSilence {
+			if time.Since(agentStart)-time.Duration(lastOK.Load()) > maxSilence {
 				fmt.Fprintf(os.Stderr,
 					"kervax-agent: панель не приняла ни одного отчёта за %s — перезапуск через systemd\n",
 					maxSilence)
@@ -10796,12 +11285,15 @@ func main() {
 		}
 	}()
 
-	for {
-		sdNotify("WATCHDOG=1") // прогресс цикла для systemd-watchdog (юнит: WatchdogSec)
-		select {               // «кик» Go-вотчдогу (быстрый путь, 90с): цикл жив
+	alive := func() { // «кик» Go-вотчдогу (быстрый путь, 90с): цикл жив
+		select {
 		case kick <- struct{}{}:
 		default:
 		}
+	}
+	for {
+		sdNotify("WATCHDOG=1") // прогресс цикла для systemd-watchdog (юнит: WatchdogSec)
+		alive()
 		// слив перед exec самообновления закончен: отчет уже за новым процессом
 		r, cur, cfg, err, ok := reportOnce(url, token, prev)
 		if !ok {
@@ -10812,9 +11304,9 @@ func main() {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "kervax-agent: отправка не удалась: %v\n", err)
 		} else {
-			lastOK.Store(time.Now().Unix()) // отчёт реально принят панелью
-			trialReportOK()                 // проба, что продержалась, становится штатной
-			pkgEvDrop(len(r.PkgEv))         // события журнала дошли - из очереди их
+			lastOK.Store(int64(time.Since(agentStart))) // отчёт реально принят панелью
+			trialReportOK()                             // проба, что продержалась, становится штатной
+			pkgEvDrop(len(r.PkgEv))                     // события журнала дошли - из очереди их
 			// пока часы в эту загрузку не подтверждены синхронизацией, раз в 15 минут спрашиваем
 			// (selfupdate.go): иначе первый же откат часов синхронизацией сдвинул бы отметку на любую величину
 			if !otaConfirmed.Load() && time.Since(otaAsked) > 15*time.Minute {
@@ -10917,6 +11409,7 @@ func main() {
 			}
 		}
 		tasks.done()
+		alive() // пауза между отчетами - не часть зависшего сбора
 		time.Sleep(interval)
 	}
 }
@@ -11552,7 +12045,8 @@ func aptSimulate() (int, int, bool) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "apt-get", "-s", "-q", "-o", "Debug::NoLocking=true", "dist-upgrade")
 	cmd.Env = append(cleanEnv(), "LC_ALL=C")
-	b, err := cmd.Output()
+	cmd.WaitDelay = childLongDelay
+	b, err := childOut(cmd)
 	if err != nil {
 		return 0, 0, false
 	}
@@ -11842,7 +12336,8 @@ func collectPkgs(prev *pkgList) *pkgList {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		cmd := exec.CommandContext(ctx, "rpm", "-qa", "--qf", "%{NAME}\\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\\n")
 		cmd.Env = cleanEnv() // HOME не в /tmp: rpm читает ~/.rpmmacros
-		out, err := cmd.Output()
+		cmd.WaitDelay = childLongDelay
+		out, err := childOut(cmd)
 		cancel()
 		if err == nil {
 			items = parseRpmQa(out)
@@ -12078,7 +12573,7 @@ func kubeFailedJobs(jobs []kubeJobItem, now time.Time) []kubeJob {
 }
 
 // kubeNodePorts - порты сервисов NodePort и LoadBalancer: они открыты на каждой ноде кластера
-func kubeNodePorts(cl *http.Client, kc *kubeConf) []kubeNodePort {
+func kubeNodePorts(cl *http.Client, kc *kubeConf) ([]kubeNodePort, bool) {
 	var d struct {
 		Items []struct {
 			Metadata struct{ Name, Namespace string }
@@ -12093,7 +12588,7 @@ func kubeNodePorts(cl *http.Client, kc *kubeConf) []kubeNodePort {
 		}
 	}
 	if kubeGet(cl, kc, "/api/v1/services", &d) != nil {
-		return nil
+		return nil, false
 	}
 	var out []kubeNodePort
 	for _, s := range d.Items {
@@ -12108,10 +12603,10 @@ func kubeNodePorts(cl *http.Client, kc *kubeConf) []kubeNodePort {
 				Port: p.Port, NodePort: p.NodePort, Proto: p.Protocol})
 		}
 		if len(out) >= 100 {
-			break
+			return out, false
 		}
 	}
-	return out
+	return out, d.Items != nil
 }
 
 // Связь с другими серверами (агент 2.31). Панель присылает адреса host:port, агент раз в
@@ -12677,19 +13172,32 @@ func llmEngine(args []string) (llmProc, bool) {
 var llmMarks = [][]byte{[]byte("vllm"), []byte("sglang"), []byte("text-embeddings-router"), []byte("litellm")}
 
 // llmScan - процессы LLM-сервисов: командные строки всех процессов, разбираются только те, где
-// есть имя движка
+// есть имя движка. llmKnown - найденные в прошлый раз по pid (под llmState): модель с зависшего NFS держит
+// память процесса занятой, и командная строка не читается, хотя сервис на месте.
+var llmKnown = map[int]llmProc{}
+
 func llmScan(proc string) []llmProc {
 	ents, err := os.ReadDir(proc)
 	if err != nil {
 		return nil
 	}
 	var out []llmProc
+	was := llmKnown
+	llmKnown = map[int]llmProc{}
+	defer func() {
+		for _, p := range out {
+			llmKnown[p.pid] = p
+		}
+	}()
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
 			continue
 		}
-		b, err := os.ReadFile(proc + "/" + e.Name() + "/cmdline")
+		b, err := readCmdline(proc + "/" + e.Name() + "/cmdline")
+		if p, ok := was[pid]; ok && errors.Is(err, os.ErrDeadlineExceeded) {
+			out = append(out, p)
+		}
 		if err != nil || len(b) == 0 {
 			continue
 		}

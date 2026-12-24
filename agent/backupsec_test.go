@@ -275,7 +275,7 @@ func TestKubeCredPlainValueWithoutSecrets(t *testing.T) {
 		}}})
 	}))
 	defer srv.Close()
-	pods, _ := kubePods(srv.Client(), &kubeConf{Server: srv.URL})
+	pods, _ := kubePods(srv.Client(), &kubeConf{Server: srv.URL}, &kubeLater{})
 	if len(pods) != 1 || pods[0].Cred == nil {
 		t.Fatalf("pods %+v", pods)
 	}
@@ -336,7 +336,7 @@ func TestKubeCredLongPlainValueKept(t *testing.T) {
 		}}})
 	}))
 	defer srv.Close()
-	pods, _ := kubePods(srv.Client(), &kubeConf{Server: srv.URL})
+	pods, _ := kubePods(srv.Client(), &kubeConf{Server: srv.URL}, &kubeLater{})
 	if len(pods) != 1 || pods[0].Cred == nil {
 		t.Fatalf("pods %+v", pods)
 	}

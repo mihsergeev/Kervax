@@ -79,6 +79,7 @@ from app import dump_reason
 from app import fleet_rollout
 from app import oom as oom_mod
 from app import software as software_mod
+from app import uncollected
 from app.collector import BACKUP_DEPLOY_TIMEOUT, CONTAINER_COMMAND_TIMEOUT, _muted, _ver_tuple, command_expired
 from app.collector import GRAFANA_IMAGE as _GRAFANA_IMAGE, db_image_is as _image_is
 from app.disk_forecast import disk_inventory
@@ -4658,6 +4659,8 @@ async def agent_report(
         | ({"ipct": round((d.get("inodes_used") or 0) / d["inodes"] * 100, 1)} if d.get("inodes") else {})
         for d in disks
     ]
+    if "disks" in uncollected.sources({uncollected.KEY: body.uncollected}):
+        disks_pct = []  # список прежний, а не свежий: точки на графике и в прогноз не идут
     disk_pct = max((d["pct"] for d in disks_pct), default=None)
     tot = body.mem_total or 0
     oom_delta, oom_pend = oom_mod.counter_step(server.last_report or {}, body)
@@ -4812,6 +4815,10 @@ async def agent_report(
     # команды кронов, строки логов, ошибки задач и воркеров - без секретов: helper старой версии
     # на ноде прятал не все (app/secret_masks.py)
     clean_helper_report(report_dict)
+    if report_dict.get("backup"):
+        report_dict["backup"] = backup_state.clean_reasons(report_dict["backup"])
+    # чего агент не узнал - из прежнего отчета, а не пустотой
+    uncollected.carry(prev_rep, report_dict, now.timestamp())
     # отчет, собранный до перевода на https, не возвращает старый http-адрес
     backup_target.carry(prev_rep, report_dict, now.timestamp())
     # убийства, которые еще не попали в точку графика (точка пишется раз в минуту)

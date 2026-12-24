@@ -141,6 +141,17 @@ const PHRASES: Rule[] = [
   // кривой отчет агента (app/report_data.py)
   [/часть данных отчета агента не разобралась \(([^)]*)\) и не показана/g,
     'part of the agent report data could not be parsed ($1) and is not shown'],
+  // чего агент не узнал (app/uncollected.py): сначала названия источников, потом вся строка
+  [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)бэкап/g, 'backup'],
+  [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)часы/g, 'clock'],
+  [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)диски/g, 'disks'],
+  [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)LLM-сервисы/g, 'LLM services'],
+  [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)очереди и базы/g, 'queues and databases'],
+  [/агент давно не может собрать: (.+?) - показано прежнее/g, 'the agent has not been able to collect for a while: $1 - showing earlier data'],
+  [/агент уже (\d+) ч не может собрать: (.+?) - показано прежнее, алерты по этим данным ждут/g,
+    'the agent has not been able to collect for $1 h: $2 - showing earlier data, alerts on it are on hold'],
+  [/на сервере, скорее всего, завис systemd или диск: проверьте systemctl status и df/g,
+    'systemd or a disk on the server probably hangs: check systemctl status and df'],
   [/часть отчета агента не принята/g, 'part of the agent report was not accepted'],
   // раздел только для чтения (app/fs_readonly.py): "раздел <точка> (<устройство>, <ФС>) ...", точка бывает
   // с пробелом, а разделов в строке бывает несколько через "; "

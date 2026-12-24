@@ -27,7 +27,7 @@ import time
 
 from app import tg_fmt
 from app.compose_cmd import (
-    COMPOSE_NAME, CONTAINER, IMAGE_REF, Cmd, containers, guard, image_is, label_files, sed_find, sed_repl,
+    COMPOSE_NAME, CONTAINER, IMAGE_REF, Cmd, containers, guard, image_is, label_files, sed_find, sed_repl, uninspected,
 )
 from app.disk_fix import bad_chars, bad_line, clean, safe_path
 
@@ -197,7 +197,8 @@ def known(rep: dict) -> bool:
     dk = (rep or {}).get("docker")
     cs = dk.get("containers") if isinstance(dk, dict) else None
     return isinstance(cs, list) and all(isinstance(c, dict) for c in cs) and not any(
-        c.get("state") == "running" and "binds" in c["odd"] and image_kind(str(c.get("image") or "")) for c in containers(rep))
+        c.get("state") == "running" and ("binds" in c["odd"] or uninspected(dk, c)) and image_kind(str(c.get("image") or ""))
+        for c in containers(rep))
 
 
 # Сборка образа внешнего прокси старше этого - пора обновлять: он смотрит в интернет, а за год в

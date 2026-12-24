@@ -41,7 +41,7 @@ func TestPodInventoryCompleteness(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"continue": tc.more}, "items": items})
 			}))
 			defer srv.Close()
-			_, complete := kubePods(srv.Client(), &kubeConf{Server: srv.URL})
+			_, complete := kubePods(srv.Client(), &kubeConf{Server: srv.URL}, &kubeLater{})
 			if complete != tc.complete {
 				t.Fatalf("complete=%v want %v", complete, tc.complete)
 			}

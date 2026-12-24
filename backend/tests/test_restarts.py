@@ -12,7 +12,7 @@ NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
 
 
 def _rep(rc=0, pod_rc=0, access=True):
-    return {"docker": {"access": access, "containers_complete": access, "containers": [{"name": "web", "state": "running", "restarts": rc}]},
+    return {"docker": {"access": access, "containers_complete": access, "containers": [{"name": "web", "state": "running", "restarts": rc, "compose": {}}]},
             "kube": {"access": True, "pods_complete": True, "pods": [{"ns": "shop", "name": "api-7f9", "owner": "ReplicaSet", "phase": "Running",
                                "ready": True, "restarts": pod_rc},
                               {"ns": "shop", "name": "migrate-x", "owner": "Job", "restarts": 9}]}}
@@ -48,6 +48,26 @@ def test_update_keeps_counters_when_the_source_is_missing():
     st = restarts.update(st, {"docker": {"access": True, "containers": []}, "kube": {"pods": []}},
                          NOW + timedelta(minutes=2))
     assert st == {}  # контейнер и под пропали из отчета - забываем
+
+
+def test_failed_inspect_is_not_a_recreated_container():
+    """Агент до 2.83 при сбое docker inspect слал restarts=0: счетчик 37 -> 0 -> 37 давал 37 новых
+    перезапусков, а три таких сбоя - 111. Неизвестный счетчик - не ноль."""
+    blind = _rep(rc=0)
+    del blind["docker"]["containers"][0]["compose"]
+    listless = _rep(rc=0)
+    listless["docker"] = {"access": True, "containers_complete": False}
+    st = restarts.update(None, _rep(rc=37), NOW)
+    for i, rep in enumerate([blind, _rep(rc=37), listless, _rep(rc=37), blind, _rep(rc=38)], 1):
+        st = restarts.update(st, rep, NOW + timedelta(minutes=i))
+        assert st["docker:web"]["rc"] == (38 if i == 6 else 37)
+    assert restarts.count(st["docker:web"], NOW + timedelta(minutes=6))[0] == 1
+    # впервые увидели, а inspect молчит: точки отсчета нет, накопленное потом - не новые перезапуски
+    st = restarts.update(restarts.update(None, blind, NOW), _rep(rc=37), NOW + timedelta(minutes=1))
+    assert st["docker:web"] == {"rc": 37, "ev": []}
+    # агент без containers_complete признака не дает: его ноль остается нулем
+    old = {"docker": {"access": True, "containers": [{"name": "web", "state": "running", "restarts": 0}]}}
+    assert restarts.update({"docker:web": {"rc": 3, "ev": []}}, old, NOW)["docker:web"]["rc"] == 0
 
 
 def _state(n_docker, n_pod, alerted_loop=False):

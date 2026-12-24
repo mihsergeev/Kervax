@@ -22,6 +22,7 @@ import re
 from datetime import datetime, timezone
 
 from app.models import Server
+from app.secret_masks import mask_secrets
 
 # helper backup-setup пишет ошибку прогона в backup-runs.json с этой версии
 FAIL_REASON_HELPER = "0.39"
@@ -41,6 +42,28 @@ def backup_alive(bk: dict | None) -> bool:
     if not bk.get("present"):
         return False
     return bool(bk.get("configured")) or (bool(bk.get("restic_found")) and bool(bk.get("metric_present")))
+
+
+# слова helper'а о дампе (агент 2.83): error_why, warn, legacy; незнакомое слово не отбрасываем
+_DUMP_WORDS = ("error_why", "warn", "legacy")
+
+
+def clean_reasons(bk: dict) -> dict:
+    """Прием отчета: причины сбоя дампов и пропавшие каталоги (missing) - строки без секретов и с
+    ограничением длины, прочее не хранится. Остальной блок как есть."""
+    def text(v: object, n: int) -> str:
+        return mask_secrets(v)[:n] if isinstance(v, str) else ""
+
+    out = dict(bk)
+    if "missing" in out:
+        m = out.pop("missing")
+        if m := [p for x in (m[:50] if isinstance(m, list) else ()) if (p := text(x, 260))]:
+            out["missing"] = m
+    if isinstance(out.get("dumps"), list):
+        out["dumps"] = [{**{k: v for k, v in x.items() if k not in _DUMP_WORDS},
+                         **{k: w for k in _DUMP_WORDS if (w := text(x.get(k), 70))}} if isinstance(x, dict) else x
+                        for x in out["dumps"]]
+    return out
 
 
 def backup_failed(bk: dict | None) -> bool:

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,11 @@ func TestCPUGroups(t *testing.T) {
 }
 
 func TestCPURate(t *testing.T) {
+	t.Cleanup(func() { // замеры общие на процесс: без уборки второй прогон (-count) начинается не с нуля
+		cgCPU.Lock()
+		delete(cgCPU.m, "t:x")
+		cgCPU.Unlock()
+	})
 	now := time.Now()
 	if r := cpuRate("t:x", 1_000_000, now); r != 0 {
 		t.Fatalf("первый замер должен быть 0, а не %v", r)
@@ -120,5 +126,17 @@ func TestCgroupCPUPaths(t *testing.T) {
 	write("kubepods/besteffort/pod"+uid+"/cpu.stat", "usage_usec 777\n")
 	if m := podCPU(root); m[uid] != 777 {
 		t.Fatalf("pod v2: %+v", m)
+	}
+}
+
+// Счетчик /proc/stat пошел назад (iowait у ядра бывает меньше прежнего): загрузка 0, а не 2^64 тиков
+func TestCPUCounterGoesBack(t *testing.T) {
+	if v := busyPct(cpuStat{total: 990, idle: 900}, cpuStat{total: 1000, idle: 905}); v != 0 {
+		t.Errorf("ядро: %v", v)
+	}
+	prev := snap()
+	prev.cpu.total = math.MaxUint64
+	if r, _ := collect(prev, time.Now().Add(collectBudget)); r.CPUPercent != 0 || r.CPUSystem != 0 {
+		t.Errorf("узел: %v, system %v", r.CPUPercent, r.CPUSystem)
 	}
 }

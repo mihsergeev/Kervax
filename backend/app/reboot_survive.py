@@ -29,6 +29,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
+from app import compose_cmd
 from app.models import Server
 from app.report_data import I64, count
 
@@ -54,7 +55,7 @@ def _no_policy(rep: dict) -> list[dict]:
     out = []
     cs = dk.get("containers")
     for c in cs if isinstance(cs, list) else []:
-        if not isinstance(c, dict) or c.get("state") != "running":
+        if not isinstance(c, dict) or c.get("state") != "running" or compose_cmd.uninspected(dk, c):
             continue
         pol = str(c.get("policy") or "")
         if pol not in ("", "no") and not pol.startswith("on-failure"):
