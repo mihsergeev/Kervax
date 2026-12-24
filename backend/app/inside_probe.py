@@ -14,15 +14,19 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import checks as checks_exec
 from app import parents as parents_mod
 from app import probe_scope
 from app.models import Check, ProbeRequest, Server
+
+log = logging.getLogger("kervax.inside_probe")
 
 KIND = "inside"
 # не чаще одного запроса на монитор: сайт мигает - агента не дергаем каждую минуту
@@ -46,11 +50,18 @@ def _ts(v) -> datetime | None:
         return None
 
 
-async def request(session: AsyncSession, check: Check, now: datetime) -> bool:
-    """Первый сбой монитора из панели: задание агенту сервера сайта. True - задание ушло."""
-    from app.collector import seen_online  # collector импортирует этот модуль
-    from app.manual_probe import fast_agent
+# session.info: мониторы, которые в этом проходе упали первый раз (collector.record_outcome)
+QUEUE = "inside_probe"
 
+
+def later(session: AsyncSession, check: Check) -> None:
+    """Попросить проверку изнутри после коммита прохода (request_all): под замком монитора строку
+    сервера не трогаем - прием отчета берет их в обратном порядке, и оба вставали до ошибки
+    взаимоблокировки, теряя отчет или весь проход."""
+    session.info.setdefault(QUEUE, []).append(check.id)
+
+
+def _wanted(check: Check, now: datetime) -> bool:
     if check.type != "http" or check.probe_local or probe_scope.requires_trusted_server(check):
         return False
     if _port(check.target) not in (None, 80, 443):
@@ -59,18 +70,60 @@ async def request(session: AsyncSession, check: Check, now: datetime) -> bool:
         return False
     li = check.last_inside if isinstance(check.last_inside, dict) else {}
     asked = _ts(li.get("asked"))
-    if asked is not None and now - asked < REPEAT:
-        return False
-    idx = parents_mod.Index(await parents_mod.load_servers(session))
-    sid = next((pid for pid, why in parents_mod.parents_of(check, idx)
-                if why in (parents_mod.WHY_SITE, parents_mod.WHY_IP)), None)
-    srv = await session.get(Server, sid) if sid else None
+    return asked is None or now - asked >= REPEAT
+
+
+def _server_id(check: Check, idx: parents_mod.Index) -> int | None:
+    return next((pid for pid, why in parents_mod.parents_of(check, idx)
+                 if why in (parents_mod.WHY_SITE, parents_mod.WHY_IP)), None)
+
+
+def _ask(session: AsyncSession, check: Check, srv: Server | None, now: datetime) -> bool:
+    from app.collector import seen_online  # collector импортирует этот модуль
+    from app.manual_probe import fast_agent
+
     if srv is None or not srv.enabled or not fast_agent(srv) or not seen_online(srv, now):
         return False
     session.add(ProbeRequest(check_id=check.id, server_id=srv.id, url="", kind=KIND, created_at=now))
     srv.probe_pending_at = now
     check.last_inside = {"asked": now.isoformat(), "server_id": srv.id, "server": srv.name}
     return True
+
+
+async def request(session: AsyncSession, check: Check, now: datetime) -> bool:
+    """Задание агенту сервера сайта про один монитор. True - задание ушло."""
+    if not _wanted(check, now):
+        return False
+    sid = _server_id(check, parents_mod.Index(await parents_mod.load_servers(session)))
+    return _ask(session, check, await session.get(Server, sid) if sid else None, now)
+
+
+async def request_all(session_factory, ids: list[int], now: datetime) -> int:
+    """Задания про все мониторы, упавшие за проход: список серверов читается один раз, а не на каждый
+    (сбой сети у сотни сайтов держал планировщик минутами). На каждый сервер своя короткая
+    транзакция, замки - сначала сервер, потом мониторы по возрастанию id, как в приеме отчета."""
+    if not ids:
+        return 0
+    async with session_factory() as s:
+        checks = [c for c in await s.scalars(select(Check).where(Check.id.in_(ids))) if _wanted(c, now)]
+        if not checks:
+            return 0
+        idx = parents_mod.Index(await parents_mod.load_servers(s))
+    by_server: dict[int, list[int]] = {}
+    for c in checks:
+        if sid := _server_id(c, idx):
+            by_server.setdefault(sid, []).append(c.id)
+    n = 0
+    for sid, cids in sorted(by_server.items()):
+        try:
+            async with session_factory() as s:
+                srv = await s.get(Server, sid, with_for_update=True)
+                for c in await s.scalars(select(Check).where(Check.id.in_(cids)).order_by(Check.id).with_for_update()):
+                    n += _wanted(c, now) and _ask(s, c, srv, now)
+                await s.commit()
+        except Exception:  # noqa: BLE001 - подсказка к алерту: сами алерты без нее уходят
+            log.warning("не попросил проверку изнутри сервера %s", sid, exc_info=True)
+    return n
 
 
 def store(check: Check, req: ProbeRequest, server_id: int, now: datetime) -> None:

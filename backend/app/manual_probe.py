@@ -255,20 +255,36 @@ async def ingest(
     разбор упадет дальше. Не коммитит."""
     server_id = server.id
     pending = [] if pending is None else pending
+    answers: dict[int, dict] = {}
     for r in results:
         try:
             rid = -int(r.get("id") or 0)
         except (TypeError, ValueError, OverflowError):
             continue
-        if not 0 < rid <= report_data.I32:
+        if 0 < rid <= report_data.I32:
+            answers.setdefault(rid, r)
+    if not answers:
+        return pending
+    # одним запросом: отчет с тысячей номеров был тысячей запросов и держал соединение с базой.
+    # Чужая, повтор уже учтённого ответа или давно вычищенная сюда не попадают
+    reqs = list(await session.scalars(select(ProbeRequest).where(
+        ProbeRequest.id.in_(answers), ProbeRequest.server_id == server_id, ProbeRequest.ts.is_(None))))
+    if not reqs:
+        return pending
+    # все мониторы ответа под замком сразу и по возрастанию id, как в проходе проверок: иначе прием и
+    # планировщик берут их навстречу друг другу. Дальше session.get отдает их из памяти
+    checks = {c.id: c for c in await session.scalars(
+        select(Check).where(Check.id.in_({q.check_id for q in reqs if q.check_id}))
+        .order_by(Check.id).with_for_update())}
+    by_id = {q.id: q for q in reqs}
+    for rid, r in answers.items():
+        req = by_id.get(rid)
+        if req is None or req.ts is not None:
             continue
-        req = await session.get(ProbeRequest, rid)
-        if req is None or req.server_id != server_id or req.ts is not None:
-            continue  # чужая, повтор уже учтённого ответа или давно вычищенная
         if req.check_id == 0 and req.url and not await _standalone_task_allowed(
                 session, request_check(req), req, server):
             continue
-        check = await session.get(Check, req.check_id) if req.check_id else None
+        check = checks.get(req.check_id)
         if check is not None and not probe_scope.server_allowed(check, server):
             continue
         req.ts = now

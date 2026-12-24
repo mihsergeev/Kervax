@@ -851,10 +851,7 @@ async def record_outcome(
     if new_status == "down" and not manual and row.consecutive_fails == 1:
         # первый сбой сайта из панели: спросить его сервер, открывается ли он изнутри. Порог
         # алерта обычно две неудачи, и к алерту ответ уже будет - строкой в том же сообщении
-        try:
-            await inside_probe.request(session, row, now)
-        except Exception:
-            log.warning("не попросил проверку изнутри для %s", row.name, exc_info=True)
+        inside_probe.later(session, row)
 
     # The monitor row remains locked through commit, including manual and scheduler writes.
     open_inc = await session.scalar(
@@ -1315,6 +1312,10 @@ async def run_due_checks(
                 _apply_expiry(row, exp_map[check.id], now, pending, doms)
         await session.commit()
 
+    try:
+        await inside_probe.request_all(session_factory, session.info.pop(inside_probe.QUEUE, []), now)
+    except Exception:  # noqa: BLE001 - без строки "изнутри открывается" алерт все равно нужен
+        log.exception("не попросил проверки изнутри серверов")
     try:
         await _send_alerts(session_factory, settings, pending, now)
     except Exception:  # noqa: BLE001 — алерты не должны ронять цикл

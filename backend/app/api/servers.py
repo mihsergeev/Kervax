@@ -4972,7 +4972,6 @@ async def _store_site_probes(session, server: Server, results: list, now, pendin
         return 0
 
     # по ответу на номер: повторы одного номера - последний, номеров не больше _PROBE_RESULTS_MAX.
-    # Каждый ответ - свой запрос в базу, и отчет на 4 МБ из одних номеров держал базу минутами
     by_id = {i: r for r in results if isinstance(r, dict) and (i := _id(r))}
     results = list(by_id.values())[-_PROBE_RESULTS_MAX:]
     server_id = server.id
@@ -4999,7 +4998,7 @@ async def _store_site_probes(session, server: Server, results: list, now, pendin
         cid = _id(r)
         if cid not in mine:
             continue
-        row = await session.get(AgentProbe, cid)
+        row = rows.get(cid)
         if row is None:
             row = AgentProbe(check_id=cid, server_id=server_id, ts=now)
             session.add(row)
@@ -5024,6 +5023,9 @@ async def _store_site_probes(session, server: Server, results: list, now, pendin
     return pending
 
 
+    # строки ответов - одним запросом, а не по одной на монитор
+    rows = {p.check_id: p for p in await session.scalars(select(AgentProbe).where(AgentProbe.check_id.in_(mine)))
+            } if mine else {}
 async def _store_path_probes(session, server: Server, results: list, now) -> None:
     """Planned agent results for the additional paths of local monitors.
 
@@ -5058,7 +5060,7 @@ async def _store_path_probes(session, server: Server, results: list, now) -> Non
             path = paths.get(tid)
             if path is None:
                 continue
-            row = await session.get(AgentPathProbe, (check.id, path))
+            row = rows.get((check.id, path))
             if row is None:
                 row = AgentPathProbe(check_id=check.id, path=path, server_id=server_id, ts=now)
                 session.add(row)
@@ -5079,6 +5081,9 @@ def _aware_dt(dt: datetime) -> datetime:
 
 
 async def _site_probe_tasks(session, server: Server) -> list[dict]:
+    checks = list(checks)
+    rows = {(p.check_id, p.path): p for p in await session.scalars(
+        select(AgentPathProbe).where(AgentPathProbe.check_id.in_([c.id for c in checks])))} if checks else {}
     """Плановые задания агенту: что проверять изнутри сервера (см. site_probe_task).
 
     Только мониторы с галочкой «локально»: снятая галочка оставляла привязку, и агент
