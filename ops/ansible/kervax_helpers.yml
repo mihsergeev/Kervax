@@ -306,3 +306,32 @@
           ansible.builtin.file:
             path: "{{ kervax_stage }}"
             state: absent
+
+    # Скрипты дампов на ноде пересобирает сам helper при обновлении. Измененный руками, доступный
+    # на запись не только root или с неясной целью он не трогает: исправления до такого дампа не
+    # дошли, и об этом надо сказать, а не считать ноду обновленной. Helper до 0.62 команды не знает.
+    - name: Спросить helper бэкапов о скриптах дампов, которые он не обновил
+      ansible.builtin.shell: |
+        h=/lib65/kervax/kervax-backup-helper
+        [ -x "$h" ] || exit 0
+        "$h" dump-legacy 2>/dev/null | grep -E '^[A-Za-z0-9_.@-]+ (edited|unsafe|foreign|target|failed)$'
+        exit 0
+      args:
+        executable: /bin/bash
+      register: kervax_legacy
+      changed_when: false
+      check_mode: false
+
+    - name: Скрипты дампов НЕ обновлены
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.split(' ')[0] }}: {{ kervax_legacy_why[item.split(' ')[1]] }}. Дамп работает по-старому,
+          без проверок новой версии. Включите дамп этой базы в панели заново
+      loop: "{{ kervax_legacy.stdout_lines | default([]) }}"
+      vars:
+        kervax_legacy_why:
+          edited: скрипт изменен руками
+          unsafe: скрипт доступен на запись не только root
+          foreign: скрипт создан не helper'ом
+          target: на ноде несколько баз Grafana, непонятно, чью базу снимать
+          failed: пересобрать не удалось
