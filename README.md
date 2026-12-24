@@ -202,7 +202,8 @@ new filename; existing files are never overwritten.
 - Telegram with action buttons (mute, ack, "this is us") and bot commands; webhook.
 - Routes per group to separate chats, escalation when nobody acks.
 - Maintenance windows with a check after the window, dependency map: alerts of servers behind a
-  dead gateway are held.
+  dead gateway are held. If the alert of the gateway itself is muted, one summary names the servers and
+  sites that are down behind it.
 - One message per problem; one message when the same failure hits several servers; daily routine
   (a nightly backup that loads the disk) is recognized and not alerted.
 - Alert history with a noise ranking; period report with downtime per day.

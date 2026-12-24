@@ -85,7 +85,7 @@ from app import tamper as tamper_mod
 from app import webfiles as webfiles_mod
 from app import parents as parents_mod
 from app import net_guard
-from app import boot_warmup
+from app import behind, boot_warmup
 from app import going_down
 from app import maint
 from app import tg_bot
@@ -8514,6 +8514,7 @@ async def _evaluate_servers_serial(
         cfg = await settings_store.get_alert_config(session, settings)
         muted = await settings_store.get_muted(session)
         rules = await settings_store.get_server_alert_rules(session)
+        site_down = (await settings_store.get_site_alert_rules(session)).get("down")
         web_err = await web_error_window(session, now, fixed_mod.web_after(servers))
         fill_hist = await fill_history(session, servers, now)
         metric_hist = await metric_history(session, servers, now)
@@ -8539,7 +8540,7 @@ async def _evaluate_servers_serial(
     can_send = alerts.alerts_enabled(cfg) and not muted
     gap_was_announced = gap_phase if gap_phase is not None else bool(_gap_said.get("at"))
     # окна обслуживания: сервер в идущем окне молчит, как под снузом (app/maint.py)
-    maint_srv, _mc = maint.active(windows, now, cfg.get("tz") or "Europe/Moscow")
+    maint_srv, maint_chk = maint.active(windows, now, cfg.get("tz") or "Europe/Moscow")
     # Зависимости (app/parents.py): кто сейчас молчит, что из-за этого лежит и кто стоит за ним.
     # Сервер за молчащим (или обслуживаемым) родителем про "недоступен" не пишет, он строкой
     # в сообщении про родителя; так же названы лежащие мониторы родителя.
@@ -8752,6 +8753,8 @@ async def _evaluate_servers_serial(
     probes_left = _LIVENESS_PER_TICK
     live_common = liveness.shared(servers)  # адреса, общие для нескольких серверов: там только SSH
 
+    offline_level: dict[int, int] = {}  # дошло ли молчание до алерта (для app/behind.py)
+
     report_gap = _report_gap(session_factory, now)
 
     def apply(sid: int, key: str, value: object) -> None:
@@ -8871,6 +8874,7 @@ async def _evaluate_servers_serial(
         finally:
             if reset:
                 s.alert_state = original_state
+        offline_level[s.id] = conds.get("offline", (0, {}))[0]
         if flap_calm:
             apply(s.id, "flap_muted", 0)
             apply(s.id, "flap_count", 0)
@@ -10731,6 +10735,17 @@ async def _evaluate_servers_serial(
     for sid, key, value in rec_apply:
         if rec_ok or rec_ack(sid, key):
             apply(sid, key, value)
+
+    if can_send and not gap_n and not panel_just_started(now):
+        # молчащий сервер заглушен, а за ним лежит незаглушенное: одна сводка (app/behind.py)
+        try:
+            await behind.tick(session_factory, cfg, now, servers=servers, silent=silent, maint=(maint_srv, maint_chk),
+                              idx=pidx, levels=offline_level, states=cur_by_id, apply=apply,
+                              srv_rule=rules.get("offline") or _fallback_rule("offline"),
+                              site_rule=site_down, base=base, threshold=threshold)
+        except Exception:  # noqa: BLE001 - остальное за тик уже отправлено, его состояние надо записать
+            log.exception("серверные алерты: сводка о стоящих за заглушенными серверами не собрана")
+            heartbeat.stage_partial("серверные алерты", "сводка за заглушенными")
 
     if changed_ids or known_upd or known_add or onboard_closed or mute_lift or kexp_upd or quiet_closed or mute_swap \
             or fixed_upd or inst_closed:

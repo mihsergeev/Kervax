@@ -44,6 +44,8 @@ from app import parents as parents_mod, settings_store, tg_fmt
 log = logging.getLogger("kervax.site_group")
 
 STATE_KEY = "site_groups"
+BEHIND_KEY = "behind_groups"      # сводки "за заглушенным сервером" (app/behind.py): те же группы, пишет
+BEHIND_ID = "sp-"                 # их проход серверов, поэтому отдельно. По началу id видно, чья группа
 JOIN = timedelta(minutes=30)      # окно для затихшей группы; активная открыта до реального отбоя
 PARTIAL = timedelta(hours=1)      # часть в норме столько, остальные нет - отбой поднявшимся
 LIST_MAX = 8                      # строк мониторов в сообщении, остальное "и еще N"
@@ -312,8 +314,12 @@ def stale(g: dict, now: datetime, active: set[int] | None = None) -> bool:
         int(cid) in (active or set()) for cid in g.get("members") or {})
 
 
-async def load(session) -> dict:
-    raw = await settings_store.get_raw(session, STATE_KEY)
+def state_key(gid: str) -> str:
+    return BEHIND_KEY if str(gid).startswith(BEHIND_ID) else STATE_KEY
+
+
+async def load(session, key: str = STATE_KEY) -> dict:
+    raw = await settings_store.get_raw(session, key)
     try:
         data = json.loads(raw) if raw else {}
     except ValueError:
@@ -321,5 +327,5 @@ async def load(session) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-async def save(session, groups: dict) -> None:
-    await settings_store.set_raw(session, STATE_KEY, json.dumps(groups, ensure_ascii=False) if groups else "")
+async def save(session, groups: dict, key: str = STATE_KEY) -> None:
+    await settings_store.set_raw(session, key, json.dumps(groups, ensure_ascii=False) if groups else "")

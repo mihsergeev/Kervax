@@ -432,6 +432,8 @@ async def _filter_envelopes(factory, allowed, now):
             groups[key].append(item)
     replace = set()
     for peers in groups.values():
+        if any((getattr(message, "notice", None) or {}).get("behind") for _, message, _ in peers):
+            continue  # текст собирается на получателя (_behind_views)
         streams = sorted((getattr(message, "notice", None) or {}).get("stream", "")
                          for _, message, _ in peers)
         if streams != peers[0][0]["payload"].get("envelope_streams") or any(
@@ -446,6 +448,48 @@ async def _filter_envelopes(factory, allowed, now):
                 message = _filtered_message(source, row, message, facts, now)
             result.append((row, message, configuration))
     return result
+
+
+async def _sees(factory, cfg, row, scopes) -> set[tuple[str, str]]:
+    """Какие (раздел, группа) получатель видит. Основной чат и вебхук видят все: это канал админа."""
+    from app import alerts
+    target = row["target"]
+    if target.get("type") == "webhook" or target.get("route") in ("main", "fallback"):
+        return set(scopes)
+    if target.get("user_id") is not None:
+        async with factory() as session:
+            user = await session.get(User, target["user_id"])
+        return {x for x in scopes if user is not None and alerts.wants(user, alerts.Msg("", *x))}
+    return {x for x in scopes if target.get("chat") in map(str, alerts.chats_for(cfg, alerts.Msg("", *x)))}
+
+
+async def _behind_views(factory, cfg, allowed, now) -> None:
+    """Сводка о стоящем за заглушенным сервером (app/behind.py): каждому получателю - одно сообщение и
+    только с теми именами, которые он видит в панели."""
+    from app import behind
+    groups = defaultdict(list)
+    for item in allowed:
+        if (getattr(item[1], "notice", None) or {}).get("behind") and item[0]["payload"].get("envelope"):
+            groups[item[0]["payload"]["envelope_key"]].append(item)
+    for peers in groups.values():
+        row = peers[0][0]
+        notice = row["payload"]["envelope"]["notice"]
+        spec = notice["view"]
+        scopes = {(m["section"], m["group"]) for m in spec["members"]} | {("servers", spec["root"]["group"])}
+        skip = set(row["payload"]["envelope_streams"]) - {item[1].notice["stream"] for item in peers}
+        # о чем сама строка доставки, получателю положено: это проверено выше
+        seen = await _sees(factory, cfg, row, scopes) | {(item[1].section, item[1].group) for item in peers}
+        message = behind.view(spec, seen, skip)
+        if any(item[0]["target"].get("covered_events") for item in peers):
+            message = message.tail("\nСообщено вместе с отбоем: уведомления не доходили.",
+                                   "\nРаньше не сообщали: уведомления не доходили")
+        message.parts = [item[1] for item in peers]
+        message.notice = {key: value for key, value in notice.items() if key != "view"}
+        delivery = {**row, "uncertain_count": max(item[0].get("uncertain_count", 0) for item in peers),
+                    "occurred_at": min(item[0]["occurred_at"] for item in peers)}
+        message = _delivery_note(message, delivery, now)
+        for item in peers:
+            item[1].behind_view = message
 
 
 async def _save_policy_messages(factory, allowed, owner, now):
@@ -710,6 +754,10 @@ def _messages(rows, now=None):
     for row, message, _ in rows:
         if row["id"] in used:
             continue
+        if (view := getattr(message, "behind_view", None)) is not None:
+            displayed.append(view)
+            used.update(item[0]["id"] for item in rows if getattr(item[1], "behind_view", None) is view)
+            continue
         envelope = row["payload"].get("envelope")
         key = row["payload"].get("envelope_key")
         peers = [item for item in rows if key and item[0]["payload"].get("envelope_key") == key]
@@ -734,8 +782,29 @@ def _messages(rows, now=None):
     return displayed
 
 
+async def _behind_receipt(factory, allowed, receipts):
+    """Куда ушла сводка (app/behind.py): правим потом каждую копию, личную тоже. to - чья: личный бот и
+    общий могут писать в один чат, а править может только отправивший."""
+    from app import site_group
+    gids = {gid for _, message, _ in allowed if (gid := (getattr(message, "notice", None) or {}).get("behind"))}
+    if not gids or not receipts:
+        return
+    async with factory() as session, session.begin():
+        await session.execute(update(AppSetting).where(AppSetting.key == site_group.BEHIND_KEY)
+                              .values(value=AppSetting.value))
+        await session.get(AppSetting, site_group.BEHIND_KEY, with_for_update=True)
+        state = await site_group.load(session, site_group.BEHIND_KEY)
+        for gid in gids & set(state):
+            msgs = list(state[gid].get("msgs") or [])
+            mine = [{**r, "to": allowed[0][0]["recipient_key"]} for r in receipts]
+            state[gid]["msgs"] = msgs + [r for r in mine if r not in msgs]
+        if gids & set(state):
+            await site_group.save(session, state, site_group.BEHIND_KEY)
+
+
 async def _site_receipt(factory, allowed, receipts):
     from app import site_group
+    await _behind_receipt(factory, allowed, receipts)
     common = [item for item in allowed if item[0]["target"].get("route") != "personal"
               and item[1].section == "sites"]
     if not common or not receipts:
@@ -769,12 +838,14 @@ async def _edit_group(factory, configuration, allowed, message, aid=None):
     gids = {(getattr(current, "notice", {}) or {}).get("edit_group") for _, current, _ in allowed}
     if len(gids) != 1 or not next(iter(gids)):
         return None
+    gid, to = next(iter(gids)), allowed[0][0]["recipient_key"]
     async with factory() as session:
-        state = await site_group.load(session)
-    group = state.get(next(iter(gids))) or {}
+        state = await site_group.load(session, site_group.state_key(gid))
+    group = state.get(gid) or {}
     snapshot = (getattr(message, "notice", {}) or {}).get("group_messages") or []
     receipts = [receipt for receipt in group.get("msgs") or snapshot
-                if str(receipt.get("chat")) == str(configuration.get("telegram_chat"))]
+                if str(receipt.get("chat")) == str(configuration.get("telegram_chat"))
+                and receipt.get("to", to) == to]
     if not receipts:
         return None  # No previously confirmed copy exists in this destination.
     errors, lost = alerts.SendErrors(), []
@@ -822,14 +893,15 @@ _GONE = ("message to edit not found", "message can't be edited", "message_id_inv
 
 async def _forget_receipts(factory, gid: str, aid, lost: list[dict]) -> None:
     from app import site_group
+    key = site_group.state_key(gid)
     async with factory() as session, session.begin():
-        await session.execute(update(AppSetting).where(AppSetting.key == site_group.STATE_KEY)
+        await session.execute(update(AppSetting).where(AppSetting.key == key)
                               .values(value=AppSetting.value))
-        await session.get(AppSetting, site_group.STATE_KEY, with_for_update=True)
-        state = await site_group.load(session)
+        await session.get(AppSetting, key, with_for_update=True)
+        state = await site_group.load(session, key)
         if gid in state:
             state[gid]["msgs"] = [r for r in state[gid].get("msgs") or [] if r not in lost]
-            await site_group.save(session, state)
+            await site_group.save(session, state, key)
         row = await session.get(TgAlert, aid, with_for_update=True) if aid else None
         if row is not None:
             row.messages = [r for r in row.messages or [] if r not in lost]
@@ -1028,6 +1100,7 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
     if not allowed:
         return
     allowed = await _filter_envelopes(factory, allowed, checked_at)
+    await _behind_views(factory, cfg, allowed, checked_at)
     if not await _save_policy_messages(factory, allowed, owner,
             now + timedelta(seconds=max(0, _monotonic() - started))):
         return
