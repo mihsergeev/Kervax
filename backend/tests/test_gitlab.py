@@ -227,6 +227,9 @@ def test_view_gives_the_page_every_field():
         assert all(isinstance(r["job"], str) and isinstance(r["st"], int) for r in row["bbm"]["list"])
         assert isinstance(row["bk"]["total"], int)
         assert row["bk"]["last"] is None or isinstance(row["bk"]["last"]["skipped"], str)
+        whole = _srv(_rep([_inst(au=odd, bbm=odd, bk=odd, sched=odd, cfg=odd)]))
+        assert len(gl.view(whole, NOW)["instances"]) == 1
+        gl.problems(whole, NOW)
     # обычный блок доходит без потерь
     row, was = gl.view(_srv(), NOW)["instances"][0], _inst()
     assert row["bk"] == was["bk"] and row["sched"] == was["sched"] and row["cfg"] == was["cfg"] and row["bbm"] == was["bbm"]

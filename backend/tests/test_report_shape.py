@@ -1,6 +1,7 @@
 """Форма вложенных блоков отчета (app/report_shape.py): кривое поле одной ноды роняло разделы панели
 у всех. Негодное выбрасывается и названо в карточке, остальное доходит как пришло."""
 import copy
+import json
 import re
 from pathlib import Path
 
@@ -42,6 +43,8 @@ CASES = [
       for v, left in (([None], {}), ({"a": None, "b": {"check_ts": "x", "z": 1}}, {"repos": {"b": {"z": 1}}}))),
     ({"extras": {"backup-runs": {"runs": [None, {"add": {}, "st": 1}]}}}, "extras.backup-runs", {"runs": [{"st": 1}]},
      "extras.backup-runs.runs"),
+    ({"extras": {"gpu": [1], "own": [1]}}, "extras", {"own": [1]}, "extras.gpu"),
+    ({"extras": {"vpn": {"ts": 1e300}}}, "extras.vpn", {}, "extras.vpn.ts"),
     ({"extras": {"web-rate": {"logs": "x"}}}, "extras.web-rate", {}, "extras.web-rate.logs"),
     ({"extras": {"queues": {"brokers": [{"queues": [{"ready": {}}]}]}}}, "extras.queues", {"brokers": [{"queues": [{}]}]},
      "extras.queues.brokers.queues.ready"),
@@ -115,3 +118,12 @@ def test_real_report_is_untouched():
     was = copy.deepcopy(rep)
     assert report_shape.clean(rep) == [] and rep == was
     assert report_shape.clean({"docker": "x", "extras": None, "kube": []}) == []
+
+
+def test_every_helper_block_is_known():
+    """Блоки, которые пишут helper'ы, перечислены все, а полный образец проходит без потерь."""
+    names = {n for p in AGENT.glob("*.sh") for n in re.findall(r"report\.d/([a-z0-9-]+)\.json", p.read_text(encoding="utf-8"))}
+    assert len(names) > 25 and names == report_shape._HELPERS
+    rep = json.loads((Path(__file__).parent / "fixtures" / "report_full.json").read_text(encoding="utf-8"))
+    was = copy.deepcopy(rep)
+    assert report_shape.clean(rep) == [] and rep == was

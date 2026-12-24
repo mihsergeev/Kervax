@@ -93,7 +93,21 @@ def block(rep: dict) -> dict | None:
 
 
 def instances(rep: dict) -> list[dict]:
-    return [x for x in (block(rep) or {}).get("instances") or [] if isinstance(x, dict)]
+    """Инстансы отчета. Вложенный блок не того вида - как отсутствующий: иначе из-за одного поля
+    пропадали карточка и алерты сервера."""
+    rows = [dict(x) for x in _dicts((block(rep) or {}).get("instances"))]
+    for x in rows:
+        for f, sub, kind in (("bk", "last", dict), ("bbm", "list", list), ("cfg", "", None), ("au", "", None)):
+            v = x.get(f)
+            if v is not None and not isinstance(v, dict):
+                x[f] = None
+            elif v and sub and v.get(sub) is not None and not isinstance(v[sub], kind):
+                x[f] = {**v, sub: None}
+        if x.get("bbm") and x["bbm"].get("list"):
+            x["bbm"] = {**x["bbm"], "list": _dicts(x["bbm"]["list"])}
+        if x.get("sched") is not None:
+            x["sched"] = _dicts(x["sched"])
+    return rows
 
 
 def unasked(rep: dict) -> list[str]:

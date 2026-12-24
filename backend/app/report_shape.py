@@ -86,6 +86,11 @@ def _tree() -> dict:
 
 
 _ROOT = _tree()
+# Блоки helper'ов (report.d/*.json): каждый - объект. Незнакомый блок остается каким пришел
+_HELPERS = frozenset((
+    "autoban backup-mirror backup-runs backup-server backup-unit backup-verify changes cron custom-backups"
+    " db-health db-sizes disk-health disk-usage docker-origin fpm gitlab gpu kube-dates kube-dumps kube-flux"
+    " logerr oom queues sockfix units vpn vpnflow web-certs web-config web-rate web-realip webfiles workers").split())
 _GONE = object()
 
 
@@ -113,6 +118,12 @@ def _fit(v, kind: str):
         return _GONE
     want = dict if kind == "o" else str
     return v if all(type(x) is want for x in v) else [x for x in v if type(x) is want]
+
+
+def _ts(v):
+    """Время в секундах; вне календаря (миллисекунды, мусор) дата из него не строится."""
+    v = _fit(v, "n")
+    return v if v is _GONE or v is None or 0 <= v < 2**37 else _GONE
 
 
 def _lacks(x: dict, need: tuple[str, ...]) -> bool:
@@ -157,9 +168,13 @@ def clean(rep: dict) -> list[str]:
     bad: list[str] = []
     _walk(rep, _ROOT, "", bad)
     extras = rep.get("extras")
-    for name, b in extras.items() if isinstance(extras, dict) else ():
+    for name, b in list(extras.items()) if isinstance(extras, dict) else ():
+        if b is not None and type(b) is not dict and name in _HELPERS:
+            del extras[name]
+            bad.append(f"extras.{name}")
+            continue
         # возраст любого блока helper'а считается по ts: по кривому падали разборы во всех разделах
-        if isinstance(b, dict) and "ts" in b and (ts := _fit(b["ts"], "n")) is not b["ts"]:
+        if isinstance(b, dict) and "ts" in b and (ts := _ts(b["ts"])) is not b["ts"]:
             b.pop("ts") if ts is _GONE else b.update(ts=ts)
             if ts is _GONE:
                 bad.append(f"extras.{str(name)[:40]}.ts")
