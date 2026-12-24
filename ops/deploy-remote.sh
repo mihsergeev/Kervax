@@ -423,6 +423,20 @@ if ! up; then
     finish failed 1
 fi
 UP_DONE=$(date +%s)
+# Without scale mode the backend runs the scheduler itself. A scheduler container left from that mode
+# is in no compose file: compose passes it by, and it stays on the old code holding the scheduler lock,
+# so the release just started would never send an alert. Only that container goes, not every orphan of
+# the project (--remove-orphans): those may be someone's own.
+case " $SERVICES " in
+*" scheduler "*) ;;
+*)
+    if docker inspect -f '{{json .Config.Cmd}}' kervax-scheduler-1 2>/dev/null | grep -qF app.scheduler_run; then
+        note "removing the scheduler container left from scale mode: the backend does its work now"
+        docker stop -t 60 kervax-scheduler-1 >/dev/null 2>&1
+        docker rm -f kervax-scheduler-1 >/dev/null 2>&1 || note "could not remove it: docker rm -f kervax-scheduler-1"
+    fi
+    ;;
+esac
 
 step "Verifying"
 BAD=0

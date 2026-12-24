@@ -33,7 +33,10 @@ if a[0] == 'inspect':
         from datetime import datetime, timezone
         print(datetime.fromtimestamp(time.time()-1, timezone.utc).isoformat())
         sys.exit(0)
-    if a[-1] == 'kervax-scheduler-1': sys.exit(1)
+    if a[-1] == 'kervax-scheduler-1':
+        if mode not in ('old-scheduler', 'foreign-scheduler') or (s/'scheduler-gone').exists(): sys.exit(1)
+        print('["python","-m","app.scheduler_run"]' if mode == 'old-scheduler' else '["cron","-f"]')
+        sys.exit(0)
     service = a[-1].removeprefix('kervax-').removesuffix('-1')
     print('fixture-'+service+':latest' if 'Config.Image' in a[2] else 'sha256:old-'+service)
 elif a[:2] == ['image', 'inspect']:
@@ -85,6 +88,8 @@ elif a[0] == 'exec':
     else:
         version = (s/'health').read_text() if (s/'health').exists() else '1.8.80'
         print(json.dumps({'version':version, 'db':'ok'}, separators=(',', ':')))
+elif a[:3] == ['rm', '-f', 'kervax-scheduler-1']:
+    (s/'scheduler-gone').touch()
 elif a[0] == 'logs':
     if mode == 'snapshot-logs-fail': sys.exit(27)
     print('fixture service running')
@@ -458,3 +463,18 @@ def test_scheduler_gets_30_seconds_since_up_including_earlier_checks(deployment,
     read = next(i for i, c in enumerate(calls) if c[:3] == ['exec', 'kervax-scheduler-1', 'sed'])
     up = max(i for i, c in enumerate(calls) if c[0] == 'compose' and 'up' in c)
     assert all(up < i < read for i, c in enumerate(calls) if c[0] == 'sleep')
+
+
+@pytest.mark.parametrize('mode', ['old-scheduler', 'foreign-scheduler'])
+def test_scheduler_left_from_scale_mode_does_not_stay_on_the_old_code(deployment, mode):
+    # Было: scale-режим сняли, контейнер scheduler остался вне compose-файлов: up его не пересоздает,
+    # а он на старом коде держит блокировку, и новый выпуск не отправляет алерты
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode == 0 and status == 'ok', result.stdout + result.stderr
+    gone = [c for c in calls if c[-1] == 'kervax-scheduler-1' and c[0] in ('stop', 'rm')]
+    assert gone == ([['stop', '-t', '60', 'kervax-scheduler-1'], ['rm', '-f', 'kervax-scheduler-1']]
+                    if mode == 'old-scheduler' else [])
+    if gone:
+        up = max(i for i, c in enumerate(calls) if c[0] == 'compose' and 'up' in c)
+        assert calls.index(gone[0]) > up
+    assert not any('--remove-orphans' in c for c in calls)
