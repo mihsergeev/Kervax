@@ -87,12 +87,13 @@ LOST_KEY = "ingest_lost"
 INGEST_MAX = 300
 
 
-def ingest_problem(where_list) -> dict:
-    """Пункт "что не так" для отчета, часть которого прием не разобрал."""
+def ingest_problem(where_list, held: str = "") -> dict:
+    """Пункт "что не так" для отчета, часть которого прием не разобрал; held - какие алерты из-за этого ждут."""
     names = [str(x)[:60] for x in where_list[:3]] if isinstance(where_list, list) else []
     at = ", ".join(names)
     return {"kind": KIND, "level": 1, "sec": "", "mute": f"{KIND}:ingest:{','.join(names)}", "since": None,
-            "text": f"часть отчета агента не принята ({at})" if at else "часть отчета агента не принята"}
+            "text": "часть отчета агента не принята" + (f" ({at})" if at else "")
+                    + (f", приостановлены алерты: {held}" if held else "")}
 
 
 def block_problem(name: str) -> dict:

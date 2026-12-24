@@ -4,6 +4,8 @@
 // как пришла - полурусская-полуанглийская строка хуже русской. Новую фразу бэкенда сюда надо
 // дописать, иначе в английской панели она так и будет по-русски.
 
+import { enText } from './i18n'
+
 type Rule = [RegExp, string]
 
 // Проблемы сервера, баз, бэкапов, сети, GPU и сообщения мониторов - фразой целиком. Идут раньше
@@ -536,9 +538,18 @@ const PHRASES: Rule[] = [
   [/на сервере, скорее всего, завис systemd или диск: проверьте systemctl status и df/g,
     'systemd or a disk on the server probably hangs: check systemctl status and df'],
   [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)часть полей отчета/g, 'some report fields'],
-  [/панель уже (\d+) ч не может прочитать часть отчета, алерты по этим данным ждут/g,
-    'the panel has not been able to read part of the report for $1 h, alerts on it are on hold'],
+  [/панель уже (\d+) ч не может прочитать часть отчета, приостановлены алерты: (.*?)\. Поля: /g,
+    'the panel has not been able to read part of the report for $1 h, alerts on hold: $2. Fields: '],
+  [/(?<=part of the report for \d+ h, .*| was not accepted.*) и еще (\d+)/g, ' and $1 more'],
+  // источник молчит, а агент об этом не говорит: очереди брокера, контейнеры, юниты
+  [/(?<=уже \d+ ч нет данных: [^-]*)контейнеры Docker/g, 'Docker containers'],
+  [/(?<=уже \d+ ч нет данных: [^-]*)юниты systemd/g, 'systemd units'],
+  [/(?<=уже \d+ ч нет данных: [^-]*)очереди/g, 'queues'],
+  [/уже (\d+) ч нет данных: (.+?) - открытые алерты по ним ждут/g, 'no data for $1 h: $2 - open alerts on it are on hold'],
+  [/проверьте, что Docker, брокер очередей и helper.ы на сервере отвечают/g,
+    'check that Docker, the queue broker and the helpers on the server respond'],
   [/часть отчета агента не принята/g, 'part of the agent report was not accepted'],
+  [/(?<=was not accepted(?: \([^()]*\))?), приостановлены алерты: /g, ', alerts on hold: '],
   // раздел только для чтения (app/fs_readonly.py): "раздел <точка> (<устройство>, <ФС>) ...", точка бывает
   // с пробелом, а разделов в строке бывает несколько через "; "
   [/раздел ((?:(?!; раздел ).)+?) только для чтения, хотя в \/etc\/fstab он с записью/g,
@@ -1150,7 +1161,9 @@ export function trBackend(s: string): string {
   // хвост после "↳" - строка лога приложения, ее не трогаем и по ней не судим
   const cut = s.indexOf('↳')
   const head = cut >= 0 ? s.slice(0, cut) : s
-  let out = head
+  // названия приостановленных алертов - из словаря интерфейса: их те же слова в настройках
+  let out = head.replace(/(?<=приостановлены алерты: )(.+?)(?=\. Поля: | и еще \d+$|$)/, (_, ks: string) =>
+    ks.split('; ').map((k) => k.replace(/^(.*?)( и еще \d+)?$/, (_m, name: string, more = '') => enText(name) + more)).join('; '))
   for (const [re, to] of PROBLEMS) out = out.replace(re, to)
   for (const [re, to] of PHRASES) out = out.replace(re, to)
   for (const [re, to] of PARTS) out = out.replace(re, to)

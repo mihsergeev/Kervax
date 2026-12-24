@@ -430,7 +430,7 @@ def _out(
         o = _out_full(server, now, cur_versions, pod_names, web_err)
         bad = (server.last_report or {}).get(report_data.INGEST_KEY)
         if bad:
-            o.problems = [*o.problems, report_data.ingest_problem(bad)]
+            o.problems = [*o.problems, report_data.ingest_problem(bad, uncollected.some(uncollected.held(server)[0], 6))]
         extras = (server.last_report or {}).get("extras")
         if isinstance(extras, dict) and not isinstance(extras.get("changes", {}), dict):
             # без снимка пустеют и доступы, и SSH: молча это выглядело бы как "замечаний нет"

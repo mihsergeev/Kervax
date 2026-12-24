@@ -2816,6 +2816,8 @@ def _recovery_short(key: str, st: dict, ctx: dict, s=None) -> str:
         n = _restarts_day(st, key)
         what = "поды" if key == "kube_restarts" else "контейнеры"
         return f"{what} больше не перезапускаются" + (f" (за сутки было {n})" if n else "")
+    if key == uncollected.KIND and ctx.get("was") == [uncollected.FIELDS]:
+        return uncollected.recovery_text(ctx)
     rec = srv_short.RECOVERY.get(key) or f"{_SRV_LABEL.get(key, key)} снова в норме"
     if ctx.get("_below_crit"):
         rec = f"{_SRV_LABEL.get(key, key)} ниже критичного порога"  # до нормы еще далеко

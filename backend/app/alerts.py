@@ -158,6 +158,11 @@ _HREF = re.compile(r'<a href="[^"]*">')
 _STORM_SKIP = frozenset({"access_change", "listen_gone"})
 
 
+# Причина одна (панель перестала понимать поле), а подробности у серверов разные: сводка собирается по первой
+# строке сообщения, конкретика складывается
+UNREAD = "Панель не читает часть отчета"
+
+
 def _servers_word(n: int) -> str:
     if n % 10 == 1 and n % 100 != 11:
         return "сервер"
@@ -177,6 +182,8 @@ def _storm_key(m) -> tuple | None:
     text = str(m)
     if nm not in text:
         return None  # свой шаблон без имени сервера: не понять, что у них общего
+    if m.kind == "agent_blind" and UNREAD in text:
+        return (m.kind, m.section, m.group, m.recovery, UNREAD)
     norm = _AGO.sub("#назад", _HREF.sub("<a>", text.replace(nm, "\x00")))
     return (m.kind, m.section, m.group, m.recovery, norm)
 
@@ -185,6 +192,19 @@ def _linked(m: Msg) -> str:
     nm = html.escape(m.target)
     hit = re.search(r'<a href="[^"]*">' + re.escape(nm) + "</a>", str(m))
     return hit.group(0) if hit else nm
+
+
+def _facts_of_all(parts: list) -> str:
+    """Конкретика сообщений разных серверов: у каждой подписи - значения всех, имена записей опущены."""
+    rows: dict[str, dict[str, None]] = {}
+    for p in parts:
+        for row in str(p).split("\n")[1:]:
+            label, sep, value = row.partition(": ")
+            if sep:
+                for v in re.sub(r" и еще \d+$", "", re.sub(r" \([^()]*\)", "", value)).split("; "):
+                    rows.setdefault(label, {})[v] = None
+    return "\n".join([f"<b>{UNREAD}</b>", *(f"{label}: {'; '.join(list(vs)[:4])}" + (f" и еще {len(vs) - 4}" if len(vs) > 4 else "")
+                                for label, vs in rows.items())])
 
 
 def _storm_msg(parts: list) -> Msg:
@@ -202,11 +222,15 @@ def _storm_msg(parts: list) -> Msg:
         more = f" и еще {len(links) - len(shown)}" if len(links) > len(shown) else ""
         head, _, tail = str(first).partition("\n")
         head = head.replace(own, label, 1) if own in head else head
+        mixed = first.kind == "agent_blind" and not first.recovery and len({str(p).partition("\n")[2] for p in parts}) > 1
+        tail = _facts_of_all(parts) if mixed else tail
         body = head + (f"\n{tail}" if tail else "") + "\n" + ", ".join(shown) + more
         f_head, _, f_tail = first.full.partition("\n")
         f_head = f_head.replace(own, label, 1) if own in f_head else f_head
         f_more = f" и еще {len(links) - _STORM_NAMES}" if len(links) > _STORM_NAMES else ""
         full = f_head + "\n↳ " + ", ".join(links[:_STORM_NAMES]) + f_more + (f"\n{f_tail}" if f_tail else "")
+        if mixed:  # у каждого сервера свое поле
+            full = "\n".join([p.full.partition("\n")[0] for p in parts[:_STORM_NAMES]]) + f_more + (f"\n{f_tail}" if f_tail else "")
         line = first.line.replace(own, label, 1) if first.line and own in first.line else first.line
     else:
         shown = links[:tg_fmt.NAMES_MAX]

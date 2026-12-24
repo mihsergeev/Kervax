@@ -11,6 +11,22 @@ export type Lang = 'ru' | 'en'
 // Ключ = русская строка (дефолт). Значение = английский перевод.
 // Отсутствующий ключ → возвращается русский (мягкий фолбэк).
 const EN: Record<string, string> = {
+  // названия видов алертов (settings_store.SERVER_ALERT_KINDS), их же называет backendText
+  'Systemd: юнит в цикле перезапусков': 'Systemd: unit in a restart loop',
+  'Kubernetes: CronJob не отрабатывает': 'Kubernetes: CronJob does not complete',
+  'Сеть: в интернет открылся новый порт': 'Network: a new port opened to the internet',
+  'Kubernetes: упал Job': 'Kubernetes: Job failed',
+  'Проблема со скоростью бэкапа': 'Backup speed problem',
+  'Резервный сервер: копия бэкапа не обновляется': 'Mirror: the backup copy is not updated',
+  'Бэкап: дамп СУБД не снимается': 'Backup: database dump is not taken',
+  'Бэкап: дамп пропущен, мало места': 'Backup: dump skipped, low space',
+  'Бэкап: дамп-CronJob не отрабатывает': 'Backup: dump CronJob does not complete',
+  'Бэкап: свой бэкап не отрабатывает': 'Backup: own backup does not complete',
+  'Веб: пошли ошибки 5xx': 'Web: 5xx errors',
+  'Kubernetes: под не поднимается': 'Kubernetes: pod does not start',
+  'Время: сдвиг часов': 'Time: clock offset',
+  'Kubernetes: истекает срок': 'Kubernetes: something expires',
+  'Появилось новое без покрытия': 'Something new without coverage',
   'Ширина панели': 'Panel width',
   'Узкая': 'Narrow',
   'Средняя': 'Medium',
@@ -8467,6 +8483,10 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
 // eslint-disable-next-line react-refresh/only-export-components
 export const useI18n = () => useContext(I18nContext)
+
+// английский текст словаря независимо от языка интерфейса (backendText.ts)
+// eslint-disable-next-line react-refresh/only-export-components
+export const enText = (s: string): string => EN[s] ?? s
 
 // Перевод ВНЕ React-дерева: форматтеры, генераторы копипаст-скриптов, разбор
 // ошибок в api.ts. Хук там недоступен, а без перевода английская панель

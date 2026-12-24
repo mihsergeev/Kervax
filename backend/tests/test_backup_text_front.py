@@ -13,12 +13,12 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from app import backup_verify, collector, custom_backups, dump_reason, settings_store, uncollected
+from app import backup_verify, collector, custom_backups, dump_reason, report_data, settings_store, uncollected
 from app.api import servers as servers_api
 from app.api.servers import _backup_coverage
 from app.models import Server
@@ -146,6 +146,19 @@ def backend_texts() -> list[str]:
     blind = Server(name="b", token_hash="x", last_report={
         "uncollected": ["disks"], "ingest_failed": ["docker.containers"], "uncollected_since": {"disks": 0, "fields": 0}})
     out += uncollected.condition(blind, {}, now.timestamp())[1]["detail"].splitlines()[::2]
+    # источники, которых ждут открытые алерты: брокер, Docker и юниты
+    old = (now - timedelta(hours=30)).isoformat()
+    waiting = Server(name="w", token_hash="x", last_report={"docker": {"present": True}, "services": []})
+    waits = uncollected.condition(waiting, {"blind_since": {"docker_down": old}, "inst_gone": {
+        "queue:rabbitmq|/|jobs": "?" + old, "unit_loop:app.service": "?" + old}}, now.timestamp())[1]["detail"]
+    out += [x for x in waits.splitlines() if not x.startswith("↳")]
+    # какие алерты ждут из-за непрочитанного поля: название каждого вида - из словаря панели
+    titles = [v[0] for v in settings_store.SERVER_ALERT_KINDS.values()]
+    for i in range(0, len(titles), 6):
+        held = uncollected.some(titles[i:i + 6], 4)
+        out.append(report_data.ingest_problem(["docker.containers.state"], held)["text"])
+        out.append(f"панель уже 2 ч не может прочитать часть отчета, приостановлены алерты: {held}. "
+                   "Поля: docker.containers.state (web) и еще 3")
     reasons = [*collector.DUMP_ERROR_WHY.values(), collector.dump_error_text("odd"),
                collector.dump_error_reason([{"error_ts": 1, "error_why": w} for w in ("stopped", "busy")]),
                collector._DUMP_REASON_ERROR, collector._DUMP_REASON_BACKUP,

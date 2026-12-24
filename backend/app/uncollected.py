@@ -8,7 +8,8 @@ routes_complete. Пустой раздел тогда значит "не зна�
 
 Прежнее держится, пока источник не ответит, а сами по нему алерты молчат (app/unobserved.py). Поэтому
 молчание дольше суток - свой алерт (KIND): бэкап мог перестать сниматься, и узнать об этом больше
-неоткуда. Туда же - поля отчета, которые панель не смогла прочитать (FIELDS): алерты по ним ждут так же.
+неоткуда. Туда же, но через час - поля отчета, которые панель не смогла прочитать (FIELDS): какие алерты
+из-за них приостановлены (held).
 Открытые алерты молчащего источника живут трое суток (unobserved.LOST) и закрываются без сообщения."""
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from app import alert_mode, dev_mode, report_data, unobserved
+from app import alert_mode, alerts, dev_mode, report_data, unobserved
 
 KEY = "uncollected"
 # в отчете: источник -> с какого времени (часы панели) он молчит без перерыва
@@ -24,6 +25,7 @@ SINCE = "uncollected_since"
 KIND = "agent_blind"
 AGENT = (2, 83)  # раньше агент об источниках не говорил
 ALERT_AFTER = 24 * 3600
+FIELDS_AFTER = 3600  # поле не того вида само не вернется, а алерты по нему молчат: сутки ждать нечего
 # в отчете: раздел кластера -> с какого времени он прежний, а не прочитанный
 KEPT = "kube_kept_since"
 # прежний раздел кластера живет не вечно: доступ к нему могли и отобрать (403 каждый раз)
@@ -174,12 +176,66 @@ def silent(s, now_ts: float, state: dict | None = None) -> dict[str, float]:
     out = {k: now_ts - since[k] for k in sources(rep) if k in since and now_ts - since[k] >= ALERT_AFTER}
     # поле перестали понимать после обновления панели - так у всех серверов сразу: срок считаем до
     # начала часа, и они придут одним сообщением (alerts.merge_storm), а не по одному
-    if held and FIELDS in since and now_ts // 3600 * 3600 - since[FIELDS] >= ALERT_AFTER:
+    if held and FIELDS in since and now_ts // 3600 * 3600 - since[FIELDS] >= FIELDS_AFTER:
         out[FIELDS] = now_ts // 3600 * 3600 - since[FIELDS]
     out |= {k: now_ts - at for k, at in _waiting(rep, state or {}).items() if now_ts - at >= ALERT_AFTER}
     return {k: v for k, v in out.items()
             if not mutes.issuperset(_alerts(rep, k)) and not (k == "backup" and getattr(s, "backup_not_required", False))
             and not _dev_quiet(s, k)}
+
+
+def _records(rep: object, path: str) -> list[str]:
+    """Чьи поля прием выбросил по этому пути (report_data.LOST_KEY в самих записях): имена записей."""
+    parts, out = path.split("."), []
+
+    def walk(x, i: int) -> None:
+        if isinstance(x, list):
+            for r in x:
+                look(r, "", i)
+        elif isinstance(x, dict) and i < len(parts):
+            v = x.get(parts[i])
+            walk(v, i + 1)
+            if isinstance(v, dict) and i + 2 == len(parts) and parts[i] == "repos":  # репозитории helper'а - по имени
+                for name, r in v.items():
+                    look(r, str(name), i + 1)
+
+    def look(r, name: str, i: int) -> None:
+        if not isinstance(r, dict):
+            return
+        if i < len(parts) and parts[i] in unobserved.lost(r):
+            own = next((str(r[f]) for f in _NAMES_IN if r.get(f)), "")
+            ns = f"{r['ns']}/" if isinstance(r.get("ns"), str) and r["ns"] else ""
+            if name or own:
+                out.append((name or ns + own)[:60])
+        walk(r, i)
+
+    walk(rep, 0)
+    return list(dict.fromkeys(out))
+
+
+_NAMES_IN = ("name", "unit", "where", "mount", "if", "addr", "container", "dev", "source", "comm", "kind")
+
+
+def held(s) -> tuple[list[str], list[str]]:
+    """(названия приостановленных алертов, поля отчета, из-за которых они ждут, с записями: "docker.containers.state
+    (web)"). Заглушенные на сервере виды не называем: их и так нет."""
+    from app import settings_store
+
+    rep, mutes = s.last_report or {}, set(getattr(s, "alert_mutes", None) or [])
+    dev = alert_mode.of(s) == alert_mode.DEV
+    kinds, fields = [], []
+    for path in map(str, rep.get(report_data.INGEST_KEY) or ()):
+        got = [k for k in sorted(unobserved.of(path)) if k not in mutes and not (dev and dev_mode.quiet(k))]
+        if not got:
+            continue
+        kinds += got
+        who = _records(rep, path)
+        fields.append(path + (f" ({', '.join(who[:2])}" + (f" и еще {len(who) - 2}" if len(who) > 2 else "") + ")" if who else ""))
+    return [settings_store.SERVER_ALERT_KINDS.get(k, (k,))[0] for k in dict.fromkeys(kinds)], fields
+
+
+def some(items: list[str], limit: int) -> str:
+    return "; ".join(items[:limit]) + (f" и еще {len(items) - limit}" if len(items) > limit else "")
 
 
 def _alerts(rep: object, k: str) -> tuple[str, ...]:
@@ -230,21 +286,27 @@ def condition(s, state: dict, now_ts: float) -> tuple[int, dict] | None:
     detail = [f"агент уже {int(max(own.values()) // 3600)} ч не может собрать: {_names(own)} - показано прежнее, "
               "алерты по этим данным ждут\n↳ на сервере, скорее всего, завис systemd или диск: проверьте "
               "systemctl status и df"] if own else []
+    kinds, fields = held(s) if FIELDS in late else ([], [])
     if FIELDS in late:
-        detail.append(f"панель уже {int(late[FIELDS] // 3600)} ч не может прочитать часть отчета, алерты по этим данным "
-                      "ждут\n↳ обновите агент и helper'ы, пропущенные поля названы в карточке сервера")
+        detail.append(f"панель уже {int(late[FIELDS] // 3600)} ч не может прочитать часть отчета, приостановлены алерты: "
+                      f"{some(kinds, 8)}. Поля: {some(fields, 6)}\n↳ обновите агент и helper'ы, об этих данных "
+                      "панель сейчас ничего не скажет")
     if wait:
         detail.append(f"уже {int(max(wait.values()) // 3600)} ч нет данных: {_names(wait)} - открытые алерты по ним ждут"
                       "\n↳ проверьте, что Docker, брокер очередей и helper'ы на сервере отвечают")
     detail = "\n".join(detail)
     return (1 if late else 0), {"detail": detail, "sig": sorted(late),
-                                "items": {"names": _names(late), "h": h, "kept": bool(own)} if late else None,
+                                "items": {"names": _names(late), "h": h, "kept": bool(own), "held": kinds, "fields": fields,
+                                          "only": set(late) == {FIELDS}} if late else None,
+                                "was": sorted(state.get(f"{KIND}_sig") or []),
                                 "parts": [(k, _names((k,))) for k in sorted(late)],
                                 # источник молчит дальше, просто о нем просили не говорить
                                 "left": bool(sources(s.last_report or {}) or unobserved.dropped(s.last_report))}
 
 
 def recovery_text(ctx: dict) -> str:
+    if ctx.get("was") == [FIELDS] and not ctx.get("left"):
+        return "отчет снова читается целиком, приостановленные алерты работают"
     return "остальные данные снова приходят, об источниках без ответа алерты заглушены" if ctx.get("left") \
         else "агент снова собирает все данные сервера"
 
@@ -252,6 +314,8 @@ def recovery_text(ctx: dict) -> str:
 def tg_short(items) -> tuple[str, list[str]] | None:
     if not isinstance(items, dict):
         return None
+    if items.get("only"):  # первая строка - ключ сводки, когда серверов много (alerts._storm_key)
+        return alerts.UNREAD, [f"Приостановлены: {some(items['held'], 3)}", f"Поля: {some(items['fields'], 2)}"]
     return "Агент не видит часть сервера", [f"Нет данных {items.get('h')} ч: {items.get('names')}",
                                             "Показано прежнее, алерты по ним ждут" if items.get("kept") else "Алерты по ним ждут"]
 

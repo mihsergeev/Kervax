@@ -317,13 +317,16 @@ async def test_fields_the_panel_dropped_are_told_once(tmp_path, monkeypatch):
     engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
     try:
         now, prev = datetime.now(timezone.utc) + timedelta(days=1), {}
-        for _ in range(60):
-            now += timedelta(hours=1)
+        for i in range(120):
+            now += timedelta(minutes=5 if i < 60 else 60)
             rep = {"ingest_failed": ["docker.containers", "docker.version"], "docker": {"present": True, "access": True}}
             uncollected.carry(prev, rep, now.timestamp())
             prev = rep
             await _tick(factory, cfg, now, rep)
-        assert len(sent) == 1 and "часть полей отчета" in str(sent[0]), sent
+            assert bool(sent) >= (i > 30) and (i > 11 or not sent)  # больше часа, а не сутки
+        assert len(sent) == 1 and "Панель не читает часть отчета" in str(sent[0]), sent
+        assert "Docker: контейнер упал" in sent[0].full and "docker.containers" in sent[0].full
+        assert "docker.version" not in sent[0].full
         # поле без алертов (версия) и целый отчет - говорить не о чем
         only = {"ingest_failed": ["docker.version"]}
         uncollected.carry(prev, only, now.timestamp())
@@ -331,9 +334,64 @@ async def test_fields_the_panel_dropped_are_told_once(tmp_path, monkeypatch):
         for _ in range(20):
             now += timedelta(minutes=1)
             await _tick(factory, cfg, now, only)
-        assert len(sent) == 2 and sent[1].recovery
+        assert len(sent) == 2 and sent[1].recovery and "снова читается целиком" in str(sent[1])
     finally:
         await engine.dispose()
+
+
+def _unread(name, rep, **kw):
+    srv = Server(id=len(name), name=name, token_hash="x", last_report={**rep, "uncollected_since": {"fields": 0}}, **kw)
+    return srv, uncollected.condition(srv, {}, 3 * 3600)
+
+
+def test_suspended_alerts_name_the_field_and_the_record():
+    box = [{"name": "web", "ingest_lost": ["state"]}, {"name": "db"}, {"name": "job", "ingest_lost": ["state", "exit"]}]
+    rep = {"ingest_failed": ["docker.containers.state", "kube_expiry.expires", "extras.backup-server.repos.check_ts"],
+           "docker": {"containers": box}, "kube_expiry": [{"kind": "cert", "where": "shop/tls", "ingest_lost": ["expires"]}],
+           "extras": {"backup-server": {"repos": {"web-a": {"ingest_lost": ["check_ts"]}, "db": {"check_ts": 1}}}}}
+    srv, (lvl, ctx) = _unread("a", rep, alert_mutes=["docker_sock"])
+    assert lvl == 1 and ctx["items"]["fields"] == [
+        "docker.containers.state (web, job)", "kube_expiry.expires (shop/tls)", "extras.backup-server.repos.check_ts (web-a)"]
+    assert "Docker: контейнер упал" in ctx["detail"] and "docker.containers.state (web, job)" in ctx["detail"]
+    held = uncollected.held(srv)[0]
+    assert "Kubernetes: истекает срок" in held and "Docker: внешний прокси с docker-сокетом" not in held
+    # все виды этого поля заглушены - говорить не о чем
+    assert _unread("b", {"ingest_failed": ["kube_expiry.expires"]}, alert_mutes=["kube_expiry"])[1] is None
+
+
+def _said(i, rep):
+    from app import collector, srv_short
+
+    srv, (lvl, ctx) = _unread(f"node-{i}", rep)
+    return collector._server_alert_text("agent_blind", srv.name, ctx["detail"], ref=f"srv:{i}",
+                                        short=srv_short.short("agent_blind", ctx, srv, ctx["detail"], lvl))
+
+
+def test_many_servers_with_unread_fields_make_one_message():
+    """Панель перестала понимать поле у половины парка, у части - другое: одно сообщение."""
+    from app import alerts
+
+    def rep(i, path):
+        return {"ingest_failed": [path], "docker": {"containers": [{"name": f"web-{i}", "ingest_lost": ["state"]}]}}
+
+    paths = ["docker.containers.state", "docker.containers.state", "kube_expiry.expires", "llm"]
+    msg, = alerts.merge_storm([_said(i, rep(i, p)) for i, p in enumerate(paths)])
+    text = str(msg)
+    assert "4 сервера" in text and "Панель не читает часть отчета" in text and "node-0" in text
+    assert "docker.containers.state" in text and "kube_expiry.expires" in text and "web-0" not in text
+    assert all(f"node-{i}" in msg.full for i in range(4)) and "web-1" in msg.full and "llm" in msg.full
+    # у всех одно и то же: слова прежние
+    same, = alerts.merge_storm([_said(i, rep(0, paths[0])) for i in range(3)])
+    assert "3 сервера" in str(same) and "Поля: docker.containers.state (web-0)" in str(same)
+
+
+def test_card_says_which_alerts_are_suspended():
+    from app import report_data
+
+    srv, _ = _unread("a", {"ingest_failed": ["kube_expiry.expires"]})
+    p = report_data.ingest_problem(srv.last_report["ingest_failed"], uncollected.some(uncollected.held(srv)[0], 6))
+    assert p["text"] == "часть отчета агента не принята (kube_expiry.expires), приостановлены алерты: Kubernetes: истекает срок"
+    assert "приостановлены" not in report_data.ingest_problem(["docker.version"])["text"]
 
 
 def test_marks_of_dropped_fields_travel_with_the_kept_block():
