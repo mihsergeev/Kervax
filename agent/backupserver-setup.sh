@@ -129,9 +129,10 @@ fi
 #       running finishes with the text it began with.
 #       A restic check running next to the cleanup makes it busy, not failed; prune-suspects shows
 #       the host of every snapshot.
-#       update-image pulls first and changes the files after, puts them back when a rest-server does not
-#       start, and reports the older of the HTTP and the TLS one: after a TLS that failed the panel no
-#       longer offered the update. The TLS one of the 0.14 layout is updated too. A storage is moved
+#       update-image pulls first and changes the files after, goes back to the image before when a
+#       rest-server does not start or does not answer (a dead one passed as updated), and reports the
+#       older of the HTTP and the TLS one: after a TLS that failed the panel no longer offered the
+#       update. The TLS one of the 0.14 layout is updated too. A storage is moved
 #       with the image it has, also when that is the one of an earlier helper.
 KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
@@ -1979,20 +1980,24 @@ cmd_deploy_server() {
 # cmd_update_image updates the rest-server image to the baked-in REST_IMAGE. The data (the
 # repositories) lives in the bind-mounted /data and is NOT in the image, so updating the image
 # does not touch it. The image is pulled, then the tag in the existing compose file is changed, up
-# -d and wait for HTTP 401 (the server listens again); the same for the TLS one. The image is BAKED into the helper (the panel does
-# not choose it - that would be a substitution vector).
-rest_to_image() {  # $1 a compose file: its rest-server on REST_IMAGE. A failed start puts the file back
-  local dir="${1%/*}" was log rc=0
-  was="$(mktemp "$1.XXXXXX")" && log="$(mktemp /tmp/kv-rsu.XXXXXX)" || { echo "mktemp failed" >&2; return 1; }
-  cp -p -- "$1" "$was" || { rm -f "$was" "$log"; return 1; }
+# -d and wait for HTTP 401 (the server listens again); the same for the TLS one. The image is BAKED
+# into the helper (the panel does not choose it - that would be a substitution vector).
+rest_container() { local id; id="$(docker ps -qf 'name=rest-server' 2>/dev/null | head -n 1)" || true; printf '%s' "${id:-rest-server}"; }
+# The rest-server of a compose file on REST_IMAGE. One that does not start or does not answer goes back
+# to the image it had, the reason on stdout
+rest_to_image() {  # $1 compose file, $2 container ("" - the HTTP one), $3 its address, curl options
+  local file="$1" name="$2" url="$3" dir="${1%/*}" was log why; shift 3
+  was="$(mktemp "$file.XXXXXX")" && log="$(mktemp /tmp/kv-rsu.XXXXXX)" || { echo "mktemp failed"; return 1; }
+  cp -p -- "$file" "$was" || { rm -f "$was" "$log"; return 1; }
   # ONLY the image line is edited, the rest of the compose file is left as is (--append-only and other flags)
-  sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$1"
-  if ! ( cd "$dir" && docker compose up -d ) >"$log" 2>&1; then
-    rc=1; tr '\n' ' ' <"$log" | tail -c 300 >&2
-    mv -f -- "$was" "$1"
-    ( cd "$dir" && docker compose up -d ) >/dev/null 2>&1 || true
-  fi
-  rm -f "$was" "$log"; return "$rc"
+  sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$file"
+  if ! ( cd "$dir" && docker compose up -d ) >"$log" 2>&1; then why="$(tr '\n' ' ' <"$log" | tail -c 300)"
+  elif why="$(probe_rest_server "${name:-$(rest_container)}" "$url" "$@" 2>&1)"; then rm -f "$was" "$log"; return 0; fi
+  mv -f -- "$was" "$file"; rm -f "$log"
+  ( cd "$dir" && docker compose up -d ) >/dev/null 2>&1 || true
+  if probe_rest_server "${name:-$(rest_container)}" "$url" "$@" >/dev/null 2>&1; then echo "$why. The previous image is back and answers"
+  else echo "$why. The previous image is back and does not answer either"; fi
+  return 1
 }
 cmd_update_image() {
   [ -f "$COMPOSE" ] || { echo "rest-server was not deployed by this panel (no $COMPOSE)" >&2; return 2; }
@@ -2002,17 +2007,8 @@ cmd_update_image() {
   # Both rest-servers use the same image. It is here before anything is changed
   docker image inspect "$REST_IMAGE" >/dev/null 2>&1 || why="$(docker pull "$REST_IMAGE" 2>&1)" \
     || { echo "the image update failed, nothing was changed: $(tr '\n' ' ' <<<"$why" | tail -c 300)" >&2; return 2; }
-  why="$(rest_to_image "$COMPOSE" 2>&1)" || { echo "the image update failed: $why" >&2; refresh_stats || true; return 2; }
-  # health: a rest-server with private repos answers 401 on "/" - it is listening
-  local code="" i
-  for i in $(seq 1 15); do
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$port/" 2>/dev/null || echo 000)"
-    [ "$code" != "000" ] && break
-    sleep 1
-  done
-  if [ "$code" = "000" ]; then
-    echo "rest-server does not answer after the update (port $port) - check docker logs rest-server" >&2; return 2
-  fi
+  why="$(rest_to_image "$COMPOSE" "" "http://127.0.0.1:$port/")" \
+    || { echo "the image update failed: $why" >&2; refresh_stats || true; return 2; }
   # The TLS rest-server (deploy-tls-front) is a compose project of its own over the same data and
   # htpasswd. One stopped by hand stays stopped, with the new tag; one this update has left down
   # (the mark) is started by the next try.
@@ -2020,16 +2016,16 @@ cmd_update_image() {
     local mark="${tls%/*}/.kervax-update-image"
     if [ -e "$mark" ] || [ "$(docker inspect -f '{{.State.Running}}' kervax-rest-tls 2>/dev/null)" = true ]; then
       : > "$mark"
-      why="$(rest_to_image "$tls" 2>&1)" || {
+      why="$(rest_to_image "$tls" kervax-rest-tls "https://127.0.0.1:$TLS_PORT/" --insecure)" || {
+        [ "$(docker inspect -f '{{.State.Running}}' kervax-rest-tls 2>/dev/null)" != true ] || rm -f "$mark"
         echo "the image update failed: TLS rest-server: $why (the HTTP one is updated, run the update again)" >&2; refresh_stats || true; return 2; }
-      probe_rest_server kervax-rest-tls "https://127.0.0.1:$TLS_PORT/" --insecure || { refresh_stats || true; return 2; }
       rm -f "$mark"
     else sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$tls"; fi
   fi
   local newver="" cid; cid="$(docker ps -qf 'name=rest-server' 2>/dev/null | head -1)"
   [ -z "$cid" ] || newver="$(rest_ver "$cid")"
   refresh_stats
-  echo "OK rest-server updated -> ${REST_IMAGE#*:} (was ${cur#*:}, now ${newver:-?}), answering $code"
+  echo "OK rest-server updated -> ${REST_IMAGE#*:} (was ${cur#*:}, now ${newver:-?}), answering 401"
 }
 
 cmd_provision_client() {
@@ -2125,21 +2121,25 @@ cmd_provision_client() {
   # 30-second self check if a signal did not get through.
   rest_reload_htpasswd
   if command -v curl >/dev/null 2>&1; then
-    local i code tcode=200 tls=""
+    local i code tcode=200 tls="" own=""
     command -v docker >/dev/null 2>&1 && [ -n "$(docker ps -q --filter "publish=$TLS_PORT" 2>/dev/null)" ] && tls=1
+    # something else on that port may refuse this address: only the TLS rest-server has to answer
+    [ -n "$tls" ] && [ "$(docker inspect -f '{{.State.Running}}' kervax-rest-tls 2>/dev/null)" = true ] && own=1
     # the login goes to curl as a config on stdin (-K -), not in argv; hpass_ok leaves no quotes in it
     local cauth; cauth="$(printf 'user = "%s:%s"' "$name" "$hpass")"
     for i in $(seq 1 40); do
       code=$(printf '%s\n' "$cauth" | curl -K - -s -o /dev/null -w '%{http_code}' --max-time 5 \
-             "http://127.0.0.1:$(rest_port)/$name/config" 2>/dev/null || echo 000)
+             "http://127.0.0.1:$(rest_port)/$name/config" 2>/dev/null) || true
       [ -n "$tls" ] && tcode=$(printf '%s\n' "$cauth" | curl -K - -sk -o /dev/null -w '%{http_code}' --max-time 5 \
-             "https://127.0.0.1:$TLS_PORT/$name/config" 2>/dev/null || echo 000)
-      # 404/403/200 - the credentials are already accepted
-      [ "$code" != "401" ] && [ "$tcode" != "401" ] && break
-      sleep 1
+             "https://127.0.0.1:$TLS_PORT/$name/config" 2>/dev/null || true)
+      [ "$tcode" != 000 ] || [ -n "$own" ] || tcode=200
+      # 404/403/200 - the credentials are already accepted. curl prints 000 by itself for no answer
+      case "${code:-000} ${tcode:-000}" in *401*|*000*) sleep 1 ;; *) break ;; esac
     done
     [ "$code" = "401" ] && { echo "the rest-server did not accept the new user within 40s (htpasswd written, authentication still fails)" >&2; return 2; }
     [ "$tcode" = "401" ] && { echo "the TLS rest-server on :$TLS_PORT did not accept the new user within 40s (htpasswd written, authentication still fails)" >&2; return 2; }
+    [ "${code:-000}" != 000 ] || { echo "the rest-server on :$(rest_port) does not answer - check docker logs rest-server" >&2; return 2; }
+    [ "${tcode:-000}" != 000 ] || { echo "the TLS rest-server on :$TLS_PORT does not answer - check docker logs kervax-rest-tls" >&2; return 2; }
   else
     sleep 2   # without curl there is nothing to check with - give the server time to re-read the file
   fi

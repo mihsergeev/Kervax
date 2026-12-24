@@ -24,7 +24,10 @@ cat > "$T/bin/curl" <<EOF
 #!/usr/bin/env bash
 echo "argv: \$*" >> "$T/curl.log"
 case "\$*" in *"-K -"*) echo "stdin: \$(cat)" >> "$T/curl.log" ;; esac
-case "\$*" in *--insecure*) printf 401 ;; *) printf 200 ;; esac
+# without an answer the real one prints 000 and fails
+v=http; case "\$*" in *https://*) v=tls ;; esac
+if [ -e "$T/dead" ] || { [ -e "$T/\$v-dead" ] && ! grep -qs ':0.14.0\$' "$T/run-\$v"; }; then printf 000; exit 7; fi
+case "\$*" in *"-K -"*) printf 200 ;; *) printf 401 ;; esac
 EOF
 cat > "$T/bin/restic" <<'EOF'
 #!/usr/bin/env bash
@@ -40,6 +43,7 @@ case "\$*" in
   "pull "*) [ ! -e "$T/no-image" ] || { echo "registry does not answer" >&2; exit 1; } ;;
   "inspect "*Config.Image*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo "true|\$(cat "$T/run-tls" 2>/dev/null)" ;;
   "inspect "*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo true ;;
+  "inspect "*State.Running*" rest-server") echo true ;;
   "ps -qf name=rest-server") echo rest-server ;;
   "exec "*"--version") f="$T/run-http"; [ "\$2" != kervax-rest-tls ] || f="$T/run-tls"; sed 's/.*:/rest-server /' "\$f" 2>/dev/null ;;
   "compose up -d")
@@ -54,6 +58,7 @@ exit 0
 EOF
 printf '#!/usr/bin/env bash\necho "$*" >> %s/ufw.log\nexit 0\n' "$T" > "$T/bin/ufw"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/crontab"
+printf '#!/usr/bin/env bash\n[ -e "%s/dead" ] || exec /bin/sleep "$@"\n' "$T" > "$T/bin/sleep"
 chmod 0755 "$T/bin/"*
 export PATH="$T/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -94,6 +99,8 @@ check "hpass reaches htpasswd on stdin" 'grep -qx "stdin: fake-token-example" "$
 check "hpass is not in curl argv" '! grep "^argv:" "$T/curl.log" | grep -q fake-token-example && grep -q "^stdin: user = \"node-a:fake-token-example\"" "$T/curl.log"'
 check "the prune env holds the password" 'grep -qx "RESTIC_PASSWORD=\"fakepass\"" "$T/app/rest-server/system/envs/node-a.env"'
 check "ufw opens the rest port" 'grep -q "port 64100" "$T/ufw.log"'
+touch "$T/dead"; prov name=node-dead hpass=fake-token-example repopass=fakepass; rm -f "$T/dead"
+check "a rest-server that does not answer is named ($out)" '[ "$ok" = false ] && [[ "$out" == *"rest-server on :64100 does not answer"* ]]'
 PS="$T/app/rest-server/system/scripts/restic-prune-node-a.sh"
 check "the prune script keeps its check state out of /var/tmp" 'grep -q "^CHECK_STATE=\"$T/var/bsrv-check/" "$PS"'
 
@@ -195,6 +202,16 @@ check "the TLS one failed: it stays on the old image, the report says so ($out, 
 rm -f "$T/tls-fails"
 spool action=update_image
 check "the next try finishes ($out, $(ver))" '[ "$ok" = true ] && [ "$(cat "$T/run-tls")" = "$want" ] && [ "$(ver)" = "$new" ]'
+old_images; echo restic/rest-server:0.14.0 | tee "$T/run-http" > "$T/run-tls"; touch "$T/http-dead"
+spool action=update_image
+check "a new HTTP one that does not answer: back to the image before, the TLS one is not touched ($out, $(ver))" '[ "$ok" = false ] && [[ "$out" == *"previous image is back and answers"* ]] &&
+  grep -q ":0.14.0$" "$http" && [ "$(cat "$T/run-http")" = restic/rest-server:0.14.0 ] && [ "$(ver)" = 0.14.0 ] &&
+  grep -q ":0.14.0$" "$tls" && ! grep -qF "rest-server-tls: compose" "$T/docker.log" && [ "$(ls "$T/app/rest-server" | grep -c "docker-compose")" = 1 ]'
+rm -f "$T/http-dead"; touch "$T/tls-dead"
+spool action=update_image
+check "the same for the TLS one ($out, $(ver))" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = "$want" ] && [ "$(cat "$T/run-tls")" = restic/rest-server:0.14.0 ] &&
+  grep -q ":0.14.0$" "$tls" && [ "$(ver)" = 0.14.0 ] && [ ! -e "${tls%/*}/.kervax-update-image" ]'
+rm -f "$T/tls-dead"
 old_images; echo restic/rest-server:0.14.0 > "$T/run-tls"; touch "$T/tls-fails" "$T/tls-gone"
 spool action=update_image
 check "left down by the update ($out, $(ver))" '[ "$ok" = false ] && [ -e "$T/tls-stopped" ] && [ "$(ver)" = 0.14.0 ]'
