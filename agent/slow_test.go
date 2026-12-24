@@ -479,6 +479,32 @@ func TestBackupBusHung(t *testing.T) {
 	}
 }
 
+// Причины сбоя дампа и пропавшие каталоги из конфига helper'а: незнакомое слово не теряется, длинное
+// обрезается, секретов нет
+func TestBackupConfigReasons(t *testing.T) {
+	old := backupConfigFile
+	backupConfigFile = filepath.Join(t.TempDir(), "backup-config.json")
+	t.Cleanup(func() { backupConfigFile = old })
+	long := strings.Repeat("долго ", 60)
+	os.WriteFile(backupConfigFile, []byte(`{"manageable":true,"helper_version":61,"missing":["/srv/data","/mnt/x --password s3cretpw"],"dumps":[
+{"engine":"pg","error_ts":5,"error_why":"memory","warn":"routines dbprops","legacy":"edited"},
+{"engine":"mysql","error_why":"новое","warn":"`+long+`","legacy":"token=s3cretpw\u0007"},{"engine":"ch"}]}`), 0o644)
+	bi := findBackup().bi
+	b, _ := json.Marshal(bi)
+	for _, w := range []string{`"error_why":"memory","warn":"routines dbprops","legacy":"edited"`, `"error_why":"новое"`,
+		`"legacy":"token=***"`, `"missing":["/srv/data",`} {
+		if !strings.Contains(string(b), w) {
+			t.Errorf("нет %s: %s", w, b)
+		}
+	}
+	if strings.Contains(string(b), "s3cretpw") || len([]rune(bi.Dumps[1].Warn)) > 70 {
+		t.Errorf("%s", b)
+	}
+	if b, _ = json.Marshal(bi.Dumps[2]); strings.Contains(string(b), "error_why") || strings.Contains(string(b), "legacy") {
+		t.Errorf("пустые поля уходят: %s", b)
+	}
+}
+
 // По таймауту гибнет вся группа команды, а то, что вышедшая сама команда оставила в фоне, живет
 func TestChildGroup(t *testing.T) {
 	alive := func(pid string) bool {

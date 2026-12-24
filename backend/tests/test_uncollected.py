@@ -12,6 +12,7 @@ from tests.test_alert_observation_gaps import _server
 from tests.test_alert_repeat import _env, _tick
 
 GB = 10**9
+S = "s3cr3t-example"
 
 
 def _rep(now, **kw):
@@ -242,3 +243,17 @@ def test_recheck_moves_or_drops_the_kept_mark():
     again = {"kube": dict(SILENT), "web_services": []}
     uncollected.carry(read, again, 50 + uncollected.KEEP)
     assert again["kube"]["nodeports"] and again[uncollected.KEPT]["nodeports"] == 50 + uncollected.KEEP
+
+
+async def test_dump_reasons_are_accepted(client, auth_headers):
+    r = await client.post("/api/servers", json={"name": "k2"}, headers=auth_headers)
+    head = {"Authorization": f"Bearer {r.json()['token']}"}
+    bk = {"present": True, "configured": True, "missing": ["/srv/data", 5, "x" * 900], "dumps": [
+        {"engine": "pg", "error_ts": 5, "error_why": "memory", "warn": "routines dbprops", "legacy": "edited"},
+        {"engine": "mysql", "error_why": ["x"], "warn": "y" * 900, "legacy": f"psql postgres://app:{S}@192.0.2.5/app"}]}
+    assert (await client.post("/api/agent/report", json={"agent_version": "2.83", "backup": bk}, headers=head)).status_code == 200
+    async with client._transport.app.state.session_factory() as s:
+        got = (await s.scalars(select(Server))).one().last_report["backup"]
+    assert got["dumps"][0] == bk["dumps"][0]
+    assert "error_why" not in got["dumps"][1] and len(got["dumps"][1]["warn"]) <= 70 and S not in got["dumps"][1]["legacy"]
+    assert got["missing"][0] == "/srv/data" and len(got["missing"]) == 2 and len(got["missing"][1]) <= 260

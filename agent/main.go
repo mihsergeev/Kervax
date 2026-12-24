@@ -383,6 +383,7 @@ type backupInfo struct {
 	Schedule      string   `json:"schedule,omitempty"` // HH:MM
 	Includes      []string `json:"includes,omitempty"`
 	Excludes      []string `json:"excludes,omitempty"`
+	Missing       []string `json:"missing,omitempty"`        // из includes: каталога нет или его диск не смонтирован
 	RepoDest      string   `json:"repo_dest,omitempty"`      // куда бэкапится (rest://host:port/name БЕЗ пароля)
 	HelperVersion int      `json:"helper_version,omitempty"` // версия backup-helper (панель флагует старые)
 }
@@ -9538,6 +9539,22 @@ type dumpStat struct {
 	// включения «файлов нет» — норма, а не поломка (первый дамп в ближайший бэкап).
 	EnabledTs int64 `json:"enabled_ts,omitempty"`
 	ErrorTs   int64 `json:"error_ts,omitempty"` // last failed run; cleared after successful publication
+	// слова helper'а 0.61+: почему дамп не снялся (memory, frozen, nodb, stopped...), чего в последнем нет
+	// (routines, events, dbprops...), почему скрипт слота не обновлен (edited, unsafe...). Незнакомое - как есть
+	ErrorWhy string `json:"error_why,omitempty"`
+	Warn     string `json:"warn,omitempty"`
+	Legacy   string `json:"legacy,omitempty"`
+}
+
+// helperText - текст из файла helper'а: без секретов и управляющих знаков, не длиннее n
+func helperText(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
+		}
+		return r
+	}, truncRunes(s, 4*n))
+	return truncRunes(strings.TrimSpace(scrubLog(s)), n)
 }
 
 // collectBackup — nil, если следов restic-бэкапа нет (секции в панели не будет).
@@ -9599,6 +9616,7 @@ func findBackup() backupFound {
 			Schedule      string     `json:"schedule"`
 			Includes      []string   `json:"includes"`
 			Excludes      []string   `json:"excludes"`
+			Missing       []string   `json:"missing"`
 			RepoDest      string     `json:"repo_dest"`
 			Dumps         []dumpStat `json:"dumps"`
 		}
@@ -9611,6 +9629,13 @@ func findBackup() backupFound {
 			f.bi.Excludes = cfg.Excludes
 			f.bi.RepoDest = cfg.RepoDest
 			f.bi.Dumps = cfg.Dumps
+			for i := range f.bi.Dumps {
+				d := &f.bi.Dumps[i]
+				d.ErrorWhy, d.Warn, d.Legacy = helperText(d.ErrorWhy, 64), helperText(d.Warn, 64), helperText(d.Legacy, 64)
+			}
+			for _, p := range cfg.Missing[:min(len(cfg.Missing), 50)] {
+				f.bi.Missing = append(f.bi.Missing, helperText(p, 256))
+			}
 		}
 	}
 	return f
@@ -9745,7 +9770,8 @@ func mergeBackup(f backupFound, u backupUnits) (*backupInfo, bool) {
 // stats/config в *-json, а команды агент кладёт в спул backup-req, где их исполняет
 // root-процессор (path-unit) и пишет ответ в backup-res. Агент остаётся полностью изолирован.
 var backupStatsFile = "/var/lib/kervax/backupserver.json" // var: тесты подменяют путь
-const backupConfigFile = "/var/lib/kervax/backup-config.json"
+
+var backupConfigFile = "/var/lib/kervax/backup-config.json" // var: тесты подменяют путь
 const backupReqDir = "/var/lib/kervax/backup-req"
 const backupResDir = "/var/lib/kervax/backup-res"
 const bsrvReqDir = "/var/lib/kervax/bsrv-req" // спул бэкап-СЕРВЕРА (провижининг клиентов/tls)

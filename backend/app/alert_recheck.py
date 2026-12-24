@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
-from app import docker_risk, fixed, fs_readonly, home_mute, probe_scope, tamper, uncollected
+from app import backup_state, docker_risk, fixed, fs_readonly, home_mute, probe_scope, tamper, uncollected
 from app.collector import _ALERT_SECTION, _aware, seen_online
 from app.models import AlertRecheck, Check, Server
 from app.secret_masks import clean_helper_report
@@ -210,6 +210,8 @@ def apply_snapshot(server, job, snapshot: dict) -> None:
     if any(k not in snapshot for k in allowed):
         raise ValueError("нужный блок не получен")
     clean_helper_report(snapshot)  # тексты с ноды - без секретов, как на приеме отчета
+    if isinstance(snapshot.get("backup"), dict):
+        snapshot["backup"] = backup_state.clean_reasons(snapshot["backup"])
     if src == "kube_expiry":
         from app import kube_expiry
         if not isinstance(snapshot["kube_expiry"], list) or not isinstance(snapshot["flux"], list):

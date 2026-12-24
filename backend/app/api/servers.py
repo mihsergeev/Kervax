@@ -4815,6 +4815,8 @@ async def agent_report(
     # команды кронов, строки логов, ошибки задач и воркеров - без секретов: helper старой версии
     # на ноде прятал не все (app/secret_masks.py)
     clean_helper_report(report_dict)
+    if report_dict.get("backup"):
+        report_dict["backup"] = backup_state.clean_reasons(report_dict["backup"])
     # чего агент не узнал - из прежнего отчета, а не пустотой
     uncollected.carry(prev_rep, report_dict, now.timestamp())
     # отчет, собранный до перевода на https, не возвращает старый http-адрес
