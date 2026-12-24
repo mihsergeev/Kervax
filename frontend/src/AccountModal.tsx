@@ -23,7 +23,7 @@ import {
 } from './api'
 import { ROLE_LABEL, ROLE_WHAT, SECTION_LABEL } from './access'
 import { CardNav, type SecDef } from './cardLayout'
-import { tr, useI18n } from './i18n'
+import { uiLocale, tr, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 
@@ -43,7 +43,7 @@ const SECS: SecDef[] = [
   { id: 'telegram', label: 'Telegram', group: 'Уведомления' },
 ]
 
-const fmt = (iso: string) => new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+const fmt = (iso: string) => new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 export function AccountModal({ onClose, onUnauthorized }: Props) {
   const titleId = useId()

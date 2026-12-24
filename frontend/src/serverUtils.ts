@@ -1,5 +1,5 @@
 import type { AlertMode, BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
-import { tr } from './i18n'
+import { uiLocale, tr } from './i18n'
 import { fmtBytes } from './units'
 
 // Запросы в минуту по access-логам ноды: блок кладёт root-хелпер webserver-setup, агент
@@ -376,7 +376,7 @@ export function backupWindowNote(s: Server, now: number = Date.now()): string | 
   if (!started && !ended) return null
   const hourOf = (ts: number) => new Date(ts * 1000).getHours()
   const hhmm = (ts: number) =>
-    new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    new Date(ts * 1000).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
   // Окно - ночь до дедлайна. Начатый днем или вечером (расписание на 18:00, запуск руками) в
   // окно и не собирался: "позже окна" про него вводило в заблуждение
   if (started && hourOf(started) >= deadline && hourOf(started) < 22) return null
@@ -411,7 +411,7 @@ export function knownText(k: KnownIssue, t: (k: string, p?: Record<string, strin
 
 export function knownMeta(k: KnownIssue, t: (k: string, p?: Record<string, string | number>) => string): string {
   const parts = [k.by || '']
-  if (k.until) parts.push(t('до {d}', { d: new Date(k.until).toLocaleDateString() }))
+  if (k.until) parts.push(t('до {d}', { d: new Date(k.until).toLocaleDateString(uiLocale()) }))
   return parts.filter(Boolean).join(', ')
 }
 

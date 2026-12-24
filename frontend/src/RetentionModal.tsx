@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, getRetentionOverview, putRetention, type RetentionGroup, type RetentionOverview } from './api'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { fmtBytes } from './units'
@@ -198,7 +198,7 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
     // за сколько дней накоплено: у свежей установки меньше срока
     const span = Math.max(1, Math.round(g.span_days))
     const oldest = g.oldest
-      ? new Date(g.oldest).toLocaleDateString([], { day: '2-digit', month: '2-digit', year: 'numeric' })
+      ? new Date(g.oldest).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit', year: 'numeric' })
       : ''
     return (
       <div className="srv-sec">
@@ -242,7 +242,7 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
             {g.parts.map((p) => (
               <tr key={p.key}>
                 <td>{t(PART[p.key] ?? p.key)}</td>
-                <td className="num muted">{p.rows != null ? t('{n} записей', { n: p.rows.toLocaleString() }) : ''}</td>
+                <td className="num muted">{p.rows != null ? t('{n} записей', { n: p.rows.toLocaleString(uiLocale()) }) : ''}</td>
                 <td className="num">{fmt(p.bytes)}</td>
               </tr>
             ))}

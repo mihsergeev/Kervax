@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscapeHold } from './useEscape'
 import { NO_NOTE_DRAFT, NoteChanged, noteUnsaved, openNoteDraft, overwriteNoteDraft, type NoteDraft } from './noteDraft'
 
@@ -70,7 +70,7 @@ export function NoteBar({
               {(conflict.note_by || conflict.note_at) && (
                 <span className="muted small">
                   {' '}
-                  ({[conflict.note_by, conflict.note_at ? new Date(conflict.note_at).toLocaleString() : ''].filter(Boolean).join(', ')})
+                  ({[conflict.note_by, conflict.note_at ? new Date(conflict.note_at).toLocaleString(uiLocale()) : ''].filter(Boolean).join(', ')})
                 </span>
               )}
             </div>
@@ -133,7 +133,7 @@ export function NoteBar({
         <div className="note-bar-text">{text}</div>
         {(by || at) && (
           <div className="muted small">
-            {[by, at ? new Date(at).toLocaleString() : ''].filter(Boolean).join(', ')}
+            {[by, at ? new Date(at).toLocaleString(uiLocale()) : ''].filter(Boolean).join(', ')}
           </div>
         )}
       </div>

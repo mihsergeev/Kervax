@@ -14,7 +14,7 @@ import {
 } from './api'
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { maintFor, maintReload, maintTime, useMaint } from './maintStore'
 import { NetTile } from './NetLinks'
@@ -93,8 +93,8 @@ function fromLocalInput(v: string, tz?: string): string {
 function schedText(w: MaintIn, t: T, tz?: string): string {
   const s = new Date(w.starts_at)
   const e = new Date(w.ends_at)
-  const hm = (d: Date) => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: tz })
-  const dm = (d: Date) => d.toLocaleDateString([], { day: '2-digit', month: '2-digit', timeZone: tz })
+  const hm = (d: Date) => d.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit', timeZone: tz })
+  const dm = (d: Date) => d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit', timeZone: tz })
   const sameDay = wall(s.getTime(), tz).slice(0, 10) === wall(e.getTime(), tz).slice(0, 10)
   if (!w.repeat) return `${dm(s)} ${hm(s)} - ${sameDay ? hm(e) : `${dm(e)} ${hm(e)}`}`
   const days = w.repeat === 'daily' ? t('каждый день') : w.weekdays.map((d) => t(WD[d])).join(', ')

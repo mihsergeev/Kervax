@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { acceptTamper, type Check, type TamperSign } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { fmtBytes } from './units'
 import { fileNote, phpTitle } from './WebFiles'
 
@@ -18,7 +18,7 @@ const ICON: Record<string, string> = { empty: '📄', bot: '🤖', php: '🐘', 
 type T = (k: string, p?: Record<string, string | number>) => string
 
 const fmtDateTime = (ts: string) =>
-  new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 
 const size = (n?: number | null) => (n == null ? '?' : fmtBytes(n))
 

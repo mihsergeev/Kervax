@@ -3,7 +3,7 @@
 // фоновые миграции и gitlab-autoupgrade. 🔕 - не алертить об этом GitLab
 import { useState } from 'react'
 import { muteServerKeys, snoozeServerAlert, type GitlabInfo, type GitlabInst, type Server } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { safeHref } from './shell'
 import { toastError } from './toast'
 import { useAuth } from './auth'
@@ -14,7 +14,7 @@ import { fmtBytes } from './units'
 const DOT: Record<string, string> = { 't-up': ' lk-dot-ok', 't-down': ' lk-dot-bad', 't-degraded': ' lk-dot-warn', 't-soon': '' }
 const subOf = (...parts: (string | false | 0 | undefined | null)[]) => parts.filter(Boolean).join(' · ')
 const when = (ts: number) =>
-  new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 // компоненты, без которых GitLab из бэкапа не поднять целиком (registry и artifacts пропускают все)
 const LOST = new Set(['db', 'repositories', 'uploads', 'lfs', 'packages', 'pages', 'terraform_state', 'ci_secure_files'])
 const BBM_STATE: Record<number, string> = { 0: 'на паузе', 1: 'идет', 4: 'упала', 5: 'финализируется' }
@@ -205,7 +205,7 @@ function GitlabRow({ server, x, onChanged }: { server: Server; x: GitlabInst; on
         {x.mute && (
           <div className="small">
             <span className="snooze-active-chip snooze-perm">
-              🔇 {x.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: new Date(x.mute.until!).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }) })}
+              🔇 {x.mute.perm ? t('не алертит, постоянно') : t('не алертит {t}', { t: t('до {t}', { t: new Date(x.mute.until!).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }) })}
               {!isViewer && (
                 <button className="chip-x" disabled={busy} title={t('Снять')} aria-label={t('Снять')} onClick={() => mute(0)}>✕</button>
               )}

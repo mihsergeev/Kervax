@@ -35,7 +35,7 @@ import { SnoozeControl } from './SnoozeControl'
 import { ExpirySnoozePick, ExpirySnoozeState, expEntry, expHidden, type ExpKind } from './ExpirySnooze'
 import { StackedAreaChart } from './charts/StackedAreaChart'
 import { StatusBar, type BarStatus } from './charts/StatusBar'
-import { currentLang, useI18n } from './i18n'
+import { uiLocale, currentLang, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
@@ -72,7 +72,7 @@ const WINDOWS: { key: string; label: string; hours: number }[] = [
 ]
 
 function fmtDateTime(ts: string): string {
-  return new Date(ts).toLocaleString([], {
+  return new Date(ts).toLocaleString(uiLocale(), {
     day: '2-digit',
     month: '2-digit',
     hour: '2-digit',
@@ -513,9 +513,9 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   const fmtX =
     hours <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
 
   const nowMs = Date.now()
   const segments: { status: BarStatus; title: string }[] =
@@ -1431,9 +1431,9 @@ function CheckChartModal({
   const fmtT =
     spanH <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
   const title = isCert
     ? t('Осталось дней сертификата')
     : ip
@@ -1592,7 +1592,7 @@ function RunVerdict({ run, onClose }: { run: RunState; onClose: () => void }) {
         ? t('проверено изнутри сервера {srv}', { srv: r.run_server })
         : t('проверено из панели')
     const when = r.run_at
-      ? new Date(r.run_at).toLocaleTimeString([], {
+      ? new Date(r.run_at).toLocaleTimeString(uiLocale(), {
           hour: '2-digit', minute: '2-digit', second: '2-digit',
         })
       : ''
@@ -1669,7 +1669,7 @@ function PushInfo({ check, canEdit }: { check: Check; canEdit: boolean }) {
   const last = (
     <div className="muted small">
       {check.push_at
-        ? t('Последний сигнал: {when}', { when: new Date(check.push_at).toLocaleString() })
+        ? t('Последний сигнал: {when}', { when: new Date(check.push_at).toLocaleString(uiLocale()) })
         : t('Сигнала еще не было')}
       {check.push_fail ? ` · ${t('скрипт сообщил об ошибке: {msg}', { msg: check.push_fail })}` : ''}
     </div>

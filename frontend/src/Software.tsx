@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useState, type ReactNode } from 'reac
 import { muteServerKeys, getSoftware, type Server, type SoftwareItem, type SoftwareOut, type SwFixBlock } from './api'
 import { useAuth } from './auth'
 import { FixSteps, useFixDone } from './FixSteps'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { toastError } from './toast'
 import { swDecisionLabel } from './mutes'
 
@@ -275,7 +275,7 @@ const RESTART = new Set(['c_up', 'pull_up', 'rb_build'])
 const RUN_GRACE = 30_000
 
 function hms(iso: string): string {
-  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  return new Date(iso).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
 // Скопировали перезапуск: ждем отчет агента, а свежий отчет с прежней версией - прямо сказать, что
@@ -538,7 +538,7 @@ export function SoftwareCard({ server: s, onChanged }: { server: Server; onChang
                     <span className="sw-name mono">{o.name}</span>
                     <span className="sw-where muted small mono">{o.image}</span>
                     <span className="sw-term small muted">
-                      {t('собран {d}', { d: new Date(o.built * 1000).toLocaleDateString() })}, {age(o.age_days, t)}
+                      {t('собран {d}', { d: new Date(o.built * 1000).toLocaleDateString(uiLocale()) })}, {age(o.age_days, t)}
                     </span>
                   </div>
                 ))}

@@ -55,7 +55,7 @@ import { useAuth } from './auth'
 import { useEscape } from './useEscape'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
-import { useI18n, currentLang, tr } from './i18n'
+import { uiLocale, useI18n, currentLang, tr } from './i18n'
 import { toastError } from './toast'
 import { MuteChip, collectMutes, muteRows, mutesTileSub } from './mutes'
 import { MutesPanel } from './MutesPanel'
@@ -228,7 +228,7 @@ function GrowthBars({ runs }: { runs: BackupRun[] }) {
         return (
           <rect key={r.ts} x={i * (w + gap)} y={h - bh} width={w} height={bh} rx={1}>
             <title>
-              {`${new Date(r.ts * 1000).toLocaleString()}\n` +
+              {`${new Date(r.ts * 1000).toLocaleString(uiLocale())}\n` +
                 t('добавлено {a} (после сжатия {s}), прочитано {p} за {d}', {
                   a: fmtBytes(r.add), s: fmtBytes(r.st), p: fmtBytes(r.proc), d: fmtDur(r.dur),
                 })}
@@ -1051,7 +1051,7 @@ function BackupModal({
   const usual = runs.length > 1 ? usualGrowth(runs.slice(0, -1)) : 0
   const dumpBytes = (b.dumps ?? []).reduce((a, d) => a + (d.size_bytes || 0), 0)
   const dumpFiles = (b.dumps ?? []).reduce((a, d) => a + (d.files || 0), 0)
-  const hm = (ts: number) => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const hm = (ts: number) => new Date(ts * 1000).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
   // full > restic заметно → показываем обе: дамп занимает время ДО restic,
   // и по одной restic-длительности не понять, когда бэкап реально закончился
   const withDumps = (b.full_duration_sec || 0) > (b.duration_sec || 0) + 2
@@ -1126,7 +1126,7 @@ function BackupModal({
     own: t('заданий: {n}, все отрабатывают', { n: own.filter((j) => !j.ignored).length }),
     restore: v
       ? t('проверено {d}: файлов совпало {n}{dumps}', {
-          d: v.ts ? new Date(v.ts).toLocaleDateString() : '?',
+          d: v.ts ? new Date(v.ts).toLocaleDateString(uiLocale()) : '?',
           n: v.files_ok,
           dumps: v.dumps_ok.length ? t(', дампы читаются: {e}', { e: v.dumps_ok.join(', ') }) : '',
         })
@@ -1252,7 +1252,7 @@ function BackupModal({
                       <NetTile
                         label={tileLabel('restore', t('Восстановление'))}
                         value={v.level >= 2 ? t('не прошло') : v.problems.length ? t('замечания') : t('проверено')}
-                        sub={v.ts ? new Date(v.ts).toLocaleDateString() : undefined}
+                        sub={v.ts ? new Date(v.ts).toLocaleDateString(uiLocale()) : undefined}
                         tone={v.level >= 2 ? 'bad' : v.problems.length ? 'warn' : 'ok'}
                       />
                     </button>
@@ -1287,7 +1287,7 @@ function BackupModal({
                 <div className="chart-card net-card net-card-wide">
                   <div className="kv-list">
                     {row(t('Последний бэкап'), b.last_backup_ts
-                      ? `${fmtAgo(b.last_backup_ts)} · ${new Date(b.last_backup_ts * 1000).toLocaleString()}`
+                      ? `${fmtAgo(b.last_backup_ts)} · ${new Date(b.last_backup_ts * 1000).toLocaleString(uiLocale())}`
                       : '—')}
                     {row(t('Результат'), b.metric_present
                       ? (b.success === 1 ? t('успех') : t('ошибка'))
@@ -1596,7 +1596,7 @@ function everyLabel(sec: number, t: (s: string, v?: Record<string, string | numb
   return t('раз в {n} дн.', { n: Math.round(h / 24) })
 }
 function fmtDay(ts: number): string {
-  return ts ? new Date(ts * 1000).toLocaleDateString() : '-'
+  return ts ? new Date(ts * 1000).toLocaleDateString(uiLocale()) : '-'
 }
 // "30 16 * * *" -> "16:30"; остальное расписание показываем как есть
 function cronTime(sched: string): string {
@@ -1666,7 +1666,7 @@ function ServerResticOld({ ver, target }: { ver: string; target: string }) {
 // там мы обязаны показать, что именно исчезнет, иначе команда копируется не глядя.
 // дата и время коротко: 27.10, 03:16
 function fmtWhen(ts: number): string {
-  return new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 /** Плитки выбранного репозитория: последний бэкап, размер, снапшоты, хранение, проверка и
@@ -1688,7 +1688,7 @@ function RepoTiles({ server: s, r, ctx, growth }: { server: Server; r: RepoStat;
   const fresh: Tone | undefined = !r.last_activity ? undefined : st === 'stale' ? 'bad'
     : (cad ? ageSec > cad + 1800 : ageSec > 2 * 86400) ? 'warn' : undefined
   const nextAt = cad > 0 && cad < 2 * 86400 && r.last_activity && st !== 'stale'
-    ? new Date((r.last_activity + cad) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    ? new Date((r.last_activity + cad) * 1000).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
     : ''
   const oldest = r.oldest_snapshot ?? 0
   const ts = r.rotation_ts ?? 0
@@ -2357,7 +2357,7 @@ function ArchivedRow({ server: s, r, entry, canAct, onChanged }: {
       setBusy(false)
     }
   }
-  const since = entry.ts ? new Date(entry.ts).toLocaleDateString() : ''
+  const since = entry.ts ? new Date(entry.ts).toLocaleDateString(uiLocale()) : ''
   return (
     <div className="loc-res docker-row repo-row repo-row-col repo-archived">
       <div className="repo-row-main">

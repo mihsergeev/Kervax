@@ -5,6 +5,7 @@
 // этом можно было, только открыв карточку сервера. Поэтому заглушённое видно в
 // списке, причём КАЖДОЕ на своей странице: серверные пороги — в «Серверах»,
 // репозитории и покрытие бэкапа — в «Бэкапах» (иначе одна сводка мешала бы всё).
+import { uiLocale } from './i18n'
 import {
   backupAuditMute,
   backupRepoMute,
@@ -487,7 +488,7 @@ export function muteText(i: MuteItem, t: TFn): string {
 
 // "30.10, 18:22"
 export const muteDate = (u: string) =>
-  new Date(u).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(u).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 
 // Короткая подпись для сводки. Типы алертов перечисляем поимённо (их единицы), а репо
 // и пункты покрытия сворачиваем в счётчик: на серверах их по 5-6, полным списком они

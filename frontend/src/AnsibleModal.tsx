@@ -11,7 +11,7 @@ import {
 } from './api'
 import { ansibleRights, groupsOnEnroll, reissueQuestion } from './ansibleRights'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { fmtSetupVersion, sinceShort } from './serverUtils'
@@ -190,7 +190,7 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
     const a = sinceShort(iso, t)
     return a ? t('{a} назад', { a }) : t('только что')
   }
-  const fmt = (iso?: string | null) => (iso ? new Date(iso).toLocaleString() : '')
+  const fmt = (iso?: string | null) => (iso ? new Date(iso).toLocaleString(uiLocale()) : '')
   const state = !acc
     ? ''
     : !enabled
@@ -233,7 +233,7 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
     if (g.id === 'proxy_old')
       return n.proxy_old.map((p) => (
         <span key={p.name} className="muted small mono">
-          {p.name}: {p.version || p.image}, {t('сборка {d}', { d: new Date(p.built * 1000).toLocaleDateString([], { month: '2-digit', year: 'numeric' }) })}
+          {p.name}: {p.version || p.image}, {t('сборка {d}', { d: new Date(p.built * 1000).toLocaleDateString(uiLocale(), { month: '2-digit', year: 'numeric' }) })}
         </span>
       ))
     return <span className="muted small mono">restic {n.restic} → {n.restic_target}</span>

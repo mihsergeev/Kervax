@@ -9,7 +9,7 @@ import {
   type PanelErrorsOut,
 } from './api'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { safeHref } from './shell'
 import { NetTile } from './NetLinks'
@@ -257,7 +257,7 @@ function ErrRow({
         {x.kind === 'report' && <span className="pe-who-main">{x.username || '?'}</span>}
         {x.count > 1 && <span className="pe-count" title={t('сколько раз')}>x{x.count}</span>}
         {x.reopened && !x.resolved && <span className="pe-again">{t('снова после разбора')}</span>}
-        <span className="muted small pe-when" title={new Date(x.last_at).toLocaleString()}>
+        <span className="muted small pe-when" title={new Date(x.last_at).toLocaleString(uiLocale())}>
           {ago ? t('{t} назад', { t: ago }) : t('только что')}
         </span>
       </div>
@@ -283,7 +283,7 @@ function ErrRow({
             ) : <span className="mono">{x.page}</span>}
           </span>
         )}
-        {x.count > 1 && <span>{t('впервые')}: {new Date(x.first_at).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>}
+        {x.count > 1 && <span>{t('впервые')}: {new Date(x.first_at).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>}
         {x.version && <span>{t('версия')} {x.version}</span>}
         {x.resolved && x.resolved_by && <span>{t('разобрал {who}', { who: x.resolved_by })}</span>}
       </div>

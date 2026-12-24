@@ -30,7 +30,7 @@ import { knownSections, ROLE_LABEL, ROLE_SHORT, ROLE_WHAT, SECTION_LABEL, SECTIO
 import { actLabel } from './auditActs'
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { LoginGuardSec } from './LoginGuardSec'
 import { PanelRequestsSec } from './PanelRequestsSec'
@@ -357,10 +357,10 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
   }
 
   const when = (iso: string) =>
-    new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+    new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
   // в журнале без года: записи свежие, а узкая колонка даты влезает на телефоне
   const whenShort = (iso: string) =>
-    new Date(iso).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(iso).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const ago = (iso: string) => {
     const a = sinceShort(iso, t)
     return a ? t('{a} назад', { a }) : t('только что')

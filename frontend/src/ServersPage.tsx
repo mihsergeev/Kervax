@@ -81,7 +81,7 @@ import { agentTrialTip, diskHealth, diskUsage, fmtSetupVersion, limText, memLimF
 import { OsIcon } from './osIcon'
 import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
-import { currentLang, useI18n } from './i18n'
+import { uiLocale, currentLang, useI18n } from './i18n'
 import { readPref, savePref } from './localPref'
 import { useEscape } from './useEscape'
 import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSignal, waitCommand } from './poll'
@@ -956,7 +956,7 @@ function serverSecInfo(c: {
   ok.proc = top ? t('больше всех CPU: {name}, {p}', { name: top.comm, p: `${top.cpu.toFixed(1)}%` }) : ''
   const last = s.changes?.log?.[0]
   ok.changes = last
-    ? t('последнее: {text}, {d}', { text: last.text, d: new Date(last.ts).toLocaleDateString() })
+    ? t('последнее: {text}, {d}', { text: last.text, d: new Date(last.ts).toLocaleDateString(uiLocale()) })
     : t('изменений не было')
   const wr = webRate(r)
   ok.web = wr
@@ -1003,7 +1003,7 @@ function DayBlock({ day, onMore }: { day: TimelineResult | null; onMore: () => v
   const gone = evs.filter((e) => e.cat === 'alert' && e.recovery).length
   const ch = evs.length - up - gone
   const when = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   return (
     <div className="day-box">
       <div className="day-head">
@@ -1271,7 +1271,7 @@ function OomMute({ server: s, culprit, onChanged }: { server: Server; culprit: s
       .map(([key, until]) => ({ key, until })),
   ]
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const label = (k: string) =>
     k === 'oom' ? t('любой OOM') : t('OOM из-за {n}', { n: oomCulpritLabel(k.slice(OOM_MUTE.length), t, true) })
   const mute = async (kind: string, hours: number) => {
@@ -1381,7 +1381,7 @@ function OomBlock({
   }, [open, eps])
   if (eps == null || (!eps.length && !legacy?.length)) return null
   const when = (ts: number) =>
-    new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const kb = (v?: number | null) => (v == null ? '—' : fmtBytes(v * 1024))
   return (
     <div className="chart-card net-card net-card-wide" id="mcard-oom">
@@ -1623,7 +1623,7 @@ function WebErrorList({
   }, [serverId])
   if (rows == null) return null
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   if (rows.length === 0)
     return (
       <div className="chart-card net-card net-card-wide">
@@ -3189,7 +3189,7 @@ function MemLimitsCard({ server: s, isViewer, onChanged }: { server: Server; isV
   const ml = s.mem_limits
   if (!ml || (!ml.bad.length && !ml.near.length && !ml.past.length)) return null
   const kindName = { docker: t('контейнер'), pod: t('под'), unit: t('юнит') }
-  const hm = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '')
+  const hm = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' }) : '')
   const advice = { docker: t('поднимите лимит памяти контейнера (mem_limit)'), pod: t('поднимите limit памяти пода'), unit: t('поднимите MemoryMax / MemoryHigh юнита') }
   const setDecided = async (key: string, on: boolean) => {
     if (on && !window.confirm(t('Так задумано: этот лимит памяти оставить как есть? Панель перестанет алертить по нему.'))) return
@@ -3477,7 +3477,7 @@ function MemNow({ server: s }: { server: Server }) {
           <NetTile
             label={t('OOM за 7 дней')}
             value={String(s.oom.n7)}
-            sub={s.oom.n7 > 0 && s.oom.last_at ? t('последний {d}', { d: new Date(s.oom.last_at * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }) : undefined}
+            sub={s.oom.n7 > 0 && s.oom.last_at ? t('последний {d}', { d: new Date(s.oom.last_at * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }) : undefined}
             tone={s.oom.n7 > 0 ? 'bad' : 'ok'}
           />
         )}
@@ -3792,7 +3792,7 @@ function OsUpdates({ server: s, onChanged }: { server: Server; onChanged: () => 
       .catch((e) => setAllErr(e instanceof Error ? e.message : t('Ошибка')))
       .finally(() => setBusyAll(false))
   }
-  const day = (ts?: number) => (ts ? new Date(ts * 1000).toLocaleDateString() : '')
+  const day = (ts?: number) => (ts ? new Date(ts * 1000).toLocaleDateString(uiLocale()) : '')
   const unatt = u?.unatt === 'on' ? t('включены') : u?.unatt === 'off' ? t('выключены') : u?.unatt === 'none' ? t('не установлены') : ''
   return (
     <div className="net-cards osupd-cards">
@@ -3911,7 +3911,7 @@ function ChangesFeed({ server: s, onChanged }: { server: Server; onChanged: () =
     }
   }
   const when = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' })
   return (
     <div className="chart-card net-card net-card-wide" id="mcard-changes">
       <div className="net-head">
@@ -3936,7 +3936,7 @@ function ChangesFeed({ server: s, onChanged }: { server: Server; onChanged: () =
             const hot = e.alert && e.ts > ack
             return (
               <div key={i} className={`ch-row${hot ? ' ch-row-hot' : ''}`}>
-                <span className="ch-time mono muted" title={new Date(e.ts).toLocaleString()}>{when(e.ts)}</span>
+                <span className="ch-time mono muted" title={new Date(e.ts).toLocaleString(uiLocale())}>{when(e.ts)}</span>
                 <span className={`ch-text${hot ? ' t-down' : ''}`}>
                   {CHANGE_ICON[e.kind] ?? ''} {e.text}
                 </span>
@@ -4759,7 +4759,7 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
               </div>
               <div className="acc-side">
                 <div className={`acc-last ${a.stale && !a.muted ? 't-degraded' : 'muted'}`}>
-                  {a.last ? t('вход {d}', { d: new Date(a.last * 1000).toLocaleDateString() }) : a.last === null ? t('вход неизвестен') : t('не входили')}
+                  {a.last ? t('вход {d}', { d: new Date(a.last * 1000).toLocaleDateString(uiLocale()) }) : a.last === null ? t('вход неизвестен') : t('не входили')}
                 </div>
                 {fix.length > 0 && (
                   <button className="ghost small row-act acc-act" onClick={() => setOpen(open === a.name ? '' : a.name)}>
@@ -4782,7 +4782,7 @@ function AccessCard({ server: s, onChanged }: { server: Server; onChanged: () =>
       )}
       <div className="net-foot">
         {t('Входы по журналу sshd видны с {d}.', {
-          d: v.seen_since ? new Date(v.seen_since * 1000).toLocaleDateString() : '-',
+          d: v.seen_since ? new Date(v.seen_since * 1000).toLocaleDateString(uiLocale()) : '-',
         })}
       </div>
     </div>
@@ -4823,7 +4823,7 @@ function NoBootUnits({ server: s, onChanged }: { server: Server; onChanged: () =
             )}
             {u.started > 0 && (
               <span className="muted small nb-since">
-                {t('работает с {d}', { d: new Date(u.started * 1000).toLocaleDateString() })}
+                {t('работает с {d}', { d: new Date(u.started * 1000).toLocaleDateString(uiLocale()) })}
               </span>
             )}
             {!isViewer && (
@@ -5012,7 +5012,7 @@ function FailedUnits({ server: s, onChanged, onOom }: { server: Server; onChange
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   // убит OOM (app/oom.py): причина и ссылка на эпизод, строка ядра в логе. Менеджер сессии
   // пользователя (user@N.service) - не служба: серым и в конце
   const oomOf = (u: FailedUnit) => s.oom?.units?.[u.unit]
@@ -6590,7 +6590,7 @@ function SnoozeBar({
   const now = Date.now()
   const labelOf = (k: string) => muteKindLabel(k, t) ?? SNOOZE_KINDS.find((x) => x.k === k)?.label ?? k
   const fmt = (u: string) =>
-    new Date(u).toLocaleString([], {
+    new Date(u).toLocaleString(uiLocale(), {
       day: '2-digit',
       month: '2-digit',
       hour: '2-digit',
@@ -6806,9 +6806,9 @@ function ServerChartModal({
   const fmtT =
     spanH <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
   const setWindow = (h: number) => {
     setZoom(null)
     setHours(h)
@@ -7246,9 +7246,9 @@ function ServerDetail({
   const fmtT =
     hours <= 24
       ? (ms: number) =>
-          new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          new Date(ms).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
       : (ms: number) =>
-          new Date(ms).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+          new Date(ms).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
   // абсолютные значения для аннотаций под графиками (текущий снимок).
   // «доступно» = сколько реально можно ещё занять (free + реклеймящийся кэш),
   // как `free -h` available — агент шлёт mem_used = total - available.
@@ -7687,7 +7687,7 @@ function ServerDetail({
               (oomEps ?? []).map((e) => ({
                 t: e.start * 1000,
                 label: 'OOM',
-                title: `${new Date(e.start * 1000).toLocaleString()} · ${oomKillsLine(e, t)}`,
+                title: `${new Date(e.start * 1000).toLocaleString(uiLocale())} · ${oomKillsLine(e, t)}`,
                 tone: e.level >= 2 ? 'bad' : 'warn',
               })),
             )}

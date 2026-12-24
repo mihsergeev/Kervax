@@ -27,7 +27,7 @@ import {
   type WorkerProg,
 } from './api'
 import { LlmSection } from './Gpu'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { blurField, useEscape, useEscapeHold } from './useEscape'
@@ -1094,7 +1094,7 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   // порог общий по ноде и переопределения по конкретным очередям — оба живут на сервере
   const depth = server.queue_alert_depth ?? 0
   const over = server.queue_alert_over ?? {}
@@ -1342,7 +1342,7 @@ function WorkerList({ server, d, onChanged, onlyProblems }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (p: WorkerProg) => (p.mute ? 4 : p.level ? 2 - p.level : WORKER_IDLE.has(p.state) ? 3 : 2)
   const progs = d.progs
     .filter((p) => !onlyProblems || (p.level && !p.mute))
@@ -1477,7 +1477,7 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (j: CronJob) => (j.mute ? 4 : j.level ? 2 - j.level : j.n > 0 ? 2 : 3)
   const rows = jobs
     .filter((j) => filter === 'all' || (filter === 'run' ? j.n > 0 : !!j.level && !j.mute))
@@ -1587,8 +1587,8 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
 // время всплеска в логе: сегодня - часы и минуты, раньше - еще и дата
 function hm(iso: string): string {
   const d = new Date(iso)
-  const s = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  return d.toDateString() === new Date().toDateString() ? s : `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${s}`
+  const s = d.toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
+  return d.toDateString() === new Date().toDateString() ? s : `${d.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })} ${s}`
 }
 
 function LogErrList({ server, sources, onChanged, onlySpikes }: {
@@ -1625,7 +1625,7 @@ function LogErrList({ server, sources, onChanged, onlySpikes }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (x: LogErrSource) => (x.mute ? 3 : x.level ? 2 - x.level : 2)
   const rows = sources
     .filter((x) => !onlySpikes || (x.level && !x.mute))
@@ -1753,7 +1753,7 @@ function FpmList({ server, pools, onChanged, onlyProblems }: {
     }
   }
   const fmt = (ts: string) =>
-    new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const rank = (x: FpmPool) => (x.mute ? 3 : x.level ? 2 - x.level : 2)
   const rows = pools
     .filter((x) => !onlyProblems || (x.level && !x.mute))

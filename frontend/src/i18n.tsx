@@ -8361,6 +8361,8 @@ function storedLang(): Lang {
 let _curLang: Lang = storedLang()
 // eslint-disable-next-line react-refresh/only-export-components
 export const currentLang = (): Lang => _curLang
+// даты и числа - языком панели, а не браузера: иначе в английской панели стояло "23.12.2026"
+export const uiLocale = (): string => (_curLang === 'en' ? 'en-GB' : 'ru-RU')
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(storedLang)

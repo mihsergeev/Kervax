@@ -7,7 +7,7 @@ import {
   ApiError, autobanCommand, autobanSettings, backupCommandStatus, saveAutobanSettings, serverAutoban,
   type AutobanBan, type AutobanData, type AutobanSettings, type Server,
 } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { isAbort, useUnmountSignal, waitCommand } from './poll'
 import { useAuth } from './auth'
@@ -24,7 +24,7 @@ const SKIP_WHY: Record<'proxy' | 'relay' | 'pending' | 'unverified', string> = {
   unverified: 'адрес не подтвержден: прокси перед панелью не задан точно',
 }
 const when = (ts: number) =>
-  new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 const MODES: { m: 'on' | 'watch' | 'off'; l: string }[] = [
   { m: 'on', l: 'банит' }, { m: 'watch', l: 'только наблюдает' }, { m: 'off', l: 'выключен' },
 ]

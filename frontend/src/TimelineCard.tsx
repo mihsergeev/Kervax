@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, getServerTimeline, type TimelineEvent, type TimelineResult } from './api'
 import { actLabel } from './auditActs'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 
 // Хронология сервера (backend app/timeline.py): деплои и контейнеры, система, порты, доступ,
 // алерты и действия в панели одной лентой. Первый вопрос при разборе сбоя - что поменялось.
@@ -90,7 +90,7 @@ export function TimelineCard({ serverId, onUnauthorized }: Props) {
 
   // день - на языке панели, а не браузера: в EN было "СБ, 24 ОКТЯБРЯ"
   const fmtDay = (ts: string) => new Date(ts).toLocaleDateString(lang === 'ru' ? 'ru-RU' : 'en-GB', { day: 'numeric', month: 'long', weekday: 'short' })
-  const fmtTime = (ts: string) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const fmtTime = (ts: string) => new Date(ts).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' })
 
   const text = (e: TimelineEvent) => {
     if (e.cat === 'panel') {

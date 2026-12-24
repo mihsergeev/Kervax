@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { expirySnooze, type Check, type ExpirySnooze } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 
 // Отложенные сроки сайта (backend/app/expiry_snooze.py): "напомнить за 7 дней", "за 1 день",
 // "не следить". Пока до конца больше выбранного, пункт не на главной и алерт молчит; на пороге
@@ -39,7 +39,7 @@ export function expSnoozeText(e: ExpirySnooze, t: T): string {
 }
 
 export function expSnoozeTip(e: ExpirySnooze, t: T): string {
-  const who = { who: e.by || '?', when: e.at ? new Date(e.at).toLocaleString() : '?' }
+  const who = { who: e.by || '?', when: e.at ? new Date(e.at).toLocaleString(uiLocale()) : '?' }
   return e.mode === 0
     ? t('не следить отметил {who}, {when}', who)
     : t('отложил {who}, {when}. Продлят - отложка снимется сама', who)

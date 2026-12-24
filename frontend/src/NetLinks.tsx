@@ -15,7 +15,7 @@ import {
 } from './api'
 import { useAuth } from './auth'
 import { MultiLineChart } from './charts/MultiLineChart'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { activateHomeRow } from './homeKeyboard'
 import { toastError } from './toast'
 import { byteUnits, trafficLimitOk } from './units'
@@ -193,7 +193,7 @@ function LinkChart({ serverId, linkId }: { serverId: number; linkId: number }) {
   const pts = res && res.h === hours ? res.pts : null
   const p = (pts ?? []).map((x) => ({ ...x, t: Date.parse(x.ts) }))
   const fmtX = hours > 24
-    ? (v: number) => new Date(v).toLocaleDateString([], { day: '2-digit', month: '2-digit' })
+    ? (v: number) => new Date(v).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' })
     : undefined
   return (
     <div className="lk-chart">
@@ -624,7 +624,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
         {sum && !sum.full && data.since && (
           <div>
             {t('Считаем с {d}: раньше агент счетчики не отдавал, начало периода не вошло.', {
-              d: new Date(data.since).toLocaleDateString([], { day: '2-digit', month: '2-digit' }),
+              d: new Date(data.since).toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' }),
             })}
           </div>
         )}

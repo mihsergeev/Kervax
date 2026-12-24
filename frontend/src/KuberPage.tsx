@@ -31,7 +31,7 @@ import { useUrlCard, useUrlParam } from './deeplink'
 import { FixSteps } from './FixSteps'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { KUBE_NAME_RE } from './shell'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { readPref, savePref } from './localPref'
 import { isAbort, usePoll, waitCommand } from './poll'
 import { useEscape, useEscapeHold } from './useEscape'
@@ -441,7 +441,7 @@ function KubeMuteBar({
     }
   }
   const fmt = (u: string) =>
-    new Date(u).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(u).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const when = (u: string | null) => (u ? t('до {t}', { t: fmt(u) }) : t('постоянно'))
   const short = (k: string) => kindLabel(k, t).replace(/^Kubernetes: /, '')
   const same =
@@ -1526,13 +1526,13 @@ function KubeHostModal({
                             <span className="type-chip">{t(EXPIRY_KIND[e.kind] ?? e.kind)}</span>
                             {mark && (
                               <span className="type-chip muted"
-                                title={t('отметил {who}, {when}', { who: mark.by || '?', when: mark.at ? new Date(mark.at).toLocaleString() : '?' })}>
+                                title={t('отметил {who}, {when}', { who: mark.by || '?', when: mark.at ? new Date(mark.at).toLocaleString(uiLocale()) : '?' })}>
                                 {t('не следим')}
                               </span>
                             )}
                           </div>
                           <div className="docker-c-img mono muted small">
-                            {new Date(e.expires * 1000).toLocaleDateString()}
+                            {new Date(e.expires * 1000).toLocaleDateString(uiLocale())}
                             {e.note ? ` · ${e.note}` : ''}
                           </div>
                           {spare ? (

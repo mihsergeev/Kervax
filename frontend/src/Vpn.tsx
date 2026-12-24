@@ -1,7 +1,7 @@
 import { useState, type CSSProperties } from 'react'
 import type { Server, VpnClient, VpnSvc } from './api'
 import { OvRows, type OvRow } from './cardLayout'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { fmtBytes } from './units'
 
 // VPN и прокси на сервере (app/vpn.py) в карточке: что раздает, где стоит, клиенты от helper'а
@@ -18,7 +18,7 @@ function ago(ts: number | null, t: TFn): string {
   if (sec < 120) return t('только что')
   if (sec < 3600) return t('{n} мин назад', { n: Math.floor(sec / 60) })
   if (sec < 48 * 3600) return t('{n} ч назад', { n: Math.floor(sec / 3600) })
-  return new Date(ts * 1000).toLocaleDateString()
+  return new Date(ts * 1000).toLocaleDateString(uiLocale())
 }
 
 const portText = (p: string) => p.toUpperCase().split('/').reverse().join(' ')
@@ -33,7 +33,7 @@ function ClientRow({ c, cols, many, t }: { c: VpnClient; cols: Cols; many: boole
         {many && <span className="muted small"> {c.src}</span>}
       </span>
       {cols.ip && <span className="mono">{c.ip || '—'}</span>}
-      {cols.hs && <span className="vpn-m" title={c.hs ? new Date(c.hs * 1000).toLocaleString() : undefined}>{c.on ? t('на связи') : ago(c.hs, t)}</span>}
+      {cols.hs && <span className="vpn-m" title={c.hs ? new Date(c.hs * 1000).toLocaleString(uiLocale()) : undefined}>{c.on ? t('на связи') : ago(c.hs, t)}</span>}
       {cols.tr && <span className="num">{fmtBytes(c.tx, '—')}</span>}
       {cols.tr && <span className="num vpn-m">{fmtBytes(c.rx, '—')}</span>}
       {cols.ep && <span className="mono vpn-m2 vpn-ep" title={c.ep}>{c.ep || '—'}</span>}

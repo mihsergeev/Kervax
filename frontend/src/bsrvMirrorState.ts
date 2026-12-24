@@ -2,7 +2,7 @@
 // backupserver-setup основного). Компоненты - в BsrvMirror.tsx.
 import type { MirrorCopy, MirrorReport, Server } from './api'
 import type { RepoTone } from './bsrvRepos'
-import { currentLang } from './i18n'
+import { uiLocale, currentLang } from './i18n'
 import { shq } from './shell'
 import { fmtBytes } from './units'
 
@@ -36,7 +36,7 @@ export function ago(ts: number | undefined, t: T): string {
 }
 
 export function when(ts: number): string {
-  return new Date(ts * 1000).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 /** Блок helper'а mirror-setup, если он свежий (старше 15 минут - helper не работает). */

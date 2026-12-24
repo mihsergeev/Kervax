@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { getUsage, type DiskWriter, type NetUser, type Server, type ServerReport, type UsageName, type UsageOut } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { fmtDec } from './NetLinks'
 import { fmtBytes } from './units'
 
@@ -74,7 +74,7 @@ function SinceNote({ hist, t }: { hist: UsageOut | null; t: TFn }) {
   if (since <= first) return null
   return (
     <div>
-      {t('История по дням копится с {d}.', { d: since.toLocaleDateString([], { day: '2-digit', month: '2-digit' }) })}
+      {t('История по дням копится с {d}.', { d: since.toLocaleDateString(uiLocale(), { day: '2-digit', month: '2-digit' }) })}
     </div>
   )
 }

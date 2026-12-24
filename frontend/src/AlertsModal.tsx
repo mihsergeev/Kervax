@@ -19,7 +19,7 @@ import {
 } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { backendFor } from './backendText'
 import { useEscape } from './useEscape'
 import { untilText } from './dupPause'
@@ -889,7 +889,7 @@ function RoutesForm({
           {state[c.chat] && !tested[i] && (
             <p className="form-error small">
               {t('Последнее сообщение чат не принял ({at}): {err}. Такие алерты уходят в основной чат.', {
-                at: new Date(state[c.chat].at).toLocaleString(),
+                at: new Date(state[c.chat].at).toLocaleString(uiLocale()),
                 // как и ошибки "Теста": бэкенд пишет отказ чата по-русски (alerts.py _TG_HINTS)
                 err: backendFor(lang, state[c.chat].err),
               })}

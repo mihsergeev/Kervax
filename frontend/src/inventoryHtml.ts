@@ -1,3 +1,4 @@
+import { uiLocale } from './i18n'
 import type { InvServer } from './api'
 import {
   byGroup,
@@ -32,7 +33,7 @@ import { esc } from './reportHtml'
 type T = (k: string, p?: Record<string, string | number>) => string
 
 const when = (d: Date) =>
-  d.toLocaleString([], { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+  d.toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 const dk = (k: DiskKind, text: string) => `<span class="dk k-${k || 'unk'}">${esc(text)}</span>`
 

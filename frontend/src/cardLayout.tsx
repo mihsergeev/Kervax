@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef } from 'react'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { quietText, sinceShort, type QuietMode } from './serverUtils'
 
 // Общая раскладка карточек (сервер, кластер, дальше Docker-нода, сервисы, бэкапы и монитор): меню
@@ -76,7 +76,7 @@ export function markMuted(
 export function FreshChip({ since }: { since: string }) {
   const { t } = useI18n()
   const ago = sinceShort(since, t)
-  return <span className="srv-new" title={new Date(since).toLocaleString()}>{ago ? `${t('новое')} · ${ago}` : t('новое')}</span>
+  return <span className="srv-new" title={new Date(since).toLocaleString(uiLocale())}>{ago ? `${t('новое')} · ${ago}` : t('новое')}</span>
 }
 
 // Меню разделов: группы подписями, у пункта с замечаниями число цветом самого серьезного.

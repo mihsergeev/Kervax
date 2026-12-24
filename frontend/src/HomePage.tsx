@@ -31,7 +31,7 @@ import { RecheckButton, RecheckSummary, recheckKey, recheckUnavailable, useAlert
 import { KnownDialog } from './KnownDialog'
 import { FIX_KINDS } from './FixedDialog'
 import { LEAK_MUTE, LISTEN_MUTE, RESTARTS_MUTE, OOM_MUTE, collectMutes, isDecision, kindLabel, liftMute, muteDate, muteLiveText, muteQuiet, oomCulpritLabel, withLive, type MuteItem } from './mutes'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { toastError } from './toast'
 import { registrableDomain } from './checkUtils'
 import { ExpirySnoozePick, ExpirySnoozeState, expEntry, expHidden, expiredDomainMuted, expSnoozeTip } from './ExpirySnooze'
@@ -1167,7 +1167,7 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     load()
   }
   const whenText = (u: string) =>
-    new Date(u).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    new Date(u).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   // бэкап вышел за ночное окно: мягкое уведомление (НЕ алерт, не в Telegram)
   const late = canSee('backups')
     ? srvList.map((s) => ({ s, note: backupWindowNote(s) })).filter((x) => x.note)

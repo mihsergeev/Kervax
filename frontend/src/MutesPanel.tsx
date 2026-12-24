@@ -4,14 +4,14 @@
 // в панели. Общая для "Серверов" (пороги и алерты) и "Бэкапов" (репозитории и покрытие).
 import { Fragment, useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { ApiError, type Server } from './api'
-import { useI18n } from './i18n'
+import { uiLocale, useI18n } from './i18n'
 import { useEscape } from './useEscape'
 import { liftMute, muteAutoNote, muteDate, muteLeft, muteLiveText, muteQuiet, mutesByServer, muteSoon, restoreMute, type MuteRow, type TFn } from './mutes'
 
 const rowId = (r: MuteRow) => `${r.sid}|${r.group}|${r.until ? 's' : 'p'}|${r.key}`
 
 const fmtUntil = (u: string) =>
-  new Date(u).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  new Date(u).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
 
 // срок и под ним - есть ли сейчас то, что заглушено (app/mute_watch.py): "тихо 2 дн" или "сейчас есть: ..."
 function When({ r, t }: { r: MuteRow; t: TFn }) {
