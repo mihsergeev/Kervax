@@ -89,7 +89,7 @@ import { ServerDeleteDialog } from './ServerDeleteDialog'
 import { toastError } from './toast'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { ServicesMuteBar } from './ServicesMute'
-import { CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { OfflineNote, CardNav, FreshChip, markMuted, OvAreas, OvRows, secInfoOf, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { fmtBytes, fmtDur, rateUnits, timeUnits } from './units'
 import { systemdUnitArg } from './shell'
 import {
@@ -7492,21 +7492,7 @@ function ServerDetail({
           </div>
         </div>
         <MaintBanner kind="server" id={s.id} />
-        {/* Карточка молчащей ноды показывала свежие на вид проценты и «обновлено N
-            назад» мелким шрифтом среди прочей меты — выглядело как рабочий сервер.
-            Говорим прямо, и сразу под именем: цифры ниже historical, а не текущие. */}
-        {s.last_report && !s.online && (
-          <div className="srv-offline-note">
-            <span className="srv-offline-ic">🔴</span>
-            <span>
-              <b>{t('Сервер недоступен')}</b>{' '}
-              {s.last_seen
-                ? t('— агент молчит {ago}. Всё, что ниже, — последние данные, снятые тогда же.',
-                    { ago: fmtRel(s.last_seen) })
-                : t('— агент ещё ни разу не выходил на связь.')}
-            </span>
-          </div>
-        )}
+        {s.last_report && !s.online && <OfflineNote lastSeen={s.last_seen} />}
         {s.last_report ? (
           <div className="srv-meta srv-meta-line">
             {s.os && <span className="srv-meta-item">{s.os}</span>}

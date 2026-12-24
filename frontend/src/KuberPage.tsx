@@ -42,7 +42,7 @@ import { CountryFlag } from './CountryFlag'
 import { fmtBytes } from './units'
 import { ipHit, memLimChip, quietMode, shortList, sinceShort, srvIps, srvIssues, srvMuted } from './serverUtils'
 import { EnrollModal, fmtRel, InstallModal } from './ServersPage'
-import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { OfflineNote, CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
 import { HomeTile, tileIssues, usePlural } from './HomeTiles'
 import { byTone, srvIssueRows } from './sectionIssues'
@@ -1190,15 +1190,7 @@ function KubeHostModal({
             </button>
           </div>
         </div>
-        {!s.online && (
-          <div className="srv-offline-note">
-            <span className="srv-offline-ic">🔴</span>
-            <span>
-              <b>{t('Сервер недоступен')}</b>{' '}
-              {t('— агент молчит {ago}. Всё, что ниже, — последние данные, снятые тогда же.', { ago: fmtRel(s.last_seen) })}
-            </span>
-          </div>
-        )}
+        {!s.online && <OfflineNote lastSeen={s.last_seen} />}
         <div className="srv-meta srv-meta-line">
           <span className="srv-meta-item" title={kube.version}>
             <span className="srv-meta-k">Kubernetes</span> {(kube.version || '—').split('+')[0]}

@@ -131,6 +131,11 @@ export function sinceShort(iso: string | null | undefined, t: (k: string, p?: Re
   return t('{n} дн', { n: Math.floor(sec / 86400) })
 }
 
+// Сколько прошло, без "назад": "молчит 5 мин". sinceShort меньше минуты не пишет вовсе
+export function fmtSpan(iso: string): string {
+  return sinceShort(iso, tr) || tr('меньше минуты')
+}
+
 // Проблемы сервера: оффлайн / CPU / RAM / диск (warn=degraded, ≥alert/crit=down).
 // Заглушён ли сигнал (повторяет бэкендовый _muted): базовый ключ `disk` глушит все
 // уровни; `disk@N` — уровни ≤ N. Нужно, чтобы приглушённое колокольчиком РЕАЛЬНО уходило

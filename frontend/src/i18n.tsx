@@ -1766,6 +1766,7 @@ const EN: Record<string, string> = {
   'не отмечено — доступны все': 'nothing checked — all allowed',
   'не отмечено — видны все': 'nothing checked — all visible',
   'Групп пока нет': 'No groups yet',
+  'меньше минуты': 'less than a minute',
   'все разделы': 'all sections',
   'все группы': 'all groups',
   'разделов: {n}': 'sections: {n}',
