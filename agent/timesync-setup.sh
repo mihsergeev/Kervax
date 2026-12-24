@@ -45,6 +45,7 @@
 # The lookup of the panel URL in the agent configs no longer ends the helper silently: grep
 # exits 2 on the missing /etc/kervax-agent-*.conf of a node with one agent, and with pipefail the
 # fallback was never reached there.
+# 0.10: the version marker is written after the installation: an interrupted one looked finished.
 set -euo pipefail
 
 HELPER_DIR=/lib65/kervax
@@ -54,15 +55,13 @@ REQ_DIR="$STATE_DIR/tsync-req"
 RES_DIR="$STATE_DIR/tsync-res"
 AGENT_USER=kervax
 
-KERVAX_SETUP_VERSION=0.9  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node, so it is installed on the first pass too
 if ! getent group "$AGENT_USER" >/dev/null 2>&1; then
   echo "No Kervax agent on this node (group '$AGENT_USER' is missing). Add the node in the panel first." >&2
   exit 2
 fi
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
-echo "$KERVAX_SETUP_VERSION" > /var/lib/kervax/versions/timesync-setup.ver
-chmod 0644 /var/lib/kervax/versions/timesync-setup.ver
 # spool: the agent (kervax) drops requests (-wx) and reads answers (r-x); answers are root's
 install -d -o root -g "$AGENT_USER" -m 0730 "$REQ_DIR"
 install -d -o root -g "$AGENT_USER" -m 0750 "$RES_DIR"
@@ -270,6 +269,8 @@ WantedBy=multi-user.target
 UNIT_EOF
 systemctl daemon-reload
 systemctl enable --now kervax-tsync-req.path >/dev/null 2>&1 || true
+echo "$KERVAX_SETUP_VERSION" > /var/lib/kervax/versions/timesync-setup.ver
+chmod 0644 /var/lib/kervax/versions/timesync-setup.ver
 "$HELPER" process-spool >/dev/null 2>&1 || true
 
 echo "timesync-setup: done -> $HELPER; one-click sync through the spool $REQ_DIR."

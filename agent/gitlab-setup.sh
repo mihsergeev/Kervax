@@ -31,9 +31,10 @@
 # collector helpers), its row says why ("dx"), and what runs there asks the OOM killer to take it first.
 # And: the lock file in /run was 0644: anyone on the node could open it and hold the lock, and
 # every run stopped at flock. It is root's own now, 0600.
+# 0.4: a case inside $( ) that bash 4.2 (CentOS 7) could not parse: the whole helper did not run there.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.3  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
 # the panel wants this helper for a compose service named gitlab on an image of its own too
 # (setup_needed); with only the grep the playbook skipped such a node, and it stayed in kervax_outdated
 KERVAX_SETUP_WHEN="command -v docker >/dev/null 2>&1 && (docker ps -a 2>/dev/null | grep -qi -e gitlab-ce -e gitlab-ee || docker ps -aq --filter label=com.docker.compose.service=gitlab 2>/dev/null | grep -q .)"
@@ -373,7 +374,7 @@ while IFS= read -r info <&3; do
         lst=$(timeout 60 docker exec "$cid" sh -c "$DX_SH" sh gitlab-psql -d gitlabhq_production -tA -F'|' -c \
           "select status, job_class_name, table_name, column_name from batched_background_migrations where status not in (3, 6) order by status desc, id limit 8" 2>/dev/null \
           | tr -d '\r' | while IFS='|' read -r st job tb col; do
-              case "$st" in ''|*[!0-9]*) continue ;; esac
+              case "$st" in (''|*[!0-9]*) continue ;; esac  # "(": bash 4.2 takes a bare ")" in $( ) for its end
               printf '{"st":%d,"job":%s,"table":%s,"col":%s}\n' "$st" "$(js "$job" 100)" "$(js "$tb" 80)" "$(js "$col" 60)"
             done | paste -sd, -)
       fi
