@@ -101,12 +101,13 @@ def test_a_users_process_is_tested_as_that_user():
         out = Path(d, "out")
         out.mkdir()
         os.chown(out, 65534, 65534)
-        shutil.copy(shutil.which("sleep"), f"{d}/caddy")
+        # bash, а не sleep: в Ubuntu 26.04 coreutils - одна программа, под чужим именем она не работает
+        shutil.copy(shutil.which("bash"), f"{d}/caddy")
         prog = Path(d, "prog")
         prog.write_text(f'#!/bin/sh\n{{ id -u; id -G; pwd; echo "$*"; echo "$SITE|$HOME|$LD_X"; }} > {d}/out/ran\nexit 0\n')
         prog.chmod(0o755)
         p = subprocess.Popen(["setpriv", "--reuid", "65534", "--regid", "65534", "--clear-groups", "bash", "-c",
-                              f"cd {out} && exec -a {prog} {d}/caddy 60"],
+                              f"cd {out} && exec -a {prog} {d}/caddy -c 'read -r x'"], stdin=subprocess.PIPE,
                              env={**os.environ, "SITE": "a b", "HOME": "/nonexistent", "LD_X": "x"})
         try:
             time.sleep(1)
@@ -115,7 +116,7 @@ def test_a_users_process_is_tested_as_that_user():
             except PermissionError:
                 pytest.skip("контейнер без права смотреть чужие процессы")
             code = "\n".join(["set -u", 'CFG=""', "dx_ok() { :; }", na, cesc, body,
-                              # командная строка sleep не похожа на caddy run: подставляем ее, остальное настоящее
+                              # командная строка подставного процесса не похожа на caddy run: подставляем ее, остальное настоящее
                               'eval "$(declare -f cfg_find | sed "1s/cfg_find/real_find/")"',
                               'cfg_find() { real_find "$@" || return 1; echo "uid=$CFG_UID pid=$CFG_PID"; '
                               f'CFG_ARGV=({prog} run --config "x y"); }}', 'cfg_test caddy ""', 'echo "$CFG"'])
@@ -130,6 +131,7 @@ def test_a_users_process_is_tested_as_that_user():
         finally:
             p.kill()
             p.wait()
+            p.stdin.close()
         assert f"uid=65534 pid={p.pid}" in r.stdout and '"ok":true' in r.stdout, r.stdout + r.stderr
         assert f"uid=65534 pid={p.pid}" in r2.stdout and '"ok"' not in r2.stdout, r2.stdout + r2.stderr
         assert (out / "ran").read_text().splitlines() == [
