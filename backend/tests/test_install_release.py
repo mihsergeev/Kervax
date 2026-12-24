@@ -455,8 +455,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
     d = tmp_path / "opt" / "kervax"
     env = dict(os.environ, PATH=f"{b.as_posix()}{os.pathsep}{os.environ['PATH']}", LOG=log.as_posix(),
                MODES=(tmp_path / "modes").as_posix(), TAGS=(tmp_path / "tags").as_posix(),
-               TPL=(tmp_path / "tpl").as_posix(), ANCESTOR="0" if ancestor else "1", MISSING=missing,
-               **(env_extra or {}))
+               TPL=(tmp_path / "tpl").as_posix(), ANCESTOR="0" if ancestor else "1", MISSING=missing) | (env_extra or {})
     # скрипт смотрит и в /opt/kervax: на машине с настоящей панелью он нашел бы ее
     script = tmp_path / name
     script.write_text((ROOT / "ops" / name).read_text(encoding="utf-8").replace("/opt/kervax", f"{tmp_path}/default/kervax"),
@@ -1745,6 +1744,37 @@ def test_quickstart_names_the_container_that_holds_the_port(name, tmp_path):
     assert "network create" not in log and "docker compose" not in log
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"PORT_CT": "caddy-ct"})
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _path_without(tmp_path: Path, *tools: str) -> str:
+    """PATH, в котором заглушки и все программы машины, кроме названных."""
+    only = tmp_path / "only"
+    only.mkdir()
+    for d in ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        for x in Path(d).glob("*"):
+            if x.name not in tools and not os.path.lexists(only / x.name):
+                (only / x.name).symlink_to(x)
+    for x in tools:
+        (tmp_path / "bin" / x).unlink(missing_ok=True)
+    return f"{tmp_path / 'bin'}:{only}"
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_says_why_it_stops_without_a_program(name, tmp_path):
+    # Было: порт занят, docker еще не стоит - подстановка с кодом 127 обрывала скрипт под set -e без единого слова
+    _quickstart(name, tmp_path, ["--help"])
+    path = _path_without(tmp_path, "docker", "git", "apt-get")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"PATH": path, "PORT_CT": "x"})
+    assert r.returncode == 1 and re.search("(port|порт) 80 (is taken|занят)", r.stderr), (r.returncode, r.stdout, r.stderr)
+    assert "curl" not in log and not d.exists()
+    # то же с git там, где его нельзя поставить через apt-get
+    shutil.rmtree(tmp_path / "bin")
+    shutil.rmtree(tmp_path / "tpl")
+    _quickstart(name, tmp_path, ["--help"])
+    (tmp_path / "bin" / "git").unlink()
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"PATH": path})
+    assert r.returncode == 1 and "git" in r.stderr and not d.exists(), (r.returncode, r.stdout, r.stderr)
 
 
 @posix

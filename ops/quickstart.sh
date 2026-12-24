@@ -182,7 +182,7 @@ for port in 80 443; do
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"; then
         # our own caddy on that port is fine, but docker may not be installed yet —
         # in which case the port is definitely held by something else
-        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1)
+        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1 || true)
         [ -n "$holder" ] ||
             die "port $port is taken by another process — free it and try again"
         [ -n "$(caddy_running)" ] ||
@@ -390,7 +390,7 @@ export KERVAX_DEPS_EPOCH
 if ! docker network inspect caddy >/dev/null 2>&1; then
     docker network create --ipv6 caddy >/dev/null 2>&1 || docker network create caddy >/dev/null
 fi
-NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null)
+NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null || true)
 if [ "$NET_IPV6" = "true" ]; then
     CADDY_PORTS='["80:80", "443:443"]'
 else
@@ -606,7 +606,8 @@ fi
 # tag comes minutes before its images (the Release workflow), and a failed workflow leaves a tag
 # without them for good: such a tag is passed over, before anything in $DIR or .env changes.
 # --build builds the images itself and takes the highest tag.
-command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1
+command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1 ||
+    die "git is needed and could not be installed: install it and run this again"
 IMAGES=ghcr.io/mihsergeev      # the owner in lower case, as release.yml publishes it
 stable_tags() {                # stable tags of the repository, highest first
     git ls-remote --tags --refs "$REPO" 'refs/tags/v*' 2>/dev/null | cut -f2 | sed -n 's#^refs/tags/##p' \
@@ -769,7 +770,7 @@ else
     # the default umask the copy was readable by everyone
     (umask 077 && cp .env.example .env.first) || die "could not write $DIR/.env.first: is there free space?"
     ENV_FILE=.env.first
-    ADMIN_PW=$(openssl rand -base64 18)
+    ADMIN_PW=$(openssl rand -base64 18) || die "could not generate a password: is openssl installed?"
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
@@ -1057,7 +1058,7 @@ drop_old_scheduler() {
     svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null) || return 0
     if [ -z "$svcs" ] || printf '%s\n' "$svcs" | grep -qx scheduler; then return 0; fi
     ct=$(db_container) && [ -n "$ct" ] || return 0
-    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null)
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null || true)
     [ -n "$project" ] || return 0
     for ct in $(docker ps -aq --filter "label=com.docker.compose.project=$project" \
             --filter label=com.docker.compose.service=scheduler </dev/null); do

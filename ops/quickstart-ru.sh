@@ -182,7 +182,7 @@ for port in 80 443; do
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"; then
         # свой же caddy на этом порту помехой не является, но docker может быть
         # ещё не установлен — тогда порт занят точно не нами
-        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1)
+        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1 || true)
         [ -n "$holder" ] ||
             die "порт $port занят другим процессом — освободите его и повторите"
         [ -n "$(caddy_running)" ] ||
@@ -390,7 +390,7 @@ export KERVAX_DEPS_EPOCH
 if ! docker network inspect caddy >/dev/null 2>&1; then
     docker network create --ipv6 caddy >/dev/null 2>&1 || docker network create caddy >/dev/null
 fi
-NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null)
+NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null || true)
 if [ "$NET_IPV6" = "true" ]; then
     CADDY_PORTS='["80:80", "443:443"]'
 else
@@ -607,7 +607,8 @@ fi
 # появляется за минуты до своих образов (Release workflow), а упавший workflow оставляет тег без
 # них насовсем: такой тег пропускается, пока в $DIR и .env ничего не изменено.
 # --build собирает образы сам и берет старший тег.
-command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1
+command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1 ||
+    die "нужен git, и поставить его не удалось: поставьте его и запустите скрипт снова"
 IMAGES=ghcr.io/mihsergeev      # владелец в нижнем регистре, как публикует release.yml
 stable_tags() {                # стабильные теги репозитория, старший первым
     git ls-remote --tags --refs "$REPO" 'refs/tags/v*' 2>/dev/null | cut -f2 | sed -n 's#^refs/tags/##p' \
@@ -770,7 +771,7 @@ else
     # копия была читаема всем
     (umask 077 && cp .env.example .env.first) || die "не удалось записать $DIR/.env.first: есть ли место на диске?"
     ENV_FILE=.env.first
-    ADMIN_PW=$(openssl rand -base64 18)
+    ADMIN_PW=$(openssl rand -base64 18) || die "не удалось создать пароль: установлен ли openssl?"
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
@@ -1056,7 +1057,7 @@ drop_old_scheduler() {
     svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null) || return 0
     if [ -z "$svcs" ] || printf '%s\n' "$svcs" | grep -qx scheduler; then return 0; fi
     ct=$(db_container) && [ -n "$ct" ] || return 0
-    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null)
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null || true)
     [ -n "$project" ] || return 0
     for ct in $(docker ps -aq --filter "label=com.docker.compose.project=$project" \
             --filter label=com.docker.compose.service=scheduler </dev/null); do
