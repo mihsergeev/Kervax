@@ -73,7 +73,7 @@ def test_front_shows_the_actions_of_a_root_script():
     both = re.findall(rx, f"docker ps\n{cmd}\n{cmd}", re.M)
     assert both == [f"x=1\n{compose_cmd.MARK}\ndc up -d"] * 2
     # копируется весь скрипт, а не то, что видно
-    assert "navigator.clipboard.writeText(text)" in text
+    assert "copyText(text)" in text
 
 
 def test_restart_says_whether_the_container_is_on_the_new_image(monkeypatch, tmp_path):

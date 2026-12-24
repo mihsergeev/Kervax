@@ -36,6 +36,7 @@ import { ExpirySnoozePick, ExpirySnoozeState, expEntry, expHidden, type ExpKind 
 import { StackedAreaChart } from './charts/StackedAreaChart'
 import { StatusBar, type BarStatus } from './charts/StatusBar'
 import { uiLocale, currentLang, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
@@ -1665,7 +1666,7 @@ function PushInfo({ check, canEdit }: { check: Check; canEdit: boolean }) {
       setBusy(false)
     }
   }
-  const copy = (s: string) => navigator.clipboard?.writeText(s)
+  const copy = (s: string) => void copyText(s)
   const last = (
     <div className="muted small">
       {check.push_at

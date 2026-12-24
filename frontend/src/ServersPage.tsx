@@ -82,6 +82,7 @@ import { OsIcon } from './osIcon'
 import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
 import { uiLocale, currentLang, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { readPref, savePref } from './localPref'
 import { useEscape } from './useEscape'
 import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSignal, waitCommand } from './poll'
@@ -2664,8 +2665,8 @@ function DkCopy({ text }: { text: string }) {
   return (
     <button
       className="dk-link"
-      onClick={() => {
-        navigator.clipboard?.writeText(text)
+      onClick={async () => {
+        if (!(await copyText(text))) return
         setOk(true)
         window.setTimeout(() => setOk(false), 1500)
       }}
@@ -6342,12 +6343,7 @@ export function InstallModal({
   }
   useEscape(close)
   const copy = async (text: string, what: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(what)
-    } catch {
-      setCopied('')
-    }
+    setCopied((await copyText(text)) ? what : '')
   }
   return (
     <div className="modal-backdrop">

@@ -24,6 +24,7 @@ import {
 import { ROLE_LABEL, ROLE_WHAT, SECTION_LABEL } from './access'
 import { CardNav, type SecDef } from './cardLayout'
 import { uiLocale, tr, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 
@@ -465,7 +466,7 @@ function TelegramSec({ st, failed, onChange }: { st: TelegramState | null; faile
               <div className="tg-step">{t('1. Напишите боту {bot} это сообщение:', { bot: st.bot || '' })}</div>
               <div className="agent-advice-cmd">
                 <pre>{code}</pre>
-                <button className="ghost" onClick={() => navigator.clipboard?.writeText(code)}>
+                <button className="ghost" onClick={() => void copyText(code)}>
                   {t('Копировать')}
                 </button>
               </div>

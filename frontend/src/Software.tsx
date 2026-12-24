@@ -3,6 +3,7 @@ import { muteServerKeys, getSoftware, type Server, type SoftwareItem, type Softw
 import { useAuth } from './auth'
 import { FixSteps, useFixDone } from './FixSteps'
 import { uiLocale, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { toastError } from './toast'
 import { swDecisionLabel } from './mutes'
 
@@ -240,8 +241,8 @@ function rowsOf(g: SoftwareItem): Row[] {
 function CopyBtn({ text, t }: { text: string; t: TFn }) {
   const [ok, setOk] = useState(false)
   return (
-    <button className="ghost small sw-copy" onClick={() => {
-      navigator.clipboard?.writeText(text)
+    <button className="ghost small sw-copy" onClick={async () => {
+      if (!(await copyText(text))) return
       setOk(true)
       window.setTimeout(() => setOk(false), 1500)
     }}>{ok ? t('Скопировано') : t('Копировать')}</button>

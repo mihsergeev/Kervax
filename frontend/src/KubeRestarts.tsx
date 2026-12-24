@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { muteServerKeys, type KubeLast, type KubeRestartPod, type KubeRestarts, type Server } from './api'
 import { uiLocale, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { LockedLogs } from './LogsLocked'
 import { shortList } from './serverUtils'
 import { KUBE_NAME_RE } from './shell'
@@ -39,8 +40,8 @@ function CopyCmd({ text }: { text: string }) {
       <pre>{text}</pre>
       <button
         className="ghost small"
-        onClick={() => {
-          navigator.clipboard?.writeText(text)
+        onClick={async () => {
+          if (!(await copyText(text))) return
           setCopied(true)
           window.setTimeout(() => setCopied(false), 1500)
         }}

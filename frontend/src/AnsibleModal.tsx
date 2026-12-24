@@ -12,6 +12,7 @@ import {
 import { ansibleRights, groupsOnEnroll, reissueQuestion } from './ansibleRights'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { uiLocale, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { fmtSetupVersion, sinceShort } from './serverUtils'
@@ -168,9 +169,8 @@ export function AnsibleModal({ onClose, onUnauthorized, onOpenServer }: Props) {
     setSec(id)
     mainRef.current?.scrollTo({ top: 0 })
   }
-  const copy = (id: string, text: string) => {
-    navigator.clipboard?.writeText(text)
-    setCopied(id)
+  const copy = async (id: string, text: string) => {
+    if (await copyText(text)) setCopied(id)
   }
   const cmdBox = (id: string, text: string) => (
     <div className="agent-advice-cmd">

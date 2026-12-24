@@ -32,6 +32,7 @@ import { FixSteps } from './FixSteps'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
 import { KUBE_NAME_RE } from './shell'
 import { uiLocale, useI18n } from './i18n'
+import { copyText } from './clipboard'
 import { readPref, savePref } from './localPref'
 import { isAbort, usePoll, waitCommand } from './poll'
 import { useEscape, useEscapeHold } from './useEscape'
@@ -1530,8 +1531,8 @@ function KubeHostModal({
                             <div className="kube-exp-cmd small">
                               <span className="muted">{t('удалить из кластера вручную:')}</span>
                               <code className="mono">{cmd}</code>
-                              <button className="linklike" onClick={() => {
-                                navigator.clipboard?.writeText(cmd)
+                              <button className="linklike" onClick={async () => {
+                                if (!(await copyText(cmd))) return
                                 setExpCopied(key)
                                 window.setTimeout(() => setExpCopied(''), 1500)
                               }}>

@@ -56,6 +56,7 @@ import { useEscape } from './useEscape'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
 import { uiLocale, useI18n, currentLang, tr } from './i18n'
+import { copyText } from './clipboard'
 import { toastError } from './toast'
 import { MuteChip, collectMutes, muteRows, mutesTileSub } from './mutes'
 import { MutesPanel } from './MutesPanel'
@@ -1431,8 +1432,8 @@ function EnableManage() {
         <pre>{cmd}</pre>
         <button
           className="ghost"
-          onClick={() => {
-            navigator.clipboard?.writeText(cmd)
+          onClick={async () => {
+            if (!(await copyText(cmd))) return
             setCopied(true)
             window.setTimeout(() => setCopied(false), 1500)
           }}
@@ -1463,14 +1464,9 @@ function RestoreInfo({ server: s }: { server: Server }) {
     }
   }
   const copy = async (v: string, key: string) => {
-    try {
-      if (!navigator.clipboard) throw new Error(t('Не удалось скопировать'))
-      await navigator.clipboard.writeText(v)
-      setCopied(key)
-      window.setTimeout(() => setCopied((current) => current === key ? '' : current), 1500)
-    } catch {
-      toastError(t('Не удалось скопировать'))
-    }
+    if (!(await copyText(v))) return
+    setCopied(key)
+    window.setTimeout(() => setCopied((current) => current === key ? '' : current), 1500)
   }
   // локальный путь репо на бэкап-сервере: из fallback (repo_local) или из URL клиента
   const localRepo = creds
@@ -1629,8 +1625,8 @@ function EnableServerStats() {
         <pre>{cmd}</pre>
         <button
           className="ghost"
-          onClick={() => {
-            navigator.clipboard?.writeText(cmd)
+          onClick={async () => {
+            if (!(await copyText(cmd))) return
             setCopied(true)
             window.setTimeout(() => setCopied(false), 1500)
           }}
