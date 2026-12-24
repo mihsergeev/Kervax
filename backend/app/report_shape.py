@@ -164,7 +164,8 @@ def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
 
 
 def clean(rep: dict) -> list[str]:
-    """Чистит отчет на месте; возвращает пути выброшенного ("docker.containers", "services.queues")."""
+    """Чистит отчет на месте; возвращает пути выброшенного ("docker.containers", "services.queues").
+    Ей же чистит сохраненные отчеты миграция 0162, имя не менять."""
     bad: list[str] = []
     _walk(rep, _ROOT, "", bad)
     extras = rep.get("extras")
