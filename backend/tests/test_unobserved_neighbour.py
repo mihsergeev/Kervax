@@ -334,6 +334,18 @@ async def test_backup_alert_depends_only_on_its_own_fields(tmp_path, monkeypatch
     assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
 
 
+@pytest.mark.parametrize("case, block", (("units", "oom"), ("expiry", "kube-dates")))
+async def test_spoiled_side_block_does_not_silence_the_kind(tmp_path, monkeypatch, case, block):
+    """extras.oom и extras.kube-dates лишь уточняют: упавший юнит и истекающий сертификат видны и без них."""
+    def bad(value):
+        return lambda rep: rep.setdefault("extras", {}).update({block: value})
+
+    spoils = {"bad-ts": bad({"v": 1, "ts": JUNK}), "bad-block": bad("x")}
+    log = await _fleet(tmp_path, monkeypatch, CASES[case][0], spoils, 12)
+    assert {e[1] for e in log["web-a"]} == {CASES[case][2]}
+    assert {n: log.get(n) for n in spoils if log.get(n) != log["web-a"]} == {}
+
+
 @pytest.mark.parametrize("case", EACH)
 async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, case):
     spoils = _spoils(case, skip=EACH[case])
