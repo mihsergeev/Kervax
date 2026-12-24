@@ -168,10 +168,16 @@ esac
 
 # "имя образ каталог" запущенного caddy-docker-proxy. Образ - тот, из которого создан контейнер:
 # docker ps показывает вместо имени голый id, когда пересборка перенесла имя на другой образ,
-# и caddy считался незапущенным.
+# и caddy считался незапущенным. У образа своей сборки имя любое: его выдает команда
+# (caddy docker-proxy) или то, что это caddy и он держит 80/443 из $CADDY_DIR. Одних слов в команде
+# мало: другие контейнеры ждут хост с именем docker-proxy.
 caddy_running() {
-    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
-        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}|"{{.Path}}" {{json .Args}}' \
+        $(docker ps -q) 2>/dev/null | D="$CADDY_DIR" awk -F'|' '
+            $1 ~ / .*caddy-docker-proxy/ { if (img == "") img = $1 " " $2; next }
+            /\|.*caddy(" \["|","| )docker-proxy[" \\]/ { if (cmd == "") cmd = $1 " " $2; next }
+            $2 == ENVIRON["D"] && $3 ~ /(^| )(80|443) / && ($1 ~ / .*caddy/ || $4 ~ /^"[^"]*caddy"/) { own = $1 " " $2 }
+            END { r = img != "" ? img : (cmd != "" ? cmd : own); if (r != "") print r }'
 }
 
 # ── 1. Порты ─────────────────────────────────────────────────────────────────
@@ -182,13 +188,22 @@ for port in 80 443; do
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"; then
         # свой же caddy на этом порту помехой не является, но docker может быть
         # ещё не установлен — тогда порт занят точно не нами
-        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1)
+        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1 || true)
         [ -n "$holder" ] ||
             die "порт $port занят другим процессом — освободите его и повторите"
         [ -n "$(caddy_running)" ] ||
             die "порт $port опубликован контейнером ${holder%% *}, а он нужен caddy. Освободите его и повторите"
     fi
 done
+
+# caddy, который ставит этот скрипт, ищет сайты в сети caddy: новая панель в другой сети отвечала бы 503.
+if [ "${KERVAX_CADDY_NETWORK:-caddy}" != caddy ] && [ ! -f "$DIR/.env" ] && [ ! -s "$CADDY_DIR/compose.yml" ] &&
+        { ! command -v docker >/dev/null 2>&1 || [ -z "$(caddy_running)" ]; }; then
+    die "задана KERVAX_CADDY_NETWORK=$KERVAX_CADDY_NETWORK, а caddy-docker-proxy не запущен. Эта переменная - для уже работающего
+  своего caddy: она называет сеть docker, в которой он ищет сайты. Ничего не изменено.
+  Без нее скрипт поставит caddy и сеть сам: запустите его снова без KERVAX_CADDY_NETWORK.
+  Если у вас свой caddy, сначала запустите его"
+fi
 
 # ── 2. Docker ────────────────────────────────────────────────────────────────
 if command -v docker >/dev/null 2>&1; then
@@ -233,7 +248,8 @@ if [ -n "$other" ]; then
   Обновить ту панель:  этот скрипт с --dir $other
   Перенести ее в $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
     и запустить снова с --dir $DIR
-  Второй панели рядом нужны свой каталог и свой домен: --dir ${DIR}2 --domain <другое имя>"
+  Второй панели рядом нужны свой каталог и свой домен: --dir ${DIR}2 --domain <другое имя>
+  (--local-ca на сервере может быть только у одной панели)"
 fi
 
 # Два PostgreSQL на одном каталоге портят данные, и в логе об этом ни слова. Под другим именем проекта compose не
@@ -349,13 +365,39 @@ if ! valid_host "$DOMAIN"; then
     echo "  Обновление идет с ним, caddy берет его из .env, как и раньше. Если панель не откроется, исправьте его там."
 fi
 
+all_labels() {      # имя|запущен|проект|каталог|метка|значение для каждого контейнера
+    # shellcheck disable=SC2046  # a list of ids
+    docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
+        $(docker ps -aq </dev/null) </dev/null 2>/dev/null
+}
+# default_sni, без которого панель с --local-ca не открыть по голому IP, один на весь caddy: вторая панель
+# забрала бы его, и первая отдавала бы по IP сертификат второй: ее агенты такой не принимают. Панели, у которой
+# он уже есть, это только сообщается.
+if [ "$LOCAL_CA" = 1 ]; then
+    used=$(all_labels | N="$name" awk -F'|' '
+        $3 != ENVIRON["N"] && $5 ~ /^caddy(_[0-9]+)?\.([0-9]+_)?default_sni$/ { print substr($1, 2) "|" $3 "|" $4; exit }')
+    if [ -n "$used" ]; then
+        ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+        case "$OLD_LIST" in
+            *compose.localca.yml*)
+                say "ВНИМАНИЕ: контейнер $ct (запущен из ${wd:-неизвестного каталога}) тоже задает caddy default_sni"
+                echo "  default_sni один на весь caddy, поэтому из двух панелей с --local-ca верный сертификат по голому IP отдает только одна."
+                echo "  Если та больше не нужна, уберите ее контейнеры: $down" ;;
+            *)  die "--local-ca уже занят контейнером $ct (запущен из ${wd:-неизвестного каталога}). Он задает default_sni,
+  один на весь caddy: со вторым та панель отдавала бы по своему IP сертификат новой, и ее агенты
+  не подключились бы. Ничего не изменено.
+  Поставьте новую панель с публичным доменом и без --local-ca или на другой сервер.
+  Если та больше не нужна (например, ее каталог перенесли), уберите ее контейнеры: $down" ;;
+        esac
+    fi
+fi
+
 # Домен, который есть у двух контейнеров, caddy отдает обоим по очереди: две панели под одним именем отвечают
 # 401 на каждый второй вход. Новая панель не берет имя, которое уже кто-то обслуживает; стоящая
 # ищет только другой Kervax, в том числе остановленный: свои контейнеры могут добавлять пути к ее сайту.
 [ -f "$DIR/.env" ] && new=0 || new=1
-# shellcheck disable=SC2046  # a list of ids
-used=$(docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
-    $(docker ps -aq </dev/null) </dev/null 2>/dev/null | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
+used=$(all_labels | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
         $3 == ENVIRON["N"] { next }
         $5 == "caddy.handle_1.@denied.not.remote_ip" { panel[$1] = 1 }
         $5 ~ /^caddy(_[0-9]+)?$/ {
@@ -390,7 +432,7 @@ export KERVAX_DEPS_EPOCH
 if ! docker network inspect caddy >/dev/null 2>&1; then
     docker network create --ipv6 caddy >/dev/null 2>&1 || docker network create caddy >/dev/null
 fi
-NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null)
+NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null || true)
 if [ "$NET_IPV6" = "true" ]; then
     CADDY_PORTS='["80:80", "443:443"]'
 else
@@ -502,14 +544,14 @@ OLD
 
 # Сеть docker, в которую панель входит ради caddy (KERVAX_CADDY_NETWORK). Caddy этого скрипта ищет
 # сайты в сети caddy, чужой может искать в другой, и панель из сети caddy работала бы, но была
-# недоступна. Свое имя в .env или в окружении скрипта остается.
+# недоступна. Свое имя в .env или в окружении скрипта остается, с предупреждением, если работающий
+# caddy там не ищет: где ищет наш, может менять compose.override.yml.
 CADDY_NET=${KERVAX_CADDY_NETWORK:-}
 [ -n "$CADDY_NET" ] || CADDY_NET=$(env_get KERVAX_CADDY_NETWORK)
 CADDY_NET=${CADDY_NET:-caddy}
 docker network inspect "$CADDY_NET" >/dev/null 2>&1 || die "сети docker $CADDY_NET нет, а панель должна в нее войти (KERVAX_CADDY_NETWORK в $DIR/.env).
   Впишите туда сеть, в которой ваш caddy ищет сайты (docker network ls). Панель не тронута"
-caddy_network() {   # сеть, в которой ищет caddy $1, если это не caddy
-    [ "$CADDY_NET" = caddy ] || return 0
+caddy_network() {   # сеть, в которой ищет caddy $1; с $2 (у панели сеть уже задана) только сверяется
     nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
         | sed -n 's/^CADDY_INGRESS_NETWORKS=//p' | tr ',' ' ')
     if [ -z "$nets" ]; then
@@ -519,7 +561,14 @@ caddy_network() {   # сеть, в которой ищет caddy $1, если э
     else
         many=0
     fi
-    case " $nets " in *" caddy "*) return 0 ;; esac
+    case " $nets " in *" $CADDY_NET "*) return 0 ;; esac
+    if [ "$CADDY_NET" != caddy ] || [ -n "${2:-}" ]; then
+        [ -n "$nets" ] || return 0
+        say "ВНИМАНИЕ: caddy ($1) не ищет сайты в сети docker $CADDY_NET"
+        echo "  Панель входит в нее из-за KERVAX_CADDY_NETWORK=$CADDY_NET в $DIR/.env, а caddy ищет в: ${nets% }."
+        echo "  Если панель не открывается (503), впишите туда в KERVAX_CADDY_NETWORK сеть caddy и запустите скрипт снова."
+        return 0
+    fi
     if [ -z "$nets" ] || [ "$many" = 1 ]; then
         say "ВНИМАНИЕ: не удалось понять, в какой сети docker этот caddy ищет сайты"
         echo "  Его сети: ${nets:-своих нет}. Панель входит в caddy. Если она не откроется, впишите нужную"
@@ -540,7 +589,7 @@ if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; };
     say "ВНИМАНИЕ: caddy-docker-proxy запущен, но не из $CADDY_DIR/compose.yml этого скрипта"
     echo "  (${caddy_wd:-запущен не через docker compose}). Здесь он не обновляется: обновляйте"
     echo "  его сами, панели от него нужна только сеть docker, в которой он ищет сайты."
-    caddy_network "${caddy_line%% *}"
+    caddy_network "${caddy_line%% *}" "$(env_get KERVAX_CADDY_NETWORK)"
     # порты открыты и по IPv6, а в сети его нет: такого клиента docker передает с адреса шлюза
     NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
     if [ "$NET_IPV6" != "true" ] && docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{.HostIp}} {{end}}{{end}}' \
@@ -571,7 +620,7 @@ else
     else
         caddy_build="--build"
     fi
-    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null); }
+    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null && rm -f compose.yml.prev); }
     # сборка из нового файла до того, как он встанет на место прежнего: оборванный здесь запуск соберет снова
     caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
@@ -581,9 +630,7 @@ else
     elif [ -n "$caddy_line" ]; then
         say "Обновляю caddy-docker-proxy в $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        if caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; then
-            rm -f "$CADDY_DIR/compose.yml.prev"
-        else
+        if ! { caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; }; then
             rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
             (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
@@ -597,6 +644,8 @@ else
         [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
         caddy_up || die "caddy не поднялся"
     fi
+    ct=$(caddy_running)
+    [ -z "$ct" ] || caddy_network "${ct%% *}" compare
 fi
 
 # ── 5. Репозиторий ───────────────────────────────────────────────────────────
@@ -607,7 +656,8 @@ fi
 # появляется за минуты до своих образов (Release workflow), а упавший workflow оставляет тег без
 # них насовсем: такой тег пропускается, пока в $DIR и .env ничего не изменено.
 # --build собирает образы сам и берет старший тег.
-command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1
+command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1 ||
+    die "нужен git, и поставить его не удалось: поставьте его и запустите скрипт снова"
 IMAGES=ghcr.io/mihsergeev      # владелец в нижнем регистре, как публикует release.yml
 stable_tags() {                # стабильные теги репозитория, старший первым
     git ls-remote --tags --refs "$REPO" 'refs/tags/v*' 2>/dev/null | cut -f2 | sed -n 's#^refs/tags/##p' \
@@ -770,7 +820,7 @@ else
     # копия была читаема всем
     (umask 077 && cp .env.example .env.first) || die "не удалось записать $DIR/.env.first: есть ли место на диске?"
     ENV_FILE=.env.first
-    ADMIN_PW=$(openssl rand -base64 18)
+    ADMIN_PW=$(openssl rand -base64 18) || die "не удалось создать пароль: установлен ли openssl?"
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
@@ -1056,7 +1106,7 @@ drop_old_scheduler() {
     svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null) || return 0
     if [ -z "$svcs" ] || printf '%s\n' "$svcs" | grep -qx scheduler; then return 0; fi
     ct=$(db_container) && [ -n "$ct" ] || return 0
-    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null)
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null || true)
     [ -n "$project" ] || return 0
     for ct in $(docker ps -aq --filter "label=com.docker.compose.project=$project" \
             --filter label=com.docker.compose.service=scheduler </dev/null); do

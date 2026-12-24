@@ -168,10 +168,16 @@ esac
 
 # "name image directory" of the running caddy-docker-proxy. The image is the one the container was
 # created from: docker ps shows a bare id instead of it once a rebuild has moved the name to
-# another image, and caddy was taken for one that is not running.
+# another image, and caddy was taken for one that is not running. An image of your own build has any
+# name: it is known by its command (caddy docker-proxy), or as a caddy that holds 80/443 from $CADDY_DIR.
+# The words alone are not enough: other containers wait for a host named docker-proxy.
 caddy_running() {
-    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
-        $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}|"{{.Path}}" {{json .Args}}' \
+        $(docker ps -q) 2>/dev/null | D="$CADDY_DIR" awk -F'|' '
+            $1 ~ / .*caddy-docker-proxy/ { if (img == "") img = $1 " " $2; next }
+            /\|.*caddy(" \["|","| )docker-proxy[" \\]/ { if (cmd == "") cmd = $1 " " $2; next }
+            $2 == ENVIRON["D"] && $3 ~ /(^| )(80|443) / && ($1 ~ / .*caddy/ || $4 ~ /^"[^"]*caddy"/) { own = $1 " " $2 }
+            END { r = img != "" ? img : (cmd != "" ? cmd : own); if (r != "") print r }'
 }
 
 # ── 1. Ports ─────────────────────────────────────────────────────────────────
@@ -182,13 +188,22 @@ for port in 80 443; do
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"; then
         # our own caddy on that port is fine, but docker may not be installed yet —
         # in which case the port is definitely held by something else
-        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1)
+        holder=$(command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep ":$port->" | head -n 1 || true)
         [ -n "$holder" ] ||
             die "port $port is taken by another process — free it and try again"
         [ -n "$(caddy_running)" ] ||
             die "port $port is published by the container ${holder%% *}, and caddy needs it. Free it and try again"
     fi
 done
+
+# caddy that this script installs looks for sites in "caddy": a new panel in another network would answer 503.
+if [ "${KERVAX_CADDY_NETWORK:-caddy}" != caddy ] && [ ! -f "$DIR/.env" ] && [ ! -s "$CADDY_DIR/compose.yml" ] &&
+        { ! command -v docker >/dev/null 2>&1 || [ -z "$(caddy_running)" ]; }; then
+    die "KERVAX_CADDY_NETWORK=$KERVAX_CADDY_NETWORK is set, and no caddy-docker-proxy is running. The variable is for a caddy of your
+  own that already runs: it names the docker network that caddy looks for sites in. Nothing was changed.
+  Without it this script installs caddy and its network itself: run it again without KERVAX_CADDY_NETWORK.
+  If you have a caddy of your own, start it first"
+fi
 
 # ── 2. Docker ────────────────────────────────────────────────────────────────
 if command -v docker >/dev/null 2>&1; then
@@ -233,7 +248,8 @@ if [ -n "$other" ]; then
   To upgrade that panel:  run this with --dir $other
   To move it to $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
     and run this again with --dir $DIR
-  A second panel next to it needs a directory and a domain of its own: --dir ${DIR}2 --domain <another name>"
+  A second panel next to it needs a directory and a domain of its own: --dir ${DIR}2 --domain <another name>
+  (only one panel of a server can use --local-ca)"
 fi
 
 # Two PostgreSQL servers on one data directory destroy it without a word in the log. Under another project name
@@ -349,13 +365,39 @@ if ! valid_host "$DOMAIN"; then
     echo "  The upgrade goes on with it, caddy takes it from .env as before. If the panel does not open, fix it there."
 fi
 
+all_labels() {      # name|running|project|directory|label|value of every container
+    # shellcheck disable=SC2046  # a list of ids
+    docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
+        $(docker ps -aq </dev/null) </dev/null 2>/dev/null
+}
+# default_sni, which --local-ca needs for a panel opened by a bare IP, is one for the whole caddy: a second
+# panel would take it over, and the first one would answer there with the certificate of the second: its agents
+# refuse that. A panel that already has it is only told.
+if [ "$LOCAL_CA" = 1 ]; then
+    used=$(all_labels | N="$name" awk -F'|' '
+        $3 != ENVIRON["N"] && $5 ~ /^caddy(_[0-9]+)?\.([0-9]+_)?default_sni$/ { print substr($1, 2) "|" $3 "|" $4; exit }')
+    if [ -n "$used" ]; then
+        ct=${used%%|*}; wd=${used##*|}; proj=${used#*|}; proj=${proj%|*}
+        [ -z "$proj" ] && down="docker rm -f $ct" || down="docker compose -p $proj down"
+        case "$OLD_LIST" in
+            *compose.localca.yml*)
+                say "WARNING: the container $ct (started from ${wd:-an unknown directory}) sets default_sni for caddy too"
+                echo "  There is one default_sni for the whole caddy, so of two panels with --local-ca only one has the right certificate by a bare IP."
+                echo "  If that one is not needed any more, remove its containers: $down" ;;
+            *)  die "--local-ca is already used by the container $ct (started from ${wd:-an unknown directory}). It sets default_sni,
+  one for the whole caddy: with a second one that panel would answer by its IP with the certificate of the new one,
+  and its agents would not connect. Nothing was changed.
+  Install the new panel with a public domain and without --local-ca, or on another server.
+  If that one is not needed any more (its directory was moved, for example), remove its containers: $down" ;;
+        esac
+    fi
+fi
+
 # caddy gives a domain of two containers to both in turn: two panels under one name answer every other sign-in
 # with 401. A new panel does not take a name anyone serves; an installed one only checks for another
 # Kervax, stopped ones too: extra containers of your own may add paths to its site.
 [ -f "$DIR/.env" ] && new=0 || new=1
-# shellcheck disable=SC2046  # a list of ids
-used=$(docker inspect -f '{{$c := .}}{{range $k, $v := .Config.Labels}}{{$c.Name}}|{{$c.State.Running}}|{{index $c.Config.Labels "com.docker.compose.project"}}|{{index $c.Config.Labels "com.docker.compose.project.working_dir"}}|{{$k}}|{{$v}}{{println}}{{end}}' \
-    $(docker ps -aq </dev/null) </dev/null 2>/dev/null | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
+used=$(all_labels | N="$name" H="$DOMAIN" NEW="$new" awk -F'|' '
         $3 == ENVIRON["N"] { next }
         $5 == "caddy.handle_1.@denied.not.remote_ip" { panel[$1] = 1 }
         $5 ~ /^caddy(_[0-9]+)?$/ {
@@ -390,7 +432,7 @@ export KERVAX_DEPS_EPOCH
 if ! docker network inspect caddy >/dev/null 2>&1; then
     docker network create --ipv6 caddy >/dev/null 2>&1 || docker network create caddy >/dev/null
 fi
-NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null)
+NET_IPV6=$(docker network inspect caddy -f '{{.EnableIPv6}}' 2>/dev/null || true)
 if [ "$NET_IPV6" = "true" ]; then
     CADDY_PORTS='["80:80", "443:443"]'
 else
@@ -501,14 +543,14 @@ OLD
 
 # The docker network the panel joins for caddy (KERVAX_CADDY_NETWORK). caddy of this script looks for
 # sites in "caddy"; someone else's may look in another one, and the panel in "caddy" would then be
-# up and unreachable. A name of your own in .env or in the environment of this script stays.
+# up and unreachable. A name of your own in .env or in the environment of this script stays, with a
+# warning if the running caddy does not look there: compose.override.yml may change where ours looks.
 CADDY_NET=${KERVAX_CADDY_NETWORK:-}
 [ -n "$CADDY_NET" ] || CADDY_NET=$(env_get KERVAX_CADDY_NETWORK)
 CADDY_NET=${CADDY_NET:-caddy}
 docker network inspect "$CADDY_NET" >/dev/null 2>&1 || die "there is no docker network $CADDY_NET, and the panel is told to join it (KERVAX_CADDY_NETWORK in $DIR/.env).
   Put the network your caddy looks for sites in there (docker network ls). The panel was not touched"
-caddy_network() {   # the network that caddy $1 looks in, if it is not "caddy"
-    [ "$CADDY_NET" = caddy ] || return 0
+caddy_network() {   # the network that caddy $1 looks in; with $2 (the panel has one already) only compared
     nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
         | sed -n 's/^CADDY_INGRESS_NETWORKS=//p' | tr ',' ' ')
     if [ -z "$nets" ]; then
@@ -518,7 +560,14 @@ caddy_network() {   # the network that caddy $1 looks in, if it is not "caddy"
     else
         many=0
     fi
-    case " $nets " in *" caddy "*) return 0 ;; esac
+    case " $nets " in *" $CADDY_NET "*) return 0 ;; esac
+    if [ "$CADDY_NET" != caddy ] || [ -n "${2:-}" ]; then
+        [ -n "$nets" ] || return 0
+        say "WARNING: caddy ($1) does not look for sites in the docker network $CADDY_NET"
+        echo "  The panel joins it because of KERVAX_CADDY_NETWORK=$CADDY_NET in $DIR/.env, caddy looks in: ${nets% }."
+        echo "  If the panel does not open (503), put the network of caddy into KERVAX_CADDY_NETWORK there and run this again."
+        return 0
+    fi
     if [ -z "$nets" ] || [ "$many" = 1 ]; then
         say "WARNING: could not tell which docker network this caddy looks for sites in"
         echo "  Its networks: ${nets:-none of its own}. The panel joins 'caddy'. If it does not open, put the right"
@@ -539,7 +588,7 @@ if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; };
     say "WARNING: caddy-docker-proxy is running, but not from this script's $CADDY_DIR/compose.yml"
     echo "  (${caddy_wd:-started outside docker compose}). It is not updated here: keep it up to date"
     echo "  yourself, the panel only needs the docker network it looks for sites in."
-    caddy_network "${caddy_line%% *}"
+    caddy_network "${caddy_line%% *}" "$(env_get KERVAX_CADDY_NETWORK)"
     # published on IPv6 as well, while the network has none: docker passes such a client on from the gateway
     NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
     if [ "$NET_IPV6" != "true" ] && docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{.HostIp}} {{end}}{{end}}' \
@@ -570,7 +619,7 @@ else
     else
         caddy_build="--build"
     fi
-    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null); }
+    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null && rm -f compose.yml.prev); }
     # built from the new file before it takes the place of the old one: a run cut short here builds again next time
     caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
@@ -580,9 +629,7 @@ else
     elif [ -n "$caddy_line" ]; then
         say "Updating caddy-docker-proxy in $CADDY_DIR"
         cp -p "$CADDY_DIR/compose.yml" "$CADDY_DIR/compose.yml.prev"
-        if caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; then
-            rm -f "$CADDY_DIR/compose.yml.prev"
-        else
+        if ! { caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; }; then
             rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
             (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
@@ -596,6 +643,8 @@ else
         [ -z "$caddy_build" ] || mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"
         caddy_up || die "caddy failed to start"
     fi
+    ct=$(caddy_running)
+    [ -z "$ct" ] || caddy_network "${ct%% *}" compare
 fi
 
 # ── 5. Repository ────────────────────────────────────────────────────────────
@@ -606,7 +655,8 @@ fi
 # tag comes minutes before its images (the Release workflow), and a failed workflow leaves a tag
 # without them for good: such a tag is passed over, before anything in $DIR or .env changes.
 # --build builds the images itself and takes the highest tag.
-command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1
+command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1 ||
+    die "git is needed and could not be installed: install it and run this again"
 IMAGES=ghcr.io/mihsergeev      # the owner in lower case, as release.yml publishes it
 stable_tags() {                # stable tags of the repository, highest first
     git ls-remote --tags --refs "$REPO" 'refs/tags/v*' 2>/dev/null | cut -f2 | sed -n 's#^refs/tags/##p' \
@@ -769,7 +819,7 @@ else
     # the default umask the copy was readable by everyone
     (umask 077 && cp .env.example .env.first) || die "could not write $DIR/.env.first: is there free space?"
     ENV_FILE=.env.first
-    ADMIN_PW=$(openssl rand -base64 18)
+    ADMIN_PW=$(openssl rand -base64 18) || die "could not generate a password: is openssl installed?"
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
@@ -1057,7 +1107,7 @@ drop_old_scheduler() {
     svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null) || return 0
     if [ -z "$svcs" ] || printf '%s\n' "$svcs" | grep -qx scheduler; then return 0; fi
     ct=$(db_container) && [ -n "$ct" ] || return 0
-    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null)
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null || true)
     [ -n "$project" ] || return 0
     for ct in $(docker ps -aq --filter "label=com.docker.compose.project=$project" \
             --filter label=com.docker.compose.service=scheduler </dev/null); do

@@ -398,8 +398,11 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  inspect) case "$*" in *.Mounts*) printf "%s\\n" "$MOUNTS"; exit 0 ;; *"range \\$k"*) printf "%s\\n" "$LABELS"; exit 0 ;;\n'
                            '    *HostIp*) echo "$HOST_IPS"; exit 0 ;; "inspect -f {{.Config.Image}} backend-id") echo "$RUN_IMG"; exit 0 ;; esac\n'
                            '    case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;;\n'
-                           '    *Config.Image*caddy-id*) echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
+                           # образ, порты и команда этого caddy ($CADDY_IMG, $CADDY_HOLDS, $CADDY_ARGS),
+                           # перед ним в списке - сосед $NEAR в сети appnet
+                           '    *Config.Image*caddy-id*) [ -z "$NEAR" ] || printf "%s\\n" "$NEAR"; printf "%s\\n" "caddy-ct ${CADDY_IMG:-lucaslorentz/caddy-docker-proxy:test}|$CADDY_WD|${CADDY_HOLDS-80 443 }|${CADDY_ARGS:-\\"/bin/caddy\\" [\\"docker-proxy\\"]}" ;;\n'
                            '    *Config.Env*) [ -z "$CADDY_ENV" ] || echo "$CADDY_ENV" ;;\n'
+                           '    *NetworkSettings*" near-1") echo appnet ;;\n'
                            '    *NetworkSettings*) echo "$CADDY_NETS" ;;\n'
                            '    *compose.project*) echo kervax ;;\n'
                            '    *Config.Cmd*) echo "$OLD_SCHEDULER" ;; esac ;;\n'
@@ -455,8 +458,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
     d = tmp_path / "opt" / "kervax"
     env = dict(os.environ, PATH=f"{b.as_posix()}{os.pathsep}{os.environ['PATH']}", LOG=log.as_posix(),
                MODES=(tmp_path / "modes").as_posix(), TAGS=(tmp_path / "tags").as_posix(),
-               TPL=(tmp_path / "tpl").as_posix(), ANCESTOR="0" if ancestor else "1", MISSING=missing,
-               **(env_extra or {}))
+               TPL=(tmp_path / "tpl").as_posix(), ANCESTOR="0" if ancestor else "1", MISSING=missing) | (env_extra or {})
     # скрипт смотрит и в /opt/kervax: на машине с настоящей панелью он нашел бы ее
     script = tmp_path / name
     script.write_text((ROOT / "ops" / name).read_text(encoding="utf-8").replace("/opt/kervax", f"{tmp_path}/default/kervax"),
@@ -901,13 +903,17 @@ def test_quickstart_first_caddy_is_recognized_later(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     first = (c / "compose.yml").read_text()
+    prev = c / "compose.yml.prev"    # остался от оборванного обновления caddy
+    prev.write_text("old")
     assert _caddy_rebuilt(c, log) and "__PORTS__" not in first
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()})
     assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stdout + r.stderr
-    assert (c / "compose.yml").read_text() == first
+    assert (c / "compose.yml").read_text() == first and not prev.exists()
+    prev.write_text("old")
     # caddy остановлен: свой неизмененный файл поднимается без сборки
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
     assert r.returncode == 0 and _caddy_up(c, "--no-build") in log and "compose.yml.new build" not in log, r.stderr
+    assert not prev.exists()
 
 
 @posix
@@ -1663,11 +1669,36 @@ def test_quickstart_does_not_share_a_domain_with_another_project(name, tmp_path)
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_keeps_local_ca_for_one_panel_of_a_caddy(name, tmp_path):
+    # Было: вторая панель с --local-ca забирала default_sni, и первая отдавала по IP чужой сертификат
+    def sni(project: str, running: str = "true") -> str:
+        return _site("one-frontend-1", project, "192.0.2.10", True, running) + (
+            f"\n/one-frontend-1|{running}|{project}|/srv/{project}|caddy_99.default_sni|192.0.2.10")
+    for running in ("true", "false"):
+        r, d, log = _quickstart(name, tmp_path, ["--local-ca"], env_extra={"LABELS": sni("one", running)})
+        assert r.returncode == 1 and "one-frontend-1" in r.stderr and "default_sni" in r.stderr, r.stdout + r.stderr
+        assert "docker compose -p one down" in r.stderr
+        assert not d.exists() and " up " not in log and "network create" not in log and "git clone" not in log
+    # панели с публичным доменом чужой default_sni не мешает, свой - никому
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"LABELS": sni("one")})
+    assert r.returncode == 0 and "default_sni" not in r.stdout, r.stdout + r.stderr
+    before = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, ["--local-ca"], env_extra={"LABELS": sni("one")})
+    _stopped_before_changes(r, d, log, before)
+    r, d, _ = _quickstart(name, tmp_path, ["--local-ca"], env_extra={"LABELS": sni("kervax")})
+    assert r.returncode == 0 and "default_sni" not in r.stdout, r.stdout + r.stderr
+    # обе уже стоят с --local-ca: обновление идет, но о соседе сказано
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"LABELS": sni("one")})
+    assert r.returncode == 0 and " up -d" in log and "default_sni" in r.stdout and "one-frontend-1" in r.stdout, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
 def test_quickstart_hint_for_a_second_panel_names_a_domain(name, tmp_path):
     r, d, _ = _quickstart(name, tmp_path, [])
     other = tmp_path / "srv" / "kervax"
     r, _, _ = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"{d.as_posix()}\n"}, where=other)
-    assert r.returncode == 1 and f"--dir {other}2 --domain " in r.stderr, r.stderr
+    assert r.returncode == 1 and f"--dir {other}2 --domain " in r.stderr and "--local-ca" in r.stderr, r.stderr
     # контейнер проекта без метки каталога (docker ps печатает пустую строку) не дает пустых путей в подсказке
     r, _, _ = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"\n{d.as_posix()}\n"}, where=other)
     assert r.returncode == 1 and f"--dir {d}" in r.stderr and "mv  " not in r.stderr, r.stderr
@@ -1745,6 +1776,149 @@ def test_quickstart_names_the_container_that_holds_the_port(name, tmp_path):
     assert "network create" not in log and "docker compose" not in log
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"PORT_CT": "caddy-ct"})
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("here,args,holds,caddy", [
+    (False, '"/bin/caddy" ["docker-proxy"]', "80 443 ", True),
+    (False, '"/sbin/tini" ["--","caddy","docker-proxy","--log"]', "80 443 ", True),
+    (False, '"sh" ["-c","exec caddy docker-proxy\\n"]', "80 443 ", True),
+    (True, '"/start.sh" []', "80 443 ", True),
+    (True, '"/socket-proxy" ["-allowfrom=caddy-docker-proxy"]', "", False),    # посредник к сокету docker из того же каталога
+    (True, '"/start.sh" []', "8080 ", False),
+    (False, '"/start.sh" []', "80 443 ", False),
+])
+def test_quickstart_knows_a_caddy_of_your_own_build(name, here, args, holds, caddy, tmp_path):
+    # Было: caddy узнавался только по caddy-docker-proxy в имени образа, и панель за своей сборкой не обновлялась
+    text = "services:\n  caddy:\n    image: local/caddy-cloudflare:1\n"
+    c = _caddy_dir(tmp_path, text)
+    env = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix() if here else "/srv/proxy", "PORT_CT": "caddy-ct",
+           "CADDY_IMG": "local/caddy-cloudflare:1", "CADDY_ARGS": args, "CADDY_HOLDS": holds}
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=env)
+    assert (c / "compose.yml").read_text() == text and f"@{c.as_posix()}" not in log
+    if not caddy:
+        assert r.returncode == 1 and "caddy-ct" in r.stderr and not d.exists(), r.stdout + r.stderr
+        return
+    assert r.returncode == 0 and "up -d --pull always" in log, r.stdout + r.stderr
+    assert ("WARNING: caddy-docker-proxy" in r.stdout) or ("ВНИМАНИЕ: caddy-docker-proxy" in r.stdout)
+    assert "asked: panel.example.test {" in log and "docker logs --tail 5000 caddy-ct" in log    # и дальше это caddy
+
+
+WAITS = ('near-1 app:1|/srv/app||"sh" ["-c","until nc -z docker-proxy 2375; do sleep 1; done; exec app"]')
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("own", [True, False])
+def test_quickstart_does_not_take_a_neighbour_for_caddy(name, own, tmp_path):
+    # Было: первым совпадал сосед, который ждет хост docker-proxy, и в .env попадала его сеть: панель отвечала 503
+    c = _caddy_dir(tmp_path, OLD_CADDY if own else "services: {}\n")
+    env = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix() if own else "/srv/proxy", "PORT_CT": "caddy-ct",
+           "CADDY_NETS": "caddy ", "NEAR": WAITS}
+    for img in ("", "local/caddy-cloudflare:1"):
+        r, d, log = _quickstart(name, tmp_path, [], env_extra={**env, "CADDY_IMG": img})
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=caddy"] and "appnet" not in r.stdout
+        assert "docker logs --tail 5000 caddy-ct" in log and "near-1" not in log
+    # образ caddy-docker-proxy важнее команды, даже если такая команда стоит в списке раньше
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={
+        **env, "NEAR": 'near-1 local/tool:1|/srv/app||"caddy" ["docker-proxy"]'})
+    assert r.returncode == 0 and "near-1" not in log, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("img,args,caddy", [
+    ("traefik:v3", '"/entrypoint.sh" ["traefik"]', False),
+    ("caddy:2.11-alpine", '"caddy" ["run","--config","/etc/caddy/Caddyfile"]', True),
+    ("local/web:1", '"/usr/bin/caddy" ["run"]', True),
+])
+def test_quickstart_does_not_take_any_proxy_of_the_caddy_directory(name, img, args, caddy, tmp_path):
+    # Было: traefik из /srv/caddy на 80/443 принимался за caddy только по каталогу
+    c = _caddy_dir(tmp_path, "services: {}\n")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={
+        "KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix(), "PORT_CT": "caddy-ct", "CADDY_IMG": img, "CADDY_ARGS": args})
+    assert (r.returncode == 0) == caddy, r.stdout + r.stderr
+    if not caddy:
+        assert "caddy-ct" in r.stderr and not d.exists() and "network create" not in log
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_never_changes_the_network_of_env(name, tmp_path):
+    # Было: при caddy этого скрипта сеть из .env менялась на caddy, а compose.override.yml мог велеть ему искать в web
+    c = _caddy_dir(tmp_path, OLD_CADDY)
+    own = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
+    web, home = {"CADDY_ENV": "CADDY_INGRESS_NETWORKS=web"}, {"CADDY_ENV": "CADDY_INGRESS_NETWORKS=caddy"}
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**own, **home})
+    assert r.returncode == 0 and "KERVAX_CADDY_NETWORK" not in r.stdout, r.stdout + r.stderr
+    _set_env(d, "KERVAX_CADDY_NETWORK", "web")
+    _set_env(d, "KERVAX_PROXY_GATEWAY", "192.0.2.9")
+    before = (d / ".env").read_bytes()
+    foreign = {"CADDY_WD": "/srv/proxy"}
+    for caddy, said in (({**own, **web}, 0), ({**own, **home}, 1), ({**own, "CADDY_NETS": "host "}, 0), ({**foreign, **home}, 1),
+                        ({**foreign, "CADDY_NETS": "caddy web "}, 0), ({**foreign, "CADDY_NETS": "host "}, 0)):
+        r, d, _ = _quickstart(name, tmp_path, [], env_extra=caddy)
+        assert r.returncode == 0 and (d / ".env").read_bytes() == before, r.stdout + r.stderr
+        assert r.stdout.count("KERVAX_CADDY_NETWORK=web") == said, (caddy, r.stdout)
+        assert not said or f"{d}/.env" in r.stdout and re.search("(looks in|ищет в): caddy\\.", r.stdout), r.stdout
+    # и caddy, вписанный при первой установке, тоже остается
+    _set_env(d, "KERVAX_CADDY_NETWORK", "caddy")
+    _set_env(d, "KERVAX_PROXY_GATEWAY", "192.0.2.1")
+    before = (d / ".env").read_bytes()
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**foreign, **web})
+    assert r.returncode == 0 and (d / ".env").read_bytes() == before, r.stdout + r.stderr
+    assert r.stdout.count("KERVAX_CADDY_NETWORK=caddy") == 1, r.stdout
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_first_run_takes_the_network_of_a_running_caddy(name, tmp_path):
+    c = tmp_path / "srv-caddy"
+    env = {"KERVAX_CADDY_DIR": c.as_posix(), "KERVAX_CADDY_NETWORK": "web"}
+    # caddy ставил бы сам скрипт, а он ищет только в сети caddy: панель отвечала бы 503
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**env, "NO_CADDY": "1"})
+    assert r.returncode == 1 and "KERVAX_CADDY_NETWORK=web" in r.stderr, r.stdout + r.stderr
+    assert not d.exists() and not c.exists() and "network create" not in log and " up " not in log
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**env, "CADDY_WD": "/srv/proxy", "CADDY_ENV": "CADDY_INGRESS_NETWORKS=web"})
+    assert r.returncode == 0 and "KERVAX_CADDY_NETWORK=web" not in r.stdout, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"]
+    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=192.0.2.9"]
+    # стоящую панель без запущенного caddy это не останавливает
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**env, "NO_CADDY": "1"})
+    assert r.returncode == 0 and _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"], r.stdout + r.stderr
+
+
+def _path_without(tmp_path: Path, *tools: str) -> str:
+    """PATH, в котором заглушки и все программы машины, кроме названных."""
+    only = tmp_path / "only"
+    only.mkdir()
+    for d in ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        for x in Path(d).glob("*"):
+            if x.name not in tools and not os.path.lexists(only / x.name):
+                (only / x.name).symlink_to(x)
+    for x in tools:
+        (tmp_path / "bin" / x).unlink(missing_ok=True)
+    return f"{tmp_path / 'bin'}:{only}"
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_says_why_it_stops_without_a_program(name, tmp_path):
+    # Было: порт занят, docker еще не стоит - подстановка с кодом 127 обрывала скрипт под set -e без единого слова
+    _quickstart(name, tmp_path, ["--help"])
+    path = _path_without(tmp_path, "docker", "git", "apt-get")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"PATH": path, "PORT_CT": "x"})
+    assert r.returncode == 1 and re.search("(port|порт) 80 (is taken|занят)", r.stderr), (r.returncode, r.stdout, r.stderr)
+    assert "curl" not in log and not d.exists()
+    # то же с git там, где его нельзя поставить через apt-get
+    shutil.rmtree(tmp_path / "bin")
+    shutil.rmtree(tmp_path / "tpl")
+    _quickstart(name, tmp_path, ["--help"])
+    (tmp_path / "bin" / "git").unlink()
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"PATH": path})
+    assert r.returncode == 1 and "git" in r.stderr and not d.exists(), (r.returncode, r.stdout, r.stderr)
 
 
 @posix

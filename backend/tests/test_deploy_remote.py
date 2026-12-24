@@ -27,7 +27,11 @@ with (s/'calls').open('a') as f: f.write(json.dumps(a)+'\n')
 mode = os.environ.get('DEPLOY_FIXTURE_MODE', '')
 if a[0] == 'inspect':
     if 'slice .Name' in a[2]:
-        print('proxy-caddy-1 fixture/caddy-docker-proxy:latest' if a[-1] == 'caddy-id' else '')
+        image = 'local/caddy-cloudflare:1' if mode == 'caddy-refuses-own-build' else 'fixture/caddy-docker-proxy:latest'
+        print('app-1|fixture/app:1|"sh" ["-c","until nc -z docker-proxy 2375; do sleep 1; done; exec app"]\n'
+              'docker-api-1|fixture/socket-proxy:1|"/socket-proxy" ["-allowfrom=caddy-docker-proxy"]\n'
+              'proxy-caddy-1|%s|"/bin/caddy" ["docker-proxy"]' % image
+              if a[-1] == 'caddy-id' else '')
         sys.exit(0)
     if 'config-hash' in a[2]:
         print('db-hash')
@@ -78,11 +82,11 @@ elif a[0] == 'compose':
 elif a[0] == 'exec':
     if 'validate' in a:
         text = sys.stdin.read()
-        if mode == 'caddy-cannot': print('Error: open -: no such file or directory')
+        if mode == 'caddy-cannot' or 'proxy-caddy-1' not in a: print('Error: open -: no such file or directory')
         elif 'panel.example.test {' in text and '192.0.2.0/99' in text:
             (s/'asked').touch()
             why = "loading: provision http.matchers.remote_ip: parsing CIDR expression '192.0.2.0/99': out of range"
-            if mode == 'caddy-refuses': print('Error: ' + why)
+            if mode in ('caddy-refuses', 'caddy-refuses-own-build'): print('Error: ' + why)
             if mode == 'caddy-refuses-json': print('{"level":"error","ts":1.5,"msg":"' + why + '"}')
     elif a[1] == 'kervax-scheduler-1' and a[2] == 'sed':
         print((s/'health').read_text() if (s/'health').exists() else '1.8.80')
@@ -496,7 +500,7 @@ def test_scheduler_left_from_scale_mode_does_not_stay_on_the_old_code(deployment
     assert not any('--remove-orphans' in c for c in calls)
 
 
-@pytest.mark.parametrize('mode', ['caddy-refuses', 'caddy-refuses-json', 'caddy-takes', 'caddy-cannot'])
+@pytest.mark.parametrize('mode', ['caddy-refuses', 'caddy-refuses-json', 'caddy-refuses-own-build', 'caddy-takes', 'caddy-cannot'])
 def test_labels_caddy_would_refuse_stop_the_deploy_before_any_change(deployment, mode):
     # .env правят руками: из-за 192.0.2.0/99 в белом списке caddy отвергает весь конфиг, вместе с соседними сайтами
     panel, run, state, env, old, protected = deployment

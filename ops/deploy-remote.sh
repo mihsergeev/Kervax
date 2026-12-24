@@ -334,7 +334,11 @@ caddy_refuses() {   # $1 - container, $2 - site, $3 - list
         tail -n 1 | sed -n -e 's/^{"level":"error","ts":[^,]*,"msg":"\(.*\)"}$/Error: \1/' -e 's/\\"/"/g' \
         -e 's/^Error: \(.*remote_ip: \)\{0,1\}//p'
 }
-caddy=$(docker inspect -f '{{slice .Name 1}} {{.Config.Image}}' $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1 | cut -d' ' -f1)
+# an image of your own build has any name, the command of caddy-docker-proxy tells it
+caddy=$(docker inspect -f '{{slice .Name 1}}|{{.Config.Image}}|"{{.Path}}" {{json .Args}}' $(docker ps -q) 2>/dev/null |
+    awk -F'|' '$2 ~ /caddy-docker-proxy/ { if (img == "") img = $1; next }
+        /\|.*caddy(" \["|","| )docker-proxy[" \\]/ { if (cmd == "") cmd = $1 }
+        END { r = img != "" ? img : cmd; if (r != "") print r }')
 if [ -n "$caddy" ] && [ -z "$(caddy_refuses "$caddy" kervax.example.com "")" ]; then
     labels=$(dc config --format json 2>/dev/null) || labels=""
     label() { printf '%s\n' "$labels" | sed -n "s/^ *\"$1\": \"\(.*\)\",\{0,1\}\$/\1/p" | head -n 1; }
