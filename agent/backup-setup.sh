@@ -2548,7 +2548,7 @@ slot_val() {  # $1 slot, $2 dir|keep|minfree
 }
 # The lines the generators from 0.23 to 0.61 wrote, as hashes: a script with any other line was
 # edited by hand. Functions are left out (every bash prints them its own way), so are the settings.
-# The text of the lines is in backend/tests/data/dump_script_lines.txt.
+# The text of the lines is in backend/tests/fixtures/dump_scripts/known_lines.txt.
 DUMP_OLD_LINES="
 320779825 2774135178 4105912534 707265274 3855375167 2736211635 2441529435 2821391977 1035044167 2965132493
 1257364970 1760708527 3673914590 1086209073 24088586 3682007260 1560424504 3153795748 2134000978 133594
