@@ -504,11 +504,23 @@ def evaluate(job: dict, now: datetime, ignored: set[str], fresh: bool = True) ->
     )
 
 
+_last_views: tuple | None = None  # (отчет, скрытые задания, момент, итог)
+
+
 def views(server, now: datetime) -> list[CustomBackupOut]:
-    ignored = set(getattr(server, "custom_backup_ignored", None) or [])
-    scanned = int(_block(server).get("ts") or 0)
-    fresh = now.timestamp() - scanned <= _SCAN_STALE
-    return [evaluate(j, now, ignored, fresh) for j in jobs_of(server)]
+    """Свои бэкапы ноды с оценкой. Последний итог помним: карточка спрашивает его на каждую СУБД
+    ноды с тем же now, и на ноде с десятком баз и заданий это была половина времени списка."""
+    global _last_views
+    hidden = getattr(server, "custom_backup_ignored", None) or []
+    block, last = _block(server), _last_views
+    if last is not None and last[0] is block and last[1] == hidden and last[2] == now:
+        return list(last[3])
+    ignored = set(hidden)
+    fresh = now.timestamp() - int(block.get("ts") or 0) <= _SCAN_STALE
+    out = [evaluate(j, now, ignored, fresh) for j in jobs_of(server)]
+    if block:
+        _last_views = (block, list(hidden), now, out)
+    return list(out)
 
 
 _PROBLEM = ("failed", "stale", "disabled")

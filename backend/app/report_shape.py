@@ -1,0 +1,182 @@
+"""Форма вложенных блоков отчета: поля, на которых держатся разделы панели.
+
+Pydantic проверяет в отчете верхний уровень, блоки docker, kube, backup и extras идут как есть. Строка
+вместо списка контейнеров или объект вместо версии роняли главную, Docker, Kubernetes, "Бэкапы" и
+"Сервисы" у всех: страница читает блок без проверки, а граница ошибок одна на раздел.
+
+Здесь не схема отчета, а только поля, которые кто-то читает без проверки: негодное значение
+выбрасывается и названо в карточке (report_data.ingest_problem), все остальное и незнакомые поля
+проходят как пришли. Поля нет или null - не ошибка: его не шлют старые агенты."""
+
+from __future__ import annotations
+
+import math
+
+# путь -> поля. s - строка, n - число, o - список объектов, l - список строк, m - объект с объектами
+# внутри, r - поле, без которого элемент списка не нужен. "x[]" - каждый объект списка x, "x{}" - каждый
+# объект внутри объекта x
+_FIELDS: dict[str, dict[str, str]] = {
+    "docker": {"s": "version api_version compose", "o": "containers"},
+    "docker.containers[]": {"s": "id name image state status policy health err img_ver unit",
+                            "n": "restarts mem cpu exit img_created", "o": "ports", "l": "binds caps ro vols"},
+    "kube": {"s": "flavor version", "o": "nodes workloads pods cronjobs volumes failed_jobs nodeports"},
+    "kube.nodes[]": {"s": "name roles version ip", "l": "pressure"},
+    "kube.workloads[]": {"s": "ns kind name", "n": "ready desired"},
+    "kube.pods[]": {"s": "ns name phase node reason owner image ctrl msg u", "n": "restarts mem cpu"},
+    "kube.cronjobs[]": {"s": "ns name schedule image active_job policy", "n": "last_schedule last_success active"},
+    "kube.volumes[]": {"s": "name claim kind path node capacity class"},
+    "kube.failed_jobs[]": {"s": "ns name reason", "n": "ts"},
+    "kube.nodeports[]": {"s": "ns name type proto", "n": "port node_port"},
+    "backup": {"s": "restic_version service_result ts_source mode schedule repo_dest", "o": "dumps",
+               "n": "helper_version last_backup_ts duration_sec full_duration_sec started_ts", "l": "notes includes excludes"},
+    "backup.dumps[]": {"s": "engine container dir", "n": "files size_bytes last_ts keep"},
+    "backup_server": {"s": "version data_dir", "n": "helper_version port tls_port disk_total disk_used disk_free",
+                      "o": "repos"},
+    "backup_server.repos[]": {"s": "name", "r": "name", "n": "size_bytes snapshots last_activity lock_ts oldest_snapshot"},
+    "services[]": {"s": "kind source", "n": "total", "o": "queues"},
+    "services[].queues[]": {"s": "name vhost", "n": "ready unacked consumers"},
+    "services[].qdrant": {"s": "state reason version", "o": "collections"},
+    "services[].qdrant.collections[]": {"s": "name status optimizer_status", "n": "points_count"},
+    "web_services[]": {"s": "kind source"},
+    "db_stats[]": {"s": "engine container version", "n": "conn_used", "o": "dbs", "l": "users"},
+    "db_stats[].dbs[]": {"s": "name", "n": "size"},
+    "kube_expiry[]": {"s": "kind where note", "n": "expires"},
+    "flux[]": {"s": "kind where reason message"},
+    "dns": {"s": "mode miss_err", "n": "miss_ms miss_ts ts", "o": "servers"},
+    "dns.servers[]": {"s": "addr err", "n": "ms"},
+    "disks[]": {"s": "mount dev fs", "n": "used total avail inodes inodes_used"},
+    "disk_devs[]": {"s": "dev", "r": "dev", "n": "util await temp"},
+    "net_ifaces[]": {"s": "if", "n": "rx tx errs drops"},
+    "disk_writers[]": {"s": "kind name", "n": "w r"},
+    "net_users[]": {"s": "kind name", "n": "rx tx"},
+    "top_cpu[]": {"s": "comm cmdline user state kind owner", "n": "pid cpu rss threads", "r": "cpu"},
+    "top_mem[]": {"s": "comm cmdline user state kind owner", "n": "pid cpu rss threads"},
+    "cpu_groups[]": {"s": "comm kind owner", "n": "n cpu"},
+    "os_upd": {"s": "kernel kernel_new unatt", "n": "updates security reboot_ts upd_ts apt_ts ts", "l": "reboot_pkgs"},
+    "tcp": {"o": "peers"},
+    "tcp.peers[]": {"s": "ip proc", "n": "retrans port"},
+    "dstate": {"o": "top stuck"},
+    "extras.disk-health": {"o": "raid disks missing"},
+    "extras.disk-health.raid[]": {"s": "dev state level map members failed spare sync"},
+    "extras.disk-health.disks[]": {"s": "dev model serial type err health crit"},
+    "extras.disk-health.missing[]": {"s": "dev"},
+    "extras.disk-usage": {"o": "fs items"},
+    "extras.units": {"o": "units"},
+    "extras.web-rate": {"o": "logs"},
+    "extras.queues": {"o": "brokers"},
+    "extras.queues.brokers[]": {"o": "queues"},
+    "extras.queues.brokers[].queues[]": {"n": "ready"},
+    "extras.backup-runs": {"o": "runs"},
+    "extras.backup-runs.runs[]": {"n": "add st proc dur"},
+    "extras.backup-server": {"s": "restic", "m": "repos"},
+    "extras.backup-server.repos{}": {"n": "check_ts"},
+}
+
+
+def _tree() -> dict:
+    """{часть пути: (виды полей, вложенное)}, чтобы идти по отчету один раз"""
+    root: dict = {"kinds": {}, "sub": {}, "need": ()}
+    for path, kinds in _FIELDS.items():
+        node = root
+        for part in path.replace("[]", ".[]").replace("{}", ".{}").split("."):
+            node = node["sub"].setdefault(part, {"kinds": {}, "sub": {}, "need": ()})
+        node["kinds"] = {f: k for k, names in kinds.items() if k != "r" for f in names.split()}
+        node["need"] = tuple(kinds.get("r", "").split())
+    return root
+
+
+_ROOT = _tree()
+# Блоки helper'ов (report.d/*.json): каждый - объект. Незнакомый блок остается каким пришел
+_HELPERS = frozenset((
+    "autoban backup-mirror backup-runs backup-server backup-unit backup-verify changes cron custom-backups"
+    " db-health db-sizes disk-health disk-usage docker-origin fpm gitlab gpu kube-dates kube-dumps kube-flux"
+    " logerr oom queues sockfix units vpn vpnflow web-certs web-config web-rate web-realip webfiles workers").split())
+_GONE = object()
+
+
+def _fit(v, kind: str):
+    """Значение нужного вида или _GONE."""
+    if v is None:
+        return v
+    if kind == "s":
+        if type(v) is str:
+            return v
+        return str(v) if type(v) in (int, float) else _GONE
+    if kind == "n":
+        if type(v) in (int, float, bool):
+            return v
+        try:
+            f = float(v) if type(v) is str else math.nan
+        except ValueError:
+            return _GONE
+        return f if math.isfinite(f) else _GONE
+    if kind == "m":
+        if type(v) is not dict:
+            return _GONE
+        return v if all(type(x) is dict for x in v.values()) else {k: x for k, x in v.items() if type(x) is dict}
+    if type(v) is not list:
+        return _GONE
+    want = dict if kind == "o" else str
+    return v if all(type(x) is want for x in v) else [x for x in v if type(x) is want]
+
+
+def _ts(v):
+    """Время в секундах; вне календаря (миллисекунды, мусор) дата из него не строится."""
+    v = _fit(v, "n")
+    return v if v is _GONE or v is None or 0 <= v < 2**37 else _GONE
+
+
+def _lacks(x: dict, need: tuple[str, ...]) -> bool:
+    # __proto__ - не имя: словарь страницы с таким ключом теряет свойства
+    return any(x.get(f) is None or x[f] == "__proto__" for f in need)
+
+
+def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
+    for f, kind in node["kinds"].items():
+        if f not in obj:
+            continue
+        v = obj[f]
+        new = _fit(v, kind)
+        if new is v:
+            continue
+        if new is _GONE:
+            del obj[f]
+        else:
+            obj[f] = new
+            if kind in "sn":
+                continue  # число строкой и наоборот: данные на месте
+        bad.append(path + f)
+    for part, sub in node["sub"].items():
+        v = obj.get(part)
+        if type(v) is dict:
+            _walk(v, sub, f"{path}{part}.", bad)
+            for x in v.values() if "{}" in sub["sub"] else ():
+                if type(x) is dict:
+                    _walk(x, sub["sub"]["{}"], f"{path}{part}.", bad)
+        elif type(v) is list and "[]" in sub["sub"]:
+            item = sub["sub"]["[]"]
+            for x in v:
+                if type(x) is dict:
+                    _walk(x, item, f"{path}{part}.", bad)
+            if item["need"] and any(type(x) is dict and _lacks(x, item["need"]) for x in v):
+                obj[part] = [x for x in v if type(x) is not dict or not _lacks(x, item["need"])]
+                bad.append(path + part)
+
+
+def clean(rep: dict) -> list[str]:
+    """Чистит отчет на месте; возвращает пути выброшенного ("docker.containers", "services.queues").
+    Ей же чистит сохраненные отчеты миграция 0162, имя не менять."""
+    bad: list[str] = []
+    _walk(rep, _ROOT, "", bad)
+    extras = rep.get("extras")
+    for name, b in list(extras.items()) if isinstance(extras, dict) else ():
+        if b is not None and type(b) is not dict and name in _HELPERS:
+            del extras[name]
+            bad.append(f"extras.{name}")
+            continue
+        # возраст любого блока helper'а считается по ts: по кривому падали разборы во всех разделах
+        if isinstance(b, dict) and "ts" in b and (ts := _ts(b["ts"])) is not b["ts"]:
+            b.pop("ts") if ts is _GONE else b.update(ts=ts)
+            if ts is _GONE:
+                bad.append(f"extras.{str(name)[:40]}.ts")
+    return list(dict.fromkeys(bad))

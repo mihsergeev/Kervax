@@ -21,14 +21,18 @@ from app.security import decode_access_token
 # Без входа принимаются только вход в панель и заведение сервера от ansible: это сотни байт
 ANON_MAX = 64 * 1024
 TOO_LARGE = "Слишком большое тело"
+# метка в scope: отказ 413 тому, кто не вошел. Журнал ошибок панели такой не пишет (panel_errors), а
+# счетчик левых запросов считает (request_watch); 413 вошедшего и агента с верным токеном - наоборот
+ANONYMOUS = "kervax.anonymous_413"
 
 _ERRORS_MAX = 20
 _TEXT_MAX = 500
 
 
-def capped(receive: Receive, limit: int) -> Receive:
+def capped(receive: Receive, limit: int, unknown: Scope | None = None) -> Receive:
     """receive, который отдает не больше limit байт тела, дальше - 413. HTTPException отсюда
-    FastAPI пропускает как есть, остаток тела после ответа отбрасывает uvicorn."""
+    FastAPI пропускает как есть, остаток тела после ответа отбрасывает uvicorn. unknown - scope
+    запроса, чей отправитель еще не известен (токен в самом теле)."""
     size = 0
 
     async def inner() -> Message:
@@ -36,6 +40,8 @@ def capped(receive: Receive, limit: int) -> Receive:
         message = await receive()
         size += len(message.get("body") or b"")
         if size > limit:
+            if unknown is not None:
+                unknown[ANONYMOUS] = True
             raise HTTPException(413, TOO_LARGE)
         return message
 
@@ -72,6 +78,7 @@ class AnonymousBodyMiddleware:
                 scheme, _, token = Headers(scope=scope).get("authorization", "").partition(" ")
                 token = token.strip() if scheme.lower() == "bearer" else ""
                 if not token:
+                    scope[ANONYMOUS] = True
                     raise HTTPException(413, TOO_LARGE)
                 if not await _signed_in(scope, token):
                     # вход истек: тот же ответ, что у deps, фронт по нему просит войти заново

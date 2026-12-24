@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import report_data
 from app.config import get_settings
 from app.models import Server
 
@@ -138,6 +139,7 @@ def view(relay: Server, now: datetime) -> dict | None:
 
 def helper_status(body: dict) -> dict:
     """Что helper сообщил о себе - только известные поля и в разумных размерах."""
+    body = report_data.nul_free(body)
     fw = str(body.get("firewall") or "")
     return {
         "version": str(body.get("version") or "")[:16],

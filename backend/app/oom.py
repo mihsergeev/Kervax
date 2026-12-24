@@ -138,14 +138,16 @@ def records(b: dict | None) -> list[dict]:
     out: list[dict] = []
     if not isinstance(b, dict):
         return out
-    for k in b.get("kills") or []:
-        if not isinstance(k, dict) or _f(k.get("ts")) <= 0:
+    rows = {f: b[f] if isinstance(b.get(f), list) else [] for f in ("kills", "units")}
+    for k in rows["kills"]:
+        if not isinstance(k, dict) or not 0 < _f(k.get("ts")) < 2**33:
             continue
         kind = k.get("kind") if k.get("kind") in ("global", "memcg", "oomd") else "global"
         mem = k.get("mem") if isinstance(k.get("mem"), dict) else {}
+        tops = k["top"] if isinstance(k.get("top"), list) else []
         top = [{"name": _s(t.get("name"), 64), "uid": _i(t.get("uid")), "user": _s(t.get("user"), 32),
                 "n": _i(t.get("n")) or 0, "anon": _i(t.get("anon")) or 0}
-               for t in (k.get("top") or [])[:6] if isinstance(t, dict)]
+               for t in tops[:6] if isinstance(t, dict)]
         out.append({
             "kind": kind, "ts": _f(k.get("ts")), "pid": _i(k.get("pid")), "name": _s(k.get("name"), 64),
             "uid": _i(k.get("uid")), "user": _s(k.get("user"), 32), "anon": _i(k.get("anon")),
@@ -155,8 +157,8 @@ def records(b: dict | None) -> list[dict]:
             "mem": {x: _i(mem.get(x)) for x in ("anon", "file", "shmem", "swap_free", "swap_total", "ram", "limit")},
             "top": top, "line": _s(k.get("line"), 240),
         })
-    for u in b.get("units") or []:
-        if isinstance(u, dict) and _f(u.get("ts")) > 0 and u.get("unit"):
+    for u in rows["units"]:
+        if isinstance(u, dict) and 0 < _f(u.get("ts")) < 2**33 and u.get("unit"):
             out.append({"kind": "unit", "ts": _f(u.get("ts")), "unit": _s(u.get("unit"), 200),
                         "what": "failed" if u.get("what") == "failed" else "oom"})
     return out

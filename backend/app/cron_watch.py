@@ -380,11 +380,11 @@ def sched_words(sched: str) -> str:
         return "раз в минуту"
     if every_m and h == "*":
         return _per(int(every_m.group(1)), "минуту", "минуты", "минут")
-    if mi.isdigit() and h == "*":
+    if mi.isdecimal() and h == "*":
         return "раз в час"
-    if mi.isdigit() and every_h:
+    if mi.isdecimal() and every_h:
         return _per(int(every_h.group(1)), "час", "часа", "часов")
-    if mi.isdigit() and h.isdigit():
+    if mi.isdecimal() and h.isdecimal():
         return f"каждый день в {int(h):02d}:{int(mi):02d}"
     return s
 

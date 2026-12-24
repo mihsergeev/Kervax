@@ -12,6 +12,9 @@
 
 Токен проверяется здесь для любого тела, сжатого и нет: FastAPI разбирает JSON и строит ошибки
 полей до обработчика, и чужой запрос на мегабайт занимал единственный процесс панели надолго.
+
+У отчета предел еще и на число значений: разбор стоит по числу, а не по мегабайтам. Отчет на 8 МБ из
+длинных строк - доли секунды, из миллионов коротких чисел - десять секунд простоя всей панели.
 """
 
 import zlib
@@ -21,14 +24,18 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app import report_refused
 from app.body_limit import TOO_LARGE, capped
 
-# Потолок распакованного тела: отчёт самой крупной ноды парка — сотня килобайт,
-# 8 МБ хватает с многократным запасом и не даёт разложить панель zip-бомбой.
+# Потолок распакованного тела. Отчет обычной ноды - до 200 КБ, с 300 контейнерами - 350 КБ, агента с
+# доступом к кластеру на 5000 подов (больше он из kube-api не читает) - 2,7 МБ
 _MAX_DECOMPRESSED = 8 * 1024 * 1024
 # Сжатое тело больше этого не ждем вовсе: агент жмет в 5-6 раз, нормальный отчет - десятки КБ
 _MAX_COMPRESSED = 2 * 1024 * 1024
+# Значений в отчете (считаем запятые): у того же кластера на 5000 подов их около 106 тысяч
+_MAX_VALUES = 400_000
 _PREFIX = "/api/agent/"
+_REPORT = _PREFIX + "report"
 # Несжатое тело с верным токеном - столько же, сколько распакованное. Результат docker/kube (логи
 # контейнера, до 22 млн знаков) агент шлет несжатым: предел как у nginx фронта
 _MAX_RAW = {_PREFIX + "docker-result": 25 * 1024 * 1024, _PREFIX + "kube-result": 25 * 1024 * 1024}
@@ -39,24 +46,23 @@ _MAX_TOKEN_BODY = 4096
 _PUSH = _PREFIX + "push/"
 
 
-async def _token_known(scope: Scope, headers: Headers) -> bool:
-    """Тело читаем только для известного токена сервера. Раньше распаковка шла до проверки
+async def _server_id(scope: Scope, headers: Headers) -> int | None:
+    """Чей это токен. Тело читаем только для известного токена сервера. Раньше распаковка шла до проверки
     токена, и любой из интернета клал бэкенд gzip-бомбой. Сами эндпоинты токен проверяют еще
     раз, под замком и вместе с адресом источника: здесь только отсечь чужих до траты памяти."""
     token = headers.get("authorization", "").removeprefix("Bearer ").strip()
     if not token:
-        return False
+        return None
     app = scope.get("app")
     factory = getattr(getattr(app, "state", None), "session_factory", None)
     if factory is None:
-        return False
+        return None
     from app.models import Server
     from app.security import hash_agent_token
 
     async with factory() as session:
-        sid = await session.scalar(
+        return await session.scalar(
             select(Server.id).where(Server.token_hash == hash_agent_token(token), Server.enabled.is_(True)))
-    return sid is not None
 
 
 def _gunzip(raw: bytes) -> bytes | None:
@@ -87,29 +93,41 @@ class GzipRequestMiddleware:
         if not path.startswith(_PREFIX) or path.startswith(_PUSH) or scope["method"] in ("GET", "HEAD"):
             return await self.app(scope, receive, send)
         if path in _TOKEN_IN_BODY:
-            return await self.app(scope, capped(receive, _MAX_TOKEN_BODY), send)
+            return await self.app(scope, capped(receive, _MAX_TOKEN_BODY, scope), send)
         headers = Headers(scope=scope)
 
-        if not await _token_known(scope, headers):
+        sid = await _server_id(scope, headers)
+        if sid is None:
             # тело не читаем вовсе: тот же ответ, что дал бы эндпоинт на чужой токен
             return await JSONResponse({"detail": "Неверный токен агента"}, status_code=401)(scope, receive, send)
-        if headers.get("content-encoding", "").lower() != "gzip":
+
+        async def refuse(why: str) -> None:
+            if path == _REPORT:
+                await report_refused.note(scope["app"].state.session_factory, sid, why)
+            await JSONResponse({"detail": f"{TOO_LARGE}: {why}"}, status_code=413)(scope, receive, send)
+
+        packed = headers.get("content-encoding", "").lower() == "gzip"
+        if not packed and path != _REPORT:
             return await self.app(scope, capped(receive, _MAX_RAW.get(path, _MAX_DECOMPRESSED)), send)
 
-        raw = b""
+        limit = _MAX_COMPRESSED if packed else _MAX_DECOMPRESSED
+        data = bytearray()
         while True:
             message = await receive()
             if message["type"] != "http.request":
                 break
-            raw += message.get("body", b"")
-            if len(raw) > _MAX_COMPRESSED:
-                return await JSONResponse({"detail": TOO_LARGE}, status_code=413)(scope, receive, send)
+            data += message.get("body", b"")
+            if len(data) > limit:
+                return await refuse(f"больше {limit >> 20} МБ" + (" в сжатом виде" if packed else ""))
             if not message.get("more_body", False):
                 break
 
-        body = _gunzip(raw)
+        raw = bytes(data)
+        body = _gunzip(raw) if packed else raw
         if body is None:
-            return await JSONResponse({"detail": TOO_LARGE}, status_code=413)(scope, receive, send)
+            return await refuse(f"больше {_MAX_DECOMPRESSED >> 20} МБ")
+        if path == _REPORT and (n := body.count(b",")) > _MAX_VALUES:
+            return await refuse(f"в нем {n} значений при пределе {_MAX_VALUES}")
         if body is not raw:
             # Агент кладет файлы helper'ов в отчет как есть, и один битый байт UTF-8 (helper обрезал
             # пример строки лога посреди русской буквы) ронял разбор всего тела: FastAPI отвечал 400,

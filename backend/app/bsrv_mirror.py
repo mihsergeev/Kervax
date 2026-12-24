@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import String, cast, or_, select
 
+from app import report_data
 from app.models import BackupCommand, Server
 
 AGENT_MIN = "2.57"        # агент знает команды mirror_allow и mirror
@@ -76,7 +77,9 @@ def bsrv_report(srv, now: datetime | None = None) -> dict | None:
 
 def is_mirror(srv) -> bool:
     """Резервный: так отмечен в панели или на нем уже стоит helper."""
-    return bool(getattr(srv, "backup_mirror_role", False)) or "backup-mirror" in ((_rep(srv).get("extras")) or {})
+    rep = _rep(srv)
+    return (bool(getattr(srv, "backup_mirror_role", False)) or "backup-mirror" in (rep.get("extras") or {})
+            or "extras.backup-mirror" in (rep.get(report_data.INGEST_KEY) or ()))  # прислал, но не тем видом
 
 
 def agent_ok(srv) -> bool:
@@ -207,14 +210,15 @@ async def queue_pulls(session_factory, now: datetime, seen_online) -> None:
         mirrors = await session.scalars(select(Server).where(Server.enabled.is_(True), Server.id.in_(targets)))
         by_id = {p.id: p for p in primaries}
         for mirror in mirrors:
-            if not seen_online(mirror, now) or not _pull_due(mirror, [by_id[p] for p in targets[mirror.id]], now, seen_online):
-                continue
-            recent = await session.scalar(select(BackupCommand.id).where(
-                BackupCommand.server_id == mirror.id, BackupCommand.action == "mirror", BackupCommand.mode == "pull",
-                or_(BackupCommand.status.in_(("pending", "running")), BackupCommand.created_at > now - PULL_RETRY),
-            ).limit(1))
-            if recent is None:
-                session.add(BackupCommand(server_id=mirror.id, action="mirror", mode="pull", created_at=now))
+            with report_data.apart(mirror, "вторые копии бэкапов"):
+                if not seen_online(mirror, now) or not _pull_due(mirror, [by_id[p] for p in targets[mirror.id]], now, seen_online):
+                    continue
+                recent = await session.scalar(select(BackupCommand.id).where(
+                    BackupCommand.server_id == mirror.id, BackupCommand.action == "mirror", BackupCommand.mode == "pull",
+                    or_(BackupCommand.status.in_(("pending", "running")), BackupCommand.created_at > now - PULL_RETRY),
+                ).limit(1))
+                if recent is None:
+                    session.add(BackupCommand(server_id=mirror.id, action="mirror", mode="pull", created_at=now))
         await session.commit()
 
 

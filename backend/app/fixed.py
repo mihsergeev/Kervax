@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from app import fs_readonly
+from app import fs_readonly, unobserved
 
 LIFE = 86400
 # отказ API, когда беда еще видна (ожидаемый, не ошибка панели: app/panel_errors.py)
@@ -151,7 +151,8 @@ def left(s, kind: str, now: datetime, web_err=None, pod_names=None) -> str:
         lvl, ctx = collector._server_conditions(s, now, web_err, pod_names).get(kind, (0, {}))
     finally:
         s.alert_state = saved
-    if kind in ("windows_service", "qdrant") and ctx.get("_complete") is not True:
+    if kind in unobserved.kinds(s.last_report) or (
+            kind in ("windows_service", "qdrant") and ctx.get("_complete") is not True):
         return "не получилось проверить, попробуйте через минуту"
     if items:
         return "; ".join(str(p.get("text") or "") for p in items[:2])

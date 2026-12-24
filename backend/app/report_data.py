@@ -9,12 +9,15 @@ nodes: [1]) роняла разбор, и /api/servers отвечал 500 все
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import os
 import time
 import traceback
+
+from sqlalchemy.exc import SQLAlchemyError
 
 log = logging.getLogger("kervax.report_data")
 
@@ -33,24 +36,53 @@ def where(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def problem(server, exc: BaseException) -> dict:
-    """Пункт "что не так" для сервера, чей отчет не разобрался; ошибку пишет в журнал."""
-    at = where(exc)
+def _log_due(server, at: str) -> bool:
     key = (getattr(server, "id", 0) or 0, at)
     now = time.monotonic()
     last = _logged.get(key)
-    if last is None or now - last >= _LOG_EVERY:
-        if len(_logged) >= _LOGGED_MAX:
-            _logged.clear()
-        _logged[key] = now
+    if last is not None and now - last < _LOG_EVERY:
+        return False
+    if len(_logged) >= _LOGGED_MAX:
+        _logged.clear()
+    _logged[key] = now
+    return True
+
+
+def dropped(server, paths: list[str]) -> None:
+    """Значения отчета, которые прием выбросил из-за формы (app/report_shape.py), - в журнал."""
+    if paths and _log_due(server, "shape:" + ",".join(paths[:5])):
+        log.warning("сервер %s: из отчета агента выброшены поля не того вида: %s", getattr(server, "name", "?"),
+                    ", ".join(paths[:10]))
+
+
+def problem(server, exc: BaseException) -> dict:
+    """Пункт "что не так" для сервера, чей отчет не разобрался; ошибку пишет в журнал."""
+    at = where(exc)
+    if _log_due(server, at):
         log.error("сервер %s: отчет агента не разобрался (%s)", getattr(server, "name", "?"), at, exc_info=exc)
     # заглушка - по месту: заглушенная поломка одного разбора не прячет новую в другом
     return {"kind": KIND, "level": 1, "sec": "", "mute": f"{KIND}:{at}", "since": None,
             "text": f"часть данных отчета агента не разобралась ({at}) и не показана"}
 
 
+@contextlib.contextmanager
+def apart(server, stage: str):
+    """Тело цикла планировщика по серверам: упало на одном - запись в журнал и имя в пульсе
+    (heartbeat), остальные обрабатываются. Ошибка базы летит дальше: транзакция уже сломана."""
+    try:
+        yield
+    except SQLAlchemyError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        from app import heartbeat
+        problem(server, exc)
+        heartbeat.stage_skipped(stage, getattr(server, "name", None) or "?")
+
+
 # куда прием отчета (servers._part) пишет, разбор каких блоков не удался: список "модуль.функция"
 INGEST_KEY = "ingest_failed"
+# помним все: по названным полям сборщик знает, о каких алертах отчет молчит (app/unobserved.py)
+INGEST_MAX = 300
 
 
 def ingest_problem(where_list) -> dict:
@@ -109,38 +141,91 @@ def _bad(v) -> bool:
 
 
 NUL_SUB = "\ufffd"
+# Глубже настоящие отчеты не бывают (манифесты и блоки helper'ов - до десятка уровней). Дальше ~250
+# уровней не собирался ответ /api/servers, и один такой отчет закрывал список серверов всем
+MAX_DEPTH = 64
+
+
+def clean_text(v: str) -> str:
+    """Строка, которую примет PostgreSQL и соберет ответ API: NUL и половины суррогатных пар - U+FFFD."""
+    if v.isascii():
+        return v.replace("\x00", NUL_SUB) if "\x00" in v else v
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        # целую пару, пришедшую двумя половинами, собираем обратно в знак
+        v = v.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return v.replace("\x00", NUL_SUB) if "\x00" in v else v
+
+
+def _clean(v, depth: int):
+    t = type(v)
+    if t is str:
+        return clean_text(v)
+    if t is dict or t is list:
+        if depth >= MAX_DEPTH:
+            return None
+        if t is list:
+            return [_clean(x, depth + 1) for x in v]
+        return {clean_text(k) if type(k) is str else k: _clean(x, depth + 1) for k, x in v.items()}
+    if t is int and not -I64 <= v <= I64:
+        try:
+            float(v)
+        except OverflowError:
+            return None  # как Infinity (finite): float() такого числа роняет разборы
+    return v
 
 
 def nul_free(data):
-    """NUL (U+0000) в строках разобранного JSON -> U+FFFD (на месте, и в ключах). JSON его
-    допускает ("\\u0000"), а PostgreSQL в text и json-колонке - нет: строка ОС, имя контейнера или
-    вывод docker logs с одним NUL роняли запись целиком 500, а через алерты - и стадию сборщика.
-    Обычный отчет без NUL - одна проверка на скорости C, без обхода."""
+    """Разобранный JSON с ноды или чужого сайта, который не сломает ни запись, ни чтение. JSON
+    допускает в строках NUL и половину суррогатной пары (helper обрезал строку посреди эмодзи), а
+    PostgreSQL - нет. NUL ронял запись целиком, а половина пары в колонку json записывалась, и дальше
+    падал любой запрос, который достает из этой колонки поле, - сразу по всем серверам. Здесь же
+    вложенность (MAX_DEPTH) и целые, которые не помещаются во float: значение - как null.
+    Возвращает новые словари и списки, исходные не меняет."""
+    return _clean(data, 0)
+
+
+def to_json(value) -> str:
+    """Сериализатор JSON-колонок (app/db.py): что бы ни дошло до записи, строка таблицы останется
+    читаемой. Чистый JSON - одна проверка на скорости C."""
     try:
-        if "\\u0000" not in json.dumps(data):
-            return data
-    except (ValueError, TypeError, RecursionError):
-        pass
-    if isinstance(data, str):
-        return data.replace("\x00", NUL_SUB)
-    stack = [data]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            for k in [k for k in cur if isinstance(k, str) and "\x00" in k]:
-                cur[k.replace("\x00", NUL_SUB)] = cur.pop(k)
-            items = cur.items()
-        elif isinstance(cur, list):
-            items = enumerate(cur)
-        else:
-            continue
-        for k, v in list(items):
-            if isinstance(v, str):
-                if "\x00" in v:
-                    cur[k] = v.replace("\x00", NUL_SUB)
-            elif isinstance(v, (dict, list)):
-                stack.append(v)
-    return data
+        out = json.dumps(value, allow_nan=False)
+    except ValueError:
+        return json.dumps(finite(nul_free(value)))
+    return json.dumps(nul_free(value)) if "\\u0000" in out or "\\ud" in out else out
+
+
+def clean_saved(bind, table: str, column: str, where: str = "", fix=None) -> int:
+    """Чистит уже сохраненные значения JSON-колонки так же, как новые на приеме. Для миграций 0157 и
+    0162, имя не менять. Колонку читаем текстом: разбор такого значения самим PostgreSQL и падает
+    (last_report[...] у одного сервера ронял запрос по всем и обновление панели). fix - правка
+    словаря на месте после чистки."""
+    import sqlalchemy as sa
+
+    t = sa.table(table, sa.column("id"), sa.column(column))
+    raw = sa.cast(t.c[column], sa.Text)
+    q = sa.select(t.c.id).where(t.c[column].is_not(None)).order_by(t.c.id)
+    if where and bind.dialect.name == "postgresql":
+        q = q.where(raw.op("~")(where))
+    ids, n = list(bind.scalars(q)), 0
+    for i in range(0, len(ids), 100):
+        for rid, text in bind.execute(sa.select(t.c.id, raw).where(t.c.id.in_(ids[i:i + 100]))).all():
+            if not text:
+                continue
+            try:
+                old = json.loads(text)
+                new = finite(nul_free(old))
+            except RecursionError:  # вложенность, которую панель и так не читала
+                old, new = None, {}
+            if fix is not None and isinstance(new, dict):
+                fix(new)
+            if new != old:
+                # приведение, а не sa.JSON: у соединения миграции сериализатор обычный
+                bind.execute(sa.text(f"UPDATE {table} SET {column} = CAST(:v AS {'JSON' if bind.dialect.name == 'postgresql' else 'TEXT'}) WHERE id = :i"),  # noqa: S608
+                             {"v": json.dumps(new, allow_nan=False), "i": rid})
+                n += 1
+    return n
 
 
 def finite(data, drop=frozenset(), zero=frozenset()):

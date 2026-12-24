@@ -29,7 +29,7 @@ from app import alerts, audit, backup, backup_growth, checks as checks_exec, cus
 from app import backup_command_result, backup_state, backup_verify
 from app import bg_tasks, instance_lock
 from app.dump_lifecycle import dump_paused, paused_dump_targets
-from app import report_progress
+from app import report_data, report_progress
 from app import backup_transfer, bsrv_mirror
 from app import home_mute, kube_coverage, os_support
 from app import mute_watch
@@ -49,6 +49,7 @@ from app import docker_risk
 from app import gpu as gpu_mod
 from app import windows_services
 from app import llm_lat
+from app import report_refused, unobserved
 from app import qdrant_watch
 from app import queue_watch
 from app import workers as workers_mod
@@ -723,10 +724,11 @@ async def rebind_local_probes(session_factory) -> int:
         group_of = {srv.id: srv.group_name or "" for srv in servers}
         claims: dict[str, list[int]] = {}
         for srv in servers:
-            for _web, raw in probe_scope.report_sites(srv.last_report):
-                host = probe_scope.target_host(raw)
-                if host and srv.id not in claims.setdefault(host, []):
-                    claims[host].append(srv.id)
+            with report_data.apart(srv, "привязка локальных проверок"):
+                for _web, raw in probe_scope.report_sites(srv.last_report):
+                    host = probe_scope.target_host(raw)
+                    if host and srv.id not in claims.setdefault(host, []):
+                        claims[host].append(srv.id)
         changed = 0
         now = datetime.now(timezone.utc)
         for c in checks:
@@ -851,10 +853,7 @@ async def record_outcome(
     if new_status == "down" and not manual and row.consecutive_fails == 1:
         # первый сбой сайта из панели: спросить его сервер, открывается ли он изнутри. Порог
         # алерта обычно две неудачи, и к алерту ответ уже будет - строкой в том же сообщении
-        try:
-            await inside_probe.request(session, row, now)
-        except Exception:
-            log.warning("не попросил проверку изнутри для %s", row.name, exc_info=True)
+        inside_probe.later(session, row)
 
     # The monitor row remains locked through commit, including manual and scheduler writes.
     open_inc = await session.scalar(
@@ -1315,6 +1314,10 @@ async def run_due_checks(
                 _apply_expiry(row, exp_map[check.id], now, pending, doms)
         await session.commit()
 
+    try:
+        await inside_probe.request_all(session_factory, session.info.pop(inside_probe.QUEUE, []), now)
+    except Exception:  # noqa: BLE001 - без строки "изнутри открывается" алерт все равно нужен
+        log.exception("не попросил проверки изнутри серверов")
     try:
         await _send_alerts(session_factory, settings, pending, now)
     except Exception:  # noqa: BLE001 — алерты не должны ронять цикл
@@ -4662,13 +4665,13 @@ def kube_pods_unknown(rep: dict) -> bool:
 def mute_unknown(rep: dict) -> set[str]:
     """Виды, источник которых в этом отчете не прочитан (app/mute_watch.py): заглушка на них не "тихая".
     Кластер есть, а доступа нет - все виды kube-api; список CronJob или Job не прочитан - свои виды.
-    Нет блока kube - кластера нет, его беды правда кончились."""
-    kube = rep.get("kube")
+    Нет блока kube - кластера нет, его беды правда кончились. Плюс виды, чьи поля выбросил прием или
+    не узнал сам агент (app/unobserved.py)."""
+    kube, out = rep.get("kube"), set(unobserved.kinds(rep))
     if not isinstance(kube, dict):
-        return set()
+        return out
     if not kube.get("access"):
-        return set(_KUBE_API_KINDS)
-    out = set()
+        return out | _KUBE_API_KINDS
     if not kube_cron.complete(rep):
         out |= {"kube_cron", "backup_cron"}
     if not kube_jobs_complete(rep):
@@ -6533,6 +6536,9 @@ async def web_deploys(session: AsyncSession, since: datetime,
     return out
 
 
+_SERVER_STAGE = "серверные алерты"
+
+
 async def fill_history(session: AsyncSession, servers: list[Server],
                        now: datetime) -> dict[int, dict[str, list[tuple[float, float]]]]:
     """{server_id: {"disk"|"inode": [(unix, %)]}} худшего раздела за окно быстрого заполнения -
@@ -6541,17 +6547,18 @@ async def fill_history(session: AsyncSession, servers: list[Server],
     ids = []
     disk_mounts = {}
     for s in servers:
-        low = _fill_low(s)
-        if low is None:
-            continue
-        rep = s.last_report or {}
-        pct, mount, _ = _disk_fill_sample(s, now)
-        ino = max(((d.get("inodes_used") or 0) / d["inodes"] * 100
-                   for d in dfc.disk_inventory(rep.get("disks")) if d.get("inodes")), default=0.0)
-        if max(pct, ino) >= low:
-            ids.append(s.id)
-            if _bsrv_role(rep, s) or bsrv_mirror.is_mirror(s):
-                disk_mounts[s.id] = mount
+        with report_data.apart(s, _SERVER_STAGE):
+            low = _fill_low(s)
+            if low is None:
+                continue
+            rep = s.last_report or {}
+            pct, mount, _ = _disk_fill_sample(s, now)
+            ino = max(((d.get("inodes_used") or 0) / d["inodes"] * 100
+                       for d in dfc.disk_inventory(rep.get("disks")) if d.get("inodes")), default=0.0)
+            if max(pct, ino) >= low:
+                ids.append(s.id)
+                if _bsrv_role(rep, s) or bsrv_mirror.is_mirror(s):
+                    disk_mounts[s.id] = mount
     out: dict[int, dict[str, list[tuple[float, float]]]] = {}
     if not ids:
         return out
@@ -6593,7 +6600,11 @@ async def metric_history(session: AsyncSession, servers: list[Server],
     out: dict[int, list[tuple[float, dict[str, float]]]] = {}
     if not active:
         return out
-    backup_ids = {s.id for s in active if _bsrv_role(s.last_report or {}, s) or bsrv_mirror.is_mirror(s)}
+    backup_ids = set()
+    for s in active:
+        with report_data.apart(s, _SERVER_STAGE):
+            if _bsrv_role(s.last_report or {}, s) or bsrv_mirror.is_mirror(s):
+                backup_ids.add(s.id)
     rows = await session.execute(
         select(ServerMetric.server_id, ServerMetric.ts, ServerMetric.cpu_percent, ServerMetric.cpu_iowait, ServerMetric.mem_percent,
                ServerMetric.cpu_temp, ServerMetric.conntrack_count, ServerMetric.conntrack_max,
@@ -7359,6 +7370,7 @@ def _server_conditions(s: Server, now: datetime,
         out[key] = (lvl, ctx)
 
     rep = s.last_report or {}
+    blind = unobserved.kinds(rep)  # поля этих видов прием выбросил: ни срабатываний, ни отбоев
     if rep.get("platform") == "windows" and (windows_services.names(s) or state.get("windows_service_sig")):
         out["windows_service"] = windows_services.conditions(s, now)
     backup_host = _bsrv_role(rep, s) or bsrv_mirror.is_mirror(s)
@@ -7547,7 +7559,7 @@ def _server_conditions(s: Server, now: datetime,
 
     # В чат попадает устойчивый отказ конкретного ресурса, а не короткий retry.
     # Unknown прерывает pending, но не доказывает восстановление объявленного.
-    flux_items = rep.get("flux")
+    flux_items = None if "flux_down" in blind else rep.get("flux")
     if flux_items is not None or state.get("flux_down") or state.get("flux_stale") \
             or state.get("flux_down_eps") or state.get("flux_stale_eps"):
         for key, helm_only, hold in (("flux_down", False, flux_notice.DOWN_HOLD),
@@ -7692,7 +7704,8 @@ def _server_conditions(s: Server, now: datetime,
     # дышит вместе с ростом, и без запаса алерт мигал бы на границе. Протухший прогноз
     # ключа не дает: молчание - не повод объявлять, что рост прекратился.
     forecast = s.disk_forecast if isinstance(s.disk_forecast, dict) else {}
-    fitems = forecast.get("items") if online and report_fresh and notice_observed else None
+    fitems = (forecast.get("items") if online and report_fresh and notice_observed
+              and "disk_forecast" not in blind else None)
     observed = {(d["mount"], "space") for d in disks}
     observed.update((d["mount"], "inode") for d in disks if d.get("inodes"))
     decision = forecast_notice.evaluate(state.get(forecast_notice.STATE), fitems,
@@ -8207,6 +8220,16 @@ def _server_conditions(s: Server, now: datetime,
         sustain_lvl("kube_node", 2 if kn else 0,
                     {"detail": "; ".join(kn[:4]) + (f" и еще {len(kn) - 4}" if len(kn) > 4 else ""), "items": kn,
                      "sig": sorted(set(kn)), "parts": [(x, x) for x in kn]})
+    # Вид без условия замирает: открытый алерт ждет, выдержка отбоя рвется (так же, как у источника,
+    # от которого нет блока). Беда, видная и по остатку данных, остается, но без права на отбой.
+    # У Flux и прогноза дисков неизвестность ведет их собственное состояние
+    silent = unobserved.silent(rep)
+    for k in (blind - {"flux_down", "flux_stale", "disk_forecast"}) & out.keys():
+        lvl, cx = out[k]
+        if lvl and lvl >= int(state.get(k, 0) or 0) and k not in silent:
+            out[k] = (lvl, {**cx, "_complete": False})
+        else:
+            del out[k]
     return out
 
 
@@ -8391,7 +8414,7 @@ async def _evaluate_servers_serial(
         down_checks = [c for c in mon_by.values() if c.last_status == "down"]
         # ноды кластера без агента сверяются со всеми серверами панели, как в списке серверов: только
         # если есть заглушка этой группы, иначе незачем (app/home_mute.py)
-        kube_index = (kube_coverage.build_index(await session.scalars(select(Server)))
+        kube_index = (report_data.fleet(kube_coverage.build_index, await session.scalars(select(Server)))
                       if any(str(m).startswith(home_mute.PREFIX + "k-noagent") for x in servers for m in x.alert_mutes or [])
                       else None)
     can_send = alerts.alerts_enabled(cfg) and not muted
@@ -8411,6 +8434,20 @@ async def _evaluate_servers_serial(
     for _s in sorted(servers, key=lambda x: x.name):
         if _s.parent_id and _s.id in silent:
             kids_quiet.setdefault(_s.parent_id, []).append(_s.name)
+
+    refused: dict | None = None
+
+    async def refused_why(s: Server) -> str:
+        """Последние минуты панель отказывалась принять отчет (app/report_refused.py): почему."""
+        nonlocal refused
+        if refused is None:
+            try:
+                async with session_factory() as ses:
+                    refused = await report_refused.load(ses)
+            except Exception:
+                log.warning("не прочитал отказы в приеме отчетов", exc_info=True)
+                refused = {}
+        return report_refused.reason(s, refused, within=600)
 
     def deps_tail(sid: int) -> str:
         parts = []
@@ -8472,16 +8509,17 @@ async def _evaluate_servers_serial(
 
     base_cache: dict[int, dict[str, float]] = {}
     # имена подов по uid - один раз за тик: воркер без доступа к kube-api пишет поды по uid
-    pod_names = pod_uid_names(servers)
+    pod_names = report_data.fleet(pod_uid_names, servers)
     # имена нод панели - для сверки с клиентами бэкап-серверов (один раз за тик)
-    panel_names = panel_server_names(servers)
+    panel_names = report_data.fleet(panel_server_names, servers)
     # на какие резолверы падает подозрение у каждой ноды с поломкой DNS прямо сейчас: в алерте
     # сказать, что то же у других нод с теми же резолверами (сбой у провайдера, а не на ноде)
     dns_slow_by: dict[int, set[str]] = {}
     for _s in servers:
-        _rep = _s.last_report or {}
-        if seen_online(_s, now) and dns_problem(_rep):
-            dns_slow_by[_s.id] = dns_suspects(_rep)
+        with report_data.apart(_s, _SERVER_STAGE):
+            _rep = _s.last_report or {}
+            if seen_online(_s, now) and dns_problem(_rep):
+                dns_slow_by[_s.id] = dns_suspects(_rep)
 
     async def cause_for(s: Server, key: str) -> str:
         """«Почему» для порогового алерта: кто ест ресурс и не наплыв ли трафика.
@@ -8511,6 +8549,8 @@ async def _evaluate_servers_serial(
             if key == "kube_expiry" and ctx.get("expired"):
                 level = max(level, 2)
             detail = _fmt_rule(default, s, ctx)
+            if key == "offline" and ctx.get("refused"):
+                detail = f"панель не принимает отчет агента: {ctx['refused']}"
             out = _server_alert_text(
                 key, s.name, detail, url, icon=srv_short.icon(key, level),
                 group=s.group_name or "", ref=f"srv:{s.id}",
@@ -8520,6 +8560,8 @@ async def _evaluate_servers_serial(
             out = _server_alert_text(key, s.name, _fmt_rule(rule['text'], s, ctx), url,
                                     group=s.group_name or '', ref=f'srv:{s.id}',
                                     level=int(ctx.get('level') or ctx.get('_lvl') or 1))
+            if key == "offline" and ctx.get("refused"):
+                out = out.tail("\n↳ " + html.escape(f"панель не принимает отчет агента: {ctx['refused']}"))
         # кнопка "заглушить" глушит вещи этого алерта, а не вид целиком (tg_buttons.ITEM_MUTE)
         out.mutes = tg_mute_keys(key, ctx)
         level = int(ctx.get("_notice_level") or ctx.get("level") or ctx.get("_lvl") or 1)
@@ -8599,7 +8641,7 @@ async def _evaluate_servers_serial(
     # отправляется, как и отбой того, о чем не говорили
     modes: dict[int, str] = {}
     probes_left = _LIVENESS_PER_TICK
-    live_common = liveness.shared(servers)  # адреса, общие для нескольких серверов: там только SSH
+    live_common = report_data.fleet(liveness.shared, servers)  # адреса, общие для нескольких серверов: там только SSH
 
     report_gap = _report_gap(session_factory, now)
 
@@ -8683,6 +8725,7 @@ async def _evaluate_servers_serial(
         if progress is not None and progress != st.get(report_progress.KEY):
             apply(s.id, report_progress.KEY, progress)
         rep = s.last_report or {}
+        blind = unobserved.kinds(rep)  # что отчет не показал: состояние этих видов не трогаем
         backup_host = _bsrv_role(rep, s) or bsrv_mirror.is_mirror(s)
         reset = {}
         if talking and report_fresh:
@@ -8812,7 +8855,7 @@ async def _evaluate_servers_serial(
             if fixed_mod.expired(ent, now):
                 fixed_upd.append((s.id, fk, ent.get("at"), None))
                 continue
-            if ent.get("done") or not talking or not report_fresh:
+            if ent.get("done") or not talking or not report_fresh or fk in blind:
                 continue
             if fk in fixed_mod.STATE and (fk not in conds or not conds[fk][1].get("_complete", True)
                                           or fk == fs_readonly.KIND and fs_readonly.unsure(s) and not fs_readonly.broken(conds[fk][1])):
@@ -9538,6 +9581,9 @@ async def _evaluate_servers_serial(
                     except Exception:
                         log.warning("не собрал, где ошибки 5xx на %s", s.name, exc_info=True)
                 ctx["_lvl"] = ctx.get("_notice_level", level)
+                if key == "offline":
+                    # агент шлет, а панель отказывает по размеру: это не "сервер молчит"
+                    ctx["refused"] = await refused_why(s)
                 fmsg = srv_fire(s, key, rule, ctx)
                 if ctx.get("_note"):
                     fmsg = fmsg.tail("\n↳ " + html.escape(str(ctx["_note"])))
@@ -9547,7 +9593,7 @@ async def _evaluate_servers_serial(
                     # что молчит и лежит из-за него: их собственные алерты придержаны. В чате -
                     # строкой "За ним молчат: ...", без них непонятно, почему лежит соседнее
                     fmsg = fmsg.tail(tail, deps_short(s.id))
-                if key == "offline" and probes_left > 0:
+                if key == "offline" and probes_left > 0 and not ctx["refused"]:
                     # молчит агент или сам сервер: панель стучится к нему сама (app/liveness.py)
                     probes_left -= 1
                     try:
@@ -9716,7 +9762,7 @@ async def _evaluate_servers_serial(
         # Список Job не прочитан (403, таймаут, jobs_complete=false) - не "упавших нет": иначе
         # kube_jobs_seen опустел бы, и после сбоя упавшее за неделю пришло бы заново
         k_rep = s.last_report or {}
-        if kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
+        if "kube_job" not in blind and kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
             jobs = kube_failed_jobs(k_rep)
             keys = sorted(job_logs.job_key(j) for j in jobs)
             seen = st.get("kube_jobs_seen")
@@ -9799,7 +9845,7 @@ async def _evaluate_servers_serial(
         # наличии restart-policy, держится ≥ sustain). Многоинстансно — своё состояние
         # на контейнер в alert_state["docker"][name]. Только онлайн-серверы с доступом к
         # сокету (у оффлайна данные протухли — это покрывает offline-алерт).
-        dk = (s.last_report or {}).get("docker") or {}
+        dk = {} if blind & {"docker_down", "docker_loop"} else (s.last_report or {}).get("docker") or {}
         online_now = seen_online(s, now)
         if dk.get("access") and online_now and (dk.get("containers") or []):
             r_down, r_loop = rules.get("docker_down"), rules.get("docker_loop")
@@ -9907,7 +9953,7 @@ async def _evaluate_servers_serial(
         # Юниты systemd в цикле перезапусков (helper units-setup 0.2). Состояние - на каждый юнит
         # в alert_state["unit_loops"]: приросты счетчика за окно и отметка, что алерт ушел. Блок
         # протух или helper старый - состояние не трогаем: молчание не значит, что цикл кончился.
-        rs = units_restarting(s.last_report or {}) if online_now else None
+        rs = units_restarting(s.last_report or {}) if online_now and "unit_loop" not in blind else None
         if rs is not None:
             ul_rule = rules.get("unit_loop")
             ul_rec = bool(ul_rule and ul_rule["enabled"] and "unit_loop" not in own_mutes and _rule_scope_ok(ul_rule, s))
@@ -9953,12 +9999,13 @@ async def _evaluate_servers_serial(
         # Счетчики перезапусков контейнеров и подов за сутки (restarts): по ним условия
         # docker_restarts и kube_restarts на следующем тике
         if online_now:
-            rstate = srv_restarts.update(st.get("restarts"), s.last_report or {}, now)
-            if rstate != (st.get("restarts") or {}):
-                apply(s.id, "restarts", rstate)
+            if not blind & {"docker_restarts", "kube_restarts"}:
+                rstate = srv_restarts.update(st.get("restarts"), s.last_report or {}, now)
+                if rstate != (st.get("restarts") or {}):
+                    apply(s.id, "restarts", rstate)
             # расписания CronJob: сменившееся расписание - не "не отработал" (kube_cron.track).
             # Неполный список (403, таймаут, нет доступа) - не "все CronJob удалены": cron_sched не трогаем
-            if kube_cron.complete(s.last_report) and (kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY)):
+            if "kube_cron" not in blind and kube_cron.complete(s.last_report) and (kube_cron.cronjobs(s.last_report) or st.get(kube_cron.STATE_KEY)):
                 cstate = kube_cron.track(st.get(kube_cron.STATE_KEY), s.last_report, now)
                 if cstate != (st.get(kube_cron.STATE_KEY) or {}):
                     apply(s.id, kube_cron.STATE_KEY, cstate)
@@ -9967,20 +10014,21 @@ async def _evaluate_servers_serial(
             if lstate is not None and lstate != (st.get("listen_hist") or {}):
                 apply(s.id, "listen_hist", lstate)
             # суточные минимумы памяти контейнеров, подов и процессов (mem_trend)
-            mstate = mem_trend.update(st.get("mem_trend"), s.last_report or {}, now, cfg.get("tz") or "Europe/Moscow")
-            if mstate != (st.get("mem_trend") or {}):
-                apply(s.id, "mem_trend", mstate)
+            if "mem_leak" not in blind:
+                mstate = mem_trend.update(st.get("mem_trend"), s.last_report or {}, now, cfg.get("tz") or "Europe/Moscow")
+                if mstate != (st.get("mem_trend") or {}):
+                    apply(s.id, "mem_trend", mstate)
             # эпизоды у лимита памяти по каждому контейнеру и поду (mem_limit)
-            mlstate = mem_limit.update(st.get("memlim"), s.last_report or {}, now, pod_names)
+            mlstate = None if "mem_limit" in blind else mem_limit.update(st.get("memlim"), s.last_report or {}, now, pod_names)
             if mlstate is not None and mlstate != (st.get("memlim") or {}):
                 apply(s.id, "memlim", mlstate)
             # счетчики трафика клиентов VPN раз в 5 минут: сколько клиент прокачал за 3 часа (vpn_flow)
-            if vpn_flow.has_clients(s.last_report or {}) or st.get(vpn_flow.STATE_KEY):
+            if "vpn_torrent" not in blind and (vpn_flow.has_clients(s.last_report or {}) or st.get(vpn_flow.STATE_KEY)):
                 vstate = vpn_flow.update(st.get(vpn_flow.STATE_KEY), s.last_report or {}, now)
                 if vstate != (st.get(vpn_flow.STATE_KEY) or {}):
                     apply(s.id, vpn_flow.STATE_KEY, vstate)
             # ход очередей: растет и не разбирается (queue_watch)
-            if queue_watch.queues(s.last_report or {}) or st.get("qwatch"):
+            if "queue_stuck" not in blind and (queue_watch.queues(s.last_report or {}) or st.get("qwatch")):
                 qw = queue_watch.update(st.get("qwatch"), s.last_report or {}, now,
                                         {str(k) for k in st.get("queue_stuck_sig") or []})
                 if qw != (st.get("qwatch") or {}):
@@ -9995,18 +10043,18 @@ async def _evaluate_servers_serial(
                 if lat != (st.get("llm_lat") or {}):
                     apply(s.id, "llm_lat", lat)
             # с какого момента воркеры падают и поднимаются: алерт только после выдержки (workers.loop_update)
-            if workers_mod.block(s.last_report or {}) is not None or st.get(workers_mod.LOOP_STATE):
+            if "workers" not in blind and (workers_mod.block(s.last_report or {}) is not None or st.get(workers_mod.LOOP_STATE)):
                 wl = workers_mod.loop_update(st.get(workers_mod.LOOP_STATE), s, now)
                 if wl != (st.get(workers_mod.LOOP_STATE) or {}):
                     apply(s.id, workers_mod.LOOP_STATE, wl)
             # прогоны дампов баз: сколько и когда дамп обычно идет (db_health.dump_update)
-            if db_health.block(s.last_report or {}, now) is not None or st.get(db_health.DUMP_STATE):
+            if "db_health" not in blind and (db_health.block(s.last_report or {}, now) is not None or st.get(db_health.DUMP_STATE)):
                 dstate = db_health.dump_update(st.get(db_health.DUMP_STATE), s.last_report or {}, now,
                                                cfg.get("tz") or "Europe/Moscow")
                 if dstate != (st.get(db_health.DUMP_STATE) or {}):
                     apply(s.id, db_health.DUMP_STATE, dstate)
             # всплески ошибок в логах за сутки и сколько держится авария (log_errors.update)
-            if log_errors.block(s.last_report or {}) is not None or st.get("logerr_ev"):
+            if "log_errors" not in blind and (log_errors.block(s.last_report or {}) is not None or st.get("logerr_ev")):
                 lev = log_errors.update(st.get("logerr_ev"), s.last_report or {}, now)
                 if lev != (st.get("logerr_ev") or {}):
                     apply(s.id, "logerr_ev", lev)
@@ -10014,7 +10062,7 @@ async def _evaluate_servers_serial(
         # Очереди RabbitMQ: алертим те, что переросли свой порог. Состояние — на
         # КАЖДУЮ очередь: очередей десятки, и одна разбухшая не должна глушить
         # остальные, а вернувшаяся в норму обязана дать отбой сама по себе.
-        qr = rules.get("queue")
+        qr = None if "queue" in blind else rules.get("queue")
         # под заглушкой сервисных (svc_mute) блок идет ради отбоя объявленного, новое не шлется
         if online_now and qr and qr["enabled"] and "queue" not in own_mutes and _rule_scope_ok(qr, s):
             qstate = dict(st.get("queues") or {})
@@ -10092,7 +10140,7 @@ async def _evaluate_servers_serial(
         bsrv_ext_ts = ((s.last_report or {}).get("extras") or {}).get(BSRV_EXTRA_KEY) or {}
         bsrv_ext_ts = bsrv_ext_ts.get("ts") if isinstance(bsrv_ext_ts, dict) else None
         bsrv_clock = (s.last_report or {}).get("clock_unix")
-        bsrv_obs = online_now and report_fresh and bool(bsrv_rot.get("present"))
+        bsrv_obs = online_now and report_fresh and bool(bsrv_rot.get("present")) and "backup_repo" not in blind
         if bsrv_obs and bsrv_repos:
             if len(bsrv_repos) != st.get("bsrv_repos_n"):
                 apply(s.id, "bsrv_repos_n", len(bsrv_repos))
@@ -10145,7 +10193,7 @@ async def _evaluate_servers_serial(
         # что из него следует. Шлем при появлении нового залоченного репозитория.
         bsrv = (s.last_report or {}).get("backup_server") or {}
         lr = rules.get("backup_lock")
-        if (online_now and report_fresh and bsrv.get("present") and not bsrv.get("storage_unavailable")
+        if (bsrv_obs and not bsrv.get("storage_unavailable")
                 and bsrv_mirror.bsrv_report(s, now) is not None and "backup_lock" not in mutes):
             locks = long_locked_repos(bsrv, set(s.backup_repo_mutes or []), now)
             names = [n for n, _d in locks]
@@ -10194,7 +10242,8 @@ async def _evaluate_servers_serial(
         # отбой - когда все копии снова в порядке.
         mr = rules.get("backup_mirror")
         mirror_report = bsrv_mirror.mirror_report(s, now)
-        if online_now and report_fresh and mirror_report is not None and "backup_mirror" not in mutes:
+        if (online_now and report_fresh and mirror_report is not None and "backup_mirror" not in blind
+                and "backup_mirror" not in mutes):
             mp = bsrv_mirror.copy_problems(mirror_report, now)
             prev = st.get("backup_mirror") if isinstance(st.get("backup_mirror"), dict) else {}
             prev_keys = list(prev.get("keys") or [])
@@ -10324,7 +10373,7 @@ async def _evaluate_servers_serial(
             if not was_changed:
                 changed_ids.discard(s.id)
     if failed:
-        heartbeat.stage_partial("серверные алерты", ", ".join(failed[:5]) + (f" и еще {len(failed) - 5}"
+        heartbeat.stage_partial(_SERVER_STAGE, ", ".join(failed[:5]) + (f" и еще {len(failed) - 5}"
                                                                             if len(failed) > 5 else ""))
 
     gap_was_announced = gap_phase if gap_phase is not None else bool(_gap_said.get("at"))
@@ -10818,43 +10867,44 @@ async def autofix_disks(session_factory: async_sessionmaker[AsyncSession], now: 
         servers = list(await session.scalars(
             select(Server).where(Server.enabled.is_(True), Server.disk_autofix.is_(True))))
         for s in servers:
-            rep = s.last_report or {}
-            if _ver_tuple(rep.get("agent_version")) < _AUTOFIX_AGENT:
-                continue
-            block = disk_usage_block(rep)
-            allow = set(((block or {}).get("fix") or {}).get("allow") or [])
-            if not block or not allow:
-                continue
-            thr = s.disk_warn_percent or s.disk_alert_percent or s.disk_crit_percent or 85
-            hot = {f.get("mount") for f in block["fs"]
-                   if isinstance(f, dict) and float(f.get("pct") or 0) >= thr}
-            if not hot:
-                continue
-            busy = await session.scalar(
-                select(BackupCommand.id).where(
-                    BackupCommand.server_id == s.id, BackupCommand.action == "disk_fix",
-                    BackupCommand.status.in_(("pending", "running"))).limit(1))
-            if busy:
-                continue
-            st = dict(s.disk_autofix_state or {})
-            cands = [
-                i for i in block.get("items") or []
-                if isinstance(i, dict) and i.get("level") == "safe"
-                and i.get("id") in _AUTOFIX_ACTIONS and i.get("id") in allow
-                and i.get("mount") in hot and float(i.get("free") or 0) >= _AUTOFIX_MIN
-                and now.timestamp() - float(st.get(i["id"]) or 0) >= _AUTOFIX_COOLDOWN
-            ]
-            if not cands:
-                continue
-            it = max(cands, key=lambda i: float(i.get("free") or 0))
-            session.add(BackupCommand(server_id=s.id, action="disk_fix", mode="run",
-                                      payload={"name": it["id"], "container": ""}, origin="auto"))
-            st[it["id"]] = now.timestamp()
-            s.disk_autofix_state = st
-            # audit.record коммитит сессию - команда и отметка уходят вместе с записью журнала
-            await audit.record(session, "авто", "backup_disk_fix", f"{it['id']}:run:auto",
-                               f"srv={s.id}")
-            queued += 1
+            with report_data.apart(s, "авто-очистка дисков"):
+                rep = s.last_report or {}
+                if _ver_tuple(rep.get("agent_version")) < _AUTOFIX_AGENT:
+                    continue
+                block = disk_usage_block(rep)
+                allow = set(((block or {}).get("fix") or {}).get("allow") or [])
+                if not block or not allow:
+                    continue
+                thr = s.disk_warn_percent or s.disk_alert_percent or s.disk_crit_percent or 85
+                hot = {f.get("mount") for f in block["fs"]
+                       if isinstance(f, dict) and float(f.get("pct") or 0) >= thr}
+                if not hot:
+                    continue
+                busy = await session.scalar(
+                    select(BackupCommand.id).where(
+                        BackupCommand.server_id == s.id, BackupCommand.action == "disk_fix",
+                        BackupCommand.status.in_(("pending", "running"))).limit(1))
+                if busy:
+                    continue
+                st = dict(s.disk_autofix_state or {})
+                cands = [
+                    i for i in block.get("items") or []
+                    if isinstance(i, dict) and i.get("level") == "safe"
+                    and i.get("id") in _AUTOFIX_ACTIONS and i.get("id") in allow
+                    and i.get("mount") in hot and float(i.get("free") or 0) >= _AUTOFIX_MIN
+                    and now.timestamp() - float(st.get(i["id"]) or 0) >= _AUTOFIX_COOLDOWN
+                ]
+                if not cands:
+                    continue
+                it = max(cands, key=lambda i: float(i.get("free") or 0))
+                session.add(BackupCommand(server_id=s.id, action="disk_fix", mode="run",
+                                          payload={"name": it["id"], "container": ""}, origin="auto"))
+                st[it["id"]] = now.timestamp()
+                s.disk_autofix_state = st
+                # audit.record коммитит сессию - команда и отметка уходят вместе с записью журнала
+                await audit.record(session, "авто", "backup_disk_fix", f"{it['id']}:run:auto",
+                                   f"srv={s.id}")
+                queued += 1
         await session.commit()
     return queued
 
@@ -10883,29 +10933,30 @@ async def request_job_logs(session_factory: async_sessionmaker[AsyncSession], no
     queued = 0
     async with session_factory() as session:
         for s in list(await session.scalars(select(Server).where(Server.enabled.is_(True)))):
-            rep = s.last_report or {}
-            if not (rep.get("kube") or {}).get("access") or _ver_tuple(rep.get("agent_version")) < (2, 26):
-                continue
-            seen = (s.alert_state or {}).get("kube_jobs_seen")
-            if seen is None or "kube_job" in (s.alert_mutes or []):
-                continue
-            snoozed = _parse_iso((s.alert_snoozes or {}).get("kube_job") or "")
-            if snoozed is not None and snoozed > now:
-                continue
-            # уже спрошенные пропускаем: Job на выдержке висит непросмотренным 15 минут, и первые
-            # места заняли бы одни и те же, а лог следующих пришел бы, когда пода уже нет
-            fresh = [j for j in kube_failed_jobs(rep) if job_logs.job_key(j) not in set(seen)
-                     and not job_logs.requested(s.id, j)]
-            for j in fresh[:job_logs._JOBS]:
-                pod = job_logs.ask(s.id, rep, j, now_ts)
-                if pod is None:
+            with report_data.apart(s, "логи упавших Job"):
+                rep = s.last_report or {}
+                if not (rep.get("kube") or {}).get("access") or _ver_tuple(rep.get("agent_version")) < (2, 26):
                     continue
-                c = KubeCommand(server_id=s.id, ns=pod[0], kind="pod", name=pod[1], action="logs",
-                                tail=job_logs._TAIL)
-                session.add(c)
-                await session.flush()
-                job_logs.asked(s.id, j, c.id)
-                queued += 1
+                seen = (s.alert_state or {}).get("kube_jobs_seen")
+                if seen is None or "kube_job" in (s.alert_mutes or []):
+                    continue
+                snoozed = _parse_iso((s.alert_snoozes or {}).get("kube_job") or "")
+                if snoozed is not None and snoozed > now:
+                    continue
+                # уже спрошенные пропускаем: Job на выдержке висит непросмотренным 15 минут, и первые
+                # места заняли бы одни и те же, а лог следующих пришел бы, когда пода уже нет
+                fresh = [j for j in kube_failed_jobs(rep) if job_logs.job_key(j) not in set(seen)
+                         and not job_logs.requested(s.id, j)]
+                for j in fresh[:job_logs._JOBS]:
+                    pod = job_logs.ask(s.id, rep, j, now_ts)
+                    if pod is None:
+                        continue
+                    c = KubeCommand(server_id=s.id, ns=pod[0], kind="pod", name=pod[1], action="logs",
+                                    tail=job_logs._TAIL)
+                    session.add(c)
+                    await session.flush()
+                    job_logs.asked(s.id, j, c.id)
+                    queued += 1
         want = job_logs.waiting_cmds()
         if want:
             rows = await session.execute(select(KubeCommand.id, KubeCommand.status, KubeCommand.result).where(
@@ -10924,33 +10975,34 @@ async def request_disk_analysis(session_factory: async_sessionmaker[AsyncSession
     queued = 0
     async with session_factory() as session:
         for s in list(await session.scalars(select(Server).where(Server.enabled.is_(True)))):
-            rep = s.last_report or {}
-            if not disk_analyze_ok(rep) or not seen_online(s, now):
-                continue
-            done = {f.get("mount") for f in ((disk_usage_block(rep) or {}).get("fs") or [])
-                    if isinstance(f, dict)}
-            st = dict(s.disk_autofix_state or {})
-            want = [i["mount"] for i in dfc.fresh_items(s.disk_forecast, now) or []
-                    if i.get("mount") and i["mount"] not in done
-                    and float(i["eta_h"]) <= _FORECAST_WARN_H
-                    and now.timestamp() - float(st.get(f"analyze:{i['mount']}") or 0) >= _ANALYZE_EVERY]
-            if not want:
-                continue
-            busy = await session.scalar(
-                select(BackupCommand.id).where(
-                    BackupCommand.server_id == s.id, BackupCommand.action == "disk_fix",
-                    BackupCommand.status.in_(("pending", "running"))).limit(1))
-            if busy:
-                continue
-            m = want[0]
-            session.add(BackupCommand(server_id=s.id, action="disk_fix", mode="run",
-                                      payload={"name": "analyze", "container": "", "mount": m},
-                                      origin="auto"))
-            st[f"analyze:{m}"] = now.timestamp()
-            s.disk_autofix_state = st
-            await audit.record(session, "авто", "backup_disk_fix", f"analyze:run:{m}"[:120],
-                               f"srv={s.id}")
-            queued += 1
+            with report_data.apart(s, "разбор дисков по прогнозу"):
+                rep = s.last_report or {}
+                if not disk_analyze_ok(rep) or not seen_online(s, now):
+                    continue
+                done = {f.get("mount") for f in ((disk_usage_block(rep) or {}).get("fs") or [])
+                        if isinstance(f, dict)}
+                st = dict(s.disk_autofix_state or {})
+                want = [i["mount"] for i in dfc.fresh_items(s.disk_forecast, now) or []
+                        if i.get("mount") and i["mount"] not in done
+                        and float(i["eta_h"]) <= _FORECAST_WARN_H
+                        and now.timestamp() - float(st.get(f"analyze:{i['mount']}") or 0) >= _ANALYZE_EVERY]
+                if not want:
+                    continue
+                busy = await session.scalar(
+                    select(BackupCommand.id).where(
+                        BackupCommand.server_id == s.id, BackupCommand.action == "disk_fix",
+                        BackupCommand.status.in_(("pending", "running"))).limit(1))
+                if busy:
+                    continue
+                m = want[0]
+                session.add(BackupCommand(server_id=s.id, action="disk_fix", mode="run",
+                                          payload={"name": "analyze", "container": "", "mount": m},
+                                          origin="auto"))
+                st[f"analyze:{m}"] = now.timestamp()
+                s.disk_autofix_state = st
+                await audit.record(session, "авто", "backup_disk_fix", f"analyze:run:{m}"[:120],
+                                   f"srv={s.id}")
+                queued += 1
         await session.commit()
     return queued
 
@@ -11224,21 +11276,22 @@ async def _track_uncovered(session_factory, now: datetime) -> None:
     async with session_factory() as session:
         changed = False
         for srv in await session.scalars(select(Server).where(Server.enabled.is_(True)).order_by(Server.id)):
-            if coverage(srv) == ((srv.alert_state or {}).get("uncov") or {}):
-                continue
-            row = await session.get(Server, srv.id, populate_existing=True, with_for_update=True)
-            if row is None or not row.enabled:
-                continue
-            state = dict(row.alert_state or {})
-            fresh = coverage(row)
-            if fresh == (state.get("uncov") or {}):
-                continue
-            if fresh:
-                state["uncov"] = fresh
-            else:
-                state.pop("uncov", None)
-            row.alert_state = state
-            changed = True
+            with report_data.apart(srv, "учёт непокрытого"):
+                if coverage(srv) == ((srv.alert_state or {}).get("uncov") or {}):
+                    continue
+                row = await session.get(Server, srv.id, populate_existing=True, with_for_update=True)
+                if row is None or not row.enabled:
+                    continue
+                state = dict(row.alert_state or {})
+                fresh = coverage(row)
+                if fresh == (state.get("uncov") or {}):
+                    continue
+                if fresh:
+                    state["uncov"] = fresh
+                else:
+                    state.pop("uncov", None)
+                row.alert_state = state
+                changed = True
         if changed:
             await session.commit()
 
@@ -11272,32 +11325,33 @@ async def _daily_uncovered(session_factory, settings: Settings) -> None:
     hosts: list[str] = []
     rows: list[tuple[Server, list[str]]] = []  # сервер и чего на нем не хватает (для чата)
     for srv in sorted(servers, key=lambda x: x.name or ""):
-        # Оффлайновую ноду не зовём чинить: её отчёт устарел, и первым делом её
-        # надо поднять — об этом уже есть свой алерт.
-        if not seen_online(srv, now) or not _rule_scope_ok(rule, srv):
-            continue
-        if srv.snooze_until is not None and _aware(srv.snooze_until) > now:
-            continue
-        if "uncovered" in set(srv.alert_mutes or []) or alert_mode.quiet_now(srv, "uncovered", 1):
-            continue
-        # Только то, что держится: см. _UNCOVERED_SUSTAIN. Свежую дыру пропускаем —
-        # она попадёт в следующую сводку, если и правда никуда не денется.
-        since = (srv.alert_state or {}).get("uncov") or {}
-        g = [
-            (k, txt)
-            for k, txt in gaps(srv.last_report or {}, cur, srv.alert_mutes, srv.relay_enabled, srv.gre_enabled,
-                               srv.backup_mirror_role)
-            if k not in _UNCOV_OPTIONAL and k in since
-            and (now - (_parse_iso(since[k]) or now)).total_seconds() >= _UNCOVERED_SUSTAIN
-        ]
-        if not g:
-            continue
-        lines.append("• {}: {}".format(
-            html.escape(srv.name or "", quote=False),
-            "; ".join(html.escape(txt, quote=False) for _, txt in g),
-        ))
-        hosts.append(srv.name or "")
-        rows.append((srv, [k for k, _ in g]))
+        with report_data.apart(srv, "сводка непокрытого"):
+            # Оффлайновую ноду не зовём чинить: её отчёт устарел, и первым делом её
+            # надо поднять — об этом уже есть свой алерт.
+            if not seen_online(srv, now) or not _rule_scope_ok(rule, srv):
+                continue
+            if srv.snooze_until is not None and _aware(srv.snooze_until) > now:
+                continue
+            if "uncovered" in set(srv.alert_mutes or []) or alert_mode.quiet_now(srv, "uncovered", 1):
+                continue
+            # Только то, что держится: см. _UNCOVERED_SUSTAIN. Свежую дыру пропускаем —
+            # она попадёт в следующую сводку, если и правда никуда не денется.
+            since = (srv.alert_state or {}).get("uncov") or {}
+            g = [
+                (k, txt)
+                for k, txt in gaps(srv.last_report or {}, cur, srv.alert_mutes, srv.relay_enabled, srv.gre_enabled,
+                                   srv.backup_mirror_role)
+                if k not in _UNCOV_OPTIONAL and k in since
+                and (now - (_parse_iso(since[k]) or now)).total_seconds() >= _UNCOVERED_SUSTAIN
+            ]
+            if not g:
+                continue
+            lines.append("• {}: {}".format(
+                html.escape(srv.name or "", quote=False),
+                "; ".join(html.escape(txt, quote=False) for _, txt in g),
+            ))
+            hosts.append(srv.name or "")
+            rows.append((srv, [k for k, _ in g]))
 
     if not lines:
         return
@@ -11493,7 +11547,7 @@ async def _collector_loop(
                 session_factory, datetime.now(timezone.utc)))
             # файлы сайтов (helper webfiles-setup) - до алертов: признаки нужны и серверу, и сайтам
             await stage("файлы сайтов", webfiles_mod.track(session_factory, datetime.now(timezone.utc)))
-            await stage("серверные алерты", evaluate_servers(
+            await stage(_SERVER_STAGE, evaluate_servers(
                 session_factory, settings, datetime.now(timezone.utc)))
             await stage("окна обслуживания", maintenance_tick(
                 session_factory, settings, datetime.now(timezone.utc)))

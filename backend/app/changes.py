@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import ssh_audit, tg_fmt
+from app import heartbeat, report_data, ssh_audit, tg_fmt
 from app.models import Server
 
 log = logging.getLogger("kervax.changes")
@@ -411,6 +411,7 @@ def view(srv: Server) -> dict | None:
             "snap_ts": snap.get("ts"), "keys": len(_keys(snap)), "users": len(_users(snap))}
 
 
+STAGE = "изменения на сервере"
 _last_track: datetime | None = None
 # helper снимает раз в 10 минут, а выборка тянет отчеты всех нод: чаще раза в минуту незачем
 _TRACK_EVERY = timedelta(minutes=1)
@@ -422,24 +423,31 @@ async def track(session_factory: async_sessionmaker[AsyncSession], now: datetime
     только что разобранного снимка для следующих серверов уже знакомый."""
     global _last_track
     if _last_track is not None and now - _last_track < _TRACK_EVERY:
+        heartbeat.stage_idle(STAGE)
         return 0
     _last_track = now
     n = 0
     async with session_factory() as s:
         servers = list(await s.scalars(select(Server)))
-        known = known_fps(srv.changes for srv in servers)
+        known: set[str] = set()
         for srv in servers:
-            if not srv.enabled:
-                continue
-            snap = snapshot(srv.last_report or {})
-            if snap is None:
-                continue
-            cur = srv.changes if isinstance(srv.changes, dict) else {}
-            if (cur.get("snap") or {}).get("ts") == snap.get("ts"):
-                continue
-            srv.changes = apply_snapshot(cur, snap, now, known, srv)
-            known.update(fp for _u, fp in _keys(snap))
-            n += 1
+            with report_data.apart(srv, STAGE):
+                known |= known_fps([srv.changes])
+        for srv in servers:
+            with report_data.apart(srv, STAGE):
+                if not srv.enabled:
+                    continue
+                snap = snapshot(srv.last_report or {})
+                if snap is None:
+                    continue
+                cur = srv.changes if isinstance(srv.changes, dict) else {}
+                if (cur.get("snap") or {}).get("ts") == snap.get("ts"):
+                    continue
+                # ключи - до записи снимка: сохраненный кривой ронял бы и known_fps, каждый тик
+                fps = {fp for _u, fp in _keys(snap)}
+                srv.changes = apply_snapshot(cur, snap, now, known, srv)
+                known |= fps
+                n += 1
         if n:
             await s.commit()
     return n

@@ -19,6 +19,9 @@
 на лучшем из этих уровней заявок больше одной (клоны, подмененный адрес), не закрепляем ни за кем:
 админ подключит репозиторий явно. Заявку только по адресу из отчета не принимаем и тогда, когда
 репозиторий в архиве сервера бэкапов (его сервера уже нет) или его имя - имя другого сервера панели.
+
+Сначала чистка сохраненных отчетов: NUL или половина суррогатной пары в отчете одного сервера роняли
+запрос ниже, и панель до 1.8.208 не обновлялась.
 """
 
 import re
@@ -27,6 +30,8 @@ from urllib.parse import urlsplit
 
 import sqlalchemy as sa
 from alembic import op
+
+from app.report_data import clean_saved
 
 revision = "0157"
 down_revision = "0156"
@@ -64,6 +69,7 @@ def _naive(ts):
 def upgrade() -> None:
     op.add_column("servers", sa.Column("backup_repo", sa.JSON(), nullable=True))
     bind = op.get_bind()
+    clean_saved(bind, "servers", "last_report")
     srv = sa.table("servers", sa.column("id", sa.Integer), sa.column("name", sa.String),
                    sa.column("hostname", sa.String), sa.column("external_ip", sa.String),
                    sa.column("agent_ip", sa.String), sa.column("last_report", sa.JSON),

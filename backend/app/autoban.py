@@ -35,7 +35,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from zoneinfo import ZoneInfo
 
-from app import alert_mode, alerts, geoip, settings_store, tg_fmt
+from app import alert_mode, alerts, geoip, report_data, settings_store, tg_fmt
 from app.models import AppSetting, AutobanBan, BackupCommand, Location, Server
 from app.report_data import count
 
@@ -74,7 +74,7 @@ def block(rep: dict | None, now: datetime) -> dict | None:
 def _ver(v: object) -> tuple[int, ...]:
     out = []
     for part in str(v or "").split("."):
-        if not part.isdigit():
+        if not part.isdecimal():
             break
         out.append(int(part))
     return tuple(out)
@@ -101,7 +101,8 @@ def _ts(v) -> datetime | None:
 
 
 def _paths(x: dict) -> list[str]:
-    return [str(p)[:100] for p in x.get("paths") or [] if str(p or "").strip()][:3]
+    paths = x.get("paths")
+    return [str(p)[:100] for p in paths if str(p or "").strip()][:3] if isinstance(paths, list) else []
 
 
 def why_text(x: dict) -> str:
@@ -622,23 +623,24 @@ async def sync_allow(session_factory, now: datetime) -> int:
         # пока сервер не отчитался после старта (SETTLE)
         keep = frozenset(s.id for s in servers if _pending(s, now))
         for s in servers:
-            b = block(s.last_report, now)
-            if (not s.enabled or b is None or not agent_ok(s) or s.id not in enrolled
-                    or str(b.get("mode") or "") != "on"):
-                continue
-            paths = node_allow(cfg, s, servers, locations, keep)
-            if str(b.get("allow_sha") or "") == allow_sha([(n, "") for n in paths]):
-                continue
-            last = await session.scalar(
-                select(BackupCommand.created_at).where(
-                    BackupCommand.server_id == s.id, BackupCommand.action == "autoban", BackupCommand.mode == "allow")
-                .order_by(BackupCommand.id.desc()).limit(1))
-            if last is not None:
-                last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
-                if (now - last).total_seconds() < SYNC_EVERY:
+            with report_data.apart(s, "белый список автобана"):
+                b = block(s.last_report, now)
+                if (not s.enabled or b is None or not agent_ok(s) or s.id not in enrolled
+                        or str(b.get("mode") or "") != "on"):
                     continue
-            session.add(BackupCommand(server_id=s.id, action="autoban", mode="allow", paths=paths, origin="auto"))
-            queued += 1
+                paths = node_allow(cfg, s, servers, locations, keep)
+                if str(b.get("allow_sha") or "") == allow_sha([(n, "") for n in paths]):
+                    continue
+                last = await session.scalar(
+                    select(BackupCommand.created_at).where(
+                        BackupCommand.server_id == s.id, BackupCommand.action == "autoban", BackupCommand.mode == "allow")
+                    .order_by(BackupCommand.id.desc()).limit(1))
+                if last is not None:
+                    last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+                    if (now - last).total_seconds() < SYNC_EVERY:
+                        continue
+                session.add(BackupCommand(server_id=s.id, action="autoban", mode="allow", paths=paths, origin="auto"))
+                queued += 1
         await session.commit()
     return queued
 

@@ -30,11 +30,12 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from app import agent_auth, alert_mode, alerts, client_ip, settings_store, tg_fmt
+from app.body_limit import ANONYMOUS
 from app.models import AppSetting, RequestStat, Server
 
 log = logging.getLogger(__name__)
 
-BAD = frozenset({401, 403, 404, 405, 422, 429})
+BAD = frozenset({401, 403, 404, 405, 413, 422, 429})  # 413 - только без входа (body_limit.ANONYMOUS)
 SKIP = frozenset({"/api/health", "/api/auth/login"})
 WINDOW_MIN = 10
 BAD_LIMIT = 50  # отказов за WINDOW_MIN с одного адреса
@@ -153,7 +154,7 @@ class RequestWatchMiddleware:
 
     async def __call__(self, scope, receive, send) -> None:
         path = scope.get("path", "") if scope["type"] == "http" else ""
-        if not path.startswith("/api/") or path in SKIP:
+        if not path.startswith("/api/"):
             await self.app(scope, receive, send)
             return
         code = 0
@@ -168,12 +169,16 @@ class RequestWatchMiddleware:
             await self.app(scope, receive, _send)
         finally:
             try:
-                xff = ", ".join(v.decode("latin-1") for k, v in scope.get("headers") or [] if k == b"x-forwarded-for")
-                host = (scope.get("client") or (None,))[0]
-                who = client_ip.resolve(host, xff)
-                # адрес не определен (чужой прокси, шлюз docker): за ним все агенты и люди одним
-                # адресом - всплеск и отказы по нему были бы ложным алертом, такие не считаем
-                snap = count(who.ip, path, code or 500) if who.known else None
+                anonymous, snap = bool(scope.get(ANONYMOUS)), None
+                # из SKIP считаем только большое тело без входа: до защиты входа оно не доходит
+                if path not in SKIP or anonymous:
+                    xff = ", ".join(v.decode("latin-1") for k, v in scope.get("headers") or [] if k == b"x-forwarded-for")
+                    who = client_ip.resolve((scope.get("client") or (None,))[0], xff)
+                    # большой отчет своего агента или файл вошедшего - обычный запрос, а не отказ чужому
+                    status = 0 if code == 413 and not anonymous else code or 500
+                    # адрес не определен (чужой прокси, шлюз docker): за ним все агенты и люди одним
+                    # адресом - всплеск и отказы по нему были бы ложным алертом, такие не считаем
+                    snap = count(who.ip, path, status) if who.known else None
                 factory = getattr(getattr(scope.get("app"), "state", None), "session_factory", None)
                 if snap and factory is not None:
                     t = asyncio.get_running_loop().create_task(write(factory, snap))
@@ -239,6 +244,8 @@ def hint(a: dict, n_srv: int) -> str:
             return "перебирает адреса API, похоже на сканер"
         if code == "429":
             return "запросы упираются в лимит панели"
+        if code == "413":
+            return "большие запросы без входа: похоже на сканер или попытку нагрузить панель"
         if code in ("401", "403"):
             return "запросы без входа или с чужим или просроченным токеном"
         if code == "422":

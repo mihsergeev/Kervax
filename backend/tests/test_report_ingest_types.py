@@ -76,16 +76,25 @@ def fresh_autoban(monkeypatch):
     monkeypatch.setattr(autoban, "_last_ts", {})
 
 
-async def test_failed_block_is_dropped_and_shown(client, auth_headers, fresh_autoban):
+async def test_failed_block_is_dropped_and_shown(client, auth_headers, fresh_autoban, monkeypatch):
     """Разбор блока helper'а упал на середине: его еще не записанные строки снимаются, отчет
     принят, в карточке пункт "часть отчета агента не принята" - и он не пропадает, пока агент
     повторяет тот же блок."""
+    from app import autoban
     from app.models import AutobanBan
 
+    real = autoban.count
+
+    def broken(v, *a):
+        if v == 13:
+            raise ValueError("bad hits")
+        return real(v, *a)
+
+    monkeypatch.setattr(autoban, "count", broken)
     sid, h = await _enroll(client, auth_headers, "ab-a")
     now = int(time.time())
     bans = [{"ip": "198.51.100.7", "since": now - 60, "until": now + 600, "n": 3, "paths": ["/.env"]},
-            {"ip": "198.51.100.8", "since": now - 30, "until": now + 600, "paths": 5}]
+            {"ip": "198.51.100.8", "since": now - 30, "until": now + 600, "hits": 13}]
     body = {"hostname": "h", "agent_version": "2.90", "clock_unix": now, "cpu_percent": 3,
             "extras": {"autoban": {"v": 1, "ts": now, "bans": bans}}}
     factory = client._transport.app.state.session_factory
@@ -96,12 +105,12 @@ async def test_failed_block_is_dropped_and_shown(client, auth_headers, fresh_aut
         async with factory() as s:
             assert (await s.scalar(select(AutobanBan).where(AutobanBan.server_id == sid))) is None
             srv = await s.scalar(select(Server).where(Server.id == sid))
-            assert srv.last_report[report_data.INGEST_KEY] == ["autoban._paths"]
+            assert srv.last_report[report_data.INGEST_KEY] == ["autoban.store"]
             assert srv.last_report["cpu_percent"] == 3
         r = await client.get(f"/api/servers/{sid}", headers=auth_headers)
         probs = [p for p in r.json()["problems"] if p["kind"] == report_data.KIND]
-        assert len(probs) == 1 and "autoban._paths" in probs[0]["text"]
-        assert probs[0]["mute"] == "report_data:ingest:autoban._paths"
+        assert len(probs) == 1 and "autoban.store" in probs[0]["text"]
+        assert probs[0]["mute"] == "report_data:ingest:autoban.store"
     # блок починился - пункт уходит со следующим отчетом
     body["extras"]["autoban"] = {"v": 1, "ts": now + 1, "bans": bans[:1]}
     assert (await client.post("/api/agent/report", json=body, headers=h)).status_code == 200

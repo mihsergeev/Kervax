@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import tg_fmt, uncollected
+from app import report_data, tg_fmt, uncollected
 from app.models import Server, ServerMetric
 
 log = logging.getLogger(__name__)
@@ -216,14 +216,15 @@ async def update_disk_forecasts(session_factory: async_sessionmaker[AsyncSession
             srv = await s.get(Server, sid)
             if srv is None or "disks" in uncollected.sources(srv.last_report):
                 continue  # диски агент не видит: прежний прогноз протухнет сам, а не "разделов больше нет"
-            hist = (await s.execute(
-                select(ServerMetric.ts, ServerMetric.disks)
-                .where(ServerMetric.server_id == sid,
-                       ServerMetric.ts >= now - timedelta(days=WINDOWS, minutes=5))
-                .order_by(ServerMetric.ts))).all()
-            srv.disk_forecast = {"ts": int(now.timestamp()),
-                                 "items": build(hist, srv.last_report or {}, now.timestamp())}
-            n += 1
+            with report_data.apart(srv, "прогноз дисков"):
+                hist = (await s.execute(
+                    select(ServerMetric.ts, ServerMetric.disks)
+                    .where(ServerMetric.server_id == sid,
+                           ServerMetric.ts >= now - timedelta(days=WINDOWS, minutes=5))
+                    .order_by(ServerMetric.ts))).all()
+                srv.disk_forecast = {"ts": int(now.timestamp()),
+                                     "items": build(hist, srv.last_report or {}, now.timestamp())}
+                n += 1
         if n:
             await s.commit()
         return n

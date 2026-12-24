@@ -139,6 +139,35 @@ async def _tick(factory, sid, now, rep):
     return await timeline.track(factory, now)
 
 
+async def test_failed_events_are_written_by_the_next_tick(tmp_path, monkeypatch):
+    """Запись событий упала на полпути: снимок не двигается, и следующий тик запишет их целиком."""
+    from sqlalchemy import func, select
+
+    engine, factory = await _panel(tmp_path)
+    now = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+    async with factory() as s:
+        s.add(Server(id=1, name="web-a", token_hash="t", enabled=True, last_seen=now, last_report=_report(),
+                     agent_version="2.27"))
+        await s.commit()
+    timeline._last_track = None
+    await timeline.track(factory, now)
+    real = timeline._store
+
+    async def half(session, sid, events):
+        await real(session, sid, events)
+        raise ValueError("odd event")
+
+    async def rows():
+        async with factory() as s:
+            return await s.scalar(select(func.count()).select_from(ServerEvent))
+
+    monkeypatch.setattr(timeline, "_store", half)
+    assert await _tick(factory, 1, now + timedelta(minutes=1), _report(up="Up 2 minutes")) == 0 and await rows() == 0
+    monkeypatch.setattr(timeline, "_store", real)
+    assert await _tick(factory, 1, now + timedelta(minutes=2), _report(up="Up 3 minutes")) == 1 and await rows() == 1
+    await engine.dispose()
+
+
 async def test_track_writes_events(tmp_path):
     engine, factory = await _panel(tmp_path)
     now = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)

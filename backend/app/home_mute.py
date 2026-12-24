@@ -121,8 +121,11 @@ def _bs_setup(s: Server, now: datetime, ctx: dict) -> str | None:
 def _dbdump(s: Server, now: datetime, ctx: dict) -> str | None:
     if s.db_dumps_ok:
         return ""
-    from app.api.servers import _backup_coverage
-    return _h(f"{x.subject}|{x.instance or x.container or ''}" for x in _backup_coverage(s)
+    audit = ctx.get("audit")
+    if audit is None:
+        from app.api.servers import _backup_coverage
+        audit = _backup_coverage(s, now)
+    return _h(f"{x.subject}|{x.instance or x.container or ''}" for x in audit
               if x.kind == "db" and not x.muted)
 
 
@@ -135,7 +138,9 @@ def _bk_http(s: Server, now: datetime, ctx: dict) -> str | None:
 
 def _sw(level: int) -> Sig:
     def sig(s: Server, now: datetime, ctx: dict) -> str | None:
-        adv = software_mod.advice(s.last_report or {}, s.sw_host, now, s.alert_mutes)
+        adv = ctx.get("sw")
+        if adv is None:
+            adv = ctx["sw"] = software_mod.advice(s.last_report or {}, s.sw_host, now, s.alert_mutes)
         return _h(x["what"] for x in adv if (2 if x["level"] >= 2 else 1) == level)
     return sig
 
@@ -205,9 +210,11 @@ def _sig(grp: str, s: Server, now: datetime, ctx: dict) -> str | None:
         return None
 
 
-def keys(s: Server, now: datetime, kube_index: tuple[set[str], set[str]] | None = None) -> dict[str, str]:
-    """Ключи заглушки для пунктов, которые сейчас есть на сервере: {группа: ключ}."""
-    ctx = {"kube_index": kube_index}
+def keys(s: Server, now: datetime, kube_index: tuple[set[str], set[str]] | None = None,
+         audit: list | None = None, sw: list | None = None) -> dict[str, str]:
+    """Ключи заглушки для пунктов, которые сейчас есть на сервере: {группа: ключ}. audit и sw - уже
+    посчитанные покрытие бэкапами (servers._backup_coverage) и версии ПО (software.advice)."""
+    ctx = {"kube_index": kube_index, "audit": audit, "sw": sw}
     out = {}
     for grp in SIGS:
         sig = _sig(grp, s, now, ctx)

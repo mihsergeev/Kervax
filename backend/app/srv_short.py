@@ -526,6 +526,8 @@ def _short(key: str, ctx: dict, s, level: int):
     v = ctx.get("value")
     if key == "offline":
         # агент предупредил об остановке и сервер не вернулся (app/going_down.py)
+        if ctx.get("refused"):
+            return "Панель не принимает отчет агента", [tg_fmt.fact("Причина", ctx["refused"])]
         return going_down.short(ctx.get("down")) or "Не на связи", []
     if key == "reboot":
         return "Перезагрузился", []

@@ -52,7 +52,7 @@ from urllib.parse import unquote, urlsplit
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import bg_tasks, net_guard, tg_fmt
+from app import bg_tasks, net_guard, report_data, tg_fmt
 from app.models import Location, Server
 
 log = logging.getLogger("kervax.open_ports")
@@ -1012,34 +1012,39 @@ _last_start: datetime | None = None
 _LOOK_EVERY = timedelta(minutes=5)
 
 
+STAGE = "что открыто в интернет"
+
+
 async def _scan_due(session_factory: async_sessionmaker[AsyncSession], now: datetime) -> int:
     async with session_factory() as s:
         proxy, via = await pick_proxy(s)
         servers = list(await s.scalars(select(Server).where(Server.enabled.is_(True))))
         due = []
         for srv in servers:
-            if srv.last_seen is None or not (srv.last_report or {}).get("listen"):
-                continue  # агент старше 2.26: судить не по чему
-            seen = srv.last_seen if srv.last_seen.tzinfo else srv.last_seen.replace(tzinfo=timezone.utc)
-            if now - seen > timedelta(minutes=10):
-                continue
-            last = scanned_at(srv)
-            # правила выбора портов поменялись или проверка не знает своих адресов (до 1.4.263) -
-            # проверяем сразу, не дожидаясь 6 часов
-            ex = _ex(srv)
-            # nat (1.8.172) - тоже сразу: без него карточка ноды за общим NAT обещает "ничего не открыто"
-            if (last is None or now - last >= SCAN_EVERY or int(ex.get("rules") or 1) < RULES or "via_ips" not in ex
-                    or "nat" not in ex):
-                due.append((last or datetime.min.replace(tzinfo=timezone.utc), srv.id))
+            with report_data.apart(srv, STAGE):
+                if srv.last_seen is None or not (srv.last_report or {}).get("listen"):
+                    continue  # агент старше 2.26: судить не по чему
+                seen = srv.last_seen if srv.last_seen.tzinfo else srv.last_seen.replace(tzinfo=timezone.utc)
+                if now - seen > timedelta(minutes=10):
+                    continue
+                last = scanned_at(srv)
+                # правила выбора портов поменялись или проверка не знает своих адресов (до 1.4.263) -
+                # проверяем сразу, не дожидаясь 6 часов
+                ex = _ex(srv)
+                # nat (1.8.172) - тоже сразу: без него карточка ноды за общим NAT обещает "ничего не открыто"
+                if (last is None or now - last >= SCAN_EVERY or int(ex.get("rules") or 1) < RULES or "via_ips" not in ex
+                        or "nat" not in ex):
+                    due.append((last or datetime.min.replace(tzinfo=timezone.utc), srv.id))
         due.sort()
         n = 0
         for _last, sid in due[:8]:
             srv = await s.get(Server, sid)
             if srv is None:
                 continue
-            srv.exposure = await scan_server(srv, proxy, via, datetime.now(timezone.utc), await shared_nat(s, srv))
-            await s.commit()
-            n += 1
+            with report_data.apart(srv, STAGE):
+                srv.exposure = await scan_server(srv, proxy, via, datetime.now(timezone.utc), await shared_nat(s, srv))
+                await s.commit()
+                n += 1
         return n
 
 

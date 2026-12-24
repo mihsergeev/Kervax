@@ -46,7 +46,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app import backup_unit, bg_tasks, tg_fmt
+from app import backup_unit, bg_tasks, heartbeat, report_data, tg_fmt
 from app.models import Server
 
 log = logging.getLogger("kervax.gitlab")
@@ -93,7 +93,21 @@ def block(rep: dict) -> dict | None:
 
 
 def instances(rep: dict) -> list[dict]:
-    return [x for x in (block(rep) or {}).get("instances") or [] if isinstance(x, dict)]
+    """Инстансы отчета. Вложенный блок не того вида - как отсутствующий: иначе из-за одного поля
+    пропадали карточка и алерты сервера."""
+    rows = [dict(x) for x in _dicts((block(rep) or {}).get("instances"))]
+    for x in rows:
+        for f, sub, kind in (("bk", "last", dict), ("bbm", "list", list), ("cfg", "", None), ("au", "", None)):
+            v = x.get(f)
+            if v is not None and not isinstance(v, dict):
+                x[f] = None
+            elif v and sub and v.get(sub) is not None and not isinstance(v[sub], kind):
+                x[f] = {**v, sub: None}
+        if x.get("bbm") and x["bbm"].get("list"):
+            x["bbm"] = {**x["bbm"], "list": _dicts(x["bbm"]["list"])}
+        if x.get("sched") is not None:
+            x["sched"] = _dicts(x["sched"])
+    return rows
 
 
 def unasked(rep: dict) -> list[str]:
@@ -146,7 +160,7 @@ def label(x: dict) -> str:
 def _i(d: dict, k: str) -> int:
     try:
         return int((d or {}).get(k) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -213,14 +227,18 @@ def parse_stops(txt: str) -> list[tuple[int, int]]:
     return sorted({(int(a), int(b)) for a, b in re.findall(r"major:\s*(\d+)\s*\n\s*minor:\s*(\d+)", txt or "")})
 
 
+STAGE = "выпуски GitLab"
+
+
 def _needed(servers) -> set[tuple[str, int]]:
     """(редакция, мажорная) по парку и следующая мажорная - чтобы видеть ее выход"""
     out: set[tuple[str, int]] = set()
     for s in servers:
-        for x in instances(s.last_report or {}):
-            v, ed = _vt(x.get("version") or ""), str(x.get("edition") or "")
-            if v and ed in ("ce", "ee"):
-                out |= {(ed, v[0]), (ed, v[0] + 1)}
+        with report_data.apart(s, STAGE):
+            for x in instances(s.last_report or {}):
+                v, ed = _vt(x.get("version") or ""), str(x.get("edition") or "")
+                if v and ed in ("ce", "ee"):
+                    out |= {(ed, v[0]), (ed, v[0] + 1)}
     return out
 
 
@@ -264,6 +282,7 @@ async def refresh(session_factory, now: datetime) -> None:
     if _running is not None and not _running.done():
         return
     if _last_look is not None and now - _last_look < _LOOK_EVERY:
+        heartbeat.stage_idle(STAGE)
         return
     _last_look = now
     from sqlalchemy import select
@@ -590,6 +609,34 @@ _INST = ("ct", "state", "image", "dir", "service", "files", "mode", "from", "doc
          "url", "data", "config", "bdir", "dx")
 
 
+def _flat(v, text: str, nums: str) -> dict:
+    """Блок helper'а для страницы: названные поля есть всегда и нужного вида, вложенного нет. Страница
+    читает их без проверки, а старый helper части полей не шлет."""
+    v = v if isinstance(v, dict) else {}
+    out = {k: x for k, x in v.items() if isinstance(x, (str, int, float))}
+    return out | {f: str(out.get(f, "")) for f in text.split()} | {f: _i(v, f) for f in nums.split()}
+
+
+def _dicts(v) -> list[dict]:
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def _page(x: dict) -> dict:
+    """bk, sched, cfg, bbm и au инстанса для страницы"""
+    bk, cfg, bbm, au = (x.get(f) if isinstance(x.get(f), dict) else None for f in ("bk", "cfg", "bbm", "au"))
+    last = _flat((bk or {}).get("last"), "name skipped ver", "ts size info")
+    hist = (au or {}).get("history")
+    return {
+        "bk": None if bk is None else {**_flat(bk, "", "n total first"), "last": last if 0 < last["ts"] < 2**33 else None},
+        "sched": [_flat(r, "how src when skip", "db etc") for r in _dicts(x.get("sched"))],
+        "cfg": None if cfg is None else _flat(cfg, "path", "n ts"),
+        "bbm": None if bbm is None else {**_flat(bbm, "", "total failed open"),
+                                         "list": [_flat(r, "job table col", "st") for r in _dicts(bbm.get("list"))]},
+        "au": None if au is None else {**_flat(au, "timer svc blocked broken last_result gitlab_backup skip", "next behind_since"),
+                                       "history": [h for h in hist if isinstance(h, str)] if isinstance(hist, list) else []},
+    }
+
+
 def view(s: Server, now: datetime) -> dict | None:
     """Для раздела "GitLab": {"ts", "feed": {"ts", "err", "stops_src"}, "patch_days", "stop_days",
     "instances": [...]}; у инстанса поля helper'а, "key", "label", "st" (status), "bk", "sched",
@@ -608,17 +655,12 @@ def view(s: Server, now: datetime) -> dict | None:
     for x in instances(rep):
         k = key(x)
         row = {f: str(x.get(f) or "") for f in _INST}
-        au = x.get("au") if isinstance(x.get("au"), dict) else None
         row.update({
             "key": k, "label": label(x), "host": host(x), "secrets": bool(_i(x, "secrets")), "keep": _i(x, "keep"),
-            "st": status(x, fd, now), "bk": x.get("bk") if isinstance(x.get("bk"), dict) else None,
-            "sched": [r for r in x.get("sched") or [] if isinstance(r, dict)],
-            "cfg": x.get("cfg") if isinstance(x.get("cfg"), dict) else None,
+            "st": status(x, fd, now), **_page(x),
             "restic_cfg": restic_covers(rep, str(x.get("config") or "")),
             "restic_data": restic_covers(rep, str(x.get("data") or "")),
             "notes": backup_notes(x, rep, now),
-            "bbm": x.get("bbm") if isinstance(x.get("bbm"), dict) else None,
-            "au": au,
         })
         cs = causes(x, fd, now)
         if cs:

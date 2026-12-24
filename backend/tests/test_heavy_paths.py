@@ -2,13 +2,14 @@
 сводка 5xx с потолком строк, опрос команд агентом без полной строки сервера, чистка пачками,
 простои панели одним проходом. Данные синтетические. На SQLite и на PostgreSQL (pytest -m pg):
 SQL-путь графика есть только на PostgreSQL, его сверка с расчетом в Python - там же."""
+import json
 import os
 import random
 import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import event, func, null, select
+from sqlalchemy import event, func, null, select, text
 
 from app import collector, retention
 from app.api import servers
@@ -170,14 +171,18 @@ EDGE_BROKEN = [
 
 
 async def _edge_rows(client, auth_headers, name, specs):
+    """Строки, какими они лежат в базе с прежних версий: теперь запись сама чистит \\u0000
+    (report_data.to_json), поэтому значения кладутся текстом, мимо нее."""
     sid, _token = await _server(client, auth_headers, name)
     base = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
     async with _factory(client)() as s:
         for j, kw in enumerate(specs):
             m = ServerMetric(server_id=sid, ts=base + timedelta(seconds=40 * j), cpu_percent=10.0)
-            for k, v in kw.items():
-                setattr(m, k, v)
             s.add(m)
+            await s.flush()
+            for k, v in kw.items():
+                await s.execute(text(f"UPDATE server_metrics SET {k} = CAST(:v AS json) WHERE id = :id"),
+                                {"v": json.dumps(v), "id": m.id})
         await s.commit()
     return sid, base - timedelta(minutes=30), base + timedelta(minutes=30)
 

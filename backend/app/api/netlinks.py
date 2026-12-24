@@ -31,7 +31,7 @@ TRAFFIC_DAYS = 62
 def _ver(v: object) -> tuple[int, ...]:
     out = []
     for p in str(v or "").split("."):
-        if not p.isdigit():
+        if not p.isdecimal():
             break
         out.append(int(p))
     return tuple(out)

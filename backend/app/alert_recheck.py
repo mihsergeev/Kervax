@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
-from app import backup_state, docker_risk, fixed, fs_readonly, home_mute, probe_scope, tamper, uncollected
+from app import backup_state, docker_risk, fixed, fs_readonly, home_mute, probe_scope, report_shape, tamper, uncollected, unobserved
 from app.collector import _ALERT_SECTION, _aware, seen_online
 from app.models import AlertRecheck, Check, Server
 from app.secret_masks import clean_helper_report
@@ -300,7 +300,12 @@ async def ingest(session, server, job_id: str, ok: bool, snapshot: dict, now: da
     # Do not leave a partially merged snapshot on an invalid answer.
     old, old_sw = server.last_report, server.sw_host
     try:
+        # снимок ложится в отчет, как обычный: те же требования к виду полей. Выброшенное - не проверенное
+        if report_shape.clean(snapshot):
+            raise ValueError("снимок с полями не того вида")
         apply_snapshot(server, job, snapshot)
+        unobserved.reread(server.last_report, snapshot_fields(job.spec["source"]),
+                          ("changes",) if job.spec["source"] == "changes" else ("custom-backups",))
         left = server_left(server, job.kind, now)
         if left is None:
             raise ValueError("нужный результат не получен")
