@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import math
 
-# путь -> поля. s - строка, n - число, o - список объектов, l - список строк. "x[]" - каждый объект списка x
+# путь -> поля. s - строка, n - число, o - список объектов, l - список строк, m - объект с объектами
+# внутри, O и L - те же списки, но пустой вместо негодного и пропавшего (их страница читает без проверки,
+# а "нет данных" и "пусто" там одно и то же), r - поле, без которого элемент списка не нужен. "x[]" -
+# каждый объект списка x, "x{}" - каждый объект внутри объекта x
 _FIELDS: dict[str, dict[str, str]] = {
     "docker": {"s": "version api_version compose", "o": "containers"},
     "docker.containers[]": {"s": "id name image state status policy health err img_ver unit",
@@ -26,27 +29,28 @@ _FIELDS: dict[str, dict[str, str]] = {
     "kube.failed_jobs[]": {"s": "ns name reason", "n": "ts"},
     "kube.nodeports[]": {"s": "ns name type proto", "n": "port node_port"},
     "backup": {"s": "restic_version service_result ts_source mode schedule repo_dest", "o": "dumps",
-               "n": "last_backup_ts duration_sec full_duration_sec started_ts", "l": "notes includes excludes"},
+               "n": "helper_version last_backup_ts duration_sec full_duration_sec started_ts", "l": "notes includes excludes"},
     "backup.dumps[]": {"s": "engine container dir", "n": "files size_bytes last_ts keep"},
-    "backup_server": {"s": "version data_dir", "n": "disk_total disk_used disk_free", "o": "repos"},
-    "backup_server.repos[]": {"s": "name", "n": "size_bytes snapshots last_activity lock_ts oldest_snapshot"},
-    "services[]": {"s": "kind source", "o": "queues"},
+    "backup_server": {"s": "version data_dir", "n": "helper_version port tls_port disk_total disk_used disk_free",
+                      "o": "repos"},
+    "backup_server.repos[]": {"s": "name", "r": "name", "n": "size_bytes snapshots last_activity lock_ts oldest_snapshot"},
+    "services[]": {"s": "kind source", "n": "total", "o": "queues"},
     "services[].queues[]": {"s": "name vhost", "n": "ready unacked consumers"},
     "services[].qdrant": {"s": "state reason version", "o": "collections"},
     "services[].qdrant.collections[]": {"s": "name status optimizer_status", "n": "points_count"},
     "web_services[]": {"s": "kind source"},
-    "db_stats[]": {"s": "engine container version", "o": "dbs", "l": "users"},
+    "db_stats[]": {"s": "engine container version", "n": "conn_used", "o": "dbs", "l": "users"},
     "db_stats[].dbs[]": {"s": "name", "n": "size"},
     "kube_expiry[]": {"s": "kind where note", "n": "expires"},
     "flux[]": {"s": "kind where reason message"},
     "dns": {"s": "mode miss_err", "n": "miss_ms miss_ts ts", "o": "servers"},
     "dns.servers[]": {"s": "addr err", "n": "ms"},
     "disks[]": {"s": "mount dev fs", "n": "used total avail inodes inodes_used"},
-    "disk_devs[]": {"s": "dev", "n": "util await temp"},
+    "disk_devs[]": {"s": "dev", "r": "dev", "n": "util await temp"},
     "net_ifaces[]": {"s": "if", "n": "rx tx errs drops"},
     "disk_writers[]": {"s": "kind name", "n": "w r"},
     "net_users[]": {"s": "kind name", "n": "rx tx"},
-    "top_cpu[]": {"s": "comm cmdline user state kind owner", "n": "pid cpu rss threads"},
+    "top_cpu[]": {"s": "comm cmdline user state kind owner", "n": "pid cpu rss threads", "r": "cpu"},
     "top_mem[]": {"s": "comm cmdline user state kind owner", "n": "pid cpu rss threads"},
     "cpu_groups[]": {"s": "comm kind owner", "n": "n cpu"},
     "os_upd": {"s": "kernel kernel_new unatt", "n": "updates security reboot_ts upd_ts apt_ts ts", "l": "reboot_pkgs"},
@@ -56,19 +60,37 @@ _FIELDS: dict[str, dict[str, str]] = {
     "extras.disk-health": {"o": "raid disks missing"},
     "extras.disk-health.raid[]": {"s": "dev state level map members failed spare sync"},
     "extras.disk-health.disks[]": {"s": "dev model serial type err health crit"},
+    "extras.disk-health.missing[]": {"s": "dev"},
     "extras.disk-usage": {"o": "fs items"},
     "extras.units": {"o": "units"},
+    "extras.web-rate": {"o": "logs"},
+    "extras.queues": {"o": "brokers"},
+    "extras.queues.brokers[]": {"o": "queues"},
+    "extras.queues.brokers[].queues[]": {"n": "ready"},
+    "extras.backup-runs": {"o": "runs"},
+    "extras.backup-runs.runs[]": {"n": "add st proc dur"},
+    "extras.backup-server": {"s": "restic", "m": "repos"},
+    "extras.backup-server.repos{}": {"n": "check_ts"},
+    "extras.gitlab": {"o": "instances"},
+    "extras.gitlab.instances[]": {"O": "sched"},
+    "extras.gitlab.instances[].sched[]": {"s": "skip"},
+    "extras.gitlab.instances[].au": {"L": "history"},
+    "extras.gitlab.instances[].bbm": {"O": "list", "n": "total failed open"},
+    "extras.gitlab.instances[].bbm.list[]": {"s": "job table"},
+    "extras.gitlab.instances[].bk": {"n": "total"},
+    "extras.gitlab.instances[].bk.last": {"s": "skipped", "n": "size ts"},
 }
 
 
 def _tree() -> dict:
     """{часть пути: (виды полей, вложенное)}, чтобы идти по отчету один раз"""
-    root: dict = {"kinds": {}, "sub": {}}
+    root: dict = {"kinds": {}, "sub": {}, "need": ()}
     for path, kinds in _FIELDS.items():
         node = root
-        for part in path.replace("[]", ".[]").split("."):
-            node = node["sub"].setdefault(part, {"kinds": {}, "sub": {}})
-        node["kinds"] = {f: k for k, names in kinds.items() for f in names.split()}
+        for part in path.replace("[]", ".[]").replace("{}", ".{}").split("."):
+            node = node["sub"].setdefault(part, {"kinds": {}, "sub": {}, "need": ()})
+        node["kinds"] = {f: k for k, names in kinds.items() if k != "r" for f in names.split()}
+        node["need"] = tuple(kinds.get("r", "").split())
     return root
 
 
@@ -92,36 +114,55 @@ def _fit(v, kind: str):
         except ValueError:
             return _GONE
         return f if math.isfinite(f) else _GONE
+    if kind == "m":
+        if type(v) is not dict:
+            return _GONE
+        return v if all(type(x) is dict for x in v.values()) else {k: x for k, x in v.items() if type(x) is dict}
     if type(v) is not list:
         return _GONE
-    if kind == "o":
-        return v if all(type(x) is dict for x in v) else [x for x in v if type(x) is dict]
-    return v if all(type(x) is str for x in v) else [x for x in v if type(x) is str]
+    want = dict if kind in "oO" else str
+    return v if all(type(x) is want for x in v) else [x for x in v if type(x) is want]
+
+
+def _lacks(x: dict, need: tuple[str, ...]) -> bool:
+    # __proto__ - не имя: словарь страницы с таким ключом теряет свойства
+    return any(x.get(f) is None or x[f] == "__proto__" for f in need)
 
 
 def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
     for f, kind in node["kinds"].items():
         if f not in obj:
+            if kind in "OL":
+                obj[f] = []
             continue
         v = obj[f]
         new = _fit(v, kind)
+        if kind in "OL" and (new is _GONE or new is None):
+            new = []
         if new is v:
             continue
         if new is _GONE:
             del obj[f]
         else:
             obj[f] = new
-            if kind in "sn":
-                continue  # число строкой и наоборот: данные на месте
+            if kind in "sn" or v is None:
+                continue  # число строкой и наоборот, пустой список вместо null: данные на месте
         bad.append(path + f)
     for part, sub in node["sub"].items():
         v = obj.get(part)
         if type(v) is dict:
             _walk(v, sub, f"{path}{part}.", bad)
+            for x in v.values() if "{}" in sub["sub"] else ():
+                if type(x) is dict:
+                    _walk(x, sub["sub"]["{}"], f"{path}{part}.", bad)
         elif type(v) is list and "[]" in sub["sub"]:
+            item = sub["sub"]["[]"]
             for x in v:
                 if type(x) is dict:
-                    _walk(x, sub["sub"]["[]"], f"{path}{part}.", bad)
+                    _walk(x, item, f"{path}{part}.", bad)
+            if item["need"] and any(type(x) is dict and _lacks(x, item["need"]) for x in v):
+                obj[part] = [x for x in v if type(x) is not dict or not _lacks(x, item["need"])]
+                bad.append(path + part)
 
 
 def clean(rep: dict) -> list[str]:

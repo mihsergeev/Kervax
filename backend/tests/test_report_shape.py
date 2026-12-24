@@ -31,9 +31,29 @@ CASES = [
     ({"services": [{"kind": {}, "queues": "x"}]}, "services", [{}], "services.kind"),
     ({"dns": {"servers": 5, "miss_ts": "x", "miss_ms": "7"}}, "dns", {"miss_ms": 7.0}, "dns.miss_ts"),
     ({"extras": {"disk-health": {"v": 1, "ts": [], "raid": "x"}}}, "extras.disk-health", {"v": 1}, "extras.disk-health.ts"),
-    ({"disk_devs": [{"dev": {}, "util": []}]}, "disk_devs", [{}], "disk_devs.dev"),
+    ({"disk_devs": [{"dev": {}, "util": []}, {"dev": "sda"}]}, "disk_devs", [{"dev": "sda"}], "disk_devs.dev"),
     ({"disk_writers": [{"name": {}, "w": 1}]}, "disk_writers", [{"w": 1}], "disk_writers.name"),
-    ({"top_cpu": [{"comm": [], "cpu": {}}]}, "top_cpu", [{}], "top_cpu.comm"),
+    ({"top_cpu": [{"comm": [], "cpu": 1}]}, "top_cpu", [{"cpu": 1}], "top_cpu.comm"),
+    ({"top_cpu": [{"comm": "a", "cpu": None}, {"comm": "b", "cpu": 0}]}, "top_cpu", [{"comm": "b", "cpu": 0}], "top_cpu"),
+    *(({"backup_server": {"repos": [{**R, "name": v}, R]}}, "backup_server.repos", [R], "backup_server.repos")
+      for v in (None, {}, "__proto__")),
+    ({"backup_server": {"repos": [{"name": 7}]}}, "backup_server.repos", [{"name": "7"}], ""),
+    *(({"extras": {"backup-server": {"restic": {}, "repos": v}}}, "extras.backup-server", left, "extras.backup-server.repos")
+      for v, left in (([None], {}), ({"a": None, "b": {"check_ts": "x", "z": 1}}, {"repos": {"b": {"z": 1}}}))),
+    ({"extras": {"backup-runs": {"runs": [None, {"add": {}, "st": 1}]}}}, "extras.backup-runs", {"runs": [{"st": 1}]},
+     "extras.backup-runs.runs"),
+    ({"extras": {"web-rate": {"logs": "x"}}}, "extras.web-rate", {}, "extras.web-rate.logs"),
+    ({"extras": {"queues": {"brokers": [{"queues": [{"ready": {}}]}]}}}, "extras.queues", {"brokers": [{"queues": [{}]}]},
+     "extras.queues.brokers.queues.ready"),
+    ({"extras": {"disk-health": {"missing": [{"dev": {}}]}}}, "extras.disk-health", {"missing": [{}]},
+     "extras.disk-health.missing.dev"),
+    ({"extras": {"gitlab": {"instances": [{"au": {"history": "x"}, "sched": [{"skip": 5}], "bk": {"total": {}, "last": {"skipped": {}, "size": "x"}},
+                                           "bbm": {"list": [None, {"job": {}, "table": "t"}]}}]}}}, "extras.gitlab",
+     {"instances": [{"au": {"history": []}, "sched": [{"skip": "5"}], "bk": {"last": {}}, "bbm": {"list": [{"table": "t"}]}}]},
+     "extras.gitlab.instances.au.history"),
+    # старый helper не слал историю и миграции: страница получает пустой список, пометки нет
+    ({"extras": {"gitlab": {"instances": [{"au": {}, "bbm": {"list": None}}]}}}, "extras.gitlab",
+     {"instances": [{"au": {"history": []}, "bbm": {"list": []}, "sched": []}]}, ""),
     ({"os_upd": {"kernel": {}, "reboot_pkgs": "x"}}, "os_upd", {}, "os_upd.kernel"),
 ]
 
@@ -85,7 +105,7 @@ def test_shape_matches_the_agent():
         for part in path.replace("[]", "").split("."):
             t = types[t][part].lstrip("[]*")
         for kind, names in kinds.items():
-            for f in names.split():
+            for f in names.split() if kind != "r" else ():
                 go = types[t][f]
                 ok = {"s": go == "string", "n": go in num, "l": go == "[]string",
                       "o": go.startswith("[]") and go[2:] in types}[kind]
