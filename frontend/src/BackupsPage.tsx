@@ -54,6 +54,7 @@ import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_ST
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
+import { inTurn } from './inTurn'
 import { readReq } from './readMark'
 import type { Sent } from './keptWrites'
 import { useLive } from './useLive'
@@ -88,6 +89,16 @@ function coverageLine(audit: BackupAudit[], selfDb: boolean, t: (k: string, p?: 
   return [okDb && t('бэкапится баз: {n}', { n: okDb }), ownDb && t('бэкапите сами: {n}', { n: ownDb })].filter(Boolean).join(', ')
 }
 
+// Команда бэкапа ноде: в очередь после предыдущих, и только пока вход тот же. Зависший запрос
+// обрывается и очередь дальше не держит
+function sendCommand(serverId: number, body: Parameters<typeof backupCommand>[1]): Promise<BackupCommand> {
+  const token = getToken()
+  return inTurn(serverId, () => {
+    if (getToken() !== token) throw new DOMException('Session changed', 'AbortError')
+    return backupCommand(serverId, body, AbortSignal.timeout(30_000))
+  })
+}
+
 // signal - блок с кнопкой ушел с экрана: закрыли карточку или перешли в другой ее раздел. Команда
 // уже у агента и доработает сама, а ждать ее итог (до 24 с) некому: опрос статуса прекращается.
 // onChanged при этом зовется сразу: это load страницы через usePoll (ушла и страница - запроса нет),
@@ -97,7 +108,7 @@ async function runAndWait(
   body: Parameters<typeof backupCommand>[1],
   signal?: AbortSignal,
 ): Promise<BackupCommand> {
-  const c = await backupCommand(serverId, body)
+  const c = await sendCommand(serverId, body)
   signal?.throwIfAborted()
   return waitCommand(c, () => backupCommandStatus(serverId, c.id), 60, signal, 400)
 }
@@ -466,7 +477,7 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       },
     ].filter((x) => !!x).map((x) => ({ ...x, cmd: undefined as Promise<BackupCommand> | undefined, mark: undefined as Sent | undefined, over: false }))
     type Write = (typeof writes)[number]
-    const post = (w: Write) => (w.cmd ??= backupCommand(s.id, w.body))
+    const post = (w: Write) => (w.cmd ??= sendCommand(s.id, w.body))
     let left = false
     const leave = () => {
       if (getToken() !== token) return // вышли из учетки

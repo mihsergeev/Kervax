@@ -4018,9 +4018,10 @@ export function backupCommand(
         dump_keep?: number
         dump_minfree?: number
       },
+  signal?: AbortSignal,
 ): Promise<BackupCommand> {
   return api<BackupCommand>(`/api/servers/${serverId}/backup/command`, {
-    method: 'POST',
+    method: 'POST', signal,
     body: JSON.stringify(body),
   })
 }

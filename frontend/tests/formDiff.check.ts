@@ -11,6 +11,7 @@ import {
   changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
   NAMES, rebase, type Live, type LiveSpec, type Mark,
 } from '../src/formDiff'
+import { inTurn } from '../src/inTurn'
 import { KEEP, keepWrite, keptWrite, onWrite, seenWrite, sendWrite, stepWrite } from '../src/keptWrites'
 import { markRead, nextReq, readReq } from '../src/readMark'
 import { setToken } from '../src/sessionToken'
@@ -335,9 +336,24 @@ const clip = async () => {
   return { none, denied, ok: await copyText('cmd'), got }
 }
 
-Promise.all([clip(), overview()]).then(([clipboard, ov]) =>
+// запросы одному серверу: второй ждет ответа на первый, упавший третий четвертый не держит, другой
+// сервер идет сам по себе
+const turn = async () => {
+  const log: string[] = []
+  const go = (id: number, name: string, ms: number, bad = false) => inTurn(id, async () => {
+    log.push(name)
+    await new Promise((r) => setTimeout(r, ms))
+    log.push(`${name}.`)
+    if (bad) throw new Error(name)
+    return name
+  }).catch((e: Error) => `! ${e.message}`)
+  const out = await Promise.all([go(1, 'a', 40), go(1, 'b', 0), go(1, 'c', 0, true), go(1, 'd', 0), go(2, 'x', 0)])
+  return { out, one: log.filter((x) => !x.startsWith('x')).join(' '), other: log.indexOf('x.') < log.indexOf('a.') }
+}
+
+Promise.all([clip(), overview(), turn()]).then(([clipboard, ov, turns]) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, kept, guard, maint, access,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

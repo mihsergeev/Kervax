@@ -146,6 +146,14 @@ def test_refused_write_keeps_the_previous_one(result):
     assert "w.mark?.undo()" in save and "toastError(text)" in save
 
 
+def test_commands_go_to_one_node_in_turn(result):
+    """Первый запрос задержался, второй его обогнал: нода получала пути в обратном порядке"""
+    assert result["turns"] == {"out": ["a", "b", "! c", "d", "x"], "one": "a a. b b. c c. d d.", "other": True}
+    page = src("BackupsPage.tsx")
+    assert "return inTurn(serverId, () => {" in page and "(w.cmd ??= sendCommand(s.id, w.body))" in page
+    assert "const c = await sendCommand(serverId, body)" in page
+
+
 def test_report_between_two_writes_keeps_the_second(result):
     """Отчет снят между двумя своими записями и несет чужую правку: вторая запись пропадала из поля и из
     следующей записи"""
