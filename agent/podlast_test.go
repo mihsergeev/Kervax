@@ -283,7 +283,7 @@ func TestKubeSectionsUnread(t *testing.T) {
 		complete bool
 		n        int
 	}{{0, 0, true, 1}, {503, time.Minute, false, 1}, {503, staleKeep + time.Minute, false, 0}, {0, staleKeep + 2*time.Minute, true, 1},
-		{403, staleKeep + 3*time.Minute, false, -1}} {
+		{403, staleKeep + 3*time.Minute, false, -1}, {0, staleKeep + 4*time.Minute, true, 1}} {
 		code.Store(c.code)
 		ki := collectKube()
 		keepKubeSections(ki, now.Add(c.at))
@@ -300,6 +300,25 @@ func TestKubeSectionsUnread(t *testing.T) {
 			t.Errorf("%s не уходит: %s", k, b)
 		}
 	}
+}
+
+// Старые права kube-setup: на HTTPRoute 403. Это ответ, иначе удаленный сайт кластера панель держала бы сутки
+func TestKubeRoutesForbidden(t *testing.T) {
+	for _, c := range []struct {
+		code int
+		want bool
+	}{{403, true}, {404, true}, {503, false}} {
+		kubeStand(t, func(r *http.Request) (string, int, bool) {
+			if strings.HasSuffix(r.URL.Path, "/httproutes") {
+				return "", c.code, false
+			}
+			return "", 0, false
+		})
+		if ki := collectKube(); ki.RoutesComplete != c.want {
+			t.Errorf("HTTPRoute %d: routes_complete %v", c.code, ki.RoutesComplete)
+		}
+	}
+	keepKubeSections(nil, time.Now())
 }
 
 // Пароль значением флага и адрес, обрезанный до "@": в причине падения их быть не должно

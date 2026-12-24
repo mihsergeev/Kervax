@@ -7461,7 +7461,8 @@ func collectKube() *kubeInfo {
 	// домены маршрутов кластера: стандартный Ingress + Gateway API HTTPRoute
 	ingHosts, ingRoutes, ingErr := kubeIngressHosts(cl, kc)
 	gwHosts, gwRoutes, gwErr := kubeGatewayHosts(cl, kc)
-	ki.RoutesComplete = ingErr == nil && (gwErr == nil || errors.Is(gwErr, kubeCode(http.StatusNotFound)))
+	// 403 на HTTPRoute (права старого kube-setup) - ответ, как и 404: этих маршрутов агент не видел никогда
+	ki.RoutesComplete = ingErr == nil && !kubeSilent(gwErr)
 	// половина маршрутов - не маршруты: по ней панель назвала бы не те сайты
 	if ki.routesRead = !kubeSilent(ingErr) && !kubeSilent(gwErr); ki.routesRead {
 		ki.ingressHosts = mergeSites(ingHosts, gwHosts)
