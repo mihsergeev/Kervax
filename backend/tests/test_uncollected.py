@@ -169,3 +169,17 @@ def test_run_of_a_unit_without_metric_is_kept():
     rep = {"backup": dict(base)}  # агент ответил: юнит не запускался
     uncollected.carry({"backup": {**base, **run}}, rep, 1000)
     assert rep["backup"] == base
+
+
+def test_recheck_moves_or_drops_the_kept_mark():
+    prev = {"kube": {**KUBE, **SILENT, "nodeports": KUBE["nodeports"]}, "web_services": [], uncollected.KEPT: {"nodeports": 10, "volumes": 10}}
+    read = {**prev, "kube": dict(KUBE)}  # разовая проверка прочитала кластер целиком
+    uncollected.carry(prev, read, 1000)
+    assert uncollected.KEPT not in read
+    other = dict(prev)  # проверяли другое: срок идет дальше
+    uncollected.carry(prev, other, 1000)
+    assert other[uncollected.KEPT] == {"nodeports": 10, "volumes": 10}
+    # раздел замолчал снова: сутки считаются заново
+    again = {"kube": dict(SILENT), "web_services": []}
+    uncollected.carry(read, again, 50 + uncollected.KEEP)
+    assert again["kube"]["nodeports"] and again[uncollected.KEPT]["nodeports"] == 50 + uncollected.KEEP

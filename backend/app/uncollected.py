@@ -28,7 +28,8 @@ def sources(rep: object) -> set[str]:
 def carry(prev: object, rep: dict, now_ts: float) -> None:
     """Неузнанное в новом отчете (на месте) - из прежнего отчета prev."""
     prev, miss = prev if isinstance(prev, dict) else {}, sources(rep)
-    rep.pop(KEY, None)
+    for k in (KEY, KEPT):  # rep бывает копией prev (разовая проверка): прежние метки не его
+        rep.pop(k, None)
     if miss:
         rep[KEY] = sorted(miss)
     for k in miss & {"backup", "llm", "services"}:
@@ -41,10 +42,14 @@ def carry(prev: object, rep: dict, now_ts: float) -> None:
     kube, was = rep.get("kube"), prev.get("kube")
     if not isinstance(kube, dict) or not kube.get("present") or not isinstance(was, dict):
         return
-    since, kept = prev.get(KEPT) if isinstance(prev.get(KEPT), dict) else {}, {}
+    since, kept = _times(prev, KEPT), {}
+    if kube == was:  # разовая проверка кластер не читала: разделы и их сроки прежние
+        if since:
+            rep[KEPT] = since
+        return
     for k, flag in _KUBE.items():
         at = since.get(k, now_ts)
-        if kube.get(flag) is not False or not isinstance(at, (int, float)) or now_ts - at > KEEP:
+        if kube.get(flag) is not False or now_ts - at > KEEP:
             continue
         # домены маршрутов держит и web_services: по ним мониторы находят сервер сайта
         webs = _routed(prev) if k == "route_hosts" and not _routed(rep) else []
@@ -57,6 +62,11 @@ def carry(prev: object, rep: dict, now_ts: float) -> None:
             _keep_sites(rep["web_services"], webs)
     if kept:
         rep[KEPT] = kept
+
+
+def _times(rep: object, key: str) -> dict[str, float]:
+    v = rep.get(key) if isinstance(rep, dict) else None
+    return {k: t for k, t in v.items() if isinstance(t, (int, float)) and not isinstance(t, bool)} if isinstance(v, dict) else {}
 
 
 def _routed(rep: dict) -> list[dict]:
