@@ -2396,8 +2396,8 @@ export type BackupInfo = {
   restic_found: boolean
   restic_version?: string
   configured: boolean
-  timer_enabled: boolean
-  timer_active: boolean
+  timer_enabled: boolean | null // null - systemd на ноде не ответил, не знаем (агент 2.83)
+  timer_active: boolean | null
   service_result?: string
   metric_present: boolean
   dumps?: DumpStat[] // включённые дампы СУБД: состояние (файлы/место/когда/сколько хранить)

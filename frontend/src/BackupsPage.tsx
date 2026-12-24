@@ -1300,7 +1300,7 @@ function BackupModal({
                     {(b.started_ts || 0) > 0 && b.last_backup_ts && row(t('Окно бэкапа'),
                       `${hm(b.started_ts!)} → ${hm(b.last_backup_ts)}`)}
                     {row(t('Пропущен (лок занят)'), b.skipped ? t('да') : '—')}
-                    {row(t('Таймер'), `${b.timer_enabled ? t('включён') : t('выключен')} · ${b.timer_active ? t('активен') : t('неактивен')}`)}
+                    {row(t('Таймер'), `${b.timer_enabled == null ? t('неизвестно') : b.timer_enabled ? t('включён') : t('выключен')} · ${b.timer_active == null ? t('неизвестно') : b.timer_active ? t('активен') : t('неактивен')}`)}
                     {b.service_result && row(t('Сервис'), b.service_result)}
                     {/* объёмы: дампы БД (что кладём на диск перед restic) + физический размер репо
                         на бэкап-сервере (вся история, дедуп+сжатие). Логический размер снапшота требует
@@ -1519,7 +1519,8 @@ function RestoreInfo({ server: s }: { server: Server }) {
 
 // systemd-таймер бэкапа → иконка + подпись + тон (для строки клиента)
 function timerBits(b: BackupInfo, t: (k: string) => string): { icon: string; text: string; tone: string } {
-  if (!b.timer_enabled) return { icon: '⚪', text: t('таймер выкл'), tone: 'muted' }
+  if (b.timer_enabled === false) return { icon: '⚪', text: t('таймер выкл'), tone: 'muted' }
+  if (b.timer_enabled == null || b.timer_active == null) return { icon: '⚪', text: t('неизвестно'), tone: 'muted' }
   if (!b.timer_active) return { icon: '🟡', text: t('неактивен'), tone: 't-degraded' }
   return { icon: '🟢', text: t('активен'), tone: 't-up' }
 }
