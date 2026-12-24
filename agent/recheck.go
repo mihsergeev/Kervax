@@ -165,7 +165,10 @@ func collectAlertRecheck(t alertRecheckTask) (map[string]json.RawMessage, error)
 		if json.Unmarshal(snap["inspect"], &cfg) != nil || len(cfg.BackupConfig) == 0 || len(cfg.CustomBackups) == 0 {
 			return nil, fmt.Errorf("backup inspection unavailable")
 		}
-		bi := collectBackup()
+		bi, known := collectBackup()
+		if !known {
+			return nil, fmt.Errorf("backup state unavailable: systemd does not respond")
+		}
 		if bi == nil {
 			bi = &backupInfo{}
 		}

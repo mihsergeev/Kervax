@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -230,6 +231,9 @@ type report struct {
 	// меняет). Панель по ним подсказывает, что дописать в юнит на ноде. Расширяемо:
 	// новая фича, требующая юнита → новый ключ здесь + в install.sh + в реестре панели.
 	Caps map[string]bool `json:"caps,omitempty"`
+	// 2.83: источники (backup, clock, disks, llm, services), которые молчат дольше staleKeep или с самого
+	// старта агента. Их данных в отчете нет или они старые: по ним нельзя ни закрывать, ни открывать
+	Uncollected []string `json:"uncollected,omitempty"`
 
 	// Почему не поехало самообновление. Агент отказывает безопасно — но раньше
 	// молча: причина оставалась в journalctl ноды, а панель показывала лишь
@@ -356,9 +360,9 @@ type backupInfo struct {
 	Present       bool   `json:"present"`
 	ResticFound   bool   `json:"restic_found"`
 	ResticVersion string `json:"restic_version,omitempty"`
-	Configured    bool   `json:"configured"` // есть systemd timer/service бэкапа
-	TimerEnabled  bool   `json:"timer_enabled"`
-	TimerActive   bool   `json:"timer_active"`
+	Configured    bool   `json:"configured"`    // есть systemd timer/service бэкапа
+	TimerEnabled  *bool  `json:"timer_enabled"` // null - systemd не ответил, не знаем
+	TimerActive   *bool  `json:"timer_active"`
 	ServiceResult string `json:"service_result,omitempty"` // success/failed/… (последний прогон)
 	MetricPresent bool   `json:"metric_present"`
 	Success       *int   `json:"success,omitempty"`        // 1/0 из метрики (nil = метрики нет)
@@ -5308,22 +5312,40 @@ func collect(prev sample, until time.Time) (report, sample) {
 	}
 	// друг от друга не зависят и ждут каждый своего: вместе, а не по очереди
 	waitDocker, waitKube := dockerPart.start(collectDocker), kubePart.start(collectKube)
-	waitBackup, waitClock := backupPart.start(collectBackup), clockPart.start(collectClock)
+	waitBackup, waitUnits := backupPart.start(findBackup), unitsPart.start(askBackupUnits)
+	waitClock := clockPart.start(collectClock)
 	waitDisks := disksPart.start(disks)
 	mi := meminfo()
 	host, _ := os.Hostname()
 	memTotal := mi["MemTotal"]
 	memUsed := memTotal - mi["MemAvailable"]
-	dk, ok := waitDocker(until) // один раз: нужен и для Docker, и для детекта бэкап-сервера
-	if !ok {
+	var missed []string         // report.Uncollected
+	dk, st := waitDocker(until) // один раз: нужен и для Docker, и для детекта бэкап-сервера
+	if st != partFresh {
 		was := dk
 		if dk = (&dockerInfo{Present: true}); was != nil {
 			dk.Version, dk.Compose = was.Version, was.Compose
 		}
 	}
-	bi, _ := waitBackup(until)
-	clock, _ := waitClock(until)
-	mounted, _ := waitDisks(until)
+	bf, st := waitBackup(until)
+	bu, ust := waitUnits(until)
+	if ust == partGone {
+		bu = backupUnits{}
+	}
+	bi, known := mergeBackup(bf, bu)
+	if st == partGone || !known {
+		missed = append(missed, "backup")
+	}
+	cs, st := waitClock(until)
+	if st == partGone || !cs.known {
+		cs.ci, missed = nil, append(missed, "clock")
+	}
+	// устаревший список дисков уходит вместе с пометкой: пустой панель до 1.8.222 поняла бы как "разделов
+	// больше нет" и закрыла бы прогноз заполнения и алерт диска на сервере бэкапов
+	mounted, st := waitDisks(until)
+	if st == partGone {
+		missed = append(missed, "disks")
+	}
 	if dk != nil && procFullyVisible() {
 		dindScan(dk.Containers, cur.procs, "/proc", "/sys/fs/cgroup", procUptime())
 	}
@@ -5356,12 +5378,12 @@ func collect(prev sample, until time.Time) (report, sample) {
 		Docker:        dk,
 		Backup:        bi,
 		SetupVersions: collectSetupVersions(),
-		Clock:         clock,
+		Clock:         cs.ci,
 		DNS:           dnsLatest.Load(),
 		Extras:        collectExtras(),
 	}
 	// kube собираем в переменную: он же нужен для скрейпа сервисов (podIP есть только там)
-	if r.Kube, ok = waitKube(until); !ok {
+	if r.Kube, st = waitKube(until); st != partFresh {
 		r.Kube = &kubeInfo{Present: true, Flavor: kubeFlavor()}
 	}
 	now := time.Now()
@@ -5385,9 +5407,15 @@ func collect(prev sample, until time.Time) (report, sample) {
 	waitServices := servicesPart.start(func() []serviceInfo {
 		return append(collectServices(dk, kube), collectQdrantServices(dk, kube, cur.procs, "/proc")...)
 	})
-	r.LLM, _ = waitLLM(until)
-	found, ok := waitServices(until)
-	if old, stale := keptServices.pick(found, ok && dkOK && kubeOK, now); stale {
+	if r.LLM, st = waitLLM(until); st == partGone {
+		r.LLM, missed = nil, append(missed, "llm")
+	}
+	found, st := waitServices(until)
+	if st == partGone { // прежние, как и диски: пустой список панель поймет как "очередь удалили"
+		missed = append(missed, "services")
+	}
+	r.Uncollected = missed
+	if old, stale := keptServices.pick(found, st == partFresh && dkOK && kubeOK, now); stale {
 		found = keepServices(found[:len(found):len(found)], old)
 	}
 	r.Services = found
@@ -5410,11 +5438,11 @@ func collect(prev sample, until time.Time) (report, sample) {
 	r.TCP = tcpRate(cur.tcp, prev.tcp, cur.at.Sub(prev.at).Seconds())
 	if r.TCP != nil {
 		tcp := *r.TCP
-		peers, ok := peersPart.start(func() tcpPeers {
+		peers, st := peersPart.start(func() tcpPeers {
 			top, total := retransPeers(&tcp)
 			return tcpPeers{top, total}
 		})(until)
-		if ok {
+		if st == partFresh {
 			r.TCP.Peers, r.TCP.PeersTotal = peers.top, peers.total
 		}
 	}
@@ -5596,13 +5624,13 @@ func dnsLoop(panelURL string) {
 // collectClock — статус синхронизации времени через timedatectl (read-only, unprivileged).
 // Оффсет от демона не читаем: реальный сдвиг меряет панель по clock_unix. Здесь — синхрон/
 // демон, чтобы отличить «часы уехали, но демон есть» от «синхронизировать нечем».
-func collectClock() *clockInfo {
+func collectClock() clockSeen {
 	// только через cmdOut: голый exec.Command отдаёт детям NOTIFY_SOCKET, и systemd-утилиты
 	// пишут в него, а он при NotifyAccess=main их отвергает — журнал забивался строками
 	// «Got notification message from PID …» (7 штук за цикл: timedatectl + шесть is-active)
-	out := busOut(5*time.Second, "timedatectl", "show")
+	out, known := busAnswer(5*time.Second, "timedatectl", "show")
 	if out == "" {
-		return nil // не systemd/нет timedatectl — блок не шлём
+		return clockSeen{known: known} // не systemd/нет timedatectl — блок не шлём
 	}
 	ci := &clockInfo{}
 	for _, ln := range strings.Split(out, "\n") {
@@ -5619,12 +5647,23 @@ func collectClock() *clockInfo {
 	}
 	// активный демон времени — для диагноза «синхронизировать нечем» (пусто = ни один не жив)
 	for _, svc := range []string{"systemd-timesyncd", "chronyd", "chrony", "ntpd", "ntpsec", "openntpd"} {
-		if busOut(5*time.Second, "systemctl", "is-active", svc) == "active" {
-			ci.Service = svc
+		a, ok := busAnswer(5*time.Second, "systemctl", "is-active", svc)
+		if a == "active" {
+			ci.Service, known = svc, true
 			break
 		}
+		known = known && ok
 	}
-	return ci
+	if !known {
+		return clockSeen{}
+	}
+	return clockSeen{ci, true}
+}
+
+// clockSeen - блок часов; known=false - systemd не ответил, и без блока это "не знаем", а не "его нет"
+type clockSeen struct {
+	ci    *clockInfo
+	known bool
 }
 
 const reportExtrasDir = "/var/lib/kervax/report.d"
@@ -9332,10 +9371,7 @@ func metricVal(content, name string) (float64, bool) {
 // readResticMetrics — самый свежий *.prom с restic_last_backup_* (по timestamp).
 func readResticMetrics(bi *backupInfo) {
 	var best int64 = -1
-	for _, d := range []string{
-		"/var/lib/node_exporter/textfile_collector",
-		"/var/lib/prometheus/node-exporter",
-	} {
+	for _, d := range resticPromDirs {
 		ents, _ := os.ReadDir(d)
 		for _, e := range ents {
 			if !strings.HasSuffix(e.Name(), ".prom") {
@@ -9461,87 +9497,53 @@ type dumpStat struct {
 }
 
 // collectBackup — nil, если следов restic-бэкапа нет (секции в панели не будет).
-func collectBackup() *backupInfo {
-	bins := []string{"/usr/local/lib/.restic/restic", "/usr/bin/restic", "/usr/local/bin/restic"}
-	timers := []string{"systemd-rest.timer", "restic-backup.timer", "restic.timer"}
+// false - есть ли бэкап, не узнали.
+func collectBackup() (*backupInfo, bool) {
+	return mergeBackup(findBackup(), askBackupUnits())
+}
+
+// Где искать restic, юниты и метрики. var: тесты подменяют пути
+var (
+	resticBins     = []string{"/usr/local/lib/.restic/restic", "/usr/bin/restic", "/usr/local/bin/restic"}
+	backupUnitDir  = "/etc/systemd/system"
+	backupUnitDirs = []string{backupUnitDir, "/usr/lib/systemd/system", "/lib/systemd/system"}
+	resticPromDirs = []string{"/var/lib/node_exporter/textfile_collector", "/var/lib/prometheus/node-exporter"}
+)
+
+var backupTimers = []string{"systemd-rest.timer", "restic-backup.timer", "restic.timer"}
+
+// backupFound - бэкап по файлам ноды, без единой команды: виден и при зависшем systemd. Есть ли бэкап,
+// когда и чем кончился последний прогон (метрика), решается здесь.
+type backupFound struct {
+	bi                     backupInfo
+	restic, timer, service string
+	config                 bool
+}
+
+func findBackup() backupFound {
 	services := []string{"systemd-rest.service", "restic-backup.service", "restic.service"}
 	configs := []string{"/etc/systemd-resta.conf", "/etc/systemd-rest.conf", "/etc/restic.env", "/etc/restic-backup.env"}
-
-	bi := &backupInfo{}
-	for _, p := range bins {
+	var f backupFound
+	for _, p := range resticBins {
 		if fi, err := os.Stat(p); err == nil && fi.Mode()&0o111 != 0 {
-			bi.ResticFound = true
-			bi.ResticVersion = firstLine(cmdOut(3*time.Second, p, "version"))
+			f.restic = p
 			break
 		}
 	}
-	var timerUnit string
-	for _, t := range timers {
-		if fileExists("/etc/systemd/system/"+t) || strings.Contains(busOut(3*time.Second, "systemctl", "list-unit-files", "--no-legend", t), t) {
-			timerUnit = t
+	for _, t := range backupTimers {
+		if slices.ContainsFunc(backupUnitDirs, func(d string) bool { return fileExists(filepath.Join(d, t)) }) {
+			f.timer = t
 			break
 		}
 	}
-	if timerUnit != "" {
-		bi.Configured = true
-		bi.TimerEnabled = busOut(3*time.Second, "systemctl", "is-enabled", timerUnit) == "enabled"
-		bi.TimerActive = busOut(3*time.Second, "systemctl", "is-active", timerUnit) == "active"
-	}
-	var serviceUnit string
 	for _, s := range services {
-		if fileExists("/etc/systemd/system/" + s) {
-			serviceUnit = s
-			bi.ServiceResult = systemctlShow(s, "Result")
+		if fileExists(filepath.Join(backupUnitDir, s)) {
+			f.service = s
 			break
 		}
 	}
-	configFound := false
-	for _, f := range configs {
-		if fileExists(f) {
-			configFound = true
-			break
-		}
-	}
-	readResticMetrics(bi)
-	// метрики нет (старая ансибл-раскладка её не пишет) → берём время прогона из systemd,
-	// иначе панель показывала бы «—» и не видела протухания у полностью рабочего бэкапа
-	if !bi.MetricPresent && serviceUnit != "" {
-		backupFromSystemd(bi, serviceUnit)
-	}
-	// полная длительность (дампы + restic) — всегда из systemd, даже когда время берём из
-	// prom-метрики: та знает только restic-фазу, а нам нужно сколько шёл весь запуск
-	if serviceUnit != "" {
-		fullBackupTiming(bi, serviceUnit)
-	}
-
-	// helper может стоять и БЕЗ файлового бэкапа — тогда единственный признак это его
-	// конфиг-файл, где лежат manageable и включённые ЛОКАЛЬНЫЕ дампы (свой таймер).
-	// Раньше блок в таком случае не отправлялся вовсе: панель не видела ни helper'а,
-	// ни снятых дампов и предлагала поставить то, что уже стоит.
-	helperCfg := fileExists(backupConfigFile)
-	bi.Present = bi.ResticFound || bi.Configured || configFound || bi.MetricPresent || helperCfg
-	if !bi.Present {
-		return nil
-	}
-	// Заметки — только про СЛОМАННЫЙ файловый бэкап. Если блок отдаём лишь ради helper'а
-	// и локальных дампов, «restic не найден» читалось бы как поломка, хотя файлового
-	// бэкапа тут и не планировалось.
-	if bi.ResticFound || bi.Configured || configFound || bi.MetricPresent {
-		if !bi.ResticFound {
-			bi.Notes = append(bi.Notes, "restic бинарь не найден")
-		}
-		if timerUnit == "" {
-			bi.Notes = append(bi.Notes, "таймер бэкапа не найден")
-		}
-		if !bi.MetricPresent {
-			if bi.TsSource == "systemd" {
-				bi.Notes = append(bi.Notes,
-					"метрики restic нет (старый runner) — время и длительность взяты из systemd")
-			} else {
-				bi.Notes = append(bi.Notes, "метрика restic не найдена")
-			}
-		}
-	}
+	f.config = slices.ContainsFunc(configs, fileExists)
+	readResticMetrics(&f.bi)
 	// обогащение конфигом (Фаза 2): его пишет root-таймер (backup-setup.sh) в файл,
 	// т.к. агент под NoNewPrivileges не может sudo. Без файла — бэкап виден по статусу,
 	// просто без управления.
@@ -9557,17 +9559,112 @@ func collectBackup() *backupInfo {
 			Dumps         []dumpStat `json:"dumps"`
 		}
 		if json.Unmarshal(b, &cfg) == nil && cfg.Manageable {
-			bi.Manageable = true
-			bi.HelperVersion = cfg.HelperVersion
-			bi.Mode = cfg.Mode
-			bi.Schedule = cfg.Schedule
-			bi.Includes = cfg.Includes
-			bi.Excludes = cfg.Excludes
-			bi.RepoDest = cfg.RepoDest
-			bi.Dumps = cfg.Dumps
+			f.bi.Manageable = true
+			f.bi.HelperVersion = cfg.HelperVersion
+			f.bi.Mode = cfg.Mode
+			f.bi.Schedule = cfg.Schedule
+			f.bi.Includes = cfg.Includes
+			f.bi.Excludes = cfg.Excludes
+			f.bi.RepoDest = cfg.RepoDest
+			f.bi.Dumps = cfg.Dumps
 		}
 	}
-	return bi
+	return f
+}
+
+// backupUnits - то, что о бэкапе говорят команды: restic и systemd. Нулевое значение - не ответили
+type backupUnits struct {
+	version         string
+	timer           string // таймер не из файлов backupUnitDirs: его видит только systemd
+	known           bool   // есть ли такой таймер, systemd ответил
+	enabled, active *bool
+	bi              backupInfo // итог и время последнего запуска юнита
+}
+
+func askBackupUnits() backupUnits {
+	f := findBackup()
+	u := backupUnits{timer: f.timer, known: true}
+	if f.restic != "" {
+		u.version = firstLine(cmdOut(3*time.Second, f.restic, "version"))
+	}
+	if u.timer == "" {
+		for _, t := range backupTimers {
+			out, ok := busAnswer(3*time.Second, "systemctl", "list-unit-files", "--no-legend", t)
+			if strings.Contains(out, t) {
+				u.timer, u.known = t, true
+				break
+			}
+			u.known = u.known && ok
+		}
+	}
+	if u.timer != "" {
+		u.enabled = busIs("enabled", "systemctl", "is-enabled", u.timer)
+		// ссылку, по которой таймер стартует с системой, видно и без systemd
+		if u.enabled == nil && fileExists(filepath.Join(backupUnitDir, "timers.target.wants", u.timer)) {
+			on := true
+			u.enabled = &on
+		}
+		u.active = busIs("active", "systemctl", "is-active", u.timer)
+	}
+	if f.service != "" {
+		u.bi.ServiceResult = systemctlShow(f.service, "Result")
+		// метрики нет (старая ансибл-раскладка её не пишет) → берём время прогона из systemd,
+		// иначе панель показывала бы «—» и не видела протухания у полностью рабочего бэкапа.
+		// Без итога время не отдаем: панель прочла бы пустой итог как "не упал"
+		if !f.bi.MetricPresent && u.bi.ServiceResult != "" {
+			backupFromSystemd(&u.bi, f.service)
+		}
+		// полная длительность (дампы + restic) — всегда из systemd, даже когда время берём из
+		// prom-метрики: та знает только restic-фазу, а нам нужно сколько шёл весь запуск
+		fullBackupTiming(&u.bi, f.service)
+	}
+	return u
+}
+
+// mergeBackup - блок бэкапа из того, что на диске, и того, что сказал systemd. false - есть ли бэкап,
+// по файлам не видно, а systemd молчит.
+func mergeBackup(f backupFound, u backupUnits) (*backupInfo, bool) {
+	bi := f.bi
+	timer := f.timer
+	if timer == "" {
+		timer = u.timer
+	}
+	bi.ResticFound, bi.ResticVersion, bi.Configured = f.restic != "", u.version, timer != ""
+	bi.TimerEnabled, bi.TimerActive = u.enabled, u.active
+	bi.ServiceResult, bi.FullDurationSec, bi.StartedTs = u.bi.ServiceResult, u.bi.FullDurationSec, u.bi.StartedTs
+	if !bi.MetricPresent && u.bi.TsSource != "" {
+		bi.LastBackupTs, bi.DurationSec, bi.TsSource = u.bi.LastBackupTs, u.bi.DurationSec, u.bi.TsSource
+	}
+	known := u.known || bi.Configured || bi.ResticFound && bi.MetricPresent
+	// helper может стоять и БЕЗ файлового бэкапа — тогда единственный признак это его
+	// конфиг-файл, где лежат manageable и включённые ЛОКАЛЬНЫЕ дампы (свой таймер).
+	// Раньше блок в таком случае не отправлялся вовсе: панель не видела ни helper'а,
+	// ни снятых дампов и предлагала поставить то, что уже стоит.
+	helperCfg := fileExists(backupConfigFile)
+	bi.Present = bi.ResticFound || bi.Configured || f.config || bi.MetricPresent || helperCfg
+	if !bi.Present {
+		return nil, known
+	}
+	// Заметки — только про СЛОМАННЫЙ файловый бэкап. Если блок отдаём лишь ради helper'а
+	// и локальных дампов, «restic не найден» читалось бы как поломка, хотя файлового
+	// бэкапа тут и не планировалось.
+	if bi.ResticFound || bi.Configured || f.config || bi.MetricPresent {
+		if !bi.ResticFound {
+			bi.Notes = append(bi.Notes, "restic бинарь не найден")
+		}
+		if timer == "" && u.known {
+			bi.Notes = append(bi.Notes, "таймер бэкапа не найден")
+		}
+		if !bi.MetricPresent {
+			if bi.TsSource == "systemd" {
+				bi.Notes = append(bi.Notes,
+					"метрики restic нет (старый runner) — время и длительность взяты из systemd")
+			} else {
+				bi.Notes = append(bi.Notes, "метрика restic не найдена")
+			}
+		}
+	}
+	return &bi, known
 }
 
 // Привилегированные бэкап-операции идут ЧЕРЕЗ ФАЙЛЫ, а не sudo: агент под

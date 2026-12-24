@@ -35,16 +35,27 @@ type part[T any] struct {
 	mu   sync.Mutex
 	run  *partRun[T]
 	last T // последний готовый результат
+	at   time.Time
 }
+
+// partState - что отдал источник: свежее, прежнее (не старше staleKeep) или неизвестно - прежнего нет
+// или оно устарело. Устаревшее отдается тоже, но свежим его считать нельзя (report.Uncollected).
+type partState int
+
+const (
+	partFresh partState = iota
+	partKept
+	partGone
+)
 
 type partRun[T any] struct {
 	done chan struct{}
 	val  T
 }
 
-// start запускает сбор (или присоединяется к незаконченному) и возвращает ожидание: результат и true,
-// а к сроку не готов - последний готовый и false
-func (p *part[T]) start(f func() T) func(until time.Time) (T, bool) {
+// start запускает сбор (или присоединяется к незаконченному) и возвращает ожидание: результат, а
+// к сроку не готов - последний готовый и насколько ему можно верить
+func (p *part[T]) start(f func() T) func(until time.Time) (T, partState) {
 	p.mu.Lock()
 	r := p.run
 	if r == nil {
@@ -53,28 +64,31 @@ func (p *part[T]) start(f func() T) func(until time.Time) (T, bool) {
 		go func() {
 			v := f()
 			p.mu.Lock()
-			r.val, p.last, p.run = v, v, nil
+			r.val, p.last, p.at, p.run = v, v, time.Now(), nil
 			p.mu.Unlock()
 			close(r.done)
 		}()
 	}
 	p.mu.Unlock()
-	return func(until time.Time) (T, bool) {
+	return func(until time.Time) (T, partState) {
 		t := time.NewTimer(time.Until(until))
 		defer t.Stop()
 		select {
 		case <-r.done:
-			return r.val, true
+			return r.val, partFresh
 		case <-t.C:
 		}
 		select { // срок вышел, пока ждали другой источник, а этот давно готов
 		case <-r.done:
-			return r.val, true
+			return r.val, partFresh
 		default:
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.last, false
+		if p.at.IsZero() || time.Since(p.at) >= staleKeep {
+			return p.last, partGone
+		}
+		return p.last, partKept
 	}
 }
 
@@ -148,8 +162,9 @@ func keepServices(now, old []serviceInfo) []serviceInfo {
 var (
 	dockerPart   part[*dockerInfo]
 	kubePart     part[*kubeInfo]
-	backupPart   part[*backupInfo]
-	clockPart    part[*clockInfo]
+	backupPart   part[backupFound]
+	unitsPart    part[backupUnits]
+	clockPart    part[clockSeen]
 	disksPart    part[[]disk]
 	servicesPart part[[]serviceInfo]
 	llmPart      part[[]llmInfo]
@@ -219,34 +234,57 @@ func childOut(cmd *exec.Cmd) ([]byte, error) {
 	return out, err
 }
 
-// busOut - вопрос к systemd (systemctl, timedatectl). Когда висит он или dbus, каждый вызов ждет свой
-// таймаут, а на отчет их больше десятка. Поэтому после первого таймаута минуту не спрашиваем и отдаем
-// прежние ответы: "таймер выключен" вместо "не знаем" закрыло бы и открыло алерты бэкапа.
+// busAnswer - вопрос к systemd (systemctl, timedatectl). Когда висит он или dbus, каждый вызов ждет
+// свой таймаут, а на отчет их больше десятка. Поэтому после первого таймаута минуту не спрашиваем и
+// отдаем прежние ответы, не дольше staleKeep. Прежнего нет - false, "не знаем": "таймер выключен"
+// вместо него читалось бы как выключенный бэкап.
 var busAsk = struct {
 	sync.Mutex
 	until time.Time
-	last  map[string]string
-}{last: map[string]string{}}
+	last  map[string]busSaid
+}{last: map[string]busSaid{}}
+
+type busSaid struct {
+	out string
+	at  time.Time
+}
 
 const busPause = time.Minute
 
-func busOut(timeout time.Duration, name string, args ...string) string {
+func busAnswer(timeout time.Duration, name string, args ...string) (string, bool) {
 	key := name + " " + strings.Join(args, " ")
 	busAsk.Lock()
 	old, wait := busAsk.last[key], time.Now().Before(busAsk.until)
 	busAsk.Unlock()
-	if wait {
-		return old
-	}
-	out, hung := cmdRun(timeout, name, args...)
-	busAsk.Lock()
-	defer busAsk.Unlock()
-	if hung {
+	if !wait {
+		out, hung := cmdRun(timeout, name, args...)
+		busAsk.Lock()
+		defer busAsk.Unlock()
+		if !hung {
+			busAsk.last[key] = busSaid{out, time.Now()}
+			return out, true
+		}
 		busAsk.until = time.Now().Add(busPause)
-		return old
 	}
-	busAsk.last[key] = out
+	if old.at.IsZero() || time.Since(old.at) >= staleKeep {
+		return "", false
+	}
+	return old.out, true
+}
+
+func busOut(timeout time.Duration, name string, args ...string) string {
+	out, _ := busAnswer(timeout, name, args...)
 	return out
+}
+
+// busIs - ответ systemd равен want; nil - не знаем: он не ответил или ответил пустым
+func busIs(want, name string, args ...string) *bool {
+	out, _ := busAnswer(3*time.Second, name, args...)
+	if out == "" {
+		return nil
+	}
+	is := out == want
+	return &is
 }
 
 // readCmdline - /proc/<pid>/cmdline со сроком. Ядро берет mmap_lock процесса, и если его держит запись
