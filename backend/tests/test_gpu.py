@@ -293,6 +293,10 @@ def test_conditions_and_home():
     held = {"gpu_heat_since": (NOW - timedelta(minutes=20)).isoformat()}
     assert collector._server_conditions(_srv(held, rep=hot), NOW)["gpu_heat"][0] == 2
     assert [r["kind"] for r in collector.server_problems(_srv(held, rep=hot), NOW)] == ["gpu_heat"]
+    # helper замолчал или nvidia-smi не ответил: температуры не видно, это не "остыли"
+    for silent in (_block(ts=TS - 3600), _block(ok=False, gpus=[], err="NVIDIA-SMI has failed")):
+        conds = collector._server_conditions(_srv({**held, "gpu_heat": 2}, rep=_rep(silent)), NOW)
+        assert "gpu_heat" not in conds and conds["gpu"][0]
 
 
 def test_setup_needed():

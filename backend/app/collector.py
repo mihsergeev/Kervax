@@ -8209,8 +8209,9 @@ def _server_conditions(s: Server, now: datetime,
         out["gpu"] = (max((p[0] for p in gp), default=0),
                       {"detail": "; ".join(p[1] for p in gp[:3]), "sig": [p[2] for p in gp], "items": gp,
                        "parts": [(p[2], p[1]) for p in gp]})
-        hl, htext = gpu_mod.heat(rep, now)
-        sustain_lvl("gpu_heat", hl, {"detail": htext, "items": (hl, htext)}, cool_s=_CALM_S)
+        if gpu_mod.read(rep, now):  # температур нет: перегрев не прошел, о самом молчании скажет gpu
+            hl, htext = gpu_mod.heat(rep, now)
+            sustain_lvl("gpu_heat", hl, {"detail": htext, "items": (hl, htext)}, cool_s=_CALM_S)
     # LLM-сервисы (агент 2.36): молчание /metrics, очередь при полном KV-кэше, задержки в разы выше
     # обычного - когда держится дольше выдержки
     if online and gpu_mod.llm_list(rep):

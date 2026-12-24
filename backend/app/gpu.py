@@ -394,11 +394,17 @@ def problems(rep: dict, now: datetime) -> list[tuple[int, str, str, str | None]]
     return out
 
 
+def read(rep: dict, now: datetime) -> bool:
+    """Карты прочитаны: блок свежий, и nvidia-smi ответил."""
+    b = block(rep)
+    return b is not None and bool(b.get("ok")) and age(b, now, rep) <= STALE
+
+
 def heat(rep: dict, now: datetime) -> tuple[int, str]:
     """Перегрев по самой горячей карте: замедление из-за температуры или температура дошла до
     порога замедления - проблема, за HEAT_MARGIN до него (или выше рабочего предела) - предупреждение"""
     b = block(rep)
-    if b is None or not b.get("ok") or age(b, now, rep) > STALE:
+    if b is None or not read(rep, now):
         return 0, ""
     worst = (0, "", -1.0)
     blind = _blind(b, _xids(b, now))
