@@ -2427,6 +2427,9 @@ const EN: Record<string, string> = {
   'Клиент VPN качает очень много': 'A VPN client downloads a lot',
   'GRE до панели не работает': 'GRE to the panel is down',
   'Агент не видит часть сервера': 'The agent cannot see part of the server',
+  'Скрипты Kervax на серверах отстали': 'Kervax scripts on the servers are behind',
+  'этих путей из списка не было на месте при последнем бэкапе: {paths}':
+    'these listed paths were not in place at the last backup: {paths}',
   'торрент через VPN': 'torrent over VPN',
   'много трафика через VPN': 'heavy traffic over VPN',
   'Клиенты VPN: торрент и трафик': 'VPN clients: torrent and traffic',

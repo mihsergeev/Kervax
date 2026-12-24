@@ -14,6 +14,7 @@ import string
 import tempfile
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, Response, status
@@ -88,7 +89,7 @@ from app.disk_forecast import disk_inventory
 from app.collector import (
     _OFFLINE_ALERT_EXTRA, _backup_problem_repos, alert_since, awaiting_after_pause, backup_cadence, backup_rotation_items, backup_unmonitored,
     bsrv_extra, bsrv_restic_old, clock_skew_window, cron_job_issues, disk_analyze_ok, prune_problems, repo_reason, docker_since,
-    DUMP_ERROR_WHY, archived_repo, backup_run_start, dump_local_stale, needed_pod_names, panel_server_names, pod_uid_names, server_backup_names,
+    archived_repo, backup_run_start, dump_error_text, dump_local_stale, needed_pod_names, panel_server_names, pod_uid_names, server_backup_names,
     disk_health_block, send_alerts_soon, send_autofix_note, server_problems, web_5xx_total, web_breakdown,
     web_error_window, web_label_key, web_log_label, web_rate_total, panel_started_at, backup_busy, seen_online,
 )
@@ -1667,6 +1668,7 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
             # Перед бэкапом дамп идёт, только если бэкап на ноде есть: helper цепляет дамп к
             # его сервису. Без бэкапа helper ставит свой суточный таймер, и копия остаётся на
             # самой ноде (k8s-c). configured — агент нашёл таймер бэкапа.
+            noted = partial(BackupAudit, remarks=dump_reason.remarks(dump) if dump else [])
             own_timer = not bk.get("configured")
             # На такой ноде сломанный дамп виден только по часам — тот же признак, что у
             # алерта backup_dump. Отсчёт от последнего отчёта ноды: у замолчавшей ноды файлы
@@ -1674,8 +1676,8 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
             seen_ts = (server.last_seen.replace(tzinfo=server.last_seen.tzinfo or timezone.utc).timestamp()
                        if server.last_seen else datetime.now(timezone.utc).timestamp())
             if dump and dump.get("error_ts"):
-                why = DUMP_ERROR_WHY.get(dump.get("error_why") or "")
-                out.append(BackupAudit(
+                why = dump_error_text(w) if (w := str(dump.get("error_why") or "")) else ""
+                out.append(noted(
                     kind="db", subject=eng, gap=False, instance=inst,
                     detail=f"{where_txt} — {why}" if why else f"{where_txt} — последний запуск дампа завершился ошибкой; "
                     "проверьте доступ к базе, инструменты и журнал дампов",
@@ -1684,7 +1686,7 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                 ))
                 continue
             if dump and own_timer and dump_local_stale(dump, seen_ts):
-                out.append(BackupAudit(
+                out.append(noted(
                     kind="db", subject=eng, gap=False, instance=inst,
                     detail=f"{where_txt} — дамп включён, но свежего файла нет больше двух суток,"
                            " проверьте, снимается ли он",
@@ -1693,7 +1695,7 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                 ))
                 continue
             if dump and (dump.get("files") or 0) > 0:
-                out.append(BackupAudit(
+                out.append(noted(
                     kind="db_ok", subject=eng, gap=False, instance=inst,
                     detail=(f"{where_txt} — дамп снимается раз в сутки по своему таймеру, "
                             "копия только на этой ноде" if own_timer
@@ -1710,7 +1712,7 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                 # следующего (backup_run_start).
                 enabled = dump.get("enabled_ts") or 0
                 if enabled and backup_run_start(bk) > enabled:
-                    out.append(BackupAudit(
+                    out.append(noted(
                         kind="db", subject=eng, gap=False, instance=inst,
                         detail=f"{where_txt} — дамп включён, но после бэкапа файлов в /backup"
                                " нет, проверьте, снимается ли он",
@@ -1719,7 +1721,7 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                     ))
                 else:
                     # ждём первого бэкапа по расписанию — это норма, не проблема
-                    out.append(BackupAudit(
+                    out.append(noted(
                         kind="db_ok", subject=eng, gap=False, instance=inst,
                         detail=(f"{where_txt} — дамп включён, первый снимется ночью по своему таймеру"
                                 if own_timer

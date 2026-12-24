@@ -88,6 +88,9 @@ const PROBLEMS: Rule[] = [
   // бэкапы (backup_growth, backup_verify)
   [/бэкап добавил (.+?) за прогон \(обычно (.+?)\)/g, 'the backup added $1 in one run (usually $2)'],
   [/проверка восстановления: (\d+) файл(?:а|ов)? из снапшота не совпал[и]? с диском/g, 'restore check: $1 files from the snapshot do not match the disk'],
+  [/каталог дампов не входит в бэкап, копии дампов есть только на самой ноде: /g,
+    'the dump directory is not in the backup, copies of the dumps exist only on the node itself: '],
+  [/дамп (\S+) не проверен: /g, 'dump $1 was not checked: '],
   [/проверка восстановления не выполнилась: /g, 'the restore check did not complete: '],
   [/проверка восстановления не нашла файлов и дампов для проверки/g, 'the restore check found no files or dumps to check'],
   [/восстановление не проверялось /g, 'restore has not been checked for '],
@@ -406,6 +409,28 @@ const PHRASES: Rule[] = [
   [/дамп не снимался: контейнер приостановлен \(pause\)/g, 'the dump was not taken: the container is paused'],
   [/дамп не снимался: база Grafana этой цели не найдена, причина в журнале дампов/g,
     'the dump was not taken: the Grafana database of this target was not found, the reason is in the dump log'],
+  [/дамп не снимался: контейнер остановлен/g, 'the dump was not taken: the container is stopped'],
+  [/дамп не снимался: контейнера больше нет/g, 'the dump was not taken: the container is gone'],
+  [/дамп не снимался: предыдущий запуск не закончился за час/g,
+    'the dump was not taken: the previous run did not finish within an hour'],
+  // замечания к снятому дампу и к его скрипту (app/dump_reason.py)
+  [/дамп снят без процедур и функций, не хватило прав/g, 'the dump has no procedures and functions: not enough privileges'],
+  [/дамп снят без событий, не хватило прав/g, 'the dump has no events: not enough privileges'],
+  [/дамп снят без прав и настроек самих баз \(GRANT, ALTER DATABASE SET\)/g,
+    'the dump has no grants and settings of the databases themselves (GRANT, ALTER DATABASE SET)'],
+  [/дамп снят, но свободного места после него меньше порога/g,
+    'the dump was taken, but it left less free space than the threshold'],
+  [/замечание к дампу: /g, 'a note about the dump: '],
+  [/скрипт дампа изменен руками и не обновлен, включите дамп заново/g,
+    'the dump script was changed by hand and was not updated, enable the dump again'],
+  [/скрипт дампа доступен на запись не только root и не обновлен/g,
+    'the dump script is writable not only by root and was not updated'],
+  [/скрипт дампа создан не helper.ом и не обновлен/g, 'the dump script was not created by the helper and was not updated'],
+  [/на ноде несколько баз Grafana, непонятно, чью базу снимать/g,
+    'the node has several Grafana databases, it is unclear which one to dump'],
+  [/пересобрать скрипт дампа не удалось/g, 'the dump script could not be rebuilt'],
+  [/скрипт дампа не обновлен: /g, 'the dump script was not updated: '],
+  [/скрипты Kervax на серверах отстали:/g, 'Kervax scripts on the servers are behind:'],
   [/^дамп не обновляется: /g, 'dump is not updated: '],
   [/дамп СУБД не обновляется: /g, 'database dump is not updated: '],
   [/\(не запущен\)/g, '(not running)'],
@@ -501,6 +526,9 @@ const PHRASES: Rule[] = [
     'the agent has not been able to collect for $1 h: $2 - showing earlier data, alerts on it are on hold'],
   [/на сервере, скорее всего, завис systemd или диск: проверьте systemctl status и df/g,
     'systemd or a disk on the server probably hangs: check systemctl status and df'],
+  [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)часть полей отчета/g, 'some report fields'],
+  [/панель уже (\d+) ч не может прочитать часть отчета, алерты по этим данным ждут/g,
+    'the panel has not been able to read part of the report for $1 h, alerts on it are on hold'],
   [/часть отчета агента не принята/g, 'part of the agent report was not accepted'],
   // раздел только для чтения (app/fs_readonly.py): "раздел <точка> (<устройство>, <ФС>) ...", точка бывает
   // с пробелом, а разделов в строке бывает несколько через "; "
@@ -1130,7 +1158,7 @@ export function backendFor(lang: string, s: string): string {
 // Поля ответов API, где лежат такие тексты. Ключи и идентификаторы (mute, key, kind) не трогаем:
 // по ним панель шлет запросы обратно
 const FIELDS = new Set(['text', 'detail', 'what', 'hint', 'note', 'bsrv_rotation', 'reasons', 'reason', 'why', 'blockers',
-  'offline_before', 'last_message', 'ssl_message', 'domain_message',
+  'offline_before', 'last_message', 'remarks', 'ssl_message', 'domain_message',
   'message', 'run_message'])
 // Словари, где текст - значение под именем объекта: причины CronJob {ns/имя: почему}
 const MAPS = new Set(['kube_cron_issues'])

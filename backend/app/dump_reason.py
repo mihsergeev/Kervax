@@ -19,6 +19,37 @@ PROBE_PREFIX = "the dump probe failed, dumps were NOT enabled:"
 REASON_SINCE = "0.38"
 _DUMP_ACTIONS = ("dump_setup", "dump_remove")
 
+# Слова helper'а backup-setup 0.62 о включенном дампе (agent/backup-setup.sh, cmd_get_config).
+# warn - чего в последнем дампе нет, слова через пробел
+WARN = {
+    "routines": "дамп снят без процедур и функций, не хватило прав",
+    "events": "дамп снят без событий, не хватило прав",
+    "dbprops": "дамп снят без прав и настроек самих баз (GRANT, ALTER DATABASE SET)",
+    "space": "дамп снят, но свободного места после него меньше порога",
+}
+# legacy - почему скрипт дампа остался прежним, когда helper обновили
+LEGACY = {
+    "edited": "скрипт дампа изменен руками и не обновлен, включите дамп заново",
+    "unsafe": "скрипт дампа доступен на запись не только root и не обновлен",
+    "foreign": "скрипт дампа создан не helper'ом и не обновлен",
+    "target": "на ноде несколько баз Grafana, непонятно, чью базу снимать",
+    "failed": "пересобрать скрипт дампа не удалось",
+}
+
+
+def warn_lines(d: dict) -> list[str]:
+    """Что не так с последним снятым дампом. Незнакомое слово (helper новее панели) - как есть."""
+    return [WARN.get(w) or f"замечание к дампу: {w}" for w in str(d.get("warn") or "").split()]
+
+
+def legacy_line(d: dict) -> str:
+    w = str(d.get("legacy") or "").strip()
+    return (LEGACY.get(w) or f"скрипт дампа не обновлен: {w}") if w else ""
+
+
+def remarks(d: dict) -> list[str]:
+    return [*warn_lines(d), *([x] if (x := legacy_line(d)) else [])]
+
 
 def _ver(v: object) -> tuple[int, ...]:
     """'0.37' -> (0, 37); покомпонентно, как в api/servers._ver_key. Нечисловое - древнее всего."""

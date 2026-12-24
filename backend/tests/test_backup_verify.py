@@ -57,6 +57,23 @@ def test_failures():
     assert backup_verify.problems(old, NOW) == [(1, "восстановление не проверялось 12 дней")]
 
 
+def test_dumps_that_could_not_be_judged():
+    """helper 0.62: каталог дампов вне бэкапа - один пункт на сервер, дамп новее бэкапа или еще не снятый - не беда."""
+    def d(engine, code, file, why=""):
+        return {"engine": engine, "file": file, "ok": None, "code": code, "why": why}
+
+    out = backup_verify.problems(_rep(dumps=[
+        d("pg@a", "not_in_backup", "/data/dumps/pg@a/all.sql.gz", "the dump directory /data/dumps is not in the backup"),
+        d("pg@b", "not_in_backup", "/data/dumps", "the dump directory /data/dumps is not in the backup")]), NOW)
+    assert out == [(1, "каталог дампов не входит в бэкап, копии дампов есть только на самой ноде: /data/dumps")]
+    what, facts = backup_verify.tg_short(out)
+    assert what == "Дампы есть только на самой ноде" and "/data/dumps" in facts[0]
+    # ни файлов, ни проверенных дампов, но ждать нечего: следующий бэкап их возьмет
+    assert backup_verify.problems(_rep(files={"ok": 0, "bad": []}, dumps=[
+        d("pg", "newer", "/backup"), d("mysql", "not_yet", "/backup")]), NOW) == []
+    assert backup_verify.problems(_rep(dumps=[d("pg", "odd", "/backup")]), NOW) == [(1, "дамп pg не проверен: odd")]
+
+
 def test_no_recovery_samples_is_unknown():
     rep = _rep(files={"ok": 0, "skipped": 1, "bad": []}, dumps=[])
     assert backup_verify.problems(rep, NOW) == [(1, "проверка восстановления не нашла файлов и дампов для проверки")]

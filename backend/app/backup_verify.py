@@ -39,6 +39,16 @@ def _ts(b: dict) -> datetime | None:
         return None
 
 
+_NOT_COVERED = re.compile(r"^the dump directory (.+) is not in the backup$")
+_QUIET = frozenset({"newer", "not_yet"})  # дампы новее бэкапа или еще не снимались: судить рано
+
+
+def _uncovered(d: dict) -> str:
+    """Каталог дампов, которого нет в бэкапе. file - последний дамп или, если его нет, сам каталог."""
+    m = _NOT_COVERED.match(str(d.get("why") or "").strip())
+    return m.group(1) if m else posixpath.dirname(str(d.get("file") or "").rstrip("/")) or "?"
+
+
 def problems(rep: dict, now: datetime) -> list[tuple[int, str]]:
     """(уровень, текст): 2 - бэкап не восстанавливается, 1 - проверка не прошла или давно не шла."""
     b = block(rep)
@@ -55,10 +65,20 @@ def problems(rep: dict, now: datetime) -> list[tuple[int, str]]:
     for d in dumps:
         if d.get("ok") is False:
             out.append((2, f"дамп {d.get('engine') or '?'} из снапшота не читается ({d.get('file') or '?'})"))
+    # ok: null - проверить не вышло, причина в code (helper 0.62). Каталог дампов вне бэкапа - одна правка
+    # списка путей на весь сервер, а не беда каждого дампа
+    unknown = [(d, str(d.get("code") or "")) for d in dumps if d.get("ok") is None]
+    if dirs := sorted({_uncovered(d) for d, code in unknown if code == "not_in_backup"}):
+        out.append((1, "каталог дампов не входит в бэкап, копии дампов есть только на самой ноде: "
+                       + ", ".join(dirs[:3]) + (f" и еще {len(dirs) - 3}" if len(dirs) > 3 else "")))
+    for d, code in unknown:
+        if code and code != "not_in_backup" and code not in _QUIET:
+            out.append((1, f"дамп {d.get('engine') or '?'} не проверен: {code}"))
     err = str(b.get("err") or "").strip()
     if err:
         out.append((1, f"проверка восстановления не выполнилась: {err[:160]}"))
-    if not out and not files.get("ok") and not any(d.get("ok") is True for d in dumps):
+    if not out and not files.get("ok") and not any(d.get("ok") is True for d in dumps) \
+            and not any(code in _QUIET for _d, code in unknown):
         out.append((1, "проверка восстановления не нашла файлов и дампов для проверки"))
     ts = _ts(b)
     if ts is not None and now - ts > STALE:
@@ -112,6 +132,9 @@ def _short_one(text: str) -> tuple[str, list[str], str]:
     m = re.match(r"дамп (\S+) из снапшота не читается", t)
     if m:
         return "Бэкап не восстанавливается", [f"дамп {m.group(1)} из снапшота не читается"], f"дамп {m.group(1)} не читается"
+    if t.startswith("каталог дампов не входит в бэкап"):
+        dirs = t.partition(": ")[2]
+        return "Дампы есть только на самой ноде", [f"каталог дампов не входит в бэкап: {dirs}"], "дампы не входят в бэкап"
     if t.startswith("проверка восстановления не выполнилась"):
         err = t.partition(": ")[2]
         return "Не прошла проверка восстановления", [_err_short(err)] if err else [], "проверка не прошла"

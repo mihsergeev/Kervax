@@ -3188,14 +3188,23 @@ DUMP_ERROR_WHY = {
     "frozen": "дамп не снимался: контейнер приостановлен (pause)",
     # backup-setup 0.61: дамп Grafana не нашел базу своей цели (контейнер, под на этой ноде, том)
     "nodb": "дамп не снимался: база Grafana этой цели не найдена, причина в журнале дампов",
+    # backup-setup 0.62
+    "stopped": "дамп не снимался: контейнер остановлен",
+    "gone": "дамп не снимался: контейнера больше нет",
+    "busy": "дамп не снимался: предыдущий запуск не закончился за час",
 }
 _DUMP_REASON_ERROR = "последний запуск дампа завершился ошибкой, проверьте журнал дампов"
 
 
 def dump_error_reason(dumps: list[dict]) -> str:
-    """Почему упали дампы с error_ts: одна общая причина helper-а (memory, frozen) или общий текст."""
-    whys = {d.get("error_why") or "" for d in dumps if d.get("error_ts")}
-    return DUMP_ERROR_WHY.get(whys.pop(), _DUMP_REASON_ERROR) if len(whys) == 1 else _DUMP_REASON_ERROR
+    """Почему упали дампы с error_ts: причины helper'а, у разных дампов - через точку с запятой."""
+    whys = sorted({str(d.get("error_why") or "") for d in dumps if d.get("error_ts")}, reverse=True)
+    return "; ".join(dump_error_text(w) for w in whys[:3]) or _DUMP_REASON_ERROR
+
+
+def dump_error_text(word: str) -> str:
+    """Незнакомое слово (helper новее панели) не прячем: по нему ищут в журнале дампов."""
+    return DUMP_ERROR_WHY.get(word) or _DUMP_REASON_ERROR + (f" ({word})" if word else "")
 
 
 def _dump_label(d: dict) -> str:

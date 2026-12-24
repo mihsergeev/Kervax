@@ -1221,6 +1221,11 @@ function BackupModal({
       const sec = BK_SEC_IDS.has(i.sec ?? '') ? i.sec! : (BK_SEC_OF_KIND[i.kind ?? ''] ?? 'runs')
       add(sec, { level: i.tone === 't-down' ? 2 : 1, text: i.text, since: i.since })
     }
+    if (b.missing?.length)
+      add('manage', {
+        level: 1,
+        text: t('этих путей из списка не было на месте при последнем бэкапе: {paths}', { paths: shortList(b.missing, t, 3) }),
+      })
     if (httpOpen)
       add('manage', { level: 1, text: t('бэкап идет по http без шифрования: логин и пароль репозитория видны по дороге') })
     const dbs = audit.filter((x) => x.kind === 'db')

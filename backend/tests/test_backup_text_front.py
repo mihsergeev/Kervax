@@ -13,11 +13,12 @@ import re
 import shutil
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from app import collector, custom_backups, settings_store
+from app import backup_verify, collector, custom_backups, dump_reason, settings_store, uncollected
 from app.api import servers as servers_api
 from app.api.servers import _backup_coverage
 from app.models import Server
@@ -72,7 +73,7 @@ def _servers() -> list[Server]:
         {"engine": "pg", "container": "pg-mem", "error_ts": NOW - 60, "error_why": "memory"},
         {"engine": "pg", "container": "pg-frozen", "error_ts": NOW - 60, "error_why": "frozen"},
         {"engine": "pg", "container": "pg-err", "error_ts": NOW - 60},
-        {"engine": "pg", "container": "pg-ok", "files": 3, "last_ts": NOW - 3600},
+        {"engine": "pg", "container": "pg-ok", "files": 3, "last_ts": NOW - 3600, "warn": "routines space", "legacy": "edited"},
         {"engine": "pg", "container": "pg-wait", "files": 0, "enabled_ts": NOW - 60},
         {"engine": "pg", "container": "pg-late", "files": 0, "enabled_ts": NOW - 7200},
         {"engine": "pg", "container": "pg-stopped"},
@@ -134,8 +135,20 @@ def backend_texts() -> list[str]:
     out: list[str] = []
     for srv in _servers():
         for a in _backup_coverage(srv):
-            out += [a.detail, a.note]
-    reasons = [*collector.DUMP_ERROR_WHY.values(), collector._DUMP_REASON_ERROR, collector._DUMP_REASON_BACKUP,
+            out += [a.detail, a.note, *a.remarks]
+    # слова helper'а о дампе, в том числе незнакомые, итог проверки восстановления и "агент не видит"
+    out += dump_reason.remarks({"warn": " ".join([*dump_reason.WARN, "colors"]), "legacy": "later"})
+    out += dump_reason.LEGACY.values()
+    dumps = [{"engine": e, "file": "/data/dumps/x.gz", "ok": None, "code": c} for e, c in (("pg", "not_in_backup"), ("mysql", "odd"))]
+    now = datetime.now(timezone.utc)
+    out += [t for _lvl, t in backup_verify.problems({"extras": {"backup-verify": {
+        "v": 1, "ts": int(NOW), "files": {"ok": 1}, "dumps": dumps}}}, now)]
+    blind = Server(name="b", token_hash="x", last_report={
+        "uncollected": ["disks"], "ingest_failed": ["docker.containers"], "uncollected_since": {"disks": 0, "fields": 0}})
+    out += uncollected.condition(blind, {}, now.timestamp())[1]["detail"].splitlines()[::2]
+    reasons = [*collector.DUMP_ERROR_WHY.values(), collector.dump_error_text("odd"),
+               collector.dump_error_reason([{"error_ts": 1, "error_why": w} for w in ("stopped", "busy")]),
+               collector._DUMP_REASON_ERROR, collector._DUMP_REASON_BACKUP,
                collector._DUMP_REASON_LOCAL]
     template = settings_store.SERVER_ALERT_KINDS["backup_dump"][1]
     out += reasons + [template.format(engines="pg@db-main, mysql", reason=r) for r in reasons]
@@ -183,6 +196,7 @@ def test_texts_cover_every_branch():
                  "полный снапшот Qdrant",
                  "смонтированная ФС с данными", "данные контейнера «app»", "том kubernetes «data-a» (10Gi)",
                  "тома вне ноды (csi × 2, nfs × 1)", "реплики/MirrorMaker", "grafana.db / API дашбордов",
+                 "дамп снят без процедур", "изменен руками", "каталог дампов не входит",
                  "каталог данных (persistent volume)", "дамп не обновляется: pg@db-main"):
         assert part in texts, part
 

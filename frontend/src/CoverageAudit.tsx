@@ -381,6 +381,7 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
               { p: d.skip_free_pct ?? 0 })}
           </div>
         )}
+        {side !== 'paused' && d && x.remarks?.map((r) => <div key={r} className="cov-full t-degraded small">⚠️ {r}</div>)}
         {/* форма до первого включения: цена включения (простой) видна до применения */}
         {canEnable && cfgFor === cfgKey && (
           <div className="cov-full">
