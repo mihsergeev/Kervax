@@ -348,6 +348,7 @@ def test_k3s_on_sqlite_is_dumped_with_its_token(installed):
     result = run(scratch / "lib65/dumps.d/k8s.sh", env)
     assert result.returncode == 0, result.stderr
     files = tar_names(next((scratch / "backup/k8s").glob("cluster-*.tar.gz")))
+    assert set(files) == {"token", "state.db"}
     assert files["token"] == b"K10synthetic::server:token\n"
     copy = scratch / "copy.db"
     copy.write_bytes(files["state.db"])

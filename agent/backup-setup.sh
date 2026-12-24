@@ -1762,8 +1762,9 @@ kv_lost_paths() {
   local st p a b m old lost="" none="" keep=""
   [ "${INCLUDE_MODE:-}" = include ] && [ -n "${INCLUDES_STR:-}" ] && [ -n "${LOCKFILE:-}" ] || return 0
   st="$(dirname "$LOCKFILE")/kervax-paths"
+  # the quotes of the assignment are gone in the value ("" and a path side by side); a path has no spaces
   while IFS= read -r p; do
-    p="${p//\"/}"; old=""
+    old=""
     if [ -f "$st.seen" ]; then
       while IFS=$'\t' read -r a b; do [ "$b" != "$p" ] || old="$a"; done < "$st.seen"
     fi
@@ -1775,7 +1776,7 @@ kv_lost_paths() {
     elif [ -n "$old" ]; then lost="$lost $p"; m="$old"
     else none="$none $p"; continue; fi
     keep="$keep$m"$'\t'"$p"$'\n'
-  done < <(printf '%s\n' "$INCLUDES_STR" | grep -oE '"[^"]+"')
+  done < <(printf '%s\n' "$INCLUDES_STR" | tr -s '" ' '\n' | grep '^/')
   { printf '%s' "$keep" > "$st.seen.tmp" && mv -f "$st.seen.tmp" "$st.seen"; } 2>/dev/null || true
   { printf '%s\n' $lost $none > "$st.missing.tmp" && mv -f "$st.missing.tmp" "$st.missing"; } 2>/dev/null || true
   [ -z "$none" ] || echo "kervax: on the list but not on this node, not in the backup:$none"
@@ -2083,6 +2084,8 @@ s.close()'
     err=$(timeout 3600 python3 -c "$py" "$1" "$2" 2>&1 | tail -n 1) || true
     [ -s "$2" ] && got=$(python3 -c "$py" "$2" 2>&1 | tail -n 1)
   else err="neither sqlite3 nor python3 with sqlite3 on the host"; fi
+  # the check opens a copy of a base in WAL mode and leaves its empty companions
+  [ -s "$2-wal" ] || rm -f "${2:?}-wal" "${2:?}-shm"
   [ "$got" = ok ] && return 0
   rm -f "${2:?}"; echo "the SQLite copy of $1 failed: ${err:-${got:-the copy is empty}}" | cut -c1-300 >&2
   return 1
@@ -2397,7 +2400,8 @@ kv_done "$(basename "$F")" "$FINAL/$(basename "$F")"
 TAIL
 }
 # The marker names the generator, the last line holds the checksum of the rest: a script somebody
-# edited is told from a generated one, and is never overwritten.
+# edited is told from a generated one, and is never overwritten. Raise the number with any change of the
+# text of a script: an update of the helper rebuilds only those with another one.
 DUMP_GEN=1
 DUMP_GEN_ANY="# kervax-dump-script: "
 DUMP_GEN_MARK="$DUMP_GEN_ANY$DUMP_GEN"
