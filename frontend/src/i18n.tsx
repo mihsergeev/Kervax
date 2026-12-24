@@ -5566,6 +5566,56 @@ const EN: Record<string, string> = {
     'HTTPS rest-server started on port {port}.',
   'Репозиторий {name} создан.': 'Repository {name} created.',
   'Скрипты ротации пересобраны: {n}.': 'Rotation scripts regenerated: {n}.',
+  'В {dir} уже лежит дампов: {n}, и неизвестно, сколько из них хранить. При {keep} следующий запуск оставит {keep}, остальные удалит, поэтому ничего не изменено. Перенесите старые в другое место. Если их можно удалить, запустите на сервере: {cmd}':
+    '{dir} already holds {n} dumps, and it is not known how many of them to keep. With {keep} the next run leaves {keep} and removes the rest, so nothing was changed. Move the older ones elsewhere. If they may be removed, run on the server: {cmd}',
+  'В {dir} уже лежит дампов: {n}, и неизвестно, сколько из них хранить. При {keep} следующий запуск оставит {keep}, остальные удалит, поэтому ничего не изменено. Укажите хранить больше {n} (не больше 30) или перенесите старые в другое место. Если их можно удалить, запустите на сервере: {cmd}':
+    '{dir} already holds {n} dumps, and it is not known how many of them to keep. With {keep} the next run leaves {keep} and removes the rest, so nothing was changed. Keep more than {n} (30 at most) or move the older ones elsewhere. If they may be removed, run on the server: {cmd}',
+  'ВНИМАНИЕ: в {dir} лежит дампов: {n}, следующий запуск оставит {keep}, остальные удалит.':
+    'WARNING: {dir} holds {n} dumps, the next run leaves {keep} and removes the rest.',
+  'Helper на сервере больше минуты занят другой командой с теми же файлами. Ничего не изменено, попробуйте еще раз.':
+    'The helper on the server has been busy with another command on the same files for more than a minute. Nothing was changed, try again.',
+  '{dir} - системный каталог, дампы туда складывать нельзя. Подойдет /backup или отдельный каталог, например /data/dumps.':
+    '{dir} is a system directory, dumps cannot go there. Use /backup or a directory of their own, such as /data/dumps.',
+  '{dir} не подходит для дампов: часть пути принадлежит другому пользователю или открыта на запись не только root.':
+    '{dir} cannot hold dumps: a part of the path belongs to another user or is writable by more than root.',
+  'Не удалось записать скрипт дампа {engine} в {dir}: проверьте место и права.':
+    'Could not write the {engine} dump script to {dir}: check the free space and permissions.',
+  'В PostgreSQL нет баз, которые можно снять.':
+    'PostgreSQL has no databases to dump.',
+  'В пути к данным ClickHouse необычные символы, такой каталог helper не читает.':
+    'The path of the ClickHouse data has unusual characters, the helper does not read such a directory.',
+  '{cmd} завершился ошибкой: {err}':
+    '{cmd} failed: {err}',
+  'Снимок кластера вышел пустым.':
+    'The cluster snapshot is empty.',
+  'На сервере не найден k0s или k3s: снимок etcd нужно снимать самому через etcdctl.':
+    'No k0s or k3s found on the server: take the etcd snapshot yourself with etcdctl.',
+  'Не найден токен сервера k3s: без него снимок не восстановить.':
+    'The k3s server token was not found: the snapshot cannot be restored without it.',
+  'Состояние k3s хранится не на этой ноде: это агент или кластер с внешней базой, ей нужен свой дамп.':
+    'The state of k3s is not on this node: it is an agent, or a cluster with an external database, which needs a dump of its own.',
+  'Не удалось скопировать базу SQLite {path}: {err}':
+    'Could not copy the SQLite database {path}: {err}',
+  'Список путей в {path} изменен руками, helper не знает, что перезапишет. Ничего не изменено.':
+    'The list of paths in {path} was changed by hand, the helper does not know what it would overwrite. Nothing was changed.',
+  'Не удалось записать настройки бэкапа на сервере: проверьте место на диске.':
+    'Could not write the backup settings on the server: check the free space.',
+  'Дампы {engine} выключены, файлы в {dir} оставлены: каталог создан не этим helper.':
+    '{engine} dumps are off, the files in {dir} were left in place: this helper did not create the directory.',
+  'Обновление образа не удалось, ничего не изменено: {err}':
+    'The image update failed, nothing was changed: {err}',
+  'Образ HTTPS rest-server не обновился: {err}. HTTP уже обновлен, запустите обновление еще раз.':
+    'The HTTPS rest-server image was not updated: {err}. The HTTP one is already updated, run the update again.',
+  'Скрипты ротации уже 5 минут меняет другой запуск. Ничего не изменено, попробуйте еще раз.':
+    'Another run has been changing the rotation scripts for 5 minutes. Nothing was changed, try again.',
+  'Репозиторий уже создает другой запуск, попробуйте позже.':
+    'Another run is already creating a repository, try again later.',
+  'Чистка осталась выключенной: {names}.':
+    'Cleanup stays off: {names}.',
+  'Не удалось записать новый скрипт, остался прежний: {names}.':
+    'The new script could not be written, the previous one stays: {names}.',
+  'Не пересобраны, срок хранения в них изменен руками: {names}.':
+    'Not regenerated, their retention was changed by hand: {names}.',
   'Сведения с ноды давно не обновлялись: helper бэкапа там не запускается. Переустановите его.':
     'The node has not updated this for a long time: the backup helper does not run there. Reinstall it.',
   'ежедневно {time}': 'daily {time}',
