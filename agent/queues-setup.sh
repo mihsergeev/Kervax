@@ -125,12 +125,15 @@
 # value of "auth:" when it looks like a token (auth: failed, auth: none stay).
 # 0.17: the socket inodes of a server were one argument of awk, and Linux limits one to 128 KB: with
 # some 15000 connections it was not found where Redis or the database listens. They go on stdin.
+# 0.18: the name of a Redis key or of a database went into a sed expression, and one written for it was
+# run as a command of root on the host. Such names are only data now. A database is named to psql in
+# a connection string: a name with "=" in it was taken for one and led psql to another server.
 #
 # Only queue names, numbers, job class names and the first line of the last error leave the node:
 # no job arguments, no other keys or rows.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.17  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.18  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="pgrep -x redis-server >/dev/null 2>&1 || pgrep -x valkey-server >/dev/null 2>&1 || pgrep -x postgres >/dev/null 2>&1 || pgrep -x postmaster >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1 || pgrep -x mariadbd >/dev/null 2>&1"
 
 HELPER_DIR=/lib65/kervax
@@ -411,6 +414,11 @@ function mask(s,   i, mln) { if (!MI) minit()
   gsub(/^ +| +$/, "", s); return substr(s, 1, 300) }
 # <<< secret mask
 '
+
+# Every line of stdin with "$1<tab>" before it. Never sed "s#^#$1#": a name of a key or a database is
+# data of whoever writes there, with the delimiter in it the rest of the name is flags of s, and the
+# flag e of GNU sed runs the line as a command
+pfx() { PFX="$1" awk '{ print ENVIRON["PFX"] "\t" $0 }'; }
 
 # JSON string body: control characters dropped, backslash and quote escaped
 esc() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
@@ -725,7 +733,8 @@ done
 # -- finding queues of one instance: D (when, status) and Q lines into the new cache --
 # Q: inst, system, db, namespace, queue, ready commands, in-progress commands, workers command, the
 # list whose head is the oldest job, the set of failed jobs, the prefix of a job hash (keys quoted by qk)
-qline() { printf 'Q\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$INST" "$@" >> "$TMPD/cache"; }
+# A name with a tab in it would shift the fields, and its tail would be run as the commands: left out
+qline() { case "$*" in *"$TAB"*) return 0 ;; esac; printf 'Q\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$INST" "$@" >> "$TMPD/cache"; }
 find_db() { # db
   local db=$1 k ns m name base
   T=$SCAN_TO rcli -n "$db" --scan --count 1000 > "$TMPD/keys" || :
@@ -834,7 +843,7 @@ while IFS=$'\t' read -r P W TGT CLI SPEC; do
       [ "$ns" = - ] && ns=""
       rcli -n "$db" smembers "${ns}processes" | head -100 | while IFS= read -r m; do
         rcli -n "$db" hget "$ns$m" info | grep -o '"queues":\[[^]]*\]' | head -1 \
-          | sed 's/^"queues":\[//; s/\]$//; s/"//g' | tr ',' '\n' | sed "s#^#$ns\t#"
+          | sed 's/^"queues":\[//; s/\]$//; s/"//g' | tr ',' '\n' | pfx "$ns"
       done
     done | sort | uniq -c | awk '{ c = $1; sub(/^ *[0-9]+ /, ""); print $0 "\t" c }' > "$TMPD/sk"
     # the oldest job of each queue and, every 5 minutes, failed jobs: commands between ECHO markers,
@@ -995,6 +1004,9 @@ own_user() { # pid -> the name of the server's system user (not root), from its 
 # timeout, nsenter and env are seen in ps by anybody. It goes on stdin, the first line, to a shell
 # inside that puts it in the client's environment (as REDISCLI_AUTH goes to redis-cli); mysql reads
 # its statements from the rest of stdin.
+# A database as a connection string: psql and pg_dump take a name with "=" in it (or postgresql://) for
+# one, and a database called "host=..." would send them, with the password, to a server of its owner
+pg_conn() { local q="'" b='\' s; s=${1//"$b"/"$b$b"}; s=${s//"$q"/"$b$q"}; printf "dbname='%s'" "$s"; }
 pgrun() { # db sql
   local pw="" o
   [ -n "$M_PW" ] && pw=$(secret_of "$P" "$SPEC" "$M_PW")
@@ -1004,7 +1016,7 @@ pgrun() { # db sql
     PATH="$IPATH" HOME=/nonexistent PGCONNECT_TIMEOUT=5 PGAPPNAME=kervax-queues \
     PGOPTIONS="-c statement_timeout=5000 -c lock_timeout=2000 -c default_transaction_read_only=on" \
     /bin/sh -c 'IFS= read -r PGPASSWORD; [ -n "$PGPASSWORD" ] && export PGPASSWORD; exec "$@"' sh \
-    "$M_CLI" -X -A -t -q -F "$TAB" -v ON_ERROR_STOP=1 -h "$M_HOST" -p "$M_PORT" -U "$M_USER" -d "$1" -c "$2" 2>"$TMPD/dberr"
+    "$M_CLI" -X -A -t -q -F "$TAB" -v ON_ERROR_STOP=1 -h "$M_HOST" -p "$M_PORT" -U "$M_USER" -d "$(pg_conn "$1")" -c "$2" 2>"$TMPD/dberr"
 }
 myrun() { # sql
   local pw="" o args=() home=/nonexistent
@@ -1326,7 +1338,7 @@ while IFS=$'\t' read -r P W ENG HOST PORT TPORT SPEC EXE; do
     pgrun "$M_DB" "select datname from pg_database where datallowconn and not datistemplate order by 1 limit $MAX_DBS" > "$TMPD/dbs"
     while IFS= read -r d; do
       [ -n "$d" ] || continue
-      pgrun "$d" "$PG_FIND" < /dev/null | sed "s#^#$d$TAB#"
+      pgrun "$d" "$PG_FIND" < /dev/null | pfx "$d"
     done < "$TMPD/dbs" > "$TMPD/found"
   else
     myrun "$MY_FIND" | awk -F'\t' -v OFS='\t' 'NF >= 4 { print $1, $0 }' > "$TMPD/found"
@@ -1344,7 +1356,7 @@ while IFS=$'\t' read -r P W ENG HOST PORT TPORT SPEC EXE; do
     fi
     [ "${out%%$TAB*}" = END ] || continue
     printf 'T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$INST" "$base" "$sch" "$tbl" "$sys" "$var" "${fv:--}" >> "$TMPD/dbcache"
-  done < <(while IFS=$'\t' read -r base rest; do printf '%s\n' "$rest" | qclassify | sed "s#^#$base$TAB#"; done < "$TMPD/found")
+  done < <(while IFS=$'\t' read -r base rest; do printf '%s\n' "$rest" | qclassify | pfx "$base"; done < "$TMPD/found")
 done < "$TMPD/dbinst"
 mv -f "$TMPD/dbcache" "$DBCACHE.new" && mv -f "$DBCACHE.new" "$DBCACHE"
 

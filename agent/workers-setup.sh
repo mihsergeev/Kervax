@@ -46,6 +46,8 @@
 # 0.6: on bash 4.2 (CentOS 7) a supervisord config without [include] gave no address to ask:
 # the empty list of include patterns is unbound there under set -u.
 #
+# 0.16: a control character or a backslash in the path of a config (PM2_HOME) of a user's own process
+# broke the fields of the row, and the report was dropped as invalid JSON.
 # 0.15: the mask also hides the token of "vault login <token>", the password in "echo <password> |
 # sudo -S" (and printf ... | sudo -S, sudo -S ... <<< <password>), response= of an Authorization: Digest header (a response= elsewhere stays) and the
 # value of "auth:" when it looks like a token (auth: failed, auth: none stay).
@@ -92,7 +94,7 @@
 # namespace of somebody else.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.15  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.16  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without supervisord or pm2 it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -1029,7 +1031,7 @@ while IFS=$'\t' read -r P KIND; do
   if [ "$KIND" = supervisor ]; then
     conf=$(sup_conf "$P")
     [ -n "$conf" ] || { printf '%s\t%s\tnoconf\n' "$W" "$KIND" >> "$TMPD/skip"; continue; }
-    ID="$W|supervisor|$conf"
+    ID="$W|supervisor|${conf//[[:cntrl:]\\]/_}"
     : > "$TMPD/out"
     if sup_here "$P" "$conf"; then
       sup_ask "$P" "$conf" > "$TMPD/out" 2>/dev/null
@@ -1063,7 +1065,7 @@ while IFS=$'\t' read -r P KIND; do
     fi
   else
     home=$(pm2_home "$P")
-    ID="$W|pm2|$home"
+    ID="$W|pm2|${home//[[:cntrl:]\\]/_}"
     id=$(cid_of "$P")
     : > "$TMPD/out"
     # a docker container's own node runs there by docker exec, confined like the container itself
