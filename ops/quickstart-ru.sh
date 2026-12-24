@@ -698,9 +698,11 @@ fi
 # подставит compose из .env: домен, белый список, ссылки на другие переменные. Отказ останавливает запуск,
 # пока панель и соседние сайты еще открыты. Если caddy спросить нельзя (нет команды, не запущен), идем дальше.
 caddy_refuses() {   # $1 - site, $2 - list
+    # последняя строка отказа - "Error: ..." или, у более новых версий, строка журнала в json
     printf '%s {\n@denied not remote_ip 127.0.0.1/32 %s\nabort @denied\n}\n' "$1" "$2" |
         docker exec -i "$ct" caddy validate --adapter caddyfile --config - 2>&1 |
-        sed -n 's/^Error: \(.*remote_ip: \)\{0,1\}//p' | head -n 1
+        tail -n 1 | sed -n -e 's/^{"level":"error","ts":[^,]*,"msg":"\(.*\)"}$/Error: \1/' -e 's/\\"/"/g' \
+        -e 's/^Error: \(.*remote_ip: \)\{0,1\}//p'
 }
 ct=$(caddy_running | cut -d' ' -f1)
 if [ -n "$ct" ] && [ -z "$(caddy_refuses kervax.example.com "")" ]; then

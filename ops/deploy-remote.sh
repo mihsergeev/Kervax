@@ -328,9 +328,11 @@ fi
 # asked about the labels compose makes of it, before anything changes. A deployment without these labels or a
 # caddy that cannot be asked goes on as before.
 caddy_refuses() {   # $1 - container, $2 - site, $3 - list
+    # the last line of a refusal is "Error: ..." or, from newer versions, a line of the json log
     printf '%s {\n@denied not remote_ip 127.0.0.1/32 %s\nabort @denied\n}\n' "$2" "$3" |
         docker exec -i "$1" caddy validate --adapter caddyfile --config - 2>&1 |
-        sed -n 's/^Error: \(.*remote_ip: \)\{0,1\}//p' | head -n 1
+        tail -n 1 | sed -n -e 's/^{"level":"error","ts":[^,]*,"msg":"\(.*\)"}$/Error: \1/' -e 's/\\"/"/g' \
+        -e 's/^Error: \(.*remote_ip: \)\{0,1\}//p'
 }
 caddy=$(docker inspect -f '{{slice .Name 1}} {{.Config.Image}}' $(docker ps -q) 2>/dev/null | grep caddy-docker-proxy | head -n 1 | cut -d' ' -f1)
 if [ -n "$caddy" ] && [ -z "$(caddy_refuses "$caddy" kervax.example.com "")" ]; then

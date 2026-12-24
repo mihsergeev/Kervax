@@ -422,7 +422,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            # caddy validate: отказ с причиной $CADDY_WHY (кроме пробного сайта), $NO_VALIDATE - не умеет
                            '  exec) case "$*" in *"caddy validate"*) f=$(cat); echo "asked: $f" >> "$LOG"\n'
                            '      [ -z "$NO_VALIDATE" ] || echo "Error: open -: no such file or directory"\n'
-                           '      case "$f" in "kervax.example.com {"*) ;; *) [ -z "$CADDY_WHY" ] || echo "Error: $CADDY_WHY" ;; esac ;; esac\n'
+                           '      case "$f" in "kervax.example.com {"*) ;; *) [ -z "$CADDY_WHY" ] || printf "%s\\n" "$CADDY_WHY" ;; esac ;; esac\n'
                            '    case "$*" in *pg_dump*) [ -z "$DUMP_FAIL" ] || exit 1\n'
                            '      [ -n "$PGPASSWORD" ] && printf "PGDMP synthetic dump" ;;\n'
                            '    *pg_isready*) [ -z "$PG_NOT_READY" ] || exit 1 ;;\n'
@@ -1354,15 +1354,21 @@ def test_quickstart_takes_every_list_caddy_takes(name, tmp_path):
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
-def test_quickstart_asks_caddy_about_the_labels_before_the_start(name, tmp_path):
+@pytest.mark.parametrize("answer", [
+    '{"level":"info","ts":1.5,"msg":"using config from stdin"}\nError: %s',
+    '{"level":"info","ts":1.5,"msg":"using config from stdin"}\n{"level":"error","ts":1.5,"msg":"%s"}',    # caddy 2.11.9
+])
+def test_quickstart_asks_caddy_about_the_labels_before_the_start(name, answer, tmp_path):
     r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", "203.0.113.10"])
-    why = {"CADDY_WHY": "adapting config using caddyfile: parsing key: port 99999 is out of range"}
+    why = {"CADDY_WHY": answer % "adapting config using caddyfile: parsing key: port 99999 is out of range"}
     before = (d / ".env").read_bytes()
     r, d, log = _quickstart(name, tmp_path, ["--allow-ips", "198.51.100.7"], env_extra=why)
     assert r.returncode == 1 and "port 99999 is out of range" in r.stderr, r.stdout + r.stderr
     assert "asked: panel.example.test {" in log and "::1/128  198.51.100.7" in log, log
     assert " up " not in log and " pull" not in log and (d / ".env").read_bytes() == before
-    # caddy, которого так спросить нельзя, ничего не останавливает
+    # ошибка по ходу проверки, которую caddy все же принял, и caddy, которого так спросить нельзя, ничего не останавливают
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"CADDY_WHY": why["CADDY_WHY"] + "\nValid configuration"})
+    assert r.returncode == 0, r.stdout + r.stderr
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**why, "NO_VALIDATE": "1"})
     assert r.returncode == 0 and " up -d" in log, r.stdout + r.stderr
 

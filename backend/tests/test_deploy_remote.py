@@ -81,8 +81,9 @@ elif a[0] == 'exec':
         if mode == 'caddy-cannot': print('Error: open -: no such file or directory')
         elif 'panel.example.test {' in text and '192.0.2.0/99' in text:
             (s/'asked').touch()
-            if mode == 'caddy-refuses':
-                print("Error: loading: provision http.matchers.remote_ip: parsing CIDR expression '192.0.2.0/99': out of range")
+            why = "loading: provision http.matchers.remote_ip: parsing CIDR expression '192.0.2.0/99': out of range"
+            if mode == 'caddy-refuses': print('Error: ' + why)
+            if mode == 'caddy-refuses-json': print('{"level":"error","ts":1.5,"msg":"' + why + '"}')
     elif a[1] == 'kervax-scheduler-1' and a[2] == 'sed':
         print((s/'health').read_text() if (s/'health').exists() else '1.8.80')
     elif 'agent_source_guard' in a[-1]:
@@ -495,12 +496,12 @@ def test_scheduler_left_from_scale_mode_does_not_stay_on_the_old_code(deployment
     assert not any('--remove-orphans' in c for c in calls)
 
 
-@pytest.mark.parametrize('mode', ['caddy-refuses', 'caddy-takes', 'caddy-cannot'])
+@pytest.mark.parametrize('mode', ['caddy-refuses', 'caddy-refuses-json', 'caddy-takes', 'caddy-cannot'])
 def test_labels_caddy_would_refuse_stop_the_deploy_before_any_change(deployment, mode):
     # .env правят руками: из-за 192.0.2.0/99 в белом списке caddy отвергает весь конфиг, вместе с соседними сайтами
     panel, run, state, env, old, protected = deployment
     result, status, calls = execute(deployment, mode)
-    if mode != 'caddy-refuses':
+    if not mode.startswith('caddy-refuses'):
         assert result.returncode == 0 and status == 'ok', result.stdout + result.stderr
         assert (state / 'asked').exists() == (mode == 'caddy-takes')
         return

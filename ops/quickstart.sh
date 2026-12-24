@@ -697,9 +697,11 @@ fi
 # .env: the domain, the allow-list, references to other variables. A refusal stops the run with the panel and
 # the other sites still open. A caddy that cannot be asked (no such command, not running) stops nothing.
 caddy_refuses() {   # $1 - site, $2 - list
+    # the last line of a refusal is "Error: ..." or, from newer versions, a line of the json log
     printf '%s {\n@denied not remote_ip 127.0.0.1/32 %s\nabort @denied\n}\n' "$1" "$2" |
         docker exec -i "$ct" caddy validate --adapter caddyfile --config - 2>&1 |
-        sed -n 's/^Error: \(.*remote_ip: \)\{0,1\}//p' | head -n 1
+        tail -n 1 | sed -n -e 's/^{"level":"error","ts":[^,]*,"msg":"\(.*\)"}$/Error: \1/' -e 's/\\"/"/g' \
+        -e 's/^Error: \(.*remote_ip: \)\{0,1\}//p'
 }
 ct=$(caddy_running | cut -d' ' -f1)
 if [ -n "$ct" ] && [ -z "$(caddy_refuses kervax.example.com "")" ]; then
