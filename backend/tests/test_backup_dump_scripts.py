@@ -728,6 +728,18 @@ def test_a_held_lock_delays_the_refresh_only_and_commands_say_nothing_was_done(i
     assert stat.S_IMODE((scratch / "lib65/.helper.lock").stat().st_mode) == 0o600
 
 
+def test_a_lock_that_cannot_be_written_is_named(installed):
+    """a read-only /lib65 was reported as another run of the helper"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    (scratch / "lib65/.helper.lock").unlink(missing_ok=True)
+    (scratch / "lib65/.helper.lock").mkdir()
+    got = setup_dump(helper, scratch / "backup", container="new", engine="pg")
+    assert got.returncode != 0 and "another run" not in got.stderr, got.stderr
+    assert f"cannot write to {scratch}/lib65 (Is a directory), nothing was changed" in got.stderr
+    assert not (scratch / "lib65/dumps.d/pg@new.sh").exists()
+
+
 def test_what_a_command_starts_does_not_keep_the_lock(installed):
     scratch, helper = installed
     pg_tools(scratch)

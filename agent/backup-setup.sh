@@ -299,15 +299,17 @@ flock_wait() {  # $1 seconds, for descriptor 9
   local n=0
   until flock -n 9; do [ "$n" -lt "$1" ] || return 1; n=$((n + 1)); sleep 1; done
 }
-with_lock() {  # $1 seconds to wait, the command; 75 - the lock was not given, nothing was run
-  local w="$1"; shift
-  [ -e "$HELPER_LOCK" ] || ( umask 077; : >> "$HELPER_LOCK" ) || return 75
+with_lock() {  # $1 seconds to wait, the command; nothing was run: 75 - the lock was not given, 76 - no way to write there
+  local w="$1" why; shift
+  why="$( { umask 077; : >> "$HELPER_LOCK"; } 2>&1 )" \
+    || { echo "cannot write to ${HELPER_LOCK%/*} (${why##*: }), nothing was changed" >&2; return 76; }
   { flock_wait "$w" || return 75; "$@" 9>&-; } 9>> "$HELPER_LOCK"
 }
 # for a command somebody waits for: says that nothing was done
 locked() {
   local rc=0; with_lock 60 "$@" || rc=$?
   [ "$rc" != 75 ] || { echo "another run of the helper is changing the same files for more than a minute, nothing was changed - try again" >&2; rc=2; }
+  [ "$rc" != 76 ] || rc=2
   return "$rc"
 }
 find_script() { for f in "${SCRIPT_CANDS[@]}"; do [ -f "$f" ] && { echo "$f"; return; }; done; }
