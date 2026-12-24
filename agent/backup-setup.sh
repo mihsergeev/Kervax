@@ -2123,6 +2123,11 @@ pg_globals() { DEX pg_dumpall ${PGU:+-U "$PGU"} --globals-only; }
 # The maintenance database is independent of POSTGRES_USER and POSTGRES_DB. NUL records preserve
 # spaces, quotes and newlines in database names.
 pg_names() { DEX psql ${PGU:+-U "$PGU"} -d postgres -At0c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname"; }
+# pg_dump -C before 11 leaves out the grants and the settings of the database itself: they are in
+# pg_dumpall then, between the roles and the first database
+pg_props_all() {
+  DEX pg_dumpall ${PGU:+-U "$PGU"} --schema-only | awk '/^-- Database creation/ { on = 1 } on && /^\\connect/ { on = 2 } on == 1 && !/^--( *|.*creation)$/ && !/^$/'
+}
 pg_one() { local db="$1"; shift; DEX pg_dump ${PGU:+-U "$PGU"} "$@" "$(pg_conn "$db")" < /dev/null; }
 BODY
 }
@@ -2132,17 +2137,23 @@ mkdir -p "$RUN" || kv_fail "cannot create the temporary directory"
 pg_globals | $GZ > "$RUN/globals.sql.gz" || kv_fail "globals"
 pg_names > "$RUN/.databases" || kv_fail "database list"
 db_count=0
+PGV=$(DEX pg_dump --version | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p'); [ -n "$PGV" ] || PGV=99
 while IFS= read -r -d '' db; do
   safe=$(printf "%s" "$db" | tr -c "A-Za-z0-9._-" "_")
   [ -n "$safe" ] && [ ! -e "$RUN/$safe.sql.gz" ] || kv_fail "database dump filenames collide"
   pg_one "$db" | $GZ > "$RUN/$safe.sql.gz" || kv_fail "database $db"
   # the last line pg_dump writes: without it the connection was cut
   gzip -dc "$RUN/$safe.sql.gz" 2>/dev/null | tail -n 12 | grep -a "^-- PostgreSQL database dump complete" >/dev/null || kv_fail "the dump of $db is cut off"
-  pg_one "$db" -s -C -N "*" 2>/dev/null | pg_db_props >> "$RUN/.props" || KV_WARN="$KV_WARN dbprops"
+  [ "$PGV" -lt 11 ] || pg_one "$db" -s -C -N "*" 2>/dev/null | pg_db_props >> "$RUN/.props" || KV_WARN="$KV_WARN dbprops"
   db_count=$((db_count + 1))
 done < "$RUN/.databases"
 [ "$db_count" -gt 0 ] || kv_fail "no databases"
-if [ -s "$RUN/.props" ]; then $GZ < "$RUN/.props" > "$RUN/create+databases.sql.gz" || kv_fail "database properties"; fi
+if [ "$PGV" -lt 11 ]; then pg_props_all 2>/dev/null > "$RUN/.props" && [ -s "$RUN/.props" ] || KV_WARN="$KV_WARN dbprops"; fi
+if [ -s "$RUN/.props" ]; then
+  { printf '%s\n' "-- Restore: 1. globals.sql.gz  2. this file  3. every <database>.sql.gz with psql -d <database>" \
+      "-- (1 and 2 with psql -d postgres; \"already exists\" about postgres and its role is normal)"
+    cat "$RUN/.props"; } | $GZ > "$RUN/create+databases.sql.gz" || kv_fail "database properties"
+fi
 rm -f "${RUN:?}/.databases" "${RUN:?}/.props"
 for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || kv_fail "$(basename "$gz") is corrupt"; done
 ! kv_hollow "$RUN" || kv_fail "nothing but the roles in the dump"

@@ -92,6 +92,7 @@ def pg_tools(scratch):
     tool(scratch, "pg_dumpall", "#!/bin/sh\n[ -z \"$FX_FAIL\" ] || exit 1\necho '-- roles'\n")
     tool(scratch, "psql", "#!/bin/sh\ncase \"$*\" in *'select 1'*) echo 1 ;; *) printf 'appdb\\0' ;; esac\n")
     tool(scratch, "pg_dump", r"""#!/bin/sh
+[ "$1" != --version ] || { echo "pg_dump (PostgreSQL) ${FX_PG:-16.4}"; exit 0; }
 # PostgreSQL 9.2 of CentOS 7 has no -d
 case " $FX_PG $* " in *" 9.2 "*" -d "*) echo "pg_dump: invalid option -- 'd'" >&2; exit 1 ;; esac
 case " $* " in
@@ -318,7 +319,7 @@ def test_the_probe_of_postgres_calls_what_the_dump_calls(installed, container):
     log.unlink()
     assert run(scratch / "lib65/dumps.d" / ("pg@kv-cont.sh" if container else "pg.sh"), env).returncode == 0
     dumped = log.read_text().splitlines()
-    assert [c.replace("--schema-only ", "") for c in calls] == [c for c in dumped if " -C " not in c]
+    assert [c.replace("--schema-only ", "") for c in calls] == [c for c in dumped if " -C " not in c and c != "pg_dump --version"]
     tool(scratch, "pg_dump", "#!/bin/sh\necho 'pg_dump: no such option' >&2\nexit 1\n")
     got = subprocess.run(["bash", "-s"], input=f"{code}\ndump_probe pg {container}\n", env=env, capture_output=True, text=True, timeout=60)
     assert got.returncode != 0 and "no such option" in got.stderr
@@ -890,3 +891,47 @@ def test_enabling_a_dump_again_does_not_lower_keep_silently(installed):
                            env={**os.environ, "KV_DUMP_DIR": str(scratch / "backup"), "KV_DUMP_KEEP": "3"})
     assert "WARNING: it kept 20 dumps, now it is 3" in fewer.stdout, fewer.stdout + fewer.stderr
     assert "KEEP=3\n" in script.read_text() and "changed by hand" not in fewer.stdout
+
+
+def test_grants_and_settings_of_the_database_before_postgres_11(installed):
+    """pg_dump -C leaves them out there, they are only in pg_dumpall"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    tool(scratch, "pg_dumpall", r"""#!/bin/sh
+case "$*" in *--schema-only*) ;; *) echo '-- roles'; exit 0 ;; esac
+[ -z "$FX_NOPROPS" ] || exit 1
+cat <<'SQL'
+--
+-- PostgreSQL database cluster dump
+--
+\connect postgres
+
+CREATE ROLE app;
+--
+-- Database creation
+--
+
+CREATE DATABASE appdb WITH TEMPLATE = template0 OWNER = app;
+REVOKE ALL ON DATABASE appdb FROM PUBLIC;
+GRANT CONNECT ON DATABASE appdb TO reader;
+ALTER DATABASE appdb SET work_mem TO '64MB';
+
+
+\connect appdb
+
+CREATE TABLE in_the_dump_already (n integer);
+SQL
+""")
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    env = environ(scratch, FX_PG="9.2")
+    result = run(scratch / "lib65/dumps.d/pg.sh", env)
+    assert result.returncode == 0, result.stderr
+    text = gzip.decompress(next((scratch / "backup/pg").glob("*/create+databases.sql.gz")).read_bytes()).decode()
+    assert "GRANT CONNECT ON DATABASE appdb TO reader;\nALTER DATABASE appdb SET work_mem TO '64MB';" in text
+    assert "CREATE DATABASE appdb" in text and "\\connect" not in text and "in_the_dump_already" not in text
+    assert "globals.sql.gz" in text  # says in what order to load the files
+    assert slots(helper, env)["pg"]["warn"] == ""
+    time.sleep(1.1)
+    env = environ(scratch, FX_PG="9.2", FX_NOPROPS="1")
+    assert run(scratch / "lib65/dumps.d/pg.sh", env).returncode == 0
+    assert slots(helper, env)["pg"]["warn"] == "dbprops"
