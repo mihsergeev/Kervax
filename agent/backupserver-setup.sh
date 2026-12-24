@@ -129,6 +129,10 @@ fi
 #       running finishes with the text it began with.
 #       A restic check running next to the cleanup makes it busy, not failed; prune-suspects shows
 #       the host of every snapshot.
+#       update-image pulls first and changes the files after, puts them back when a rest-server does not
+#       start, and reports the older of the HTTP and the TLS one: after a TLS that failed the panel no
+#       longer offered the update. The TLS one of the 0.14 layout is updated too. A storage is moved
+#       with the image it has, also when that is the one of an earlier helper.
 KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
@@ -321,6 +325,16 @@ tls_dir() {
   elif [ -f "$TLS_DIR_OLD/cert.pem" ]; then echo "$TLS_DIR_OLD"
   else echo "$TLS_DIR"; fi
 }
+
+# the compose file of the TLS rest-server, in the 0.14 layout too; fails when there is none
+tls_compose() {
+  local f
+  for f in "$TLS_DIR/docker-compose.yml" "$TLS_DIR_OLD/docker-compose.yml"; do
+    if [ -f "$f" ]; then echo "$f"; return 0; fi
+  done
+  return 1
+}
+compose_image() { sed -n 's#^[[:space:]]*image:[[:space:]]*\(restic/rest-server:[A-Za-z0-9._-]*\)[[:space:]]*$#\1#p' "$1" | head -n 1; }
 
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # extract the keep-<x> number from a prune script (--keep-last 3 ...). 0 if absent (pipefail-safe).
@@ -549,6 +563,24 @@ rest_ver() { # container id
   return 0
 }
 
+# The version of the TLS rest-server: of the running one, else the tag it starts with. Nothing without it
+tls_rest_ver() {
+  local f state="" image="" ver=""
+  f="$(tls_compose)" || return 0
+  IFS='|' read -r state image <<<"$(docker inspect -f '{{.State.Running}}|{{.Config.Image}}' kervax-rest-tls 2>/dev/null || true)"
+  if [ "$state" = true ]; then
+    ver="$(rest_ver kervax-rest-tls)"
+    [ -n "$ver" ] || case "$image" in *:*) ver="${image##*:}" ;; esac
+  fi
+  [ -n "$ver" ] || { ver="$(compose_image "$f")"; ver="${ver##*:}"; }
+  printf '%s' "$ver"
+}
+older_ver() {  # $1, or $2 when both are versions and it is the older one
+  local re='^[0-9]+([.][0-9]+)+$'
+  if [[ "$1" =~ $re && "$2" =~ $re ]]; then printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1
+  else printf '%s' "$1"; fi
+}
+
 # client name validation (it is also the repository and htpasswd user name): hostname-safe characters only
 # (not . or .., and no leading dot or dash: .htpasswd lives next to the repositories)
 valid_name() {
@@ -590,6 +622,8 @@ cmd_stats() {
   [ -n "$cid" ] && ver="$(rest_ver "$cid")"
   # fall back to the compose tag if the container is missing or did not answer
   [ -n "$ver" ] || { [ -f "$COMPOSE" ] && ver="$(grep -oE 'rest-server:[A-Za-z0-9._-]+' "$COMPOSE" | head -1 | cut -d: -f2)"; }
+  # Two rest-servers over the same data: the older one is reported, the panel offers the update by it
+  ver="$(older_ver "$ver" "$(tls_rest_ver)")"
   local repos_json="" extra_json="" repo name snaps last locked lock_ts valid size prune kl kd kw km
   local oldest cleaner ids sf removed_ts seen_since chk_ts chk_ok chk_part chk_parts recent grp perr pmt now_ts legacy_list="" lcount=0
   local poff poff_ts poff_why phand OTHER_CRON_CACHE
@@ -1722,8 +1756,11 @@ move_compose() {
 }
 
 managed_move_compose() {
-  local config="$1" container="$2" render="$3"; shift 3
+  local config="$1" container="$2" render="$3" REST_IMAGE; shift 3
   [ -f "$config" ] && [ ! -L "$config" ] && secure_storage_path "${config%/*}" || return 1
+  # The image may be the one of an earlier helper: the template is compared with that
+  REST_IMAGE="$(compose_image "$config")"
+  [[ "$REST_IMAGE" =~ ^restic/rest-server:[0-9]+[.][0-9]+[.][0-9]+$ ]] || return 1
   # Version 0.38 wrote the same template without the comment.
   cmp -s "$config" <("$render" "$@") || cmp -s "$config" <("$render" "$@" | tail -n +2) || return 1
   local actual
@@ -1803,9 +1840,10 @@ apply_move_storage() {
     empty_move_data "$source" && [ -f "$source/.htpasswd" ] || { echo "source storage is not empty" >&2; return 1; }
     (cd -- "$DATA" && check_storage_mount "$STORAGE_MOUNT" && [ "$(stat -c %d .)" != "$(stat -c %d /)" ] \
       && install -m 0600 -- "$source/.htpasswd" .htpasswd) || return 1
-    write_http_compose "$port" > "$MOVE_DIR/target-http.yml" || return 1
+    # the images stay as they are: the move pulls nothing, the update is a step of its own
+    REST_IMAGE="$(compose_image "$MOVE_DIR/http.yml")" write_http_compose "$port" > "$MOVE_DIR/target-http.yml" || return 1
     if [ -f "$MOVE_DIR/tls.yml" ]; then
-      write_tls_compose > "$MOVE_DIR/target-tls.yml" || return 1
+      REST_IMAGE="$(compose_image "$MOVE_DIR/tls.yml")" write_tls_compose > "$MOVE_DIR/target-tls.yml" || return 1
     fi
     touch "$MOVE_DIR/cutover" || return 1
   fi
@@ -1940,20 +1978,31 @@ cmd_deploy_server() {
 
 # cmd_update_image updates the rest-server image to the baked-in REST_IMAGE. The data (the
 # repositories) lives in the bind-mounted /data and is NOT in the image, so updating the image
-# does not touch it. The tag in the existing compose file is changed, then pull, up -d and wait
-# for HTTP 401 (the server listens again). The image is BAKED into the helper (the panel does
+# does not touch it. The image is pulled, then the tag in the existing compose file is changed, up
+# -d and wait for HTTP 401 (the server listens again); the same for the TLS one. The image is BAKED into the helper (the panel does
 # not choose it - that would be a substitution vector).
+rest_to_image() {  # $1 a compose file: its rest-server on REST_IMAGE. A failed start puts the file back
+  local dir="${1%/*}" was log rc=0
+  was="$(mktemp "$1.XXXXXX")" && log="$(mktemp /tmp/kv-rsu.XXXXXX)" || { echo "mktemp failed" >&2; return 1; }
+  cp -p -- "$1" "$was" || { rm -f "$was" "$log"; return 1; }
+  # ONLY the image line is edited, the rest of the compose file is left as is (--append-only and other flags)
+  sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$1"
+  if ! ( cd "$dir" && docker compose up -d ) >"$log" 2>&1; then
+    rc=1; tr '\n' ' ' <"$log" | tail -c 300 >&2
+    mv -f -- "$was" "$1"
+    ( cd "$dir" && docker compose up -d ) >/dev/null 2>&1 || true
+  fi
+  rm -f "$was" "$log"; return "$rc"
+}
 cmd_update_image() {
   [ -f "$COMPOSE" ] || { echo "rest-server was not deployed by this panel (no $COMPOSE)" >&2; return 2; }
-  local port cur
+  local port cur why tls=""
   port="$(rest_port)"
   cur="$(grep -oE 'restic/rest-server:[A-Za-z0-9._-]+' "$COMPOSE" | head -1)"
-  # ONLY the image line is edited, the rest of the compose file is left as is (--append-only and other flags)
-  sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$COMPOSE"
-  local ulog; ulog="$(mktemp /tmp/kv-rsu.XXXXXX)" || { echo "mktemp failed" >&2; return 2; }
-  ( cd /app/rest-server && docker compose pull && docker compose up -d ) >"$ulog" 2>&1 \
-    || { echo "the image update failed: $(tr '\n' ' ' <"$ulog" | tail -c 300)" >&2; rm -f "$ulog"; return 2; }
-  rm -f "$ulog"
+  # Both rest-servers use the same image. It is here before anything is changed
+  docker image inspect "$REST_IMAGE" >/dev/null 2>&1 || why="$(docker pull "$REST_IMAGE" 2>&1)" \
+    || { echo "the image update failed, nothing was changed: $(tr '\n' ' ' <<<"$why" | tail -c 300)" >&2; return 2; }
+  why="$(rest_to_image "$COMPOSE" 2>&1)" || { echo "the image update failed: $why" >&2; refresh_stats || true; return 2; }
   # health: a rest-server with private repos answers 401 on "/" - it is listening
   local code="" i
   for i in $(seq 1 15); do
@@ -1964,20 +2013,21 @@ cmd_update_image() {
   if [ "$code" = "000" ]; then
     echo "rest-server does not answer after the update (port $port) - check docker logs rest-server" >&2; return 2
   fi
-  # the TLS rest-server (deploy-tls-front) is a compose project of its own over the same data and
-  # htpasswd. Only a running one is restarted: one stopped by hand stays stopped, with the new tag.
-  if [ -f "$TLS_DIR/docker-compose.yml" ]; then
-    sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$TLS_DIR/docker-compose.yml"
-    if [ "$(docker inspect -f '{{.State.Running}}' kervax-rest-tls 2>/dev/null)" = true ]; then
-      ulog="$(mktemp /tmp/kv-rsu.XXXXXX)" || { echo "mktemp failed" >&2; return 2; }
-      ( cd "$TLS_DIR" && docker compose pull && docker compose up -d ) >"$ulog" 2>&1 \
-        || { echo "the image update failed: TLS rest-server: $(tr '\n' ' ' <"$ulog" | tail -c 300)" >&2; rm -f "$ulog"; refresh_stats || true; return 2; }
-      rm -f "$ulog"
+  # The TLS rest-server (deploy-tls-front) is a compose project of its own over the same data and
+  # htpasswd. One stopped by hand stays stopped, with the new tag; one this update has left down
+  # (the mark) is started by the next try.
+  if tls="$(tls_compose)"; then
+    local mark="${tls%/*}/.kervax-update-image"
+    if [ -e "$mark" ] || [ "$(docker inspect -f '{{.State.Running}}' kervax-rest-tls 2>/dev/null)" = true ]; then
+      : > "$mark"
+      why="$(rest_to_image "$tls" 2>&1)" || {
+        echo "the image update failed: TLS rest-server: $why (the HTTP one is updated, run the update again)" >&2; refresh_stats || true; return 2; }
       probe_rest_server kervax-rest-tls "https://127.0.0.1:$TLS_PORT/" --insecure || { refresh_stats || true; return 2; }
-    fi
+      rm -f "$mark"
+    else sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$tls"; fi
   fi
-  local newver cid; cid="$(docker ps -qf 'name=rest-server' 2>/dev/null | head -1)"
-  [ -n "$cid" ] && newver="$(rest_ver "$cid")"
+  local newver="" cid; cid="$(docker ps -qf 'name=rest-server' 2>/dev/null | head -1)"
+  [ -z "$cid" ] || newver="$(rest_ver "$cid")"
   refresh_stats
   echo "OK rest-server updated -> ${REST_IMAGE#*:} (was ${cur#*:}, now ${newver:-?}), answering $code"
 }

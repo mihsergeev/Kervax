@@ -34,7 +34,22 @@ EOF
 cat > "$T/bin/docker" <<EOF
 #!/usr/bin/env bash
 echo "\$PWD: \$*" >> "$T/docker.log"
-case "\$*" in "inspect "*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo true ;; esac
+img() { sed -n 's/^ *image: *//p' "\$1/docker-compose.yml" 2>/dev/null; }
+case "\$*" in
+  "image inspect "*) [ ! -e "$T/no-image" ]; exit ;;
+  "pull "*) [ ! -e "$T/no-image" ] || { echo "registry does not answer" >&2; exit 1; } ;;
+  "inspect "*Config.Image*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo "true|\$(cat "$T/run-tls" 2>/dev/null)" ;;
+  "inspect "*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo true ;;
+  "ps -qf name=rest-server") echo rest-server ;;
+  "exec "*"--version") f="$T/run-http"; [ "\$2" != kervax-rest-tls ] || f="$T/run-tls"; sed 's/.*:/rest-server /' "\$f" 2>/dev/null ;;
+  "compose up -d")
+    case "\$PWD" in
+      "$T/app/rest-server") img "\$PWD" > "$T/run-http" ;;
+      *) if [ -e "$T/tls-fails" ] && ! img "\$PWD" | grep -q ':0.14.0\$'; then echo "no such device" >&2; [ ! -e "$T/tls-gone" ] || touch "$T/tls-stopped"; exit 1; fi
+         [ ! -e "$T/tls-gone" ] || exit 1
+         rm -f "$T/tls-stopped"; img "\$PWD" > "$T/run-tls" ;;
+    esac ;;
+esac
 exit 0
 EOF
 printf '#!/usr/bin/env bash\necho "$*" >> %s/ufw.log\nexit 0\n' "$T" > "$T/bin/ufw"
@@ -167,6 +182,45 @@ check "update-image moves both rest-servers ($out)" '[ "$ok" = true ] && [[ "$ou
 old_images; touch "$T/tls-stopped"
 spool action=update_image
 check "a stopped TLS rest-server stays stopped ($out)" '[ "$ok" = true ] && grep -qxF "    image: $want" "$tls" && ! grep -qF "rest-server-tls: compose" "$T/docker.log"'
+
+# 8) a failure on the way leaves the old version in the report: the panel offers the update by it
+new="${want#*:}"
+ver() { "$H" stats 2>/dev/null | sed -n 's/^{"present":true,.*"version":"\([^"]*\)".*/\1/p'; }
+rm -f "$T/tls-stopped"; old_images; echo restic/rest-server:0.14.0 | tee "$T/run-http" > "$T/run-tls"; touch "$T/no-image"
+spool action=update_image
+check "a failed pull changes nothing ($out)" '[ "$ok" = false ] && grep -q ":0.14.0$" "$http" && grep -q ":0.14.0$" "$tls" && [ "$(ver)" = 0.14.0 ] && ! grep -q "compose up" "$T/docker.log"'
+rm -f "$T/no-image"; touch "$T/tls-fails"
+spool action=update_image
+check "the TLS one failed: it stays on the old image, the report says so ($out, $(ver))" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = "$want" ] && grep -q ":0.14.0$" "$tls" && [ "$(cat "$T/run-tls")" = restic/rest-server:0.14.0 ] && [ "$(ver)" = 0.14.0 ]'
+rm -f "$T/tls-fails"
+spool action=update_image
+check "the next try finishes ($out, $(ver))" '[ "$ok" = true ] && [ "$(cat "$T/run-tls")" = "$want" ] && [ "$(ver)" = "$new" ]'
+old_images; echo restic/rest-server:0.14.0 > "$T/run-tls"; touch "$T/tls-fails" "$T/tls-gone"
+spool action=update_image
+check "left down by the update ($out, $(ver))" '[ "$ok" = false ] && [ -e "$T/tls-stopped" ] && [ "$(ver)" = 0.14.0 ]'
+rm -f "$T/tls-fails" "$T/tls-gone"
+spool action=update_image
+check "it is started by the next try ($out, $(ver))" '[ "$ok" = true ] && [ ! -e "$T/tls-stopped" ] && [ "$(ver)" = "$new" ]'
+# the 0.14 layout keeps it under system/
+mkdir -p "$T/app/rest-server/system"; old_images; mv "$T/app/rest-server-tls" "$T/app/rest-server/system/kervax-tls"
+echo restic/rest-server:0.14.0 > "$T/run-tls"; tls="$T/app/rest-server/system/kervax-tls/docker-compose.yml"
+check "the TLS one of the 0.14 layout is reported ($(ver))" '[ "$(ver)" = 0.14.0 ]'
+spool action=update_image
+check "and updated ($out, $(ver))" '[ "$ok" = true ] && [ "$(cat "$T/run-tls")" = "$want" ] && [ "$(ver)" = "$new" ]'
+mv "$T/app/rest-server/system/kervax-tls" "$T/app/rest-server-tls"
+
+# 9) a storage is moved with either image, and with no image that is not ours
+head -n "$(( $(grep -nxF 'case "${1:-}" in' "$H" | tail -n 1 | cut -d: -f1) - 1 ))" "$H" > "$T/lib"
+for v in 0.14.0 "$new" 0.14.0-evil other; do
+  got="$(T="$T" V="$v" bash -c '. "$T/lib"; secure_storage_path() { :; }
+    docker() { printf "%s|%s\n" "$COMPOSE" "$DATA"; }
+    REST_IMAGE="restic/rest-server:$V" write_http_compose 64100 > "$COMPOSE"
+    managed_move_compose "$COMPOSE" rest-server write_http_compose 64100 && echo ours; [ "$REST_IMAGE" != "restic/rest-server:$V" ] || echo same')"
+  case "$v" in
+    0.14.0) [ "$new" = "$v" ] && w="ours same" || w=ours ;;
+    "$new") w="ours same" ;; *) w="" ;; esac
+  check "a compose with $v ($got)" '[ "$(echo $got)" = "$w" ]'
+done
 
 [ "$fail" -eq 0 ] && echo PASS
 exit "$fail"
