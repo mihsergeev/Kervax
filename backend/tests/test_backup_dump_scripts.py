@@ -1190,6 +1190,88 @@ def test_a_dump_that_fills_the_disk_is_stopped_with_everything_it_started(instal
         proc.communicate(timeout=30)
 
 
+def left_alive(scratch):
+    pids = (scratch / "pids").read_text().split() if (scratch / "pids").exists() else []
+    return [p for p in pids if Path(f"/proc/{p}/cmdline").exists() and Path(f"/proc/{p}/cmdline").read_bytes()]
+
+
+def wait_for(what, seconds):
+    end = time.time() + seconds
+    while not what() and time.time() < end:
+        time.sleep(0.2)
+    return what()
+
+
+@pytest.mark.parametrize("container,minfree", [("", "10"), ("kv-cont", "10"), ("", "0")])
+def test_a_killed_script_leaves_nothing_writing(installed, container, minfree):
+    """kill -9 or the OOM killer: pg_dump | gzip went on filling the disk with nobody to watch it"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    slot = "pg" + (f"@{container}" if container else "")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "pg", container], capture_output=True, text=True, timeout=60,
+                         env=environ(scratch, KV_DUMP_DIR=str(scratch / "backup"), KV_DUMP_MINFREE=minfree, KV_DUMP_KEEP="2"))
+    assert out.returncode == 0, out.stderr
+    if container:
+        tool(scratch, "docker", DETACHED)
+    tool(scratch, "pg_dump", SLOW_DUMP)
+    script = scratch / f"lib65/dumps.d/{slot}.sh"
+    script.write_text(script.read_text().replace('export PATH="', f'export PATH="{scratch}/bin:'))
+    proc = subprocess.Popen(["bash", str(script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=environ(scratch, FX_PIDS=str(scratch / "pids"), FX_DF=str(scratch / "df"), FX_FREE="600000"))
+    other = subprocess.Popen(["sleep", "60"], env={**os.environ, "KV_DUMP_ID": f"{slot}.1.1"})
+    try:
+        assert wait_for(lambda: left_alive(scratch), 20)
+        proc.kill()
+        proc.wait(timeout=10)
+        assert wait_for(lambda: not left_alive(scratch), 20)
+        assert other.poll() is None
+        lock = ["flock", "-n", str(scratch / f"lib65/dumps.d/{slot}.lock"), "true"]
+        assert wait_for(lambda: subprocess.run(lock).returncode == 0, 10)
+    finally:
+        other.kill()
+        other.wait()
+        for p in left_alive(scratch):
+            os.kill(int(p), signal.SIGKILL)
+
+
+def test_a_loop_of_a_killed_script_ends_too(installed):
+    """a loop before a pipe is a fork of the script: it has no mark and would start the next command"""
+    scratch, helper = installed
+    probe = scratch / "head.sh"
+    probe.write_text(helper.read_text().split('case "${1:-}" in\n')[0] + "\ndump_script_head\n")
+    head = subprocess.run(["bash", str(probe)], capture_output=True, text=True, check=True).stdout
+    tool(scratch, "tick", f"#!/bin/sh\necho >> {scratch}/ticks\nsleep 0.3\n")
+    script = scratch / "loop.sh"
+    script.write_text(f"#!/bin/bash\nset -euo pipefail\nSLOT=x CONT= MINFREE=0 ERRF={scratch}/x.error\n{head}\n"
+                      f"FINAL={scratch}/out; mkdir -p $FINAL; kv_watch\nwhile :; do tick; done | cat > $FINAL/.partial\n")
+    proc = subprocess.Popen(["bash", str(script)], env=environ(scratch), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ticks = lambda: len((scratch / "ticks").read_text()) if (scratch / "ticks").exists() else 0
+    try:
+        assert wait_for(lambda: ticks() > 3, 20)
+        proc.kill()
+        proc.wait(timeout=10)
+        time.sleep(9)
+        seen = ticks()
+        time.sleep(2)
+        assert ticks() == seen
+    finally:
+        subprocess.run(["pkill", "-9", "-f", str(script)])
+
+
+def test_dump_scripts_need_no_room_in_tmp(installed):
+    """bash before 5.1 keeps a here-string in a file in /tmp: with a full /tmp the free space read as nothing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    for engine in ("pg", "mysql", "redis", "rabbitmq", "ch", "neo4j", "k8s"):
+        setup_dump(helper, scratch / "backup", container="app", engine=engine)
+        setup_dump(helper, scratch / "backup", container="", engine=engine)
+    scripts = list((scratch / "lib65/dumps.d").glob("*.sh"))
+    assert len(scripts) > 3
+    for script in scripts:
+        code = [line for line in script.read_text().splitlines() if not line.lstrip().startswith("#")]
+        assert [line for line in code if "<<" in line] == [], script.name
+
+
 # ---------------------------------------------------------------- how many dumps are kept
 
 def panel_setup(helper, scratch, keep):

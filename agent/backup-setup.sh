@@ -2359,8 +2359,10 @@ umask 077
 KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2
 kv_cleanup() { :; }
 kv_low() {  # less than KV_LOW% of the filesystem of the dumps is free
-  local a t
-  read -r a t <<<"$(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')"
+  local a="" t=""
+  [ "$KV_LOW" -gt 0 ] || return 1
+  # not <<<: bash before 5.1 keeps that in a file in /tmp, and /tmp may be what is full
+  read -r a t < <(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')
   [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ]
 }
 # "<ts>\t<why>" for the panel. A container that is down stays one event: its first time is kept
@@ -2387,9 +2389,9 @@ trap 'exit 143' TERM INT HUP
 kv_fail() { echo "kervax-dump: $SLOT dump failed: $*" >&2; exit 1; }
 # While the dump is written, the free space is looked at every 2 seconds: the check before it knows
 # only the size of the last dump, and the first one has none. Below KV_LOW% everything the dump has
-# started is stopped, and the exit above removes the unfinished file.
+# started is stopped, and the exit above removes the unfinished file. The same when the script itself is
+# gone without a word (kill -9, the OOM killer): what it has started would go on writing.
 kv_watch() {
-  [ "$MINFREE" -gt 0 ] || return 0
   [ "$MINFREE" -ge "$KV_LOW" ] || KV_LOW="$MINFREE"
   # A client that is killed leaves the command it ran inside a container running. The mark in its
   # environment is how it is found from the host. docker before 1.13 has no exec -e: the command
@@ -2400,13 +2402,16 @@ kv_watch() {
   fi
   (
     exec 9>&-
-    while kill -0 "$$" 2>/dev/null; do
-      sleep 2
+    kv_stat "$$" || exit 0
+    born="$KV_PT"
+    while sleep 2; kv_stat "$$" && [ "$KV_PT" = "$born" ]; do
       kv_low || continue
       trap '' TERM INT HUP
       kv_stop_all "$$" "$BASHPID"
       exit 7
     done
+    # three times: a part of the script that was between two commands shows with the next one
+    for n in 1 2 3; do kv_stop_all "" "$BASHPID"; sleep 1; done
   ) >/dev/null 2>&1 &
   KV_WATCH=$!
 }
@@ -2423,19 +2428,28 @@ kv_watch_stop() {
 kv_stat() {  # $1 pid: sets KV_PP, the parent, and KV_PT, the start time; fails for one that has ended
   local line="" f
   { IFS= read -r -d '' line < "/proc/$1/stat"; } 2>/dev/null
-  read -r -a f <<<"${line##*) }"
+  # shellcheck disable=SC2206
+  f=(${line##*) })
   [ -n "${f[1]:-}" ] && [ "${f[0]}" != Z ] || return 1
   KV_PP="${f[1]}"; KV_PT="${f[19]}"
 }
 # The script itself is told first: its shell acts on that when the command it waits for is gone, and
 # nothing it does on the way out (starting a database again) is on the list any more
-kv_stop_all() {  # $1 the script, $2 the watch
-  local p n=0 more=1 all=() up=() born=() hit=() left
+kv_stop_all() {  # $1 the script, "" when it is gone, $2 the watch
+  local p me="" n=0 more=1 all=() up=() born=() hit=() left
   for p in /proc/[0-9]*; do
     p="${p#/proc/}"; kv_stat "$p" || continue
     all+=("$p"); up[p]="$KV_PP"; born[p]="$KV_PT"
   done
-  hit[$1]=1
+  if [ -n "$1" ]; then hit[$1]=1; else me="$(tr '\0' ' ' < "/proc/$2/cmdline")"; fi
+  for p in $(grep -lzxF -- "KV_DUMP_ID=$KV_DUMP_ID" /proc/[0-9]*/environ 2>/dev/null); do
+    p="${p#/proc/}"; p="${p%/environ}"
+    # up to the parts of the script (a loop before a pipe): they are its forks, without the mark
+    while [ -n "${born[p]:-}" ] && [ "$p" != "$2" ]; do
+      hit[p]=1; p="${up[p]}"
+      [ -n "$me" ] && [ "$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline")" = "$me" ] || break
+    done
+  done
   while [ "$more" = 1 ]; do
     more=0
     for p in "${all[@]}"; do
@@ -2443,14 +2457,8 @@ kv_stop_all() {  # $1 the script, $2 the watch
       hit[p]=1; more=1
     done
   done
-  unset "hit[$1]"
-  kill -TERM "$1"
+  [ -z "$1" ] || { unset "hit[$1]"; kill -TERM "$1"; }
   [ "${#hit[@]}" -eq 0 ] || kill -TERM "${!hit[@]}"
-  for p in $(grep -lzxF -- "KV_DUMP_ID=$KV_DUMP_ID" /proc/[0-9]*/environ 2>/dev/null); do
-    p="${p#/proc/}"; p="${p%/environ}"
-    [ -n "${born[p]:-}" ] && [ -z "${hit[p]:-}" ] && [ "$p" != "$1" ] && [ "$p" != "$2" ] || continue
-    hit[p]=1; kill -TERM "$p"
-  done
   while [ "$n" -lt 4 ]; do
     left=()
     for p in "${!hit[@]}"; do kv_stat "$p" && [ "$KV_PT" = "${born[p]}" ] && left+=("$p"); done
@@ -2488,7 +2496,7 @@ rm -rf "${FINAL:?}"/.partial*
 # allowed: a full disk fails the write into .partial and the fragment is removed. A skip writes the
 # SKIPF marker and ends with 0: it is DELIBERATE, not a failure.
 if [ "$MINFREE" -gt 0 ]; then
-  read -r AVAIL TOTAL <<<"$(df -kP "$FINAL" | awk 'NR==2{print $4, $2}')"
+  read -r AVAIL TOTAL < <(df -kP "$FINAL" | awk 'NR==2{print $4, $2}') || true
   LAST=$(kv_list "$FINAL" "$ENGINE" | head -n 1)
   EST=0; [ -n "$LAST" ] && EST=$(du -sk --apparent-size "$FINAL/$LAST" 2>/dev/null | cut -f1)
   NEED=$(( ${EST:-0} * 12 / 10 )); MIN=$(( TOTAL * MINFREE / 100 ))
