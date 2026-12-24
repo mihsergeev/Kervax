@@ -211,6 +211,8 @@ def test_backup_texts_spot_check(translated):
     assert translated[why["frozen"]] == "the dump was not taken: the container is paused"
     assert translated[why["memory"]] == ("the dump was not taken: the container is too close to its memory "
                                          "limit, a dump inside it could cause an OOM of the database")
+    assert translated[why["space"]] == ("the dump was not taken: the disk is almost out of space, "
+                                        "the earlier dumps are intact")
     assert translated["свой бэкап: pg-dump (таймер)"] == "own backup: pg-dump (timer)"
 
 

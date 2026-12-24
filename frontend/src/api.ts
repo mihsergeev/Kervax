@@ -3363,7 +3363,7 @@ export type DumpStat = {
   skip_ts?: number
   skip_free_pct?: number // сколько было свободно при пропуске
   error_ts?: number // последний неудачный запуск, очищается успешной публикацией
-  error_why?: string // почему (backup-setup 0.61+): memory, frozen, nodb, stopped, gone, busy
+  error_why?: string // почему (backup-setup 0.61+): memory, frozen, nodb, stopped, gone, busy, space
   warn?: string // чего в последнем дампе нет: routines, events, dbprops... Слова через пробел, бывают новые
   legacy?: string // почему helper не обновил скрипт этого дампа: edited, unsafe, foreign, target, failed
   enabled_ts?: number // когда дамп включён (mtime скрипта) — для grace «файлов ещё нет»

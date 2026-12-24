@@ -409,6 +409,8 @@ const PHRASES: Rule[] = [
   [/дамп не снимался: контейнер приостановлен \(pause\)/g, 'the dump was not taken: the container is paused'],
   [/дамп не снимался: база Grafana этой цели не найдена, причина в журнале дампов/g,
     'the dump was not taken: the Grafana database of this target was not found, the reason is in the dump log'],
+  [/дамп не снят: на диске почти кончилось место, старые дампы целы/g,
+    'the dump was not taken: the disk is almost out of space, the earlier dumps are intact'],
   [/дамп не снимался: контейнер остановлен/g, 'the dump was not taken: the container is stopped'],
   [/дамп не снимался: контейнера больше нет/g, 'the dump was not taken: the container is gone'],
   [/дамп не снимался: предыдущий запуск не закончился за час/g,
