@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import collector, drive_mute, unobserved
+from app import collector, drive_mute, uncollected, unobserved
 from app.models import AlertEvent, Server
 from app.report_data import INGEST_KEY, INGEST_MAX, LOST_KEY
 from tests.test_alert_repeat import _env
@@ -417,6 +417,118 @@ async def test_trouble_seen_in_whole_reports_never_closes(tmp_path, monkeypatch,
     make, bad = CASES[case][0], _first(_spoils(case, 1, -1))
     log = await _fleet(tmp_path, monkeypatch, make, {"odd": _each_other(bad), "even": _each_other(bad, 1)}, 80, since=BEFORE + 27)
     assert {n: log[n] for n in ("odd", "even") if log[n] != log["web-a"]} == {}
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("case", ["units", "units-list", "certs", "crons", "docker"])
+async def test_neighbour_spoiled_then_source_silent_then_back(tmp_path, monkeypatch, case):
+    """Соседняя запись кривая через отчет, потом источник молчит совсем, потом вернулся с той же бедой. Пауза
+    выдержки отбоя (<вид>_blind), трое суток молчания и срок agent_blind друг друга не двигают."""
+    make, path, _kinds = CASES[case.removesuffix("-list")]
+    kinds = set(_kinds.split())
+    engine, factory, cfg, _sent = await _env(tmp_path, monkeypatch)
+    monkeypatch.setattr(collector, "panel_just_started", lambda now: False)
+    t, prev, seen = datetime.now(timezone.utc).replace(minute=0) + timedelta(days=1), {}, 0
+
+    def holds(bad):  # поле, от которого зависит алерт: о нем и скажет agent_blind
+        bad(probe := copy.deepcopy(make(int(t.timestamp()), 1)))
+        return unobserved.dropped(_taken(probe)) >= kinds
+
+    odd = _each_other(next(v for v in _spoils(case.removesuffix("-list")).values() if holds(v)))
+
+    def gone(rep):
+        if case == "units-list":
+            rep["extras"]["units"]["units"] = "x"
+        elif path[0] == "extras":
+            rep["extras"][path[1]] = "x"
+        else:
+            _at(rep, path[:-1])[path[-1]] = "x"
+
+    async def run(ticks, n, step=STEP, spoil=None, stop=None):
+        """События: (сколько минут прошло, вид, отбой, текст)"""
+        nonlocal t, prev, seen
+        out, start = [], t
+        for i in range(ticks):
+            t += timedelta(minutes=step)
+            ts = int(t.timestamp())
+            rep = {"uptime_seconds": 100000, "agent_version": "2.90", "clock_unix": ts,
+                   **copy.deepcopy(make(ts, i + 1 + 200 * n if n else 0))}
+            if spoil:
+                spoil(rep)
+            rep = _taken(rep)
+            uncollected.carry(prev, rep, ts)
+            prev = rep = uncollected.note(rep, ts)
+            async with factory() as s:
+                srv = (await s.scalars(select(Server))).one()
+                srv.last_seen, srv.last_report = t, rep
+                await s.commit()
+            await collector.evaluate_servers(factory, cfg, t)
+            async with factory() as s:
+                for e in await s.scalars(select(AlertEvent).where(AlertEvent.id > seen).order_by(AlertEvent.id)):
+                    seen = e.id
+                    out.append((int((t - start).total_seconds() // 60), e.kind, e.recovery, e.text))
+            if stop and stop <= {e[1] for e in out}:
+                break
+        return out
+
+    async def marks():
+        async with factory() as s:
+            st = (await s.scalars(select(Server))).one().alert_state or {}
+        return {k: v for k, v in st.items() if v and (k in kinds or k.endswith("_blind") or k == unobserved.SINCE)}
+
+    try:
+        assert await run(BEFORE, 0) == []
+        first = await run(40, 1)
+        opened = {e[1]: e[0] for e in first if not e[2]}
+        assert set(opened) == kinds, first
+        # сосед кривой через отчет: о паузе одно сообщение, по самой беде ничего
+        got = await run(60, 2, spoil=odd)
+        assert [(e[1], e[2]) for e in got] == [("agent_blind", False)], got
+        # источник молчит совсем: 70 часов тишины, дальше закрыт молча, и только он
+        assert await run(70, 3, 60, gone) == []
+        late = await run(8, 3, 60, gone)
+        assert {e[1] for e in late} == kinds and len(late) == len(kinds) and all("источник молчит" in e[3] for e in late), late
+        assert await run(30, 3, 60, gone) == []
+        left = await marks()
+        assert set(left) == {"agent_blind"}, left
+        # вернулся с бедой: новая тревога за обычное время
+        back = await run(40, 4)
+        assert {e[1] for e in back if not e[2]} == kinds and [e[1] for e in back if e[2]] == ["agent_blind"], back
+        assert all(e[0] <= opened[e[1]] + STEP for e in back if not e[2]), (opened, back)
+        done = await run(60, 0) + await run(24, 0, 60) + await run(12, 0)  # перезапуски считаются за сутки
+        assert sorted(e[1] for e in done) == sorted(kinds) and all(e[2] for e in done), done
+        assert await marks() == {}
+    finally:
+        await engine.dispose()
+
+
+async def test_rotation_alert_of_silent_repositories_ends_after_three_days(tmp_path, monkeypatch):
+    from tests.test_alert_repeat import _tick
+    from tests.test_unobserved import _bsrv
+
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        t = datetime.now(timezone.utc) + timedelta(days=1)
+
+        async def hours(n, **kw):
+            nonlocal t
+            for _ in range(n):
+                t += timedelta(hours=1)
+                rep = _bsrv(int(t.timestamp()), False)
+                rep["backup_server"]["repos"] = "x"
+                await _tick(factory, cfg, t, _taken(rep), **kw)
+            async with factory() as s:
+                st = (await s.scalars(select(Server))).one().alert_state or {}
+                return [e.text for e in await s.scalars(select(AlertEvent).where(AlertEvent.kind == "backup_rotation"))], st
+
+        await hours(1, state={"rotation_stale": 1})
+        texts, st = await hours(70)
+        assert not texts and st["rotation_stale"]
+        texts, st = await hours(5)
+        assert len(texts) == 1 and "источник молчит" in texts[0] and not st["rotation_stale"] and not st.get("rotation_unseen")
+        assert not [m for m in sent if getattr(m, "kind", "") == "backup_rotation"]
+    finally:
+        await engine.dispose()
 
 
 async def _post(client, ah, rep):

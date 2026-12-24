@@ -7408,7 +7408,9 @@ def _pending(cx: dict) -> bool:
 def _calm_resumed(st: dict, blind: frozenset[str], now: datetime) -> dict:
     """Выдержки отбоя видов, данные которых снова целые, сдвинутые на время паузы (<вид>_blind)."""
     out: dict = {}
-    for token in [x for x in st if x.endswith("_blind") and st[x] and x[:-6] not in blind]:
+    # agent_blind - сам алерт (app/uncollected.py), а не отметка паузы
+    for token in [x for x in st if x.endswith("_blind") and st[x] and x[:-6] not in blind
+                  and x[:-6] in settings_store.SERVER_ALERT_KINDS]:
         kind, since = token[:-6], _parse_iso(str(st[token])) or now
         out[token] = None
 
@@ -9094,14 +9096,16 @@ async def _evaluate_servers_serial(
         # источник молчит трое суток: открытый по нему алерт закрывается, о самом молчании сказал agent_blind
         if talking and (blind or st.get(unobserved.SINCE)):
             # до чата тревога еще не дошла: закрыть молча - о беде не узнал бы никто
-            since, late = unobserved.overdue(st, blind, {k for k, (lvl, _cx) in conds.items() if lvl}, now,
+            shown = {k for k, (lvl, cx) in conds.items() if lvl and not _held_only(cx)} - unobserved.remembered(rep)
+            since, late = unobserved.overdue(st, blind, shown, now,
                                           {k for k in blind if f"server:{s.id}:{k}" in unheard})
             if since != (st.get(unobserved.SINCE) or {}):
                 apply(s.id, unobserved.SINCE, since or None)
             for key in late:
+                conds.pop(key, None)  # посчитано вместе с объявленным: уровень вернулся бы в этом же тике
                 if not st.get(f"{key}_quiet") and not st.get(f"{key}_hush"):
                     quiet_closed.append((s, key, _LOST_WHY))
-                for state_key, value in _closed_tail(key, st) + [(f"{key}_{x}", None) for x in ("since", "from", "cool", "was", "quiet")]:
+                for state_key, value in _closed_tail(key, st) + [(f"{key}_{x}", None) for x in ("since", "from", "cool", "was", "quiet", "blind", "hold")]:
                     if st.get(state_key):
                         apply(s.id, state_key, value)
         elif not talking and st.get("offline"):
@@ -10663,11 +10667,11 @@ async def _evaluate_servers_serial(
             """То же для ротации: имен в ее записи нет, срок - общий"""
             if not st.get("rotation_stale"):
                 return
-            at = _parse_iso(str(st.get("rotation_blind") or ""))
+            at = _parse_iso(str(st.get("rotation_unseen") or ""))
             if at is None:
-                apply(s.id, "rotation_blind", now.isoformat())
+                apply(s.id, "rotation_unseen", now.isoformat())
             elif (now - at).total_seconds() >= unobserved.LOST:
-                apply(s.id, "rotation_blind", None)
+                apply(s.id, "rotation_unseen", None)
                 quiet_closed.append((s, "backup_rotation", _LOST_WHY))
                 apply(s.id, "rotation_stale", 0)
         if bsrv_obs and bsrv_repos:
@@ -10702,8 +10706,8 @@ async def _evaluate_servers_serial(
             stale = merge_rotation([x for x in rotation_stale_repos(bsrv_rot, now, rot_ext, rot_arch) + over
                                     if x.split(" (")[0] not in set(s.backup_repo_mutes or [])])
             was_stale = bool(st.get("rotation_stale"))
-            if st.get("rotation_blind") and (stale or not bsrv_blind):
-                apply(s.id, "rotation_blind", None)
+            if st.get("rotation_unseen") and (stale or not bsrv_blind):
+                apply(s.id, "rotation_unseen", None)
             if stale and not was_stale:
                 shown = ", ".join(stale[:6]) + (f" и ещё {len(stale) - 6}" if len(stale) > 6 else "")
                 fires.append(srv_fire(s, "backup_rotation", rot_r, {"repos": shown, "names": [x.split(" (")[0] for x in stale]}))

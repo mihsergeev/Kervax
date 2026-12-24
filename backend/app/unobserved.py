@@ -197,6 +197,15 @@ def dropped(rep: object) -> frozenset[str]:
     return out
 
 
+# уровень держится на счетчиках за сутки, а списка, по которому их ведут, в отчете нет
+_COUNTED = {"docker_restarts": ("docker", "containers"), "kube_restarts": ("kube", "pods")}
+
+
+def remembered(rep: dict) -> set[str]:
+    """Виды, беда которых видна только по памяти панели: срок молчания идет и у них."""
+    return {k for k, (part, items) in _COUNTED.items() if not (rep.get(part) or {}).get(items)}
+
+
 def overdue(state: dict, blind: frozenset[str], seen: set[str], now: datetime,
             unheard: set[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
     """(новое значение SINCE, виды, чей открытый алерт пора закрыть). seen - виды, беда которых видна и по
