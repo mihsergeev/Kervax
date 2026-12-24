@@ -96,8 +96,9 @@ export type LiveSpec<T> = {
   heard?: (now: T, hist: T[], fresh: T) => T
 }
 export const liveOf = <T,>(live: T): Live<T> => ({ v: live, from: live, known: knownOf(live) })
-// что уйдет на запись
-export const liveOut = <T,>(s: Live<T>, spec: LiveSpec<T>): T => (spec.merge ? spec.merge(s.v, s.from, s.known.now) : s.v)
+// что уйдет на запись. fresh - что записано сейчас
+export const liveOut = <T,>(s: Live<T>, spec: LiveSpec<T>, fresh: T = s.known.now): T =>
+  spec.merge ? spec.merge(s.v, s.from, fresh) : s.v
 export function liveDirty<T>(s: Live<T>, spec: LiveSpec<T>): boolean {
   const shown = spec.shown ?? spec.norm
   return shown(liveOut(s, spec)) !== shown(s.known.now)

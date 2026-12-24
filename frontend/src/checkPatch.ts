@@ -16,7 +16,7 @@ const LINKED: (keyof CheckForm)[][] = [
   ['parent_mode', 'parent_server_id'],
 ]
 
-// now - настройки, какими они записаны сейчас (useKnown): заглушенное за это время в другом месте не пропадает
+// now - настройки, какими они записаны сейчас: заглушенное за это время в другом месте не пропадает
 export function checkPatch(form: CheckForm, was: CheckForm, now: Pick<CheckForm, 'alert_mutes'>): Partial<CheckForm> {
   const out = changedFields(form, was)
   for (const group of LINKED)

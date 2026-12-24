@@ -37,7 +37,7 @@ export const serverForm = (s: Server): ServerEditForm => ({
 // отказ ретранслятора или GRE): эталон сдвигается на записанное. Список перечитывается с задержкой,
 // и без сдвига повторное "Сохранить" сравнивало бы с открытием и молча не отправило бы откат правки
 export type ServerEditBase = {
-  mutes: string[] // мьюты, которые человек видел в окне: на открытии и в каждой записанной форме
+  mutes: string[] // мьюты, которые человек видел в окне: на открытии или в последней записанной форме
   skip: boolean
   accessIp: string
   relay: boolean
@@ -109,8 +109,9 @@ export type ServerEditSend = {
   gre: boolean | null
 }
 
-// listedMutes - мьюты сервера из списка: поверх них, а не эталона, чтобы заглушенное за это время в
-// другом месте не пропало. Мьют, который человек видел в окне и снял, снимается
+// listedMutes - нынешние мьюты сервера (перед записью их читают заново): поверх них, а не эталона,
+// чтобы заглушенное за это время в другом месте не пропало. Мьют, который человек видел в окне и
+// снял, снимается
 export function serverEditSend(form: ServerEditForm, base: ServerEditBase, listedMutes: string[], windows: boolean): ServerEditSend {
   const was = new Set(base.mutes)
   const keep = new Set(form.alert_mutes)
@@ -127,13 +128,12 @@ export function serverEditSend(form: ServerEditForm, base: ServerEditBase, liste
 }
 
 // записанное становится эталоном. step - какой запрос прошел: patch - настройки (мьюты, пропуск
-// обновлений, адрес), relay и gre - свои запросы. Мьюты эталона копятся: мьют, снятый первой записью,
-// в еще не перечитанном списке есть, и без него в эталоне вторая запись вернула бы его
+// обновлений, адрес), relay и gre - свои запросы
 export function savedBase(base: ServerEditBase, form: ServerEditForm, send: ServerEditSend, step: 'patch' | 'relay' | 'gre'): ServerEditBase {
   if (step === 'patch')
     return {
       ...base,
-      mutes: [...new Set([...base.mutes, ...form.alert_mutes])],
+      mutes: form.alert_mutes,
       skip: send.skip_kervax_updates ?? base.skip,
       accessIp: send.access_ip === undefined ? base.accessIp : send.access_ip ?? '',
     }

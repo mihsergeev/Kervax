@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { updateServer, type Server } from './api'
+import { getServer, updateServer, type Server } from './api'
 import { useI18n } from './i18n'
 import { NAMES } from './formDiff'
 import { readReq } from './readMark'
@@ -20,8 +20,10 @@ export function WindowsServicesCard({ server, isViewer, onChanged }: { server: S
   const save = async () => {
     setBusy(true); setError('')
     try {
-      const fresh = await updateServer(server.id, { windows_service_names: names.out })
-      names.saved(selected, fresh.windows_service_names ?? names.out)
+      // поверх нынешнего списка, а не последнего опроса: отмеченное в другом месте не пропадет
+      const next = names.over((await getServer(server.id)).windows_service_names ?? [])
+      const fresh = await updateServer(server.id, { windows_service_names: next })
+      names.saved(selected, fresh.windows_service_names ?? next)
       onChanged()
     }
     catch (e) { setError(String(e)) }

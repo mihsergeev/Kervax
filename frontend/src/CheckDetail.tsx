@@ -17,6 +17,7 @@ import {
   retirementCandidates,
   retireApplication,
   snoozeCheck,
+  getCheck,
   updateCheck,
   type Check,
   type CheckForm,
@@ -38,6 +39,7 @@ import { StatusBar, type BarStatus } from './charts/StatusBar'
 import { uiLocale, currentLang, useI18n } from './i18n'
 import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
+import { same } from './formDiff'
 import { readReq } from './readMark'
 import { useKnown } from './useLive'
 import { checkPatch } from './checkPatch'
@@ -301,7 +303,9 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     dropKept(note)
     setSaveErrFields([])
     try {
-      const fresh = await updateCheck(check.id, checkPatch(body, was, stored.now))
+      // заглушки - поверх нынешних, а не последнего опроса: заглушенное в другом месте не пропадет
+      const now = same(body.alert_mutes, was.alert_mutes) ? stored.now : checkToForm(await getCheck(check.id))
+      const fresh = await updateCheck(check.id, checkPatch(body, was, now))
       stored.saved(checkToForm(fresh))
       // настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
       setSavedSnap(sent)

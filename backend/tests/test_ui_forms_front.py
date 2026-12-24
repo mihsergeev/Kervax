@@ -153,7 +153,7 @@ def test_note_saved_with_settings_once_and_fresh(result):
     assert st["failed"] == "err" and st["afterFail"] == {"editing": True, "text": "ab", "saving": False}
     check = components("CheckDetail.tsx")["CheckDetail"]
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "const fresh = await updateCheck(check.id, checkPatch(body, was, stored.now))" in check
+    assert "const fresh = await updateCheck(check.id, checkPatch(body, was, now))" in check
     assert "const fresh = await updateServer(s.id, {" in server
     for body in (check, server):
         assert "onSave={(text) => note.save(text, putNote)}" in body
@@ -172,7 +172,7 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
     # (не стали заменять чужую, 409, ошибка записи заметки): снимок "сохранено" - отправленная форма,
     # иначе "Есть несохраненные изменения" и активная "Сохранить" про уже записанное
     check = components("CheckDetail.tsx")["CheckDetail"]
-    upd = "const fresh = await updateCheck(check.id, checkPatch(body, was, stored.now))"
+    upd = "const fresh = await updateCheck(check.id, checkPatch(body, was, now))"
     assert check.index(upd) < check.index("setSavedSnap(sent)") < check.index("noteDone = await saveNoteWithSettings(")
     assert check.count("setSavedSnap(") == 1
     assert "const sent = { json: JSON.stringify(body) }" in check and "savedSnap={savedSnap}" in check
@@ -186,7 +186,7 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
     server = components("ServersPage.tsx")["ServerDetail"]
     assert "editBase.current = serverEditBase(opened)" in server and "editSaved.current = opened" in server
     submit = server[server.index("async function submitEdit"):server.index("const M = metrics")]
-    assert "const send = serverEditSend(form, editBase.current, stored.now.alert_mutes, windows)" in submit
+    assert "const send = serverEditSend(form, editBase.current, mutes, windows)" in submit
     wrote = submit[submit.index("const wrote = "):submit.index("const fresh = await updateServer(s.id, {")]
     assert "editBase.current = savedBase(editBase.current, form, send, step)" in wrote
     assert "editSaved.current = savedForm(editSaved.current ?? form, form, send, step)" in wrote
@@ -206,28 +206,29 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
 
 
 def test_server_edit_resave_sends_diff_from_saved(result):
-    """Окно сервера осталось открытым после записи (заметка, отказ ретранслятора или GRE), список еще не
-    перечитан: повторное "Сохранить" шлет ровно разницу с записанным (serverEditBase.ts)."""
+    """Окно сервера осталось открытым после записи (заметка, отказ ретранслятора или GRE):
+    повторное "Сохранить" шлет ровно разницу с записанным (serverEditBase.ts)."""
     r = result["serverEdit"]
     assert r["first"] == {"alert_mutes": ["x", "b"], "skip_kervax_updates": True, "access_ip": "203.0.113.5",
                           "relay": {"enabled": True, "port": 0}, "gre": True}
     # откат всего: пропуск обновлений, мьют b снят, a вернулся, адрес очищен, ретранслятор и GRE выключены.
-    # Чужой мьют x остается, снятый первой записью a в старом списке не воскресает сам по себе
+    # Чужой мьют x остается
     rollback = {"skip_kervax_updates": False, "access_ip": None, "relay": {"enabled": False, "port": 0}, "gre": False}
-    assert r["second"] == {"alert_mutes": ["a", "x"], **rollback}
-    assert r["secondFresh"] == {"alert_mutes": ["x", "a"], **rollback}
+    assert r["second"] == {"alert_mutes": ["x", "a"], **rollback}
+    # снял здесь, а потом то же заглушил другой: новая правка в том же окне его не снимает
+    assert r["theirs"] == ["a", "x", "b", "c"]
     # так было без сдвига: откат сравнивался с открытием и не уходил
     assert r["unshifted"] == {"alert_mutes": ["a", "x"], "relay": None, "gre": None}
-    # повтор без правок: ничего сверх PATCH той же формы, мьют b не снимается старым списком
-    assert r["same"] == {"alert_mutes": ["x", "b"], "relay": None, "gre": None}
+    # повтор без правок: ничего сверх PATCH той же формы
+    assert r["same"] == {"alert_mutes": ["b", "x"], "relay": None, "gre": None}
     # ретранслятор отказал: PATCH записан, ретранслятор и GRE (до него не дошло) уходят повтором,
     # а откат записанного PATCH уходит как правка
-    assert r["failedBase"] == {"mutes": ["a", "b"], "skip": True, "accessIp": "203.0.113.5",
+    assert r["failedBase"] == {"mutes": ["b"], "skip": True, "accessIp": "203.0.113.5",
                                "relay": False, "relayPort": 0, "gre": False}
-    assert r["retry"] == {"alert_mutes": ["x", "b"], "relay": {"enabled": True, "port": 0}, "gre": True}
-    assert r["failedRollback"] == {"alert_mutes": ["a", "x"], "skip_kervax_updates": False, "access_ip": None,
+    assert r["retry"] == {"alert_mutes": ["b", "x"], "relay": {"enabled": True, "port": 0}, "gre": True}
+    assert r["failedRollback"] == {"alert_mutes": ["x", "a"], "skip_kervax_updates": False, "access_ip": None,
                                    "relay": None, "gre": None}
-    assert r["greRetry"] == {"alert_mutes": ["x", "b"], "relay": None, "gre": True}
+    assert r["greRetry"] == {"alert_mutes": ["b", "x"], "relay": None, "gre": True}
     assert r["portOnly"] == {"alert_mutes": ["b", "x"], "relay": {"enabled": True, "port": 9000}, "gre": None}
     # стертый порт уходит нулем один раз
     assert r["portCleared"] == {"enabled": True, "port": 0} and r["portClearedAgain"] is None

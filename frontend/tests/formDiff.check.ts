@@ -163,6 +163,10 @@ const resaved = {
   first: first.alert_mutes,
   second: checkPatch({ ...opened, alert_mutes: ['ssl'] }, { ...opened, alert_mutes: [] }, stored.now).alert_mutes,
 }
+// служба, отмеченная другим сразу после моей записи: своя правка ложится поверх прочитанного перед записью
+const win = writes(['Spooler'], NAMES, [(x) => [...x, 'W32Time']]).st
+const over = liveOut({ ...win, v: [...win.v, 'Dnscache'] }, NAMES, ['Spooler', 'W32Time', 'Alien'])
+
 // "Разблокировать" посреди правки белого списка приносит адрес, добавленный в другом месте
 const allow = (...nets: string[]): AllowEntry[] => nets.map((net) => ({ net, note: '' }))
 type Guard = { max_failures: number; ban_minutes: number; allow: AllowEntry[] }
@@ -216,7 +220,7 @@ const clip = async () => {
 
 clip().then((clipboard) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, guard, maint, access,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

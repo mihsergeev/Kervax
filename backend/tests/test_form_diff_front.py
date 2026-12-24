@@ -111,6 +111,16 @@ def test_report_between_two_writes_keeps_the_second(result):
     assert o["cut"] == ["/a", "/b"] and o["settled"] == ["/etc", "/a", "/b"]
 
 
+def test_mutes_are_merged_with_what_is_stored_right_now(result):
+    """Заглушенное другим сразу после моей записи терялось, если сохранить заглушки до опроса списка"""
+    assert result["over"] == ["Spooler", "W32Time", "Dnscache", "Alien"]
+    server, check = src("ServersPage.tsx"), src("CheckDetail.tsx")
+    assert "stored.now.alert_mutes : (await getServer(s.id)).alert_mutes ?? []" in server
+    assert "serverEditSend(form, editBase.current, mutes, windows)" in server
+    assert "same(body.alert_mutes, was.alert_mutes) ? stored.now : checkToForm(await getCheck(check.id))" in check
+    assert "names.over((await getServer(server.id)).windows_service_names ?? [])" in src("WindowsServicesCard.tsx")
+
+
 def test_backup_question_names_the_paths(result):
     q = result["backup"]["question"]
     assert q.endswith("Добавятся:\n/opt/app\n\nУйдут:\n/srv/data") and "(include, 2 шт.)" in q
@@ -148,7 +158,7 @@ def test_group_list_failure_is_seen_in_the_card():
 def test_windows_apply_the_answer_of_their_own_write():
     """Не перечиталось после записи - окно сравнивает следующую правку с записанным, а не со старым"""
     for name, part in (
-        ("WindowsServicesCard.tsx", "names.saved(selected, fresh.windows_service_names ?? names.out)"),
+        ("WindowsServicesCard.tsx", "names.saved(selected, fresh.windows_service_names ?? next)"),
         ("CheckDetail.tsx", "stored.saved(checkToForm(fresh))"), ("CheckDetail.tsx", "setForm(stored.now)"),
         ("ServersPage.tsx", "stored.saved(serverForm(fresh))"), ("ServersPage.tsx", "const opened = stored.now"),
         ("UsersModal.tsx", "x.id === saved.id ? { ...x, ...saved } : x"), ("MaintModal.tsx", "put(await updateMaint("),
@@ -213,7 +223,7 @@ def test_windows_send_the_difference():
     for name, part in (
         ("AlertsModal.tsx", "changedFields("), ("LocationsModal.tsx", "changedFields("),
         ("UsersModal.tsx", "accessPatch("), ("ServersPage.tsx", "changedFields(serverPatch(form), serverPatch(was))"),
-        ("CheckDetail.tsx", "checkPatch(body, was, stored.now)"), ("RetentionModal.tsx", "rebase("),
+        ("CheckDetail.tsx", "checkPatch(body, was, now)"), ("RetentionModal.tsx", "rebase("),
         ("BackupModal.tsx", "rebase("), ("AutobanSection.tsx", "mergeList("), ("MaintModal.tsx", "mergeForm("),
     ):
         assert part in src(name), (name, part)

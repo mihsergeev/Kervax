@@ -11,6 +11,8 @@ export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = { norm: Stri
     v: cur.v,
     now: cur.known.now,
     out: liveOut(cur, spec),
+    // своя правка поверх только что прочитанного
+    over: (fresh: T) => liveOut(cur, spec, fresh),
     dirty: liveDirty(cur, spec),
     set: (v: T) => setSt((s) => ({ ...s, v })),
     // начать правку заново, от записанного сейчас

@@ -39,6 +39,7 @@ import {
   snoozeServerAlert,
   scanExposure,
   ackChanges,
+  getServer,
   updateServer,
   muteServerKeys,
   type AccessAccount,
@@ -7152,8 +7153,10 @@ function ServerDetail({
     dropKept(note)
     try {
       // мьюты, пропуск обновлений, адрес, ретранслятор и GRE - разница с эталоном (serverEditBase.ts):
-      // мьюты поверх нынешних из списка - заглушенное за это время в другом месте не пропадет
-      const send = serverEditSend(form, editBase.current, stored.now.alert_mutes, windows)
+      // мьюты поверх нынешних, а не последнего опроса - заглушенное в другом месте не пропадет
+      const was = editSaved.current ?? form
+      const mutes = same(form.alert_mutes, was.alert_mutes) ? stored.now.alert_mutes : (await getServer(s.id)).alert_mutes ?? []
+      const send = serverEditSend(form, editBase.current, mutes, windows)
       // запрос прошел: записанное - новый эталон и снимок "сохранено" окна. Окно может остаться
       // открытым (отказ ретранслятора или GRE, заметка), а список перечитывается с задержкой
       const wrote = (step: 'patch' | 'relay' | 'gre', fresh: Server) => {
@@ -7162,7 +7165,6 @@ function ServerDetail({
         editSaved.current = savedForm(editSaved.current ?? form, form, send, step)
         setSavedSnap({ json: JSON.stringify(editSaved.current) })
       }
-      const was = editSaved.current ?? form
       const fresh = await updateServer(s.id, {
         ...changedFields(serverPatch(form), serverPatch(was)),
         skip_kervax_updates: send.skip_kervax_updates,

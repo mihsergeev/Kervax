@@ -1214,6 +1214,7 @@ export function tryCheckInside(requestId: number): Promise<CheckTryOut> {
   return api<CheckTryOut>(`/api/checks/try/${requestId}`)
 }
 
+export const getCheck = (id: number) => api<Check>(`/api/checks/${id}`)
 export function updateCheck(id: number, body: Partial<CheckForm>): Promise<Check> {
   return api<Check>(`/api/checks/${id}`, {
     method: 'PATCH',
@@ -3535,6 +3536,7 @@ export type ServerForm = {
 export function listServers(signal?: AbortSignal): Promise<Server[]> {
   return api<Server[]>('/api/servers', { signal })
 }
+export const getServer = (id: number) => api<Server>(`/api/servers/${id}`)
 export function createServer(body: ServerForm): Promise<ServerEnroll> {
   return api<ServerEnroll>('/api/servers', { method: 'POST', body: JSON.stringify(body) })
 }
