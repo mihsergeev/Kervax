@@ -497,15 +497,23 @@ async def _still_wanted(session, row: TgAlert, now: datetime) -> bool | None:
             return True
         return None if None in res else False
     if obj == "chk" and ids:
-        c = await session.get(Check, ids[0])
-        if c is None or not c.enabled:
-            return False
-        if (c.snooze_until is not None and _aware(c.snooze_until) > now) or row.kind in (c.alert_mutes or []):
-            return False
-        if row.kind == "down" and c.last_status != "down":
-            return None
-        return True
+        # про группу сайтов: пока лежит хоть один незаглушенный
+        res = [await _chk_wanted(session, row, i, now) for i in ids]
+        if True in res:
+            return True
+        return None if None in res else False
     return False
+
+
+async def _chk_wanted(session, row: TgAlert, cid: int, now: datetime) -> bool | None:
+    c = await session.get(Check, cid)
+    if c is None or not c.enabled:
+        return False
+    if (c.snooze_until is not None and _aware(c.snooze_until) > now) or row.kind in (c.alert_mutes or []):
+        return False
+    if row.kind == "down" and c.last_status != "down":
+        return None
+    return True
 
 
 async def escalate(session_factory, settings: Settings, now: datetime | None = None) -> int:
