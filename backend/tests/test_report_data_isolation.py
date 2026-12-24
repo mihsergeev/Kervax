@@ -115,7 +115,15 @@ async def test_report_problem_can_be_muted(client, auth_headers, monkeypatch):
                           headers=view)
     assert r.status_code == 200
     ing_id, ing = await _enroll(client, auth_headers, "mute-ingest")
-    bans = [{"ip": "198.51.100.9", "since": now - 60, "until": now + 600, "paths": 5}]
+    bans = [{"ip": "198.51.100.9", "since": now - 60, "until": now + 600, "hits": 13}]
+    real = autoban.count
+
+    def broken(v, *a):
+        if v == 13:
+            raise ValueError("bad hits")
+        return real(v, *a)
+
+    monkeypatch.setattr(autoban, "count", broken)
     r = await client.post("/api/agent/report", headers=ing,
                           json={**base, "extras": {"autoban": {"v": 1, "ts": now, "bans": bans}}})
     assert r.status_code == 200
