@@ -116,6 +116,7 @@ def test_written_paths_survive_leaving_the_section(result):
     assert k["next"] == ["/etc", "/1", "/2"] and k["inTime"] == "/etc\n/1"
     # другой сервер, отчет уже новый, нода молчит дольше суток, другая учетка - памяти нет
     assert [k[x] for x in ("other", "trusted", "silent", "stranger", "again")] == [None] * 5
+    assert k["held"] == "/etc\n/1"
     # отчет, которому еще не верим, своего не убирает, а новее записи - берется как есть
     assert k["pending"] == "/z\n/else" and k["closed"] == ["/z\n/else", "/else"]
     parts = components("BackupsPage.tsx")
@@ -135,8 +136,39 @@ def test_refused_write_keeps_the_previous_one(result):
     k = result["kept"]
     assert k["undone"] == ["/etc\n/1\n/bad", "/etc\n/1", "/etc\n/1\n/bad", "/etc\n/1"]
     assert k["above"] == "/etc\n/1\n/s\n/2"
+    # отказаны две и три записи подряд: убранный первой /srv возвращается, а не пропадает из бэкапа
+    r = k["refused"]
+    assert r["ab"] == ["/etc /b", "/etc /srv", None] and r["ba"] == ["/etc", "/etc /srv", None]
+    assert r["middle"] == ["/etc", "/etc"]
+    assert r["three"] == ["/etc /b /c", "/etc", "/etc"] and r["threeAll"][-2:] == ["/etc /srv", None]
+    assert r["kept"] == ["/etc /b /c"] * 2 and r["first"] == ["/etc /b", "/etc", "/etc"]
     save = components("BackupsPage.tsx")["ManageSection"]
     assert "w.mark?.undo()" in save and "toastError(text)" in save
+
+
+def test_no_answer_from_the_panel_is_not_a_refusal(result):
+    """Запрос оборвался, а панель его приняла: окно говорило "не записаны" и не давало сохранить прежний
+    список, хотя на ноде уже был новый"""
+    assert result["silentErr"] == [True] * 4 + [False] * 5
+    # неизвестно, пока отчет точно не новее записи; следующая запись это перекрывает, ее отказ - возвращает
+    assert result["kept"]["lost"] == {
+        "lostAt": [True, False, True], "early": [True, "/etc"], "sure": [False, "/etc\n/srv"]}
+    q = result["backup"]["lost"]
+    assert "Добавятся" not in q and "/own\n\n/proc, /sys" in q and q.endswith("/var/log")
+    save = components("BackupsPage.tsx")["ManageSection"]
+    assert "pathsQuestion(what.out, what.now, t, what.lost)" in save and "w.mark?.lost()" in save
+    assert "disabled={busy != null || (!dirty && !lost)}" in save
+
+
+def test_commands_go_to_one_node_in_turn(result):
+    """Первый запрос задержался, второй его обогнал: нода получала пути в обратном порядке"""
+    assert result["turns"] == {"tab": [0, 1, 0], "out": ["a", "b", "! c", "d", "x"], "one": "a a. b b. c c. d d.", "other": True}
+    page = src("BackupsPage.tsx")
+    assert "return inTurn(serverId, () => {" in page and "(w.cmd ??= sendCommand(s.id, w.body))" in page
+    assert "const c = await sendCommand(serverId, body)" in page
+    # вкладку закрывают, пока команда не ушла: спрашиваем и в очереди, и пока пути ждут расписание
+    save = components("BackupsPage.tsx")["ManageSection"]
+    assert "const free = holdTab()" in save and "if (writes.every((x) => x.cmd)) free()" in save
 
 
 def test_report_between_two_writes_keeps_the_second(result):
@@ -166,7 +198,7 @@ def test_backup_question_names_the_paths(result):
     assert ", ".join(f"/p{n}" for n in range(15)) in result["backup"]["long"]
     assert result["backup"]["std"].endswith(
         "Добавятся:\n/new\n\nВ списке:\n/own\n/new\nстандартные исключения: 26")
-    assert "window.confirm(pathsQuestion(what.out, what.now, t))" in components("BackupsPage.tsx")["ManageSection"]
+    assert "window.confirm(pathsQuestion(what.out, what.now, t, what.lost))" in components("BackupsPage.tsx")["ManageSection"]
 
 
 def test_unban_in_the_middle_keeps_foreign_address(result):

@@ -3,20 +3,27 @@
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
-import { checkToForm, checksOverview, type AllowEntry, type CheckForm, type Server } from '../src/api'
+import { ApiError, checkToForm, checksOverview, noAnswer, type AllowEntry, type CheckForm, type Server } from '../src/api'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
 import { copyText } from '../src/clipboard'
 import {
-  changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
+  changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveAt, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
   NAMES, rebase, type Live, type LiveSpec, type Mark,
 } from '../src/formDiff'
-import { KEEP, keepWrite, keptWrite, onWrite, seenWrite, sendWrite } from '../src/keptWrites'
+import { inTurn } from '../src/inTurn'
+import { KEEP, keepWrite, keptWrite, onWrite, seenWrite, sendWrite, stepWrite } from '../src/keptWrites'
 import { markRead, nextReq, readReq } from '../src/readMark'
 import { setToken } from '../src/sessionToken'
 import type { ServerEditForm } from '../src/ServerEdit'
 import { emptyNumbers, serverPatch } from '../src/serverEditBase'
 import { dockerCount, fmtSpan, kubeCount } from '../src/serverUtils'
+
+// закрытие вкладки: сколько обработчиков beforeunload сейчас висит
+let guards = 0
+Object.assign(globalThis, { window: {
+  location: { pathname: '/', search: '' }, addEventListener: () => { guards++ }, removeEventListener: () => { guards-- },
+} })
 
 const srv = {
   name: 'web-1', group_name: 'Production', agent_ip: '', access_ip: '', agent_source_ips: '', cpu_alert_percent: 90,
@@ -149,6 +156,8 @@ const backup = {
   mode: pathsQuestion({ ...start, mode: 'exclude', exclude: '/tmp' }, start, tr),
   // своих много - все, через запятую; среди стандартных исключений свой путь не теряется
   long: pathsQuestion({ ...start, include: Array.from({ length: 15 }, (_, n) => `/p${n}`).join('\n') }, start, tr),
+  lost: pathsQuestion({ ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own'].join('\n') },
+    { ...start, mode: 'exclude', exclude: '/own' }, tr, true),
   std: pathsQuestion({ ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own', '/new'].join('\n') },
     { ...start, mode: 'exclude', exclude: [...DEFAULT_EXCLUDES, '/own'].join('\n') }, tr),
 }
@@ -173,7 +182,6 @@ const resaved = {
 const overview = async () => {
   let row = { ...mon, id: 5, interval_seconds: 60, auth_method: 'basic', auth_user: 'old', alert_mutes: [] as string[] }
   setToken(null)
-  Object.assign(globalThis, { window: { location: { pathname: '/', search: '' } } })
   globalThis.fetch = async () => Response.json({ total: 1, checks: [row] })
   const read = async () => (await checksOverview()).checks[0]
   const seen = await read()
@@ -198,40 +206,86 @@ const paths = (key: string) => {
   return x && x.now.include
 }
 const clock = Date.now
+const inc1 = (...xs: string[]): BackupPaths => ({ ...start, include: xs.join('\n') })
+// запись, которую нода подтвердила; возвращает состояние после нее
+const save = (...xs: string[]) => {
+  keepWrite('1:paths', knownOf(start), inc1(...xs), nextReq())
+  return keptWrite<BackupPaths>('1:paths')!
+}
+// обрыв, срок и ответ прокси - ответа панели нет; отказ самой панели - ответ
+const silentErr = [0, 200, 502, 504, 400, 403, 409, 500, 503].map((n) => noAnswer(new ApiError('x', n)))
 const kept = (() => {
   setToken('user-a')
-  const one = writes(start, PATHS, [put('/1')]).st
-  keepWrite('1:paths', one.known)
-  const known = keptWrite<BackupPaths>('1:paths')!
-  const back = liveStep({ v: known.now, from: known.now, known }, start, rep(1), PATHS)
+  const known = save('/etc', '/1')
+  const back = liveStep({ v: known.now, from: known.now, known }, start, rep(1, nextReq()), PATHS)
   const next = pathLines(liveOut({ ...back, v: put('/2')(back.v) }, PATHS).include)
   const other = paths('2:paths')
   // показ с тем же ожиданием срок не продлевает: молчащая нода не держит память вечно
   const t0 = clock()
   Date.now = () => t0 + KEEP - 1000
-  keepWrite('1:paths', back.known)
+  stepWrite('1:paths', back.known, known.wait!.req)
   const inTime = paths('1:paths')
-  Date.now = () => t0 + KEEP + 1000
+  Date.now = () => t0 + KEEP + 60_000
   const silent = paths('1:paths')
   Date.now = clock
-  // отчету уже можно верить - памяти нет
-  keepWrite('1:paths', one.known)
-  keepWrite('1:paths', reports(one, PATHS, [15, inc('/etc', '/1')], [LATE, inc('/etc', '/1')]).known)
+  // отчету уже можно верить - памяти нет, а сказанное о прежней записи новую не трогает
+  const old = save('/etc', '/0')
+  const one = save('/etc', '/1')
+  stepWrite('1:paths', knownOf(start), old.wait!.req)
+  const held = paths('1:paths')
+  stepWrite('1:paths', knownOf(start), one.wait!.req)
   const trusted = paths('1:paths')
-  keepWrite('1:paths', one.known)
+  save('/etc', '/1')
   setToken('user-b')
   const stranger = paths('1:paths')
   setToken('user-a')
   const again = paths('1:paths')
+  // отказаны несколько команд подряд: каждая вынимается на своем месте, в каком бы порядке ни пришли итоги
+  const chain = (order: number[], done: number[] = []) => {
+    setToken('user-a')
+    const base = knownOf(inc1('/etc', '/srv'))
+    const cmds = [['/etc'], ['/etc', '/b'], ['/etc', '/b', '/c']].slice(0, Math.max(...order, ...done) + 1)
+      .map((xs) => sendWrite('3:paths', base, inc1(...xs)))
+    let told = ''
+    const off = onWrite<BackupPaths>('3:paths', (k) => { told = k.now.include })
+    const seen = order.map((n) => { cmds[n].undo(); return (paths('3:paths') ?? told).split('\n').join(' ') })
+    done.forEach((n) => cmds[n].done())
+    off()
+    const left = paths('3:paths')?.split('\n').join(' ') ?? null
+    setToken('user-b')
+    paths('3:paths')
+    return [...seen, left]
+  }
+  const refused = {
+    ab: chain([0, 1]), ba: chain([1, 0]),
+    middle: chain([1]), // только средняя из двух: первая ждет дальше
+    three: chain([1, 2]), threeAll: chain([1, 2, 0]), kept: chain([1], [2]), first: chain([2, 1], [0]),
+  }
+  setToken('user-a')
   // вторая команда ушла, а итога нет. Отказ снимает только ее, прошлая удачная запись остается;
   // поле, которое успели открыть, узнает об этом
-  keepWrite('1:paths', one.known)
+  save('/etc', '/1')
   const heard: string[] = []
   const off = onWrite<BackupPaths>('1:paths', (k) => heard.push(k.now.include))
   const bad = sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/1\n/bad' })
   const shown = paths('1:paths')
   bad.undo()
   off()
+  // панель не ответила: записано или нет, неизвестно, пока отчет не покажет, а отказ следующей записи
+  // к этому состоянию и возвращает
+  const none = sendWrite('4:paths', knownOf(inc1('/etc', '/srv')), inc1('/etc'))
+  none.lost()
+  const isLost = () => !!keptWrite<BackupPaths>('4:paths')?.wait?.lost
+  const lostAt = [isLost()]
+  const more = sendWrite('4:paths', knownOf(start), inc1('/etc', '/b'))
+  lostAt.push(isLost())
+  more.undo()
+  lostAt.push(isLost())
+  let view = liveAt(liveOf(start), keptWrite<BackupPaths>('4:paths')!, PATHS)
+  for (const sec of [0, 15, LATE - 1]) view = liveStep(view, inc('/etc', '/srv'), rep(sec, nextReq()), PATHS)
+  const early = [!!view.known.wait?.lost, view.v.include]
+  view = liveStep(view, inc('/etc', '/srv'), rep(LATE, nextReq()), PATHS)
+  const lost = { lostAt, early, sure: [!!view.known.wait?.lost, view.v.include] }
   const undone = [shown, paths('1:paths'), ...heard]
   // поверх записали следующее: итог прежней его не трогает
   const slow = sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/1\n/s' })
@@ -248,7 +302,7 @@ const kept = (() => {
   wait.done()
   seenWrite('1:paths', rep(0).rep!)
   const closed = [reopen(60), reopen(2 * HOLD / 1000)]
-  return { next, other, inTime, silent, trusted, stranger, again, undone, above, pending, closed }
+  return { next, other, inTime, silent, trusted, held, refused, lost, stranger, again, undone, above, pending, closed }
 })()
 
 // служба, отмеченная другим сразу после моей записи: своя правка ложится поверх прочитанного перед записью
@@ -306,9 +360,28 @@ const clip = async () => {
   return { none, denied, ok: await copyText('cmd'), got }
 }
 
-Promise.all([clip(), overview()]).then(([clipboard, ov]) =>
+// запросы одному серверу: второй ждет ответа на первый, упавший третий четвертый не держит, другой
+// сервер идет сам по себе
+const turn = async () => {
+  const log: string[] = []
+  const go = (id: number, name: string, ms: number, bad = false) => inTurn(id, async () => {
+    log.push(name)
+    await new Promise((r) => setTimeout(r, ms))
+    log.push(`${name}.`)
+    if (bad) throw new Error(name)
+    return name
+  }).catch((e: Error) => `! ${e.message}`)
+  const before = guards
+  const all = Promise.all([go(1, 'a', 40), go(1, 'b', 0), go(1, 'c', 0, true), go(1, 'd', 0), go(2, 'x', 0)])
+  const during = guards
+  const out = await all
+  await new Promise((r) => setTimeout(r, 0))
+  return { tab: [before, during, guards], out, one: log.filter((x) => !x.startsWith('x')).join(' '), other: log.indexOf('x.') < log.indexOf('a.') }
+}
+
+Promise.all([clip(), overview(), turn()]).then(([clipboard, ov, turns]) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, kept, guard, maint, access,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

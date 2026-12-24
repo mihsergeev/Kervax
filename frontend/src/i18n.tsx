@@ -8246,6 +8246,14 @@ const EN: Record<string, string> = {
   'В списке:': 'In the list:',
   'стандартные исключения: {n}': 'standard exclusions: {n}',
   '{name}: расписание бэкапа не записано: {e}': '{name}: backup schedule not saved: {e}',
+  '{name}: панель не ответила. Записано ли расписание бэкапа, покажет следующий отчет ноды':
+    '{name}: no answer from the panel. The next node report will show whether the backup schedule was saved',
+  '{name}: панель не ответила. Записаны ли пути бэкапа, покажет следующий отчет ноды':
+    '{name}: no answer from the panel. The next node report will show whether the backup paths were saved',
+  'Панель не ответила. Записано ли изменение, покажет следующий отчет ноды':
+    'No answer from the panel. The next node report will show whether the change was saved',
+  'Записано ли прошлое изменение, пока неизвестно. На ноде останется только этот список:':
+    'It is not yet known whether the previous change was saved. Only this list will remain on the node:',
   '{name}: пути бэкапа не записаны: {e}': '{name}: backup paths not saved: {e}',
   'Добавятся:': 'Added:',
   'Уйдут:': 'Removed:',

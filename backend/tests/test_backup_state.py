@@ -243,6 +243,32 @@ async def test_setup_result_and_deprovision_mark_the_server(client, auth_headers
         assert (await s.get(Server, a)).backup_setup_err is None
 
 
+@pytest.mark.parametrize(("ago", "kept"), [(-60, True), (60, False), (None, False)])
+async def test_late_deprovision_keeps_the_error_of_a_newer_setup(client, auth_headers, ago, kept):
+    """Снятие настройки ответило поздно, а за это время новая настройка успела упасть: ее ошибка пропадала"""
+    from app.collector import COMMAND_NO_ANSWER
+    from app.models import BackupCommand
+    from app.security import hash_agent_token
+
+    a, _b = await _two_servers(client, auth_headers, ORPHAN)
+    token = "tok-" + "y" * 30
+    asked = datetime.now(timezone.utc) - timedelta(minutes=5)
+    err = {"ts": (asked - timedelta(seconds=ago)).isoformat() if ago is not None else None, "msg": "x", "job": 1}
+    async with _app(client).state.session_factory() as s:
+        srv = await s.get(Server, a)
+        srv.token_hash, srv.backup_setup_err = hash_agent_token(token), err
+        cmd = BackupCommand(server_id=a, action="deprovision", status="error", ok=False, result=COMMAND_NO_ANSWER,
+                            created_at=asked)
+        s.add(cmd)
+        await s.commit()
+    r = await client.post("/api/agent/backup-result", json={"id": cmd.id, "ok": True, "output": "OK removed"},
+                          headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200, r.text
+    async with _app(client).state.session_factory() as s:
+        assert (await s.get(BackupCommand, cmd.id)).status == "done"
+        assert (await s.get(Server, a)).backup_setup_err == (err if kept else None)
+
+
 async def test_deprovision_refused_for_a_working_backup(client, auth_headers):
     a, _b = await _two_servers(client, auth_headers, ALIVE_FAILED)
     r = await client.post(f"/api/servers/{a}/backup/command", json={"action": "deprovision"}, headers=auth_headers)

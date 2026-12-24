@@ -11185,15 +11185,22 @@ _CMD_STUCK_SECONDS = 10 * 60
 _FIX_STUCK_SECONDS = 20 * 60
 
 
+# итог команды, на которую нода не ответила вовремя. Настоящий ответ, пришедший позже, его заменяет
+# (api/servers.py _transition_running_command)
+COMMAND_NO_ANSWER = "агент не ответил (таймаут)"
+
+
 def command_expired(model, now: datetime):
+    # забранная нодой ждет ответа с момента выдачи (done_at у running), остальные - с постановки
+    since = func.coalesce(model.done_at, model.created_at)
     if model is not BackupCommand:
-        return model.created_at <= now - timedelta(seconds=CONTAINER_COMMAND_TIMEOUT)
+        return since <= now - timedelta(seconds=CONTAINER_COMMAND_TIMEOUT)
     return or_(
-        and_(model.action == "disk_fix", model.created_at <= now - timedelta(seconds=_FIX_STUCK_SECONDS)),
+        and_(model.action == "disk_fix", since <= now - timedelta(seconds=_FIX_STUCK_SECONDS)),
         and_(model.action == "deploy_server",
-             model.created_at <= now - timedelta(seconds=BACKUP_DEPLOY_TIMEOUT + 60)),
+             since <= now - timedelta(seconds=BACKUP_DEPLOY_TIMEOUT + 60)),
         and_(model.action.not_in(("disk_fix", "deploy_server")),
-             model.created_at <= now - timedelta(seconds=_CMD_STUCK_SECONDS)),
+             since <= now - timedelta(seconds=_CMD_STUCK_SECONDS)),
     )
 
 
@@ -11213,7 +11220,7 @@ async def _expire_commands(session_factory: async_sessionmaker[AsyncSession]) ->
         expired = set(await session.scalars(
             update(BackupCommand)
             .where(*stuck)
-            .values(status="error", ok=False, result="агент не ответил (таймаут)", done_at=now,
+            .values(status="error", ok=False, result=COMMAND_NO_ANSWER, done_at=now,
                     payload=case((BackupCommand.action == "disk_fix", BackupCommand.payload)))
             .returning(BackupCommand.id)
             .execution_options(synchronize_session=False)
@@ -11238,7 +11245,7 @@ async def _expire_commands(session_factory: async_sessionmaker[AsyncSession]) ->
             commands = await session.scalars(
                 update(model)
                 .where(model.status.in_(("pending", "running")), command_expired(model, now))
-                .values(status="error", ok=False, result="агент не ответил (таймаут)", done_at=now)
+                .values(status="error", ok=False, result=COMMAND_NO_ANSWER, done_at=now)
                 .returning(model)
             )
             expired_containers.extend((kind, c) for c in commands if c.created_by)
@@ -11248,7 +11255,7 @@ async def _expire_commands(session_factory: async_sessionmaker[AsyncSession]) ->
     for c in mine:
         if c.id not in expired:
             continue  # агент успел ответить после SELECT
-        c.result = "агент не ответил (таймаут)"
+        c.result = COMMAND_NO_ANSWER
         await panel_errors.command_failed(session_factory, "backup", c, soon=False)
 
 

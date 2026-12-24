@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { knownOf, knownSaved, knownStep, liveAt, liveDirty, liveOf, liveOut, liveSaved, liveStep, type Known, type LiveSpec, type Mark } from './formDiff'
-import { keepWrite, keptWrite, onWrite, seenWrite, sendWrite, tellWrite } from './keptWrites'
+import { keepWrite, keptWrite, onWrite, seenWrite, sendWrite, stepWrite } from './keptWrites'
 import { nextReq } from './readMark'
 
 const TEXT = { norm: String }
@@ -14,8 +14,10 @@ export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = TEXT, keep?:
   const cur = liveStep(st, live, mark, spec)
   if (cur !== st) setSt(cur)
   const { known } = cur
+  const awaited = useRef<number | undefined>(undefined)
   useEffect(() => {
-    if (keep) keepWrite(keep, known)
+    if (keep) stepWrite(keep, known, awaited.current)
+    awaited.current = known.wait?.req
   }, [keep, known])
   const [hear] = useState(() => (k: Known<T>) => setSt((s) => liveAt(s, k, spec)))
   useEffect(() => (keep ? onWrite(keep, hear) : undefined), [keep, hear])
@@ -26,13 +28,15 @@ export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = TEXT, keep?:
     // своя правка поверх только что прочитанного
     over: (fresh: T) => liveOut(cur, spec, fresh),
     dirty: liveDirty(cur, spec),
+    // записано ли последнее, неизвестно: сохранить можно и то, что уже в поле
+    lost: !!known.wait?.lost,
     set: (v: T) => setSt((s) => ({ ...s, v })),
     // начать правку заново, от записанного сейчас
     restart: (v: T) => setSt((s) => ({ ...s, v, from: s.known.now })),
     saved: (sent: T, written: T = sent) => {
       const req = nextReq()
       // сразу, а не эффектом: из раздела могли уже уйти
-      if (keep) tellWrite(keep, knownSaved(keptWrite<T>(keep) ?? known, written, req), hear)
+      if (keep) keepWrite(keep, known, written, req, hear)
       setSt((s) => liveSaved(s, sent, written, req, spec))
     },
     // команда ушла, а итога еще нет (keptWrites.ts)

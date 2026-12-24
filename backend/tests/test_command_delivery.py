@@ -100,6 +100,67 @@ async def test_status_poll_does_not_replace_result_saved_during_timeout(client, 
     assert (state["status"], state["ok"], state["result"]) == ("done", True, "actual result")
 
 
+@pytest.mark.parametrize(("kind", "model", "fields", "age"), [
+    # срок containers-команды в очереди - 90 с, backup-команды - 10 минут
+    ("docker", DockerCommand, {"action": "logs", "container": "demo"}, 80),
+    ("kube", KubeCommand, {"action": "logs", "ns": "default", "kind": "pod", "name": "demo"}, 80),
+    ("backup", BackupCommand, {"action": "set_paths", "paths": ["/etc"]}, 4 * 60),
+])
+async def test_answer_deadline_starts_when_agent_takes_the_command(client, auth_headers, kind, model, fields, age):
+    """Команда ждала молчавшую ноду, нода ее только что забрала: первый же опрос закрывал ее таймаутом,
+    а удачный ответ ноды после этого отбрасывался"""
+    server_id, agent = await _server(client, auth_headers, "node-a")
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        cmd = model(server_id=server_id, created_by="admin",
+                    created_at=datetime.now(timezone.utc) - timedelta(seconds=age), **fields)
+        session.add(cmd)
+        await session.commit()
+    taken = (await client.get("/api/agent/commands", headers=agent)).json()[f"{kind}_commands"]
+    assert [x["id"] for x in taken] == [cmd.id]
+
+    path = f"/api/servers/{server_id}/{kind}/command/{cmd.id}"
+
+    async def state(ago: float | None = None):
+        if ago is not None:  # нода забрала команду ago секунд назад
+            async with factory() as session:
+                (await session.get(model, cmd.id)).done_at = datetime.now(timezone.utc) - timedelta(seconds=ago)
+                await session.commit()
+        await collector._expire_commands(factory)
+        return (await client.get(path, headers=auth_headers)).json()
+
+    assert (await state())["status"] == "running"
+    async with factory() as session:  # постановка в очередь на срок уже не влияет
+        (await session.get(model, cmd.id)).created_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        await session.commit()
+    assert (await state(60))["status"] == "running"
+    late = await state(120)
+    assert (late["status"], late["result"]) == ("error", collector.COMMAND_NO_ANSWER)
+
+    # ответ ноды опоздал, но он настоящий; второй раз итог уже не меняется
+    for ok, out in ((True, "actual result"), (False, "duplicate")):
+        reply = await client.post(f"/api/agent/{kind}-result", headers=agent, json={"id": cmd.id, "ok": ok, "output": out})
+        assert reply.status_code == 200, reply.text
+    got = await state()
+    assert (got["status"], got["ok"], got["result"]) == ("done", True, "actual result")
+
+
+async def test_late_password_is_not_stored(client, auth_headers):
+    server_id, agent = await _server(client, auth_headers, "node-a")
+    factory = client._transport.app.state.session_factory
+    async with factory() as session:
+        cmd = BackupCommand(server_id=server_id, action="get_creds", status="error", ok=False,
+                            result=collector.COMMAND_NO_ANSWER)
+        session.add(cmd)
+        await session.commit()
+    reply = await client.post("/api/agent/backup-result", headers=agent,
+                              json={"id": cmd.id, "ok": True, "output": base64.b64encode(b"repopass=x\n").decode()})
+    assert reply.status_code == 200, reply.text
+    async with factory() as session:
+        c = await session.get(BackupCommand, cmd.id)
+        assert (c.status, c.result) == ("error", collector.COMMAND_NO_ANSWER)
+
+
 async def test_status_poll_cannot_apply_manual_timeout_to_backup_job_command(client, auth_headers):
     server_id, agent = await _server(client, auth_headers, "node-a")
     factory = client._transport.app.state.session_factory
