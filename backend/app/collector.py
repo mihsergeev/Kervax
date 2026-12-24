@@ -5075,7 +5075,7 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
                     "since": since or state.get(f"{kind}_from"), **route})
 
     def known_names(kind: str) -> set[str]:
-        ent = (s.known_issues or {}).get(kind)
+        ent = (getattr(s, "known_issues", None) or {}).get(kind)
         return set((state.get(onboard_mod.INST) or {}).get(kind) or []) if isinstance(ent, dict) else set()
 
     for svc in windows_services.sample(s, now)[0]:
