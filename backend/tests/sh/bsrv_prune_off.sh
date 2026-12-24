@@ -118,6 +118,16 @@ check "edited retention is left alone" 'cat "$S"/restic-prune-hand-*.sh | cmp -s
 check "and named: $out" '[[ "$out" == *"NOT regenerated"*":$edited (restic-prune-"* ]]'
 check "a plain one is carried" 'grep -qx "KEEP=(--keep-last 3 --keep-daily 7 --keep-weekly 0 --keep-monthly 0)" "$S/restic-prune-plain.sh"'
 
+# one run at a time changes the scripts, and a cleanup that is running keeps the text it began with
+exec 7< "$S/restic-prune-plain.sh"; was="$(cat "$S/restic-prune-plain.sh")"
+( flock 8; touch "$T/held"; sleep 2; touch "$T/released" ) 8>> "$T/var/bsrv-provision.lock" &
+until [ -e "$T/held" ]; do sleep 0.1; done
+"$H" prune-off plain > /dev/null 2>&1
+check "prune-off waits for the one before it" '[ -e "$T/released" ] && ! active plain'
+"$H" regen-prune > /dev/null 2>&1
+check "a running cleanup keeps its text" '[ "$(cat <&7)" = "$was" ] && [ ! "/proc/$$/fd/7" -ef "$S/restic-prune-plain.sh" ] && [ ! -e "$S/restic-prune-plain.sh.tmp" ]'
+exec 7<&-; wait
+
 # adopt-legacy: the shared script does not run, so the moved repository keeps its cleanup off
 legacy_block() {
   printf '############################################%s\nset -a\nRESTIC_PASSWORD=secret-%s\nRESTIC_REPOSITORY=%s/%s\nrestic check\nrestic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6\nrestic prune\n' "$1" "$1" "$D" "$1"

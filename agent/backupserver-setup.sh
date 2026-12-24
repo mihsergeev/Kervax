@@ -125,6 +125,8 @@ fi
 #       other reason restic gives is passed on now.
 #       A prune script whose retention was changed by hand to something the new script would lose
 #       (--keep-yearly, a second KEEP=, a variable) is left as it is and named by regen-prune.
+#       The prune scripts are changed by one run at a time and replaced in one move: a cleanup that is
+#       running finishes with the text it began with.
 #       A restic check running next to the cleanup makes it busy, not failed; prune-suspects shows
 #       the host of every snapshot.
 KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
@@ -729,8 +731,8 @@ cmd_stats() {
   install -d -m 0755 "${REPORT_EXTRA%/*}" 2>/dev/null || true
   if printf '{"v":1,"ts":%s,"restic":"%s","restic_target":"%s","legacy":%s,"repos":{%s},"ssh":%s,"mirrors":%s}\n' \
       "$now_ts" "$(server_restic_min)" "$RESTIC_TARGET_VER" "$legacy_json" "$extra_json" \
-      "$(mirror_ssh_json)" "$(mirrors_json)" > "$REPORT_EXTRA.tmp" 2>/dev/null; then
-    chmod 0644 "$REPORT_EXTRA.tmp" 2>/dev/null && mv -f "$REPORT_EXTRA.tmp" "$REPORT_EXTRA" 2>/dev/null || true
+      "$(mirror_ssh_json)" "$(mirrors_json)" > "$REPORT_EXTRA.tmp.$$" 2>/dev/null; then
+    chmod 0644 "$REPORT_EXTRA.tmp.$$" 2>/dev/null && mv -f "$REPORT_EXTRA.tmp.$$" "$REPORT_EXTRA" 2>/dev/null || true
   fi
   # Space on the volume WITH THE REPOSITORIES rather than on /: they often sit on a separate
   # disk, and the node's overall disk metric says nothing about backup storage filling up.
@@ -1160,8 +1162,9 @@ MTMP="$(mktemp "$(dirname "$CHECK_STATE")/metrics.XXXXXX")" || exit 0
 }
 rm -f "$MTMP"
 PRUNE_BODY
-  } > "$ps"
-  chmod 0755 "$ps"; chown root:root "$ps"
+  } > "$ps.tmp"
+  # in one move: bash reads a script as it goes, a cleanup running now must finish with the old text
+  chmod 0755 "$ps.tmp" && chown root:root "$ps.tmp" && mv -fT "$ps.tmp" "$ps" || { rm -f "$ps.tmp"; return 1; }
   write_prune_cron "$name" "$state" "$why"
 }
 
@@ -1328,12 +1331,24 @@ else:
 ' "$bin" "${options[@]}" --json "${retention[@]}"
 )
 
+# The prune scripts, their retention and cron lines are read and written anew by an update, by the
+# panel's provisioning and by the commands below: one at a time, under the lock of the provisioning.
+# Without it an update could put back the retention the panel had just changed. Descriptor 9 is
+# closed for the command and what it starts.
+prune_locked() {
+  local n=0
+  { until flock -n 9; do
+      [ "$n" -lt 300 ] || { echo "the prune scripts are being changed by another run for 5 minutes, nothing was changed - try again"; return 2; }
+      n=$((n + 1)); sleep 1
+    done
+    "$@" 9>&-; } 9>> "$STATE_DIR/bsrv-provision.lock"
+}
 # Regenerates the scripts of already provisioned clients from the current template. Retention
 # is read from the script itself (the KEEP=(...) line, the same source the panel reads) and the
 # env is left alone. The previous script is kept next to it with a .bak-<date> suffix, so there
 # is something to return to if the new template turns out worse.
 cmd_regen_prune() {
-  local n=0 off="" left="" f name pol kl kd kw km
+  local n=0 off="" left="" failed="" f name pol kl kd kw km
   [ -d "$PRUNE_DIR" ] || { echo "no prune scripts ($PRUNE_DIR)"; return 0; }
   for f in "$PRUNE_DIR"/restic-prune-*.sh; do
     [ -f "$f" ] || continue
@@ -1347,11 +1362,12 @@ cmd_regen_prune() {
     # flag at all - and that is fine: the script body prunes as long as ANY keep-* is set.
     cp -f "$f" "$f.bak-$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
     # the cron.d entry keeps its state: a cleanup turned off stays off (0.34)
-    write_prune_script "$name" "$kl" "$kd" "$kw" "$km" keep
+    write_prune_script "$name" "$kl" "$kd" "$kw" "$km" keep || { failed="$failed $name"; continue; }
     [ "$(prune_state "$name")" = off ] && off="$off $name"
     n=$((n+1))
   done
   echo "prune scripts regenerated: $n${off:+, cleanup left off:$off}"
+  [ -z "$failed" ] || echo "NOT regenerated, the new script could not be written:$failed (the previous one stays)"
   [ -z "$left" ] || echo "NOT regenerated, the retention in them was changed by hand and would be lost:$left (restic-prune-<name>.sh in $PRUNE_DIR stays as it is)"
 }
 
@@ -1984,10 +2000,13 @@ cmd_provision_client() {
   [ -d "$DATA" ] || { echo "no rest-server data dir" >&2; return 2; }
   # with_storage runs in a subshell and closes this lock when the provision call exits.
   # Serialize both modes so another provision cannot claim the name after this check.
-  if ! { exec {fd}> "$STATE_DIR/bsrv-provision.lock" && flock -n "$fd"; }; then
-    echo "repository provisioning is already running; retry later" >&2
-    return 2
-  fi
+  # regen-prune of an update holds it for some seconds: waited for
+  local tries=0
+  exec {fd}>> "$STATE_DIR/bsrv-provision.lock" || return 2
+  until flock -n "$fd"; do
+    [ "$tries" -lt 20 ] || { echo "repository provisioning is already running; retry later" >&2; return 2; }
+    tries=$((tries + 1)); sleep 1
+  done
   local existing=0 pstate=on envf="$ENV_DIR/$name.env"
   if [ "$policy" = new ]; then
     local existing_user=""
@@ -2702,7 +2721,9 @@ cmd_process_spool() {
         pubkey) pubkey="$v";; repo) repos+=("$v");;
       esac
     done < <(head -c 65536 "$req")
-    rm -f "$req"  # secrets do not linger on disk
+    # secrets do not linger on disk; and the path unit and a run by hand both go through the spool:
+    # whoever removed the request carries it out
+    rm "$req" 2>/dev/null || continue
     out=""; ok=false
     case "$action" in
       deploy_server)    if out="$(cmd_deploy_server "$port" "$storage_mount" 2>&1)"; then ok=true; fi ;;
@@ -2724,8 +2745,8 @@ STATE_DIR=/var/lib/kervax
 case "${1:-}" in
   stats)            cmd_stats ;;
   storage-dir)      load_storage && printf '%s\n' "$DATA" ;;
-  regen-prune)      with_storage cmd_regen_prune ;;
-  adopt-legacy)     shift; with_storage cmd_adopt_legacy "$@" ;;
+  regen-prune)      with_storage prune_locked cmd_regen_prune ;;
+  adopt-legacy)     shift; with_storage prune_locked cmd_adopt_legacy "$@" ;;
   refresh)          refresh_stats ;;
   deploy-server)    shift; cmd_deploy_server "$@" ;;
   update-image)     with_storage cmd_update_image ;;
@@ -2733,11 +2754,11 @@ case "${1:-}" in
   prune-preview)    shift; with_storage cmd_prune_preview "$@" ;;
   forget-group)     shift; with_storage cmd_forget_group "$@" ;;
   merge-group)      shift; with_storage cmd_merge_group "$@" ;;
-  dedup-cron)       cmd_dedup_cron ;;
+  dedup-cron)       prune_locked cmd_dedup_cron ;;
   prune-suspects)   shift; with_storage cmd_prune_snaps suspects "$@" ;;
   prune-accept)     shift; with_storage cmd_prune_snaps accept "$@" ;;
-  prune-off)        shift; with_storage cmd_prune_switch off "$@" ;;
-  prune-on)         shift; with_storage cmd_prune_switch on "$@" ;;
+  prune-off)        shift; with_storage prune_locked cmd_prune_switch off "$@" ;;
+  prune-on)         shift; with_storage prune_locked cmd_prune_switch on "$@" ;;
   provision-client) shift; with_storage cmd_provision_client "$@" ;;
   deploy-tls-front) shift; with_storage cmd_deploy_tls_front "$@" ;;
   get-cert)         cmd_get_cert ;;

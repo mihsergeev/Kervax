@@ -506,8 +506,8 @@ def test_helper_turns_cleanup_off_and_keeps_it_off():
     """helper 0.34: prune-off / prune-on, regen-prune и adopt-legacy сохраняют выключенное состояние."""
     src = HELPER.read_text(encoding="utf-8")
     assert "KERVAX_SETUP_VERSION=0.48" in src and "\r" not in src
-    assert 'prune-off)        shift; with_storage cmd_prune_switch off "$@" ;;' in src
-    assert 'prune-on)         shift; with_storage cmd_prune_switch on "$@" ;;' in src
+    assert 'prune-off)        shift; with_storage prune_locked cmd_prune_switch off "$@" ;;' in src
+    assert 'prune-on)         shift; with_storage prune_locked cmd_prune_switch on "$@" ;;' in src
     regen = src[src.index("cmd_regen_prune() {"):]
     regen = regen[:regen.index("\n}\n")]
     assert 'write_prune_script "$name" "$kl" "$kd" "$kw" "$km" keep' in regen
