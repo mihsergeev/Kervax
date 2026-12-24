@@ -228,7 +228,7 @@ AGENT_USER=kervax
 #       A dump under way is stopped when 2% of the disk are left (space): the unfinished file goes, the
 #       earlier dumps stay. A second run of a slot waits an hour, not forever (busy). Grants and
 #       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
-#       dump cannot be judged (code: not_in_backup, newer, not_yet), finds dumps behind a link and reads a dump to its end. The
+#       dump cannot be judged (code: not_in_backup, newer, not_yet, not_checked), finds dumps behind a link and reads a dump to its end. The
 #       runner notices an unmounted disk also when something was written into its directory.
 KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
@@ -5011,7 +5011,8 @@ verify_locks_clear() {
 # head cuts restic off after 8 MB (SIGPIPE): a dump is gigabytes, and the signature is in the first
 # kilobytes. Harmless with --no-lock: a restic that holds no lock leaves nothing behind.
 #
-# A dump is whole when gzip gets to its end and, for SQL, the last line of the tool is there.
+# A dump is whole when gzip gets to its end and, for SQL, the last line of the tool is there. 3 - there
+# was no time to read that far
 verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
   local first="" re="" rc=0 last
   case "$1" in
@@ -5019,7 +5020,7 @@ verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
     mysql) first='^-- (MySQL|MariaDB) dump'; re='^-- Dump completed' ;;
   esac
   last=$(set -o pipefail; timeout "$3" nice -n 19 gzip -dc "$2" 2>/dev/null | tail -c 4096 | tr -d '\000') || rc=$?
-  [ "$rc" -ne 124 ] || return 0  # not enough time: not judged
+  [ "$rc" -ne 124 ] || return 3  # not enough time
   [ "$rc" -eq 0 ] || { echo "$4: cut off or damaged"; return 1; }
   # taken without comments (skip-comments in a my.cnf): there is no last line to ask for
   [ -z "$first" ] || { { gzip -dc "$2" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$first" >/dev/null; } || return 0
@@ -5032,10 +5033,11 @@ verify_big() {  # $1 engine, $2 file, $3 snapshot
   size=$(verify_restic ls --no-lock --json "$3" "$2" 2>/dev/null | grep -a '"type":"file"' | sed -n 's/.*"size":\([0-9]\{1,\}\).*/\1/p' | tail -n 1) || size=""
   [ -z "$size" ] || [ "$size" = "$(stat -c %s "$2")" ] \
     || { echo "${2##*/}: $size bytes in the snapshot, $(stat -c %s "$2") on the node"; return 1; }
-  [ "$left" -le 0 ] || verify_end "$1" "$2" "$left" "${2##*/}"
+  [ "$left" -gt 0 ] || return 3
+  verify_end "$1" "$2" "$left" "${2##*/}"
 }
-verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporary file
-  local g list="$2" re rc
+verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporary file; 3 - not read to the end
+  local g list="$2" re rc late=""
   if [ -d "$2" ]; then
     list=$(find "$2" -maxdepth 1 -type f -name '*.sql.gz' ! -name 'create+databases.sql.gz' -printf '%s %p\n' | sort -rn | cut -d' ' -f2-)
     verify_restic ls --no-lock "$3" "$2" > "$4" 2>/dev/null || true
@@ -5047,9 +5049,10 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
   while IFS= read -r g; do
     rc=0; verify_restic dump --no-lock "$3" "$g" 2>/dev/null | head -c 8388608 > "$4" || rc=$?
     [ -s "$4" ] || { echo "${g##*/} is not in the snapshot"; return 1; }
-    if [ "$(stat -c %s "$4")" -ge 8388608 ]; then verify_big "$1" "$g" "$3" || return 1
+    if [ "$(stat -c %s "$4")" -ge 8388608 ]; then rc=0; verify_big "$1" "$g" "$3" || rc=$?
     elif [ "$rc" -ne 0 ]; then echo "${g##*/}: reading it from the snapshot broke off"; return 1
-    else verify_end "$1" "$4" 60 "${g##*/}" || return 1; fi
+    else verify_end "$1" "$4" 60 "${g##*/}" || rc=$?; fi
+    case "$rc" in 0) ;; 3) late="${late:-${g##*/}}" ;; *) return 1 ;; esac
     case "$1" in
       pg) re='PostgreSQL database' ;;
       mysql) re='(MySQL|MariaDB) dump|^/\*M?!|^(CREATE DATABASE|USE|SET) ' ;;  # the others: without comments
@@ -5064,22 +5067,24 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
     { gzip -dc "$4" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$re" >/dev/null \
       || { echo "${g##*/}: not a dump of $1"; return 1; }
   done <<<"$list"
+  [ -z "$late" ] || { echo "$late starts as it should, there was no time to read it to its end"; return 3; }
 }
 
 # The same under every name the dump may have in the snapshot: /backup is a link on some nodes, and
 # the list of paths has what it leads to, or the other way round
 verify_slot() {  # as verify_dump
-  local real d r why="" p names=("$2")
+  local real d r why="" rc=1 p names=("$2")
   real="$(realpath -m -- "$2")"; names+=("$real")
   [ "$mode" != include ] || for d in $incs; do
     d=${d//\"/}; d=${d%/}; r=$(realpath -m -- "${d:-/}"); r=${r%/}
     case "$real" in "$r"/*) names+=("$d${real#"$r"}") ;; esac
   done
   while IFS= read -r p; do
-    if why=$(verify_dump "$1" "$p" "$3" "$4"); then return 0; fi
+    rc=0; why=$(verify_dump "$1" "$p" "$3" "$4") || rc=$?
+    [ "$rc" -ne 0 ] || return 0
     [[ "$why" == *" is not in the snapshot" ]] || break
   done < <(printf '%s\n' "${names[@]}" | awk '!seen[$0]++')
-  printf '%s\n' "$why"; return 1
+  printf '%s\n' "$why"; return "$rc"
 }
 # whether a directory is in what the runner backs up ($mode, $incs and $excs of cmd_verify). A link on
 # the list itself does not count, it is named in $vlink
@@ -5179,9 +5184,12 @@ cmd_verify() {
         newer="$dir/$d"
       done < <(kv_list "$dir" "${e%%@*}")
       # code, for the panel: not_in_backup is one thing to set right, not a broken dump of each slot;
-      # not_yet and newer (ok null): nothing to judge yet
+      # not_yet and newer (ok null): nothing to judge yet; not_checked (ok null): the part that was
+      # read is good, the time was over before the end
       # The snapshot is asked first: the list of paths may have been changed after this backup
-      if [ -n "$newest" ] && why=$(verify_slot "${e%%@*}" "$newest" "$snapid" "$tmpf"); then :
+      rc=1; [ -z "$newest" ] || { rc=0; why=$(verify_slot "${e%%@*}" "$newest" "$snapid" "$tmpf") || rc=$?; }
+      if [ "$rc" -eq 0 ]; then :
+      elif [ "$rc" -eq 3 ]; then got=null; code=not_checked
       elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then
         # false and not null: a panel that does not know the code would take null for "passes again"
         got=false; code=not_in_backup; why="the dump directory $dir is not in the backup"

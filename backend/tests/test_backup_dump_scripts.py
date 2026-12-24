@@ -1415,6 +1415,31 @@ def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
     assert got["ok"] is (why is None) and (why or "") in got["why"], got
 
 
+@pytest.mark.parametrize("damaged", [False, True])
+def test_restore_check_without_time_for_the_end_is_not_a_good_dump(installed, damaged):
+    """and what was found wrong in another file of the same dump counts more"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    assert helper.read_text().count("date +%s) + 180 ))") == 1
+    helper.write_text(helper.read_text().replace("date +%s) + 180 ))", "date +%s) - 1 ))"))
+    dump = pg_run_dir(scratch / "backup/pg", "20260101-000000")
+    big = gzip.compress(b"-- PostgreSQL database dump\n") + gzip.compress(os.urandom(9 * 1024 * 1024), 1)
+    (dump / "big.sql.gz").write_bytes(big)
+    small = gzip.compress(b"-- PostgreSQL database dump\n" * 500 + b"-- PostgreSQL database dump complete\n")
+    (dump / "small.sql.gz").write_bytes(small[:-20] if damaged else small)
+    for f in dump.glob("*.sql.gz"):
+        if f.name not in ("big.sql.gz", "small.sql.gz"):
+            f.unlink()
+    make_old(scratch / "backup", scratch / "lib65/dumps.d")
+    snapshot_of(scratch, scratch / "backup")
+    got = verify(scratch, helper)["pg"]
+    if damaged:
+        assert got["ok"] is False and "small.sql.gz: cut off or damaged" in got["why"], got
+    else:
+        assert (got["ok"], got["code"]) == (None, "not_checked") and "no time" in got["why"], got
+
+
 @pytest.mark.parametrize("listed,slot_dir,ok", [
     ("target", "link", True),
     ("link/pg", "target", True),
