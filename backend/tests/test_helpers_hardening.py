@@ -82,7 +82,7 @@ def test_agent_private_tmp_and_child_home():
 
 def test_kube_patch_only_under_admission_policy():
     s = _src("kube-setup.sh")
-    assert "KERVAX_SETUP_VERSION=0.17  # " in s and "kind: ValidatingAdmissionPolicy" in s
+    assert "KERVAX_SETUP_VERSION=0.18  # " in s and "kind: ValidatingAdmissionPolicy" in s
     assert 'WORKLOAD_VERBS="get, list, watch"' in s and 'WORKLOAD_VERBS="get, list, watch, patch"' in s
     assert "object.spec.template.spec == oldObject.spec.template.spec" in s
     # 0.17: the rest of the workload is held too - an owner that does not exist (the garbage

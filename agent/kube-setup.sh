@@ -35,7 +35,8 @@ set -euo pipefail
 # ownerReferences and finalizers, and the finalizers and ownerReferences of the template stay as
 # they are now. The restart annotation the agent sets is kervax.io/restartedAt: the policy allowed
 # only kubectl's kubectl.kubernetes.io/restartedAt and refused every rollout restart from the panel.
-KERVAX_SETUP_VERSION=0.17  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.18: when the API does not answer, the check at the end prints one status code (000), not two.
+KERVAX_SETUP_VERSION=0.18  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all - read by the installer and by the ansible
 # playbook, and evaluated as a shell condition ON THE NODE.
 KERVAX_SETUP_WHEN="command -v k0s >/dev/null 2>&1 || command -v k3s >/dev/null 2>&1 || command -v microk8s >/dev/null 2>&1 || command -v kubelet >/dev/null 2>&1 || [ -e /etc/kubernetes/admin.conf ] || [ -d /var/lib/k0s ]"
