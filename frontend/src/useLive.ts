@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
-import { knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, type LiveSpec, type Mark } from './formDiff'
-import { forgetWrite, keepWrite, keptWrite } from './keptWrites'
+import { knownOf, knownSaved, knownStep, liveAt, liveDirty, liveOf, liveOut, liveSaved, liveStep, type Known, type LiveSpec, type Mark } from './formDiff'
+import { keepWrite, keptWrite, onWrite, seenWrite, sendWrite, tellWrite } from './keptWrites'
 import { nextReq } from './readMark'
 
+const TEXT = { norm: String }
 // Поле формы рядом с живыми данными (formDiff.ts Live). mark - откуда они, keep - ключ, под
 // которым записанное помнится и после ухода из раздела (keptWrites.ts): нужен полям из отчета ноды
-export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = { norm: String }, keep?: string) {
+export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = TEXT, keep?: string) {
   const [st, setSt] = useState(() => {
     const known = keep ? keptWrite<T>(keep) : null
     return known ? { v: known.now, from: known.now, known } : liveOf(live)
@@ -16,6 +17,8 @@ export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = { norm: Stri
   useEffect(() => {
     if (keep) keepWrite(keep, known)
   }, [keep, known])
+  const [hear] = useState(() => (k: Known<T>) => setSt((s) => liveAt(s, k, spec)))
+  useEffect(() => (keep ? onWrite(keep, hear) : undefined), [keep, hear])
   return {
     v: cur.v,
     now: cur.known.now,
@@ -29,11 +32,13 @@ export function useLive<T>(live: T, mark: Mark, spec: LiveSpec<T> = { norm: Stri
     saved: (sent: T, written: T = sent) => {
       const req = nextReq()
       // сразу, а не эффектом: из раздела могли уже уйти
-      if (keep) keepWrite(keep, knownSaved(keptWrite<T>(keep) ?? known, written, req))
+      if (keep) tellWrite(keep, knownSaved(keptWrite<T>(keep) ?? known, written, req), hear)
       setSt((s) => liveSaved(s, sent, written, req, spec))
     },
-    forget: () => {
-      if (keep) forgetWrite(keep)
+    // команда ушла, а итога еще нет (keptWrites.ts)
+    sent: (written: T) => (keep ? sendWrite(keep, known, written) : undefined),
+    seen: (rep: number) => {
+      if (keep) seenWrite(keep, rep)
     },
   }
 }

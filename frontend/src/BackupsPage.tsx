@@ -4,7 +4,7 @@ import {
   ApiError,
   acknowledgeBackupGrowth,
   backupCommand,
-  backupCommandStatus,
+  backupCommandStatus, getServer,
   backupCredentials,
   backupRepoArchive,
   backupRepoMute,
@@ -55,6 +55,7 @@ import { useAuth } from './auth'
 import { useEscape } from './useEscape'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
 import { readReq } from './readMark'
+import type { Sent } from './keptWrites'
 import { useLive } from './useLive'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -357,14 +358,21 @@ const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h &&
 function useBackupWritten(s: Server) {
   const b = s.last_report?.backup
   const report = { req: readReq(s), rep: Date.parse(s.last_seen ?? '') || 0 }
-  return {
-    sched: useLive(normHM(b?.schedule || ''), report, undefined, `${s.id}:schedule`),
-    what: useLive<BackupPaths>({
-      mode: b?.mode === 'include' ? 'include' : 'exclude',
-      include: (b?.includes || []).join('\n'),
-      exclude: (b?.excludes || []).join('\n'),
-    }, report, PATHS, `${s.id}:paths`),
-  }
+  const sched = useLive(normHM(b?.schedule || ''), report, undefined, `${s.id}:schedule`)
+  const what = useLive<BackupPaths>({
+    mode: b?.mode === 'include' ? 'include' : 'exclude',
+    include: (b?.includes || []).join('\n'),
+    exclude: (b?.excludes || []).join('\n'),
+  }, report, PATHS, `${s.id}:paths`)
+  // нода подтвердила запись: какой отчет был последним, помним сразу, раздел могут закрыть
+  const confirmed = () => void getServer(s.id).then((x) => {
+    const rep = Date.parse(x.last_seen ?? '')
+    if (rep) {
+      sched.seen(rep)
+      what.seen(rep)
+    }
+  }).catch(() => undefined)
+  return { sched, what, confirmed }
 }
 
 function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
@@ -379,7 +387,7 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   // пока окно открыто, и "Сохранить" не должно их вернуть
   // расписание и пути - из отчета ноды, окно - настройка панели
   const row = { req: readReq(s) }
-  const { sched, what } = useBackupWritten(s)
+  const { sched, what, confirmed } = useBackupWritten(s)
   const until = useLive(s.backup_deadline_hour ?? 8, row)
   const always = useLive(!!s.backup_anytime, row)
   const schedule = sched.v
@@ -437,45 +445,92 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
     if (pathsDirty && !window.confirm(pathsQuestion(what.out, what.now, t))) return
     const signal = closed()
     setBusy('save'); setMsg(null)
-    const schedDone = () => sched.saved(schedule)
-    const pathsDone = () => what.saved(what.v, { ...what.now, mode, [mode]: curList.join('\n') })
-    // ушли, не дождавшись ноды: команды до нее все равно дойдут, вернувшись - видим их записанными
+    // Ушли из раздела, не дождавшись ноды, или она не ответила за отведенное время: команда в очереди и
+    // дойдет, вернувшись - видим ее записанной, а отказ ноды снимает ее и виден уведомлением
+    const token = getToken()
+    const written = { ...what.now, mode, [mode]: curList.join('\n') }
+    const writes = [
+      schedDirty && {
+        body: { action: 'set_schedule' as const, schedule },
+        saved: () => sched.saved(schedule), sent: () => sched.sent(schedule),
+        fail: (e: string) => t('{name}: расписание бэкапа не записано: {e}', { name: s.name, e }),
+      },
+      pathsDirty && {
+        body: { action: 'set_paths' as const, mode, paths: curList },
+        saved: () => what.saved(what.v, written), sent: () => what.sent(written),
+        fail: (e: string) => t('{name}: пути бэкапа не записаны: {e}', { name: s.name, e }),
+      },
+    ].filter((x) => !!x).map((x) => ({ ...x, cmd: undefined as Promise<BackupCommand> | undefined, mark: undefined as Sent | undefined, over: false }))
+    type Write = (typeof writes)[number]
+    const post = (w: Write) => (w.cmd ??= backupCommand(s.id, w.body))
     let left = false
     const leave = () => {
+      if (getToken() !== token) return // вышли из учетки
       left = true
-      if (schedDirty) schedDone()
-      if (pathsDirty) pathsDone()
+      onChanged() // уже сохраненное видно без ожидания ноды
+      // неотправленное - сразу: вернувшись, могут записать следующее, и порядок команд должен быть тот же
+      for (const w of writes) if (!w.over && !w.mark) { w.mark = w.sent(); post(w).catch(() => undefined) }
     }
     signal.addEventListener('abort', leave)
+    const finish = (w: Write, r: BackupCommand) => {
+      if (cmdState(r) === 'wait') return
+      w.over = true
+      if (cmdState(r) === 'fail') throw new Error(helperText(r.result, t) || t('ошибка'))
+      if (w.mark) w.mark.done()
+      else w.saved()
+      confirmed()
+    }
+    const refused = (w: Write, e: unknown) => {
+      if (isAbort(e)) return
+      w.mark?.undo()
+      const text = w.fail(e instanceof Error ? e.message : t('ошибка'))
+      setMsg({ ok: false, text })
+      toastError(text)
+    }
+    const settle = async (w: Write) => {
+      const c = await post(w)
+      const poll = () => {
+        if (getToken() !== token) throw new DOMException('Session changed', 'AbortError')
+        return backupCommandStatus(s.id, c.id).catch((e) => {
+          if (!w.mark) throw e
+          return c // итог ждем дальше: панель могла перезапуститься
+        })
+      }
+      const r = await waitCommand(c, poll, 60, undefined, 400)
+      if (cmdState(r) === 'wait') {
+        w.mark ??= w.sent()
+        waitCommand(r, poll, 120, undefined, 5000).then((x) => {
+          finish(w, x)
+          if (w.over) setMsg({ ok: true, text: t('Сохранено') })
+        }).catch((e) => refused(w, e))
+      }
+      finish(w, r)
+    }
     try {
       if (winDirty) {
-        await updateServer(s.id, {
-          backup_deadline_hour: until.dirty ? deadline : undefined,
-          backup_anytime: always.dirty ? anytime : undefined,
-        })
-        if (until.dirty) until.saved(deadline)
-        if (always.dirty) always.saved(anytime)
+        try {
+          await updateServer(s.id, {
+            backup_deadline_hour: until.dirty ? deadline : undefined,
+            backup_anytime: always.dirty ? anytime : undefined,
+          })
+          if (until.dirty) until.saved(deadline)
+          if (always.dirty) always.saved(anytime)
+        } catch (e) {
+          if (!left) throw e
+          toastError(e)
+        }
       }
-      if (schedDirty) {
-        // пути уходят после ответа по расписанию: уход с раздела не обрывает сохранение на середине
-        const r = await runAndWait(s.id, { action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)
-        if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
-        if (!left) schedDone()
+      for (const w of writes) {
+        try {
+          await settle(w)
+        } catch (e) {
+          if (!left) throw e
+          refused(w, e)
+        }
       }
-      if (pathsDirty) {
-        const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList }, signal)
-        if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
-        pathsDone()
-      }
-      if (signal.aborted) return onChanged()
-      setMsg({ ok: true, text: t('Сохранено') })
+      if (!signal.aborted) setMsg(writes.every((w) => w.over) ? { ok: true, text: t('Сохранено') } : { ok: false, text: cmdWaitText() })
       onChanged()
     } catch (e) {
-      if (left && !isAbort(e)) { // записать не вышло, а раздела уже нет
-        sched.forget()
-        what.forget()
-        toastError(e)
-      }
       if (isAbort(e, signal)) return onChanged()
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
@@ -3718,7 +3773,7 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
   // старый runner с неразобранным юнитом: своих путей нет, начинаем со стандартных
   const curPaths = cur && !(cur.runner === 'unit' && !cur.unit_paths?.parsed) ? cur : null
   // только что записанное в "Расписание и пути" отчет может еще не нести
-  const { sched, what } = useBackupWritten(s)
+  const { sched, what, confirmed } = useBackupWritten(s)
   const [bsId, setBsId] = useState<number>(
     curSrv && backupServers.some((x) => x.id === curSrv.id) ? curSrv.id : backupServers[0]?.id ?? 0)
   const [mode, setMode] = useState<'exclude' | 'include'>(cur ? what.now.mode : 'exclude')
@@ -3789,6 +3844,7 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
           wrote = true
           sched.saved(schedule)
           what.saved(what.v, { ...what.now, mode, [mode]: list.join('\n') })
+          confirmed()
         }
       }
       if (cur.status === 'done' && alive.current) window.setTimeout(() => alive.current && onDone(), 1400)

@@ -50,21 +50,26 @@ export function mergeForm<T extends object>(mine: T, base: T, fresh: T, lists: {
 // отчет ноды, мс; у строки БД его нет, и ей хватает запроса, начатого после записи. Запрос неизвестен -
 // данные могут быть и старыми, и новыми: берется только то, чего до записи не было
 export type Mark = { req?: number; rep?: number }
-export type Known<T> = { now: T; hist: T[]; wait: { req: number; base?: number; first?: number } | null }
+export type Known<T> = { now: T; hist: T[]; wait: Wait | null }
+// ok - нода запись подтвердила, base - последний отчет, который видели после записи, first - первый после него
+type Wait = { req: number; ok?: boolean; base?: number; first?: number }
 // Отчет новее записи - принятый не раньше чем через HOLD после первого, который точно пришел после
 // нее: helper обновляет backup-config.json уже после ответа на команду, а cron - раз в минуту. Обе
-// метки ставит панель (last_seen): часы ноды и браузера не участвуют.
+// метки ставит панель (last_seen): часы ноды и браузера не участвуют. Раздел был закрыт, и first никто
+// не видел: у подтвержденной записи base отстает от нее на один отчет, и хватает двух HOLD от base.
 // Чего правило не ловит: другой за это время поставил ровно то, что здесь только что убрали, - это не
 // отличить от старого отчета. А у строк БД между чтением перед записью и самой записью остаются доли
 // секунды: закрыть их может только backend, записью разницы вместо всего списка
 export const HOLD = 90_000
+const newer = (w: Wait, rep: number) =>
+  (w.first !== undefined && rep - w.first >= HOLD) || (!!w.ok && w.base !== undefined && rep - w.base >= 2 * HOLD)
 export const knownOf = <T,>(live: T): Known<T> => ({ now: live, hist: [], wait: null })
 export function knownStep<T>(k: Known<T>, live: T, mark: Mark, spec: LiveSpec<T>): Known<T> {
   const w = k.wait
   if (!w) return spec.norm(live) === spec.norm(k.now) ? k : knownOf(live)
   const { req, rep } = mark
   if (req !== undefined && req < w.req) return k
-  if (rep === undefined ? req !== undefined : w.first !== undefined && rep - w.first >= HOLD) return knownOf(live)
+  if (rep === undefined ? req !== undefined : newer(w, rep)) return knownOf(live)
   const wait = rep === undefined ? w
     : w.base === undefined ? { ...w, base: rep } : w.first === undefined && rep !== w.base ? { ...w, first: rep } : w
   const now = (spec.heard ?? heardValue(spec.norm))(k.now, k.hist, live)
@@ -72,8 +77,8 @@ export function knownStep<T>(k: Known<T>, live: T, mark: Mark, spec: LiveSpec<T>
   return same && wait === w ? k : { ...k, wait, now: same ? k.now : now }
 }
 // req - номер, выданный после ответа на запись (nextReq)
-export const knownSaved = <T,>(k: Known<T>, written: T, req: number): Known<T> =>
-  ({ now: written, hist: [...k.hist, k.now], wait: { req } })
+export const knownSaved = <T,>(k: Known<T>, written: T, req: number, ok = true): Known<T> =>
+  ({ now: written, hist: [...k.hist, k.now], wait: { req, ok } })
 
 // Отчет, про который неизвестно, до записи он снят или после. hist - что было до последней записи:
 // свое старое в нем ничего не значит, а чего там не было никогда - чужая правка, она ложится поверх
@@ -110,7 +115,9 @@ export function liveDirty<T>(s: Live<T>, spec: LiveSpec<T>): boolean {
 }
 export function liveStep<T>(s: Live<T>, live: T, mark: Mark, spec: LiveSpec<T>): Live<T> {
   const known = knownStep(s.known, live, mark, spec)
-  if (known === s.known) return s
+  return known === s.known ? s : liveAt(s, known, spec)
+}
+export function liveAt<T>(s: Live<T>, known: Known<T>, spec: LiveSpec<T>): Live<T> {
   const next = { ...s, known }
   // правки нет (или она уже записана) - значение берется нынешнее
   return liveDirty(s, spec) && liveDirty(next, spec) ? next : { v: known.now, from: known.now, known }

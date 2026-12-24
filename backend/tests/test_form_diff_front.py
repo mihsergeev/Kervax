@@ -114,8 +114,10 @@ def test_written_paths_survive_leaving_the_section(result):
     снова брался из старого отчета, и первый путь пропадал"""
     k = result["kept"]
     assert k["next"] == ["/etc", "/1", "/2"] and k["inTime"] == "/etc\n/1"
-    # другой сервер, отчет уже новый, молчащая нода, другая учетка, снятое явно - памяти нет
-    assert [k[x] for x in ("other", "trusted", "silent", "stranger", "again", "forgot")] == [None] * 6
+    # другой сервер, отчет уже новый, нода молчит дольше суток, другая учетка - памяти нет
+    assert [k[x] for x in ("other", "trusted", "silent", "stranger", "again")] == [None] * 5
+    # отчет, которому еще не верим, своего не убирает, а новее записи - берется как есть
+    assert k["pending"] == "/z\n/else" and k["closed"] == ["/z\n/else", "/else"]
     parts = components("BackupsPage.tsx")
     both = parts["useBackupWritten"]
     assert "`${s.id}:schedule`" in both and "`${s.id}:paths`" in both
@@ -125,6 +127,16 @@ def test_written_paths_survive_leaving_the_section(result):
     assert "useBackupWritten(s)" in setup and "what.now[what.now.mode]" in setup and "sched.now" in setup
     assert "x.step === 'provision-client' && x.ok" in setup and "sched.saved(schedule)" in setup
     assert "if (!alive.current && getToken() !== token) return" in setup
+
+
+def test_refused_write_keeps_the_previous_one(result):
+    """Вторую запись нода отклонила, когда из раздела уже ушли: вместе с ней забывалась и первая, удачная,
+    и следующая запись убирала ее путь из бэкапа"""
+    k = result["kept"]
+    assert k["undone"] == ["/etc\n/1\n/bad", "/etc\n/1", "/etc\n/1\n/bad", "/etc\n/1"]
+    assert k["above"] == "/etc\n/1\n/s\n/2"
+    save = components("BackupsPage.tsx")["ManageSection"]
+    assert "w.mark?.undo()" in save and "toastError(text)" in save
 
 
 def test_report_between_two_writes_keeps_the_second(result):

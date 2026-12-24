@@ -8239,6 +8239,8 @@ const EN: Record<string, string> = {
   'Режим меняется: {a} -> {b}.': 'Mode changes: {a} -> {b}.',
   'В списке:': 'In the list:',
   'стандартные исключения: {n}': 'standard exclusions: {n}',
+  '{name}: расписание бэкапа не записано: {e}': '{name}: backup schedule not saved: {e}',
+  '{name}: пути бэкапа не записаны: {e}': '{name}: backup paths not saved: {e}',
   'Добавятся:': 'Added:',
   'Уйдут:': 'Removed:',
   'только администратор': 'administrator only',

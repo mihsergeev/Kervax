@@ -644,7 +644,7 @@ def test_command_wait_stops_when_card_closes(name, comp):
 
 
 @pytest.mark.parametrize(("name", "comp", "n"), [
-    ("BackupsPage.tsx", "ManageSection", 3),
+    ("BackupsPage.tsx", "ManageSection", 2),
     ("BackupsPage.tsx", "BackupModal", 1),
     ("BackupsPage.tsx", "RestServerUpdate", 1),
     ("CoverageAudit.tsx", "CoverageAudit", 1),
@@ -679,15 +679,17 @@ def test_backup_command_wait_takes_signal(name, tries):
     assert "setTimeout" not in run
     assert re.search(rf"return waitCommand\(c, [\s\S]*?, {tries}, signal, 400\)", run)
     calls = re.findall(r"await runAndWait\(([^\n]*)\)\n", src(name))
-    assert calls and all(c.rstrip(")").endswith("signal") or c.endswith("pathsDirty ? undefined : signal") for c in calls), calls
+    assert calls and all(c.rstrip(")").endswith("signal") for c in calls), calls
 
 
 def test_backup_save_finishes_after_close():
-    # расписание и пути - одно сохранение: пути уходят после ответа по расписанию, закрытие карточки
-    # не обрывает его на середине
+    # расписание и пути - одно сохранение: закрыли карточку - неотправленная команда уходит сразу, а итог
+    # обеих досматривается, пока вход тот же
     save = components("BackupsPage.tsx")["ManageSection"]
-    assert "{ action: 'set_schedule', schedule }, pathsDirty ? undefined : signal)" in save
-    assert "{ action: 'set_paths', mode, paths: curList }, signal)" in save
+    assert "left = true\n      onChanged()" in save
+    assert "w.mark = w.sent(); post(w).catch(() => undefined)" in save
+    assert "await waitCommand(c, poll, 60, undefined, 400)" in save
+    assert "if (getToken() !== token) throw new DOMException(" in save
 
 
 def test_autoban_command_wait_takes_signal():

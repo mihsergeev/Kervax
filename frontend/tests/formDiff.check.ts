@@ -11,7 +11,7 @@ import {
   changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
   NAMES, rebase, type Live, type LiveSpec, type Mark,
 } from '../src/formDiff'
-import { KEEP, forgetWrite, keepWrite, keptWrite } from '../src/keptWrites'
+import { KEEP, keepWrite, keptWrite, onWrite, seenWrite, sendWrite } from '../src/keptWrites'
 import { markRead, nextReq, readReq } from '../src/readMark'
 import { setToken } from '../src/sessionToken'
 import type { ServerEditForm } from '../src/ServerEdit'
@@ -223,9 +223,32 @@ const kept = (() => {
   const stranger = paths('1:paths')
   setToken('user-a')
   const again = paths('1:paths')
+  // вторая команда ушла, а итога нет. Отказ снимает только ее, прошлая удачная запись остается;
+  // поле, которое успели открыть, узнает об этом
   keepWrite('1:paths', one.known)
-  forgetWrite('1:paths')
-  return { next, other, inTime, silent, trusted, stranger, again, forgot: paths('1:paths') }
+  const heard: string[] = []
+  const off = onWrite<BackupPaths>('1:paths', (k) => heard.push(k.now.include))
+  const bad = sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/1\n/bad' })
+  const shown = paths('1:paths')
+  bad.undo()
+  off()
+  const undone = [shown, paths('1:paths'), ...heard]
+  // поверх записали следующее: итог прежней его не трогает
+  const slow = sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/1\n/s' })
+  sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/1\n/s\n/2' })
+  slow.undo()
+  slow.done()
+  const above = paths('1:paths')
+  // раздел закрыт: last_seen запомнен в момент записи, и отчету через два HOLD от него верим сразу, а
+  // неподтвержденной записи этого мало - нода могла ее еще не взять
+  const reopen = (sec: number) => knownStep(keptWrite<BackupPaths>('1:paths')!, inc('/else'), rep(sec, nextReq()), PATHS).now.include
+  const wait = sendWrite('1:paths', knownOf(start), { ...start, include: '/etc\n/z' })
+  seenWrite('1:paths', rep(0).rep!)
+  const pending = reopen(9999)
+  wait.done()
+  seenWrite('1:paths', rep(0).rep!)
+  const closed = [reopen(60), reopen(2 * HOLD / 1000)]
+  return { next, other, inTime, silent, trusted, stranger, again, undone, above, pending, closed }
 })()
 
 // служба, отмеченная другим сразу после моей записи: своя правка ложится поверх прочитанного перед записью
