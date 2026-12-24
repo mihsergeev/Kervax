@@ -106,3 +106,12 @@ def test_silent_node_stays_in_services():
     assert "if (!s.online) continue\n    const items" not in body
     assert "const hot = s.online ? hotQueues(srv.items) : 0" in body
     assert "<OfflineNote lastSeen={s.last_seen} />" in body
+
+
+def test_form_row_wraps_on_a_phone():
+    """375 px, "Массово": поле "Группа" стояло за краем окна, половины его не было видно"""
+    css = src("App.css")
+    rule = css[css.index(".form-row .field {\n  flex: 1;"):]
+    assert ".form-row { flex-wrap: wrap;" in rule[:500] and "@media (max-width: 600px)" in rule[:500]
+    # "Применить ко всем": названия полей лежали под самими полями
+    assert ".bulk-modal .bulk-check { flex: 1 1 100%; }" in css
