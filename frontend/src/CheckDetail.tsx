@@ -38,6 +38,7 @@ import { StatusBar, type BarStatus } from './charts/StatusBar'
 import { uiLocale, currentLang, useI18n } from './i18n'
 import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
+import { checkPatch } from './checkPatch'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
 import { NoteBar } from './NoteBar'
@@ -289,16 +290,14 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     if (m) setSaveErr(m)
   }
 
-  const submitEdit = async (next?: CheckForm) => {
-    const body = next ?? form
-    if (!body) return
+  const submitEdit = async (body: CheckForm, was: CheckForm) => {
     const sent = { json: JSON.stringify(body) }
     setSaving(true)
     setSaveErr(null)
     dropKept(note)
     setSaveErrFields([])
     try {
-      const fresh = await updateCheck(check.id, body)
+      const fresh = await updateCheck(check.id, checkPatch(body, was, check))
       // настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
       setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала

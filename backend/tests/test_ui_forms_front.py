@@ -153,7 +153,7 @@ def test_note_saved_with_settings_once_and_fresh(result):
     assert st["failed"] == "err" and st["afterFail"] == {"editing": True, "text": "ab", "saving": False}
     check = components("CheckDetail.tsx")["CheckDetail"]
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "const fresh = await updateCheck(check.id, body)" in check
+    assert "const fresh = await updateCheck(check.id, checkPatch(body, was, check))" in check
     assert "const fresh = await updateServer(s.id, {" in server
     for body in (check, server):
         assert "onSave={(text) => note.save(text, putNote)}" in body
@@ -168,16 +168,16 @@ def test_note_saved_with_settings_once_and_fresh(result):
 
 
 def test_window_left_open_for_the_note_counts_settings_as_saved():
-    # окно монитора: настройки записаны (PATCH шлет всю форму), а окно осталось открытым из-за заметки
+    # окно монитора: настройки записаны (PATCH шлет измененное), а окно осталось открытым из-за заметки
     # (не стали заменять чужую, 409, ошибка записи заметки): снимок "сохранено" - отправленная форма,
     # иначе "Есть несохраненные изменения" и активная "Сохранить" про уже записанное
     check = components("CheckDetail.tsx")["CheckDetail"]
-    upd = "const fresh = await updateCheck(check.id, body)"
+    upd = "const fresh = await updateCheck(check.id, checkPatch(body, was, check))"
     assert check.index(upd) < check.index("setSavedSnap(sent)") < check.index("noteDone = await saveNoteWithSettings(")
     assert check.count("setSavedSnap(") == 1
     assert "const sent = { json: JSON.stringify(body) }" in check and "savedSnap={savedSnap}" in check
     monitor = components("AddMonitor.tsx")["AddMonitor"]
-    assert "const submit = () => onSubmit(build())" in monitor
+    assert "const submit = () => onSubmit(build(), editing ? JSON.parse(snap) : base)" in monitor
     assert "const now = editing ? JSON.stringify(build()) : ''" in monitor
     assert "if (savedSnap) setSnap(savedSnap.json)" in monitor and "const dirty = editing && now !== snap" in monitor
     # окно сервера шлет разницу с эталонами (мьюты, пропуск обновлений, адрес, ретранслятор, GRE):

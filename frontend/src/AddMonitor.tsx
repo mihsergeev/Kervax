@@ -61,7 +61,8 @@ type Props = {
   error: string | null
   // поля, которые бэкенд не принял (422): подсвечиваем
   errorFields?: string[]
-  onSubmit: (form: CheckForm) => void
+  // was - форма на открытии или последняя записанная: в правке уходит только разница с ней
+  onSubmit: (form: CheckForm, was: CheckForm) => void
   onCancel: () => void
   onOpenCheck?: (id: number) => void
   onUnauthorized: () => void
@@ -637,7 +638,6 @@ export function AddMonitor({
     if (isPush) Object.assign(out, { target: 'push', push_period: period, alert_after_failures: 1 })
     return out
   }
-  const submit = () => onSubmit(build())
   // снимок при открытии правки: настройки берутся из монитора, сами по итогам проверки не меняются
   const now = editing ? JSON.stringify(build()) : ''
   const [snap, setSnap] = useState(now)
@@ -647,6 +647,7 @@ export function AddMonitor({
     if (savedSnap) setSnap(savedSnap.json)
   }
   const dirty = editing && now !== snap
+  const submit = () => onSubmit(build(), editing ? JSON.parse(snap) : base)
 
   // поле, которое бэкенд не принял: в правке открываем его раздел, у нового монитора раскрываем
   // свернутую тонкую настройку; потом показываем первое такое поле

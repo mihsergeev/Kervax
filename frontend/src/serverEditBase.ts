@@ -33,6 +33,32 @@ export const serverEditBase = (s: Listed): ServerEditBase => ({
   gre: !!s.gre_enabled,
 })
 
+// остальные настройки, как они уходят в PATCH. Отправляется разница этого у формы и у записанной
+// формы (changedFields): пороги, группа и адреса, которые поменяли в другом месте, пока окно было
+// открыто, остаются. Пустое число - undefined, оно не уходит; дробь в целом пороге округляется
+const int = (x: number) => (Number.isFinite(x) ? Math.round(x) : undefined)
+export const serverPatch = (form: ServerEditForm) => ({
+  name: form.name.trim(),
+  group_name: form.group_name.trim(),
+  agent_ip: form.agent_ip.trim(),
+  agent_source_ips: form.agent_source_ips.split(/\r?\n/).map((ip) => ip.trim()).filter(Boolean),
+  cpu_alert_percent: int(form.cpu_alert_percent),
+  mem_alert_percent: int(form.mem_alert_percent),
+  disk_alert_percent: int(form.disk_alert_percent),
+  disk_warn_percent: int(form.disk_warn_percent),
+  disk_crit_percent: int(form.disk_crit_percent),
+  disk_autofix: form.disk_autofix,
+  temp_alert_c: int(form.temp_alert_c),
+  conntrack_alert_percent: int(form.conntrack_alert_percent),
+  db_conn_alert_percent: int(form.db_conn_alert_percent),
+  web_5xx_alert_percent: Number.isFinite(form.web_5xx_alert_percent) ? form.web_5xx_alert_percent : undefined,
+  kube_expiry_warn_days: form.kube_expiry_warn_days.split(/[^0-9]+/).filter(Boolean).map(Number),
+  disk_temp_alert_c: int(form.disk_temp_alert_c),
+  offline_after_seconds: int(form.offline_after_seconds),
+  alert_sustain_seconds: Number.isFinite(form.alert_sustain_min) ? Math.max(0, Math.round(form.alert_sustain_min * 60)) : undefined,
+  alert_mode: form.alert_mode,
+})
+
 // что отправить: relay и gre - отдельными запросами, null - их не трогали
 export type ServerEditSend = {
   alert_mutes: string[]

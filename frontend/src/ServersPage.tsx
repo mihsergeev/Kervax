@@ -83,6 +83,7 @@ import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
 import { uiLocale, tr, currentLang, useI18n } from './i18n'
 import { copyText } from './clipboard'
+import { changedFields, same } from './formDiff'
 import { readPref, savePref } from './localPref'
 import { useEscape } from './useEscape'
 import { browserEnv, isAbort, metricsEvery, startTicker, usePoll, useUnmountSignal, waitCommand } from './poll'
@@ -151,7 +152,7 @@ import { FixedDialog, FIX_KINDS } from './FixedDialog'
 import { AgentUpdRow, agentBehind, hostOf, useFleetRollout } from './FleetUpdate'
 import { MaintBanner, MaintChip } from './MaintModal'
 import { ServerEditModal, type ServerEditForm } from './ServerEdit'
-import { savedBase, savedForm, serverEditBase, serverEditSend } from './serverEditBase'
+import { savedBase, savedForm, serverEditBase, serverEditSend, serverPatch } from './serverEditBase'
 import { AutobanSection } from './AutobanSection'
 
 type MetricKey =
@@ -7164,8 +7165,6 @@ function ServerDetail({
     setSaveErr(null)
     dropKept(note)
     try {
-      // пустое поле не отправляем (остается как было), дробь в целом пороге округляем
-      const int = (x: number) => (Number.isFinite(x) ? Math.round(x) : undefined)
       // мьюты, пропуск обновлений, адрес, ретранслятор и GRE - разница с эталоном (serverEditBase.ts):
       // мьюты поверх нынешних из списка - заглушенное за это время в другом месте не пропадет
       const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)
@@ -7176,29 +7175,12 @@ function ServerDetail({
         editSaved.current = savedForm(editSaved.current ?? form, form, send, step)
         setSavedSnap({ json: JSON.stringify(editSaved.current) })
       }
+      const was = editSaved.current ?? form
       const fresh = await updateServer(s.id, {
-        name: form.name.trim(),
+        ...changedFields(serverPatch(form), serverPatch(was)),
         skip_kervax_updates: send.skip_kervax_updates,
-        group_name: form.group_name.trim(),
-        agent_ip: form.agent_ip.trim(),
         access_ip: send.access_ip,
-        agent_source_ips: form.agent_source_ips.split(/\r?\n/).map((ip) => ip.trim()).filter(Boolean),
-        cpu_alert_percent: int(form.cpu_alert_percent),
-        mem_alert_percent: int(form.mem_alert_percent),
-        disk_alert_percent: int(form.disk_alert_percent),
-        disk_warn_percent: int(form.disk_warn_percent),
-        disk_crit_percent: int(form.disk_crit_percent),
-        disk_autofix: form.disk_autofix,
-        temp_alert_c: int(form.temp_alert_c),
-        conntrack_alert_percent: int(form.conntrack_alert_percent),
-        db_conn_alert_percent: int(form.db_conn_alert_percent),
-        web_5xx_alert_percent: Number.isFinite(form.web_5xx_alert_percent) ? form.web_5xx_alert_percent : undefined,
-        kube_expiry_warn_days: form.kube_expiry_warn_days.split(/[^0-9]+/).filter(Boolean).map(Number),
-        disk_temp_alert_c: int(form.disk_temp_alert_c),
-        alert_mutes: send.alert_mutes,
-        offline_after_seconds: int(form.offline_after_seconds),
-        alert_sustain_seconds: Number.isFinite(form.alert_sustain_min) ? Math.max(0, Math.round(form.alert_sustain_min * 60)) : undefined,
-        alert_mode: form.alert_mode,
+        alert_mutes: same(form.alert_mutes, was.alert_mutes) ? undefined : send.alert_mutes,
       })
       wrote('patch')
       // ретранслятор отдельно: панель проверяет, что сервер сам достает до нее, и может отказать

@@ -1,0 +1,108 @@
+"""Окна правки не возвращают старые значения. Окно настроек, сервера, монитора, локации, доступа
+держит форму, снятую при открытии, и раньше отправляло ее целиком: пороги, группа, расписание и
+глобальная пауза алертов, которые за это время поменял другой человек, откатывались молча. Уходит
+только измененное, списки сливаются.
+
+Логика - frontend/tests/formDiff.check.ts (rolldown из node_modules фронта), разводка по окнам -
+чтение исходников."""
+
+import json
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from tests.test_ui_forms_front import CLI, FRONT, SRC, components, src
+
+
+@pytest.fixture(scope="module")
+def result(tmp_path_factory):
+    node = shutil.which("node")
+    if not node or not CLI.exists():
+        pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
+    out = tmp_path_factory.mktemp("form-diff") / "check.mjs"
+    subprocess.run([node, str(CLI), "tests/formDiff.check.ts", "--format", "esm", "--platform", "node",
+                    "--banner", "globalThis.localStorage={getItem(){return null},setItem(){},removeItem(){}};",
+                    "-o", str(out)], cwd=FRONT, check=True, capture_output=True)
+    run = subprocess.run([node, str(out)], cwd=FRONT, check=True, capture_output=True, text=True, encoding="utf-8")
+    return json.loads(run.stdout)
+
+
+def test_server_form_sends_only_what_changed(result):
+    assert result["server"] == {
+        "none": {}, "one": {"temp_alert_c": 70}, "sameText": {}, "empty": {"mem_alert_percent": 80}}
+
+
+def test_monitor_form_sends_changes_with_linked_fields(result):
+    m = result["monitor"]
+    assert m["none"] == {} and m["one"] == {"degraded_ms": 900}
+    # адрес - вместе с типом, портом и DNS: чужой тип со своим адресом дал бы другой монитор
+    assert set(m["target"]) == {"type", "target", "port", "dns_type", "dns_server"}
+    assert m["local"] == {"probe_local": True, "check_locations": False, "location_ids": None}
+    assert m["auth"] == {"auth_method": "none", "auth_user": "ops", "auth_pass": ""}
+    assert m["mutes"] == {"alert_mutes": ["ssl", "domain"]}
+
+
+def test_lists_keep_what_others_added(result):
+    assert result["lists"] == {
+        "add": ["a", "b", "c"], "del": ["c"], "goneThere": ["b"], "both": ["a", "x"], "untouched": ["a", "c"]}
+
+
+def test_typed_during_save_stays(result):
+    assert result["rebase"] == {"chat": "-2", "flood": 20}
+
+
+def test_field_follows_live_value_until_touched(result):
+    live = result["live"]
+    assert live == {"follow": "05:45", "mine": ["04:00", "05:45"], "saved": False, "reported": "04:00"}
+
+
+def test_running_counts_skip_silent_nodes(result):
+    # две ноды, одна молчит: ее 5 контейнеров и 4 пода сейчас никто не видел
+    assert result["counts"] == {"docker": [2, 1, 3], "kube": [2, 1, 2, 3]}
+    # главная и списки считают одним и тем же
+    for name, fn in (("HomePage.tsx", "dockerCount("), ("HomePage.tsx", "kubeCount("),
+                     ("DockerPage.tsx", "dockerCount("), ("KuberPage.tsx", "kubeCount(")):
+        assert fn in src(name), (name, fn)
+
+
+def test_silence_is_a_span_without_ago(result):
+    assert result["span"] == ["меньше минуты", "5 мин", "3 ч"]
+
+
+def test_copy_does_not_claim_success(result):
+    assert result["clipboard"] == {"none": False, "denied": False, "ok": True, "got": "cmd"}
+    direct = [p.name for p in SRC.glob("*.ts*") if "clipboard.writeText" in p.read_text(encoding="utf-8")]
+    # у токена и команды helper'ов отказ показывает само окно
+    assert sorted(direct) == ["FleetUpdate.tsx", "UsersModal.tsx", "clipboard.ts"]
+
+
+def test_windows_send_the_difference():
+    for name, part in (
+        ("AlertsModal.tsx", "changedFields("), ("LocationsModal.tsx", "changedFields("),
+        ("UsersModal.tsx", "changedFields("), ("ServersPage.tsx", "changedFields(serverPatch(form), serverPatch(was))"),
+        ("CheckDetail.tsx", "checkPatch(body, was, check)"), ("RetentionModal.tsx", "rebase("),
+        ("BackupModal.tsx", "rebase("), ("AutobanSection.tsx", "mergeList("), ("MaintModal.tsx", "changedFields("),
+    ):
+        assert part in src(name), (name, part)
+
+
+def test_dates_follow_panel_language():
+    """toLocaleString([]) и без аргумента берут язык браузера: в английской панели стояло 23.12.2026"""
+    bad = re.compile(r"\.toLocale(?:Date|Time)?String\((?:\[\]|\))")
+    assert not [p.name for p in SRC.glob("*.ts*") if bad.search(p.read_text(encoding="utf-8"))]
+
+
+def test_failed_load_is_not_an_empty_answer():
+    assert "setRows([])" not in components("ServersPage.tsx")["WebErrorList"]
+    assert ".catch(() => setOpts([]))" not in src("ParentBar.tsx")
+    assert "setGroups({ servers: [], sites: [] })" not in src("UsersModal.tsx")
+    assert ".catch(() => setMutes([]))" not in src("HomePage.tsx")
+
+
+def test_silent_node_stays_in_services():
+    body = src("ServicesPage.tsx")
+    assert "if (!s.online) continue\n    const items" not in body
+    assert "const hot = s.online ? hotQueues(srv.items) : 0" in body
+    assert "<OfflineNote lastSeen={s.last_seen} />" in body
