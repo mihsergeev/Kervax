@@ -1,6 +1,8 @@
 // Лёгкий SVG-график без внешних библиотек: линия + заливка под ней,
 // сетка по Y и подписи начала/конца по X. y=null рвёт линию (пропуск данных).
 
+import { uiLocale } from '../i18n'
+
 export type Point = { t: number; y: number | null }
 
 type Props = {
@@ -22,7 +24,7 @@ export function LineChart({
   points,
   unit,
   color = '#4b74ff',
-  fmtX = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  fmtX = (t) => new Date(t).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' }),
   height = 160,
 }: Props) {
   const H = height

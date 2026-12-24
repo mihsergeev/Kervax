@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import { uiLocale } from '../i18n'
 import { timeTicks } from './timeAxis'
 
 // Стек-график с заливкой (площади складываются снизу вверх) ИЛИ зеркальный (одна
@@ -244,7 +245,7 @@ export function StackedAreaChart({
   const fmtTime =
     fmtTimeProp ??
     ((t: number) =>
-      new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+      new Date(t).toLocaleTimeString(uiLocale(), { hour: '2-digit', minute: '2-digit' }))
   const tipLeftPct = hi != null ? ((sx(hi) / W) * 100) : 0
   const tipRight = tipLeftPct > 60
 

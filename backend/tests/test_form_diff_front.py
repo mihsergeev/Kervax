@@ -90,8 +90,8 @@ def test_windows_send_the_difference():
 
 def test_dates_follow_panel_language():
     """toLocaleString([]) и без аргумента берут язык браузера: в английской панели стояло 23.12.2026"""
-    bad = re.compile(r"\.toLocale(?:Date|Time)?String\((?:\[\]|\))")
-    assert not [p.name for p in SRC.glob("*.ts*") if bad.search(p.read_text(encoding="utf-8"))]
+    bad = re.compile(r"\.toLocale(?:Date|Time)?String\((?:\[\]|undefined|\))")
+    assert not [p.name for p in SRC.rglob("*.ts*") if bad.search(p.read_text(encoding="utf-8"))]
 
 
 def test_failed_load_is_not_an_empty_answer():
