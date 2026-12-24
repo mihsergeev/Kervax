@@ -14,7 +14,8 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
-from app import docker_risk, fixed, fs_readonly, home_mute, probe_scope, report_shape, tamper, unobserved
+from app import docker_risk, fixed, fs_readonly, home_mute, probe_scope, tamper
+from app import report_shape, unobserved
 from app.collector import _ALERT_SECTION, _aware, seen_online
 from app.models import AlertRecheck, Check, Server
 

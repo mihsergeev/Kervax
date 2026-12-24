@@ -100,6 +100,10 @@ _KINDS: dict[str, str] = {
 GUESS = frozenset(BACKUP + BSRV)
 
 
+# источник, которого не узнал сам агент -> виды. llm и services прием заменяет прежними (uncollected.carry)
+_SOURCES = {"backup": frozenset(BACKUP), "clock": frozenset({"clock"}), "disks": frozenset(_DISK.split())}
+
+
 def _index() -> dict[str, frozenset[str]]:
     """Путь -> виды, вместе с родителями: выброшенный "docker.containers" - это все поля контейнеров."""
     out: dict[str, set[str]] = {}
@@ -132,7 +136,9 @@ def kinds(rep: object) -> frozenset[str]:
     for path in rep.get(report_data.INGEST_KEY) or ():
         out |= _of(str(path))
     miss = rep.get("uncollected")
-    return out | frozenset(BACKUP) if isinstance(miss, list) and "backup" in miss else out
+    for x in miss if isinstance(miss, list) else ():
+        out |= _SOURCES.get(x, frozenset()) if isinstance(x, str) else frozenset()
+    return out
 
 
 def silent(rep: object) -> frozenset[str]:

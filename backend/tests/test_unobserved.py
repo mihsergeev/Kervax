@@ -65,7 +65,7 @@ def _units(ts, bad):
 
 def _down(ts, bad):
     c = {"id": "c1", "name": "shop-db", "image": "postgres:18", "policy": "always", "exit": 0, "err": "",
-         "state": "running", "status": "Up 2 days", "restarts": 0}
+         "state": "running", "status": "Up 2 days", "restarts": 0, "compose": {}}
     if bad:
         c |= {"state": "created", "status": "Created", "err": "port is already allocated", "exit": 128}
     return {"docker": {"present": True, "access": True, "containers_complete": True, "containers": [c]}}
@@ -254,7 +254,8 @@ def test_every_rule_names_a_real_alert_and_field():
     assert not {k for v in unobserved._KINDS.values() for k in v.split()} - set(SERVER_ALERT_KINDS)
     assert not [p for p in ("docker.version", "docker.containers.img_ver", "autoban.store", "backup.mode")
                 if unobserved.kinds({INGEST_KEY: [p]})]
-    assert unobserved.kinds({"uncollected": ["backup"]}) == set(unobserved.BACKUP)
+    assert unobserved.kinds({"uncollected": ["backup", [], "llm"]}) == set(unobserved.BACKUP)
+    assert "disk" in unobserved.kinds({"uncollected": ["disks"]}) and not unobserved.kinds({"uncollected": 5})
 
 
 def test_fixed_check_does_not_call_unseen_fixed():
