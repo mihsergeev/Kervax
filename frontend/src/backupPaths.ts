@@ -1,4 +1,4 @@
-import { mergeList, type LiveSpec } from './formDiff'
+import { heardList, mergeList, type LiveSpec } from './formDiff'
 
 type T = (k: string, p?: Record<string, string | number>) => string
 
@@ -8,6 +8,8 @@ export const pathLines = (text: string) => text.split('\n').map((x) => x.trim())
 const sorted = (text: string) => [...new Set(pathLines(text))].sort().join('\n')
 const mergeText = (mine: string, base: string, fresh: string) =>
   mergeList(pathLines(mine), pathLines(base), pathLines(fresh)).join('\n')
+const heardText = (now: string, hist: string[], fresh: string) =>
+  heardList(pathLines(now), hist.map(pathLines), pathLines(fresh)).join('\n')
 
 export const PATHS: LiveSpec<BackupPaths> = {
   norm: (p) => [p.mode, sorted(p.include), sorted(p.exclude)].join('\n\n'),
@@ -16,6 +18,11 @@ export const PATHS: LiveSpec<BackupPaths> = {
     mode: mine.mode,
     include: mergeText(mine.include, base.include, fresh.include),
     exclude: mergeText(mine.exclude, base.exclude, fresh.exclude),
+  }),
+  heard: (now, hist, fresh) => ({
+    mode: hist.some((h) => h.mode === fresh.mode) ? now.mode : fresh.mode,
+    include: heardText(now.include, hist.map((h) => h.include), fresh.include),
+    exclude: heardText(now.exclude, hist.map((h) => h.exclude), fresh.exclude),
   }),
 }
 

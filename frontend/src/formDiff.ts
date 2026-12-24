@@ -62,7 +62,7 @@ export function knownStep<T>(k: Known<T>, live: T, mark: Mark, spec: LiveSpec<T>
   const { rep } = mark
   if (rep === undefined || (w.first !== undefined && rep - w.first >= HOLD)) return knownOf(live)
   const wait = w.base === undefined ? { ...w, base: rep } : w.first === undefined && rep !== w.base ? { ...w, first: rep } : w
-  const now = heardValue(spec.norm)(k.now, k.hist, live)
+  const now = (spec.heard ?? heardValue(spec.norm))(k.now, k.hist, live)
   const same = spec.norm(now) === spec.norm(k.now)
   return same && wait === w ? k : { ...k, wait, now: same ? k.now : now }
 }
@@ -71,19 +71,29 @@ export const knownSaved = <T,>(k: Known<T>, written: T, req: number): Known<T> =
   ({ now: written, hist: [...k.hist, k.now], wait: { req } })
 
 // Отчет, про который неизвестно, до записи он снят или после. hist - что было до последней записи:
-// свое старое в нем ничего не значит, а чего там не было никогда - чужая правка
+// свое старое в нем ничего не значит, а чего там не было никогда - чужая правка, она ложится поверх
+// записанного и своего не отменяет
 const heardValue = <T,>(norm: (x: T) => string) => (now: T, hist: T[], fresh: T): T =>
   hist.some((x) => norm(x) === norm(fresh)) ? now : fresh
+export function heardList(now: string[], hist: string[][], fresh: string[]): string[] {
+  const all = [...hist, now]
+  return [
+    ...now.filter((x) => fresh.includes(x) || !all.every((h) => h.includes(x))),
+    ...fresh.filter((x) => !all.some((h) => h.includes(x))),
+  ]
+}
 
 // Поле, которое правят рядом с живыми данными: пока его не трогали, видно нынешнее значение, а
 // тронутое сравнивается с нынешним, а не с тем, что было на открытии. from - с чего начали правку.
 // norm - чем живые значения отличаются, shown - что из значения сейчас правят (по умолчанию все),
-// merge - как у списка сложить свою правку с чужой
+// merge - как у списка сложить свою правку с чужой, heard - как принять отчет, снятый неизвестно
+// когда (по умолчанию - целиком, если такого значения до записи не было)
 export type Live<T> = { v: T; from: T; known: Known<T> }
 export type LiveSpec<T> = {
   norm: (x: T) => string
   shown?: (x: T) => string
   merge?: (mine: T, base: T, fresh: T) => T
+  heard?: (now: T, hist: T[], fresh: T) => T
 }
 export const liveOf = <T,>(live: T): Live<T> => ({ v: live, from: live, known: knownOf(live) })
 // что уйдет на запись

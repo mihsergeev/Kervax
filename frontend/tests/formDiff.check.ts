@@ -114,8 +114,15 @@ const early = reports(undo, PATHS, [15, ex('/a', '/secret')]) // вот это �
 const theirs = reports(early, PATHS, [30, ex('/a')], [LATE - 1, ex('/a', '/secret')])
 const known = reports(theirs, PATHS, [LATE, ex('/a', '/secret')])
 const excl = (s: Live<BackupPaths>) => pathLines(liveOut({ ...s, v: put('/c')(s.v) }, PATHS).exclude)
+// Б: между двумя своими записями пути поменял и другой: отчет без второй записи ее не отменяет
+const two = writes(start, PATHS, [put('/a'), put('/b')]).st
+const mixed = reports(two, PATHS, [15, inc('/etc', '/a', '/their')])
+const cut = reports(two, PATHS, [15, inc('/a')]) // и убрал общее
+const settled = reports(mixed, PATHS, [LATE, inc('/etc', '/a', '/b')]) // отчет точно новее - он и верен
 const order = {
   early: excl(early), hold: excl(theirs), known: [excl(known), known.v.exclude], // показано и не затерто
+  mixed: [pathLines(mixed.v.include), pathLines(liveOut({ ...mixed, v: put('/c')(mixed.v) }, PATHS).include)],
+  cut: pathLines(cut.v.include), settled: pathLines(settled.v.include),
   // нода молчала и заговорила: срок идет от первого отчета после записи, а не от старого
   silent: reports({ ...undo, known: { ...undo.known, wait: { req: W } } }, PATHS, [-3600, ex('/a')], [15, ex('/a', '/secret')]).v.exclude,
 }

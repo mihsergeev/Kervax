@@ -103,6 +103,14 @@ def test_same_value_set_by_someone_else_is_not_an_old_report(result):
     assert "normHM(b.schedule || ''), report)" in manage and "}, report, PATHS)" in manage
 
 
+def test_report_between_two_writes_keeps_the_second(result):
+    """Отчет снят между двумя своими записями и несет чужую правку: вторая запись пропадала из поля и из
+    следующей записи"""
+    o = result["order"]
+    assert o["mixed"] == [["/etc", "/a", "/b", "/their"], ["/etc", "/a", "/b", "/their", "/c"]]
+    assert o["cut"] == ["/a", "/b"] and o["settled"] == ["/etc", "/a", "/b"]
+
+
 def test_backup_question_names_the_paths(result):
     q = result["backup"]["question"]
     assert q.endswith("Добавятся:\n/opt/app\n\nУйдут:\n/srv/data") and "(include, 2 шт.)" in q
