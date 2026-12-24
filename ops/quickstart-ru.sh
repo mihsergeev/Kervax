@@ -196,6 +196,15 @@ for port in 80 443; do
     fi
 done
 
+# caddy, который ставит этот скрипт, ищет сайты в сети caddy: новая панель в другой сети отвечала бы 503.
+if [ "${KERVAX_CADDY_NETWORK:-caddy}" != caddy ] && [ ! -f "$DIR/.env" ] && [ ! -s "$CADDY_DIR/compose.yml" ] &&
+        { ! command -v docker >/dev/null 2>&1 || [ -z "$(caddy_running)" ]; }; then
+    die "задана KERVAX_CADDY_NETWORK=$KERVAX_CADDY_NETWORK, а caddy-docker-proxy не запущен. Эта переменная - для уже работающего
+  своего caddy: она называет сеть docker, в которой он ищет сайты. Ничего не изменено.
+  Без нее скрипт поставит caddy и сеть сам: запустите его снова без KERVAX_CADDY_NETWORK.
+  Если у вас свой caddy, сначала запустите его"
+fi
+
 # ── 2. Docker ────────────────────────────────────────────────────────────────
 if command -v docker >/dev/null 2>&1; then
     say "Docker уже есть: $(docker --version)"

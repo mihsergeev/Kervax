@@ -1874,13 +1874,20 @@ def test_quickstart_never_changes_the_network_of_env(name, tmp_path):
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
-@pytest.mark.parametrize("running", [{"NO_CADDY": "1"}, {"CADDY_WD": "/srv/proxy", "CADDY_ENV": "CADDY_INGRESS_NETWORKS=web"}])
-def test_quickstart_first_run_takes_the_network_from_the_environment(name, running, tmp_path):
-    r, d, _ = _quickstart(name, tmp_path, [], env_extra={
-        **running, "KERVAX_CADDY_DIR": (tmp_path / "srv-caddy").as_posix(), "KERVAX_CADDY_NETWORK": "web"})
+def test_quickstart_first_run_takes_the_network_of_a_running_caddy(name, tmp_path):
+    c = tmp_path / "srv-caddy"
+    env = {"KERVAX_CADDY_DIR": c.as_posix(), "KERVAX_CADDY_NETWORK": "web"}
+    # caddy ставил бы сам скрипт, а он ищет только в сети caddy: панель отвечала бы 503
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**env, "NO_CADDY": "1"})
+    assert r.returncode == 1 and "KERVAX_CADDY_NETWORK=web" in r.stderr, r.stdout + r.stderr
+    assert not d.exists() and not c.exists() and "network create" not in log and " up " not in log
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**env, "CADDY_WD": "/srv/proxy", "CADDY_ENV": "CADDY_INGRESS_NETWORKS=web"})
     assert r.returncode == 0 and "KERVAX_CADDY_NETWORK=web" not in r.stdout, r.stdout + r.stderr
     assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"]
     assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=192.0.2.9"]
+    # стоящую панель без запущенного caddy это не останавливает
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**env, "NO_CADDY": "1"})
+    assert r.returncode == 0 and _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"], r.stdout + r.stderr
 
 
 def _path_without(tmp_path: Path, *tools: str) -> str:

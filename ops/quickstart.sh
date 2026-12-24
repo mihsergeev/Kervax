@@ -196,6 +196,15 @@ for port in 80 443; do
     fi
 done
 
+# caddy that this script installs looks for sites in "caddy": a new panel in another network would answer 503.
+if [ "${KERVAX_CADDY_NETWORK:-caddy}" != caddy ] && [ ! -f "$DIR/.env" ] && [ ! -s "$CADDY_DIR/compose.yml" ] &&
+        { ! command -v docker >/dev/null 2>&1 || [ -z "$(caddy_running)" ]; }; then
+    die "KERVAX_CADDY_NETWORK=$KERVAX_CADDY_NETWORK is set, and no caddy-docker-proxy is running. The variable is for a caddy of your
+  own that already runs: it names the docker network that caddy looks for sites in. Nothing was changed.
+  Without it this script installs caddy and its network itself: run it again without KERVAX_CADDY_NETWORK.
+  If you have a caddy of your own, start it first"
+fi
+
 # ── 2. Docker ────────────────────────────────────────────────────────────────
 if command -v docker >/dev/null 2>&1; then
     say "Docker is already installed: $(docker --version)"
