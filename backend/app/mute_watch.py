@@ -13,7 +13,9 @@ mute_lifted.
 
 Временная заглушка от суток (HOLD_MIN) кончается, а проблема есть: алерты не летят пачкой в минуту
 окончания. За LEAD до конца сборщик продлевает снуз шагами HOLD_STEP и помечает его в
-alert_state["mute_over"]: {ключ: {"at": исходный срок, "ext": до чего продлено, "lvl", "sig"}}. На главной
+alert_state["mute_over"]: {ключ: {"at": исходный срок, "ext": до чего продлено, "lvl", "sig"}}
+(у снуза всего сервера - "kinds", "sigs" и "things": уровни и состав видов и то, у чего алерт на каждую
+вещь - контейнеры, юниты в цикле, очереди, OOM). На главной
 строка "заглушка кончилась, а проблема есть" с кнопками продлить, насовсем, вернуть. Держится, пока не
 стало хуже (уровень выше или новое в sig - снимается, и алерт идет как обычно), и снимается молча, когда
 проблемы нет GONE. Человек поменял срок или снял снуз - это его решение, пометка уходит. Короткие снузы
@@ -235,13 +237,45 @@ def view(s: Server) -> tuple[dict[str, dict], dict[str, dict]]:
              if isinstance(o, dict) and _ts(o.get("ext")) is not None and _ts(stored.get(k)) == _ts(o.get("ext"))})
 
 
+KNOWN = "mute_known"  # что было под снятым удержанием снуза сервера: о нем не говорим, пока не изменится
+
+
+def _sigs(conds: dict[str, tuple[int, dict]], kinds, blind: set[str]) -> dict[str, list[str]]:
+    return {k: _sig(conds[k]) or [] for k in kinds
+            if k in conds and k not in blind and _lvl(conds[k]) > 0 and _sig(conds[k]) is not None}
+
+
+def _fill(snap: dict, conds: dict[str, tuple[int, dict]], blind: set[str], things: dict[str, set[str]] | None) -> dict:
+    """Состав, которого в снимке нет: удержание начала прежняя версия, источник прочитан впервые."""
+    sigs = {**_sigs(conds, snap.get("kinds") or {}, blind), **(snap.get("sigs") or {})}
+    had = {**{k: sorted(v) for k, v in (things or {}).items()}, **(snap.get("things") or {})}
+    return {**snap, **({"sigs": sigs} if sigs else {}), **({"things": had} if had else {})}
+
+
+def known_step(known: dict | None, conds: dict[str, tuple[int, dict]], blind: set[str],
+               things: dict[str, set[str]]) -> dict | None:
+    """Что из бывшего под снузом сервера еще не изменилось: ушедшее и ставшее хуже - обычный алерт."""
+    known = known or {}
+    kinds = {}
+    for k, was in (known.get("kinds") or {}).items():
+        c = conds.get(k)
+        if k in blind or c is None or (
+                0 < _lvl(c) <= int(was) and set(_sig(c) or []) <= set((known.get("sigs") or {}).get(k) or [])):
+            kinds[k] = was
+    left = [t for t in known.get("things") or [] if not any(t.startswith(src) for src in things)
+            or any(t in v for v in things.values())]
+    return {**known, "kinds": kinds, "sigs": {k: v for k, v in (known.get("sigs") or {}).items() if k in kinds},
+            "things": left} if kinds or left else None
+
+
 def _sig(c: tuple[int, dict] | None) -> list[str] | None:
     if c is None or not isinstance(c[1], dict) or "sig" not in c[1]:
         return None
     return sorted(map(str, c[1].get("sig") or []))
 
 
-def snapshot(key: str, conds: dict[str, tuple[int, dict]], blind: set[str] | None = None) -> dict:
+def snapshot(key: str, conds: dict[str, tuple[int, dict]], blind: set[str] | None = None,
+             things: dict[str, set[str]] | None = None) -> dict:
     """Что было, когда удержание началось: по нему "стало хуже". Вид, о котором панель сейчас не знает
     (blind), в снимок не попадает: его ноль - не уровень. pending/unk - снять снимок, когда узнает."""
     blind = blind or set()
@@ -249,7 +283,7 @@ def snapshot(key: str, conds: dict[str, tuple[int, dict]], blind: set[str] | Non
         out: dict = {"kinds": {k: _lvl(c) for k, c in conds.items() if _lvl(c) > 0 and k not in blind}}
         if blind:
             out["unk"] = sorted(blind)
-        return out
+        return _fill(out, conds, blind, things)
     if item(key):
         return {}
     kind = key.split("@", 1)[0]
@@ -259,10 +293,12 @@ def snapshot(key: str, conds: dict[str, tuple[int, dict]], blind: set[str] | Non
     return {"lvl": _lvl(c) if c else 0, "sig": _sig(c)}
 
 
-def _resnap(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set[str]) -> dict:
+def _resnap(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set[str],
+            things: dict[str, set[str]] | None = None) -> dict:
     """Снимок удержания, взятый вслепую, дополняется, когда источник прочитан: беда, которая и была,
     не "стало хуже"."""
     if key == SERVER:
+        snap = _fill(snap, conds, blind | set(snap.get("unk") or []), things)
         if not snap.get("unk"):
             return snap
         known = [k for k in snap["unk"] if k not in blind]
@@ -273,18 +309,28 @@ def _resnap(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set
         out = {**snap, "kinds": kinds, "unk": [k for k in snap["unk"] if k in blind]}
         if not out["unk"]:
             out.pop("unk")
-        return out
+        return _fill(out, conds, blind, things)
     if snap.get("pending") and key.split("@", 1)[0] not in blind:
         return {**{f: v for f, v in snap.items() if f != "pending"}, **snapshot(key, conds, blind)}
     return snap
 
 
-def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]]) -> str:
+def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]], sure: set[str] | frozenset[str] = frozenset(),
+          muted: set[str] | frozenset[str] = frozenset()) -> str:
     """Стало хуже, чем при начале удержания: что именно ("" - не стало)."""
     if key == SERVER:
         was, unk = snap.get("kinds") or {}, set(snap.get("unk") or [])
         up = [k for k, c in conds.items() if k not in unk and _lvl(c) > int(was.get(k) or 0)]
-        return f"новое: {', '.join(sorted(up))}" if up else ""
+        if up:
+            return f"новое: {', '.join(sorted(up))}"
+        # вид тот же, а сломалось еще что-то; у заглушенного отдельно новое молчит и без снуза
+        for k, sigs in (snap.get("sigs") or {}).items():
+            if k not in unk and k not in muted and k in conds and _lvl(conds[k]) and (
+                    fresh := set(_sig(conds[k]) or []) - set(sigs)):
+                return f"новое: {k} " + ", ".join(sorted(fresh)[:3])
+        had = {t for v in (snap.get("things") or {}).values() for t in v}
+        fresh = {t for t in sure if t not in had and t not in muted and t.partition(":")[0] not in muted}
+        return "новое: " + ", ".join(sorted(fresh)[:3]) if fresh else ""
     if item(key) or snap.get("pending"):
         return ""
     c = conds.get(key.split("@", 1)[0])
@@ -300,13 +346,16 @@ def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]]) -> str:
 
 def plan(cur: dict[str, str | None], live: dict, over: dict | None, conds: dict[str, tuple[int, dict]],
          stored: dict[str, str | None], now: datetime, lift: bool = True,
-         unknown: set[str] | frozenset[str] = frozenset()) -> tuple[dict, list[tuple[str, str, str | None, str]]]:
+         unknown: set[str] | frozenset[str] = frozenset(), things: dict[str, set[str]] | None = None,
+         sure: set[str] | frozenset[str] = frozenset()) -> tuple[dict, list[tuple[str, str, str | None, str]]]:
     """Решения по временным заглушкам за тик: (новое alert_state["mute_over"], [(ключ, срок, который
     должен стоять сейчас, новый срок | None - снять, запись в журнал | "")]).
     cur - keys() (действующие), stored - сроки как лежат в базе (alert_snoozes и snooze_until, в том числе
     истекшие): сверка с ними - чтобы не затереть то, что человек поставил между тиками. lift False - тихие
     не снимать (нода молчит, и "тихо" - это то, что было до нее). unknown - виды, источник которых в
-    этом тике не прочитан: снимок удержания по ним берется, когда прочитан (blind_kinds)."""
+    этом тике не прочитан: снимок удержания по ним берется, когда прочитан (blind_kinds).
+    things - {источник: что сломано из видов с алертом на каждую вещь}, sure - из них то, что держится
+    дольше выдержки: только такое новое снимает удержание снуза сервера."""
     over = dict(over) if isinstance(over, dict) else {}
     blind = blind_kinds(conds, unknown)
     acts: list[tuple[str, str, str | None, str]] = []
@@ -322,10 +371,10 @@ def plan(cur: dict[str, str | None], live: dict, over: dict | None, conds: dict[
             over.pop(k)
             acts.append((k, ext, None, "заглушка снята: проблема ушла"))
             continue
-        fresh = _resnap(k, o, conds, blind)
+        fresh = _resnap(k, o, conds, blind, things)
         if fresh != o:
             o = over[k] = fresh
-        why = worse(k, o, conds)
+        why = worse(k, o, conds, sure, set(cur))
         if why:
             over.pop(k)
             acts.append((k, ext, None, f"заглушка снята: стало хуже ({why})"))
@@ -348,7 +397,7 @@ def plan(cur: dict[str, str | None], live: dict, over: dict | None, conds: dict[
             long_ = seen is None or (u - seen).total_seconds() >= HOLD_MIN
             if long_ and (u - now).total_seconds() <= LEAD:
                 ext = (u + timedelta(seconds=HOLD_STEP)).isoformat()
-                over[k] = {"at": until, "ext": ext, **snapshot(k, conds, blind)}
+                over[k] = {"at": until, "ext": ext, **snapshot(k, conds, blind, things)}
                 acts.append((k, until, ext, ""))
             continue
         t = _ts(e.get("t"))

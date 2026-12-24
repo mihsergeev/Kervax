@@ -8335,6 +8335,70 @@ def mute_present(s: Server, now: datetime, cur: dict[str, str | None]) -> dict[s
     return out
 
 
+def snooze_things(s: Server, now: datetime, track: dict | None) -> tuple[dict[str, set[str]], set[str], dict]:
+    """Сломанное под снузом всего сервера, у которого алерт на каждую вещь: этих видов нет в условиях, а их
+    состояние под снузом стоит. ({источник: ключи "<вид>:<имя>"}, из них держится дольше выдержки, что
+    помнить до следующего тика). Непрочитанного источника в ответе нет."""
+    rep, st, track = s.last_report or {}, s.alert_state or {}, track or {}
+    _ss = getattr(s, "alert_sustain_seconds", None)
+    sustain_s = _SUSTAIN_DEFAULT if _ss is None else max(int(_ss), 0)
+    out: dict[str, set[str]] = {}
+    sure: set[str] = set()
+    since, steps = {}, {}
+
+    def held(key: str, hold: float) -> None:
+        since[key] = (track.get("since") or {}).get(key) or now.isoformat()
+        if (now - (_parse_iso(since[key]) or now)).total_seconds() >= hold:
+            sure.add(key)
+
+    def loop(kind: str, name: str, n: int, before: int | None, need: int) -> None:
+        key = f"{kind}:{name}"
+        # счет с того, что было до снуза: крутившийся и тогда - не новость
+        old = (track.get("steps") or {}).get(key) or ({"n": before} if before is not None else None)
+        steps[key] = {k: v for k, v in unit_loop_step(old, n, now).items() if k != "alerted" and v != []}
+        if not track and before is not None and n - before >= need:
+            out[kind].add(key)
+        elif len(steps[key].get("hits") or []) >= need:
+            out[kind].add(key)
+            sure.add(key)
+
+    dk = rep.get("docker") or {}
+    if dk.get("access") and (dk.get("containers") or dk.get("containers_complete")):
+        out["docker_down"], out["docker_loop"] = set(), set()
+        for c in dk.get("containers") or []:
+            name = (c.get("name") or "").strip()
+            if not name:
+                continue
+            if docker_down_why(c) is not None:
+                out["docker_down"].add(f"docker_down:{name}")
+                held(f"docker_down:{name}", sustain_s)
+            loop("docker_loop", name, _int(c.get("restarts")), ((st.get("docker") or {}).get(name) or {}).get("rc"),
+                 _DOCKER_LOOP_MIN)
+    rs = units_restarting(rep)
+    if rs is not None:
+        out["unit_loop"], quiet = set(), units_muted(s, now)
+        for u in rs:
+            if u["unit"] not in quiet:
+                loop("unit_loop", str(u["unit"]), _int(u.get("n")),
+                     ((st.get("unit_loops") or {}).get(str(u["unit"])) or {}).get("n"), _UNIT_LOOP_MIN)
+    brokers = queue_watch.brokers(rep)
+    if any(b["queues"] for b in brokers):
+        out["queue"], quiet = set(), queue_watch.muted_keys(s, now)
+        for b in brokers:
+            for q in b["queues"]:
+                key = queue_key(b["source"], q) if isinstance(q, dict) else ""
+                if key and key not in quiet and 0 < queue_threshold(s, key) <= queue_depth(q):
+                    out["queue"].add(f"queue:{key}")
+                    held(f"queue:{key}", _QUEUE_HOLD_S)
+    ref = float(rep.get("clock_unix") or 0) or now.timestamp()
+    ob = oom_mod.block(rep, ref)
+    if ob is not None:
+        # эпизоды, а не "OOM был": второй такой же через день - новая беда
+        out["oom"] = {f"oom:{e['id']}" for e in oom_mod.episodes(oom_mod.records(ob))}
+        sure |= {f"oom:{e['id']}" for e in oom_mod.episodes(oom_mod.records(ob)) if ref - e["end"] >= oom_mod.SETTLE}
+    return out, sure, {"since": since, "steps": steps}
+
+
 def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talking: bool,
               pod_names: dict[str, str] | None = None,
               web_err: tuple[float, float, int, dict, float] | None = None) -> tuple[dict, dict, list]:
@@ -8364,8 +8428,14 @@ def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talk
     live = mute_watch.live_step(st.get(mute_watch.LIVE), cur, judged, now, blind)
     stored: dict[str, str | None] = {str(k): str(v) for k, v in (s.alert_snoozes or {}).items()}
     stored[mute_watch.SERVER] = _aware(s.snooze_until).isoformat() if s.snooze_until else None
-    over, acts = mute_watch.plan(cur, live, st.get(mute_watch.OVER), conds, stored, now, lift=talking,
-                                 unknown=unknown)
+    was = st.get(mute_watch.OVER)
+    held = (was or {}).get(mute_watch.SERVER) if isinstance(was, dict) else None
+    things, sure, track = (snooze_things(s, now, (held or {}).get("track")) if talking and mute_watch.SERVER in cur
+                           else ({}, set(), None))
+    over, acts = mute_watch.plan(cur, live, was, conds, stored, now, lift=talking, unknown=unknown,
+                                 things=things, sure=sure)
+    if track is not None and mute_watch.SERVER in over:
+        over[mute_watch.SERVER] = {**over[mute_watch.SERVER], "track": track}
     return live, over, acts
 
 
@@ -8923,6 +8993,32 @@ async def _evaluate_servers_serial(
                     mutes.discard(mk)
                     if mk == mute_watch.SERVER:
                         quiet_srv = s.id in maint_srv
+                        # сказать о новом, а не обо всем, что накопилось под снузом
+                        was_over = (before_by_id[s.id].get(mute_watch.OVER) or {}).get(mk) or {}
+                        things = {t for v in (was_over.get("things") or {}).values() for t in v}
+                        apply(s.id, mute_watch.KNOWN, {
+                            "at": now.isoformat(), "kinds": was_over.get("kinds") or {}, "sigs": was_over.get("sigs") or {},
+                            "things": sorted(t for t in things if not t.startswith("oom:"))})
+                        # OOM - событие: старые эпизоды просто учтены
+                        o_block = ((s.last_report or {}).get("extras") or {}).get(oom_mod.EXTRA_KEY)
+                        o_old = [e["end"] for e in oom_mod.episodes(oom_mod.records(o_block)) if f"oom:{e['id']}" in things]
+                        if o_old and max(o_old) > float(st.get("oom_end") or 0):
+                            apply(s.id, "oom_end", max(o_old))
+                            apply(s.id, "oom_seen", int(s.oom_total or 0))
+        if st.get(mute_watch.KNOWN) and talking:
+            known = st[mute_watch.KNOWN]
+            things = snooze_things(s, now, None)[0]
+            k_at = _parse_iso(str(known.get("at") or ""))
+            for kind, box, hits in (("docker_loop", "docker", "loops"), ("unit_loop", "unit_loops", "hits")):
+                if kind in things:  # счет перезапусков под снузом стоял: окно, пока он наберется заново
+                    things[kind] = (set(known.get("things") or [])
+                                    if k_at is not None and (now - k_at).total_seconds() <= _UNIT_LOOP_WINDOW
+                                    else {f"{kind}:{n}" for n, cs in (st.get(box) or {}).items() if cs.get(hits)})
+            left = mute_watch.known_step(known, conds, mute_watch.blind_kinds(conds, mute_unknown(s.last_report or {})), things)
+            if left != st[mute_watch.KNOWN]:
+                apply(s.id, mute_watch.KNOWN, left)
+            if left:
+                modes.setdefault(s.id, mode)
         # Сервисные алерты сервера молчат (app/alert_category.py): их виды - как под снузом вида. После
         # жизни заглушек: снятый там снуз вида не возвращает его, пока молчат сервисные
         # own_mutes - без нее: отбой объявленного до заглушки идет по ним (как у снуза вида), а то он
@@ -10483,7 +10579,9 @@ async def _evaluate_servers_serial(
             else:
                 kf, kfa, kr, kra = fires[f0:f1], fire_apply[a0:a1], recoveries[r0:r1], rec_apply[ra0:ra1]
             if sid in modes:
-                kf, kfa = alert_mode.split_fires(sid, modes[sid], before_by_id[sid], cur_by_id[sid], kf, kfa, now_apply)
+                known = cur_by_id[sid].get(mute_watch.KNOWN) or {}
+                kf, kfa = alert_mode.split_fires(sid, modes[sid], before_by_id[sid], cur_by_id[sid], kf, kfa, now_apply,
+                                                 {*(known.get("kinds") or {}), *(known.get("things") or [])})
                 kr, kra = alert_mode.split_recoveries(sid, cur_by_id[sid], kr, kra, now_apply)
             nf += kf
             nfa += kfa
