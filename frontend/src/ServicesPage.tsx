@@ -37,7 +37,7 @@ import { useUrlCard, useUrlParam } from './deeplink'
 import { quietMode, shortList, srvIpHit, srvIssues, srvMuted, webLogLabel, webRate } from './serverUtils'
 import { fmtRel } from './ServersPage'
 import { FixSteps, useFixDone } from './FixSteps'
-import { CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
+import { OfflineNote, CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { AdoptSitesModal } from './AdoptSitesModal'
 import { adoptable } from './domainDiscovery'
 import { EngineIcon, hasEngineIcon } from './engineIcon'
@@ -898,7 +898,6 @@ function buildByServer(
 ): SrvServices[] {
   const out: SrvServices[] = []
   for (const s of servers) {
-    if (!s.online) continue
     const items: SvcItem[] = []
     const seen = new Set<string>()
     for (const svc of s.last_report?.services ?? []) {
@@ -2079,7 +2078,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
     else if (!info[id].level) info[id] = { ...info[id], level: 1, line }
   }
   if (missing > 0) soft('sites', t('всего {n}, без монитора {m}', { n: siteList.length, m: missing }))
-  if (qHotN > 0) soft('queues', t('переполнены: {n} (от {m} сообщений)', { n: qHotN, m: QUEUE_HOT }))
+  if (qHotN > 0 && s.online) soft('queues', t('переполнены: {n} (от {m} сообщений)', { n: qHotN, m: QUEUE_HOT }))
   markMuted(info, [...hushed, ...srvMuted(s, t).filter((i) => i.section === 'services').map((i) => ({
     sec: SVC_SEC_IDS.has(i.sec ?? '') ? i.sec! : (SVC_SEC_OF_KIND[i.kind ?? ''] ?? 'overview'), text: i.text, dev: i.dev,
   }))], t)
@@ -2134,6 +2133,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
             <span className="srv-meta-k">{t('обновлено')}</span> {fmtRel(s.last_seen)}
           </span>
         </div>
+        {!s.online && <OfflineNote lastSeen={s.last_seen} />}
         <div className="srv-layout" ref={layoutRef}>
           <CardNav secs={secs} active={cur.id} info={info} onGo={go} />
           <div className="srv-main">
@@ -2653,12 +2653,13 @@ function HostRow({ srv, showGroup, only, hint, onOpen }: {
   const { t } = useI18n()
   const s = srv.server
   const items = only ? srv.items.filter(only) : srv.items
-  const hot = hotQueues(srv.items)
+  // у молчащей ноды данные старые: что было не так тогда, сейчас не проблема
+  const hot = s.online ? hotQueues(srv.items) : 0
   // в чипах - что именно: очереди, веб-серверы, базы, а не голые счетчики
   const hotNames = srv.items.flatMap((it) => it.svc?.queues ?? []).filter(qHot).map((q) => q.name)
-  const cfgBad = (s.web_config ?? []).filter((c) => !c.ok)
+  const cfgBad = s.online ? (s.web_config ?? []).filter((c) => !c.ok) : []
   const cfg = cfgBad.length
-  const dbBad = (s.db_health ?? []).filter((h) => h.problems.length)
+  const dbBad = s.online ? (s.db_health ?? []).filter((h) => h.problems.length) : []
   const dbp = dbBad.flatMap((h) => h.problems)
   const tone = cfg || dbp.some((p) => p.level >= 2) ? 't-down' : hot || dbp.length ? 't-degraded' : ''
   const issues = [
@@ -2834,9 +2835,9 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   // домен на двух нодах - один сайт без монитора, а не два
   const missN = missingSites(all.flatMap((r) => r.items.flatMap((it) => it.sites ?? [])), sitesCtx)
   const cfgBad = live.filter((r) => (r.server.web_config ?? []).some((c) => !c.ok)).map((r) => r.server.name)
-  // сертификаты ближе месяца - видно; алертный порог (неделя, день) - цветом плитки. Срок не
-  // устаревает, поэтому по всем нодам
-  const certs = all.flatMap((r) => (r.server.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS))
+  // сертификаты ближе месяца - видно; алертный порог (неделя, день) - цветом плитки. Тоже по нодам
+  // на связи: у молчащей сертификат могли уже продлить
+  const certs = live.flatMap((r) => (r.server.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS))
   const rabbit = svcAll.filter(({ it, s }) => !!it.svc && s.online)
   const qAll = rabbit.flatMap(({ it }) => it.svc?.queues ?? [])
   const qHotAll = qAll.filter(qHot)
