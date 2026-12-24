@@ -32,7 +32,7 @@ from app import maint
 from app import notes
 from app import mute_limits, mute_watch
 from app import drive_mute
-from app import report_data, report_refused, report_shape, request_watch
+from app import report_data, report_refused, report_shape, request_watch, unobserved
 from app.shared_work import SharedWork
 from app import client_ip as client_ip_mod
 from app import install_watch
@@ -2889,7 +2889,7 @@ def _mark_failed(server: Server, failed: list[str]) -> None:
     rep = server.last_report if isinstance(server.last_report, dict) else None
     if failed and rep is not None:
         # новым словарем: изменение того же объекта после присваивания JSON-колонке может не уйти в базу
-        server.last_report = {**rep, report_data.INGEST_KEY: sorted(set(failed))[:report_data.INGEST_MAX]}
+        server.last_report = {**rep, report_data.INGEST_KEY: unobserved.keep(failed)}
 
 
 async def _store_web_errors(session, server: Server, body, now: datetime) -> None:

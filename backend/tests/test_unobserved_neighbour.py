@@ -2,15 +2,17 @@
 же время и тем же текстом, что на сервере без выброшенных полей (app/unobserved.py)."""
 
 import copy
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
 
-from app import collector
+from app import collector, unobserved
 from app.models import AlertEvent, Server
-from app.report_data import INGEST_KEY
+from app.report_data import INGEST_KEY, INGEST_MAX
 from tests.test_alert_repeat import _env
+from tests.test_api_access import _report, _server
 from tests.test_unobserved import _KUBE, DAY, JUNK, _taken
 
 STEP, BEFORE = 5, 6  # минут между отчетами; отчетов до новой беды - поле у соседа уже кривое
@@ -286,3 +288,24 @@ async def test_alert_of_an_intact_record_closes_as_usual(tmp_path, monkeypatch, 
 
     assert any(e[2] for e in each("web-a"))
     assert {n: each(n) for n in spoils if each(n) != each("web-a")} == {}
+
+
+async def _post(client, ah, rep):
+    r = await client.post("/api/agent/report", headers={**ah, "Content-Type": "application/json"}, content=json.dumps(rep))
+    assert r.status_code == 200, r.text
+
+
+async def test_unknown_blocks_do_not_push_out_what_alerts_need(client, auth_headers):
+    sid, ah = await _server(client, auth_headers, "node-a")
+    rep = _report(extras={f"a{i:03d}": {"ts": JUNK} for i in range(400)}, services=[{"kind": JUNK, "source": "container mq"}])
+    await _post(client, ah, rep)
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        got = (await s.get(Server, sid)).last_report
+    assert got[INGEST_KEY][0] == "services.kind" and len(got[INGEST_KEY]) == 1 + unobserved.UNKNOWN_MAX
+    assert "queue" in unobserved.kinds(got)
+
+
+def test_every_known_path_fits_the_list():
+    junk = [f"extras.units.x{i}" for i in range(400)] + [f"docker.x{i}" for i in range(400)] + [f"extras.a{i}.ts" for i in range(400)]
+    left = unobserved.keep([*junk, *unobserved._BY_PATH])
+    assert set(unobserved._BY_PATH) <= set(left) and len(left) <= INGEST_MAX

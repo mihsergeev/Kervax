@@ -166,6 +166,26 @@ def _ext(rep: dict, name: str) -> dict:
     return b if isinstance(b, dict) else {}
 
 
+UNKNOWN_MAX = 20
+
+
+def keep(paths) -> list[str]:
+    """Что помнить из выброшенного (report_data.INGEST_MAX): сперва то, от чего зависят алерты, иначе сотня
+    чужих блоков вытеснила бы его из списка. Незнакомых блоков extras - не больше UNKNOWN_MAX."""
+    first, second, rest, strange = [], [], [], []
+    roots = set()
+    for p in sorted(set(paths)):
+        root = next((r for n in range(p.count(".") + 1) if (r := p.rsplit(".", n)[0]) in _KINDS), "")
+        if p in _BY_PATH or root and root not in roots:
+            first.append(p)
+            roots.add(root)
+        elif root:
+            second.append(p)
+        else:
+            (strange if p.startswith("extras.") else rest).append(p)
+    return (first + rest[:100] + second + strange[:UNKNOWN_MAX])[:report_data.INGEST_MAX]
+
+
 def silent(rep: object) -> frozenset[str]:
     """Из них - те, по которым и открывать нечего: блок helper'а пропал целиком или без времени (для
     правила это "helper молчит"), список репозиториев не пришел вовсе либо нехватка поля сама выглядит

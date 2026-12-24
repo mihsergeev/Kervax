@@ -11,8 +11,9 @@ NUL, половина суррогатной пары (helper обрезал с�
 import sqlalchemy as sa
 from alembic import op
 
-from app.report_data import INGEST_KEY, INGEST_MAX, clean_saved
+from app.report_data import INGEST_KEY, clean_saved
 from app.report_shape import clean
+from app.unobserved import keep
 
 revision = "0162"
 down_revision = "0160"
@@ -27,7 +28,7 @@ _SUSPECT = r"\\u(0000|[dD][89a-fA-F])"
 def _shape(rep: dict) -> None:
     if bad := clean(rep):
         was = rep.get(INGEST_KEY)
-        rep[INGEST_KEY] = list(dict.fromkeys([*(was if isinstance(was, list) else []), *bad]))[:INGEST_MAX]
+        rep[INGEST_KEY] = keep([*(map(str, was) if isinstance(was, list) else []), *bad])
 
 
 def upgrade() -> None:
