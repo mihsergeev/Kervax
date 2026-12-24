@@ -777,7 +777,7 @@ async def _edit_group(factory, configuration, allowed, message, aid=None):
                 if str(receipt.get("chat")) == str(configuration.get("telegram_chat"))]
     if not receipts:
         return None  # No previously confirmed copy exists in this destination.
-    errors = alerts.SendErrors()
+    errors, lost = alerts.SendErrors(), []
     text, markup = str(message), None
     if aid:
         from app import tg_buttons
@@ -800,13 +800,39 @@ async def _edit_group(factory, configuration, allowed, message, aid=None):
                 f"{base}/bot{configuration['telegram_token']}/editMessageText", json=payload, link=link)
             code = alerts._status(response)
             unchanged = code == 400 and "message is not modified" in alerts._tg_why(response).lower()
-            if code >= 400 and not unchanged:
+            if code == 400 and any(x in alerts._tg_why(response).lower() for x in _GONE):
+                lost.append(receipt)
+            elif code >= 400 and not unchanged:
                 if 400 <= code < 500 and code != 429:
                     errors.rejected += 1
                 errors.append(f"HTTP {code}")
             else:
                 errors.receipts.append(receipt)
+    if lost:
+        # Правка такого сообщения не удастся никогда, а о новом упавшем в группе никто бы не узнал
+        await _forget_receipts(factory, next(iter(gids)), aid, lost)
+        if not errors and not errors.receipts:
+            return None
     return errors
+
+
+# сообщение группы удалили из чата или оно старше, чем Telegram дает править: шлем новое
+_GONE = ("message to edit not found", "message can't be edited", "message_id_invalid")
+
+
+async def _forget_receipts(factory, gid: str, aid, lost: list[dict]) -> None:
+    from app import site_group
+    async with factory() as session, session.begin():
+        await session.execute(update(AppSetting).where(AppSetting.key == site_group.STATE_KEY)
+                              .values(value=AppSetting.value))
+        await session.get(AppSetting, site_group.STATE_KEY, with_for_update=True)
+        state = await site_group.load(session)
+        if gid in state:
+            state[gid]["msgs"] = [r for r in state[gid].get("msgs") or [] if r not in lost]
+            await site_group.save(session, state)
+        row = await session.get(TgAlert, aid, with_for_update=True) if aid else None
+        if row is not None:
+            row.messages = [r for r in row.messages or [] if r not in lost]
 
 
 async def _save_buttons(factory, aids, receipts):
