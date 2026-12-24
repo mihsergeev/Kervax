@@ -58,6 +58,21 @@ async def test_agent_report_and_recheck_store_no_secrets(client, auth_headers):
         assert srv.last_report["kube"]["pods"][0]["last"] == CLEAN
 
 
+@pytest.mark.parametrize("text,want", [
+    ("run: app --password s3cretpw --verbose", "run: app --password *** --verbose"),
+    ("dial postgres://app:s3cr...", "dial postgres://app:***"), ("dial postgres://app:s3cr…", "dial postgres://app:***"),
+    ("cannot connect to postgres://app:s3cretpw", "cannot connect to postgres://app:***"),
+    ("redis://:s3cretpw refused", "redis://:*** refused"), ("cut amqp://app:1234...", "cut amqp://app:***"),
+    ("cut amqp://app:12345678", "cut amqp://app:***"),
+    ("Get http://api.example.test:8080/healthz: refused", None), ("dial tcp://db:5432: refused", None),
+    ("see http://[::1]:8080/x and http://h:80.", None), ("listening on http://:8080", None),
+    ("curl http://$HOST:$PORT/x", None), ("curl http://{host}:{port}/x", None), ("unknown flag --password", None)])
+def test_flag_value_and_cut_address(text, want):
+    from app.secret_masks import mask_secrets
+
+    assert mask_secrets(text) == (want or text) and mask_secrets(want or text) == (want or text)
+
+
 @functools.cache
 def _migration():
     p = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0161_pod_last_mask.py"
@@ -98,10 +113,34 @@ def _check(conn) -> None:
     assert [tuple(r) for r in conn.execute(sa.select(SRV).order_by(SRV.c.id)).all()] == [tuple(rows[i]) for i in (1, 2, 3)]
 
 
+def _check_odd(conn) -> None:
+    """Число вне float, целое в 5000 цифр и глубокая вложенность в сохраненной строке: обновление не встает,
+    секреты уходят, а отчет, который не разобрать, остается как был."""
+    big, deep = "9" * 5000, "[" * 100_000 + "]" * 100_000
+    last = json.dumps(RAW)
+    rows = {1: f'{{"mem_used":1e400,"load":[-1e999,2],"n":{big},"kube":{{"pods":[{{"name":"a","last":{last}}}]}}}}',
+            2: '{"mem_used":1e400}', 3: f'{{"x":{deep}}}' if conn.dialect.name == "sqlite" else "{}",
+            4: json.dumps(_rep())}
+    for i, rep in rows.items():
+        conn.execute(sa.text("INSERT INTO servers VALUES (:i, :r, :s)" if conn.dialect.name == "sqlite" else
+                             "INSERT INTO servers VALUES (:i, CAST(:r AS json), CAST(:s AS json))"),
+                     {"i": i, "r": rep, "s": f'{{"cpu":1e400,"restarts":{{"pod:a":{{"rc":1,"last":{last}}}}}}}' if i == 1 else None})
+    _run(conn, "upgrade")
+    got = {r[0]: r[1:] for r in conn.execute(sa.text(
+        "SELECT id, CAST(last_report AS text), CAST(alert_state AS text) FROM servers")).all()}
+    assert json.loads(got[1][0]) == {"mem_used": None, "load": [None, 2], "n": None,
+                                     "kube": {"pods": [{"name": "a", "last": CLEAN}]}}
+    assert json.loads(got[1][1]) == {"cpu": None, "restarts": {"pod:a": {"rc": 1, "last": CLEAN}}}
+    assert got[2][0] == rows[2] and got[3][0] == rows[3]  # менять нечего или не разобрать
+    assert json.loads(got[4][0]) == _rep(CLEAN)
+    conn.execute(sa.text("DELETE FROM servers"))
+
+
 def test_migration_on_sqlite(monkeypatch):
     monkeypatch.setattr(_migration(), "BATCH", 1)
     with sa.create_engine("sqlite://").begin() as conn:
         conn.execute(sa.text(TABLE))
+        _check_odd(conn)
         _check(conn)
 
 
@@ -117,6 +156,7 @@ async def test_migration_on_postgresql():
             await conn.exec_driver_sql("CREATE SCHEMA mig0161")
             await conn.exec_driver_sql("SET LOCAL search_path TO mig0161")
             await conn.exec_driver_sql(TABLE)
+            await conn.run_sync(_check_odd)
             await conn.run_sync(_check)
             assert (await conn.exec_driver_sql("SHOW lock_timeout")).scalar() == "10s"
             await conn.exec_driver_sql("DROP SCHEMA mig0161 CASCADE")

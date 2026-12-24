@@ -68,6 +68,9 @@ _TOKENS = [re.compile(r, re.I) for r in (
 _AWS = re.compile(r"(AKIA|ASIA)[0-9A-Z]{16}")
 _PRIVKEY = re.compile(r"(-----begin [a-z ]*private key-----)[^*-]+(?:-----end [a-z ]*private key-----)?", re.I)
 _URL_USER = re.compile(r"""(://[^/ :@"']*:)[^/ ,]+@""")
+# адрес с отрезанным концом (строку обрезали до "@"). Порт - не пароль, если за ним не многоточие;
+# $PORT, {port} и *** - тоже. Есть только в панели: helper'ы такой конец не узнают
+_URL_CUT = re.compile(r"""(://[^/ :@"'\[]*:)(?![$%{<*]|[0-9]{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))[^ "'@]+""")
 _QUERY = re.compile(r"""([?&][a-z0-9_.%-]*(?:token|key|secret|password|passwd|pass|passphrase|pwd|auth|signature|sig"""
                     r"""|credential|credentials)=)[^&# "']+""", re.I)
 _HOOKS = (re.compile(r"""(hooks\.slack\.com/(?:services|workflows|triggers)/)[^ "'?#]+""", re.I),
@@ -300,7 +303,7 @@ def _here(s: str) -> str:
 
 
 def mask_secrets(text: Any) -> Any:
-    """Строка helper'а без секретов: user:pass@ в адресе, token=/key=/sig= в query, Bearer и Basic,
+    """Строка helper'а без секретов: user:pass@ в адресе (и адрес, обрезанный до @), token=/key=/sig= в query, Bearer и Basic,
     *PASSWORD*=, *SECRET*=, *TOKEN*=, *_KEY=, *PASSPHRASE* (env-префикс, export, конфиг, JSON), флаг
     пароля со значением через пробел, -p у клиентов MySQL и Mongo и docker login, -a у redis-cli,
     -u user:pass и -b у curl, Cookie:, sshpass -p, zip -P, 7z -p, openssl pass:, smbclient -U,
@@ -324,6 +327,7 @@ def mask_secrets(text: Any) -> Any:
     s = " " + s
     s = _PRIVKEY.sub(r"\1***", s)
     s = _URL_USER.sub(r"\1***@", s)
+    s = _URL_CUT.sub(r"\1***", s)
     s = _QUERY.sub(r"\1***", s)
     for rx in _HOOKS:
         s = rx.sub(r"\1***", s)
