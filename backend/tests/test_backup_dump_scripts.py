@@ -5,6 +5,7 @@ A nightly dump of a stopped container used to "succeed" with an empty archive, a
 removed the good dumps one by one. Everything here runs the real installer and the real generated
 scripts in a private root-owned tree; the databases are stubs, names are synthetic.
 """
+import contextlib
 import gzip
 import io
 import json
@@ -1256,7 +1257,8 @@ def test_a_loop_of_a_killed_script_ends_too(installed):
     script = scratch / "loop.sh"
     script.write_text(f"#!/bin/bash\nset -euo pipefail\nSLOT=x CONT= MINFREE=0 ERRF={scratch}/x.error\n{head}\n"
                       f"FINAL={scratch}/out; mkdir -p $FINAL; kv_watch\nwhile :; do tick; done | cat > $FINAL/.partial\n")
-    proc = subprocess.Popen(["bash", str(script)], env=environ(scratch), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(["bash", str(script)], env=environ(scratch), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
     ticks = lambda: len((scratch / "ticks").read_text()) if (scratch / "ticks").exists() else 0
     try:
         assert wait_for(lambda: ticks() > 3, 20)
@@ -1267,7 +1269,8 @@ def test_a_loop_of_a_killed_script_ends_too(installed):
         time.sleep(2)
         assert ticks() == seen
     finally:
-        subprocess.run(["pkill", "-9", "-f", str(script)])
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
 
 
 def test_dump_scripts_need_no_room_in_tmp(installed):
