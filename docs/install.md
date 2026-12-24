@@ -665,11 +665,13 @@ installed again.
 On the old server stop everything but the database and pack the panel:
 
 ```bash
-cd /opt/kervax && grep ^KERVAX_VERSION= .env
+cd /opt/kervax && sudo grep ^KERVAX_VERSION= .env
 sudo docker compose stop $(sudo docker compose config --services | grep -vx db)
 sudo sh -c 'umask 077 && docker compose exec -T db pg_dump -U kervax -d kervax -Fc > kervax.dump &&
   tar czpf /root/kervax-move.tgz --exclude=data/postgres .env data kervax.dump -C /srv/caddy data/caddy --transform="s,^data/caddy,caddy-data/caddy,"'
 ```
+
+If `COMPOSE_FILE` in `.env` names compose files of your own, add them after `.env` in the list.
 
 Copy `/root/kervax-move.tgz` to the new server. It holds every secret of the panel: `scp` it and
 delete it afterwards. On the new server:

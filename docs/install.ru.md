@@ -636,11 +636,14 @@ sudo docker compose exec -T backend \
 На старом сервере остановите все, кроме базы, и упакуйте панель:
 
 ```bash
-cd /opt/kervax && grep ^KERVAX_VERSION= .env
+cd /opt/kervax && sudo grep ^KERVAX_VERSION= .env
 sudo docker compose stop $(sudo docker compose config --services | grep -vx db)
 sudo sh -c 'umask 077 && docker compose exec -T db pg_dump -U kervax -d kervax -Fc > kervax.dump &&
   tar czpf /root/kervax-move.tgz --exclude=data/postgres .env data kervax.dump -C /srv/caddy data/caddy --transform="s,^data/caddy,caddy-data/caddy,"'
 ```
+
+Если в `COMPOSE_FILE` из `.env` есть ваши собственные compose-файлы, допишите их в список после
+`.env`.
 
 Скопируйте `/root/kervax-move.tgz` на новый сервер. В нем все секреты панели: передавайте через
 `scp` и потом удалите. На новом сервере:
