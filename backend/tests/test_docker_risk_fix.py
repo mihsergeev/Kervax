@@ -101,7 +101,7 @@ def test_socket_goes_through_read_only_proxy():
     assert _ids(b) == ["bak", "sock_rm", "sock_add", "up", "undo", "alt_sock"]
     assert body(_cmd(b, "sock_rm"))[2] == r"sedin web '{/docker\.sock/d}' " + '"$f1"'
     add = _cmd(b, "sock_add")
-    assert "      - -allowfrom=web" in add.splitlines() and "image: wollomatic/socket-proxy:1.13.1" in add
+    assert "      - -allowfrom=web" in add.splitlines() and "image: wollomatic/socket-proxy:1.14.0" in add
     assert "internal: true" in add and "/var/run/docker.sock:/var/run/docker.sock:ro" in add
     assert body(_cmd(b, "up"))[:3] == ["dc config -q", 'adopt "$f1" "$f1".bak-kervax-host-web', "dc up -d docker-api web || true"]
     # откат убирает и прокси: его нет в прежнем файле

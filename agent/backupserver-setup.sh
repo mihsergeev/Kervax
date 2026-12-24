@@ -114,7 +114,10 @@ fi
 # 0.46: rest-server --version runs in the container only with room under its memory limit and not
 #       paused (cg_of/dx_why), under its sh that asks the OOM killer to take it first; else the
 #       compose tag stands in for the version.
-KERVAX_SETUP_VERSION=0.46  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.47: rest-server 0.15.0 (a failed htpasswd reload is retried: a removed user or an old password
+#       could stay valid until the next change of the file). update-image also updates the TLS
+#       rest-server, which is a compose project of its own and used to stay on the old image.
+KERVAX_SETUP_VERSION=0.47  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
 # helper lands where it belongs without anyone editing the playbook.
@@ -250,7 +253,7 @@ HELPER_VER=1  # backupserver-helper version; the panel flags nodes with an old h
 REQ_DIR=/var/lib/kervax/bsrv-req
 RES_DIR=/var/lib/kervax/bsrv-res
 # the rest-server image is BAKED into the helper (the panel does not choose it - that would be an image substitution vector)
-REST_IMAGE="restic/rest-server:0.14.0"
+REST_IMAGE="restic/rest-server:0.15.0"
 # restic for the server (init/cat config/prune). The system one, otherwise our own in /lib65
 # (NOT /usr: /usr is excluded from backups). Order matters: live servers already have the
 # system binary.
@@ -1811,6 +1814,18 @@ cmd_update_image() {
   done
   if [ "$code" = "000" ]; then
     echo "rest-server does not answer after the update (port $port) - check docker logs rest-server" >&2; return 2
+  fi
+  # the TLS rest-server (deploy-tls-front) is a compose project of its own over the same data and
+  # htpasswd. Only a running one is restarted: one stopped by hand stays stopped, with the new tag.
+  if [ -f "$TLS_DIR/docker-compose.yml" ]; then
+    sed -i "s#image:.*restic/rest-server:[A-Za-z0-9._-]*#image: $REST_IMAGE#" "$TLS_DIR/docker-compose.yml"
+    if [ "$(docker inspect -f '{{.State.Running}}' kervax-rest-tls 2>/dev/null)" = true ]; then
+      ulog="$(mktemp /tmp/kv-rsu.XXXXXX)" || { echo "mktemp failed" >&2; return 2; }
+      ( cd "$TLS_DIR" && docker compose pull && docker compose up -d ) >"$ulog" 2>&1 \
+        || { echo "the image update failed: TLS rest-server: $(tr '\n' ' ' <"$ulog" | tail -c 300)" >&2; rm -f "$ulog"; refresh_stats || true; return 2; }
+      rm -f "$ulog"
+      probe_rest_server kervax-rest-tls "https://127.0.0.1:$TLS_PORT/" --insecure || { refresh_stats || true; return 2; }
+    fi
   fi
   local newver cid; cid="$(docker ps -qf 'name=rest-server' 2>/dev/null | head -1)"
   [ -n "$cid" ] && newver="$(rest_ver "$cid")"

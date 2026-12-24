@@ -5,7 +5,7 @@
 # панель раздает бинарь этой сборки, а подписан бинарь сборки release.py, и sha256
 # совпадают, только пока их собирает один Go. Менять оба места вместе и выпускать новый
 # релиз агента (ops/selfcheck.py это проверяет). Digest - multi-arch индекс этого тега.
-FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS agent
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS agent
 ARG AGENT_PUBKEY=
 WORKDIR /agent
 COPY agent/go.mod ./
@@ -29,14 +29,14 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
 # --only-binary: только колеса, никакого setup.py и непроверенных зависимостей сборки.
 # --prefix: в итоговый образ уходит только установленное. .pyc компилируем с путями
 # /usr/local, куда файлы лягут, иначе трейсбеки ссылались бы на /install.
-FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS pydeps
+FROM python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS pydeps
 COPY backend/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --no-compile --require-hashes --no-deps --only-binary :all: \
       --prefix=/install -r /tmp/requirements.txt \
  && python -m compileall -q -j 0 -s /install -p /usr/local /install
 
 # --- бэкенд ---
-FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+FROM python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 # Пакеты ОС обновляются без выпуска: ops/deploy.sh передает DEPS_EPOCH - номер недели, и слой
 # apt пересобирается раз в неделю (исправления openssl и т.п. приезжают не позже чем через

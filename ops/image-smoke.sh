@@ -34,7 +34,7 @@ set -euo pipefail
 IMAGE=${1:?usage: ops/image-smoke.sh <image>}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # the same image as the migrations job in .github/workflows/ci.yml and compose.yml
-PG_IMAGE=postgres:18.7-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d
+PG_IMAGE=postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
 ID=kervax-smoke-$$
 NET=$ID-net
 VOL=$ID-data

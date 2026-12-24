@@ -51,7 +51,7 @@ async def _bsrv(client, auth_headers, repos=(), group="", name="bk-1"):
     await _set(client, bs, agent_ip="192.0.2.50", agent_version="2.81", last_report={
         "backup_server": {"present": True, "running": True, "port": 64100, "tls_port": 64101,
                           "repos": [{"name": n} for n in repos]},
-        "setup_versions": {"backupserver-setup": "0.46"}})
+        "setup_versions": {"backupserver-setup": "0.47"}})
     return bs
 
 

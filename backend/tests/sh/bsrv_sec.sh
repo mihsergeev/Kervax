@@ -31,7 +31,12 @@ cat > "$T/bin/restic" <<'EOF'
 case "$*" in version*) echo "restic 0.19.1 compiled with go1.24 on linux/amd64" ;; *--json*) echo "[]" ;; esac
 exit 0
 EOF
-printf '#!/usr/bin/env bash\ncase "$*" in "inspect "*" kervax-rest-tls") echo true ;; esac\nexit 0\n' > "$T/bin/docker"
+cat > "$T/bin/docker" <<EOF
+#!/usr/bin/env bash
+echo "\$PWD: \$*" >> "$T/docker.log"
+case "\$*" in "inspect "*" kervax-rest-tls") [ ! -e "$T/tls-stopped" ] && echo true ;; esac
+exit 0
+EOF
 printf '#!/usr/bin/env bash\necho "$*" >> %s/ufw.log\nexit 0\n' "$T" > "$T/bin/ufw"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/crontab"
 chmod 0755 "$T/bin/"*
@@ -143,6 +148,25 @@ if command -v openssl >/dev/null 2>&1; then
   spool action=deploy_tls_front san_ip=203.0.113.9 "san_dns=backup.example.com,IP:198.51.100.66"
   check "the bad DNS name is left out ($out)" '[ "$ok" = true ] && [[ "$out" == *"left out"* ]] && ! openssl x509 -in "$T/app/rest-server-tls/cert.pem" -noout -text | grep -q 198.51.100.66'
 fi
+
+# 7) update-image (0.47): the TLS rest-server is a compose project of its own, it gets the new image
+#    too; one stopped by hand is not started, only its tag changes
+want="$(sed -n 's/^REST_IMAGE="\(.*\)"$/\1/p' "$H")"
+http="$T/app/rest-server/docker-compose.yml"; tls="$T/app/rest-server-tls/docker-compose.yml"
+mkdir -p "$T/app/rest-server-tls"
+old_images() {
+  printf 'services:\n  rest-server:\n    image: restic/rest-server:0.14.0\n    ports:\n      - "64100:8000"\n' > "$http"
+  printf 'services:\n  rest-server-tls:\n    image: restic/rest-server:0.14.0\n' > "$tls"
+  : > "$T/docker.log"
+}
+old_images
+spool action=update_image
+check "update-image moves both rest-servers ($out)" '[ "$ok" = true ] && [[ "$out" == "OK rest-server updated -> ${want#*:} (was 0.14.0, now "*"), answering "* ]] &&
+  grep -qxF "    image: $want" "$http" && grep -qxF "    image: $want" "$tls" &&
+  grep -qxF "$T/app/rest-server: compose up -d" "$T/docker.log" && grep -qxF "$T/app/rest-server-tls: compose up -d" "$T/docker.log"'
+old_images; touch "$T/tls-stopped"
+spool action=update_image
+check "a stopped TLS rest-server stays stopped ($out)" '[ "$ok" = true ] && grep -qxF "    image: $want" "$tls" && ! grep -qF "rest-server-tls: compose" "$T/docker.log"'
 
 [ "$fail" -eq 0 ] && echo PASS
 exit "$fail"

@@ -32,10 +32,11 @@
 # its digest stay.
 # The lock file in /run was 0644: anyone on the node could open it and hold the lock, and every
 # run stopped at flock. It is root's own now, 0600.
+# 0.5: the proposed file takes socket-proxy 1.14.0 (1.13.1 was built with an old Go).
 # Writes /var/lib/kervax/report.d/sockfix.json; the agent hands report.d to the panel as is.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.4  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.5  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_WHEN="command -v docker >/dev/null 2>&1 && docker ps 2>/dev/null | grep -q -e caddy -e traefik -e nginx-proxy -e docker-gen"
 
 HELPER_DIR=/lib65/kervax
@@ -90,7 +91,7 @@ import time
 EDGE = {"caddy-docker-proxy": "caddy", "traefik": "traefik", "nginx-proxy": "nginx-proxy", "docker-gen": "nginx-proxy"}
 SOCKS = ("/var/run/docker.sock", "/run/docker.sock")
 OUT_DIR = os.environ.get("KERVAX_SOCKFIX_DIR", "/var/lib/kervax/sockfix")
-IMAGE = "wollomatic/socket-proxy:1.13.1"
+IMAGE = "wollomatic/socket-proxy:1.14.0"
 ALLOW_GET = r"/(v[0-9]+\.[0-9]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)"
 SECRET = re.compile(r"(pass(word|wd)?|secret|token|api[_-]?key|auth|credential|private)", re.I)
 
