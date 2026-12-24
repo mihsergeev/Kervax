@@ -2,6 +2,7 @@
 карточка."""
 from datetime import datetime, timedelta, timezone
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ from app.models import Server
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc)
 SRC = "контейнер app-rabbitmq-1"
+QUEUES = Path(__file__).resolve().parents[2] / "agent" / "queues-setup.sh"
 
 
 def _rep(consumers=None, **depths):
@@ -268,7 +270,7 @@ def test_snooze_accepts_a_queue_key():
 def test_helper_script():
     from pathlib import Path
     src = (Path(__file__).resolve().parents[2] / "agent" / "queues-setup.sh").read_text(encoding="utf-8")
-    assert "KERVAX_SETUP_VERSION=0.17" in src and "/bin/sh -c" in src and 'KERVAX_SETUP_WHEN="' in src
+    assert "KERVAX_SETUP_VERSION=0.18" in src and "/bin/sh -c" in src and 'KERVAX_SETUP_WHEN="' in src
     # 0.5: клиенты в чужих namespace только от пользователя экземпляра, root контейнера - nobody
     assert 'nsenter -t "$P" -n -m' not in src and 'nsenter -t "$P" -m -n --' not in src
     assert src.count('nsx "$P" "$') >= 4 and "u=65534; g=65534" in src and '"/proc/$1/root$f"' not in src
@@ -291,6 +293,43 @@ def test_helper_script():
     assert "-N -B -r --force" in src
     # секреты в строке ошибки прячутся
     assert "function mask(" in src and '"***"' in src
+
+
+def _shell(code, *args):
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("нет bash")
+    # файлом: длинная строка с кавычками доходит до bash на Windows испорченной
+    out = subprocess.run([bash, "-s", *args], input=code.encode(), capture_output=True, timeout=30)
+    return out.stdout.decode()
+
+
+def test_helper_never_puts_a_name_into_a_sed_expression(tmp_path):
+    """имя ключа Redis и имя базы - чужие данные: в выражении sed имя с разделителем внутри
+    превращалось в его флаги, а флаг e выполняет строку командой root"""
+    src = QUEUES.read_text(encoding="utf-8")
+    fn = re.search(r"^pfx\(\) \{.*\}$", src, re.M).group(0)
+    mark = (tmp_path / "ran").as_posix()
+    name = "touch${IFS}" + mark + ";#e;#:"
+    assert _shell(fn + "\nprintf 'a\\nb&\\n' | pfx \"$1\"\n", name) == f"{name}\ta\n{name}\tb&\n"
+    assert not (tmp_path / "ran").exists()
+    for script in sorted(QUEUES.parent.glob("*.sh")):
+        code = re.sub(r"^\s*#.*$", "", script.read_text(encoding="utf-8"), flags=re.M)
+        assert not re.search(r'sed (-[a-zA-Z]+ )?"s(.)\^\2\$', code), script.name
+    # имя с табуляцией сдвинуло бы поля кэша, и хвост имени стал бы командами Redis
+    ql = re.search(r"^qline\(\) \{.*\}$", src, re.M).group(0)
+    assert _shell("TAB=$'\\t' INST=i TMPD=$1\n" + ql + "\nqline s 0 $'x\\ty' q\nqline s 0 n q\ncut -f5 \"$1/cache\"\n",
+                  tmp_path.as_posix()) == "n\n"
+
+
+@pytest.mark.parametrize("script", ["queues-setup.sh", "dbstat-setup.sh", "backup-setup.sh"])
+def test_a_database_name_is_not_a_connection_string(script):
+    """psql и pg_dump читают имя с "=" как строку подключения: база "host=..." увела бы их вместе с паролем"""
+    src = (QUEUES.parent / script).read_text(encoding="utf-8")
+    fn = re.search(r"^pg_conn\(\) \{.*\}$", src, re.M).group(0)
+    for name, conn in (("appdb", "dbname='appdb'"), ("host=203.0.113.5 dbname=x", "dbname='host=203.0.113.5 dbname=x'"),
+                       ("it's \\ here", "dbname='it\\'s \\\\ here'")):
+        assert _shell(fn + '\npg_conn "$1"\n', name) == conn
 
 
 def test_helper_quotes_catalog_identifiers():
