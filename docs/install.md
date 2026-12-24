@@ -353,8 +353,10 @@ line must list the same files you started the panel with.
 
 To leave scale mode, remove the scheduler first (`sudo docker compose rm -sf scheduler`), then take
 `compose.scale.yml` and `compose.ghcr-scale.yml` out of `COMPOSE_FILE` and run
-`sudo docker compose up -d`. Once out of `COMPOSE_FILE`, the container is no longer Compose's to
-stop: it would stay on the old release and keep the new one from sending alerts.
+`sudo docker compose up -d && sudo docker compose up -d --force-recreate frontend`. Once out of
+`COMPOSE_FILE`, the scheduler container is no longer Compose's to stop: it would stay on the old
+release and keep the new one from sending alerts. The frontend is recreated because `ops/deploy.sh`
+takes the set of files from its label: an old label would bring scale mode back.
 
 ### 5. Check
 
@@ -604,12 +606,16 @@ run: rebuilt when its file changes, and once a week for the fresh packages of Al
 your own, or a file with your changes, is left alone with a warning, and the panel joins the
 docker network that caddy looks for sites in (`KERVAX_CADDY_NETWORK`).
 
-`COMPOSE_FILE` is kept too: scale mode and overlay files of your own stay in place. The domain
+`COMPOSE_FILE` is kept too: scale mode and overlay files of your own stay in place. A panel without
+`compose.caddy.yml` in it (behind your own proxy) is not touched: upgrade it by hand, below. The domain
 cannot be changed by a repeated run, see "Your own domain" above.
 
 A panel in another directory of the same name (`/srv/kervax` next to `/opt/kervax`) is one and the
 same project for Compose, and quickstart stops before touching anything. To move the panel, stop
 it (`docker compose down`), move the directory and run quickstart with `--dir <new path>`.
+Without `down` the containers of the old name would go on using the moved database, and quickstart
+stops then as well. A second panel on the same server needs a directory of another name and a
+domain of its own: `--dir /opt/kervax2 --domain <name>`.
 
 Dump the database first (see [Moving the panel](#moving-the-panel)): there is no way back to the old
 release without it. Then move the files and the images to the same release. New files with old

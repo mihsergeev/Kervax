@@ -970,20 +970,20 @@ def test_quickstart_dumps_the_database_before_an_upgrade(name, tmp_path):
     # тот же выпуск, а миграция впереди (прошлый старт не удался) - дамп с номером миграции
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0001"})
     assert r.returncode == 0 and "pg_dump" in log, r.stdout + r.stderr
-    assert _dumps(d) == ["pre-upgrade-1.10.0-0001.dump", "pre-upgrade-1.9.9.dump"]
-    os.utime(d / "pre-upgrade" / "pre-upgrade-1.10.0-0001.dump", (2, 2))
+    assert _dumps(d) == ["pre-upgrade-1.9.9.dump", "pre-upgrade-schema-0001.dump"]
+    os.utime(d / "pre-upgrade" / "pre-upgrade-schema-0001.dump", (2, 2))
     # чужое в каталоге не удаляется: ссылка (и то, куда она ведет) и имя с переводом строки
     target = tmp_path / "elsewhere.dump"
     target.write_text("keep")
     (d / "pre-upgrade" / "pre-upgrade-link.dump").symlink_to(target)
-    odd = d / "pre-upgrade" / "pre-upgrade-x\npre-upgrade-1.10.0-0001.dump"
+    odd = d / "pre-upgrade" / "pre-upgrade-x\npre-upgrade-schema-0001.dump"
     odd.write_text("keep")
     for f in (odd, d / "pre-upgrade" / "pre-upgrade-link.dump"):
         os.utime(f, (0, 0), follow_symlinks=False)
     # третий дамп вытесняет самый старый: хранятся два
     r, d, log = _quickstart(name, tmp_path, ["--version", "1.10.1"], env_extra={**db, "DB_REV": "0002"})
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _dumps(d) == sorted(["pre-upgrade-1.10.0-0001.dump", "pre-upgrade-1.10.0.dump",
+    assert _dumps(d) == sorted(["pre-upgrade-schema-0001.dump", "pre-upgrade-1.10.0.dump",
                                 "pre-upgrade-link.dump", odd.name])
     assert target.read_text() == "keep" and odd.read_text() == "keep"
 
@@ -1745,6 +1745,31 @@ def test_quickstart_names_the_container_that_holds_the_port(name, tmp_path):
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_keeps_env_a_link(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    real = tmp_path / "secrets.env"
+    (d / ".env").rename(real)
+    real.chmod(0o640)
+    (d / ".env").symlink_to(real)
+    r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", "203.0.113.10"])
+    assert r.returncode == 0 and (d / ".env").is_symlink(), r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.10.0"] and real.stat().st_mode & 0o777 == 0o640
+    assert not [x for x in tmp_path.glob("secrets.env.*")]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_names_the_dump_after_the_release_that_ran(name, tmp_path):
+    # Было: после обрыва в .env уже новый выпуск, и дамп старых данных назывался им же, как и команда отката
+    r, d, _ = _quickstart(name, tmp_path, [])
+    old = {"DB_ID": "db-ct-fixture", "DB_REV": "0001", "RUN_IMG": "ghcr.io/mihsergeev/kervax-backend:1.9.9"}
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra=old)
+    assert r.returncode == 0 and [x.name for x in (d / "pre-upgrade").iterdir()] == ["pre-upgrade-1.9.9.dump"], r.stdout + r.stderr
+    assert "--version v1.9.9 --allow-downgrade" in r.stdout and "v1.10.0 --allow" not in r.stdout
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
 def test_quickstart_finishes_a_caddy_update_that_was_cut_short(name, tmp_path):
     # Было: kill между сборкой и пересозданием - образ уже этой недели, и caddy оставался на прежнем до следующей
     c = tmp_path / "caddy"
@@ -1760,6 +1785,14 @@ def test_quickstart_finishes_a_caddy_update_that_was_cut_short(name, tmp_path):
     assert r.returncode == 0 and "docker compose -f compose.yml.new build" in log, log
     assert log.index("compose.yml.new build") < log.index(_caddy_up(c, "--no-build"))
     assert not list(c.glob("compose.yml.*"))
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_rate_limit_advice_works(name, tmp_path):
+    # Было: совет --domain other.X, а с ним повторный запуск останавливается
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"CADDY_LOG": '{"msg":"rateLimited"}'})
+    assert "KERVAX_DOMAIN" in r.stdout and "KERVAX_PANEL_URL" in r.stdout and "--domain other" not in r.stdout, r.stdout
 
 
 def _code(name: str) -> list[str]:

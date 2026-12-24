@@ -733,9 +733,14 @@ if [ -f .env ]; then
     say ".env already exists — its secrets stay as they are"
     # the release the panel runs until the start below (its database is dumped below)
     UPGRADE=1
-    OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
+    ENV_FILE=$(readlink -f .env)    # a link stays a link, its target is written
+    OLD_VER=$(env_get KERVAX_VERSION)
+    # a run cut short has already put the new release into .env, the container is still of the previous one
+    run_ver=$(docker inspect -f '{{.Config.Image}}' "$(docker compose $FILES ps -aq backend </dev/null 2>/dev/null | head -n 1)" </dev/null 2>/dev/null |
+        sed -n 's#.*/kervax-backend:\([0-9][0-9A-Za-z.-]*\)$#\1#p' || true)
+    OLD_VER=${run_ver:-$OLD_VER}
     printf '%s\n' "$OLD_VER" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || OLD_VER=""
-    case "$(stat -c %a .env)" in
+    case "$(stat -Lc %a .env)" in
         *0) ;;
         *) chmod o-rwx .env
            echo "  every user of this server could read it, now only its owner and group can" ;;
@@ -824,9 +829,8 @@ db_container() {    # the db container of the panel; a failing docker compose is
     printf '%s\n' "$out" | head -n 1
 }
 pre_upgrade_dump() {
-    envv() { grep "^$1=" .env | tail -n 1 | cut -d= -f2-; }
-    db_user=$(envv KERVAX_DB_USER); db_user=${db_user:-kervax}
-    db_name=$(envv KERVAX_DB_NAME); db_name=${db_name:-kervax}
+    db_user=$(env_get KERVAX_DB_USER); db_user=${db_user:-kervax}
+    db_name=$(env_get KERVAX_DB_NAME); db_name=${db_name:-kervax}
     stay="The files in $DIR are already at $TAG, the running containers are still the previous
   release: nothing was restarted."
     db_ct=$(db_container) || die "docker compose ps failed in $DIR: is the database running? $stay
@@ -850,7 +854,7 @@ pre_upgrade_dump() {
         done
     fi
     # the password through the environment, not argv: ps shows argv to every user of the host
-    PGPASSWORD=$(envv KERVAX_DB_PASSWORD)
+    PGPASSWORD=$(env_get KERVAX_DB_PASSWORD)
     export PGPASSWORD
     rev=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
         'select version_num from alembic_version' </dev/null 2>/dev/null || true)
@@ -862,7 +866,9 @@ pre_upgrade_dump() {
             unset PGPASSWORD
             return 0
         fi
-        name="pre-upgrade-$OLD_VER-$rev.dump"
+        # the data is of an earlier release, which one is not known here
+        OLD_VER=""
+        name="pre-upgrade-schema-$rev.dump"
     else
         name="pre-upgrade-${OLD_VER:-unknown}.dump"
     fi
@@ -1170,7 +1176,8 @@ elif [ "$RATE_LIMITED" = "1" ]; then
     printf '  The panel is running, but the certificate for %s\n' "$DOMAIN"
     printf '  \033[33mwas not issued: Let'"'"'s Encrypt refused on a rate limit\033[0m (5 certificates\n'
     printf '  per name per 168 hours — usually the result of repeated reinstalls).\n'
-    printf '  What to do: use a different name (--domain other.%s)\n' "$DOMAIN"
+    printf '  What to do: take another name, for example other.%s: put it into KERVAX_DOMAIN and\n' "$DOMAIN"
+    printf '  KERVAX_PANEL_URL in %s/.env and run this script again (agents already installed use the old one),\n' "$DIR"
     printf '  or wait for the limit to lift. The exact time is in the log:\n'
     printf '    docker logs %s | grep rateLimited\n' "$CADDY_CT"
     printf '  For the future: do not delete /srv/caddy/data — the certificates live there.\n'

@@ -734,9 +734,14 @@ if [ -f .env ]; then
     say ".env уже есть — секреты в нем остаются прежними"
     # выпуск, на котором панель работает до старта ниже (ниже сначала снимается дамп ее базы)
     UPGRADE=1
-    OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
+    ENV_FILE=$(readlink -f .env)    # ссылка остается ссылкой, пишется файл, на который она указывает
+    OLD_VER=$(env_get KERVAX_VERSION)
+    # оборванный запуск уже записал в .env новый выпуск, а контейнер еще от прежнего
+    run_ver=$(docker inspect -f '{{.Config.Image}}' "$(docker compose $FILES ps -aq backend </dev/null 2>/dev/null | head -n 1)" </dev/null 2>/dev/null |
+        sed -n 's#.*/kervax-backend:\([0-9][0-9A-Za-z.-]*\)$#\1#p' || true)
+    OLD_VER=${run_ver:-$OLD_VER}
     printf '%s\n' "$OLD_VER" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || OLD_VER=""
-    case "$(stat -c %a .env)" in
+    case "$(stat -Lc %a .env)" in
         *0) ;;
         *) chmod o-rwx .env
            echo "  его мог прочитать любой пользователь сервера, теперь только владелец и группа" ;;
@@ -824,9 +829,8 @@ db_container() {    # контейнер db панели; сбой docker compos
     printf '%s\n' "$out" | head -n 1
 }
 pre_upgrade_dump() {
-    envv() { grep "^$1=" .env | tail -n 1 | cut -d= -f2-; }
-    db_user=$(envv KERVAX_DB_USER); db_user=${db_user:-kervax}
-    db_name=$(envv KERVAX_DB_NAME); db_name=${db_name:-kervax}
+    db_user=$(env_get KERVAX_DB_USER); db_user=${db_user:-kervax}
+    db_name=$(env_get KERVAX_DB_NAME); db_name=${db_name:-kervax}
     stay="Файлы в $DIR уже на $TAG, а работающие контейнеры - еще прежнего выпуска:
   ничего не перезапущено."
     db_ct=$(db_container) || die "docker compose ps в $DIR не отработал: запущена ли база? $stay
@@ -850,7 +854,7 @@ pre_upgrade_dump() {
         done
     fi
     # пароль через окружение, а не argv: argv в ps видит любой пользователь хоста
-    PGPASSWORD=$(envv KERVAX_DB_PASSWORD)
+    PGPASSWORD=$(env_get KERVAX_DB_PASSWORD)
     export PGPASSWORD
     rev=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
         'select version_num from alembic_version' </dev/null 2>/dev/null || true)
@@ -862,7 +866,9 @@ pre_upgrade_dump() {
             unset PGPASSWORD
             return 0
         fi
-        name="pre-upgrade-$OLD_VER-$rev.dump"
+        # данные от более раннего выпуска, какого - здесь не известно
+        OLD_VER=""
+        name="pre-upgrade-schema-$rev.dump"
     else
         name="pre-upgrade-${OLD_VER:-unknown}.dump"
     fi
@@ -1167,7 +1173,8 @@ elif [ "$RATE_LIMITED" = "1" ]; then
     printf '  Панель работает, но сертификат на %s\n' "$DOMAIN"
     printf '  \033[33mне выпущен: Let'"'"'s Encrypt отказал по лимиту\033[0m (5 сертификатов на одно\n'
     printf '  имя за 168 часов — обычно так выходит после переустановок).\n'
-    printf '  Что делать: взять другое имя (--domain other.%s)\n' "$DOMAIN"
+    printf '  Что делать: взять другое имя, например other.%s: вписать его в KERVAX_DOMAIN и\n' "$DOMAIN"
+    printf '  KERVAX_PANEL_URL в %s/.env и запустить этот скрипт снова (уже стоящие агенты ходят на прежнее),\n' "$DIR"
     printf '  или подождать снятия лимита. Точное время — в логах:\n'
     printf '    docker logs %s | grep rateLimited\n' "$CADDY_CT"
     printf '  На будущее: не удаляйте /srv/caddy/data — там лежат сертификаты.\n'
