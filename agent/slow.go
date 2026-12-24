@@ -158,7 +158,30 @@ var (
 	keptBackupServer  kept[*backupServerInfo]
 	keptServices      kept[[]serviceInfo]
 	keptCts, keptPods kept[map[string]string]
+	keptPorts         kept[[]kubeNodePort]
+	keptVolumes       kept[[]kubeVolume]
+	keptRoutes        kept[kubeRouteSeen]
 )
+
+// kubeRouteSeen - домены маршрутов кластера: для web_services и по сервисам
+type kubeRouteSeen struct {
+	hosts []string
+	by    map[string]kubeRouteHosts
+}
+
+// keepKubeSections - NodePort, тома и маршруты, до которых медленный кластер не дошел: прежние, не
+// дольше staleKeep. Без них панель забыла бы, чей порт открыт и какая нода держит сайт. Признаки
+// *_complete остаются false, так что панель видит, что раздел не сегодняшний.
+func keepKubeSections(ki *kubeInfo, now time.Time) {
+	if ki == nil {
+		keptPorts, keptVolumes, keptRoutes = kept[[]kubeNodePort]{}, kept[[]kubeVolume]{}, kept[kubeRouteSeen]{}
+		return
+	}
+	ki.NodePorts, _ = keptPorts.pick(ki.NodePorts, ki.NodePortsComplete, now)
+	ki.Volumes, _ = keptVolumes.pick(ki.Volumes, ki.VolumesComplete, now)
+	rt, _ := keptRoutes.pick(kubeRouteSeen{ki.ingressHosts, ki.RouteHosts}, ki.routesRead, now)
+	ki.ingressHosts, ki.RouteHosts = rt.hosts, rt.by
+}
 
 type tcpPeers struct {
 	top   []tcpPeer

@@ -403,8 +403,14 @@ type kubeInfo struct {
 	CronJobsComplete bool `json:"cronjobs_complete"`
 	JobsComplete     bool `json:"jobs_complete"`
 	// сервисы NodePort и LoadBalancer: порты, открытые на каждой ноде кластера
-	NodePorts    []kubeNodePort `json:"nodeports,omitempty"`
-	ingressHosts []string       `json:"-"` // хосты из Ingress → вешаем на web_services, в отчёт не дублируем
+	NodePorts []kubeNodePort `json:"nodeports,omitempty"`
+	// 2.83: false - раздел не прочитан целиком (kube-api молчит, 403), в нем прежнее (keepKubeSections),
+	// часть или пусто: пропавшее из него не пропало
+	NodePortsComplete bool     `json:"nodeports_complete"`
+	VolumesComplete   bool     `json:"volumes_complete"`
+	RoutesComplete    bool     `json:"routes_complete"`
+	routesRead        bool     `json:"-"` // то же, но 403 - ответ: у старых прав kube-setup он постоянный
+	ingressHosts      []string `json:"-"` // хосты из Ingress → вешаем на web_services, в отчёт не дублируем
 	// хосты маршрутов (Ingress, HTTPRoute) по backend-сервису "ns/сервис": {"h": первые по
 	// алфавиту, "n": всего}. В алерте 5xx пода панель называет его сайты, а не голое имя
 	RouteHosts map[string]kubeRouteHosts `json:"route_hosts,omitempty"`
@@ -479,6 +485,8 @@ type kubeCronRun struct {
 	X      *int   `json:"x,omitempty"`   // код выхода контейнера
 	Log    string `json:"log,omitempty"` // строка из конца лога, похожая на ошибку, без секретов
 	Gone   bool   `json:"gone,omitempty"`
+
+	retry time.Time // лог не отдали: спросить не раньше
 }
 
 // kubeCronEv - событие CronJob, объясняющее, почему нет запусков: FailedCreate, MissSchedule,
@@ -2074,8 +2082,12 @@ func kubeRefreshRoutes(cl *http.Client, kc *kubeConf) {
 			} `json:"spec"`
 		} `json:"items"`
 	}
-	if kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1/httproutes", &hr) != nil {
-		_ = kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1beta1/httproutes", &hr)
+	err := kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1/httproutes", &hr)
+	if err != nil && !kubeSilent(err) {
+		err = kubeGet(cl, kc, "/apis/gateway.networking.k8s.io/v1beta1/httproutes", &hr)
+	}
+	if kubeSilent(err) {
+		return // таблица без половины маршрутов хуже прежней
 	}
 	for _, r := range hr.Items {
 		ns := r.Metadata.Namespace
@@ -2149,7 +2161,11 @@ func kubeRefreshRoutes(cl *http.Client, kc *kubeConf) {
 			} `json:"spec"`
 		} `json:"items"`
 	}
-	if kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &ing) == nil {
+	err = kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &ing)
+	if kubeSilent(err) {
+		return
+	}
+	if err == nil {
 		for _, it := range ing.Items {
 			for _, rule := range it.Spec.Rules {
 				if rule.HTTP == nil {
@@ -5349,6 +5365,7 @@ func collect(prev sample, until time.Time) (report, sample) {
 		r.Kube = &kubeInfo{Present: true, Flavor: kubeFlavor()}
 	}
 	now := time.Now()
+	keepKubeSections(r.Kube, now)
 	dkOK, kubeOK := dockerWhole(dk), kubeWhole(r.Kube)
 	r.BackupServer = collectBackupServer(dk)
 	if old, stale := keptBackupServer.pick(r.BackupServer, dkOK, now); stale && r.BackupServer == nil {
@@ -7312,7 +7329,8 @@ func collectKube() *kubeInfo {
 		return ki
 	}
 	cl := kubeClient(kc)
-	cl.Transport = untilTransport{cl.Transport, time.Now().Add(kubeBudget)}
+	until := time.Now().Add(kubeBudget)
+	cl.Transport = untilTransport{cl.Transport, until}
 	var ver struct {
 		GitVersion string `json:"gitVersion"`
 	}
@@ -7380,7 +7398,8 @@ func collectKube() *kubeInfo {
 	ki.Workloads = append(ki.Workloads, kubeReplicaWorkloads(cl, kc, "deployments", "Deployment")...)
 	ki.Workloads = append(ki.Workloads, kubeReplicaWorkloads(cl, kc, "statefulsets", "StatefulSet")...)
 	ki.Workloads = append(ki.Workloads, kubeDaemonsets(cl, kc)...)
-	ki.Pods, ki.PodsComplete = kubePods(cl, kc)
+	var later kubeLater // разбор падений - последним: логи пода отдает его нода, и мертвая молчит
+	ki.Pods, ki.PodsComplete = kubePods(cl, kc, &later)
 	// использование подов и нод по metrics-server, если он есть (нет - тихо без него)
 	if podUse, nodeUse := kubeMetrics(cl, kc); podUse != nil || nodeUse != nil {
 		for i := range ki.Pods {
@@ -7396,19 +7415,114 @@ func collectKube() *kubeInfo {
 	}
 	jobs, jobsOK := kubeJobList(cl, kc)
 	ki.JobsComplete = jobsOK
-	ki.CronJobs, ki.CronJobsComplete = kubeCronJobs(cl, kc, jobs, time.Now())
+	ki.CronJobs, ki.CronJobsComplete = kubeCronJobs(cl, kc, jobs, time.Now(), &later)
 	ki.FailedJobs = kubeFailedJobs(jobs, time.Now())
-	ki.NodePorts = kubeNodePorts(cl, kc)
-	ki.Volumes = kubeVolumes(cl, kc)
+	ki.NodePorts, ki.NodePortsComplete = kubeNodePorts(cl, kc)
+	ki.Volumes, ki.VolumesComplete = kubeVolumes(cl, kc)
 	// домены маршрутов кластера: стандартный Ingress + Gateway API HTTPRoute
-	ingHosts, ingRoutes := kubeIngressHosts(cl, kc)
-	gwHosts, gwRoutes := kubeGatewayHosts(cl, kc)
-	ki.ingressHosts = mergeSites(ingHosts, gwHosts)
-	// какие из них ведут на какой сервис: панель называет сайт в алерте 5xx пода
-	ki.RouteHosts = routeHostsFinal(ingRoutes, gwRoutes)
+	ingHosts, ingRoutes, ingErr := kubeIngressHosts(cl, kc)
+	gwHosts, gwRoutes, gwErr := kubeGatewayHosts(cl, kc)
+	ki.RoutesComplete = ingErr == nil && (gwErr == nil || errors.Is(gwErr, kubeCode(http.StatusNotFound)))
+	// половина маршрутов - не маршруты: по ней панель назвала бы не те сайты
+	if ki.routesRead = !kubeSilent(ingErr) && !kubeSilent(gwErr); ki.routesRead {
+		ki.ingressHosts = mergeSites(ingHosts, gwHosts)
+		// какие из них ведут на какой сервис: панель называет сайт в алерте 5xx пода
+		ki.RouteHosts = routeHostsFinal(ingRoutes, gwRoutes)
+	}
 	// куда эти домены ведут — для проверки сайтов в обход шлюза (probeSiteCluster)
 	kubeRefreshRoutes(cl, kc)
+	later.run(kc, until)
 	return ki
+}
+
+// kubeLater - разбор падений (события пода, хвост лога), отложенный до конца сбора кластера: разделы
+// отчета важнее, а лог kube-api берет у ноды пода, и если она умерла, запрос висит до таймаута.
+type kubeLater struct {
+	jobs []func(cl *http.Client)
+}
+
+const (
+	kubeLogBudget = 9 * time.Second // на весь разбор за отчет
+	kubeLogWait   = 4 * time.Second // на один запрос: две мертвые ноды за отчет, третья - в следующем
+	// столько не повторяем вопрос, который завис: и к ноде, и об этом завершении
+	kubeLogRetry = 7 * time.Minute
+	// отказ быстрее этого - не зависание (kube-api перезапускается, 429): спросим в следующем отчете
+	kubeLogSlow = time.Second
+)
+
+func (l *kubeLater) run(kc *kubeConf, until time.Time) {
+	if end := time.Now().Add(kubeLogBudget); end.Before(until) {
+		until = end
+	}
+	cl := kubeClient(kc)
+	cl.Timeout, cl.Transport = kubeLogWait, untilTransport{cl.Transport, until}
+	for _, f := range l.jobs {
+		if !time.Now().Before(until) {
+			return // не разобранное не запоминается и дождется следующего отчета
+		}
+		f(cl)
+	}
+}
+
+// Ноды, чей kubelet не отдал лог, и до какого времени их не спрашивать
+var kubeNodeMute = struct {
+	sync.Mutex
+	until map[string]time.Time
+}{until: map[string]time.Time{}}
+
+func kubeNodeMuted(node string) bool {
+	kubeNodeMute.Lock()
+	defer kubeNodeMute.Unlock()
+	t, ok := kubeNodeMute.until[node]
+	if ok && !time.Now().Before(t) {
+		delete(kubeNodeMute.until, node)
+		return false
+	}
+	return ok
+}
+
+// errNodeMuted - нода уже не отдала лог, и до конца kubeLogRetry ее не спрашиваем
+var errNodeMuted = errors.New("нода не отдает логи")
+
+// kubeHung - разбор, начатый в st, не получил ответа по делу и завис, а не отказал сразу
+func kubeHung(err error, st time.Time) bool {
+	return errors.Is(err, errNodeMuted) || kubeSilent(err) && time.Since(st) >= kubeLogSlow
+}
+
+// kubeLogTail - хвост лога пода с его ноды. Нода из kubeNodeMute - без запроса; зависла - попадает туда
+func kubeLogTail(cl *http.Client, kc *kubeConf, node, path string) (string, error) {
+	if node != "" && kubeNodeMuted(node) {
+		return "", errNodeMuted
+	}
+	st := time.Now()
+	b, err := kubeText(cl, kc, path)
+	// виновата нода, если kube-api сам сказал, что до нее не достучался, или прошел весь срок запроса.
+	// Оборванный раньше - это кончился общий срок разбора
+	took, code := time.Since(st), kubeCode(0)
+	if node != "" && kubeSilent(err) && (took >= kubeLogWait*9/10 || took >= kubeLogSlow && errors.As(err, &code)) {
+		kubeNodeMute.Lock()
+		kubeNodeMute.until[node] = time.Now().Add(kubeLogRetry)
+		kubeNodeMute.Unlock()
+	}
+	return b, err
+}
+
+func kubeText(cl *http.Client, kc *kubeConf, path string) (string, error) {
+	req, err := http.NewRequest("GET", strings.TrimRight(kc.Server, "/")+path, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+kc.Token)
+	resp, err := cl.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", kubeCode(resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	return string(b), err
 }
 
 // route_hosts: на ключ "ns/сервис" первые хосты по алфавиту и их общее число - панели хватает
@@ -7551,16 +7665,18 @@ func parseHTTPRouteHosts(d *kubeHTTPRouteList) ([]string, routeSet) {
 // прочие, где маршруты не в Ingress. Пробуем v1, затем v1beta1. Нет CRD/прав → 404 → пусто.
 // Только хосты маршрутов и имена backend-сервисов, без секретов. Требует
 // gateway.networking.k8s.io/httproutes (0.14). Второе значение - хосты по сервисам (route_hosts).
-func kubeGatewayHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet) {
-	parse := func(path string) ([]string, routeSet) {
+// Ошибка 404 - Gateway API в кластере нет.
+func kubeGatewayHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet, error) {
+	parse := func(path string) ([]string, routeSet, error) {
 		var d kubeHTTPRouteList
-		if kubeGet(cl, kc, path, &d) != nil {
-			return nil, nil
+		if err := kubeGet(cl, kc, path, &d); err != nil {
+			return nil, nil, err
 		}
-		return parseHTTPRouteHosts(&d)
+		h, r := parseHTTPRouteHosts(&d)
+		return h, r, nil
 	}
-	if h, r := parse("/apis/gateway.networking.k8s.io/v1/httproutes"); len(h) > 0 {
-		return h, r
+	if h, r, err := parse("/apis/gateway.networking.k8s.io/v1/httproutes"); len(h) > 0 || kubeSilent(err) {
+		return h, r, err
 	}
 	return parse("/apis/gateway.networking.k8s.io/v1beta1/httproutes")
 }
@@ -7632,19 +7748,20 @@ func parseIngressHosts(d *kubeIngressList) ([]string, routeSet) {
 // Требует networking.k8s.io/ingresses:list (kube-setup v0.13); на старом RBAC вернёт 403 —
 // просто отдаём пусто, не ломаемся. Только ХОСТЫ маршрутов и имена сервисов, без
 // секретов/TLS-содержимого. Второе значение - хосты по сервисам (route_hosts).
-func kubeIngressHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet) {
+func kubeIngressHosts(cl *http.Client, kc *kubeConf) ([]string, routeSet, error) {
 	var d kubeIngressList
-	if kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &d) != nil {
-		return nil, nil
+	if err := kubeGet(cl, kc, "/apis/networking.k8s.io/v1/ingresses", &d); err != nil {
+		return nil, nil, err
 	}
-	return parseIngressHosts(&d)
+	h, r := parseIngressHosts(&d)
+	return h, r, nil
 }
 
 // kubeCronJobs — расписания заданий кластера (обычно единицы). Панель по ним понимает,
 // что дамп СУБД уже настроен, и следит за прогонами. Требует batch/cronjobs:get,list (kube-setup v2);
 // на старом RBAC запрос вернёт 403 и мы просто отдадим пусто — не ломаемся.
 // Второе значение - список прочитан целиком: без него пустой кластер не отличить от 403.
-func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Time) ([]kubeCronJob, bool) {
+func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Time, later *kubeLater) ([]kubeCronJob, bool) {
 	var d struct {
 		Metadata struct {
 			Continue string `json:"continue"`
@@ -7716,7 +7833,7 @@ func kubeCronJobs(cl *http.Client, kc *kubeConf, jobs []kubeJobItem, now time.Ti
 		if e, ok := evs[key]; ok {
 			cj.Ev = &e
 		}
-		cj.Last = kubeCronLast(cl, kc, cj, byCron[key], done[key], &lookups)
+		cj.Last = kubeCronLast(kc, cj, byCron[key], done[key], &lookups, later)
 		out = append(out, cj)
 	}
 	kubeCronForget(keep)
@@ -7847,8 +7964,9 @@ func kubeCronForget(keep map[string]bool) {
 // запроса): разом упавший десяток CronJob добирается в следующих отчетах
 const kubeCronLookups = 4
 
-// kubeCronLast - последний прогон CronJob: чем кончился, у упавшего - под, код и строка лога
-func kubeCronLast(cl *http.Client, kc *kubeConf, cj kubeCronJob, jobs []kubeJobItem, done kubeCronDone, lookups *int) *kubeCronRun {
+// kubeCronLast - последний прогон CronJob: чем кончился, у упавшего - под, код и строка лога (их
+// дописывает later)
+func kubeCronLast(kc *kubeConf, cj kubeCronJob, jobs []kubeJobItem, done kubeCronDone, lookups *int, later *kubeLater) *kubeCronRun {
 	key := cj.NS + "/" + cj.Name
 	kubeCronMu.Lock()
 	mem, known := kubeCronFail[key]
@@ -7874,52 +7992,55 @@ func kubeCronLast(cl *http.Client, kc *kubeConf, cj kubeCronJob, jobs []kubeJobI
 		return &r
 	}
 	if known && mem.Job == r.Job {
-		return &mem
+		if mem.retry.IsZero() || time.Now().Before(mem.retry) {
+			return &mem
+		}
+		r = mem // что узнали раньше, не теряем: лог спросим еще раз
 	}
 	if *lookups >= kubeCronLookups {
 		return &r
 	}
 	*lookups++
-	kubeCronPod(cl, kc, cj.NS, &r)
-	kubeCronMu.Lock()
-	kubeCronFail[key] = r
-	kubeCronMu.Unlock()
+	later.jobs = append(later.jobs, func(cl *http.Client) {
+		st := time.Now()
+		err := kubeCronPod(cl, kc, cj.NS, &r)
+		if r.retry = (time.Time{}); kubeSilent(err) {
+			if !kubeHung(err, st) {
+				return // отказал сразу - спросим в следующем отчете
+			}
+			r.retry = time.Now().Add(kubeLogRetry)
+		}
+		kubeCronMu.Lock()
+		kubeCronFail[key] = r
+		kubeCronMu.Unlock()
+	})
 	return &r
 }
 
 // kubeCronPod - под упавшего Job: его причина (OOMKilled, ImagePullBackOff, Evicted), код выхода
 // и строка из конца лога. Секреты из строки вырезаются: она уходит в отчет и в алерт
-func kubeCronPod(cl *http.Client, kc *kubeConf, ns string, r *kubeCronRun) {
+func kubeCronPod(cl *http.Client, kc *kubeConf, ns string, r *kubeCronRun) error {
 	var d struct{ Items []kubeJobPod }
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=%s", url.PathEscape(ns), url.QueryEscape("job-name="+r.Job))
-	if kubeGet(cl, kc, path, &d) != nil {
-		return
+	if err := kubeGet(cl, kc, path, &d); err != nil {
+		return err
 	}
-	cname := cronPodCause(d.Items, r)
+	cname, node := cronPodCause(d.Items, r)
 	if cname == "" {
-		return // контейнер не запускался (образ не скачался): лога нет
+		return nil // контейнер не запускался (образ не скачался): лога нет
 	}
-	lp := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?tailLines=40&container=%s",
-		url.PathEscape(ns), url.PathEscape(r.Pod), url.QueryEscape(cname))
-	req, err := http.NewRequest("GET", strings.TrimRight(kc.Server, "/")+lp, nil)
+	out, err := kubeLogTail(cl, kc, node, fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?tailLines=40&container=%s",
+		url.PathEscape(ns), url.PathEscape(r.Pod), url.QueryEscape(cname)))
 	if err != nil {
-		return
+		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+kc.Token)
-	resp, err := cl.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	r.Log = scrubSecrets(prevLogLine(string(b)))
+	r.Log = prevLogLine(out)
+	return nil
 }
 
 type kubeJobPod struct {
 	Metadata struct{ Name, CreationTimestamp string }
+	Spec     struct{ NodeName string }
 	Status   struct {
 		Reason            string
 		ContainerStatuses []struct {
@@ -7936,10 +8057,10 @@ type kubeJobPod struct {
 }
 
 // cronPodCause - причина по последнему поду Job (при backoffLimit их несколько, важна последняя
-// попытка): Evicted, ImagePullBackOff, OOMKilled, код выхода. Возвращает контейнер, чей лог читать
-func cronPodCause(pods []kubeJobPod, r *kubeCronRun) string {
+// попытка): Evicted, ImagePullBackOff, OOMKilled, код выхода. Возвращает контейнер, чей лог читать, и ноду пода
+func cronPodCause(pods []kubeJobPod, r *kubeCronRun) (string, string) {
 	if len(pods) == 0 {
-		return ""
+		return "", ""
 	}
 	best := 0
 	for i, p := range pods {
@@ -7966,7 +8087,7 @@ func cronPodCause(pods []kubeJobPod, r *kubeCronRun) string {
 			}
 		}
 	}
-	return cname
+	return cname, p.Spec.NodeName
 }
 
 // kubeCronDone - из события SawCompletedJob: каким кончился Job, даже если его уже удалили
@@ -8213,7 +8334,7 @@ func sshpassOpt(w string) (out string, next, pass bool) {
 // том на nfs/csi живёт вне ноды, и файловый бэкап его не заберёт в принципе.
 // Требует "" persistentvolumes:get,list (kube-setup v3); на старом RBAC вернётся 403 —
 // отдаём пусто и не ломаемся, как и с cronjobs.
-func kubeVolumes(cl *http.Client, kc *kubeConf) []kubeVolume {
+func kubeVolumes(cl *http.Client, kc *kubeConf) ([]kubeVolume, bool) {
 	var d struct {
 		Items []struct {
 			Metadata struct{ Name string }
@@ -8239,7 +8360,7 @@ func kubeVolumes(cl *http.Client, kc *kubeConf) []kubeVolume {
 		}
 	}
 	if kubeGet(cl, kc, "/api/v1/persistentvolumes", &d) != nil {
-		return nil
+		return nil, false
 	}
 	out := make([]kubeVolume, 0, len(d.Items))
 	for _, v := range d.Items {
@@ -8275,7 +8396,7 @@ func kubeVolumes(cl *http.Client, kc *kubeConf) []kubeVolume {
 		}
 		out = append(out, kv)
 	}
-	return out
+	return out, d.Items != nil
 }
 
 // kubeReplicaWorkloads — Deployment/StatefulSet: desired=spec.replicas, ready=status.readyReplicas.
@@ -8348,7 +8469,7 @@ func secretVarLike(n string) bool {
 	return false
 }
 
-func kubePods(cl *http.Client, kc *kubeConf) ([]kubePod, bool) {
+func kubePods(cl *http.Client, kc *kubeConf, later *kubeLater) ([]kubePod, bool) {
 	var d struct {
 		Metadata struct {
 			Continue string `json:"continue"`
@@ -8523,7 +8644,7 @@ func kubePods(cl *http.Client, kc *kubeConf) ([]kubePod, bool) {
 					kp.Last.Lim = c.Resources.Limits["memory"]
 				}
 			}
-			kubeLastExtra(cl, kc, &kp, now, &lookups)
+			kubeLastExtra(kc, &kp, now, &lookups, later)
 		}
 		kp.Ready = ready && p.Status.Phase == "Running"
 		out = append(out, kp)
@@ -8551,9 +8672,15 @@ const kubeLastLookups = 6
 // текущим отчетом и в конце его становится kubeLastSeen, поэтому ушедшие поды забываются.
 var (
 	kubeLastMu   sync.Mutex
-	kubeLastSeen = map[string]kubeLast{}
-	kubeLastNew  = map[string]kubeLast{}
+	kubeLastSeen = map[string]kubeLastMem{}
+	kubeLastNew  = map[string]kubeLastMem{}
 )
+
+// kubeLastMem - что нашли по завершению; retry - kube-api или нода не ответили, спросить не раньше
+type kubeLastMem struct {
+	kubeLast
+	retry time.Time
+}
 
 type kubeEvent struct {
 	Reason, Message, LastTimestamp, EventTime string
@@ -8561,40 +8688,54 @@ type kubeEvent struct {
 
 // kubeLastExtra дополняет прошлое завершение событиями пода (убит по пробе) и строкой из конца лога
 // прошлого запуска. Только для свежих завершений (события в кластере живут час) и один раз на
-// каждое: дальше берется из kubeLastSeen. Не ответил kube-api - пустое не запоминаем и спросим в
-// следующем отчете.
-func kubeLastExtra(cl *http.Client, kc *kubeConf, kp *kubePod, now time.Time, lookups *int) {
+// каждое: дальше берется из kubeLastSeen. Спрашивает later, когда разделы отчета уже собраны. Сразу
+// отказали - пустое не запоминаем и спросим в следующем отчете, зависли - через kubeLogRetry.
+func kubeLastExtra(kc *kubeConf, kp *kubePod, now time.Time, lookups *int, later *kubeLater) {
 	l := kp.Last
 	key := kp.uid + "/" + l.C + "/" + strconv.FormatInt(l.T, 10)
 	kubeLastMu.Lock()
 	got, ok := kubeLastSeen[key]
-	kubeLastMu.Unlock()
-	if !ok {
-		if l.T == 0 || now.Sub(time.Unix(l.T, 0)) > time.Hour || *lookups >= kubeLastLookups {
-			return
-		}
-		*lookups++
-		got = kubeLast{}
-		var evErr, logErr error
-		got.Probe, got.PMsg, evErr = kubeProbeKill(cl, kc, kp.NS, kp.Name, l.C, time.Unix(l.T, 0))
-		if l.R != "OOMKilled" {
-			got.Log, logErr = kubePrevLogLine(cl, kc, kp.NS, kp.Name, l.C)
-		}
-		if kubeSilent(evErr) || kubeSilent(logErr) {
-			l.Probe, l.PMsg, l.Log = got.Probe, got.PMsg, got.Log
-			return
-		}
+	if ok {
+		kubeLastNew[key] = got
 	}
-	kubeLastMu.Lock()
-	kubeLastNew[key] = got
 	kubeLastMu.Unlock()
 	l.Probe, l.PMsg, l.Log = got.Probe, got.PMsg, got.Log
+	if ok && (got.retry.IsZero() || now.Before(got.retry)) ||
+		l.T == 0 || now.Sub(time.Unix(l.T, 0)) > time.Hour || *lookups >= kubeLastLookups {
+		return
+	}
+	*lookups++
+	ns, name, node := kp.NS, kp.Name, kp.Node
+	later.jobs = append(later.jobs, func(cl *http.Client) {
+		st := time.Now()
+		var logErr error
+		probe, pmsg, evErr := kubeProbeKill(cl, kc, ns, name, l.C, time.Unix(l.T, 0))
+		if evErr == nil {
+			l.Probe, l.PMsg = probe, pmsg
+		}
+		if l.R != "OOMKilled" {
+			var line string
+			if line, logErr = kubePrevLogLine(cl, kc, node, ns, name, l.C); logErr == nil {
+				l.Log = line
+			}
+		}
+		mem := kubeLastMem{kubeLast: kubeLast{Probe: l.Probe, PMsg: l.PMsg, Log: l.Log}}
+		if kubeSilent(evErr) || kubeSilent(logErr) {
+			if !kubeHung(evErr, st) && !kubeHung(logErr, st) {
+				return
+			}
+			mem.retry = time.Now().Add(kubeLogRetry)
+		}
+		kubeLastMu.Lock()
+		kubeLastSeen[key] = mem
+		kubeLastMu.Unlock()
+	})
 }
 
 // kubeLastRotate - конец разбора подов: завершения подов, которых больше нет, забываем
 func kubeLastRotate() {
 	kubeLastMu.Lock()
-	kubeLastSeen, kubeLastNew = kubeLastNew, map[string]kubeLast{}
+	kubeLastSeen, kubeLastNew = kubeLastNew, map[string]kubeLastMem{}
 	kubeLastMu.Unlock()
 }
 
@@ -8655,24 +8796,10 @@ func probeKillOf(items []kubeEvent, c string, fin time.Time) (string, string) {
 }
 
 // kubePrevLogLine - строка из конца лога прошлого запуска, с которой процесс вышел
-func kubePrevLogLine(cl *http.Client, kc *kubeConf, ns, pod, c string) (string, error) {
-	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?previous=true&tailLines=40&container=%s",
-		url.PathEscape(ns), url.PathEscape(pod), url.QueryEscape(c))
-	req, err := http.NewRequest("GET", strings.TrimRight(kc.Server, "/")+path, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+kc.Token)
-	resp, err := cl.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", kubeCode(resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	return prevLogLine(string(b)), err
+func kubePrevLogLine(cl *http.Client, kc *kubeConf, node, ns, pod, c string) (string, error) {
+	b, err := kubeLogTail(cl, kc, node, fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?previous=true&tailLines=40&container=%s",
+		url.PathEscape(ns), url.PathEscape(pod), url.QueryEscape(c)))
+	return prevLogLine(b), err
 }
 
 var (
@@ -12250,7 +12377,7 @@ func kubeFailedJobs(jobs []kubeJobItem, now time.Time) []kubeJob {
 }
 
 // kubeNodePorts - порты сервисов NodePort и LoadBalancer: они открыты на каждой ноде кластера
-func kubeNodePorts(cl *http.Client, kc *kubeConf) []kubeNodePort {
+func kubeNodePorts(cl *http.Client, kc *kubeConf) ([]kubeNodePort, bool) {
 	var d struct {
 		Items []struct {
 			Metadata struct{ Name, Namespace string }
@@ -12265,7 +12392,7 @@ func kubeNodePorts(cl *http.Client, kc *kubeConf) []kubeNodePort {
 		}
 	}
 	if kubeGet(cl, kc, "/api/v1/services", &d) != nil {
-		return nil
+		return nil, false
 	}
 	var out []kubeNodePort
 	for _, s := range d.Items {
@@ -12280,10 +12407,10 @@ func kubeNodePorts(cl *http.Client, kc *kubeConf) []kubeNodePort {
 				Port: p.Port, NodePort: p.NodePort, Proto: p.Protocol})
 		}
 		if len(out) >= 100 {
-			break
+			return out, false
 		}
 	}
-	return out
+	return out, d.Items != nil
 }
 
 // Связь с другими серверами (агент 2.31). Панель присылает адреса host:port, агент раз в
