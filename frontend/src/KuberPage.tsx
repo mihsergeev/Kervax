@@ -40,7 +40,7 @@ import { kindLabel, KUBE_WORK_KINDS, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
 import { CountryFlag } from './CountryFlag'
 import { fmtBytes } from './units'
-import { ipHit, memLimChip, quietMode, shortList, sinceShort, srvIps, srvIssues, srvMuted } from './serverUtils'
+import { kubeCount, podCounts, ipHit, memLimChip, quietMode, shortList, sinceShort, srvIps, srvIssues, srvMuted } from './serverUtils'
 import { EnrollModal, fmtRel, InstallModal } from './ServersPage'
 import { OfflineNote, CardNav, FreshChip, hushItems, markMuted, OvAreas, OvRows, secInfoOf, type OvRow, type SecDef, type SecInfo, type SecItem } from './cardLayout'
 import { NetTile, TileFilterChip, useTileFilter } from './NetLinks'
@@ -130,13 +130,6 @@ function workloadTone(w: KubeWorkload): string {
   if (w.ready >= w.desired) return 't-up'
   if (w.ready === 0) return 't-down'
   return 't-degraded'
-}
-// Завершённые Job/CronJob-поды (Succeeded/Failed) — история, НЕ считаем «должны бежать».
-// active = поды, которые должны работать; running = из них реально Running+ready.
-function podCounts(pods: KubePod[]): { running: number; active: number } {
-  const active = pods.filter((p) => !podFinished(p))
-  const running = active.filter((p) => p.phase === 'Running' && p.ready).length
-  return { running, active: active.length }
 }
 
 type KAction = 'rollout_restart' | 'delete_pod' | 'logs' | 'logs_prev'
@@ -1875,8 +1868,7 @@ export function KuberPage({
   const nReady = nAll.filter((n) => n.ready).length
   const nPress = nAll.filter((n) => n.ready && (n.pressure ?? []).length > 0).length
   const nUnmon = live.reduce((n, { s }) => n + (s.kube_unmonitored ?? []).length, 0)
-  const pAll = live.flatMap(({ d }) => (d.access ? d.pods ?? [] : []))
-  const { running: pRun, active: pAct } = podCounts(pAll)
+  const { pods: pAll, running: pRun, active: pAct } = kubeCount(servers ?? [])
   const pBad = pAll.filter((p) => !podFinished(p) && podTone(p) === 't-down').length
   const reach = subOf(
     noAccHosts.length > 0 && t('без доступа: {list}', { list: names(noAccHosts) }),

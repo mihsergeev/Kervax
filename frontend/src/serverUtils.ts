@@ -1,4 +1,5 @@
-import type { AlertMode, BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
+import { podFinished } from './api'
+import type { KubePod, AlertMode, BackupAudit, BackupInfo, BackupTarget, KnownIssue, DiskHealth, DiskUsage, DockerRisk, MemLimitItem, MemLimitSnap, Server, ServerReport, ServicesMuted, UnitsBlock, WebRate } from './api'
 import { uiLocale, tr } from './i18n'
 import { fmtBytes } from './units'
 
@@ -510,4 +511,26 @@ export function memLimChip(x: MemLimitItem | undefined, t: (k: string, p?: Recor
     label: t('у лимита памяти {l}', { l: limText(x.v.lim) }),
     title: `${memLimFacts(x.v, t)} - ${t('тормозит, но не падает. Подробности - в карточке сервера, раздел Память')}`,
   }
+}
+
+// Сколько запущено в Docker и Kubernetes - одним счетом для главной и списков. Только ноды на связи:
+// у молчащих данные старые, и "запущено 20" по ним было бы неправдой. hosts - все ноды раздела
+export function dockerCount(servers: Server[]) {
+  const hosts = servers.filter((s) => s.last_report?.docker?.present)
+  const live = hosts.filter((s) => s.online)
+  const all = live.flatMap((s) => s.last_report?.docker?.containers ?? [])
+  return { hosts, live, all, running: all.filter((c) => c.state === 'running').length }
+}
+
+// Отработавшие поды Job и CronJob - история, в счет не идут. active - должны работать, running - из
+// них работают и готовы
+export function podCounts(pods: KubePod[]): { running: number; active: number } {
+  const active = pods.filter((p) => !podFinished(p))
+  return { running: active.filter((p) => p.phase === 'Running' && p.ready).length, active: active.length }
+}
+export function kubeCount(servers: Server[]) {
+  const hosts = servers.filter((s) => s.last_report?.kube?.present)
+  const live = hosts.filter((s) => s.online)
+  const pods = live.flatMap((s) => (s.last_report?.kube?.access ? s.last_report.kube.pods ?? [] : []))
+  return { hosts, live, pods, ...podCounts(pods) }
 }

@@ -26,7 +26,7 @@ import {
   type KnownIssue,
 } from './api'
 import type { Section } from './App'
-import { backupAlive, backupDest, backupDestWhere, backupWindowNote, dbAuditNames, knownText, dockRiskText, knownActive, proxyBuilt, shortList, sinceShort, srvIssues, srvKnown, srvServicesMuted, knownMeta, tallyTile, type TallyTile } from './serverUtils'
+import { dockerCount, kubeCount, backupAlive, backupDest, backupDestWhere, backupWindowNote, dbAuditNames, knownText, dockRiskText, knownActive, proxyBuilt, shortList, sinceShort, srvIssues, srvKnown, srvServicesMuted, knownMeta, tallyTile, type TallyTile } from './serverUtils'
 import { RecheckButton, RecheckSummary, recheckKey, recheckUnavailable, useAlertRechecks, type RecheckRef } from './AlertRecheck'
 import { KnownDialog } from './KnownDialog'
 import { FIX_KINDS } from './FixedDialog'
@@ -836,11 +836,12 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
   // отказ самообновления, пока идет раскатка, виден в строке агента по ноде - без повтора
   const fleet = allActions.filter((x) => x.fleet && !(fleetRun.agent && x.key.startsWith('adv-')))
   const actionRows = groupActs(allActions.filter((x) => !x.fleet))
-  const dockerHosts = srvList.filter((s) => s.last_report?.docker?.present && s.last_report.docker.access)
-  const dockerRunning = dockerHosts.reduce((n, s) => n + (s.last_report?.docker?.containers?.filter((c) => c.state === 'running').length ?? 0), 0)
+  const docker = dockerCount(srvList)
   const dockerProbs = dockerProblems(srvList, t)
-  const kubeHosts = srvList.filter((s) => s.last_report?.kube?.present && s.last_report.kube.access)
-  const kubePods = kubeHosts.reduce((n, s) => n + (s.last_report?.kube?.pods?.filter((p) => p.phase === 'Running').length ?? 0), 0)
+  const kube = kubeCount(srvList)
+  // ноды есть, а на связи ни одной: "запущено: 0" читалось бы как "все упало"
+  const countText = (c: { hosts: Server[]; live: Server[] }, text: string) =>
+    c.hosts.length && !c.live.length ? t('свежих данных нет') : text
   const backupClients = srvList.filter((s) => backupAlive(s.last_report?.backup))
   const backupServers = srvList.filter((s) => s.last_report?.backup_server?.present)
   const backupProbs = backupProblems(srvList, t)
@@ -1408,10 +1409,10 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     { area: 'sites', label: t('Сайты'), icon: <IconSites />, summary: siteSummary, title: siteDetails, total: ov?.total ?? 0 },
     { area: 'servers', label: t(showServicesTile ? 'Сервисы' : 'Серверы'), icon: <IconServers />, total: srvTotal,
       summary: servers ? showServicesTile ? '' : t('онлайн {n} из {total}', { n: srvOnline, total: srvTotal }) : loadingText },
-    { area: 'docker', label: 'Docker', icon: <IconDocker />, total: dockerHosts.length,
-      summary: servers ? t('запущено: {n}', { n: dockerRunning }) : loadingText },
-    { area: 'kuber', label: 'Kubernetes', icon: <IconKube />, total: kubeHosts.length,
-      summary: servers ? t('подов: {n}', { n: kubePods }) : loadingText },
+    { area: 'docker', label: 'Docker', icon: <IconDocker />, total: docker.hosts.length,
+      summary: servers ? countText(docker, t('запущено: {n}', { n: docker.running })) : loadingText },
+    { area: 'kuber', label: 'Kubernetes', icon: <IconKube />, total: kube.hosts.length,
+      summary: servers ? countText(kube, t('подов: {n}', { n: kube.running })) : loadingText },
     { area: 'backups', label: t('Бэкапы'), icon: <IconBackups />, total: backupClients.length + backupServers.length,
       summary: servers ? t('под бэкапом: {n}', { n: backupClients.length }) : loadingText,
       title: servers ? t('серверов бэкапа: {n}', { n: backupServers.length }) : undefined },

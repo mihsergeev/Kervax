@@ -29,7 +29,7 @@ import { DOCKRISK_MUTE, NOBOOT_MUTE, RESTARTS_DAY_MIN } from './mutes'
 import { OsIcon } from './osIcon'
 import { CountryFlag } from './CountryFlag'
 import { FixSteps, useFixDone } from './FixSteps'
-import { dockRiskText, memLimChip, proxyBuilt, quietMode, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
+import { dockerCount, dockRiskText, memLimChip, proxyBuilt, quietMode, shortList, srvIpHit, srvIssues, srvMuted } from './serverUtils'
 import { fmtRel } from './ServersPage'
 import { cleanText, CONTAINER_RE, shq } from './shell'
 import { HelperHostWarning, helperCmd, hostOf } from './FleetUpdate'
@@ -1613,8 +1613,7 @@ export function DockerPage({
   const names = (xs: DHost[]) => shortList(xs.map(({ s }) => s.name), t, 2)
   const offHosts = allHosts.filter(({ s }) => !s.online)
   const noAccHosts = live.filter(({ d }) => !d.access)
-  const cAll = live.flatMap(({ d }) => d.containers ?? [])
-  const totalRunning = cAll.filter((c) => c.state === 'running').length
+  const { all: cAll, running: totalRunning } = dockerCount(servers ?? [])
   const reach = subOf(
     noAccHosts.length > 0 && t('без доступа: {list}', { list: names(noAccHosts) }),
     offHosts.length > 0 && t('не на связи: {list}', { list: names(offHosts) }),
