@@ -125,6 +125,8 @@ fi
 #       other reason restic gives is passed on now.
 #       A prune script whose retention was changed by hand to something the new script would lose
 #       (--keep-yearly, a second KEEP=, a variable) is left as it is and named by regen-prune.
+#       A restic check running next to the cleanup makes it busy, not failed; prune-suspects shows
+#       the host of every snapshot.
 KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new

@@ -220,6 +220,12 @@ AGENT_USER=kervax
 #       The probe before a PostgreSQL dump is enabled runs the commands of the dump itself.
 #       A list of backup paths changed by hand is no longer read as an empty one and written over: the
 #       helper says so and leaves it. Turning off a dump whose directory is not known keeps the files.
+#       k3s on SQLite is told from etcd by db/etcd/member. A dump that itself takes the disk below the
+#       threshold is still taken while it surely fits (warn: space). Enabled again without a number, a
+#       dump keeps its KEEP. A second run of a slot waits an hour, not forever (busy). Grants and
+#       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
+#       dump cannot be judged (code: not_in_backup, newer, not_yet) instead of failing every one. The
+#       runner notices an unmounted disk also when something was written into its directory.
 KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
@@ -2925,8 +2931,8 @@ cmd_get_config() {
     error_why="${error_ts#*$'\t'}"; error_ts="${error_ts%%$'\t'*}"
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
     case "$error_why" in memory|frozen|nodb|stopped|gone|busy) ;; *) error_why="" ;; esac
-    # warn: what the last dump had to leave out (routines events dbprops); legacy: why the script of
-    # this slot was not brought up to date (edited, unsafe, foreign, target, failed)
+    # warn: what the last dump had to leave out (routines events dbprops), or space: it was taken with
+    # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed)
     warn="$(head -c 64 "$DUMPS_D/$slot.warn" 2>/dev/null | head -n 1 | tr -cd 'a-z ' || true)"
     legacy="$(head -c 32 "$DUMPS_D/$slot.legacy" 2>/dev/null | head -n 1 | tr -cd 'a-z' || true)"
     dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$SF_N,\"size_bytes\":$SF_SIZE,\"last_ts\":$SF_TS,\"keep\":$dkeep,\"min_free_pct\":$dminfree,\"dir\":\"$(json_escape "$(slot_val "$slot" dir)")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts,\"error_why\":\"$error_why\",\"warn\":\"$warn\",\"legacy\":\"$legacy\"}"
