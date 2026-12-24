@@ -254,7 +254,8 @@ def test_every_rule_names_a_real_alert_and_field():
     assert not {k for v in unobserved._KINDS.values() for k in v.split()} - set(SERVER_ALERT_KINDS)
     assert not [p for p in ("docker.version", "docker.containers.img_ver", "autoban.store", "backup.mode")
                 if unobserved.kinds({INGEST_KEY: [p]})]
-    assert unobserved.kinds({"uncollected": ["backup"]}) == set(unobserved.BACKUP)
+    assert unobserved.kinds({"uncollected": ["backup", [], "llm"]}) == set(unobserved.BACKUP)
+    assert "disk" in unobserved.kinds({"uncollected": ["disks"]}) and not unobserved.kinds({"uncollected": 5})
 
 
 def test_fixed_check_does_not_call_unseen_fixed():

@@ -29,7 +29,7 @@ from app import alerts, audit, backup, backup_growth, checks as checks_exec, cus
 from app import backup_command_result, backup_state, backup_verify
 from app import bg_tasks, instance_lock
 from app.dump_lifecycle import dump_paused, paused_dump_targets
-from app import report_data, report_progress, report_refused, unobserved
+from app import report_data, report_progress
 from app import backup_transfer, bsrv_mirror
 from app import home_mute, kube_coverage, os_support
 from app import mute_watch
@@ -49,6 +49,7 @@ from app import docker_risk
 from app import gpu as gpu_mod
 from app import windows_services
 from app import llm_lat
+from app import report_refused, unobserved
 from app import qdrant_watch
 from app import queue_watch
 from app import workers as workers_mod
@@ -9831,9 +9832,9 @@ async def _evaluate_servers_serial(
         # наличии restart-policy, держится ≥ sustain). Многоинстансно — своё состояние
         # на контейнер в alert_state["docker"][name]. Только онлайн-серверы с доступом к
         # сокету (у оффлайна данные протухли — это покрывает offline-алерт).
-        dk = (s.last_report or {}).get("docker") or {}
+        dk = {} if blind & {"docker_down", "docker_loop"} else (s.last_report or {}).get("docker") or {}
         online_now = seen_online(s, now)
-        if dk.get("access") and online_now and (dk.get("containers") or []) and not blind & {"docker_down", "docker_loop"}:
+        if dk.get("access") and online_now and (dk.get("containers") or []):
             r_down, r_loop = rules.get("docker_down"), rules.get("docker_loop")
             _ss = getattr(s, "alert_sustain_seconds", None)
             sustain_s = _SUSTAIN_DEFAULT if _ss is None else max(int(_ss), 0)
@@ -10044,10 +10045,9 @@ async def _evaluate_servers_serial(
         # Очереди RabbitMQ: алертим те, что переросли свой порог. Состояние — на
         # КАЖДУЮ очередь: очередей десятки, и одна разбухшая не должна глушить
         # остальные, а вернувшаяся в норму обязана дать отбой сама по себе.
-        qr = rules.get("queue")
+        qr = None if "queue" in blind else rules.get("queue")
         # под заглушкой сервисных (svc_mute) блок идет ради отбоя объявленного, новое не шлется
-        if (online_now and "queue" not in blind and qr and qr["enabled"] and "queue" not in own_mutes
-                and _rule_scope_ok(qr, s)):
+        if online_now and qr and qr["enabled"] and "queue" not in own_mutes and _rule_scope_ok(qr, s):
             qstate = dict(st.get("queues") or {})
             # с какого момента очередь подряд выше порога: глубина у порога давала тревогу и отбой на
             # соседних тиках (у queue_stuck это лечили выдержкой в 1.8.9)
