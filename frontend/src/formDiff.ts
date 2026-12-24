@@ -43,45 +43,67 @@ export function mergeForm<T extends object>(mine: T, base: T, fresh: T, lists: {
 
 // Записанное значение рядом с живыми данными (опрос списка, отчет ноды). После записи живые данные
 // еще какое-то время старые, и сравнивать с ними нельзя: своя же правка выглядела бы чужой, и
-// следующая запись вернула бы убранное или потеряла добавленное. Поэтому верим записанному (now),
-// пока живое значение не изменится с момента записи (seen). stale - значения до последней записи:
-// отчет, снятый между двумя записями, несет первую из них и о второй ничего не знает
-export type Known<T> = { now: T; seen: string; stale: string[] }
-export const knownOf = <T,>(live: T, norm: (x: T) => string): Known<T> => ({ now: live, seen: norm(live), stale: [] })
-export function knownStep<T>(k: Known<T>, live: T, norm: (x: T) => string): Known<T> {
-  const s = norm(live)
-  if (s === k.seen) return k
-  if (s === norm(k.now)) return { now: live, seen: s, stale: [] }
-  return k.stale.includes(s) ? { ...k, seen: s } : { now: live, seen: s, stale: [] }
+// следующая запись вернула бы убранное или потеряла добавленное. Поэтому после записи верим
+// записанному (now), пока не придут данные, которые точно новее нее (wait). Судить по значению
+// нельзя: добавили, убрали, а потом то же самое добавил другой - выглядит как старый отчет.
+// Mark - откуда значение: req - каким запросом прочитано (readMark.ts), rep - когда панель приняла
+// отчет ноды, мс; у строки БД его нет, и ей хватает запроса, начатого после записи
+export type Mark = { req: number; rep?: number }
+export type Known<T> = { now: T; hist: T[]; wait: { req: number; base?: number; first?: number } | null }
+// Отчет новее записи - принятый не раньше чем через HOLD после первого, который точно пришел после
+// нее: helper обновляет backup-config.json уже после ответа на команду, а cron - раз в минуту. Обе
+// метки ставит панель (last_seen): часы ноды и браузера не участвуют
+export const HOLD = 90_000
+export const knownOf = <T,>(live: T): Known<T> => ({ now: live, hist: [], wait: null })
+export function knownStep<T>(k: Known<T>, live: T, mark: Mark, spec: LiveSpec<T>): Known<T> {
+  const w = k.wait
+  if (!w) return spec.norm(live) === spec.norm(k.now) ? k : knownOf(live)
+  if (mark.req < w.req) return k
+  const { rep } = mark
+  if (rep === undefined || (w.first !== undefined && rep - w.first >= HOLD)) return knownOf(live)
+  const wait = w.base === undefined ? { ...w, base: rep } : w.first === undefined && rep !== w.base ? { ...w, first: rep } : w
+  const now = heardValue(spec.norm)(k.now, k.hist, live)
+  const same = spec.norm(now) === spec.norm(k.now)
+  return same && wait === w ? k : { ...k, wait, now: same ? k.now : now }
 }
-export const knownSaved = <T,>(k: Known<T>, written: T, norm: (x: T) => string): Known<T> =>
-  ({ now: written, seen: k.seen, stale: [...k.stale, norm(k.now)] })
+// req - номер, выданный после ответа на запись (nextReq)
+export const knownSaved = <T,>(k: Known<T>, written: T, req: number): Known<T> =>
+  ({ now: written, hist: [...k.hist, k.now], wait: { req } })
+
+// Отчет, про который неизвестно, до записи он снят или после. hist - что было до последней записи:
+// свое старое в нем ничего не значит, а чего там не было никогда - чужая правка
+const heardValue = <T,>(norm: (x: T) => string) => (now: T, hist: T[], fresh: T): T =>
+  hist.some((x) => norm(x) === norm(fresh)) ? now : fresh
 
 // Поле, которое правят рядом с живыми данными: пока его не трогали, видно нынешнее значение, а
 // тронутое сравнивается с нынешним, а не с тем, что было на открытии. from - с чего начали правку.
 // norm - чем живые значения отличаются, shown - что из значения сейчас правят (по умолчанию все),
 // merge - как у списка сложить свою правку с чужой
 export type Live<T> = { v: T; from: T; known: Known<T> }
-export type LiveSpec<T> = { norm: (x: T) => string; shown?: (x: T) => string; merge?: (mine: T, base: T, fresh: T) => T }
-export const liveOf = <T,>(live: T, spec: LiveSpec<T>): Live<T> => ({ v: live, from: live, known: knownOf(live, spec.norm) })
+export type LiveSpec<T> = {
+  norm: (x: T) => string
+  shown?: (x: T) => string
+  merge?: (mine: T, base: T, fresh: T) => T
+}
+export const liveOf = <T,>(live: T): Live<T> => ({ v: live, from: live, known: knownOf(live) })
 // что уйдет на запись
 export const liveOut = <T,>(s: Live<T>, spec: LiveSpec<T>): T => (spec.merge ? spec.merge(s.v, s.from, s.known.now) : s.v)
 export function liveDirty<T>(s: Live<T>, spec: LiveSpec<T>): boolean {
   const shown = spec.shown ?? spec.norm
   return shown(liveOut(s, spec)) !== shown(s.known.now)
 }
-export function liveStep<T>(s: Live<T>, live: T, spec: LiveSpec<T>): Live<T> {
-  const known = knownStep(s.known, live, spec.norm)
+export function liveStep<T>(s: Live<T>, live: T, mark: Mark, spec: LiveSpec<T>): Live<T> {
+  const known = knownStep(s.known, live, mark, spec)
   if (known === s.known) return s
   const next = { ...s, known }
   // правки нет (или она уже записана) - значение берется нынешнее
   return liveDirty(s, spec) && liveDirty(next, spec) ? next : { v: known.now, from: known.now, known }
 }
 // записано written, а в поле при отправке было sent: набранное, пока шла запись, остается
-export function liveSaved<T>(s: Live<T>, sent: T, written: T, spec: LiveSpec<T>): Live<T> {
+export function liveSaved<T>(s: Live<T>, sent: T, written: T, req: number, spec: LiveSpec<T>): Live<T> {
   const shown = spec.shown ?? spec.norm
   const v = shown(s.v) === shown(sent) ? written : spec.merge ? spec.merge(s.v, sent, written) : s.v
-  return { v, from: written, known: knownSaved(s.known, written, spec.norm) }
+  return { v, from: written, known: knownSaved(s.known, written, req) }
 }
 
 // Правка поверх данных, которые окно само перечитывает: was - какими они были при первой правке.

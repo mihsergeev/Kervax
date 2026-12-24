@@ -38,6 +38,7 @@ import { StatusBar, type BarStatus } from './charts/StatusBar'
 import { uiLocale, currentLang, useI18n } from './i18n'
 import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
+import { readReq } from './readMark'
 import { useKnown } from './useLive'
 import { checkPatch } from './checkPatch'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
@@ -244,7 +245,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   const [snoozing, setSnoozing] = useState(false)
   const [form, setForm] = useState<CheckForm | null>(null)
   // настройки, какими они записаны: список после сохранения еще старый (useLive.ts useKnown)
-  const stored = useKnown(checkToForm(check))
+  const stored = useKnown(checkToForm(check), { req: readReq(check) })
   const [saving, setSaving] = useState(false)
   const [savedSnap, setSavedSnap] = useState<{ json: string }>() // отправленная форма, настройки записаны
   const [saveErr, setSaveErr] = useState<string | null>(null)
@@ -301,7 +302,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     setSaveErrFields([])
     try {
       const fresh = await updateCheck(check.id, checkPatch(body, was, stored.now))
-      stored.saved(() => checkToForm(fresh))
+      stored.saved(checkToForm(fresh))
       // настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
       setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала

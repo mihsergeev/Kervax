@@ -82,7 +82,25 @@ def test_second_save_before_new_report_keeps_the_first(result):
         "del": [["W32Time"], ["W32Time", "Dnscache"]]}
     # чужая правка списка служб не пересоздает карточку: отмеченное здесь терялось
     assert "<WindowsServicesCard key={s.id} " in src("ServersPage.tsx")
-    assert result["resaved"] == {"first": [], "second": ["ssl"]} and result["again"] == "B"
+    assert result["resaved"] == {"first": [], "second": ["ssl"]}
+
+
+def test_same_value_set_by_someone_else_is_not_an_old_report(result):
+    """Добавил, убрал, а потом то же самое добавил другой: по значению это выглядело своим старым отчетом,
+    панель чужое не показывала и затирала следующей записью"""
+    o = result["order"]
+    # пока отчет может быть старым, свое убранное не возвращается; отчет точно новее - верим ему
+    assert o["early"] == o["hold"] == ["/a", "/c"]
+    assert o["known"] == [["/a", "/secret", "/c"], "/a\n/secret"]
+    assert o["silent"] == "/a"
+    # строка БД (сервер, монитор, службы): верим запросу, начатому после записи
+    assert result["db"] == ["A", "B"] and result["marks"] == [True, 0, True, None]
+    api = src("api.ts")
+    assert api.index("const req = nextReq()") < api.index("res = await fetch(path, { ...options, headers })")
+    assert "return markRead((currentLang() === 'en' ? trBody(body) : body) as T, req)" in api
+    manage = components("BackupsPage.tsx")["ManageSection"]
+    assert "const report = { ...row, rep: Date.parse(s.last_seen ?? '') || 0 }" in manage
+    assert "normHM(b.schedule || ''), report)" in manage and "}, report, PATHS)" in manage
 
 
 def test_backup_question_names_the_paths(result):
@@ -123,8 +141,8 @@ def test_windows_apply_the_answer_of_their_own_write():
     """Не перечиталось после записи - окно сравнивает следующую правку с записанным, а не со старым"""
     for name, part in (
         ("WindowsServicesCard.tsx", "names.saved(selected, fresh.windows_service_names ?? names.out)"),
-        ("CheckDetail.tsx", "stored.saved(() => checkToForm(fresh))"), ("CheckDetail.tsx", "setForm(stored.now)"),
-        ("ServersPage.tsx", "stored.saved(() => serverForm(fresh))"), ("ServersPage.tsx", "const opened = stored.now"),
+        ("CheckDetail.tsx", "stored.saved(checkToForm(fresh))"), ("CheckDetail.tsx", "setForm(stored.now)"),
+        ("ServersPage.tsx", "stored.saved(serverForm(fresh))"), ("ServersPage.tsx", "const opened = stored.now"),
         ("UsersModal.tsx", "x.id === saved.id ? { ...x, ...saved } : x"), ("MaintModal.tsx", "put(await updateMaint("),
         ("BackupModal.tsx", "setOv((o) => o && { ...o, ...wrote })"), ("RetentionModal.tsx", "days: next[g.id as Gid]"),
         ("LocationsModal.tsx", "x.id === saved.id ? saved : x"), ("NetLinks.tsx", "limit_gb: gb, count, cycle_day: cd"),

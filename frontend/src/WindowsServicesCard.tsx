@@ -2,12 +2,13 @@ import { useState } from 'react'
 import { updateServer, type Server } from './api'
 import { useI18n } from './i18n'
 import { NAMES } from './formDiff'
+import { readReq } from './readMark'
 import { useLive } from './useLive'
 
 export function WindowsServicesCard({ server, isViewer, onChanged }: { server: Server; isViewer: boolean; onChanged: () => void }) {
   const { t } = useI18n()
   // пока ничего не отмечали, виден нынешний список: его могли поменять в другом месте
-  const names = useLive(server.windows_service_names ?? [], NAMES)
+  const names = useLive(server.windows_service_names ?? [], { req: readReq(server) }, NAMES)
   const selected = names.v
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)

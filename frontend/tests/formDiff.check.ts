@@ -8,9 +8,10 @@ import { PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backup
 import { checkPatch } from '../src/checkPatch'
 import { copyText } from '../src/clipboard'
 import {
-  changedFields, edit, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
-  NAMES, rebase, type Live, type LiveSpec,
+  changedFields, edit, HOLD, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
+  NAMES, rebase, type Live, type LiveSpec, type Mark,
 } from '../src/formDiff'
+import { markRead, nextReq, readReq } from '../src/readMark'
 import type { ServerEditForm } from '../src/ServerEdit'
 import { emptyNumbers, serverPatch } from '../src/serverEditBase'
 import { dockerCount, fmtSpan, kubeCount } from '../src/serverUtils'
@@ -56,45 +57,75 @@ const lists = {
   untouched: mergeList(['a'], ['a'], ['c', 'a']),
 }
 
-// поле рядом с живыми данными
+// поле рядом с живыми данными. Запись - запрос 10: at0 прочитано до нее, строка БД row - после
 const str: LiveSpec<string> = { norm: String }
-let follow = liveOf('03:20', str)
-follow = liveStep(follow, '05:45', str)
-let mine = { ...liveOf('03:20', str), v: '04:00' }
-mine = liveStep(mine, '05:45', str)
-const wrote = liveSaved({ ...liveOf('03:20', str), v: '04:00' }, '04:00', '04:00', str)
+const W = 10
+const at0: Mark = { req: 1 }
+const row: Mark = { req: W + 1 }
+// отчет ноды: прочитан после записи, принят панелью на rep-й секунде
+const rep = (sec: number, req = W + 1): Mark => ({ req, rep: 1_000_000 + sec * 1000 })
+const LATE = 15 + HOLD / 1000 // первый отчет после записи - на 15-й секунде
+let follow = liveOf('03:20')
+follow = liveStep(follow, '05:45', at0, str)
+follow = liveStep(follow, '05:45', at0, str)
+let mine = { ...liveOf('03:20'), v: '04:00' }
+mine = liveStep(mine, '05:45', at0, str)
+const wrote = liveSaved({ ...liveOf('03:20'), v: '04:00' }, '04:00', '04:00', W, str)
 const live = {
   follow: follow.v,
   mine: [mine.v, mine.known.now],
   saved: liveDirty(wrote, str), // записано: до следующего отчета не "несохраненное"
-  old: liveStep(wrote, '03:20', str).v, // отчет еще старый: записанное не откатывается
-  reported: liveStep(wrote, '04:00', str).v,
-  typedOn: liveSaved({ ...liveOf('03:20', str), v: '04:30' }, '04:00', '04:00', str).v,
+  old: liveStep(wrote, '03:20', rep(0), str).v, // отчет еще старый: записанное не откатывается
+  reported: liveStep(wrote, '04:00', rep(15), str).v,
+  typedOn: liveSaved({ ...liveOf('03:20'), v: '04:30' }, '04:00', '04:00', W, str).v,
 }
 
-// две записи подряд, между ними живые данные прежние: вторая несет и первую
-const twice = <T,>(start: T, spec: LiveSpec<T>, edits: ((x: T) => T)[]) => {
-  let st: Live<T> = liveOf(start, spec)
+// отчеты один за другим: [секунда приема, значение]
+const reports = <T,>(st: Live<T>, spec: LiveSpec<T>, ...xs: [number, T][]) =>
+  xs.reduce((s, [sec, v]) => liveStep(s, v, rep(sec), spec), st)
+// записи подряд, между ними живые данные прежние: каждая несет и предыдущие
+const writes = <T,>(start: T, spec: LiveSpec<T>, edits: ((x: T) => T)[]) => {
+  let st: Live<T> = liveOf(start)
   const out: T[] = []
   for (const e of edits) {
     st = { ...st, v: e(st.v) }
     out.push(liveOut(st, spec))
-    st = liveSaved(st, st.v, liveOut(st, spec), spec)
-    st = liveStep(st, start, spec)
+    st = liveSaved(st, st.v, liveOut(st, spec), W, spec)
+    st = liveStep(st, start, rep(0), spec)
   }
   return { st, out }
 }
 const start: BackupPaths = { mode: 'include', include: '/etc', exclude: '' }
+const inc = (...xs: string[]): BackupPaths => ({ ...start, include: xs.join('\n') })
 const put = (line: string) => (p: BackupPaths): BackupPaths => ({ ...p, [p.mode]: `${p[p.mode]}\n${line}` })
 const drop = (line: string) => (p: BackupPaths): BackupPaths =>
   ({ ...p, [p.mode]: pathLines(p[p.mode]).filter((x) => x !== line).join('\n') })
-const add = twice(start, PATHS, [put('/srv/data'), put('/opt/app')])
-const del = twice<BackupPaths>({ mode: 'exclude', include: '', exclude: '/a\n/b\n/c' }, PATHS, [drop('/a'), drop('/b')])
-const report = (st: Live<BackupPaths>, include: string) => liveStep(st, { ...start, include }, PATHS)
+const add = writes(start, PATHS, [put('/srv/data'), put('/opt/app')])
+const del = writes<BackupPaths>({ mode: 'exclude', include: '', exclude: '/a\n/b\n/c' }, PATHS, [drop('/a'), drop('/b')])
 // отчет, снятый между записями, несет только первую: вторую он не отменяет
-const between = report(add.st, '/etc\n/srv/data')
+const between = reports(add.st, PATHS, [15, inc('/etc', '/srv/data')])
 const late = { ...between, v: put('/late')(between.v) }
-const foreign = report(add.st, '/etc\n/srv/data\n/opt/app\n/alien')
+const foreign = reports(add.st, PATHS, [15, inc('/etc', '/srv/data', '/opt/app', '/alien')])
+
+// А: добавил, убрал, а потом то же самое добавил другой
+const ex = (...xs: string[]): BackupPaths => ({ mode: 'exclude', include: '', exclude: xs.join('\n') })
+const undo = writes(ex('/a'), PATHS, [put('/secret'), drop('/secret')]).st
+const early = reports(undo, PATHS, [15, ex('/a', '/secret')]) // вот это еще может быть свой старый отчет
+const theirs = reports(early, PATHS, [30, ex('/a')], [LATE - 1, ex('/a', '/secret')])
+const known = reports(theirs, PATHS, [LATE, ex('/a', '/secret')])
+const excl = (s: Live<BackupPaths>) => pathLines(liveOut({ ...s, v: put('/c')(s.v) }, PATHS).exclude)
+const order = {
+  early: excl(early), hold: excl(theirs), known: [excl(known), known.v.exclude], // показано и не затерто
+  // нода молчала и заговорила: срок идет от первого отчета после записи, а не от старого
+  silent: reports({ ...undo, known: { ...undo.known, wait: { req: W } } }, PATHS, [-3600, ex('/a')], [15, ex('/a', '/secret')]).v.exclude,
+}
+// строке БД хватает запроса, начатого после записи; начатый раньше ничего не меняет
+const flip = knownSaved(knownSaved(knownOf('A'), 'B', 5), 'A', W)
+const db = [knownStep(flip, 'B', { req: W - 1 }, str).now, knownStep(flip, 'B', row, str).now]
+const r1 = nextReq()
+const r2 = nextReq()
+const marks = [markRead([{ id: 1 }], r2).map((x) => readReq({ ...x }) === r2)[0], readReq({}), r2 > r1, markRead(null, r1)]
+
 const tr = (k: string, p: Record<string, string | number> = {}) => k.replace(/\{(\w+)\}/g, (_, x) => String(p[x]))
 const backup = {
   add: add.out.map((p) => pathLines(p.include)),
@@ -103,32 +134,28 @@ const backup = {
   between: pathLines(liveOut(late, PATHS).include),
   foreign: [liveDirty(foreign, PATHS), foreign.v.include.split('\n').pop()],
   // чужое, пришедшее посреди правки, не теряется
-  merged: pathLines(liveOut(report({ ...liveOf(start, PATHS), v: put('/mine')(start) }, '/etc\n/alien'), PATHS).include),
-  order: liveDirty({ ...liveOf(del.st.v, PATHS), v: { ...del.st.v, exclude: '\n/c \n' } }, PATHS),
+  merged: pathLines(liveOut(liveStep({ ...liveOf(start), v: put('/mine')(start) }, inc('/etc', '/alien'), at0, PATHS), PATHS).include),
+  order: liveDirty({ ...liveOf(del.st.v), v: { ...del.st.v, exclude: '\n/c \n' } }, PATHS),
   question: pathsQuestion({ ...start, include: '/etc\n/opt/app' }, { ...start, include: '/etc\n/srv/data' }, tr),
   mode: pathsQuestion({ ...start, mode: 'exclude', exclude: '/tmp' }, start, tr),
   long: pathsQuestion({ ...start, include: Array.from({ length: 15 }, (_, n) => `/p${n}`).join('\n') }, start, tr).includes('и еще 3'),
 }
 const services = {
-  add: twice(['Spooler'], NAMES, [(x) => [...x, 'W32Time'], (x) => [...x, 'Dnscache']]).out,
-  del: twice(['Spooler', 'W32Time'], NAMES, [(x) => x.filter((n) => n !== 'Spooler'), (x) => [...x, 'Dnscache']]).out,
+  add: writes(['Spooler'], NAMES, [(x) => [...x, 'W32Time'], (x) => [...x, 'Dnscache']]).out,
+  del: writes(['Spooler', 'W32Time'], NAMES, [(x) => x.filter((n) => n !== 'Spooler'), (x) => [...x, 'Dnscache']]).out,
 }
 
 // окно монитора осталось открытым после записи, список еще старый: снятая заглушка не возвращается
 const opened = { ...mon, alert_mutes: ['down'] }
-let stored = knownOf<CheckForm>(opened, JSON.stringify)
+const form: LiveSpec<CheckForm> = { norm: (x) => JSON.stringify(x) }
+let stored = knownOf<CheckForm>(opened)
 const first = checkPatch({ ...opened, alert_mutes: [] }, opened, stored.now)
-stored = knownSaved(stored, { ...opened, alert_mutes: [] }, JSON.stringify)
-stored = knownStep(stored, opened, JSON.stringify)
+stored = knownSaved(stored, { ...opened, alert_mutes: [] }, W)
+stored = knownStep(stored, opened, at0, form)
 const resaved = {
   first: first.alert_mutes,
   second: checkPatch({ ...opened, alert_mutes: ['ssl'] }, { ...opened, alert_mutes: [] }, stored.now).alert_mutes,
 }
-// записали B, вернули A, потом B записал другой: свое прежнее B его не скрывает
-let back = knownSaved(knownSaved(knownOf('A', String), 'B', String), 'A', String)
-back = knownStep(knownStep(back, 'B', String), 'A', String)
-const again = knownStep(back, 'B', String).now
-
 // "Разблокировать" посреди правки белого списка приносит адрес, добавленный в другом месте
 const allow = (...nets: string[]): AllowEntry[] => nets.map((net) => ({ net, note: '' }))
 type Guard = { max_failures: number; ban_minutes: number; allow: AllowEntry[] }
@@ -182,7 +209,7 @@ const clip = async () => {
 
 clip().then((clipboard) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, again, guard, maint, access,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

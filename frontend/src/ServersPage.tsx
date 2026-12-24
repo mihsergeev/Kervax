@@ -153,6 +153,7 @@ import { AgentUpdRow, agentBehind, hostOf, useFleetRollout } from './FleetUpdate
 import { MaintBanner, MaintChip } from './MaintModal'
 import { ServerEditModal, type ServerEditForm } from './ServerEdit'
 import { savedBase, savedForm, serverEditBase, serverEditSend, serverForm, serverPatch } from './serverEditBase'
+import { readReq } from './readMark'
 import { useKnown } from './useLive'
 import { AutobanSection } from './AutobanSection'
 
@@ -6991,7 +6992,7 @@ function ServerDetail({
   const [form, setForm] = useState<ServerEditForm | null>(null)
   // с чем сравнивать форму при записи: на открытии - сервер из списка, после записи - записанное
   // настройки, какими они записаны: список после сохранения еще старый (useLive.ts useKnown)
-  const stored = useKnown(serverForm(s))
+  const stored = useKnown(serverForm(s), { req: readReq(s) })
   const editBase = useRef(serverEditBase({}))
   const editSaved = useRef<ServerEditForm | null>(null) // записанная форма, на открытии - форма открытия
   const [savedSnap, setSavedSnap] = useState<{ json: string }>() // она же для окна, оно осталось открытым
@@ -7156,7 +7157,7 @@ function ServerDetail({
       // запрос прошел: записанное - новый эталон и снимок "сохранено" окна. Окно может остаться
       // открытым (отказ ретранслятора или GRE, заметка), а список перечитывается с задержкой
       const wrote = (step: 'patch' | 'relay' | 'gre', fresh: Server) => {
-        stored.saved(() => serverForm(fresh))
+        stored.saved(serverForm(fresh))
         editBase.current = savedBase(editBase.current, form, send, step)
         editSaved.current = savedForm(editSaved.current ?? form, form, send, step)
         setSavedSnap({ json: JSON.stringify(editSaved.current) })

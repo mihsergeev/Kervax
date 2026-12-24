@@ -1,6 +1,7 @@
 import { currentLang, tr } from './i18n'
 import { trBackend, trBody } from './backendText'
 import { noteApiFailure, uiHeaders } from './errorLog'
+import { markRead, nextReq } from './readMark'
 import { getToken, isCurrentSession, setToken } from './sessionToken'
 
 // Должна совпадать с MIN_PASSWORD_LEN в backend/app/security.py: интерфейс не
@@ -332,6 +333,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   }
 
   let res: Response
+  const req = nextReq() // до отправки: что записали после этого, ответ может и не нести
   try {
     res = await fetch(path, { ...options, headers })
   } catch (e) {
@@ -384,7 +386,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     throw new ApiError(detail, res.status, invalid?.fields, method, res.status === 409 ? body : null)
   }
   // тексты проблем бэкенд пишет по-русски: английской панели переводим то, что умеем
-  return (currentLang() === 'en' ? trBody(body) : body) as T
+  return markRead((currentLang() === 'en' ? trBody(body) : body) as T, req)
 }
 
 // status: ok | degraded, db: ok | down — при недоступной базе бэкенд отвечает 503

@@ -54,6 +54,7 @@ import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_ST
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
 import { PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
+import { readReq } from './readMark'
 import { useLive } from './useLive'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -360,14 +361,17 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   // нетронутое поле следует за нодой и панелью: расписание и пути могли поменять в другом месте,
   // пока окно открыто, и "Сохранить" не должно их вернуть
   const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
-  const sched = useLive(normHM(b.schedule || ''))
-  const until = useLive(s.backup_deadline_hour ?? 8)
-  const always = useLive(!!s.backup_anytime)
+  // расписание и пути - из отчета ноды, окно - настройка панели
+  const row = { req: readReq(s) }
+  const report = { ...row, rep: Date.parse(s.last_seen ?? '') || 0 }
+  const sched = useLive(normHM(b.schedule || ''), report)
+  const until = useLive(s.backup_deadline_hour ?? 8, row)
+  const always = useLive(!!s.backup_anytime, row)
   const what = useLive<BackupPaths>({
     mode: b.mode === 'include' ? 'include' : 'exclude',
     include: (b.includes || []).join('\n'),
     exclude: (b.excludes || []).join('\n'),
-  }, PATHS)
+  }, report, PATHS)
   const schedule = sched.v
   const deadline = until.v
   const anytime = always.v
