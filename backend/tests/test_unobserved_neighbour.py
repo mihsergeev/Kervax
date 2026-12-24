@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app import collector, unobserved
 from app.models import AlertEvent, Server
-from app.report_data import INGEST_KEY, INGEST_MAX
+from app.report_data import INGEST_KEY, INGEST_MAX, LOST_KEY
 from tests.test_alert_repeat import _env
 from tests.test_api_access import _report, _server
 from tests.test_unobserved import _KUBE, DAY, JUNK, _taken
@@ -404,6 +404,24 @@ async def test_out_of_range_and_too_deep_values_are_named(client, auth_headers):
     assert [unobserved.lost(c) for c in got["docker"]["containers"]] == [set(), {"restarts"}, {"state"}, set()]
     assert unobserved.lost(got["kube_expiry"][1]) == {"expires"} and "nulled" not in got
     assert unobserved.lost(got["extras"]["backup-server"]["repos"]["web-a"]) == {"check_ts"}
+
+
+async def test_marks_sent_by_the_node_are_removed(client, auth_headers):
+    """Отметку о выброшенном ставит только прием: присланная самой нодой прятала бы беду молча."""
+    sid, ah = await _server(client, auth_headers, "node-a")
+    ts = int(datetime.now(timezone.utc).timestamp())
+    rep = _report(**_docker(ts, 1), **_pods(ts, 1), **_failed_units(ts, 1))
+    recs = [*rep["docker"]["containers"], *rep["kube"]["pods"], *rep["extras"]["units"]["units"], rep["docker"], rep["extras"]]
+    for x in recs:
+        x[LOST_KEY] = ["*", "state", "since", "phase"]
+    rep["extras"]["own"] = [{"a": {"b": [{LOST_KEY: ["x"], "c": 1}]}}]
+    rep["docker"]["containers"][0]["state"] = JUNK
+    await _post(client, ah, rep)
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        got = (await s.get(Server, sid)).last_report
+    assert got[INGEST_KEY] == ["docker.containers.state"]
+    assert got["docker"]["containers"][0].pop(LOST_KEY) == ["state"]
+    assert LOST_KEY not in json.dumps(got) and got["extras"]["own"] == [{"a": {"b": [{"c": 1}]}}]
 
 
 async def test_unknown_blocks_do_not_push_out_what_alerts_need(client, auth_headers):

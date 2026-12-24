@@ -170,6 +170,9 @@ def _clean(v, depth: int, hit: list):
             return None
         if t is list:
             return [_clean(x, depth + 1, hit) for x in v]
+        if LOST_KEY in v:  # отметку ставит только панель: присланной нода молча спрятала бы беду
+            hit.append(1)
+            v = {k: x for k, x in v.items() if k != LOST_KEY}
         return {clean_text(k) if type(k) is str else k: _clean(x, depth + 1, hit) for k, x in v.items()}
     if t is int and not -I64 <= v <= I64:
         try:
@@ -204,7 +207,7 @@ def nulled(old, new) -> list[tuple]:
         else:
             continue
         for k, v, w in pairs:
-            if v is not None and w is None or _bad(v):
+            if k != LOST_KEY and (v is not None and w is None or _bad(v)):
                 out.append((*path, k))
             elif isinstance(v, (dict, list)):
                 todo.append(((*path, k), v, w))
