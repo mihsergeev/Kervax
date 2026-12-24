@@ -120,10 +120,18 @@ def test_a_users_process_is_tested_as_that_user():
                               'cfg_find() { real_find "$@" || return 1; echo "uid=$CFG_UID pid=$CFG_PID"; '
                               f'CFG_ARGV=({prog} run --config "x y"); }}', 'cfg_test caddy ""', 'echo "$CFG"'])
             r = subprocess.run(["bash", "-s"], input=code, capture_output=True, text=True, timeout=60)
+            # setpriv из busybox не знает --reuid: его жалоба - не "конфиг сломан", вердикта нет
+            old = Path(d, "old")
+            old.mkdir()
+            (old / "setpriv").write_text('#!/bin/sh\necho "setpriv: unrecognized option: reuid" >&2\nexit 1\n')
+            (old / "setpriv").chmod(0o755)
+            r2 = subprocess.run(["bash", "-s"], input=code, capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "PATH": f"{old}:{os.environ['PATH']}"})
         finally:
             p.kill()
             p.wait()
         assert f"uid=65534 pid={p.pid}" in r.stdout and '"ok":true' in r.stdout, r.stdout + r.stderr
+        assert f"uid=65534 pid={p.pid}" in r2.stdout and '"ok"' not in r2.stdout, r2.stdout + r2.stderr
         assert (out / "ran").read_text().splitlines() == [
             "65534", "65534", str(out), "validate --config x y", "a b|/nonexistent|"]
 
