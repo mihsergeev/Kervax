@@ -13,9 +13,8 @@ from __future__ import annotations
 import math
 
 # путь -> поля. s - строка, n - число, o - список объектов, l - список строк, m - объект с объектами
-# внутри, O и L - те же списки, но пустой вместо негодного и пропавшего (их страница читает без проверки,
-# а "нет данных" и "пусто" там одно и то же), r - поле, без которого элемент списка не нужен. "x[]" -
-# каждый объект списка x, "x{}" - каждый объект внутри объекта x
+# внутри, r - поле, без которого элемент списка не нужен. "x[]" - каждый объект списка x, "x{}" - каждый
+# объект внутри объекта x
 _FIELDS: dict[str, dict[str, str]] = {
     "docker": {"s": "version api_version compose", "o": "containers"},
     "docker.containers[]": {"s": "id name image state status policy health err img_ver unit",
@@ -71,14 +70,6 @@ _FIELDS: dict[str, dict[str, str]] = {
     "extras.backup-runs.runs[]": {"n": "add st proc dur"},
     "extras.backup-server": {"s": "restic", "m": "repos"},
     "extras.backup-server.repos{}": {"n": "check_ts"},
-    "extras.gitlab": {"o": "instances"},
-    "extras.gitlab.instances[]": {"O": "sched"},
-    "extras.gitlab.instances[].sched[]": {"s": "skip"},
-    "extras.gitlab.instances[].au": {"L": "history"},
-    "extras.gitlab.instances[].bbm": {"O": "list", "n": "total failed open"},
-    "extras.gitlab.instances[].bbm.list[]": {"s": "job table"},
-    "extras.gitlab.instances[].bk": {"n": "total"},
-    "extras.gitlab.instances[].bk.last": {"s": "skipped", "n": "size ts"},
 }
 
 
@@ -120,7 +111,7 @@ def _fit(v, kind: str):
         return v if all(type(x) is dict for x in v.values()) else {k: x for k, x in v.items() if type(x) is dict}
     if type(v) is not list:
         return _GONE
-    want = dict if kind in "oO" else str
+    want = dict if kind == "o" else str
     return v if all(type(x) is want for x in v) else [x for x in v if type(x) is want]
 
 
@@ -132,21 +123,17 @@ def _lacks(x: dict, need: tuple[str, ...]) -> bool:
 def _walk(obj: dict, node: dict, path: str, bad: list[str]) -> None:
     for f, kind in node["kinds"].items():
         if f not in obj:
-            if kind in "OL":
-                obj[f] = []
             continue
         v = obj[f]
         new = _fit(v, kind)
-        if kind in "OL" and (new is _GONE or new is None):
-            new = []
         if new is v:
             continue
         if new is _GONE:
             del obj[f]
         else:
             obj[f] = new
-            if kind in "sn" or v is None:
-                continue  # число строкой и наоборот, пустой список вместо null: данные на месте
+            if kind in "sn":
+                continue  # число строкой и наоборот: данные на месте
         bad.append(path + f)
     for part, sub in node["sub"].items():
         v = obj.get(part)

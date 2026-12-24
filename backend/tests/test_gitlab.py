@@ -210,6 +210,28 @@ def test_view(monkeypatch):
     assert gl.view(_srv(_rep(ts=TS - 7200)), NOW) is None
 
 
+def test_view_gives_the_page_every_field():
+    """Страница читает поля без проверки: у старого helper'а нет au.history, а кривое значение
+    (объект вместо строки, время не числом) роняло раздел GitLab у всех."""
+    old = _inst(au={"timer": "enabled"}, bbm={"total": 3}, sched=None)
+    row = gl.view(_srv(_rep([old])), NOW)["instances"][0]
+    assert row["au"]["history"] == [] and row["au"]["timer"] == "enabled" and row["au"]["blocked"] == ""
+    assert row["bbm"] == {"total": 3, "failed": 0, "open": 0, "list": []} and row["sched"] == []
+    for odd in (None, "x", 5, {}, [None], {"a": 1}):
+        x = _inst(au={"history": odd, "broken": odd, "next": odd}, sched=[{"skip": odd, "last": odd}, odd],
+                  bbm={"total": odd, "list": [{"job": odd, "st": odd}, odd]},
+                  bk={"n": 1, "total": odd, "last": {"ts": odd, "size": odd, "skipped": odd}})
+        row = gl.view(_srv(_rep([x])), NOW)["instances"][0]
+        assert all(isinstance(h, str) for h in row["au"]["history"]) and isinstance(row["au"]["broken"], str)
+        assert all(isinstance(r["skip"], str) for r in row["sched"])
+        assert all(isinstance(r["job"], str) and isinstance(r["st"], int) for r in row["bbm"]["list"])
+        assert isinstance(row["bk"]["total"], int)
+        assert row["bk"]["last"] is None or isinstance(row["bk"]["last"]["skipped"], str)
+    # обычный блок доходит без потерь
+    row, was = gl.view(_srv(), NOW)["instances"][0], _inst()
+    assert row["bk"] == was["bk"] and row["sched"] == was["sched"] and row["cfg"] == was["cfg"] and row["bbm"] == was["bbm"]
+
+
 def test_setup_needed():
     ct = {"name": "gitlab-gitlab-ee-1", "image": "gitlab-gitlab-ee", "compose": {"service": "gitlab-ee"}}
     assert setup_scripts.setup_needed("gitlab-setup", {"docker": {"containers": [ct]}})

@@ -19,6 +19,7 @@ SAVED = {
         {"kube": {"n": None, "e": None, "ok": 12345678901234567890}}),
     5: ("null", None),
 }
+SHAPE = '{"kube": {"access": true}, "docker": {"version": "27", "containers": "x"}}'
 
 
 def _run(conn) -> None:
@@ -38,6 +39,7 @@ def _check(conn) -> None:
         conn.execute(sa.text(f"INSERT INTO servers VALUES (:i, CAST(:v AS {typ}), CAST(:v AS {typ}))"), {"i": i, "v": text})
         conn.execute(sa.text(f"INSERT INTO notification_events VALUES (:i, CAST(:v AS {typ}))"), {"i": i, "v": text})
     conn.execute(sa.text("INSERT INTO servers VALUES (9, NULL, NULL)"))
+    conn.execute(sa.text(f"INSERT INTO servers VALUES (8, CAST(:v AS {typ}), NULL)"), {"v": SHAPE})
     if typ == "json":  # одно значение роняет запрос по всей таблице
         with pytest.raises(sa.exc.DBAPIError), conn.begin_nested():
             conn.execute(sa.text("SELECT last_report -> 'kube' ->> 'log' FROM servers")).all()
@@ -50,8 +52,10 @@ def _check(conn) -> None:
                     continue  # числа в сообщениях не ищем
                 assert (got[i] == text) if want is None else (json.loads(got[i]) == want), (table, col, i, got[i])
             assert got.get(9) is None
+            if col == "last_report":
+                assert json.loads(got[8]) == {"kube": {"access": True}, "docker": {"version": "27"}}
     if typ == "json":
-        assert len(conn.execute(sa.text("SELECT last_report -> 'kube' ->> 'log' FROM servers")).all()) == 6
+        assert len(conn.execute(sa.text("SELECT last_report -> 'kube' ->> 'log' FROM servers")).all()) == 7
 
 
 def test_migration_on_sqlite():

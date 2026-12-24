@@ -194,10 +194,11 @@ def to_json(value) -> str:
     return json.dumps(nul_free(value)) if "\\u0000" in out or "\\ud" in out else out
 
 
-def clean_saved(bind, table: str, column: str, where: str = "") -> int:
+def clean_saved(bind, table: str, column: str, where: str = "", fix=None) -> int:
     """Чистит уже сохраненные значения JSON-колонки так же, как новые на приеме. Для миграций 0157 и
     0162, имя не менять. Колонку читаем текстом: разбор такого значения самим PostgreSQL и падает
-    (last_report[...] у одного сервера ронял запрос по всем и обновление панели)."""
+    (last_report[...] у одного сервера ронял запрос по всем и обновление панели). fix - правка
+    словаря на месте после чистки."""
     import sqlalchemy as sa
 
     t = sa.table(table, sa.column("id"), sa.column(column))
@@ -215,6 +216,8 @@ def clean_saved(bind, table: str, column: str, where: str = "") -> int:
                 new = finite(nul_free(old))
             except RecursionError:  # вложенность, которую панель и так не читала
                 old, new = None, {}
+            if fix is not None and isinstance(new, dict):
+                fix(new)
             if new != old:
                 # приведение, а не sa.JSON: у соединения миграции сериализатор обычный
                 bind.execute(sa.text(f"UPDATE {table} SET {column} = CAST(:v AS {'JSON' if bind.dialect.name == 'postgresql' else 'TEXT'}) WHERE id = :i"),  # noqa: S608

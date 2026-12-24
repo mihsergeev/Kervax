@@ -146,7 +146,7 @@ def label(x: dict) -> str:
 def _i(d: dict, k: str) -> int:
     try:
         return int((d or {}).get(k) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -595,6 +595,34 @@ _INST = ("ct", "state", "image", "dir", "service", "files", "mode", "from", "doc
          "url", "data", "config", "bdir", "dx")
 
 
+def _flat(v, text: str, nums: str) -> dict:
+    """Блок helper'а для страницы: названные поля есть всегда и нужного вида, вложенного нет. Страница
+    читает их без проверки, а старый helper части полей не шлет."""
+    v = v if isinstance(v, dict) else {}
+    out = {k: x for k, x in v.items() if isinstance(x, (str, int, float))}
+    return out | {f: str(out.get(f, "")) for f in text.split()} | {f: _i(v, f) for f in nums.split()}
+
+
+def _dicts(v) -> list[dict]:
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def _page(x: dict) -> dict:
+    """bk, sched, cfg, bbm и au инстанса для страницы"""
+    bk, cfg, bbm, au = (x.get(f) if isinstance(x.get(f), dict) else None for f in ("bk", "cfg", "bbm", "au"))
+    last = _flat((bk or {}).get("last"), "name skipped ver", "ts size info")
+    hist = (au or {}).get("history")
+    return {
+        "bk": None if bk is None else {**_flat(bk, "", "n total first"), "last": last if 0 < last["ts"] < 2**33 else None},
+        "sched": [_flat(r, "how src when skip", "db etc") for r in _dicts(x.get("sched"))],
+        "cfg": None if cfg is None else _flat(cfg, "path", "n ts"),
+        "bbm": None if bbm is None else {**_flat(bbm, "", "total failed open"),
+                                         "list": [_flat(r, "job table col", "st") for r in _dicts(bbm.get("list"))]},
+        "au": None if au is None else {**_flat(au, "timer svc blocked broken last_result gitlab_backup skip", "next behind_since"),
+                                       "history": [h for h in hist if isinstance(h, str)] if isinstance(hist, list) else []},
+    }
+
+
 def view(s: Server, now: datetime) -> dict | None:
     """Для раздела "GitLab": {"ts", "feed": {"ts", "err", "stops_src"}, "patch_days", "stop_days",
     "instances": [...]}; у инстанса поля helper'а, "key", "label", "st" (status), "bk", "sched",
@@ -613,17 +641,12 @@ def view(s: Server, now: datetime) -> dict | None:
     for x in instances(rep):
         k = key(x)
         row = {f: str(x.get(f) or "") for f in _INST}
-        au = x.get("au") if isinstance(x.get("au"), dict) else None
         row.update({
             "key": k, "label": label(x), "host": host(x), "secrets": bool(_i(x, "secrets")), "keep": _i(x, "keep"),
-            "st": status(x, fd, now), "bk": x.get("bk") if isinstance(x.get("bk"), dict) else None,
-            "sched": [r for r in x.get("sched") or [] if isinstance(r, dict)],
-            "cfg": x.get("cfg") if isinstance(x.get("cfg"), dict) else None,
+            "st": status(x, fd, now), **_page(x),
             "restic_cfg": restic_covers(rep, str(x.get("config") or "")),
             "restic_data": restic_covers(rep, str(x.get("data") or "")),
             "notes": backup_notes(x, rep, now),
-            "bbm": x.get("bbm") if isinstance(x.get("bbm"), dict) else None,
-            "au": au,
         })
         cs = causes(x, fd, now)
         if cs:

@@ -47,14 +47,6 @@ CASES = [
      "extras.queues.brokers.queues.ready"),
     ({"extras": {"disk-health": {"missing": [{"dev": {}}]}}}, "extras.disk-health", {"missing": [{}]},
      "extras.disk-health.missing.dev"),
-    ({"extras": {"gitlab": {"instances": [{"au": {"history": "x"}, "sched": [{"skip": 5}], "bk": {"total": {}, "last": {"skipped": {}, "size": "x"}},
-                                           "bbm": {"list": [None, {"job": {}, "table": "t"}]}}]}}}, "extras.gitlab",
-     {"instances": [{"au": {"history": []}, "sched": [{"skip": "5"}], "bk": {"last": {}}, "bbm": {"list": [{"table": "t"}]}}]},
-     "extras.gitlab.instances.au.history"),
-    # старый helper не слал историю и миграции: страница получает пустой список, пометки нет
-    ({"extras": {"gitlab": {"instances": [{"au": {}, "bbm": {"list": None}}]}}}, "extras.gitlab",
-     {"instances": [{"au": {"history": []}, "bbm": {"list": []}, "sched": []}]}, ""),
-    ({"os_upd": {"kernel": {}, "reboot_pkgs": "x"}}, "os_upd", {}, "os_upd.kernel"),
 ]
 
 
