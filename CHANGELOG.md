@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.222] - 2026-12-24
+
+- Security: three root helpers on the nodes trusted names they had not chosen. Update queues-setup to 0.18, webserver-setup to 0.41 and dbstat-setup to 0.29 on every node; updating the panel alone does not change the helpers.
+- queues-setup 0.18: a specially crafted name in Redis or a database could run a command as root on the node. This needs write access to that Redis or database. Such names are now only treated as data.
+- webserver-setup 0.41: the web server configuration check could run a program of a local user as root. A web server that runs as an ordinary user is now checked as that user.
+- queues-setup and dbstat-setup: a PostgreSQL database with a crafted name could lead the connection, with its password, to another server.
+- Where setpriv is missing or too limited (for example the one of BusyBox), the configuration of a web server that runs as an ordinary user on the host is no longer checked. The same applies to caddy and haproxy in containers with Docker older than 20.10. No alert is raised because of that.
+- workers-setup 0.16 receives the same handling of names.
+
 ## [1.8.221] - 2026-12-24
 
 - Security: the panel now checks who is asking before it reads a request body. Before this, anyone who could reach the panel could keep it busy with a large request and no token, so pages, agent reports and alerts were delayed. It gave no access to data. Updating is recommended for every panel that is reachable from the internet.
