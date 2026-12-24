@@ -1426,6 +1426,25 @@ def _site_notice(item: Pending, now: datetime) -> dict:
     return notice
 
 
+def _site_news(item: Pending, notice: dict, was: dict) -> dict:
+    """Отметки для ленты по состоянию монитора, прочитанному под блокировкой отправки: "через раз",
+    сроки, локации и взлом закрываются и молча (упал совсем, продлили под снузом, проверку из локаций
+    выключили), и лента об этом не знает. was - колонки монитора до этой отправки."""
+    if notice["phase"] != "fire" or item.kind not in _SITE_SAID:
+        return notice
+    said = was.get(_SITE_SAID[item.kind])
+    if said is None or said is False or said == []:
+        return {**notice, "closed": True}
+    if item.kind == "tamper" and set(dict([item.flag]).get("tamper_sent") or []) - set(said):
+        return {**notice, "news": True}
+    return notice
+
+
+# где у монитора записано, что о беде этого вида уже сказали
+_SITE_SAID = {"flaky": "flaky_notified", "ssl": "ssl_alerted_days", "domain": "domain_alerted_days",
+              "locpart": "loc_notified", "tamper": "tamper_sent"}
+
+
 async def _with_before(session_factory, msg: "alerts.Msg", s, end: datetime,
                        exclude: frozenset = frozenset()) -> "alerts.Msg":
     """Дописывает к алерту, что менялось на сервере за час до сбоя (app/timeline.py)."""
@@ -1529,6 +1548,7 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
         inside_by: dict[int, str] = {}
         # где монитор: сервер панели или адрес (app/site_group.py) - сбои одного места одним сообщением
         places: dict[int, tuple] = {}
+        said_by: dict[int, dict] = {}  # о чем по монитору уже сказано (_site_news)
         if ids:
             rows = await session.execute(
                 select(
@@ -1536,10 +1556,12 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                     Check.target, Check.type, Check.port, Check.snooze_until, Check.known_issue,
                     Check.probe_local, Check.probe_server_id, Check.parent_mode, Check.parent_server_id,
                     Check.last_inside, Check.domain_days, Check.expiry_snooze,
+                    *(getattr(Check, x) for x in _SITE_SAID.values()),
                 ).where(Check.id.in_(ids), Check.enabled.is_(True))
             )
             lite: list[SimpleNamespace] = []
-            for i, g, m, tgt, typ, prt, snz, kn, pl, ps, pm, pp, li, days, expiry in rows.all():
+            for i, g, m, tgt, typ, prt, snz, kn, pl, ps, pm, pp, li, days, expiry, *said in rows.all():
+                said_by[i] = dict(zip(_SITE_SAID.values(), said))
                 if i in down_ids and (line := inside_probe.alert_line(li, now)):
                     inside_by[i] = line
                 groups[i] = g
@@ -1597,6 +1619,10 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
         return
     base = settings.panel_url.rstrip("/")
     threshold = int(cfg.get("flood_threshold", 6))
+
+    def notice_of(item: Pending) -> dict:
+        return _site_news(item, _site_notice(item, now), said_by.get(item.check_id) or {})
+
     # Собираем сообщения тика + отложенные отметки, затем шлём с антифлудом.
     texts: list[alerts.Msg] = []
     primary_notices: dict[int, dict] = {}
@@ -1674,7 +1700,7 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                     more_ids.setdefault(dom_at[domain_key], []).append(check_id)
                 more_names.setdefault(dom_at[domain_key], []).append(name)
                 more_notices.setdefault(dom_at[domain_key], []).append(
-                    _site_notice(Pending(kind, name, status, msg, inc_id, check_id, flag, icon), now))
+                    notice_of(Pending(kind, name, status, msg, inc_id, check_id, flag, icon)))
                 commits.append((dom_at[domain_key], kind, inc_id, check_id, flag))
                 continue
         same = None
@@ -1691,7 +1717,7 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                         (check_id, _grp_member(name, host, link_url, _site_why(kind, status, msg))))
                 more_names.setdefault(same_at[same], []).append(name)
                 more_notices.setdefault(same_at[same], []).append(
-                    _site_notice(Pending(kind, name, status, msg, inc_id, check_id, flag, icon), now))
+                    notice_of(Pending(kind, name, status, msg, inc_id, check_id, flag, icon)))
                 commits.append((same_at[same], kind, inc_id, check_id, flag))
                 continue
         if rule is not None:
@@ -1751,7 +1777,7 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                                 target=name, recovery=kind in _SITE_RECOVERY,
                                 ref=f"chk:{check_id}" if check_id is not None and rk else "",
                                 full=full, line=line))
-        texts[-1].notice = _site_notice(Pending(kind, name, status, msg, inc_id, check_id, flag, icon), now)
+        texts[-1].notice = notice_of(Pending(kind, name, status, msg, inc_id, check_id, flag, icon))
         primary_notices[len(texts) - 1] = texts[-1].notice
         commits.append((len(texts) - 1, kind, inc_id, check_id, flag))
         if is_default and check_id in places and (g_lvl := site_group.lvl_of(kind, status)):
@@ -2510,6 +2536,7 @@ async def _proxy_alerts(
              for k, t in recs]
     for (key, _text, _full), message in zip(fires, msgs):
         message.notice = {"stream": f"location:{key}:proxy", "phase": "fire", "members": [], "level": 2,
+                          "closed": True,  # локацию выключали: о ней забыли молча, лента осталась открытой
                           "observed_at": _aware(now).astimezone(timezone.utc).isoformat(),
                           "since": new[key]["since"]}
     for (key, _text), message in zip(recs, msgs[len(fires):]):
@@ -8231,6 +8258,18 @@ def _server_conditions(s: Server, now: datetime,
     return out
 
 
+# где у вида с алертом на каждую вещь лежит состояние и какая в нем отметка "сказали"
+_INST_STATE = {"docker_down": ("docker", "alerted_down"), "docker_loop": ("docker", "alerted_loop"),
+               "unit_loop": ("unit_loops", "alerted"), "queue": ("queues", "")}
+# с какого момента вещи с открытым алертом нет в отчете: {"docker_down:web": iso}, и сколько ждать
+_INST_GONE = "inst_gone"
+_INST_GONE_S = 3600
+# В алерте этих видов только новые имена: репозиторий, который починили и который сломался снова, пока
+# открыт алерт по другому, - новость, хотя лента его помнит
+_NAMES_ARE_NEWS = frozenset({"backup_lock", "backup_check", "backup_mirror", "backup_prune", "backup_repo",
+                             "backup_unmonitored"})
+
+
 def _rule_scope_ok(rule: dict, s: Server) -> bool:
     st = rule.get("scope_type", "all")
     if st == "all":
@@ -8556,6 +8595,8 @@ async def _evaluate_servers_serial(
         if ctx.get("_new_mount"):
             # раздел мог быть в этом же эпизоде: освободили и заполнили снова, лента сочла бы повтором
             out.notice["occurrence"] = f"mount:{ctx['mount']}:{now.isoformat()}"
+        if key in _NAMES_ARE_NEWS:
+            out.notice["news"] = True
         if key == fs_readonly.KIND and ctx.get("_news"):
             # то же у раздела, который починили и который сломался снова, пока открыт алерт по другому
             out.notice["occurrence"] = f"rofs:{now.isoformat()}"
@@ -10401,9 +10442,16 @@ async def _evaluate_servers_serial(
     }
     state_suffixes = ("_told_lvl", "_sig", "_told", "_calm", "_hush", "_said", "_was", "_who", "_val", "_at", "_ver")
 
+    fired = {(message_owners.get(id(m)), m.kind) for m in fires}
     for collection in (fires, recoveries):
         for message in collection:
             sid = message_owners.get(id(message))
+            if message.recovery and sid is not None and (sid, message.kind) in fired and not getattr(message, "notice", None):
+                # диск заменили, а другой сломан: об остальном в этом же тике ушел новый алерт, и
+                # "диск заменен" закрыть его ленту не должен
+                message.notice = {"stream": f"server:{sid}:{message.kind}", "phase": "event", "source_id": sid,
+                                  "observed_at": now.isoformat(), "members": [], "level": 0,
+                                  "occurrence": f"lift:{now.isoformat()}"}
             if not getattr(message, "notice", None):
                 message.notice = {"stream": f"server:{sid}:{message.kind}" if sid is not None else
                                              f"panel:{message.kind}",
@@ -10413,6 +10461,11 @@ async def _evaluate_servers_serial(
                                   "level": 0 if message.recovery else 1}
             if getattr(message, "unsaid", False):
                 message.notice["unsaid"] = True  # закрыть ленту, человеку не слать (app/alert_mode.py)
+            if sid is not None and message.notice["phase"] == "fire" and "instance" not in message.notice and not (
+                    alert_mode.told(before_by_id[sid], message.kind) and alert_mode.told(cur_by_id[sid], message.kind)):
+                # Состояние говорит, что алерта нет: прежний закрыли молча (заглушили, отмонтировали,
+                # убрали в архив), а лента открыта. Без этого новая беда сошла бы за повтор
+                message.notice["closed"] = True
 
     def acknowledged(messages: list[alerts.Msg], finished: set[int]):
         sent: dict[int, set[str]] = {}

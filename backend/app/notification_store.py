@@ -94,11 +94,28 @@ async def _callback(callback, *args) -> None:
             await result
 
 
+def _close(stream: Stream) -> None:
+    stream.phase, stream.members, stream.level = "recovery", [], 0
+
+
+async def close(session, stream: str) -> bool:
+    """Закрыть ленту без сообщения, в транзакции вызывающего: источник снял алерт молча. Нужно лентам,
+    по которым источник сам узнает, открыт ли алерт (контейнеры, юниты в цикле, очереди). Была ли открыта."""
+    row = await session.get(Stream, _identity(stream), with_for_update=True)
+    if row is None or row.phase != "fire":
+        return False
+    _close(row)
+    return True
+
+
 async def admit(factory, specs: list[dict], now: datetime, callback=None) -> list[int | None]:
     """Atomically own transitions and observer patches, including duplicate admissions.
 
     A stale observation returns None without reopening or patching its stream.
     Explicit occurrence keys identify one-off actions independently of text.
+    The observer's own state decides what is news: "closed" - it holds no open alert (closed
+    silently: muted, unmounted, archived), so a stream left open starts a new episode; "news" -
+    the members are not in the set it has announced. Read that state under the observer's lock.
     The callback(session, spec_index, event_id) participates in this transaction.
     """
     now = _aware(now)
@@ -138,7 +155,9 @@ async def admit(factory, specs: list[dict], now: datetime, callback=None) -> lis
             stale = observed < _aware(stream.observed_at)
             if event is None and stale and stream.last_event_id:
                 event = await session.get(Event, stream.last_event_id)
-            same = (not occurrence and stream.last_event_id and phase == stream.phase
+            if event is None and spec.get("closed") and phase == stream.phase == "fire":
+                _close(stream)
+            same = (not occurrence and not spec.get("news") and stream.last_event_id and phase == stream.phase
                     and set(members).issubset(stream.members or []) and level <= stream.level)
             if event is None and same:
                 event = await session.get(Event, stream.last_event_id)

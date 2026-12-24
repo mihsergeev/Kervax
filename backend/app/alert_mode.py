@@ -116,7 +116,7 @@ def is_open(st: dict, key: str) -> bool:
     return bool(value)
 
 
-def _told(st: dict, key: str) -> bool:
+def told(st: dict, key: str) -> bool:
     """Об открытом алерте говорили: не промолчали ни из-за режима, ни как повтор или распорядок."""
     return is_open(st, key) and not any(st.get(k) for k in (MARK + key, f"{key}_hush", f"{key}_quiet"))
 
@@ -160,7 +160,7 @@ def split_fires(sid: int, mode: str, before: dict, st: dict, msgs: list, states:
                 states.append((sid, MARK + key, None))
         # у разового события (перезагрузка, OOM) отбоя нет, у серии мигания есть
         elif ((notice.get("phase") != "event" or str(notice.get("occurrence")).startswith("flap:"))
-                and not _told(before, key)):
+                and not told(before, key)):
             now_apply.append((sid, MARK + key, st.get(MARK + key) or 1))
     if keep or not msgs:
         return keep, states
