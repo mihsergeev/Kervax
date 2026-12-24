@@ -32,7 +32,7 @@ from app import maint
 from app import notes
 from app import mute_limits, mute_watch
 from app import drive_mute
-from app import report_data, report_shape, request_watch
+from app import report_data, report_refused, report_shape, request_watch
 from app.shared_work import SharedWork
 from app import client_ip as client_ip_mod
 from app import install_watch
@@ -857,6 +857,7 @@ async def _list_json(session_factory, user, logs_ok: bool) -> bytes:
         # ошибки 5xx за 15 минут по всем нодам - двумя запросами на весь список, для "Что сломано"
         web_err = await web_error_window(session, now, fixed.web_after(servers))
         bogus = await request_watch.server_issues(session)
+        refused = await report_refused.load(session)
         # выпуски GitLab собирает планировщик, веб берет их из app_settings (раз в 5 минут)
         await gitlab_mod.load_feed(session)
         # куда пойдут алерты серверов на подключении: строка чек-листа в карточке
@@ -866,11 +867,11 @@ async def _list_json(session_factory, user, logs_ok: bool) -> bytes:
             cfg = await settings_store.get_alert_config(session, get_settings())
     # разборы отчетов большого парка - секунды счета. В потоке, иначе на это время вставала вся панель:
     # прием отчетов, планировщик и остальные страницы
-    return await asyncio.to_thread(_list_build, servers, every, now, web_err, bogus, cfg, logs_ok)
+    return await asyncio.to_thread(_list_build, servers, every, now, web_err, bogus, refused, cfg, logs_ok)
 
 
 def _list_build(servers: list[Server], every: list[Server], now: datetime, web_err: dict, bogus: dict,
-                cfg: dict | None, logs_ok: bool) -> bytes:
+                refused: dict, cfg: dict | None, logs_ok: bool) -> bytes:
     """Ответ списка серверов. Работает в потоке: в базу и в сессию отсюда ходить нельзя."""
     cur = _current_setup_versions()  # читаем раздаваемые скрипты один раз на весь список
     visible_ids = {s.id for s in servers}
@@ -884,6 +885,8 @@ def _list_build(servers: list[Server], every: list[Server], now: datetime, web_e
             o.onboard |= onboard.destinations(cfg, s.group_name or "")
         if s.id in bogus:
             o.problems = [*o.problems, bogus[s.id]]
+        if no := report_refused.issue(s, refused):
+            o.problems = [*o.problems, no]
         try:
             o.kube_unmonitored = _unmonitored(s, index)
             # ключи заглушки до нового для пунктов "Требует действий" (app/home_mute.py): нужны только
@@ -2017,8 +2020,9 @@ async def get_server(server_id: int, user: CurrentUser, session: SessionDep) -> 
     await gitlab_mod.load_feed(session)
     o = _out(server, datetime.now(timezone.utc))
     bogus = (await request_watch.server_issues(session)).get(server.id)
-    if bogus:
-        o.problems = alert_mode.mark(server, [*o.problems, bogus])
+    no = report_refused.issue(server, await report_refused.load(session))
+    if bogus or no:
+        o.problems = alert_mode.mark(server, _report_unmuted(server, [*o.problems, *(x for x in (bogus, no) if x)]))
     return _logs_for(o, user)
 
 
