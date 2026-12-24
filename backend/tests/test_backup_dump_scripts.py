@@ -938,6 +938,7 @@ SQL
 
 
 def test_a_hung_run_does_not_hold_the_backup_forever(installed):
+    import fcntl
     scratch, helper = installed
     pg_tools(scratch)
     env = environ(scratch)
@@ -945,10 +946,9 @@ def test_a_hung_run_does_not_hold_the_backup_forever(installed):
     script = scratch / "lib65/dumps.d/pg.sh"
     assert "flock -w 3600 9" in script.read_text()
     script.write_text(script.read_text().replace("flock -w 3600 9", "flock -w 1 9"))
-    with subprocess.Popen(["flock", str(scratch / "lib65/dumps.d/pg.lock"), "sleep", "20"]) as hung:
-        time.sleep(0.5)
+    with open(scratch / "lib65/dumps.d/pg.lock", "w") as hung:
+        fcntl.flock(hung, fcntl.LOCK_EX)
         result = run(script, env, timeout=15)
-        subprocess.run(["pkill", "-P", str(hung.pid)], check=False)
     assert result.returncode != 0 and "has not ended" in result.stderr
     assert slots(helper, env)["pg"]["error_why"] == "busy"
 
