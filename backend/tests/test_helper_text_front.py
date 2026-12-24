@@ -58,6 +58,12 @@ PHRASES = [
     (SERVER, "the image update failed, nothing was changed: ", {}, ("ничего не изменено: -",)),
     (SERVER, "the image update failed: TLS rest-server: $why (the HTTP one is updated, run the update again)",
      {"$why": "no answer"}, ("no answer. HTTP уже обновлен",)),
+    (SERVER, "the image update failed: the HTTP rest-server is updated, it took too long to start to go on with the TLS one, "
+             "run the update again", {}, ("до HTTPS очередь не дошла",)),
+    (SERVER, "OK rest-server updated -> ${REST_IMAGE#*:} (was ${cur#*:}, now ${newver:-?}), $answer",
+     {"${REST_IMAGE#*:}": "0.15.0", "${cur#*:}": "0.14.0", "${newver:-?}": "0.15.0",
+      "$answer": "running, without an answer on 127.0.0.1:8000 as before the update"},
+     ("до 0.15.0 (было 0.14.0)", "На 127.0.0.1:8000 не отвечает, как и до обновления")),
     (SERVER, "the prune scripts are being changed by another run for 5 minutes, nothing was changed - try again", {},
      ("Ничего не изменено",)),
     (SERVER, "repository provisioning is already running; retry later", {}, ("попробуйте позже",)),
@@ -79,6 +85,28 @@ def render(phrase: str, subs: dict[str, str]) -> str:
 
 TEXTS = [render(p, subs) for _src, p, subs, _want in PHRASES]
 _OK = "OK pg dumps enabled -> /backup/pg (before every backup, keeping 3, space threshold 10%)"
+# как update-image складывает ответ о неудаче: почему, лог, чем кончился возврат прежнего образа
+_UP, _TLS = "the image update failed: ", "TLS rest-server: "
+_NO = "rest-server did not return HTTP 401 at http://127.0.0.1:8000/ in 60 s (last response: 000)"
+FAILS = {
+    f"{_UP}{_NO}; its log: listen refused. bye. The previous image is back and answers":
+        "Обновление образа не удалось: rest-server не ответил на http://127.0.0.1:8000/ за 60 с, в логе: listen refused. bye. "
+        "Прежний образ вернулся и отвечает",
+    f"{_UP}rest-server is not running. The previous image is back and runs":
+        "Обновление образа не удалось: rest-server не запущен. Прежний образ вернулся и работает",
+    f"{_UP}port is taken . The previous image did not start again, the rest-server may be DOWN: no such image ":
+        "Обновление образа не удалось: port is taken. Прежний образ не запустился, rest-server может НЕ РАБОТАТЬ: no such image",
+    f"{_UP}{_TLS}kervax-rest-tls does not stay up, docker starts it again and again; its log: x. The previous image is "
+    f"started again, but: {_NO.replace(': 000', ': 502')} (the HTTP one is updated, run the update again)":
+        "Образ HTTPS rest-server не обновился: kervax-rest-tls не держится, docker перезапускает его раз за разом, в логе: x. "
+        "Прежний образ запущен снова, но: rest-server не вернул HTTP 401 на http://127.0.0.1:8000/ за 60 с, последний ответ "
+        "502. HTTP уже обновлен, запустите обновление еще раз.",
+}
+_FAIL_PARTS = ("The previous image did not start again, the rest-server may be DOWN: ", "The previous image is started again, but: ",
+               "The previous image is back and runs", "The previous image is back and answers", "; its log: $log",
+               "does not stay up, docker starts it again and again", "is not running",
+               "did not return HTTP $want at $url in $((SECONDS - from)) s (last response: $PROBE_CODE)",
+               "running, without an answer on 127.0.0.1:$port as before the update")
 EXTRA = [
     # несколько строк ответа regen-prune
     "\n".join(("prune scripts regenerated: 2", *(t for t in TEXTS if t.startswith("NOT regenerated")))),
@@ -89,6 +117,8 @@ EXTRA = [
 def test_phrases_are_the_ones_of_the_helpers():
     for src, phrase, _subs, _want in PHRASES:
         assert phrase in src, phrase
+    for part in _FAIL_PARTS:
+        assert part in SERVER, part
     assert "WARNING: $out holds $have dumps, the next run leaves $keep" in BACKUP
 
 
@@ -97,7 +127,7 @@ def _run(tmp_path, lang: str) -> dict[str, list[str]]:
     if not node or not CLI.exists():
         pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
     src, out = tmp_path / "texts.json", tmp_path / "check.mjs"
-    texts = TEXTS + EXTRA
+    texts = TEXTS + EXTRA + list(FAILS)
     src.write_text(json.dumps(texts), encoding="utf-8")
     subprocess.run(
         [node, str(CLI), "tests/helperText.check.ts", "--format", "esm", "--platform", "node",
@@ -115,6 +145,7 @@ def test_helper_answers_in_russian(tmp_path):
         assert fail == plain, text
         for part in want:
             assert part in plain, (part, plain)
+    assert {t: got[t][0] for t in FAILS} == FAILS
     several, enabled = (got[t][0] for t in EXTRA)
     assert "пересобраны: 2." in several and "db-1 db-2" in several and "db-3" in several and "NOT" not in several
     assert "лежит дампов: 12, следующий запуск оставит 3" in enabled and "Первый дамп" in enabled

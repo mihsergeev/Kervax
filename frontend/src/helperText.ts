@@ -26,6 +26,29 @@ function engineName(slot: string): string {
   return cont ? `${name} (${cont})` : name
 }
 
+// Почему не поднялся rest-server и чем кончился возврат прежнего образа. Хвост лога и вывод docker - как пришли
+function restFail(err: string, t: T): string {
+  const s = err.trim()
+  let m = s.match(/^(.*?)\. The previous image (is back and answers|is back and runs|is started again, but: |did not start again, the rest-server may be DOWN: ?)(.*)$/)
+  if (m) {
+    const why = restFail(m[1], t)
+    if (m[2] === 'is back and answers') return t('{why}. Прежний образ вернулся и отвечает', { why })
+    if (m[2] === 'is back and runs') return t('{why}. Прежний образ вернулся и работает', { why })
+    const err = restFail(m[3], t) || '-'
+    if (m[2].startsWith('is started')) return t('{why}. Прежний образ запущен снова, но: {err}', { why, err })
+    return t('{why}. Прежний образ не запустился, rest-server может НЕ РАБОТАТЬ: {err}', { why, err })
+  }
+  m = s.match(/^(\S+) (is not running|does not stay up, docker starts it again and again|did not return HTTP (\d+) at (\S+) in (\d+) s \(last response: (\d+)\))(?:; its log: (.*))?$/)
+  if (!m) return s
+  const name = m[1]
+  const what = m[3]
+    ? m[6] === '000'
+      ? t('{name} не ответил на {url} за {sec} с', { name, url: m[4], sec: m[5] })
+      : t('{name} не вернул HTTP {code} на {url} за {sec} с, последний ответ {last}', { name, code: m[3], url: m[4], sec: m[5], last: m[6] })
+    : m[2] === 'is not running' ? t('{name} не запущен', { name }) : t('{name} не держится, docker перезапускает его раз за разом', { name })
+  return m[7] ? t('{what}, в логе: {log}', { what, log: m[7] }) : what
+}
+
 const KIND: Record<string, string> = { statefulset: 'StatefulSet', deployment: 'Deployment', daemonset: 'DaemonSet' }
 
 // Готовые команды к ответам про дампы. Адрес панели знает только она сама, helper на ноде его
@@ -211,6 +234,8 @@ export function helperText(raw: string | null | undefined, t: T): string {
   // бэкап-сервер (backupserver-setup)
   m = s.match(/^OK rest-server updated -> (\S+) \(was ([^,]+), now [^)]*\), answering (\d+)$/)
   if (m) return t('rest-server обновлён до {v} (было {old}), отвечает {code}.', { v: m[1], old: m[2], code: m[3] })
+  m = s.match(/^OK rest-server updated -> (\S+) \(was ([^,]+), now [^)]*\), running, without an answer on (\S+) as before the update$/)
+  if (m) return t('rest-server обновлён до {v} (было {old}) и работает. На {addr} не отвечает, как и до обновления.', { v: m[1], old: m[2], addr: m[3] })
   m = s.match(/^OK rest-server deployed: port (\d+), append-only plus private-repos, HTTP (\d+), ufw (\S+)$/)
   if (m) return t('rest-server развёрнут: порт {port}, append-only и private-repos, HTTP {code}, ufw {ufw}.', { port: m[1], code: m[2], ufw: m[3] })
   m = s.match(/^OK rest-server was already deployed and is running \(port (\d+), HTTP (\d+), ufw (\S+)\)$/)
@@ -218,9 +243,11 @@ export function helperText(raw: string | null | undefined, t: T): string {
   m = s.match(/^the image update failed, nothing was changed: ?(.*)$/)
   if (m) return t('Обновление образа не удалось, ничего не изменено: {err}', { err: m[1].trim() || '-' })
   m = s.match(/^the image update failed: TLS rest-server: (.*) \(the HTTP one is updated, run the update again\)$/)
-  if (m) return t('Образ HTTPS rest-server не обновился: {err}. HTTP уже обновлен, запустите обновление еще раз.', { err: m[1].trim() })
+  if (m) return t('Образ HTTPS rest-server не обновился: {err}. HTTP уже обновлен, запустите обновление еще раз.', { err: restFail(m[1], t) })
+  if (/^the image update failed: the HTTP rest-server is updated, it took too long to start to go on with the TLS one, run the update again$/.test(s))
+    return t('HTTP rest-server обновлен, но запускался долго, и до HTTPS очередь не дошла. Запустите обновление еще раз.')
   m = s.match(/^the image update failed: ?(.*)$/)
-  if (m) return t('Обновление образа не удалось: {err}', { err: m[1] || '—' })
+  if (m) return t('Обновление образа не удалось: {err}', { err: restFail(m[1], t) || '—' })
   m = s.match(/^OK native TLS rest-server on :(\d+)$/)
   if (m) return t('HTTPS rest-server запущен на порту {port}.', { port: m[1] })
   m = s.match(/^OK provisioned (\S+)$/)

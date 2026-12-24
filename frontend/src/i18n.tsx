@@ -5576,6 +5576,21 @@ const EN: Record<string, string> = {
     'The helper on the node does not know this command — reinstall it.',
   'rest-server обновлён до {v} (было {old}), отвечает {code}.':
     'rest-server updated to {v} (was {old}), answering {code}.',
+  'rest-server обновлён до {v} (было {old}) и работает. На {addr} не отвечает, как и до обновления.':
+    'rest-server updated to {v} (was {old}) and running. It does not answer on {addr}, as before the update.',
+  'HTTP rest-server обновлен, но запускался долго, и до HTTPS очередь не дошла. Запустите обновление еще раз.':
+    'The HTTP rest-server is updated, but it took long to start, so the HTTPS one was left for later. Run the update again.',
+  '{why}. Прежний образ вернулся и отвечает': '{why}. The previous image is back and answers',
+  '{why}. Прежний образ вернулся и работает': '{why}. The previous image is back and runs',
+  '{why}. Прежний образ запущен снова, но: {err}': '{why}. The previous image is started again, but: {err}',
+  '{why}. Прежний образ не запустился, rest-server может НЕ РАБОТАТЬ: {err}':
+    '{why}. The previous image did not start again, the rest-server may be DOWN: {err}',
+  '{name} не ответил на {url} за {sec} с': '{name} did not answer at {url} in {sec} s',
+  '{name} не вернул HTTP {code} на {url} за {sec} с, последний ответ {last}':
+    '{name} did not return HTTP {code} at {url} in {sec} s, the last response is {last}',
+  '{name} не запущен': '{name} is not running',
+  '{name} не держится, docker перезапускает его раз за разом': '{name} does not stay up, docker starts it again and again',
+  '{what}, в логе: {log}': '{what}, its log: {log}',
   'rest-server развёрнут: порт {port}, append-only и private-repos, HTTP {code}, ufw {ufw}.':
     'rest-server deployed: port {port}, append-only and private-repos, HTTP {code}, ufw {ufw}.',
   'rest-server уже развёрнут и работает (порт {port}, HTTP {code}, ufw {ufw}).':
