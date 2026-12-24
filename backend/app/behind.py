@@ -9,7 +9,9 @@
   приглушен весь. Снуз - про сам сервер, на стоящих за ним он не действует;
 - сервер на обслуживании - нет: окно действует и на стоящих за ним. Снят с наблюдения - тоже нет: он не
   считается молчащим, и стоящие за ним алертят сами;
-- о сервере успели сказать до заглушки - названо уже все, что за ним лежало; сводка только о новом;
+- о сервере успели сказать до заглушки - названо уже все, что за ним лежало (SAID); сводка только о новом,
+  а поднявшееся и упавшее снова - новое;
+- правило "недоступен" выключено или не про этот сервер - то же, что заглушка: о нем не скажут;
 - в сводку попадает то, о чем пришел бы свой алерт: выдержка, снуз, заглушки, известные проблемы, окна и
   правила серверов и мониторов действуют как обычно.
 
@@ -209,6 +211,11 @@ async def tick(factory, cfg: dict, now: datetime, *, servers, silent: set[int], 
             CheckIncident.check_id, CheckIncident.started_at, CheckIncident.notified, CheckIncident.notice_queued)
             .where(CheckIncident.ended_at.is_(None), CheckIncident.check_id.in_(list(checks))))).all()}
     groups = json.loads(json.dumps(before))
+
+    def unsaid(s) -> bool:
+        """О том, что сервер недоступен, не скажут: заглушили или правило не про него."""
+        return quiet_server(s, now) or not srv_rule["enabled"] or not collector._rule_scope_ok(srv_rule, s)
+
     own = {f"s:{i}" for i in told} | {f"c:{i}" for i, (_at, said) in incidents.items() if said}
 
     def hushed(mid: str) -> bool:
@@ -216,8 +223,7 @@ async def tick(factory, cfg: dict, now: datetime, *, servers, silent: set[int], 
         if kind == "c":
             return quiet_check(checks[int(num)], now, maint_chk, site_rule)
         s = srv[int(num)]
-        return (quiet_server(s, now) or s.id in maint_srv or not srv_rule["enabled"]
-                or not collector._rule_scope_ok(srv_rule, s))
+        return unsaid(s) or s.id in maint_srv
 
     messages: list[alerts.Msg] = []
     after: list[tuple[str, dict | None]] = []  # что записать, когда сообщение с этим номером принято
@@ -232,7 +238,7 @@ async def tick(factory, cfg: dict, now: datetime, *, servers, silent: set[int], 
         else:
             g.pop("back", None)
         late = back and now - (site_group.ts(g["back"]) or now) > site_group.PARTIAL
-        announced = root is not None and root.id in told and not quiet_server(root, now) and not g.get("told")
+        announced = root is not None and root.id in told and not unsaid(root) and not g.get("told")
         ok: dict[str, datetime | None] = {}
         for mid in list(mem):
             row = (srv if mid.startswith("s:") else checks).get(int(mid[2:]))
@@ -250,6 +256,22 @@ async def tick(factory, cfg: dict, now: datetime, *, servers, silent: set[int], 
             messages.append(_message(g, list(mem), now, back=True))
             after.append((gid, None))
             groups.pop(gid)
+
+    # Что названо в "не на связи" самих серверов. Пишем, как только о сервере сказали, даже пустым: иначе
+    # первое, что упадет за заглушенным позже, сошло бы за названное. Поднявшееся вычеркиваем
+    down = {f"s:{i}" for i in silent} | {f"c:{i}" for i, c in checks.items() if c.last_status == "down"}
+    named: dict[int, set[str]] = {i: set(states[i][SAID]) & down for i in told & silent if states[i].get(SAID) is not None}
+    if fresh := told & silent - named.keys():
+        named.update((i, set()) for i in fresh)
+        for mid in down:
+            row = (srv if mid.startswith("s:") else checks).get(int(mid[2:]))
+            for pid in [] if row is None else [row.parent_id] if mid.startswith("s:") else [
+                    p for p, _why in parents_mod.parents_of(row, idx)]:
+                for i in fresh.intersection(chain(pid, idx.parent, silent, set())):
+                    named[i].add(mid)
+    for i, mids in named.items():
+        if states[i].get(SAID) != sorted(mids):
+            apply(i, SAID, sorted(mids))
 
     # новое: лежит за молчащим и заглушенным
     busy = {mid for g in groups.values() for mid in g["members"]} | {
@@ -271,14 +293,9 @@ async def tick(factory, cfg: dict, now: datetime, *, servers, silent: set[int], 
         root = srv.get(top)
         if root is None or not levels.get(top):
             continue
-        if top in told:
-            said = states[top].get(SAID)
-            if said is None:
-                # о сервере сказали только что (или прежней версией): стоящее за ним названо там же
-                apply(top, SAID, sorted(items))
-                continue
-            items = {k: v for k, v in items.items() if k not in said}
-        if not items or not quiet_server(root, now):
+        # названо у любого из молчащих по пути, а не только у ближайшего к корню
+        items = {k: v for k, v in items.items() if not any(k in named.get(i, ()) for i in v[1])}
+        if not items or not unsaid(root):
             continue
         g = next((g for g in groups.values() for _row, way in items.values() if g["srv"] in way), None)
         edit = g is not None

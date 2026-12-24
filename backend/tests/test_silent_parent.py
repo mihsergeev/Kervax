@@ -539,3 +539,57 @@ async def test_edit_uses_only_its_own_copy(net):
         await s.commit()
     cfg = {"telegram_chat": "5", "telegram_token": "fixture-bot-token", "telegram_api": ""}
     assert await alert_delivery._edit_group(net.factory, cfg, [(row, msg, cfg)], msg) is None
+
+
+# --- шлюз объявлен раньше, чем заглушен -------------------------------------------------------------
+
+@pytest.mark.parametrize("what", ["site", "server"])
+@pytest.mark.parametrize("how", ["mute", "snooze", "known"])
+async def test_first_to_fall_after_the_gateway_was_told(net, how, what):
+    """Шлюз упал один, о нем сказали, потом его заглушили. Первое, что упало за ним позже, не теряется."""
+    await net.set(GW, alert_mutes=[])
+    await net.fall(GW, sites=())
+    assert len(await net.run(6)) == 1
+    await net.set(GW, **{"mute": {"alert_mutes": ["offline"]}, "snooze": {"snooze_until": net.at + timedelta(days=3)},
+                         "known": {"known_issues": {"offline": {"text": "x", "by": "ops", "at": net.at.isoformat(),
+                                                                "until": None, "level": 2, "sig": None}}}}[how])
+    assert await net.run(6) == []
+    await net.fall(*(["node-a"] if what == "server" else [GW]), sites=("site-a",) if what == "site" else ())
+    got = await net.run(20)
+    assert len(got) == 1 and ("node-a" if what == "server" else "site-a") in got[0][1], got
+    net.down.clear()
+    await net.site("site-a", False)
+    back = await net.run(8)
+    assert sum("снова доступен" in t for _m, t in back) == 1, back
+
+
+@pytest.mark.parametrize("what", ["site", "server"])
+async def test_named_in_the_alert_then_back_then_down_again(net, what):
+    """Названное в тревоге шлюза поднялось и упало снова: это новость, шлюз уже заглушен."""
+    await net.set(GW, alert_mutes=[])
+    await net.fall(GW, *(["node-a"] if what == "server" else []), sites=("site-a",) if what == "site" else ())
+    first = await net.run(6)
+    assert len(first) == 1 and ("node-a" if what == "server" else "site-a") in first[0][1]
+    await net.set(GW, alert_mutes=["offline"])
+    assert await net.run(20) == []  # названо там же, сводки о нем нет
+    net.down.discard("node-a")
+    await net.site("site-a", False)
+    assert await net.run(40) == []
+    await net.fall(GW, *(["node-a"] if what == "server" else []), sites=("site-a",) if what == "site" else ())
+    got = await net.run(20)
+    assert len(got) == 1 and "за ним недоступен" in got[0][1], got
+
+
+async def test_switched_off_rule_is_the_same_as_a_mute(net, monkeypatch):
+    """Правило "недоступен" выключено: о шлюзе не скажут, а сайты за ним не должны пропасть молча."""
+    real = settings_store.get_server_alert_rules
+
+    async def rules(session):
+        out = await real(session)
+        return {**out, "offline": {**out["offline"], "enabled": False}}
+
+    monkeypatch.setattr(settings_store, "get_server_alert_rules", rules)
+    await net.set(GW, alert_mutes=[])
+    await net.fall()
+    got = await net.run(8)
+    assert len(got) == 1 and "2 сайта" in got[0][1], got
