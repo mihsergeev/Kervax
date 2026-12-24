@@ -44,7 +44,7 @@ import re
 import shlex
 from datetime import datetime, timezone
 
-from app import compose_cmd, docker_exposure, docker_origin, report_progress, tg_fmt
+from app import compose_cmd, docker_exposure, docker_origin, report_progress, tg_fmt, unobserved
 from app.disk_fix import clean, safe_path
 from app.models import Server
 
@@ -325,7 +325,8 @@ def observe(srv: Server, rep: dict, now: datetime, *, interval: int = 15) -> Non
     """Вызывается на приеме каждого отчета под блокировкой строки сервера."""
     prev = srv.last_report or {}
     old = prev.get(OBSERVATIONS) or {}
-    complete = _inventory(rep) is not None
+    # выброшенное приемом поле контейнера - не "ключей от хоста больше нет"
+    complete = _inventory(rep) is not None and "docker_risk" not in unobserved.kinds(rep)
     if not complete and not old and _inventory(prev) is None:
         return
 

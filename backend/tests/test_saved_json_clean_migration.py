@@ -20,6 +20,7 @@ SAVED = {
     5: ("null", None),
 }
 SHAPE = '{"kube": {"access": true}, "docker": {"version": "27", "containers": "x"}}'
+SHAPE_LOST = ["docker.containers"]  # карточка и сборщик знают, чего в отчете нет
 
 
 def _run(conn) -> None:
@@ -53,7 +54,8 @@ def _check(conn) -> None:
                 assert (got[i] == text) if want is None else (json.loads(got[i]) == want), (table, col, i, got[i])
             assert got.get(9) is None
             if col == "last_report":
-                assert json.loads(got[8]) == {"kube": {"access": True}, "docker": {"version": "27"}}
+                assert json.loads(got[8]) == {"kube": {"access": True}, "docker": {"version": "27"},
+                                               "ingest_failed": SHAPE_LOST}
     if typ == "json":
         assert len(conn.execute(sa.text("SELECT last_report -> 'kube' ->> 'log' FROM servers")).all()) == 7
 

@@ -81,6 +81,8 @@ def apart(server, stage: str):
 
 # куда прием отчета (servers._part) пишет, разбор каких блоков не удался: список "модуль.функция"
 INGEST_KEY = "ingest_failed"
+# помним все: по названным полям сборщик знает, о каких алертах отчет молчит (app/unobserved.py)
+INGEST_MAX = 300
 
 
 def ingest_problem(where_list) -> dict:

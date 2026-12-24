@@ -1,0 +1,275 @@
+"""Поле, которое прием выбросил, - не "все в норме": открытый по нему алерт ждет, а не закрывается, и
+закрывается обычным путем, когда поле снова пришло целым (app/unobserved.py)."""
+
+import copy
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from app import collector, fixed, report_shape, unobserved
+from app.report_data import INGEST_KEY
+from app.settings_store import SERVER_ALERT_KINDS
+from tests.test_alert_repeat import _env, _tick
+
+DAY = 86400
+JUNK = {"не": "то"}  # ни строка, ни число, ни список
+
+
+def _bsrv(ts, bad):
+    repo = {"name": "web-a", "valid": True, "size_bytes": 10**9, "snapshots": 5, "oldest_snapshot": ts - 9 * DAY,
+            "last_activity": ts - (10 * DAY if bad else 3600)}
+    return {"backup_server": {"present": True, "running": True, "repos": [repo]},
+            "extras": {"backup-server": {"v": 1, "ts": ts, "repos": {
+                "web-a": {"check_ok": 0 if bad else 1, "check_ts": ts - 3600, "check_err": "pack is damaged"}}}}}
+
+
+def _custom(ts, bad):
+    return {"extras": {"custom-backups": {"v": 1, "ts": ts, "jobs": [{
+        "id": "systemd:pg-dump.timer", "kind": "systemd", "name": "pg-dump", "enabled": True, "files": False,
+        "engines": ["PostgreSQL"], "containers": [], "dbs": [], "schedule": "*-*-* 00:45:00", "unit": "pg-dump.service",
+        "running": False, "ok": 0 if bad else 1, "ok_ts": 0 if bad else ts - 3600, "run_ts": ts - 3600, "prev_ts": 0,
+        "result": "exit-code" if bad else "success"}]}}}
+
+
+def _expiry(ts, bad):
+    return {"kube": _KUBE, "kube_expiry": [{"kind": "secret-cert", "where": "shop/tls", "note": "tls.crt", "fp": "aa",
+                                            "ingress": True, "expires": ts + (2 if bad else 300) * DAY}]}
+
+
+_KUBE = {"present": True, "access": True, "pods": [], "nodes": [], "pods_complete": True, "cronjobs": [],
+         "cronjobs_complete": True, "failed_jobs": [], "jobs_complete": True}
+
+
+def _cron(ts, bad):
+    job = {"ns": "shop", "name": "report", "schedule": "*/5 * * * *", "suspend": False, "image": "app:1", "active": 0,
+           "last_schedule": ts - 120, "last_success": ts - (2 * DAY if bad else 100), "policy": "Allow"}
+    return {"kube": {**_KUBE, "cronjobs": [job]}}
+
+
+def _missed(ts, bad):
+    """Ежедневный крон не запускается пятый день: без расписания этого не увидеть."""
+    rep = _cron(ts, False)
+    at = ts - (5 * DAY if bad else 120)
+    rep["kube"]["cronjobs"][0] |= {"schedule": "0 3 * * *", "last_schedule": at, "last_success": at + 60}
+    return rep
+
+
+def _units(ts, bad):
+    return {"extras": {"units": {"v": 1, "ts": ts, "restarting": [], "units": [
+        {"unit": "billing.service", "active": "failed", "sub": "failed", "result": "exit-code", "status": 1,
+         "since": ts - 7200, "log": ["boom"]}] if bad else []}}}
+
+
+def _down(ts, bad):
+    c = {"id": "c1", "name": "shop-db", "image": "postgres:18", "policy": "always", "exit": 0, "err": "",
+         "state": "running", "status": "Up 2 days", "restarts": 0}
+    if bad:
+        c |= {"state": "created", "status": "Created", "err": "port is already allocated", "exit": 128}
+    return {"docker": {"present": True, "access": True, "containers_complete": True, "containers": [c]}}
+
+
+def _put(path, value):
+    def do(rep):
+        *head, last = path
+        for p in head:
+            rep = rep[p]
+        rep[last] = value
+    return do
+
+
+REPO, HELPER = ("backup_server", "repos"), ("extras", "backup-server")
+CASES = {
+    "repos-text": (_bsrv, _put(REPO, "x")),
+    "repos-null-item": (_bsrv, _put(REPO, [None])),
+    "repo-activity": (_bsrv, _put((*REPO, 0, "last_activity"), JUNK)),
+    "repo-name": (_bsrv, _put((*REPO, 0, "name"), JUNK)),
+    "bsrv-helper": (_bsrv, _put(HELPER, "x")),
+    "bsrv-helper-ts": (_bsrv, _put((*HELPER, "ts"), JUNK)),
+    "bsrv-helper-repos": (_bsrv, _put((*HELPER, "repos"), "x")),
+    "bsrv-helper-check": (_bsrv, _put((*HELPER, "repos", "web-a", "check_ts"), JUNK)),
+    "custom": (_custom, _put(("extras", "custom-backups"), "x")),
+    "custom-ts": (_custom, _put(("extras", "custom-backups", "ts"), JUNK)),
+    "expiry": (_expiry, _put(("kube_expiry", 0, "expires"), JUNK)),
+    "cronjobs": (_cron, _put(("kube", "cronjobs"), "x")),
+    "cron-schedule": (_missed, _put(("kube", "cronjobs", 0, "schedule"), JUNK)),
+    "units": (_units, _put(("extras", "units", "units"), "x")),
+    "docker-state": (_down, _put(("docker", "containers", 0, "state"), JUNK)),
+    "docker-policy": (_down, _put(("docker", "containers", 0, "policy"), JUNK)),
+    "docker-err": (_down, _put(("docker", "containers", 0, "err"), JUNK)),
+}
+
+
+def _taken(rep):
+    """Отчет таким, каким его сохраняет прием."""
+    if odd := report_shape.clean(rep):
+        rep[INGEST_KEY] = odd
+    return rep
+
+
+async def _run(factory, cfg, t, make, minutes, spoil=None):
+    for _ in range(0, minutes, 5):
+        t += timedelta(minutes=5)
+        rep = make(int(t.timestamp()))
+        if spoil:
+            spoil(rep)
+        rep = _taken(rep)
+        assert bool(spoil) == (INGEST_KEY in rep)
+        await _tick(factory, cfg, t, rep)
+    return t
+
+
+@pytest.mark.parametrize("case", CASES)
+async def test_dropped_field_keeps_the_alert_open(tmp_path, monkeypatch, case):
+    make, spoil = CASES[case]
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        t = datetime.now(timezone.utc) + timedelta(days=1)
+        t = await _run(factory, cfg, t, lambda ts: make(ts, True), 45)
+        opened = len(sent)
+        assert opened and not any(m.recovery for m in sent)
+        t = await _run(factory, cfg, t, lambda ts: make(ts, True), 60, spoil)
+        assert len(sent) == opened  # ни отбоя, ни повтора
+        # поле снова целое, беда на месте: алерт просто продолжается
+        t = await _run(factory, cfg, t, lambda ts: make(ts, True), 30)
+        assert len(sent) == opened
+        # и закрывается, как обычно, когда беда прошла
+        await _run(factory, cfg, t, lambda ts: make(ts, False), 60)
+        assert len(sent) > opened and all(m.recovery for m in sent[opened:])
+        assert len(sent[opened:]) == opened
+    finally:
+        await engine.dispose()
+
+
+FULL = json.loads((Path(__file__).parent / "fixtures" / "report_full.json").read_text(encoding="utf-8"))
+
+
+def _shift(v, by):
+    if isinstance(v, dict):
+        return {k: _shift(x, by) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_shift(x, by) for x in v]
+    return v + by if type(v) in (int, float) and 1.6e9 < v < 2.1e9 else v
+
+
+def _breaks():
+    """Каждое поле, которое чистит прием, испорчено по одному во всех элементах: {путь: правка отчета}."""
+    out = {}
+    for path, kinds in report_shape._FIELDS.items():
+        parts = path.replace("[]", ".[]").replace("{}", ".{}").split(".")
+        fields = {f for k, names in kinds.items() for f in names.split()}
+        out |= {f"{path}.{f}": (parts, f) for f in sorted(fields)}
+    out |= {f"extras.{h}": (["extras"], h) for h in sorted(report_shape._HELPERS)}
+    return out | {f"extras.{h}.ts": (["extras", h], "ts") for h in sorted(report_shape._HELPERS)}
+
+
+def _spoil(rep, parts, field) -> bool:
+    level = [rep]
+    for p in parts:
+        level = [y for x in level for y in (
+            list(x.values()) if p == "{}" and isinstance(x, dict) else x if p == "[]" and isinstance(x, list)
+            else [x[p]] if isinstance(x, dict) and p in x else [])]
+    hit = [x for x in level if isinstance(x, dict) and field in x]
+    for x in hit:
+        x[field] = 5 if isinstance(x[field], (dict, list)) else JUNK
+    return bool(hit)
+
+
+async def test_no_dropped_field_closes_or_invents_an_alert(tmp_path, monkeypatch):
+    """Полный отчет с открытыми алертами, у каждого сервера выброшено свое поле: состояние у всех прежнее."""
+    from sqlalchemy import select
+
+    from app.models import Server
+
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    breaks = {p: b for p, b in _breaks().items() if _spoil(copy.deepcopy(FULL), *b)}
+    assert len(breaks) > 100
+    if not os.getenv("KERVAX_FUZZ"):  # все поля - полторы минуты, в обычном прогоне каждое шестое
+        breaks = dict(list(breaks.items())[::6])
+    t = datetime.now(timezone.utc) + timedelta(days=1)
+
+    async def tick(spoil):
+        async with factory() as s:
+            for srv in await s.scalars(select(Server)):
+                rep = _shift(FULL, int(t.timestamp()) - FULL["clock_unix"]) | {"clock_unix": int(t.timestamp())}
+                if spoil and srv.name in breaks:
+                    _spoil(rep, *breaks[srv.name])
+                srv.last_seen, srv.last_report = t, _taken(rep)
+            await s.commit()
+        await collector.evaluate_servers(factory, cfg, t)
+
+    async def opened():
+        async with factory() as s:
+            return {srv.name: {k for k, v in (srv.alert_state or {}).items()
+                               if k in SERVER_ALERT_KINDS and isinstance(v, int) and v > 0} |
+                    {f"docker:{n}" for n, d in ((srv.alert_state or {}).get("docker") or {}).items() if d.get("alerted")}
+                    for srv in await s.scalars(select(Server))}
+
+    try:
+        for _ in range(12):
+            await tick(False)
+            t += timedelta(minutes=5)
+        async with factory() as s:
+            ok = (await s.scalars(select(Server))).one()
+            copied = {c.key: getattr(ok, c.key) for c in Server.__table__.columns if c.key not in ("id", "name", "token_hash")}
+            s.add_all(Server(name=p, token_hash=p, **copy.deepcopy(copied)) for p in breaks)
+            await s.commit()
+        before = await opened()
+        assert len(before["web-a"]) >= 12, before["web-a"]
+        for _ in range(5):  # выдержка отбоя - 15 минут
+            await tick(True)
+            t += timedelta(minutes=5)
+        after = await opened()
+        lost = {n: before[n] - after[n] for n in before if n != "web-a" and before[n] - after[n]}
+        new = {n: after[n] - before[n] - after["web-a"] for n in before if after[n] - before[n] - after["web-a"]}
+        assert not lost and not new, (lost, new)
+        assert not [str(m) for m in sent if getattr(m, "recovery", False)]
+    finally:
+        await engine.dispose()
+
+
+async def test_trouble_seen_in_the_rest_of_the_data_still_opens(tmp_path, monkeypatch):
+    """Кривая запись рядом не прячет новую беду: видно ее и по остатку списка."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+
+    def make(ts):
+        rep = _units(ts, True)
+        rep["extras"]["units"]["units"].append("x")
+        return rep
+
+    try:
+        await _run(factory, cfg, datetime.now(timezone.utc) + timedelta(days=1), make, 45, lambda rep: None)
+        assert len(sent) == 1 and "billing" in str(sent[0]) and not sent[0].recovery
+    finally:
+        await engine.dispose()
+
+
+def test_every_rule_names_a_real_alert_and_field():
+    fields = {f"{p.replace('[]', '').replace('{}', '')}.{f}" for p, kinds in report_shape._FIELDS.items()
+              for names in kinds.values() for f in names.split()}
+    fields |= {f.rsplit(".", n)[0] for f in fields for n in (1, 2)} | {f"extras.{h}" for h in report_shape._HELPERS}
+    assert not set(unobserved._KINDS) - fields
+    assert not {k for v in unobserved._KINDS.values() for k in v.split()} - set(SERVER_ALERT_KINDS)
+    assert not [p for p in ("docker.version", "docker.containers.img_ver", "autoban.store", "backup.mode")
+                if unobserved.kinds({INGEST_KEY: [p]})]
+    assert unobserved.kinds({"uncollected": ["backup"]}) == set(unobserved.BACKUP)
+
+
+def test_fixed_check_does_not_call_unseen_fixed():
+    now = datetime.now(timezone.utc)
+    rep = _taken(_units(int(now.timestamp()), False) | {"clock_unix": now.timestamp()})
+    from app.models import Server
+
+    srv = Server(id=1, name="a", enabled=True, last_seen=now, last_report=rep, alert_state={}, offline_after_seconds=120)
+    assert fixed.left(srv, "units", now) == ""
+    srv.last_report = _taken({**rep, "extras": {"units": "x"}})
+    assert "не получилось проверить" in fixed.left(srv, "units", now)
+
+
+def test_new_fields_of_agent_283_pass_untouched():
+    rep = {"uncollected": ["backup", "llm"], "backup": {"present": True, "timer_enabled": None, "timer_active": None},
+           "kube": {"present": True, "access": True, "nodeports_complete": False, "volumes_complete": False, "routes_complete": True}}
+    was = copy.deepcopy(rep)
+    assert report_shape.clean(rep) == [] and rep == was

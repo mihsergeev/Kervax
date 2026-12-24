@@ -77,7 +77,9 @@ def bsrv_report(srv, now: datetime | None = None) -> dict | None:
 
 def is_mirror(srv) -> bool:
     """Резервный: так отмечен в панели или на нем уже стоит helper."""
-    return bool(getattr(srv, "backup_mirror_role", False)) or "backup-mirror" in ((_rep(srv).get("extras")) or {})
+    rep = _rep(srv)
+    return (bool(getattr(srv, "backup_mirror_role", False)) or "backup-mirror" in (rep.get("extras") or {})
+            or "extras.backup-mirror" in (rep.get(report_data.INGEST_KEY) or ()))  # прислал, но не тем видом
 
 
 def agent_ok(srv) -> bool:

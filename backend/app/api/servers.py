@@ -2888,7 +2888,7 @@ def _mark_failed(server: Server, failed: list[str]) -> None:
     rep = server.last_report if isinstance(server.last_report, dict) else None
     if failed and rep is not None:
         # новым словарем: изменение того же объекта после присваивания JSON-колонке может не уйти в базу
-        server.last_report = {**rep, report_data.INGEST_KEY: sorted(set(failed))[:10]}
+        server.last_report = {**rep, report_data.INGEST_KEY: sorted(set(failed))[:report_data.INGEST_MAX]}
 
 
 async def _store_web_errors(session, server: Server, body, now: datetime) -> None:
@@ -4833,6 +4833,8 @@ async def agent_report(
     odd = report_shape.clean(report_dict)
     report_data.dropped(server, odd)
     failed += odd
+    if odd:
+        report_dict[report_data.INGEST_KEY] = odd  # разборы ниже отличают "выброшено" от "нет"
     # кривые web_services (sites не список строк) читают все стадии и эндпоинты мониторов парка
     report_dict["web_services"] = probe_scope.web_services(report_dict.get("web_services"))
     report_dict["disks"] = disks
