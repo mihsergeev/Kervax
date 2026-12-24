@@ -1241,3 +1241,40 @@ func TestExecFailureRollsBackTry(t *testing.T) {
 		t.Fatalf("после неудачного exec попыток %d, нужна 1", m.Tries)
 	}
 }
+
+// Бинарь скачан, а записать его некуда (на разделе нет места): следующая попытка - через обычную паузу.
+// Иначе нода качала бы его целиком каждые 20 секунд, пока место не освободят.
+func TestUpdateWithoutRoomWaitsFullPause(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	oldPub, oldKey, oldSync, oldPath := updatePubKeyB64, instKey, clockSynced, otaClockPath
+	defer func() { updatePubKeyB64, instKey, clockSynced, otaClockPath = oldPub, oldKey, oldSync, oldPath }()
+	updatePubKeyB64 = base64.StdEncoding.EncodeToString(pub)
+	instKey = "no-such-dir/x" // писать пробный бинарь некуда
+	clock := filepath.Join(t.TempDir(), "clock")
+	otaClockPath, clockSynced = func() string { return clock }, func() bool { return true }
+	bin := strings.Repeat("binary ", 5000)
+	art := map[string]any{"sha256": shaOf(bin), "size": len(bin)}
+	man, _ := json.Marshal(map[string]any{"version": "9.98", "released_at": time.Now().UTC().Format(time.RFC3339),
+		"artifacts": map[string]any{"amd64": art, "arm64": art}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/agent/manifest":
+			w.Write(man)
+		case r.URL.Path == "/api/agent/manifest.sig":
+			w.Write([]byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, man))))
+		case strings.HasPrefix(r.URL.Path, "/api/agent/download/"):
+			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(bin))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	dlProgress.Store(false)
+	err := selfUpdate(srv.URL, "9.98")
+	if err == nil || isPermanent(err) || !strings.Contains(err.Error(), "запись ") {
+		t.Fatalf("ошибка записи пробы: %v", err)
+	}
+	if dlProgress.Load() {
+		t.Error("повтор пойдет сразу и скачает бинарь заново")
+	}
+}

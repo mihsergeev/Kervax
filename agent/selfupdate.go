@@ -350,6 +350,9 @@ func trialBinary(self string, art artifact) []byte {
 // startTrial - бинарь newVer уже проверен по подписанному манифесту: ставим рядом, сохраняем
 // текущий как .prev, сливаем команды и перезапускаемся в новый. При успехе не возвращается.
 func startTrial(self, newVer string, bin []byte) error {
+	// скачан целиком: дальше срывается не канал (нет места, нет прав), и качать его заново каждые
+	// updateRetryQuick незачем
+	dlProgress.Store(false)
 	p := trialPaths(self, instKey)
 	if err := writeSync(p.bin, bin, 0o755); err != nil {
 		return fmt.Errorf("запись %s: %w (нужны права на каталог агента)", p.bin, err)
