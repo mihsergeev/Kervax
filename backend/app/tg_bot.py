@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from app import alert_category, alert_mode, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons
+from app import alert_category, alert_mode, alerts, audit, fixed, known, listen_watch, maint, settings_store, tg_buttons, tg_fmt
 from app import kube_expiry as kube_expiry_mod
 from app.config import Settings, get_settings
 from app.db import LIKE_ESCAPE, like_escape
@@ -721,7 +721,8 @@ async def status_text(session, user: User | None, now: datetime) -> str:
         st = s.alert_state or {}
         active = [k for k, v in st.items()
                   if k in settings_store.SERVER_ALERT_KINDS and isinstance(v, int) and not isinstance(v, bool) and v > 0]
-        if not active:
+        items = {k: v for k, v in alert_mode.broken_items(s, now).items() if k not in active}
+        if not active and not items:
             continue
         n_srv += 1
         mutes = _server_mutes(s, now)
@@ -733,6 +734,9 @@ async def status_text(session, user: User | None, now: datetime) -> str:
         for k in sorted(active, key=lambda k: (k != "offline", -int(st.get(k) or 0), k)):
             mark = "🔕 " if (snoozed or k in mutes or alert_mode.quiet_now(s, k, int(st[k]))) else ("📌 " if k in kn else "")
             parts.append(mark + _label(k))
+        for k, (names, off) in items.items():
+            mark = "🔕 " if snoozed or off or k in mutes or alert_mode.quiet_now(s, k, 2) else "📌 " if k in kn else ""
+            parts.append(mark + _label(k) + (f" ({tg_fmt.names(names, 3)})" if names else ""))
         lines.append(("🚧 " if s.id in m_srv else "") + f"<b>{html.escape(s.name)}</b>: {html.escape(', '.join(parts))}")
     down = [c for c in checks if c.last_status == "down"]
     if down:

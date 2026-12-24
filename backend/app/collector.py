@@ -10906,8 +10906,13 @@ async def maintenance_tick(
                     isinstance(st.get(k), int) and not isinstance(st.get(k), bool) and st[k] > 0
                     and not alert_mode.quiet_now(s, k, st[k])) or (
                     st.get(f"{k}_since") and _would_alert(s, k, rules, now)))
-                if kinds:
-                    bad.append(f"{s.name} - " + ", ".join(settings_store.SERVER_ALERT_KINDS[k][0] for k in kinds))
+                parts = [settings_store.SERVER_ALERT_KINDS[k][0] for k in kinds]
+                for k, (names, off) in alert_mode.broken_items(s, now, waiting=True).items():
+                    if k not in kinds and not off and not alert_mode.quiet_now(s, k, 2) and _would_alert(s, k, rules, now):
+                        parts.append(settings_store.SERVER_ALERT_KINDS[k][0]
+                                     + (f" ({tg_fmt.names(names, 3)})" if names else ""))
+                if parts:
+                    bad.append(f"{s.name} - " + ", ".join(parts))
             for c in sorted(chks, key=lambda x: x.name):
                 if c.last_status in ("down", "degraded"):
                     bad.append(f"{c.name} - " + ("недоступен" if c.last_status == "down" else "тормозит"))
