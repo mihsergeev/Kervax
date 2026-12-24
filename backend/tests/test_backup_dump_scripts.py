@@ -361,6 +361,27 @@ def test_k3s_on_sqlite_is_dumped_with_its_token(installed):
     assert len(list((scratch / "backup/k8s").glob("cluster-*.tar.gz"))) == 1
 
 
+@pytest.mark.parametrize("message,rc", [
+    ("open /etc/k0s/k0s.yaml: no such file or directory", 0),
+    ("something else is broken", 1),
+])
+def test_k0s_without_a_config_file_is_dumped(installed, message, rc):
+    """"k0s backup" wants the config file; a cluster on the defaults has none, and must not get one."""
+    scratch, helper = installed
+    message = message.replace("/etc/", re.search(r"open (\S+)/k0s/k0s.yaml: no such", helper.read_text()).group(1) + "/")
+    tool(scratch, "k0s", f"#!/bin/sh\necho 'Error: {message}' >&2\nexit 1\n")
+    tool(scratch, "unshare", '#!/bin/sh\nwhile [ "$1" != _ ]; do shift; done\necho "$3" > "$2/k0s_backup.tar.gz"\n')
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="k8s").returncode == 0
+    result = run(scratch / "lib65/dumps.d/k8s.sh", env)
+    assert result.returncode == rc, result.stderr
+    made = list((scratch / "backup/k8s").glob("cluster-*.tar.gz"))
+    if rc:
+        assert message in result.stderr and not made
+    else:
+        assert tar_names(made[0]) == {"k0s_backup.tar.gz": b"etcd\n"}
+
+
 # ---------------------------------------------------------------- MySQL
 
 @pytest.mark.parametrize("denied,flags,warn", [

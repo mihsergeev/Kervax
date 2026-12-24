@@ -2153,13 +2153,24 @@ k8s_kind() {
   elif [ -s "$d/server/db/state.db" ]; then echo "sqlite $d"
   else echo "the state of k3s is not on this node ($d/server/db): an agent, or an external database, which needs a dump of its own" >&2; return 1; fi
 }
+# A k0s started without a config file runs on the defaults, and "k0s backup" refuses without the file.
+# It gets one with the storage in use, in a mount namespace of its own: a real file in /etc/k0s would
+# be read by the cluster on its next start.
+k0s_bare_backup() {  # $1 directory
+  local st=etcd
+  [ ! -s /var/lib/k0s/db/state.db ] || st=kine
+  [ -d /etc/k0s ] || install -d -m 0755 /etc/k0s
+  unshare -m --propagation private sh -c 'mount -t tmpfs -o mode=0700 kervax /etc/k0s &&
+    printf "apiVersion: k0s.k0sproject.io/v1beta1\nkind: ClusterConfig\nmetadata:\n  name: k0s\nspec:\n  storage:\n    type: %s\n" "$2" > /etc/k0s/k0s.yaml &&
+    k0s backup --save-path "$1"' _ "$1" "$st"
+}
 # The snapshot goes into $1, with the server token: without it k3s does not take the state back.
 k8s_snapshot() {  # $1 directory
   local kind err="" d
   kind=$(k8s_kind) || return 1
   d=${kind#* }
   case "$kind" in
-    k0s) err=$(k0s backup --save-path "$1" 2>&1 >/dev/null) || { echo "k0s backup failed: $(printf '%s' "$err" | tail -n 1 | cut -c1-300)" >&2; return 1; } ;;
+    k0s) err=$(k0s backup --save-path "$1" 2>&1 >/dev/null) || { case "$err" in *'open /etc/k0s/k0s.yaml: no such file'*) err=$(k0s_bare_backup "$1" 2>&1 >/dev/null) ;; *) false ;; esac; } || { echo "k0s backup failed: $(printf '%s' "$err" | tail -n 1 | cut -c1-300)" >&2; return 1; } ;;
     etcd*) err=$(k3s etcd-snapshot save --data-dir "$d" --dir "$1" 2>&1 >/dev/null) || { echo "k3s etcd-snapshot failed: $(printf '%s' "$err" | grep -a 'fatal' | tail -n 1 | cut -c1-300)" >&2; return 1; } ;;
     sqlite*) sqlite_copy "$d/server/db/state.db" "$1/state.db" || return 1 ;;
   esac
@@ -2483,7 +2494,7 @@ dump_script() {  # engine slot out keep container workload minfree [mysql client
     # The password is expanded INSIDE the container and handed over in MYSQL_PWD, never in argv
     mysql) printf 'MYSH=%q\nMYBIN=%q\nMYDEF=%q\n' "$(my_dump_sh '"$@"')" "${8:-mysqldump}" "${9:-}" ;;
     mongo) declare -f mongo_run ;;
-    k8s) declare -f sqlite_copy k8s_kind k8s_snapshot ;;
+    k8s) declare -f sqlite_copy k8s_kind k0s_bare_backup k8s_snapshot ;;
     grafana) declare -f sqlite_copy grafana_db_ok grafana_db_in grafana_image_ok kube_node_is_me grafana_kube_dirs \
                grafana_csi_dir grafana_db_path kube_target_ok kube_ctl
              printf 'GRAFANA_HOST_DBS=(%s)\n' "$(printf '%q ' "${GRAFANA_HOST_DBS[@]}")"
