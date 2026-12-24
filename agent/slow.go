@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -169,12 +170,24 @@ type tcpPeers struct {
 // Обрезанный список хуже ожидания.
 const childLongDelay = 10 * time.Second
 
-// childOut - вывод команды. Убитая по таймауту команда могла оставить внука, который держит наш
+// childOut - вывод команды. Команда идет своей группой процессов, и по таймауту убивается вся группа:
+// иначе ее потомки (systemctl за паролем или пейджером, docker со своими плагинами) оставались бы
+// висеть после каждого отчета. Группу бьем только по таймауту: у команды, которая вышла сама, то, что
+// она законно оставила в фоне, живет дальше. Убитая по таймауту команда могла оставить внука, который держит наш
 // stdout: без WaitDelay мы ждали бы его, а не команду. Внук бывает и у команды, которая закончила
 // успешно: тогда Output отдает ErrWaitDelay вместе с выводом, и это не сбой.
 func childOut(cmd *exec.Cmd) ([]byte, error) {
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = time.Second
+	}
+	if cmd.Cancel != nil && cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
 	}
 	out, err := cmd.Output()
 	if errors.Is(err, exec.ErrWaitDelay) {
