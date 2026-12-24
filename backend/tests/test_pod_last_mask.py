@@ -73,6 +73,23 @@ def test_flag_value_and_cut_address(text, want):
     assert mask_secrets(text) == (want or text) and mask_secrets(want or text) == (want or text)
 
 
+@pytest.mark.parametrize("text,want", [
+    ("exec [--password s3cretpw]", "exec [--password ***]"), ("exec (--token s3cretpw) failed", "exec (--token ***) failed"),
+    ('exec: "--password s3cretpw": not found', 'exec: "--password ***": not found'),
+    ("args ['--password', 's3cret pw', '-v']", "args ['--password', '***', '-v']"),
+    ('args ["app","--db-password","s3cretpw","-v"]', 'args ["app","--db-password","***","-v"]'),
+    ("run --password s3cretpw -v", "run --password *** -v"), ("dial http://app:s3cretpw...", "dial http://app:***"),
+    ('args ["--password","--verbose"]', None), ("pull docker://nginx:latest: not found", None),
+    ("docker-pullable://nginx:1.27-alpine", None), ("flag --token is required", None),
+    ("--password or --password-file must be set", None), ("ffmpeg --pass 1 done", None), ("dial http://x:8080...", None),
+    ("dial https://x:8080…", None), ("see http://host:port/path", None), ("docker run --user 1000:1000 app", None)])
+def test_pod_text_keeps_words_and_hides_lists(text, want):
+    from app.secret_masks import clean_pod_last
+
+    want = want or text
+    assert clean_pod_last({"log": text}) == {"log": want} and clean_pod_last({"log": want}) == {"log": want}
+
+
 @functools.cache
 def _migration():
     p = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0161_pod_last_mask.py"

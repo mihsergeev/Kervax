@@ -339,6 +339,31 @@ func TestCleanLogLineSecrets(t *testing.T) {
 		"listening on http://:8080":                         "listening on http://:8080",
 		"curl http://$HOST:$PORT/x":                         "curl http://$HOST:$PORT/x",
 		"unknown flag --password":                           "unknown flag --password",
+		// список аргументов
+		"exec [--password s3cretpw]":                   "exec [--password ***]",
+		"exec (--token s3cretpw) failed":               "exec (--token ***) failed",
+		`exec: "--password s3cretpw": not found`:       `exec: "--password ***": not found`,
+		`args ['--password', 's3cret pw', '-v']`:       `args ['--password', '***', '-v']`,
+		`args ["app","--db-password","s3cretpw","-v"]`: `args ["app","--db-password","***","-v"]`,
+		`{"args":"[\"--password\", \"s3cretpw\"]"}`:    `{"args":"[\"--password\", \"***\"]"}`,
+		`args ["--password","--verbose"]`:              `args ["--password","--verbose"]`,
+		// слова ошибки, образы и порты - не пароль
+		"pull docker://nginx:latest: not found":     "pull docker://nginx:latest: not found",
+		"docker-pullable://nginx:1.27-alpine":       "docker-pullable://nginx:1.27-alpine",
+		"oci://base:v2...":                          "oci://base:v2...",
+		"flag --token is required":                  "flag --token is required",
+		"--password or --password-file must be set": "--password or --password-file must be set",
+		"ffmpeg --pass 1 done":                      "ffmpeg --pass 1 done",
+		"run --password --verbose":                  "run --password --verbose",
+		"mysql --no-password app":                   "mysql --no-password app",
+		"dial http://x:8080...":                     "dial http://x:8080...",
+		"dial https://x:8080…":                      "dial https://x:8080…",
+		"see http://host:port/path":                 "see http://host:port/path",
+		"dial http://app:s3cretpw...":               "dial http://app:***",
+		"dial http://app:12345678":                  "dial http://app:***",
+		// их не трогаем: у ssh -p порт, у docker --user номера
+		"ssh -p 2222 host":                "ssh -p 2222 host",
+		"docker run --user 1000:1000 app": "docker run --user 1000:1000 app",
 	} {
 		if got := cleanLogLine(in); got != want {
 			t.Errorf("%q -> %q, нужно %q", in, got, want)

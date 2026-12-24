@@ -8218,8 +8218,13 @@ var (
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
 
 	// адрес с отрезанным концом: "@" после пароля нет. Порт (:5432) - не пароль, если за ним не многоточие
-	secretURLCut = regexp.MustCompile(`(://[^/\s:@"'\[]*:)([^\s"'@]+)`)
-	portLike     = regexp.MustCompile(`^(?:[$%{<*]|\d{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))`)
+	secretURLCut = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)?(://[^/\s:@"'\[]*:)([^\s"'@]+)`)
+	portLike     = regexp.MustCompile(`^(?:[$%{<*]|port\b|\d{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))`)
+	// docker://nginx:latest - образ и тег, file://C:/x - путь: пароля там нет
+	urlNoPass = regexp.MustCompile(`(?i)^(?:docker.*|oci|containerd|cri-o|podman|image|file)$`)
+	// у адреса сайта двоеточие и до пяти цифр - порт, и когда строку обрезали (http://x:8080...)
+	urlSite  = regexp.MustCompile(`(?i)^(?:https?|wss?|tcp[46]?|udp[46]?|grpc)$`)
+	portHead = regexp.MustCompile(`^\d{1,5}(?:$|[^\w])`)
 )
 
 func scrubSecrets(s string) string {
@@ -8250,11 +8255,21 @@ var (
 	}
 )
 
+// Имя ключа с паролем в аргументах команды: password, db-password, api-key
+const logFlagName = `(?:[a-z0-9-]*-)?(?:password|passwd|pass|passphrase|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)`
+
 // Пароли в аргументах внутри строки журнала (sudo пишет COMMAND=... целиком). У sshpass -p ПАРОЛЬ
 // и -pПАРОЛЬ - только среди опций самого sshpass (getopt "+f:d:p:P:heVv"), до команды, которую он
 // запускает: у ssh -p2221 - это порт. Значение в кавычках ('a b', "x") маскируется целиком
 var (
-	logSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--?(?:[a-z0-9-]*-)?(?:password|passwd|pass|passphrase|pwd|requirepass|masterauth|secret|token|api-key|apikey|access-key|secret-key)\s+)(?:'[^']*'?|"[^"]*"?|[^\s"']+)`)
+	logSecretFlag = regexp.MustCompile(`(?i)((?:^|[\s\[("'=\x60])--?` + logFlagName + `\s+)('[^']*'?|"[^"]*"?|[^\s"']+)`)
+	// аргументы списком: ['--password', 'X'], ["--password","X"], в том числе внутри строки JSON (\")
+	logSecretList1 = regexp.MustCompile(`(?i)('--?` + logFlagName + `\\?'\s*,\s*\\?')([^']+)`)
+	logSecretList2 = regexp.MustCompile(`(?i)("--?` + logFlagName + `\\?"\s*,\s*\\?")([^"]+)`)
+	// после ключа не значение, а слова ошибки ("flag --token is required"), другой ключ или номер прохода
+	// (--pass 1). Список закрытый: что угодно другое считаем паролем
+	logNotSecret   = regexp.MustCompile(`(?i)^(?:--[a-z].*|\d{1,2}|(?:is|are|was|were|has|have|had|must|should|may|can|cannot|can't|could|will|would|do|does|did|doesn't|isn't|wasn't|not|or|and|but|to|for|from|with|without|in|on|of|at|by|the|an|as|if|when|because|instead|via|given|provided|specified|required|requires|needs|missing|expected|deprecated|unsupported|option|flag|argument|parameter|value)[.,:;!?)\]]*)$`)
+	logFlagOff     = regexp.MustCompile(`(?i)--?(?:no|ask|skip)-[a-z-]*\s+$`) // --no-password: значения у ключа нет
 	logSecretShort = regexp.MustCompile(`(\bredis-cli\b[^\n]*?\s-a\s+)[^\s"']+`)
 	logMysqlP      = regexp.MustCompile(`(\b(?:mysql\w*|mariadb[\w-]*|mydumper|myloader)\b[^\n]*?\s-p)[^\s"']+`)
 	logSshpass     = regexp.MustCompile(`(\bsshpass(?:\s+-[hVve]*[fdP]\s*(?:'[^']*'|"[^"]*"|[^\s"']+)|\s+-[hVve]+)*\s+-[hVve]*p\s*)(?:'[^']*'|"[^"]*"|[^\s"']+)`)
@@ -8263,17 +8278,41 @@ var (
 // scrubLog - журнал системы без секретов. Правила длинных токенов из scrubSecrets здесь нет:
 // в журнале это id контейнеров, юнитов и сессий, а без них журнал теряет смысл
 func scrubLog(s string) string {
+	list := func(re *regexp.Regexp) {
+		s = re.ReplaceAllStringFunc(s, func(m string) string {
+			p := re.FindStringSubmatch(m)
+			if strings.HasPrefix(p[2], "--") {
+				return m // следующий ключ, а не значение
+			}
+			if strings.HasSuffix(p[2], `\`) {
+				return p[1] + `***\`
+			}
+			return p[1] + "***"
+		})
+	}
+	list(logSecretList1)
+	list(logSecretList2)
 	s = secretURL.ReplaceAllString(s, "$1:***@")
 	s = secretURLCut.ReplaceAllStringFunc(s, func(m string) string {
 		p := secretURLCut.FindStringSubmatch(m)
-		if portLike.MatchString(p[2]) {
+		if portLike.MatchString(p[3]) || urlNoPass.MatchString(p[1]) || urlSite.MatchString(p[1]) && portHead.MatchString(p[3]) {
 			return m
 		}
-		return p[1] + "***"
+		return p[1] + p[2] + "***"
 	})
 	s = secretBear.ReplaceAllString(s, "$1 ***")
 	s = secretKV.ReplaceAllString(s, "${1}***")
-	s = logSecretFlag.ReplaceAllString(s, "${1}***")
+	s = logSecretFlag.ReplaceAllStringFunc(s, func(m string) string {
+		p := logSecretFlag.FindStringSubmatch(m)
+		if logNotSecret.MatchString(p[2]) || logFlagOff.MatchString(p[1]) {
+			return m
+		}
+		// скобка, которая закрывает не значение, а то, в чем стоит ключ: [--password X], (use --password X)
+		if n := len(p[2]) - 1; n > 0 && strings.IndexByte("])", p[2][n]) >= 0 && !strings.ContainsAny(p[2], "[(") {
+			return p[1] + "***" + p[2][n:]
+		}
+		return p[1] + "***"
+	})
 	s = logSecretShort.ReplaceAllString(s, "${1}***")
 	s = logSshpass.ReplaceAllString(s, "${1}***")
 	return logMysqlP.ReplaceAllString(s, "${1}***")
