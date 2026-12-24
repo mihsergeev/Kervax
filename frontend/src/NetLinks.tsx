@@ -177,6 +177,17 @@ function Spark({ points }: { points: NetLink['spark'] }) {
   )
 }
 
+// карточка не загрузилась: без нее раздел выглядел так, будто показывать нечего
+function LoadFailed({ title, err }: { title: string; err: string }) {
+  const { t } = useI18n()
+  return (
+    <div className="chart-card net-card net-card-wide">
+      <div className="chart-cap">{title}</div>
+      <div className="form-error small">{t('Не удалось загрузить: {e}', { e: err })}</div>
+    </div>
+  )
+}
+
 function LinkChart({ serverId, linkId }: { serverId: number; linkId: number }) {
   const { t } = useI18n()
   const [hours, setHours] = useState(24)
@@ -255,6 +266,7 @@ export function LinksCard({ server: s }: { server: Server }) {
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const [data, setData] = useState<NetLinksOut | null>(null)
+  const [loadErr, setLoadErr] = useState('')
   const [open, setOpen] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
   const [target, setTarget] = useState<string>('')
@@ -264,13 +276,14 @@ export function LinksCard({ server: s }: { server: Server }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const load = useCallback(() => {
-    getLinks(s.id).then(setData).catch(() => {})
+    getLinks(s.id).then((v) => { setData(v); setLoadErr('') }).catch((e) => setLoadErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
   }, [s.id])
   useEffect(() => {
     load()
     const h = window.setInterval(load, REFRESH_MS)
     return () => window.clearInterval(h)
   }, [load])
+  if (!data && loadErr) return <LoadFailed title={t('Связь с другими серверами')} err={loadErr} />
   if (!data || (!data.agent_ok && data.links.length === 0)) return null
   const prob = (s.problems ?? []).find((p) => p.kind === 'link')
   const canAdd = !isViewer && data.agent_ok && data.links.length < data.max
@@ -484,6 +497,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const [data, setData] = useState<TrafficOut | null>(null)
+  const [loadErr, setLoadErr] = useState('')
   const [edit, setEdit] = useState(false)
   const [limit, setLimit] = useState('')
   const [unit, setUnit] = useState<'gb' | 'tb'>('tb')
@@ -492,7 +506,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
   const [err, setErr] = useState('')
   const [saving, setSaving] = useState(false)
   const load = useCallback(() => {
-    getTraffic(s.id).then(setData).catch(() => {})
+    getTraffic(s.id).then((v) => { setData(v); setLoadErr('') }).catch((e) => setLoadErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
   }, [s.id])
   useEffect(() => {
     load()
@@ -501,6 +515,7 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
   }, [load])
   // как было на открытии правки: уходит только измененное
   const opened = useRef<{ traffic_limit_gb: number; traffic_count: 'out' | 'both'; traffic_cycle_day: number }>({ traffic_limit_gb: 0, traffic_count: 'out', traffic_cycle_day: 1 })
+  if (!data && loadErr) return <LoadFailed title={t('Трафик за месяц')} err={loadErr} />
   if (!data || (!data.agent_ok && data.days.length === 0)) return null
   const sum = data.sum
   const prob = (s.problems ?? []).find((p) => p.kind === 'traffic')

@@ -6789,6 +6789,7 @@ function ServerChartModal({
   const [hours, setHours] = useState(6)
   const [zoom, setZoom] = useState<{ from: number; to: number } | null>(null)
   const [metrics, setMetrics] = useState<ServerMetric[] | null>(null)
+  const [metErr, setMetErr] = useState<string | null>(null)
   // высота развёрнутого графика — под вьюпорт (реагирует на ресайз)
   const [vh, setVh] = useState(() => window.innerHeight)
   useEffect(() => {
@@ -6800,9 +6801,12 @@ function ServerChartModal({
 
   useEffect(() => {
     setMetrics(null)
+    setMetErr(null)
     let alive = true // ответ за прошлый период или зум не перетирает выбранный
     const run = (signal: AbortSignal) =>
-      serverMetrics(server.id, hours, zoom ?? undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+      serverMetrics(server.id, hours, zoom ?? undefined, signal)
+        .then((v) => { if (alive) { setMetrics(v); setMetErr(null) } })
+        .catch((e) => { if (alive && !isAbort(e, signal)) setMetErr(e instanceof Error && e.message ? e.message : tr('Ошибка')) })
     // на зуме не автообновляем — фиксированное окно; неделя и больше - раз в минуту (poll.ts)
     const stop = startTicker(run, zoom ? null : metricsEvery(hours, 15000), browserEnv())
     return () => {
@@ -6867,7 +6871,7 @@ function ServerChartModal({
         </div>
 
         {metrics == null ? (
-          <div className="chart-empty">{t('загрузка…')}</div>
+          <div className={`chart-empty${metErr ? ' form-error' : ''}`}>{metErr ? t('Не удалось загрузить: {e}', { e: metErr }) : t('загрузка…')}</div>
         ) : mc.ts.length ? (
           <StackedAreaChart
             ts={mc.ts}
@@ -6955,6 +6959,7 @@ function ServerDetail({
     }
   }
   const [metrics, setMetrics] = useState<ServerMetric[] | null>(null)
+  const [metErr, setMetErr] = useState<string | null>(null)
   const [hours, setHours] = useState(6)
   const [zoomKey, setZoomKey] = useState<MetricKey | null>(null)
   const [editing, setEditing] = useState(false)
@@ -6997,10 +7002,13 @@ function ServerDetail({
 
   useEffect(() => {
     setMetrics(null)
+    setMetErr(null)
     // поздний ответ за прошлый период не должен лечь на выбранный ("90д", потом сразу "1ч")
     let alive = true
     const run = (signal: AbortSignal) =>
-      serverMetrics(s.id, hours, undefined, signal).then((v) => { if (alive) setMetrics(v) }).catch(() => {})
+      serverMetrics(s.id, hours, undefined, signal)
+        .then((v) => { if (alive) { setMetrics(v); setMetErr(null) } })
+        .catch((e) => { if (alive && !isAbort(e, signal)) setMetErr(e instanceof Error && e.message ? e.message : tr('Ошибка')) })
     // без наложения и паузой в фоне; неделя и больше - раз в минуту (poll.ts)
     const stop = startTicker(run, metricsEvery(hours, 12000), browserEnv())
     return () => {
@@ -7283,7 +7291,7 @@ function ServerDetail({
           <span className="chart-expand" title={t('Открыть на весь экран')}>⤢</span>
         </button>
         {metrics == null ? (
-          <div className="chart-empty">{t('загрузка…')}</div>
+          <div className={`chart-empty${metErr ? ' form-error' : ''}`}>{metErr ? t('Не удалось загрузить: {e}', { e: metErr }) : t('загрузка…')}</div>
         ) : mc.ts.length ? (
           <StackedAreaChart
             ts={mc.ts}

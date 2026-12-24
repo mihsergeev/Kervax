@@ -64,6 +64,17 @@ def test_bulk_asks_about_edits_after_apply():
     assert "if (pending && !window.confirm(" in bulk and "msg === null" not in bulk
 
 
+def test_network_section_shows_load_failure():
+    """500 на графиках и карточках сети: вместо ошибки стояло вечное "загрузка…", а карточки пропадали"""
+    page = components("ServersPage.tsx")
+    for name in ("ServerDetail", "ServerChartModal"):
+        assert "setMetErr(e instanceof Error" in page[name], name
+        assert "metErr ? t('Не удалось загрузить: {e}', { e: metErr }) : t('загрузка…')" in page[name], name
+    net = components("NetLinks.tsx")
+    for name in ("LinksCard", "TrafficCard"):
+        assert "if (!data && loadErr) return <LoadFailed" in net[name], name
+
+
 def test_silent_nodes_are_not_reported_fine():
     body = src("ServicesPage.tsx")
     for off in ("dbOff", "webOff"):
