@@ -373,14 +373,17 @@ async def track(session_factory, now: datetime) -> int:
                 pend = dict((st or {}).get("pend") or {})
                 events, snap = diff(prev, cur, pend)
                 new_state = {"snap": snap, "pend": pend}
-                if st is None:
-                    s.add(TimelineState(server_id=row.id, state=new_state))
-                else:
-                    await s.execute(update(TimelineState).where(TimelineState.server_id == row.id)
-                                    .values(state=new_state))
-                if events:
-                    await _store(s, row.id, events)
-                    total += len(events)
+                # Состояние и события - вместе: записав только состояние, события этого отчета
+                # потеряли бы навсегда. Упало - следующий тик сравнит с прежним снимком
+                async with s.begin_nested():
+                    if st is None:
+                        s.add(TimelineState(server_id=row.id, state=new_state))
+                    else:
+                        await s.execute(update(TimelineState).where(TimelineState.server_id == row.id)
+                                        .values(state=new_state))
+                    if events:
+                        await _store(s, row.id, events)
+                total += len(events)
         if _last_prune is None or now - _last_prune > timedelta(hours=1):
             _last_prune = now
             await s.execute(delete(ServerEvent).where(ServerEvent.ts < now - KEEP))
