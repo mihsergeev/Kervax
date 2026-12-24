@@ -374,7 +374,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         _stub(b, "cp", f'"{real_cp}" "$@" || exit $?\nfor last; do :; done\n'
                        'case "$last" in *.env.first) stat -c %a "$last" >> "$MODES" ;; esac\n')
         # строка лога: аргументы, KERVAX_DEPS_EPOCH из окружения и каталог, где вызван docker
-        _stub(b, "docker", 'echo "docker $*${KERVAX_DEPS_EPOCH:+ [epoch=$KERVAX_DEPS_EPOCH]} @$PWD" >> "$LOG"\n'
+        _stub(b, "docker", 'echo "docker $*${KERVAX_DEPS_EPOCH:+ [epoch=$KERVAX_DEPS_EPOCH]}${KERVAX_CADDY_NETWORK:+ [net=$KERVAX_CADDY_NETWORK]} @$PWD" >> "$LOG"\n'
                            'case "$1" in\n'
                            '  --version) echo "Docker version 0.0.0-test" ;;\n'
                            # сети $NO_NET нет
@@ -1842,6 +1842,31 @@ def test_quickstart_does_not_take_any_proxy_of_the_caddy_directory(name, img, ar
     assert (r.returncode == 0) == caddy, r.stdout + r.stderr
     if not caddy:
         assert "caddy-ct" in r.stderr and not d.exists() and "network create" not in log
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_repairs_the_network_where_caddy_does_not_look(name, tmp_path):
+    # Было: чужая сеть, записанная в .env прошлым запуском, оставалась навсегда
+    c = _caddy_dir(tmp_path, OLD_CADDY)
+    own = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra=own)
+    _set_env(d, "KERVAX_CADDY_NETWORK", "web")
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra=own)
+    # caddy этого скрипта ищет только в своей сети
+    assert r.returncode == 0 and "KERVAX_CADDY_NETWORK" in r.stdout, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=caddy"]
+    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=192.0.2.1"]
+    # имя из окружения скрипта не доходит до compose: для него оно важнее .env
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**own, "KERVAX_CADDY_NETWORK": "web"})
+    assert r.returncode == 0 and not re.search(r"docker compose -f .*\[net=web\]", log), r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=caddy"]
+    # при чужом caddy имя могли задать намеренно: оно остается, но ключ и сеть caddy названы
+    _set_env(d, "KERVAX_CADDY_NETWORK", "web")
+    for nets, said in (("caddy ", True), ("caddy web ", False), ("host ", False)):
+        r, d, _ = _quickstart(name, tmp_path, [], env_extra={"CADDY_WD": "/srv/proxy", "CADDY_NETS": nets})
+        assert r.returncode == 0 and _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"], r.stdout + r.stderr
+        assert ("KERVAX_CADDY_NETWORK=web" in r.stdout) == said, r.stdout
 
 
 def _path_without(tmp_path: Path, *tools: str) -> str:

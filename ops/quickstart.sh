@@ -534,14 +534,15 @@ OLD
 
 # The docker network the panel joins for caddy (KERVAX_CADDY_NETWORK). caddy of this script looks for
 # sites in "caddy"; someone else's may look in another one, and the panel in "caddy" would then be
-# up and unreachable. A name of your own in .env or in the environment of this script stays.
+# up and unreachable. A name of your own in .env or in the environment of this script stays with such
+# a caddy, with a warning if that caddy does not look there; caddy of this script looks in no other than "caddy".
 CADDY_NET=${KERVAX_CADDY_NETWORK:-}
 [ -n "$CADDY_NET" ] || CADDY_NET=$(env_get KERVAX_CADDY_NETWORK)
 CADDY_NET=${CADDY_NET:-caddy}
+unset KERVAX_CADDY_NETWORK    # compose takes it from the environment before .env, which gets the name chosen here
 docker network inspect "$CADDY_NET" >/dev/null 2>&1 || die "there is no docker network $CADDY_NET, and the panel is told to join it (KERVAX_CADDY_NETWORK in $DIR/.env).
   Put the network your caddy looks for sites in there (docker network ls). The panel was not touched"
-caddy_network() {   # the network that caddy $1 looks in, if it is not "caddy"
-    [ "$CADDY_NET" = caddy ] || return 0
+caddy_network() {   # the network that caddy $1 looks in
     nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
         | sed -n 's/^CADDY_INGRESS_NETWORKS=//p' | tr ',' ' ')
     if [ -z "$nets" ]; then
@@ -551,7 +552,14 @@ caddy_network() {   # the network that caddy $1 looks in, if it is not "caddy"
     else
         many=0
     fi
-    case " $nets " in *" caddy "*) return 0 ;; esac
+    case " $nets " in *" $CADDY_NET "*) return 0 ;; esac
+    if [ "$CADDY_NET" != caddy ]; then
+        [ -n "$nets" ] || return 0
+        say "WARNING: caddy ($1) does not look for sites in the docker network $CADDY_NET"
+        echo "  The panel joins it because of KERVAX_CADDY_NETWORK=$CADDY_NET in $DIR/.env, caddy looks in: ${nets% }."
+        echo "  If the panel does not open (503), put the network of caddy into KERVAX_CADDY_NETWORK there and run this again."
+        return 0
+    fi
     if [ -z "$nets" ] || [ "$many" = 1 ]; then
         say "WARNING: could not tell which docker network this caddy looks for sites in"
         echo "  Its networks: ${nets:-none of its own}. The panel joins 'caddy'. If it does not open, put the right"
@@ -591,6 +599,12 @@ elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
     echo "  The file is left as it is. Start your caddy-docker-proxy yourself: the panel needs one"
     echo "  in the 'caddy' network to be reachable over https."
 else
+    if [ "$CADDY_NET" != caddy ]; then
+        say "KERVAX_CADDY_NETWORK is changed from $CADDY_NET to caddy"
+        echo "  The caddy in $CADDY_DIR is this script's: it looks for sites in the docker network 'caddy' only,"
+        echo "  and a panel in $CADDY_NET would answer 503."
+        CADDY_NET=caddy
+    fi
     mkdir -p "$CADDY_DIR"
     caddy_write "$CADDY_DIR/compose.yml.new"
     # rebuilt when the file changed or was last built in another week: the Alpine packages of the image
