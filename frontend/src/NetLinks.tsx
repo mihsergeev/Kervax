@@ -546,6 +546,8 @@ export function TrafficCard({ server: s, onChanged }: { server: Server; onChange
     try {
       await updateServer(s.id, changedFields({ traffic_limit_gb: gb, traffic_count: count, traffic_cycle_day: cd }, opened.current))
       setEdit(false)
+      // записанное - сразу: не перечитается, а следующая правка сравнится с ним
+      setData({ ...data, limit_gb: gb, count, cycle_day: cd })
       load()
       onChanged()
     } catch (e) {

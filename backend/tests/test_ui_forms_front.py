@@ -153,7 +153,7 @@ def test_note_saved_with_settings_once_and_fresh(result):
     assert st["failed"] == "err" and st["afterFail"] == {"editing": True, "text": "ab", "saving": False}
     check = components("CheckDetail.tsx")["CheckDetail"]
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "const fresh = await updateCheck(check.id, checkPatch(body, was, check))" in check
+    assert "const fresh = await updateCheck(check.id, checkPatch(body, was, stored.now))" in check
     assert "const fresh = await updateServer(s.id, {" in server
     for body in (check, server):
         assert "onSave={(text) => note.save(text, putNote)}" in body
@@ -172,7 +172,7 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
     # (не стали заменять чужую, 409, ошибка записи заметки): снимок "сохранено" - отправленная форма,
     # иначе "Есть несохраненные изменения" и активная "Сохранить" про уже записанное
     check = components("CheckDetail.tsx")["CheckDetail"]
-    upd = "const fresh = await updateCheck(check.id, checkPatch(body, was, check))"
+    upd = "const fresh = await updateCheck(check.id, checkPatch(body, was, stored.now))"
     assert check.index(upd) < check.index("setSavedSnap(sent)") < check.index("noteDone = await saveNoteWithSettings(")
     assert check.count("setSavedSnap(") == 1
     assert "const sent = { json: JSON.stringify(body) }" in check and "savedSnap={savedSnap}" in check
@@ -184,17 +184,17 @@ def test_window_left_open_for_the_note_counts_settings_as_saved():
     # они сдвигаются на записанное вместе со снимком, иначе откат правки молча не уходил бы
     # (поведение - test_server_edit_resave_sends_diff_from_saved)
     server = components("ServersPage.tsx")["ServerDetail"]
-    assert "editBase.current = serverEditBase(s)" in server and "editSaved.current = opened" in server
+    assert "editBase.current = serverEditBase(opened)" in server and "editSaved.current = opened" in server
     submit = server[server.index("async function submitEdit"):server.index("const M = metrics")]
-    assert "const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)" in submit
+    assert "const send = serverEditSend(form, editBase.current, stored.now.alert_mutes, windows)" in submit
     wrote = submit[submit.index("const wrote = "):submit.index("const fresh = await updateServer(s.id, {")]
     assert "editBase.current = savedBase(editBase.current, form, send, step)" in wrote
     assert "editSaved.current = savedForm(editSaved.current ?? form, form, send, step)" in wrote
     assert "setSavedSnap({ json: JSON.stringify(editSaved.current) })" in wrote
     assert server.count("setSavedSnap(") == 1 and "savedSnap={savedSnap}" in server
     # шаг сдвигается, только когда его запрос прошел, и до заметки
-    order = ["const fresh = await updateServer(s.id, {", "wrote('patch')", "await setRelay(s.id, send.relay)",
-             "wrote('relay')", "await setGre(s.id, send.gre)", "wrote('gre')", "noteDone = await saveNoteWithSettings("]
+    order = ["const fresh = await updateServer(s.id, {", "wrote('patch', fresh)", "wrote('relay', await setRelay(s.id, send.relay))",
+             "wrote('gre', await setGre(s.id, send.gre))", "noteDone = await saveNoteWithSettings("]
     assert all(submit.count(x) == 1 for x in order)
     assert [submit.index(x) for x in order] == sorted(submit.index(x) for x in order)
     # сравнений со списком, который перечитывается с задержкой, и эталонов только на открытие - нет
@@ -365,8 +365,8 @@ def test_backup_mode_switch_keeps_own_paths():
     assert "if (m === mode) return" in setup
     assert "curPaths.includes : curPaths.excludes" in setup
     # карточка: нажатие на уже выбранный режим не перезаписывает правку
-    assert "if (mode !== 'exclude') what.set({ mode: 'exclude'" in src("BackupsPage.tsx")
-    assert "if (mode !== 'include') what.set({ mode: 'include'" in src("BackupsPage.tsx")
+    assert "if (mode !== 'exclude') what.restart({ ...what.now, mode: 'exclude'" in src("BackupsPage.tsx")
+    assert "if (mode !== 'include') what.restart({ ...what.now, mode: 'include'" in src("BackupsPage.tsx")
 
 
 def test_alive_ref_survives_strict_mode():

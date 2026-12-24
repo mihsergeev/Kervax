@@ -53,7 +53,7 @@ import { shq } from './shell'
 import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_STORAGE, backupStorageGuard, safeBackupDataDir } from './backupStorageCommand'
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
-import { mergeList } from './formDiff'
+import { PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
 import { useLive } from './useLive'
 import { isAbort, usePoll, useUnmountSignal, waitCommand } from './poll'
 import { useUrlCard, useUrlParam } from './deeplink'
@@ -349,11 +349,6 @@ function UnitPaths({ backup: b, unit: u }: { backup: BackupInfo; unit: BackupUni
 const BACKUP_ADOPT = 'sudo /lib65/kervax/kervax-backup-helper adopt'
 const BACKUP_ADOPT_DRY = 'sudo KV_ADOPT_DRYRUN=1 /lib65/kervax/kervax-backup-helper adopt'
 
-// то, что сравнивается у путей бэкапа: режим и непустые строки
-type BackupPaths = { mode: 'include' | 'exclude'; text: string }
-const pathLines = (text: string) => text.split('\n').map((x) => x.trim()).filter(Boolean)
-const pathsNorm = (p: BackupPaths) => [p.mode, ...pathLines(p.text)].join('\n')
-
 function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   server: Server; backup: BackupInfo; onChanged: () => void
   onUnsaved: (unsaved: boolean) => void // есть ли недописанное: окно спросит перед уходом
@@ -365,16 +360,19 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   // нетронутое поле следует за нодой и панелью: расписание и пути могли поменять в другом месте,
   // пока окно открыто, и "Сохранить" не должно их вернуть
   const normHM = (v: string) => { const [h, m] = (v || '').split(':'); return h && m ? `${h.padStart(2, '0')}:${m}` : '' }
-  const origMode = (b.mode as 'include' | 'exclude') || 'exclude'
-  const savedList = (m: 'include' | 'exclude') => ((m === 'include' ? b.includes : b.excludes) || []).join('\n')
   const sched = useLive(normHM(b.schedule || ''))
   const until = useLive(s.backup_deadline_hour ?? 8)
   const always = useLive(!!s.backup_anytime)
-  const what = useLive<BackupPaths>({ mode: origMode, text: savedList(origMode) }, pathsNorm)
+  const what = useLive<BackupPaths>({
+    mode: b.mode === 'include' ? 'include' : 'exclude',
+    include: (b.includes || []).join('\n'),
+    exclude: (b.excludes || []).join('\n'),
+  }, PATHS)
   const schedule = sched.v
   const deadline = until.v
   const anytime = always.v
-  const { mode, text: paths } = what.v
+  const { mode } = what.v
+  const paths = what.v[mode]
 
   const run = async (label: string, body: Parameters<typeof backupCommand>[1]) => {
     const signal = closed()
@@ -394,9 +392,7 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
   }
 
   // список путей правили и здесь, и в другом месте: чужое добавленное и убранное сохраняется
-  const curList = mode === what.from.mode && mode === origMode
-    ? mergeList(pathLines(paths), pathLines(what.from.text), pathLines(savedList(mode)))
-    : pathLines(paths)
+  const curList = pathLines(what.out[mode])
   // «стандартный мусор» (DEFAULT_EXCLUDES) в поле красим серым, всё остальное (своё) —
   // белым, чтобы нестандартные пути были видны прямо в списке. Только в exclude-режиме;
   // в include каждый путь осмысленный → все белые.
@@ -424,7 +420,7 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       setMsg({ ok: false, text: t('список путей пуст') }); return
     }
     // смена путей может урезать бэкап — подтверждаем только если пути реально менялись
-    if (pathsDirty && !window.confirm(t('Применить новый список путей ({mode}, {n} шт.)?', { mode, n: curList.length }))) return
+    if (pathsDirty && !window.confirm(pathsQuestion(what.out, what.now, t))) return
     const signal = closed()
     setBusy('save'); setMsg(null)
     try {
@@ -433,8 +429,8 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
           backup_deadline_hour: until.dirty ? deadline : undefined,
           backup_anytime: always.dirty ? anytime : undefined,
         })
-        until.saved(deadline)
-        always.saved(anytime)
+        if (until.dirty) until.saved(deadline)
+        if (always.dirty) always.saved(anytime)
       }
       if (schedDirty) {
         // пути уходят после ответа по расписанию: уход с раздела не обрывает сохранение на середине
@@ -445,8 +441,7 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       if (pathsDirty) {
         const r = await runAndWait(s.id, { action: 'set_paths', mode, paths: curList }, signal)
         if (cmdState(r) !== 'ok') throw new Error(cmdState(r) === 'wait' ? cmdWaitText() : helperText(r.result, t) || t('ошибка'))
-        what.set({ mode, text: curList.join('\n') })
-        what.saved({ mode, text: curList.join('\n') })
+        what.saved(what.v, { ...what.now, mode, [mode]: curList.join('\n') })
       }
       if (signal.aborted) return onChanged()
       setMsg({ ok: true, text: t('Сохранено') })
@@ -499,16 +494,16 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
           <div className="backup-manage-row">
             <label className="backup-manage-label">{t('Что бэкапить')}</label>
             <div className="win-switch">
-              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'exclude') what.set({ mode: 'exclude', text: savedList('exclude') }) }}>
+              <button className={`win-btn${mode === 'exclude' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'exclude') what.restart({ ...what.now, mode: 'exclude' }) }}>
                 {t('Всё, кроме (exclude)')}
               </button>
-              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'include') what.set({ mode: 'include', text: savedList('include') }) }}>
+              <button className={`win-btn${mode === 'include' ? ' win-btn-active' : ''}`} onClick={() => { if (mode !== 'include') what.restart({ ...what.now, mode: 'include' }) }}>
                 {t('Только (include)')}
               </button>
             </div>
           </div>
           {/* мусор (стандартные excludes) — серым, своё — белым; всё в одном редактируемом поле */}
-          <PathsEditor value={paths} onChange={(text) => what.set({ mode, text })} junkSet={junkSet} />
+          <PathsEditor value={paths} onChange={(text) => what.set({ ...what.v, [mode]: text })} junkSet={junkSet} />
           {mode === 'exclude' && (
             <div className="muted small backup-paths-hint">
               {t('Серым — стандартный мусор, белым — добавленное вами.')}

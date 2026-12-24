@@ -13,7 +13,7 @@ import {
 } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
 import { uiLocale, useI18n } from './i18n'
-import { rebase } from './formDiff'
+import { edit, rebase, same, type Edited } from './formDiff'
 import { useEscape } from './useEscape'
 import { NetTile } from './NetLinks'
 import { sinceShort } from './serverUtils'
@@ -99,7 +99,8 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
   const titleId = useId()
   const { t } = useI18n()
   const [ov, setOv] = useState<BackupOverview | null>(null)
-  const [want, setWant] = useState<Want>({ interval: 24, keep: 14 })
+  // черновик помнит настройки на первой правке: "Создать сейчас" посреди нее перечитывает нынешние
+  const [draft, setDraft] = useState<Edited<Want> | null>(null)
   const [sec, setSec] = useState('over')
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
@@ -115,21 +116,16 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
     [onUnauthorized, t],
   )
   const load = useCallback(
-    (resetWant: boolean) =>
-      getBackupOverview()
-        .then((r) => {
-          setOv(r)
-          if (resetWant) setWant(wantOf(r))
-        })
-        .catch(fail),
+    () => getBackupOverview().then(setOv).catch(fail),
     [fail],
   )
   useEffect(() => {
-    load(true)
+    load()
   }, [load])
 
-  const saved = ov ? wantOf(ov) : want
-  const dirty = !!ov && (want.interval !== saved.interval || want.keep !== saved.keep)
+  const now: Want = ov ? wantOf(ov) : { interval: 24, keep: 14 }
+  const want = draft?.v ?? now
+  const dirty = !!draft && !same(draft.v, draft.was)
 
   const go = (id: string) => {
     setSec(id)
@@ -143,7 +139,7 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
   const setW = (k: keyof Want, v: number) => {
     setMsg(null)
     const lim = k === 'interval' ? [0, 720] : [1, 365]
-    setWant((w) => ({ ...w, [k]: Math.max(lim[0], Math.min(lim[1], Math.round(v) || 0)) }))
+    setDraft((x) => edit(x, { ...(x?.v ?? now), [k]: Math.max(lim[0], Math.min(lim[1], Math.round(v) || 0)) }, now))
   }
 
   async function act(fn: () => Promise<string | void>) {
@@ -162,15 +158,18 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
   const save = () =>
     act(async () => {
       // пишется целиком: нетронутое поле - из нынешних настроек, его могли поменять в другом месте
-      const now = await getBackupConfig()
-      await putBackupConfig(rebase({ interval_hours: want.interval, keep: want.keep }, { interval_hours: saved.interval, keep: saved.keep }, now))
-      await load(true)
+      if (!draft) return
+      const cfg = (w: Want) => ({ interval_hours: w.interval, keep: w.keep })
+      const wrote = await putBackupConfig(rebase(cfg(draft.v), cfg(draft.was), await getBackupConfig()))
+      setOv((o) => o && { ...o, ...wrote })
+      setDraft(null)
+      await load()
       return t('Сохранено.')
     })
   const runNow = () =>
     act(async () => {
       await runBackup()
-      await load(false)
+      await load()
       return t('Бэкап создан на сервере.')
     })
   const download = () =>
@@ -506,7 +505,7 @@ export function BackupModal({ onClose, onUnauthorized }: Props) {
           ) : null}
           <span className="al-foot-btns">
             {dirty && (
-              <button className="ghost" onClick={() => ov && setWant(wantOf(ov))} disabled={busy}>
+              <button className="ghost" onClick={() => setDraft(null)} disabled={busy}>
                 {t('Отмена')}
               </button>
             )}

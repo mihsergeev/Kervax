@@ -1,4 +1,34 @@
+import type { Server } from './api'
 import type { ServerEditForm } from './ServerEdit'
+
+// форма окна правки из сервера списка или ответа на запись
+export const serverForm = (s: Server): ServerEditForm => ({
+  name: s.name,
+  group_name: s.group_name,
+  agent_ip: s.agent_ip ?? '',
+  access_ip: s.access_ip ?? '',
+  agent_source_ips: (s.agent_source_ips ?? []).join('\n'),
+  cpu_alert_percent: s.cpu_alert_percent,
+  mem_alert_percent: s.mem_alert_percent,
+  disk_alert_percent: s.disk_alert_percent,
+  disk_warn_percent: s.disk_warn_percent,
+  disk_crit_percent: s.disk_crit_percent,
+  disk_autofix: !!s.disk_autofix,
+  temp_alert_c: s.temp_alert_c,
+  conntrack_alert_percent: s.conntrack_alert_percent,
+  db_conn_alert_percent: s.db_conn_alert_percent,
+  web_5xx_alert_percent: s.web_5xx_alert_percent ?? 0.05,
+  kube_expiry_warn_days: (s.kube_expiry_warn_days ?? []).join(', '),
+  disk_temp_alert_c: s.disk_temp_alert_c,
+  alert_mutes: s.alert_mutes ?? [],
+  offline_after_seconds: s.offline_after_seconds,
+  alert_sustain_min: Math.round((s.alert_sustain_seconds ?? 900) / 60),
+  relay_enabled: !!s.relay_enabled,
+  relay_port: s.relay_port ?? 0,
+  gre_enabled: !!s.gre_enabled,
+  alert_mode: s.alert_mode ?? 'prod',
+  skip_kervax_updates: !!s.skip_kervax_updates,
+})
 
 // Эталоны окна правки сервера: с ними сравнивается форма, и мьюты, "пропуск обновлений", адрес
 // подключения, ретранслятор и GRE уходят, только если их в окне поменяли. Иначе правка, сделанная

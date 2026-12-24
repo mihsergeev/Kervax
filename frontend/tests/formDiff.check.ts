@@ -2,10 +2,14 @@
 // связанные поля монитора - вместе, чужое добавленное в списках не пропадает, поле рядом с живыми
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
-import type { CheckForm, Server } from '../src/api'
+import type { AllowEntry, CheckForm, Server } from '../src/api'
+import { PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
 import { copyText } from '../src/clipboard'
-import { changedFields, liveOf, liveSaved, liveStep, mergeList, rebase } from '../src/formDiff'
+import {
+  changedFields, edit, knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, mergeForm, mergeList,
+  NAMES, rebase, type Live, type LiveSpec,
+} from '../src/formDiff'
 import type { ServerEditForm } from '../src/ServerEdit'
 import { serverPatch } from '../src/serverEditBase'
 import { dockerCount, fmtSpan, kubeCount } from '../src/serverUtils'
@@ -51,18 +55,88 @@ const lists = {
 }
 
 // поле рядом с живыми данными
-const id = (x: string) => x
-let follow = liveOf('03:20', id)
-follow = liveStep(follow, '05:45', id)
-let mine = { ...liveOf('03:20', id), v: '04:00' }
-mine = liveStep(mine, '05:45', id)
-const done = liveSaved({ ...liveOf('03:20', id), v: '04:00' }, id)
+const str: LiveSpec<string> = { norm: String }
+let follow = liveOf('03:20', str)
+follow = liveStep(follow, '05:45', str)
+let mine = { ...liveOf('03:20', str), v: '04:00' }
+mine = liveStep(mine, '05:45', str)
+const wrote = liveSaved({ ...liveOf('03:20', str), v: '04:00' }, '04:00', '04:00', str)
 const live = {
   follow: follow.v,
-  mine: [mine.v, mine.base],
-  saved: done.v !== done.base, // записано: до следующего отчета не "несохраненное"
-  reported: liveStep(done, '04:00', id).v,
+  mine: [mine.v, mine.known.now],
+  saved: liveDirty(wrote, str), // записано: до следующего отчета не "несохраненное"
+  old: liveStep(wrote, '03:20', str).v, // отчет еще старый: записанное не откатывается
+  reported: liveStep(wrote, '04:00', str).v,
+  typedOn: liveSaved({ ...liveOf('03:20', str), v: '04:30' }, '04:00', '04:00', str).v,
 }
+
+// две записи подряд, между ними живые данные прежние: вторая несет и первую
+const twice = <T,>(start: T, spec: LiveSpec<T>, edits: ((x: T) => T)[]) => {
+  let st: Live<T> = liveOf(start, spec)
+  const out: T[] = []
+  for (const e of edits) {
+    st = { ...st, v: e(st.v) }
+    out.push(liveOut(st, spec))
+    st = liveSaved(st, st.v, liveOut(st, spec), spec)
+    st = liveStep(st, start, spec)
+  }
+  return { st, out }
+}
+const start: BackupPaths = { mode: 'include', include: '/etc', exclude: '' }
+const put = (line: string) => (p: BackupPaths): BackupPaths => ({ ...p, [p.mode]: `${p[p.mode]}\n${line}` })
+const drop = (line: string) => (p: BackupPaths): BackupPaths =>
+  ({ ...p, [p.mode]: pathLines(p[p.mode]).filter((x) => x !== line).join('\n') })
+const add = twice(start, PATHS, [put('/srv/data'), put('/opt/app')])
+const del = twice<BackupPaths>({ mode: 'exclude', include: '', exclude: '/a\n/b\n/c' }, PATHS, [drop('/a'), drop('/b')])
+const report = (st: Live<BackupPaths>, include: string) => liveStep(st, { ...start, include }, PATHS)
+// отчет, снятый между записями, несет только первую: вторую он не отменяет
+const between = report(add.st, '/etc\n/srv/data')
+const late = { ...between, v: put('/late')(between.v) }
+const foreign = report(add.st, '/etc\n/srv/data\n/opt/app\n/alien')
+const tr = (k: string, p: Record<string, string | number> = {}) => k.replace(/\{(\w+)\}/g, (_, x) => String(p[x]))
+const backup = {
+  add: add.out.map((p) => pathLines(p.include)),
+  del: del.out.map((p) => pathLines(p.exclude)),
+  clean: liveDirty(add.st, PATHS),
+  between: pathLines(liveOut(late, PATHS).include),
+  foreign: [liveDirty(foreign, PATHS), foreign.v.include.split('\n').pop()],
+  // чужое, пришедшее посреди правки, не теряется
+  merged: pathLines(liveOut(report({ ...liveOf(start, PATHS), v: put('/mine')(start) }, '/etc\n/alien'), PATHS).include),
+  order: liveDirty({ ...liveOf(del.st.v, PATHS), v: { ...del.st.v, exclude: '\n/c \n' } }, PATHS),
+  question: pathsQuestion({ ...start, include: '/etc\n/opt/app' }, { ...start, include: '/etc\n/srv/data' }, tr),
+  mode: pathsQuestion({ ...start, mode: 'exclude', exclude: '/tmp' }, start, tr),
+  long: pathsQuestion({ ...start, include: Array.from({ length: 15 }, (_, n) => `/p${n}`).join('\n') }, start, tr).includes('и еще 3'),
+}
+const services = {
+  add: twice(['Spooler'], NAMES, [(x) => [...x, 'W32Time'], (x) => [...x, 'Dnscache']]).out,
+  del: twice(['Spooler', 'W32Time'], NAMES, [(x) => x.filter((n) => n !== 'Spooler'), (x) => [...x, 'Dnscache']]).out,
+}
+
+// окно монитора осталось открытым после записи, список еще старый: снятая заглушка не возвращается
+const opened = { ...mon, alert_mutes: ['down'] }
+let stored = knownOf<CheckForm>(opened, JSON.stringify)
+const first = checkPatch({ ...opened, alert_mutes: [] }, opened, stored.now)
+stored = knownSaved(stored, { ...opened, alert_mutes: [] }, JSON.stringify)
+stored = knownStep(stored, opened, JSON.stringify)
+const resaved = {
+  first: first.alert_mutes,
+  second: checkPatch({ ...opened, alert_mutes: ['ssl'] }, { ...opened, alert_mutes: [] }, stored.now).alert_mutes,
+}
+// записали B, вернули A, потом B записал другой: свое прежнее B его не скрывает
+let back = knownSaved(knownSaved(knownOf('A', String), 'B', String), 'A', String)
+back = knownStep(knownStep(back, 'B', String), 'A', String)
+const again = knownStep(back, 'B', String).now
+
+// "Разблокировать" посреди правки белого списка приносит адрес, добавленный в другом месте
+const allow = (...nets: string[]): AllowEntry[] => nets.map((net) => ({ net, note: '' }))
+type Guard = { max_failures: number; ban_minutes: number; allow: AllowEntry[] }
+const g0: Guard = { max_failures: 5, ban_minutes: 15, allow: allow('192.0.2.1') }
+const g1: Guard = { ...g0, ban_minutes: 60, allow: allow('192.0.2.1', '198.51.100.7') } // пришло с unban
+let gd = edit(null, { ...g0, max_failures: 8 }, g0)
+gd = edit(gd, { ...gd.v, allow: allow('192.0.2.1', '203.0.113.9') }, g1)
+const guard = mergeForm(gd.v, gd.was, g1, { allow: (x: AllowEntry) => x.net })
+const maint = mergeForm({ title: 'db', server_ids: [1, 3] }, { title: 'db', server_ids: [1, 2] }, { title: 'db move', server_ids: [1, 2, 4] },
+  { server_ids: String })
 
 const node = (online: boolean, running: number, pods: number) => ({
   online,
@@ -86,19 +160,19 @@ const span = [ago(20), ago(5 * 60 + 5), ago(3 * 3600 + 5)]
 
 const clip = async () => {
   const g = globalThis as { navigator?: unknown }
-  const put = (x: unknown) => Object.defineProperty(g, 'navigator', { value: x, configurable: true })
-  put({}) // панель по http: буфера обмена нет
+  const setNav = (x: unknown) => Object.defineProperty(g, 'navigator', { value: x, configurable: true })
+  setNav({}) // панель по http: буфера обмена нет
   const none = await copyText('x')
-  put({ clipboard: { writeText: () => Promise.reject(new Error('denied')) } })
+  setNav({ clipboard: { writeText: () => Promise.reject(new Error('denied')) } })
   const denied = await copyText('x')
   let got = ''
-  put({ clipboard: { writeText: async (s: string) => { got = s } } })
+  setNav({ clipboard: { writeText: async (s: string) => { got = s } } })
   return { none, denied, ok: await copyText('cmd'), got }
 }
 
 clip().then((clipboard) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, again, guard, maint,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

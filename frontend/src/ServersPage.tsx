@@ -152,7 +152,8 @@ import { FixedDialog, FIX_KINDS } from './FixedDialog'
 import { AgentUpdRow, agentBehind, hostOf, useFleetRollout } from './FleetUpdate'
 import { MaintBanner, MaintChip } from './MaintModal'
 import { ServerEditModal, type ServerEditForm } from './ServerEdit'
-import { savedBase, savedForm, serverEditBase, serverEditSend, serverPatch } from './serverEditBase'
+import { savedBase, savedForm, serverEditBase, serverEditSend, serverForm, serverPatch } from './serverEditBase'
+import { useKnown } from './useLive'
 import { AutobanSection } from './AutobanSection'
 
 type MetricKey =
@@ -6989,6 +6990,8 @@ function ServerDetail({
   const [deleteIds, setDeleteIds] = useState<number[] | null>(null)
   const [form, setForm] = useState<ServerEditForm | null>(null)
   // с чем сравнивать форму при записи: на открытии - сервер из списка, после записи - записанное
+  // настройки, какими они записаны: список после сохранения еще старый (useLive.ts useKnown)
+  const stored = useKnown(serverForm(s))
   const editBase = useRef(serverEditBase({}))
   const editSaved = useRef<ServerEditForm | null>(null) // записанная форма, на открытии - форма открытия
   const [savedSnap, setSavedSnap] = useState<{ json: string }>() // она же для окна, оно осталось открытым
@@ -7133,35 +7136,9 @@ function ServerDetail({
 
   function startEdit(sec = 'srv') {
     setEditSec(sec)
-    const opened: ServerEditForm = {
-      name: s.name,
-      group_name: s.group_name,
-      agent_ip: s.agent_ip ?? '',
-      access_ip: s.access_ip ?? '',
-      agent_source_ips: (s.agent_source_ips ?? []).join('\n'),
-      cpu_alert_percent: s.cpu_alert_percent,
-      mem_alert_percent: s.mem_alert_percent,
-      disk_alert_percent: s.disk_alert_percent,
-      disk_warn_percent: s.disk_warn_percent,
-      disk_crit_percent: s.disk_crit_percent,
-      disk_autofix: !!s.disk_autofix,
-      temp_alert_c: s.temp_alert_c,
-      conntrack_alert_percent: s.conntrack_alert_percent,
-      db_conn_alert_percent: s.db_conn_alert_percent,
-      web_5xx_alert_percent: s.web_5xx_alert_percent ?? 0.05,
-      kube_expiry_warn_days: (s.kube_expiry_warn_days ?? []).join(', '),
-      disk_temp_alert_c: s.disk_temp_alert_c,
-      alert_mutes: s.alert_mutes ?? [],
-      offline_after_seconds: s.offline_after_seconds,
-      alert_sustain_min: Math.round((s.alert_sustain_seconds ?? 900) / 60),
-      relay_enabled: !!s.relay_enabled,
-      relay_port: s.relay_port ?? 0,
-      gre_enabled: !!s.gre_enabled,
-      alert_mode: s.alert_mode ?? 'prod',
-      skip_kervax_updates: !!s.skip_kervax_updates,
-    }
+    const opened = stored.now
     setForm(opened)
-    editBase.current = serverEditBase(s)
+    editBase.current = serverEditBase(opened)
     editSaved.current = opened
     setSaveErr(null)
     setEditing(true)
@@ -7175,10 +7152,11 @@ function ServerDetail({
     try {
       // мьюты, пропуск обновлений, адрес, ретранслятор и GRE - разница с эталоном (serverEditBase.ts):
       // мьюты поверх нынешних из списка - заглушенное за это время в другом месте не пропадет
-      const send = serverEditSend(form, editBase.current, s.alert_mutes ?? [], windows)
+      const send = serverEditSend(form, editBase.current, stored.now.alert_mutes, windows)
       // запрос прошел: записанное - новый эталон и снимок "сохранено" окна. Окно может остаться
       // открытым (отказ ретранслятора или GRE, заметка), а список перечитывается с задержкой
-      const wrote = (step: 'patch' | 'relay' | 'gre') => {
+      const wrote = (step: 'patch' | 'relay' | 'gre', fresh: Server) => {
+        stored.saved(() => serverForm(fresh))
         editBase.current = savedBase(editBase.current, form, send, step)
         editSaved.current = savedForm(editSaved.current ?? form, form, send, step)
         setSavedSnap({ json: JSON.stringify(editSaved.current) })
@@ -7190,12 +7168,11 @@ function ServerDetail({
         access_ip: send.access_ip,
         alert_mutes: same(form.alert_mutes, was.alert_mutes) ? undefined : send.alert_mutes,
       })
-      wrote('patch')
+      wrote('patch', fresh)
       // ретранслятор отдельно: панель проверяет, что сервер сам достает до нее, и может отказать
       if (send.relay)
         try {
-          await setRelay(s.id, send.relay)
-          wrote('relay')
+          wrote('relay', await setRelay(s.id, send.relay))
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged() // остальное уже сохранено
@@ -7205,8 +7182,7 @@ function ServerDetail({
       // GRE так же отдельно: панель проверяет, что адрес сервера известен, и выделяет сеть туннеля
       if (send.gre !== null)
         try {
-          await setGre(s.id, send.gre)
-          wrote('gre')
+          wrote('gre', await setGre(s.id, send.gre))
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onUnauthorized()
           onChanged()
@@ -7915,7 +7891,7 @@ function ServerDetail({
           </div>
         )}
 
-        {active === 'units' && windows && <div className="srv-sec"><WindowsServicesCard key={`${s.id}:${JSON.stringify(s.windows_service_names ?? [])}`} server={s} isViewer={isViewer} onChanged={onChanged} /></div>}
+        {active === 'units' && windows && <div className="srv-sec"><WindowsServicesCard key={s.id} server={s} isViewer={isViewer} onChanged={onChanged} /></div>}
 
         {active === 'units' && !windows && (
           <div className="srv-sec">

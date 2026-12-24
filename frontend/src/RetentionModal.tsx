@@ -140,6 +140,9 @@ export function RetentionModal({ onClose, onUnauthorized }: Props) {
       const next = rebase(want, saved, { srv: now.server_days, chk: now.sample_days })
       if (!confirmCuts(next, now)) return
       await putRetention({ server_days: next.srv, sample_days: next.chk })
+      // записанное - сразу в сводку: не перечитается, а следующая правка сравнится с ним
+      setOv((o) => o && { ...o, groups: o.groups.map((g) => ({ ...g, days: next[g.id as Gid] ?? g.days })) })
+      setWant(next)
       const r = await getRetentionOverview()
       setOv(r)
       setWant(daysOf(r))

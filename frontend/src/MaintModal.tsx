@@ -15,7 +15,7 @@ import {
 import { useAuth } from './auth'
 import { CardNav, type SecDef } from './cardLayout'
 import { uiLocale, useI18n } from './i18n'
-import { changedFields } from './formDiff'
+import { edit, mergeForm, type Edited } from './formDiff'
 import { useEscape } from './useEscape'
 import { maintFor, maintReload, maintTime, useMaint } from './maintStore'
 import { NetTile } from './NetLinks'
@@ -173,7 +173,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const [servers, setServers] = useState<Srv[]>([])
   const [checks, setChecks] = useState<Chk[]>([])
   const [sec, setSec] = useState('over')
-  const [draft, setDraft] = useState<{ id: number; form: MaintIn } | null>(null)
+  const [draft, setDraft] = useState<(Edited<MaintIn> & { id: number }) | null>(null)
   const [nForm, setNForm] = useState<MaintIn>(() => emptyForm())
   const nForm0 = useRef(nForm)
   const [busy, setBusy] = useState(false)
@@ -224,8 +224,9 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
 
   const sorted = [...(items ?? [])].sort(byWhen)
   const curW = sec.startsWith('w') ? sorted.find((w) => `w${w.id}` === sec) : undefined
-  const form = curW ? (draft && draft.id === curW.id ? draft.form : formOf(curW)) : null
-  const dirty = !!curW && !!form && !sameForm(form, formOf(curW))
+  const ed = curW && draft?.id === curW.id ? draft : null
+  const form = ed?.v ?? (curW ? formOf(curW) : null)
+  const dirty = !!ed && !sameForm(ed.v, ed.was)
 
   const go = (id: string) => {
     if (dirty && !window.confirm(t('Уйти без сохранения? Изменения пропадут.'))) return
@@ -245,7 +246,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const setForm = (f: MaintIn) => {
     if (!curW) return
     setMsg(null)
-    setDraft({ id: curW.id, form: f })
+    setDraft({ id: curW.id, ...edit(ed, f, formOf(curW)) })
   }
 
   async function act(fn: () => Promise<string | void>) {
@@ -264,10 +265,12 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   // окно пишется целиком: берем его нынешнее, чтобы не вернуть то, что за это время поменяли
   // в другом месте. Окна уже нет - отказ даст сам PUT
   const current = async (w: MaintWindow) => formOf((await listMaint()).find((x) => x.id === w.id) ?? w)
+  // записанное - сразу в список: не перечитается, а следующая правка сравнится с ним
+  const put = (w: MaintWindow) => setItems((xs) => xs && xs.map((x) => (x.id === w.id ? w : x)))
   const save = () =>
     act(async () => {
-      if (!curW || !form) return
-      await updateMaint(curW.id, { ...(await current(curW)), ...changedFields(form, formOf(curW)) })
+      if (!curW || !ed) return
+      put(await updateMaint(curW.id, mergeForm(ed.v, ed.was, await current(curW), { server_ids: String, check_ids: String, weekdays: String })))
       await load()
       maintReload()
       setDraft(null)
@@ -285,7 +288,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   // разовое идущее окно: закончить сейчас или продлить на час
   const shift = (w: MaintWindow, end: Date, done: string) =>
     act(async () => {
-      await updateMaint(w.id, { ...(await current(w)), ends_at: end.toISOString() })
+      put(await updateMaint(w.id, { ...(await current(w)), ends_at: end.toISOString() }))
       await load()
       maintReload()
       setDraft(null)

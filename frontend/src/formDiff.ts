@@ -30,14 +30,68 @@ export function mergeList<T>(mine: T[], base: T[], fresh: T[], key: (x: T) => st
   return [...out, ...fresh.filter((x) => !was.has(key(x)) && !have.has(key(x)))]
 }
 
-// Поле, которое правят рядом с живыми данными: пока его не трогали, видно нынешнее значение, а
-// тронутое сравнивается с нынешним, а не с тем, что было на открытии. from - с чего начали правку
-export type Live<T> = { v: T; from: T; base: string; seen: string }
-export const liveOf = <T,>(live: T, norm: (x: T) => string): Live<T> => ({ v: live, from: live, base: norm(live), seen: norm(live) })
-export function liveStep<T>(s: Live<T>, live: T, norm: (x: T) => string): Live<T> {
-  const k = norm(live)
-  if (k === s.seen) return s
-  return norm(s.v) === s.base ? liveOf(live, norm) : { ...s, base: k, seen: k }
+// форма, которая пишется целиком, поверх записанного сейчас: измененное здесь - отсюда, остальное -
+// оттуда. lists - поля-списки и чем в них различаются строки: они сливаются
+export function mergeForm<T extends object>(mine: T, base: T, fresh: T, lists: { [K in keyof T]?: (x: never) => string }): T {
+  const out = rebase(mine, base, fresh)
+  for (const k of Object.keys(lists) as (keyof T)[]) {
+    const [m, b, f] = [mine[k], base[k], fresh[k]] as unknown[][]
+    out[k] = mergeList(m, b, f, lists[k] as (x: unknown) => string) as T[keyof T]
+  }
+  return out
 }
-// записано: до следующего отчета ноды прежнее значение - уже не "несохраненное"
-export const liveSaved = <T,>(s: Live<T>, norm: (x: T) => string): Live<T> => ({ ...s, from: s.v, base: norm(s.v) })
+
+// Записанное значение рядом с живыми данными (опрос списка, отчет ноды). После записи живые данные
+// еще какое-то время старые, и сравнивать с ними нельзя: своя же правка выглядела бы чужой, и
+// следующая запись вернула бы убранное или потеряла добавленное. Поэтому верим записанному (now),
+// пока живое значение не изменится с момента записи (seen). stale - значения до последней записи:
+// отчет, снятый между двумя записями, несет первую из них и о второй ничего не знает
+export type Known<T> = { now: T; seen: string; stale: string[] }
+export const knownOf = <T,>(live: T, norm: (x: T) => string): Known<T> => ({ now: live, seen: norm(live), stale: [] })
+export function knownStep<T>(k: Known<T>, live: T, norm: (x: T) => string): Known<T> {
+  const s = norm(live)
+  if (s === k.seen) return k
+  if (s === norm(k.now)) return { now: live, seen: s, stale: [] }
+  return k.stale.includes(s) ? { ...k, seen: s } : { now: live, seen: s, stale: [] }
+}
+export const knownSaved = <T,>(k: Known<T>, written: T, norm: (x: T) => string): Known<T> =>
+  ({ now: written, seen: k.seen, stale: [...k.stale, norm(k.now)] })
+
+// Поле, которое правят рядом с живыми данными: пока его не трогали, видно нынешнее значение, а
+// тронутое сравнивается с нынешним, а не с тем, что было на открытии. from - с чего начали правку.
+// norm - чем живые значения отличаются, shown - что из значения сейчас правят (по умолчанию все),
+// merge - как у списка сложить свою правку с чужой
+export type Live<T> = { v: T; from: T; known: Known<T> }
+export type LiveSpec<T> = { norm: (x: T) => string; shown?: (x: T) => string; merge?: (mine: T, base: T, fresh: T) => T }
+export const liveOf = <T,>(live: T, spec: LiveSpec<T>): Live<T> => ({ v: live, from: live, known: knownOf(live, spec.norm) })
+// что уйдет на запись
+export const liveOut = <T,>(s: Live<T>, spec: LiveSpec<T>): T => (spec.merge ? spec.merge(s.v, s.from, s.known.now) : s.v)
+export function liveDirty<T>(s: Live<T>, spec: LiveSpec<T>): boolean {
+  const shown = spec.shown ?? spec.norm
+  return shown(liveOut(s, spec)) !== shown(s.known.now)
+}
+export function liveStep<T>(s: Live<T>, live: T, spec: LiveSpec<T>): Live<T> {
+  const known = knownStep(s.known, live, spec.norm)
+  if (known === s.known) return s
+  const next = { ...s, known }
+  // правки нет (или она уже записана) - значение берется нынешнее
+  return liveDirty(s, spec) && liveDirty(next, spec) ? next : { v: known.now, from: known.now, known }
+}
+// записано written, а в поле при отправке было sent: набранное, пока шла запись, остается
+export function liveSaved<T>(s: Live<T>, sent: T, written: T, spec: LiveSpec<T>): Live<T> {
+  const shown = spec.shown ?? spec.norm
+  const v = shown(s.v) === shown(sent) ? written : spec.merge ? spec.merge(s.v, sent, written) : s.v
+  return { v, from: written, known: knownSaved(s.known, written, spec.norm) }
+}
+
+// Правка поверх данных, которые окно само перечитывает: was - какими они были при первой правке.
+// Перечитали посреди правки (разблокировали адрес, сделали бэкап) - база прежняя, иначе чужое
+// изменение выглядело бы своим
+export type Edited<T> = { v: T; was: T }
+export const edit = <T,>(d: Edited<T> | null, v: T, now: T): Edited<T> => ({ v, was: d ? d.was : now })
+
+// имена без учета регистра и порядка (службы Windows)
+export const NAMES: LiveSpec<string[]> = {
+  norm: (x) => x.map((n) => n.toLowerCase()).sort().join('\n'),
+  merge: (m, b, f) => mergeList(m, b, f, (n) => n.toLowerCase()),
+}

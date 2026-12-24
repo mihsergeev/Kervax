@@ -38,6 +38,7 @@ import { StatusBar, type BarStatus } from './charts/StatusBar'
 import { uiLocale, currentLang, useI18n } from './i18n'
 import { copyText } from './clipboard'
 import { useEscape } from './useEscape'
+import { useKnown } from './useLive'
 import { checkPatch } from './checkPatch'
 import { MON_ALERT_KINDS, expiryText, expiryTone } from './checkUtils'
 import { useAuth } from './auth'
@@ -242,6 +243,8 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   useEscape(onClose, !editing && !retireOpen)
   const [snoozing, setSnoozing] = useState(false)
   const [form, setForm] = useState<CheckForm | null>(null)
+  // настройки, какими они записаны: список после сохранения еще старый (useLive.ts useKnown)
+  const stored = useKnown(checkToForm(check))
   const [saving, setSaving] = useState(false)
   const [savedSnap, setSavedSnap] = useState<{ json: string }>() // отправленная форма, настройки записаны
   const [saveErr, setSaveErr] = useState<string | null>(null)
@@ -250,7 +253,7 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
   // раздел окна правки, с которого открыть: заметку - со значка заметки, алерты - из раздела алертов
   const [editSec, setEditSec] = useState<string | undefined>()
   const startEdit = (sec?: string) => {
-    setForm(checkToForm(check))
+    setForm(stored.now)
     setSaveErr(null)
     setSaveErrFields([])
     setEditSec(sec)
@@ -297,7 +300,8 @@ export function CheckDetail({ check, groups, initialSec, onClose, onSaved, onRun
     dropKept(note)
     setSaveErrFields([])
     try {
-      const fresh = await updateCheck(check.id, checkPatch(body, was, check))
+      const fresh = await updateCheck(check.id, checkPatch(body, was, stored.now))
+      stored.saved(() => checkToForm(fresh))
       // настройки записаны: окно, если останется открытым из-за заметки, считает их сохраненными
       setSavedSnap(sent)
       // недописанная заметка уходит вместе с настройками: окно закроется, и она бы пропала

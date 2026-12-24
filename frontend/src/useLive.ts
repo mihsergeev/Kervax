@@ -1,17 +1,28 @@
 import { useState } from 'react'
-import { liveOf, liveSaved, liveStep } from './formDiff'
+import { knownOf, knownSaved, knownStep, liveDirty, liveOf, liveOut, liveSaved, liveStep, type LiveSpec } from './formDiff'
 
-// Поле формы рядом с живыми данными (formDiff.ts Live). norm - чем значения сравниваются
-export function useLive<T>(live: T, norm: (x: T) => string = String) {
-  const [st, setSt] = useState(() => liveOf(live, norm))
-  const cur = liveStep(st, live, norm)
+// Поле формы рядом с живыми данными (formDiff.ts Live)
+export function useLive<T>(live: T, spec: LiveSpec<T> = { norm: String }) {
+  const [st, setSt] = useState(() => liveOf(live, spec))
+  const cur = liveStep(st, live, spec)
   if (cur !== st) setSt(cur)
   return {
     v: cur.v,
-    from: cur.from,
-    dirty: norm(cur.v) !== cur.base,
+    now: cur.known.now,
+    out: liveOut(cur, spec),
+    dirty: liveDirty(cur, spec),
     set: (v: T) => setSt((s) => ({ ...s, v })),
-    // записано это значение; набранное, пока шла запись, остается несохраненным
-    saved: (v: T) => setSt((s) => ({ ...liveSaved({ ...s, v }, norm), v: s.v })),
+    // начать правку заново, от записанного сейчас
+    restart: (v: T) => setSt((s) => ({ ...s, v, from: s.known.now })),
+    saved: (sent: T, written: T = sent) => setSt((s) => liveSaved(s, sent, written, spec)),
   }
+}
+
+// Записанные настройки для окна с отдельной формой (formDiff.ts Known): окно открывается с них и
+// сверяется с ними, а не со списком, который после записи еще старый
+export function useKnown<T>(live: T) {
+  const [k, setK] = useState(() => knownOf<T>(live, JSON.stringify))
+  const cur = knownStep<T>(k, live, JSON.stringify)
+  if (cur !== k) setK(cur)
+  return { now: cur.now, saved: (written: (now: T) => T) => setK((x) => knownSaved<T>(x, written(x.now), JSON.stringify)) }
 }

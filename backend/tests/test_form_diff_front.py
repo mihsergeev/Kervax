@@ -55,7 +55,46 @@ def test_typed_during_save_stays(result):
 
 def test_field_follows_live_value_until_touched(result):
     live = result["live"]
-    assert live == {"follow": "05:45", "mine": ["04:00", "05:45"], "saved": False, "reported": "04:00"}
+    assert live == {"follow": "05:45", "mine": ["04:00", "05:45"], "saved": False, "old": "04:00",
+                    "reported": "04:00", "typedOn": "04:30"}
+
+
+def test_second_save_before_new_report_keeps_the_first(result):
+    """После записи отчет ноды и список еще старые. Сравнение с ними принимало свою же правку за чужую:
+    вторая запись путей бэкапа уходила без первой, а снятое исключение возвращалось"""
+    b = result["backup"]
+    assert b["add"] == [["/etc", "/srv/data"], ["/etc", "/srv/data", "/opt/app"]]
+    assert b["del"] == [["/b", "/c"], ["/c"]]
+    assert b["clean"] is False and b["order"] is False
+    assert b["between"] == ["/etc", "/srv/data", "/opt/app", "/late"]
+    assert b["foreign"] == [False, "/alien"] and b["merged"] == ["/etc", "/mine", "/alien"]
+    assert result["services"] == {
+        "add": [["Spooler", "W32Time"], ["Spooler", "W32Time", "Dnscache"]],
+        "del": [["W32Time"], ["W32Time", "Dnscache"]]}
+    # чужая правка списка служб не пересоздает карточку: отмеченное здесь терялось
+    assert "<WindowsServicesCard key={s.id} " in src("ServersPage.tsx")
+    assert result["resaved"] == {"first": [], "second": ["ssl"]} and result["again"] == "B"
+
+
+def test_backup_question_names_the_paths(result):
+    q = result["backup"]["question"]
+    assert q.endswith("Добавятся:\n/opt/app\n\nУйдут:\n/srv/data") and "(include, 2 шт.)" in q
+    assert "Режим меняется: include -> exclude." in result["backup"]["mode"]
+    assert result["backup"]["mode"].endswith("В списке:\n/tmp") and result["backup"]["long"] is True
+    assert "window.confirm(pathsQuestion(what.out, what.now, t))" in components("BackupsPage.tsx")["ManageSection"]
+
+
+def test_windows_apply_the_answer_of_their_own_write():
+    """Не перечиталось после записи - окно сравнивает следующую правку с записанным, а не со старым"""
+    for name, part in (
+        ("WindowsServicesCard.tsx", "names.saved(selected, fresh.windows_service_names ?? names.out)"),
+        ("CheckDetail.tsx", "stored.saved(() => checkToForm(fresh))"), ("CheckDetail.tsx", "setForm(stored.now)"),
+        ("ServersPage.tsx", "stored.saved(() => serverForm(fresh))"), ("ServersPage.tsx", "const opened = stored.now"),
+        ("MaintModal.tsx", "put(await updateMaint("),
+        ("BackupModal.tsx", "setOv((o) => o && { ...o, ...wrote })"), ("RetentionModal.tsx", "days: next[g.id as Gid]"),
+        ("LocationsModal.tsx", "x.id === saved.id ? saved : x"), ("NetLinks.tsx", "limit_gb: gb, count, cycle_day: cd"),
+    ):
+        assert part in src(name), (name, part)
 
 
 def test_bulk_asks_about_edits_after_apply():
@@ -113,8 +152,8 @@ def test_windows_send_the_difference():
     for name, part in (
         ("AlertsModal.tsx", "changedFields("), ("LocationsModal.tsx", "changedFields("),
         ("UsersModal.tsx", "changedFields("), ("ServersPage.tsx", "changedFields(serverPatch(form), serverPatch(was))"),
-        ("CheckDetail.tsx", "checkPatch(body, was, check)"), ("RetentionModal.tsx", "rebase("),
-        ("BackupModal.tsx", "rebase("), ("AutobanSection.tsx", "mergeList("), ("MaintModal.tsx", "changedFields("),
+        ("CheckDetail.tsx", "checkPatch(body, was, stored.now)"), ("RetentionModal.tsx", "rebase("),
+        ("BackupModal.tsx", "rebase("), ("AutobanSection.tsx", "mergeList("), ("MaintModal.tsx", "mergeForm("),
     ):
         assert part in src(name), (name, part)
 

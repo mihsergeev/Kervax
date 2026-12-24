@@ -16,12 +16,12 @@ const LINKED: (keyof CheckForm)[][] = [
   ['parent_mode', 'parent_server_id'],
 ]
 
-// listed - монитор из списка сейчас: заглушенное за это время в другом месте не пропадает
-export function checkPatch(form: CheckForm, was: CheckForm, listed: { alert_mutes?: string[] | null }): Partial<CheckForm> {
+// now - настройки, какими они записаны сейчас (useKnown): заглушенное за это время в другом месте не пропадает
+export function checkPatch(form: CheckForm, was: CheckForm, now: Pick<CheckForm, 'alert_mutes'>): Partial<CheckForm> {
   const out = changedFields(form, was)
   for (const group of LINKED)
     if (group.some((k) => k in out)) for (const k of group) if (k in form) Object.assign(out, { [k]: form[k] })
   if (!same(form.alert_mutes, was.alert_mutes))
-    out.alert_mutes = mergeList(form.alert_mutes ?? [], was.alert_mutes ?? [], listed.alert_mutes ?? [])
+    out.alert_mutes = mergeList(form.alert_mutes ?? [], was.alert_mutes ?? [], now.alert_mutes ?? [])
   return out
 }
