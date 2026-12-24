@@ -49,7 +49,7 @@ from urllib.parse import quote, urlparse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import bg_tasks, podnames, probe_scope, tg_fmt
+from app import bg_tasks, podnames, probe_scope, report_data, tg_fmt
 
 log = logging.getLogger("kervax.webfiles")
 
@@ -105,10 +105,7 @@ def block(rep: dict, now: datetime) -> dict | None:
     b = ((rep or {}).get("extras") or {}).get("webfiles")
     if not isinstance(b, dict) or b.get("v") != 1 or not isinstance(b.get("roots"), list):
         return None
-    try:
-        if now.timestamp() - float(b.get("ts") or 0) > STALE:
-            return None
-    except (TypeError, ValueError):
+    if not report_data.fresh(rep, b.get("ts"), now, STALE):
         return None
     return b
 

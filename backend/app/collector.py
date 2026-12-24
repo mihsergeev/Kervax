@@ -4655,7 +4655,7 @@ def backup_busy(rep: dict) -> str:
             continue
         if j.get("running") or (run and 0 <= now_ts - run <= _BK_RECENT_S):
             return str(j.get("name") or j.get("unit") or "бэкап")
-    for x in db_health.block(rep, datetime.fromtimestamp(now_ts, timezone.utc)) or []:
+    for x in db_health.block({**rep, "clock_skew_sec": 0}, datetime.fromtimestamp(now_ts, timezone.utc)) or []:
         for f in ("xact_app", "idle_xmin_app", "idle_app"):
             if db_health.is_dump(str(x.get(f) or "")):
                 return str(x.get(f))

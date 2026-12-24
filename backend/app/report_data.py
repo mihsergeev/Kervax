@@ -104,6 +104,19 @@ def count(v, hi: int = I32) -> int:
     return int(min(max(f, 0.0), float(hi))) if math.isfinite(f) else 0
 
 
+def fresh(rep: dict | None, ts, now, limit: float) -> bool:
+    """Блок helper'а не старше limit по часам САМОЙ ноды: у отставшей на часы он выглядел устаревшим, и
+    беды из него пропадали. Сдвиг часов меряет прием отчетов (clock_skew_sec), до него - clock_unix.
+    Блок из будущего - тоже не свежий: часы переводили назад, и он от прежнего времени."""
+    rep = rep or {}
+    try:
+        skew, clock = rep.get("clock_skew_sec"), rep.get("clock_unix")
+        ref = now.timestamp() - float(skew) if skew is not None else float(clock or 0) or now.timestamp()
+        return abs(ref - float(ts or 0)) <= limit
+    except (TypeError, ValueError):
+        return False
+
+
 def _bad(v) -> bool:
     return isinstance(v, float) and not math.isfinite(v)
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from app import tg_fmt
+from app import report_data, tg_fmt
 
 STALE = 3600  # блок старше часа - helper не работает, не судим по старому
 _NAMES = {"nginx": "nginx", "apache": "Apache", "caddy": "Caddy", "haproxy": "HAProxy"}
@@ -27,10 +27,7 @@ def block(rep: dict, now: datetime) -> list[dict] | None:
     b = ((rep or {}).get("extras") or {}).get("web-config")
     if not isinstance(b, dict) or b.get("v") != 1 or not isinstance(b.get("items"), list):
         return None
-    try:
-        if now.timestamp() - float(b.get("ts") or 0) > STALE:
-            return None
-    except (TypeError, ValueError):
+    if not report_data.fresh(rep, b.get("ts"), now, STALE):
         return None
     return [x for x in b["items"] if isinstance(x, dict)]
 

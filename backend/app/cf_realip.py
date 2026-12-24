@@ -34,7 +34,7 @@ from __future__ import annotations
 import ipaddress
 from datetime import datetime
 
-from app import open_ports, podnames, tg_fmt
+from app import open_ports, podnames, report_data, tg_fmt
 from app.models import Server
 from app.report_data import count
 
@@ -47,10 +47,7 @@ def block(rep: dict, now: datetime) -> list[dict] | None:
     b = ((rep or {}).get("extras") or {}).get("web-realip")
     if not isinstance(b, dict) or b.get("v") != 1 or not isinstance(b.get("items"), list):
         return None
-    try:
-        if now.timestamp() - float(b.get("ts") or 0) > STALE:
-            return None
-    except (TypeError, ValueError):
+    if not report_data.fresh(rep, b.get("ts"), now, STALE):
         return None
     return [x for x in b["items"] if isinstance(x, dict)]
 

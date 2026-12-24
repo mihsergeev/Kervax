@@ -35,7 +35,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from zoneinfo import ZoneInfo
 
-from app import alert_mode, alerts, geoip, settings_store, tg_fmt
+from app import alert_mode, alerts, geoip, report_data, settings_store, tg_fmt
 from app.models import AppSetting, AutobanBan, BackupCommand, Location, Server
 from app.report_data import count
 
@@ -66,7 +66,7 @@ def block(rep: dict | None, now: datetime) -> dict | None:
     b = ((rep or {}).get("extras") or {}).get("autoban")
     if not isinstance(b, dict) or b.get("v") != 1:
         return None
-    if now.timestamp() - _num(b.get("ts")) > STALE:
+    if not report_data.fresh(rep, b.get("ts"), now, STALE):
         return None
     return b
 
@@ -292,7 +292,7 @@ _last_ts: dict[int, float] = {}
 async def store(session, srv: Server, extras: dict | None, now: datetime) -> None:
     """Баны из свежего блока - в autoban_bans; пропавшие из блока - закрыты. Блок helper обновляет
     раз в минуту, а агент шлет его с каждым отчетом: повтор по ts блока отсекаем в памяти."""
-    b = block({"extras": extras or {}}, now)
+    b = block({**(srv.last_report or {}), "extras": extras or {}}, now)
     if b is None:
         return
     ts = _num(b.get("ts"))
