@@ -47,8 +47,9 @@ export function mergeForm<T extends object>(mine: T, base: T, fresh: T, lists: {
 // записанному (now), пока не придут данные, которые точно новее нее (wait). Судить по значению
 // нельзя: добавили, убрали, а потом то же самое добавил другой - выглядит как старый отчет.
 // Mark - откуда значение: req - каким запросом прочитано (readMark.ts), rep - когда панель приняла
-// отчет ноды, мс; у строки БД его нет, и ей хватает запроса, начатого после записи
-export type Mark = { req: number; rep?: number }
+// отчет ноды, мс; у строки БД его нет, и ей хватает запроса, начатого после записи. Запрос неизвестен -
+// данные могут быть и старыми, и новыми: берется только то, чего до записи не было
+export type Mark = { req?: number; rep?: number }
 export type Known<T> = { now: T; hist: T[]; wait: { req: number; base?: number; first?: number } | null }
 // Отчет новее записи - принятый не раньше чем через HOLD после первого, который точно пришел после
 // нее: helper обновляет backup-config.json уже после ответа на команду, а cron - раз в минуту. Обе
@@ -61,10 +62,11 @@ export const knownOf = <T,>(live: T): Known<T> => ({ now: live, hist: [], wait: 
 export function knownStep<T>(k: Known<T>, live: T, mark: Mark, spec: LiveSpec<T>): Known<T> {
   const w = k.wait
   if (!w) return spec.norm(live) === spec.norm(k.now) ? k : knownOf(live)
-  if (mark.req < w.req) return k
-  const { rep } = mark
-  if (rep === undefined || (w.first !== undefined && rep - w.first >= HOLD)) return knownOf(live)
-  const wait = w.base === undefined ? { ...w, base: rep } : w.first === undefined && rep !== w.base ? { ...w, first: rep } : w
+  const { req, rep } = mark
+  if (req !== undefined && req < w.req) return k
+  if (rep === undefined ? req !== undefined : w.first !== undefined && rep - w.first >= HOLD) return knownOf(live)
+  const wait = rep === undefined ? w
+    : w.base === undefined ? { ...w, base: rep } : w.first === undefined && rep !== w.base ? { ...w, first: rep } : w
   const now = (spec.heard ?? heardValue(spec.norm))(k.now, k.hist, live)
   const same = spec.norm(now) === spec.norm(k.now)
   return same && wait === w ? k : { ...k, wait, now: same ? k.now : now }

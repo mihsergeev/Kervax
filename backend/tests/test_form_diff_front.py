@@ -94,13 +94,19 @@ def test_same_value_set_by_someone_else_is_not_an_old_report(result):
     assert o["known"] == [["/a", "/secret", "/c"], "/a\n/secret"]
     assert o["silent"] == "/a"
     # строка БД (сервер, монитор, службы): верим запросу, начатому после записи
-    assert result["db"] == ["A", "B"] and result["marks"] == [True, 0, True, None]
+    assert result["db"] == ["A", "B"] and result["marks"] == [True, None, True, None]
     api = src("api.ts")
     assert api.index("const req = nextReq()") < api.index("res = await fetch(path, { ...options, headers })")
     assert "return markRead((currentLang() === 'en' ? trBody(body) : body) as T, req)" in api
     written = components("BackupsPage.tsx")["useBackupWritten"]
     assert "const report = { req: readReq(s), rep: Date.parse(s.last_seen ?? '') || 0 }" in written
     assert "normHM(b?.schedule || ''), report," in written and "}, report, PATHS," in written
+
+
+def test_nested_rows_are_not_old_forever(result):
+    """Мониторы приходят внутри {checks: [...]}, а метку получал только сам ответ: после записи открытая
+    карточка не видела чужих правок, и смена пароля возвращала прежний логин"""
+    assert result["ov"] == {"mutes": ["domain"], "now": [300, "new"], "user": "new", "blind": ["b", "c"]}
 
 
 def test_written_paths_survive_leaving_the_section(result):

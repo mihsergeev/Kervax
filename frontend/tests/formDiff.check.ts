@@ -3,7 +3,7 @@
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
-import type { AllowEntry, CheckForm, Server } from '../src/api'
+import { checkToForm, checksOverview, type AllowEntry, type CheckForm, type Server } from '../src/api'
 import { PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
 import { copyText } from '../src/clipboard'
@@ -165,6 +165,29 @@ const resaved = {
   first: first.alert_mutes,
   second: checkPatch({ ...opened, alert_mutes: ['ssl'] }, { ...opened, alert_mutes: [] }, stored.now).alert_mutes,
 }
+// настоящий ответ /api/checks/overview: мониторы лежат внутри него. Окно открыто, здесь записали заглушку,
+// а за это время в другом месте поменяли интервал и логин, потом здесь - только пароль
+const overview = async () => {
+  let row = { ...mon, id: 5, interval_seconds: 60, auth_method: 'basic', auth_user: 'old', alert_mutes: [] as string[] }
+  setToken(null)
+  Object.assign(globalThis, { window: { location: { pathname: '/', search: '' } } })
+  globalThis.fetch = async () => Response.json({ total: 1, checks: [row] })
+  const read = async () => (await checksOverview()).checks[0]
+  const seen = await read()
+  let known = knownOf(checkToForm(seen))
+  row = { ...row, alert_mutes: ['domain'] }
+  known = knownSaved(known, checkToForm({ ...seen, alert_mutes: ['domain'] }), nextReq())
+  known = knownStep(known, checkToForm(seen), { req: readReq(seen) }, form) // список еще старый
+  const mutes = known.now.alert_mutes
+  row = { ...row, interval_seconds: 300, auth_user: 'new' }
+  const after = await read()
+  known = knownStep(known, checkToForm(after), { req: readReq(after) }, form)
+  const out = checkPatch({ ...known.now, auth_pass: 'x' }, known.now, known.now)
+  // метки нет: чужое видно, свое снятое старым списком не отменяется
+  const lost = (live: string) => knownStep(knownSaved(knownOf('a'), 'b', nextReq()), live, {}, str).now
+  return { mutes, now: [known.now.interval_seconds, known.now.auth_user], user: out.auth_user, blind: [lost('a'), lost('c')] }
+}
+
 // память о записанном вне раздела (useLive.ts keep): ушли до отчета и вернулись - следующая запись несет
 // и предыдущую. Свой ключ у каждого сервера, другая учетка чужого не видит
 const paths = (key: string) => {
@@ -257,9 +280,9 @@ const clip = async () => {
   return { none, denied, ok: await copyText('cmd'), got }
 }
 
-clip().then((clipboard) =>
+Promise.all([clip(), overview()]).then(([clipboard, ov]) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, kept, guard, maint, access,
+    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

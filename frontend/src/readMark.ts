@@ -4,10 +4,17 @@ const REQ = Symbol('req')
 let last = 0
 export const nextReq = () => ++last
 
-// api.ts помечает каждый ответ; у списка - каждую строку. Копия строки ({ ...s }) метку сохраняет
+type Marked = { [REQ]?: number }
+const put = (x: unknown, req: number) => {
+  for (const row of Array.isArray(x) ? x : [x]) if (row && typeof row === 'object') (row as Marked)[REQ] = req
+}
+// api.ts помечает каждый ответ: у списка - каждую строку, у объекта - его самого и то, что лежит в его
+// полях, строки списков тоже (мониторы приходят как {checks: [...]}). Копия строки ({ ...s }) метку
+// сохраняет
 export function markRead<T>(body: T, req: number): T {
-  for (const x of Array.isArray(body) ? body : [body])
-    if (x && typeof x === 'object') (x as { [REQ]?: number })[REQ] = req
+  put(body, req)
+  if (body && typeof body === 'object' && !Array.isArray(body)) for (const x of Object.values(body)) put(x, req)
   return body
 }
-export const readReq = (x: object): number => (x as { [REQ]?: number })[REQ] ?? 0
+// undefined - метки нет: когда прочитано, неизвестно
+export const readReq = (x: object): number | undefined => (x as Marked)[REQ]
