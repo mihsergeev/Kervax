@@ -11,10 +11,15 @@ routes_complete. Пустой раздел тогда значит "не зна�
 
 from __future__ import annotations
 
+import re
+
+from app import alert_mode, dev_mode
+
 KEY = "uncollected"
 # в отчете: источник -> с какого времени (часы панели) он молчит без перерыва
 SINCE = "uncollected_since"
 KIND = "agent_blind"
+AGENT = (2, 83)  # раньше агент об источниках не говорил
 ALERT_AFTER = 24 * 3600
 # в отчете: раздел кластера -> с какого времени он прежний, а не прочитанный
 KEPT = "kube_kept_since"
@@ -22,7 +27,8 @@ KEPT = "kube_kept_since"
 KEEP = 24 * 3600
 NAMES = {"backup": "бэкап", "clock": "часы", "disks": "диски", "llm": "LLM-сервисы", "services": "очереди и базы"}
 BACKUP_KINDS = ("backup_missing", "backup_failed", "backup_stale", "backup_dump", "backup_dump_space")
-# заглушили все алерты источника на этом сервере - и молчание его не интересно
+# заглушили все алерты источника на этом сервере (или в режиме "разработка" они молчат сами) - и молчание
+# его не интересно
 _ALERTS = {"backup": ("backup_failed", "backup_stale"), "clock": ("clock",), "disks": ("disk",), "llm": ("llm",),
            "services": ("queue", "queue_stuck")}
 # итог и время запуска юнита: без метрики restic их знает только systemd
@@ -105,7 +111,32 @@ def silent(s, now_ts: float) -> dict[str, float]:
     since = _times(rep, SINCE)
     out = {k: now_ts - since[k] for k in sources(rep) if k in since and now_ts - since[k] >= ALERT_AFTER}
     return {k: v for k, v in out.items()
-            if not mutes.issuperset(_ALERTS[k]) and not (k == "backup" and getattr(s, "backup_not_required", False))}
+            if not mutes.issuperset(_ALERTS[k]) and not (k == "backup" and getattr(s, "backup_not_required", False))
+            and not _dev_quiet(s, k)}
+
+
+def _dev_quiet(s, k: str) -> bool:
+    return alert_mode.of(s) == alert_mode.DEV and all(map(dev_mode.quiet, _ALERTS[k]))
+
+
+def _old_agent(rep: object) -> bool:
+    v = tuple(map(int, re.findall(r"\d{1,6}", str((rep if isinstance(rep, dict) else {}).get("agent_version") or ""))[:2]))
+    return bool(v) and v < AGENT
+
+
+def not_back(s, sig: set[str]) -> bool:
+    """Алерт закрывается, а источники из него не ожили: о них просили не говорить, или агента откатили на
+    версию, которая о них молчит. Отбой "снова собирает" был бы неправдой."""
+    return _old_agent(s.last_report) or sig <= sources(s.last_report)
+
+
+def why_closed(s, sig: set[str]) -> str:
+    """Причина тихого закрытия для истории, если это не мьют человека."""
+    if _old_agent(s.last_report):
+        return "агент старой версии не говорит, каких данных не собрал"
+    if any(_dev_quiet(s, k) for k in sig):
+        return "на сервере разработки эти данные не будят"
+    return "бэкап больше не требуется" if "backup" in sig and getattr(s, "backup_not_required", False) else ""
 
 
 def condition(s, state: dict, now_ts: float) -> tuple[int, dict] | None:

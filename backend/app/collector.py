@@ -5729,6 +5729,8 @@ def _sig_all_quiet(s: Server, key: str, sig: set[str], now: datetime) -> bool:
     if key == "docker_risk":
         muted = set(s.alert_mutes or [])
         return key in muted or all(docker_risk.MUTE_PREFIX + k.rsplit(":", 1)[0] in muted for k in sig)
+    if key == uncollected.KIND:
+        return uncollected.not_back(s, sig)
     if key == "queue_failed":
         return all(k in queue_watch.failed_muted(s, now) for k in sig)
     if key == "workers":
@@ -5793,6 +5795,8 @@ def _sig_rule_why(s: Server, key: str, sig: set[str], now: datetime) -> str:
             return "растет, но памяти сервера хватит надолго"
     if key == "disk_health" and _disk_wear_keys(s, sig):
         return "износ по паспорту без ошибок - не поломка, он виден в карточке сервера"
+    if key == uncollected.KIND:
+        return uncollected.why_closed(s, sig)
     return ""
 
 
