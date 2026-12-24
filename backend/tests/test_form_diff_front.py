@@ -162,10 +162,13 @@ def test_no_answer_from_the_panel_is_not_a_refusal(result):
 
 def test_commands_go_to_one_node_in_turn(result):
     """Первый запрос задержался, второй его обогнал: нода получала пути в обратном порядке"""
-    assert result["turns"] == {"out": ["a", "b", "! c", "d", "x"], "one": "a a. b b. c c. d d.", "other": True}
+    assert result["turns"] == {"tab": [0, 1, 0], "out": ["a", "b", "! c", "d", "x"], "one": "a a. b b. c c. d d.", "other": True}
     page = src("BackupsPage.tsx")
     assert "return inTurn(serverId, () => {" in page and "(w.cmd ??= sendCommand(s.id, w.body))" in page
     assert "const c = await sendCommand(serverId, body)" in page
+    # вкладку закрывают, пока команда не ушла: спрашиваем и в очереди, и пока пути ждут расписание
+    save = components("BackupsPage.tsx")["ManageSection"]
+    assert "const free = holdTab()" in save and "if (writes.every((x) => x.cmd)) free()" in save
 
 
 def test_report_between_two_writes_keeps_the_second(result):

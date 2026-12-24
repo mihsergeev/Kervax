@@ -54,7 +54,7 @@ import { BACKUP_SERVER_ROOT as BSRV_ROOT, DEFAULT_BACKUP_DATA as DEFAULT_BSRV_ST
 import { useAuth } from './auth'
 import { useEscape } from './useEscape'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from './backupPaths'
-import { inTurn } from './inTurn'
+import { holdTab, inTurn } from './inTurn'
 import { readReq } from './readMark'
 import type { Sent } from './keptWrites'
 import { useLive } from './useLive'
@@ -494,6 +494,8 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       for (const w of writes) if (!w.over && !w.mark) { w.mark = w.sent(); post(w).catch(() => undefined) }
     }
     signal.addEventListener('abort', leave)
+    // пути ждут ответа по расписанию: и это время вкладку без вопроса не закрыть
+    const free = holdTab()
     const finish = (w: Write, r: BackupCommand) => {
       if (cmdState(r) === 'wait') return
       w.over = true
@@ -511,8 +513,10 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
     }
     const settle = async (w: Write) => {
       let c: BackupCommand
+      const reply = post(w)
+      if (writes.every((x) => x.cmd)) free() // дальше держит сама очередь
       try {
-        c = await post(w)
+        c = await reply
       } catch (e) {
         if (!noAnswer(e)) throw e
         // панель могла команду принять: отказом это не назвать, записанной тоже
@@ -569,6 +573,7 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       setMsg({ ok: false, text: e instanceof Error ? e.message : t('ошибка') })
     } finally {
       signal.removeEventListener('abort', leave)
+      free()
       if (!signal.aborted) setBusy(null)
     }
   }

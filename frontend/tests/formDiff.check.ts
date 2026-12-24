@@ -19,6 +19,12 @@ import type { ServerEditForm } from '../src/ServerEdit'
 import { emptyNumbers, serverPatch } from '../src/serverEditBase'
 import { dockerCount, fmtSpan, kubeCount } from '../src/serverUtils'
 
+// закрытие вкладки: сколько обработчиков beforeunload сейчас висит
+let guards = 0
+Object.assign(globalThis, { window: {
+  location: { pathname: '/', search: '' }, addEventListener: () => { guards++ }, removeEventListener: () => { guards-- },
+} })
+
 const srv = {
   name: 'web-1', group_name: 'Production', agent_ip: '', access_ip: '', agent_source_ips: '', cpu_alert_percent: 90,
   mem_alert_percent: 90, disk_alert_percent: 85, disk_warn_percent: 80, disk_crit_percent: 95, disk_autofix: false,
@@ -176,7 +182,6 @@ const resaved = {
 const overview = async () => {
   let row = { ...mon, id: 5, interval_seconds: 60, auth_method: 'basic', auth_user: 'old', alert_mutes: [] as string[] }
   setToken(null)
-  Object.assign(globalThis, { window: { location: { pathname: '/', search: '' } } })
   globalThis.fetch = async () => Response.json({ total: 1, checks: [row] })
   const read = async () => (await checksOverview()).checks[0]
   const seen = await read()
@@ -366,8 +371,12 @@ const turn = async () => {
     if (bad) throw new Error(name)
     return name
   }).catch((e: Error) => `! ${e.message}`)
-  const out = await Promise.all([go(1, 'a', 40), go(1, 'b', 0), go(1, 'c', 0, true), go(1, 'd', 0), go(2, 'x', 0)])
-  return { out, one: log.filter((x) => !x.startsWith('x')).join(' '), other: log.indexOf('x.') < log.indexOf('a.') }
+  const before = guards
+  const all = Promise.all([go(1, 'a', 40), go(1, 'b', 0), go(1, 'c', 0, true), go(1, 'd', 0), go(2, 'x', 0)])
+  const during = guards
+  const out = await all
+  await new Promise((r) => setTimeout(r, 0))
+  return { tab: [before, during, guards], out, one: log.filter((x) => !x.startsWith('x')).join(' '), other: log.indexOf('x.') < log.indexOf('a.') }
 }
 
 Promise.all([clip(), overview(), turn()]).then(([clipboard, ov, turns]) =>
