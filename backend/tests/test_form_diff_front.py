@@ -58,6 +58,12 @@ def test_field_follows_live_value_until_touched(result):
     assert live == {"follow": "05:45", "mine": ["04:00", "05:45"], "saved": False, "reported": "04:00"}
 
 
+def test_bulk_asks_about_edits_after_apply():
+    bulk = components("BulkModal.tsx")["BulkModal"]
+    assert "const pending = FIELDS.some((f) => on[f.key] && applied[f.key] !== val[f.key])" in bulk
+    assert "if (pending && !window.confirm(" in bulk and "msg === null" not in bulk
+
+
 def test_silent_nodes_are_not_reported_fine():
     body = src("ServicesPage.tsx")
     for off in ("dbOff", "webOff"):

@@ -40,14 +40,16 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
   )
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
+  const [applied, setApplied] = useState<Record<string, string>>({}) // что уже применили, по полям
   const [err, setErr] = useState<string | null>(null)
 
   const anyOn = FIELDS.some((f) => on[f.key])
   const bad = FIELDS.filter((f) => on[f.key] && f.kind === 'num' && badNum(val[f.key])).map((f) => f.key)
+  const pending = FIELDS.some((f) => on[f.key] && applied[f.key] !== val[f.key])
   // отмеченные и еще не примененные поля не пропадают молча
   const close = () => {
     if (busy) return
-    if (anyOn && msg === null && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
+    if (pending && !window.confirm(t('Закрыть без сохранения? Изменения пропадут.'))) return
     onClose()
   }
   useEscape(close)
@@ -66,6 +68,7 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
         else (fields[f.key] as number) = Number(val[f.key].trim())
       }
       const r = await bulkUpdateChecks(fields, ids)
+      setApplied((x) => ({ ...x, ...Object.fromEntries(FIELDS.filter((f) => on[f.key]).map((f) => [f.key, val[f.key]])) }))
       setMsg(t('Применено к {n} мониторам.', { n: r.updated }))
       onApplied()
     } catch (e) {
@@ -132,7 +135,7 @@ export function BulkModal({ onClose, onApplied, onUnauthorized, ids }: Props) {
 
         {bad.length > 0 && <p className="form-error">{t('Введите целое число')}</p>}
         {err && <p className="form-error">{err}</p>}
-        {msg && <p className="form-ok">{msg}</p>}
+        {msg && !pending && <p className="form-ok">{msg}</p>}
         <div className="modal-actions">
           <button className="ghost" onClick={close}>
             {t('Отмена')}
