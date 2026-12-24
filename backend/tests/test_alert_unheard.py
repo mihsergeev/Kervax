@@ -7,8 +7,9 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from app.models import AlertEvent, NotificationEvent
-from test_alert_mode import Node, node  # noqa: F401 - фикстура
+from app import alert_delivery, collector, settings_store
+from app.models import AlertEvent, MaintenanceWindow, NotificationEvent, Server
+from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
 
 pytestmark = pytest.mark.pg
 
@@ -308,3 +309,114 @@ async def test_thing_removed_while_telegram_was_down(n, tg, what):
     tg.down = False
     got = await n.run(300)
     assert len(got) == 1 and got[0].startswith("✅") and "Пока уведомления не доходили" in got[0], got
+
+
+# --- сбой приема отчетов ---------------------------------------------------------------------------------
+
+@pytest.fixture
+def fleet(n):
+    collector._gap_said.clear()
+    yield n
+    collector._gap_said.clear()
+
+
+async def _park(n, spec: dict[str, str | None], **fields) -> dict[str, int]:
+    """Серверы вместо обычного: {имя: родитель}."""
+    async with n.factory() as s:
+        (await s.get(Server, 1)).enabled = False
+        ids: dict[str, int] = {}
+        for name, parent in spec.items():
+            x = Server(name=name, token_hash="t" + name, enabled=True, backup_not_required=True, last_seen=n.at,
+                       offline_after_seconds=120, created_at=T0 - timedelta(days=10), first_report_at=T0 - timedelta(days=10),
+                       cpu_alert_percent=0, mem_alert_percent=0, last_report={"clock_unix": int(n.at.timestamp())},
+                       parent_id=ids.get(parent), **fields)
+            s.add(x)
+            await s.flush()
+            ids[name] = x.id
+        await s.commit()
+    return ids
+
+
+async def _beat(n, up, minutes: int) -> list[str]:
+    """Отчеты шлют только up."""
+    start = len(n.sent)
+    for _ in range(minutes // 3):
+        n.at += timedelta(minutes=3)
+        async with n.factory() as s:
+            for x in await s.scalars(select(Server)):
+                if x.name in up:
+                    x.last_seen = n.at
+                    x.last_report = {"clock_unix": int(n.at.timestamp()), "uptime_seconds": 10**6}
+            await s.commit()
+        await collector.evaluate_servers(n.factory, n.cfg, n.at)
+        async with n.factory() as s:
+            cfg = await settings_store.get_alert_config(s, n.cfg)
+        await alert_delivery.drain(n.factory, cfg, n.at)
+    return n.sent[start:]
+
+
+@pytest.mark.parametrize("how", ["snooze", "maint"])
+async def test_quieting_servers_does_not_end_an_intake_outage(fleet, how):
+    """Сбой приема объявлен, половину серверов заглушили: прием от этого не ожил. Отбой - когда ожил."""
+    n = fleet
+    ids = await _park(n, {f"s{i}": None for i in range(8)})
+    assert await _beat(n, ids, 15) == []
+    got = await _beat(n, [], 30)
+    assert len(got) == 1 and "не получает отчеты" in got[0], got
+    async with n.factory() as s:
+        half = [ids[f"s{i}"] for i in range(4)]
+        if how == "snooze":
+            for i in half:
+                (await s.get(Server, i)).snooze_until = n.at + timedelta(hours=3)
+        else:
+            s.add(MaintenanceWindow(title="w", server_ids=half, check_ids=[], verify=False, starts_at=n.at,
+                                    ends_at=n.at + timedelta(hours=3)))
+        await s.commit()
+    collector._gap_said.clear()  # и после рестарта панели
+    assert await _beat(n, [], 60) == []
+    got = await _beat(n, ids, 30)
+    assert len(got) == 1 and "снова получает" in got[0], got
+
+
+async def test_long_silent_muted_servers_do_not_hold_an_intake_outage(fleet):
+    """Заглушенные и давно выключенные в счет сбоя не идут: он кончается, когда вернулись остальные."""
+    n = fleet
+    ids = await _park(n, {f"s{i}": None for i in range(20)})
+    up = [f"s{i}" for i in range(6)]
+    async with n.factory() as s:
+        for i in range(6, 20):
+            (await s.get(Server, ids[f"s{i}"])).alert_mutes = ["offline"]
+        await s.commit()
+    assert await _beat(n, up, 180) == []
+    got = await _beat(n, [], 30)
+    assert len(got) == 1 and "Замолчали разом 6 из 6" in got[0], got
+    got = await _beat(n, up, 15)
+    assert len(got) == 1 and "снова получает" in got[0], got
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_intake_outage_of_hypervisors_and_their_guests(fleet, slow):
+    """Три гипервизора и 24 ВМ: прием упал целиком - одно сообщение о приеме, а не о каждом гипервизоре.
+    slow - у ВМ выдержка длиннее."""
+    n = fleet
+    ids = await _park(n, {**{f"h{i}": None for i in range(3)}, **{f"vm{i}": f"h{i % 3}" for i in range(24)}})
+    if slow:
+        async with n.factory() as s:
+            for name, i in ids.items():
+                if name.startswith("vm"):
+                    (await s.get(Server, i)).offline_after_seconds = 600
+            await s.commit()
+    assert await _beat(n, ids, 15) == []
+    got = await _beat(n, [], 60)
+    assert len(got) == 1 and "не получает отчеты" in got[0], got
+    got = await _beat(n, ids, 30)
+    assert len(got) == 1 and "снова получает" in got[0], got
+
+
+async def test_dead_hypervisor_is_not_an_intake_outage(fleet):
+    """Умер один гипервизор с большинством серверов: сообщение о нем, а не о приеме."""
+    n = fleet
+    ids = await _park(n, {"h0": None, "h1": None, "h2": None, **{f"vm{i}": "h0" for i in range(20)}})
+    assert await _beat(n, ids, 15) == []
+    got = await _beat(n, ["h1", "h2"], 30)
+    assert len(got) == 1 and "h0" in got[0] and "не получает" not in got[0], got

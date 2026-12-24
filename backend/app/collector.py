@@ -2998,37 +2998,52 @@ def offline_extra(s, quick: bool = False) -> int:
 _GAP_MIN = 5
 _GAP_SHARE = 0.6
 _GAP_SPAN = 900  # сбой приема обрывает отчеты у всех сразу, а не у одного утром и у другого вечером
+_GAP_WITH = 120  # замолчал вместе с родителем: последний отчет не позже его последнего на столько
 _gap_said: dict[str, object] = {}
 
 
 def ingest_gap(servers, now: datetime, expected: set[int] | frozenset[int] = frozenset(),
-               said: bool = False) -> tuple[int, int]:
+               behind: set[int] | frozenset[int] = frozenset(), said_at: datetime | None = None) -> tuple[int, int]:
     """(сколько нод замолчали дольше выдержки и еще не объявлены, сколько всего было на связи);
-    первое 0 - массового молчания нет. expected - чье молчание и так не алертится (заглушено, снуз,
-    обслуживание, молчит родитель): о приеме отчетов оно не говорит. Замолчать должны в одном окне
-    _GAP_SPAN; said - о сбое уже сказали: до его конца окно не нужно, иначе беда рассыпалась бы на
-    "недоступен" по каждому."""
+    первое 0 - массового молчания нет. Замолчать должны в одном окне _GAP_SPAN.
+    expected - чье молчание и так не алертится (заглушено, снуз, обслуживание): о приеме отчетов оно не
+    говорит. behind - стоящие за молчащим родителем: одни они сбоем приема не считаются (умер
+    гипервизор), но замолчавшие вместе с большинством остальных - он и есть.
+    said_at - когда о сбое уже сказали: до его конца окно не нужно, иначе беда рассыпалась бы на
+    "недоступен" по каждому, и заглушенные посреди сбоя из счета не уходят: прием от этого не ожил."""
     talking = 0
-    since: list[float] = []
+    since: list[tuple[float, bool]] = []
+    by_id = {s.id: s for s in servers if s.id is not None} if behind else {}
     for s in servers:
         if s.last_seen is None:
             continue
-        if seen_online(s, now):
+        # стоящий за молчащим замолчал вместе с ним: своя выдержка ему не нужна, она бывает длиннее
+        # родительской, и о родителях успели бы написать по одному
+        kid = bool(behind) and s.id in behind
+        parent = by_id.get(s.parent_id) if kid else None
+        with_it = parent is not None and parent.last_seen is not None and (
+            _aware(s.last_seen) - _aware(parent.last_seen)).total_seconds() <= _GAP_WITH
+        if seen_online(s, now) and not with_it:
             talking += 1
             continue
-        if expected and s.id in expected:
-            continue
+        wait = max(s.offline_after_seconds, 30) + offline_extra(s)
+        if expected and s.id in expected and (said_at is None or (_aware(said_at) - _aware(s.last_seen)).total_seconds()
+                                 > wait + _GAP_SPAN):
+            continue  # молчал еще до сбоя
         silent = (now - _aware(s.last_seen)).total_seconds()
-        if not int((s.alert_state or {}).get("offline", 0) or 0) and \
-                silent > max(s.offline_after_seconds, 30) + offline_extra(s):
-            since.append(silent)
-    since.sort()
-    fresh_off = len(since) if said else max(
-        (sum(x <= y <= x + _GAP_SPAN for y in since) for x in since), default=0)
+        if not int((s.alert_state or {}).get("offline", 0) or 0) and (silent > wait or kid):
+            since.append((silent, kid))
     total = len(since) + talking
-    if fresh_off >= _GAP_MIN and fresh_off > total * _GAP_SHARE:
-        return fresh_off, total
-    return 0, total
+    if said_at is not None:
+        return (len(since), total) if len(since) >= _GAP_MIN and len(since) > total * _GAP_SHARE else (0, total)
+    roots = sum(not kid for _, kid in since)
+    best = 0
+    for x, _ in since:
+        near = [kid for y, kid in since if x <= y <= x + _GAP_SPAN]
+        own = len(near) - sum(near)
+        if own > (roots + talking) * _GAP_SHARE and (own > 1 or len(near) == own):
+            best = max(best, len(near))
+    return (best if best >= _GAP_MIN and best > total * _GAP_SHARE else 0), total
 
 # Отбой "снова на связи" ждет, пока лежавшие из-за сервера мониторы проверят после его
 # возврата (интервал обычно минута), чтобы назвать поднявшиеся одним сообщением
@@ -8498,18 +8513,19 @@ async def _evaluate_servers_serial(
         # These observers keep counters separately from admission. Their durable
         # stream owns the announced phase even if the process died before the
         # trailing alert_state commit (including after a recovery).
-        instance_phases, gap_phase = {}, None
+        instance_phases, gap_phase, gap_at = {}, None, None
         payload = NotificationEvent.payload["message"]
-        owned = await session.execute(select(NotificationStream.phase, NotificationEvent.payload).join(
+        owned = await session.execute(select(NotificationStream.phase, NotificationEvent.payload,
+                                             NotificationEvent.occurred_at).join(
             NotificationEvent, NotificationEvent.id == NotificationStream.last_event_id).where(
                 ((payload["notice"]["source_id"].as_integer().in_([s.id for s in servers])) &
                  (payload["kind"].as_string().in_(("docker_down", "docker_loop", "unit_loop", "queue")))) |
                 (payload["notice"]["stream"].as_string() == "panel:ingest_gap")))
-        for phase, stored in owned:
+        for phase, stored, at in owned:
             message = stored.get("message") or {}
             notice = message.get("notice") or {}
             if notice.get("stream") == "panel:ingest_gap":
-                gap_phase = phase == "fire"
+                gap_phase, gap_at = phase == "fire", at
             instance = notice.get("instance")
             sid, kind = notice.get("source_id"), message.get("kind")
             if isinstance(instance, str) and notice.get("stream") == f"server:{sid}:{kind}:{instance}":
@@ -8551,9 +8567,11 @@ async def _evaluate_servers_serial(
     pidx = await parents_mod.resolve_for(parents_mod.Index(servers), down_checks)
     silent = parents_mod.silent_ids(servers, now, seen_online, panel_just_started(now))
     gap_n, gap_total = (0, 0) if panel_just_started(now) else ingest_gap(
-        servers, now, {s.id for s in servers if s.id in maint_srv or s.parent_id in silent or s.parent_id in maint_srv
+        servers, now, {s.id for s in servers if s.id in maint_srv or s.parent_id in maint_srv
                        or (s.snooze_until is not None and _aware(s.snooze_until) > now)
-                       or "offline" in oom_mod.mutes_now(s, now)}, gap_was_announced)
+                       or "offline" in oom_mod.mutes_now(s, now)},
+        {s.id for s in servers if s.parent_id in silent},
+        (gap_at or _gap_said.get("at") or now) if gap_was_announced else None)
     kids_down: dict[int, list[int]] = {}
     for _c in sorted(down_checks, key=lambda c: c.name):
         for _pid, _why in parents_mod.parents_of(_c, pidx):
