@@ -36,6 +36,7 @@ EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/docker"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/crontab"
 chmod 0755 "$T/bin/"*
+ln -s "$(command -v python3)" "$T/bin/python3"  # it is not always in /usr/bin
 export PATH="$T/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 unset HOME
 

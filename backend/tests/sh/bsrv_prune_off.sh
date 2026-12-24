@@ -22,6 +22,7 @@ exit 0
 EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/docker"
 chmod 0755 "$T/bin/"*
+ln -s "$(command -v python3)" "$T/bin/python3"  # it is not always in /usr/bin
 export PATH="$T/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # the helper from the installer, with its paths moved into the scratch directory
