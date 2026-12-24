@@ -170,7 +170,7 @@ def rec_key(r: dict) -> str:
 
 # -- хранение --
 
-_STORED: dict[int, float] = {}  # сервер -> время самой свежей записанной строки (в этом процессе)
+_STORED: dict[int, set[str]] = {}  # сервер -> строки прошлого блока, уже записанные (в этом процессе)
 
 
 async def store(session: AsyncSession, server: Server, extras: dict | None, now: datetime,
@@ -181,8 +181,8 @@ async def store(session: AsyncSession, server: Server, extras: dict | None, now:
     recs = records((extras or {}).get(EXTRA_KEY) if isinstance(extras, dict) else None)
     if not recs:
         return 0
-    newest = max(r["ts"] for r in recs)
-    if _STORED.get(server.id, 0) >= newest:
+    seen = {rec_key(r) for r in recs}  # не "самая свежая": после перевода часов назад новые строки старше
+    if seen <= _STORED.get(server.id, set()):
         return 0
     since = datetime.fromtimestamp(min(r["ts"] for r in recs), timezone.utc) - timedelta(seconds=1)
     have = set((await session.execute(select(OomKill.key).where(
@@ -201,7 +201,7 @@ async def store(session: AsyncSession, server: Server, extras: dict | None, now:
         session.add(OomKill(server_id=server.id, ts=datetime.fromtimestamp(r["ts"], timezone.utc),
                             key=key, kind=r["kind"], data=data))
         n += 1
-    _STORED[server.id] = newest
+    _STORED[server.id] = seen
     return n
 
 
@@ -943,6 +943,16 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
         # первое знакомство с блоком helper'а: неделя истории в телеграм не идет
         done = max((e["end"] for e in eps if ref - e["end"] > 900), default=0.0)
         now_apply["oom_end"] = done
+    skip = set(st.get("oom_skip") or [])
+    if b is not None and done > ref:
+        # Часы ноды перевели назад: отметка из "будущего", и до него новые OOM считались бы старыми.
+        # Сказанное раньше не повторяем: эпизоды из будущего - по id, остальные - по времени сообщения
+        skip = {e["id"] for e in eps if ref < e["end"] <= done}
+        done = max([e["end"] for e in eps if ref - e["end"] > 900] + [min(_f(st.get("oom_sent")), ref), 0.0])
+        now_apply["oom_end"] = done
+    skip &= {e["id"] for e in eps} if b is not None else skip
+    if sorted(skip) != sorted(st.get("oom_skip") or []):
+        now_apply["oom_skip"] = sorted(skip)
     sent = _f(st.get("oom_sent"))
     sent_lvl = int(st.get("oom_sent_lvl") or 0)
     held = [str(x) for x in (st.get("oom_held") or [])]
@@ -950,7 +960,7 @@ def alert_step(s: Server, st: dict, rep: dict, now: datetime, tz,
     recent = bool(sent) and now_ts - sent < REPEAT_S and (not host_only or bool(st.get("oom_sent_host")))
     ram = _f(rep.get("mem_total"))
     mutes = mutes or set()
-    fresh = [e for e in eps if e["end"] > done]
+    fresh = [e for e in eps if e["end"] > done and e["id"] not in skip]
     ready = [e for e in fresh if ref - e["end"] >= SETTLE]
     if ready:
         upd = {"oom_end": max(e["end"] for e in ready), "oom_seen": max(seen, total), "oom_wait": None}
