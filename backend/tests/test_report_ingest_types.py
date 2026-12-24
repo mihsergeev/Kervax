@@ -120,6 +120,23 @@ async def test_failed_block_is_dropped_and_shown(client, auth_headers, fresh_aut
         assert (await s.scalar(select(AutobanBan).where(AutobanBan.server_id == sid))).ip == "198.51.100.7"
 
 
+async def test_unread_time_is_kept_between_reports(client, auth_headers):
+    """Срок для сообщения о приостановленных алертах копит прием: и по кривому отчету, и через целый."""
+    sid, h = await _enroll(client, auth_headers, "un-a")
+    factory = client._transport.app.state.session_factory
+    whole = {"hostname": "h", "agent_version": "2.90", "clock_unix": int(time.time())}
+    box = {"name": "web", "image": "app:1", "state": {"x": 1}, "policy": "always", "compose": {}}
+    bad = {**whole, "docker": {"present": True, "access": True, "containers_complete": True, "containers": [box]}}
+    since = []
+    for body in (bad, whole, bad):
+        assert (await client.post("/api/agent/report", json=body, headers=h)).status_code == 200
+        async with factory() as s:
+            got = (await s.get(Server, sid)).last_report["fields_unread"]
+        since.append(got["since"])
+        assert got["who"] == [["docker.containers.state", "web"]] and (got["ok"] == 0 or body is whole)
+    assert len(set(since)) == 1
+
+
 async def test_failed_container_names_keep_previous(client, auth_headers, monkeypatch):
     """Имена контейнеров не разобрались - остаются прежние, а не пропадают."""
     from app import oom

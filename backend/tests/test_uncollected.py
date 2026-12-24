@@ -321,26 +321,70 @@ async def test_fields_the_panel_dropped_are_told_once(tmp_path, monkeypatch):
             now += timedelta(minutes=5 if i < 60 else 60)
             rep = {"ingest_failed": ["docker.containers", "docker.version"], "docker": {"present": True, "access": True}}
             uncollected.carry(prev, rep, now.timestamp())
-            prev = rep
+            prev = rep = uncollected.note(rep, now.timestamp())
             await _tick(factory, cfg, now, rep)
             assert bool(sent) >= (i > 30) and (i > 11 or not sent)  # больше часа, а не сутки
         assert len(sent) == 1 and "Панель не читает часть отчета" in str(sent[0]), sent
         assert "Docker: контейнер упал" in sent[0].full and "docker.containers" in sent[0].full
         assert "docker.version" not in sent[0].full
         # поле без алертов (версия) и целый отчет - говорить не о чем
-        only = {"ingest_failed": ["docker.version"]}
-        uncollected.carry(prev, only, now.timestamp())
-        assert uncollected.SINCE not in only
-        for _ in range(20):
+        for i in range(60):
             now += timedelta(minutes=1)
+            only = {"ingest_failed": ["docker.version"]}
+            uncollected.carry(prev, only, now.timestamp())
+            prev = only = uncollected.note(only, now.timestamp())
             await _tick(factory, cfg, now, only)
+            assert i > 28 or len(sent) == 1
+        assert uncollected.UNREAD not in only
         assert len(sent) == 2 and sent[1].recovery and "снова читается целиком" in str(sent[1])
     finally:
         await engine.dispose()
 
 
+@pytest.mark.parametrize("every,hours", [(2, 2), (3, 3), (20, 20)])
+async def test_field_unread_in_some_reports_is_told_by_the_total_time(tmp_path, monkeypatch, every, hours):
+    """Кривой каждый второй (третий, двадцатый) отчет: алерты ждут и так. Время копится, целый отчет его не
+    обнуляет, а между ними нет ни отбоя, ни повторов."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        now, prev, told = datetime.now(timezone.utc).replace(minute=0, second=0) + timedelta(days=1), {}, None
+        start = now
+        for i in range(60 * (hours + 4)):
+            now += timedelta(minutes=1)
+            rep = {"docker": {"present": True, "access": True, "containers_complete": True, "containers": []}}
+            if i % every == 0:
+                rep["ingest_failed"] = ["docker.containers.state"]
+            uncollected.carry(prev, rep, now.timestamp())
+            prev = rep = uncollected.note(rep, now.timestamp())
+            if i % 5 == 0 or not sent:
+                await _tick(factory, cfg, now, rep)
+            if sent and told is None:
+                told = (now - start).total_seconds() / 3600
+        assert len(sent) == 1 and hours <= told <= hours + 1.3, (told, sent)  # срок до начала часа и выдержка
+        assert "docker.containers.state" in sent[0].full
+    finally:
+        await engine.dispose()
+
+
+def test_unread_time_stops_while_the_server_is_silent():
+    bad = {"ingest_failed": ["docker.containers.state"]}
+    rep = uncollected.note(uncollected.note(bad, 0), 60)
+    assert rep[uncollected.UNREAD]["sum"] == 60
+    rep = uncollected.note(rep, 60 + 50 * 3600)  # двое суток не на связи
+    assert rep[uncollected.UNREAD]["sum"] == 660 and "due" not in rep[uncollected.UNREAD]
+    # отметка не вытесняется разовой проверкой и не берется из присланного
+    one = {uncollected.UNREAD: {"due": 0}}
+    uncollected.carry(rep, one, 1)
+    assert one[uncollected.UNREAD] == rep[uncollected.UNREAD]
+    uncollected.carry({}, one, 1)
+    assert uncollected.UNREAD not in one
+    assert uncollected.note({"ingest_failed": ["docker.version"]}, 5) == {"ingest_failed": ["docker.version"]}
+
+
 def _unread(name, rep, **kw):
-    srv = Server(id=len(name), name=name, token_hash="x", last_report={**rep, "uncollected_since": {"fields": 0}}, **kw)
+    for t in range(0, 7200, 60):
+        rep = uncollected.note(rep, t)
+    srv = Server(id=len(name), name=name, token_hash="x", last_report=rep, **kw)
     return srv, uncollected.condition(srv, {}, 3 * 3600)
 
 
@@ -401,10 +445,9 @@ def test_marks_of_dropped_fields_travel_with_the_kept_block():
     rep = {"uncollected": ["services", "llm", "backup"], "backup": {"present": True}, "ingest_failed": ["kube.nodes"]}
     uncollected.carry(prev, rep, 1000.0)
     assert rep["ingest_failed"] == ["backup.service_result", "kube.nodes", "services.queues"]
-    assert rep["uncollected_since"]["fields"] == 1000.0
     again = {"uncollected": ["services"]}  # молчит дальше
     uncollected.carry(rep, again, 2000.0)
-    assert again["ingest_failed"] == ["services.queues"] and again["uncollected_since"] == {"services": 1000.0, "fields": 1000.0}
+    assert again["ingest_failed"] == ["services.queues"] and again["uncollected_since"] == {"services": 1000.0}
     fresh = {"services": [{"kind": "rabbitmq", "queues": []}]}  # ответил сам
     uncollected.carry(again, fresh, 3000.0)
     assert set(fresh) == {"services"}
@@ -476,7 +519,7 @@ def test_dropped_fields_and_agent_version_do_not_mix():
 
     old = {"agent_version": "2.70"}
     assert not uncollected.not_back(srv(**old), {"fields"})  # поля снова читаются - обычный отбой
-    assert uncollected.not_back(srv(**old, ingest_failed=["docker.containers"]), {"fields"})
+    assert uncollected.not_back(srv(**old, fields_unread={"since": 0}), {"fields"})
     assert uncollected.not_back(srv(**old), {"disks"}) and not uncollected.not_back(srv(**old), {"disks", "fields"})
     assert uncollected.not_back(srv(agent_version="2.83", uncollected=["disks"]), {"disks"})
     assert not uncollected.not_back(srv(agent_version="2.83", uncollected=["disks"]), {"disks", "llm"})

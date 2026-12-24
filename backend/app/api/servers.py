@@ -2895,11 +2895,13 @@ async def _part(session, server: Server, failed: list[str], fn, *args, **kw):
         return None
 
 
-def _mark_failed(server: Server, failed: list[str]) -> None:
+def _mark_failed(server: Server, failed: list[str], now: datetime) -> None:
     rep = server.last_report if isinstance(server.last_report, dict) else None
     if failed and rep is not None:
         # новым словарем: изменение того же объекта после присваивания JSON-колонке может не уйти в базу
-        server.last_report = {**rep, report_data.INGEST_KEY: unobserved.keep(failed)}
+        rep = {**rep, report_data.INGEST_KEY: unobserved.keep(failed)}
+    if rep is not None:
+        server.last_report = uncollected.note(rep, now.timestamp())
 
 
 async def _store_web_errors(session, server: Server, body, now: datetime) -> None:
@@ -4933,7 +4935,7 @@ async def agent_report(
     if not _agent_can_update(server.agent_version, body.platform):
         server.target_agent_version = ""
     if body.platform == "windows":
-        _mark_failed(server, failed)
+        _mark_failed(server, failed, now)
         await session.commit()
         return AgentConfigOut(interval=60, checks=[])
 
@@ -4975,7 +4977,7 @@ async def agent_report(
     # сейчас» не должно ждать, пока он переберёт медленные плановые сайты.
     manual = await manual_probe.tasks_for_report(session, server, now)
     probes = manual + await _site_probe_tasks(session, server)
-    _mark_failed(server, failed)
+    _mark_failed(server, failed, now)
     await session.commit()
     background.add_task(send_alerts_soon, request.app.state.session_factory, pending, now)
 

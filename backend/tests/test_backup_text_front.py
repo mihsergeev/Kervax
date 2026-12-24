@@ -144,7 +144,8 @@ def backend_texts() -> list[str]:
     out += [t for _lvl, t in backup_verify.problems({"extras": {"backup-verify": {
         "v": 1, "ts": int(NOW), "files": {"ok": 1}, "dumps": dumps}}}, now)]
     blind = Server(name="b", token_hash="x", last_report={
-        "uncollected": ["disks"], "ingest_failed": ["docker.containers"], "uncollected_since": {"disks": 0, "fields": 0}})
+        "uncollected": ["disks"], "ingest_failed": ["docker.containers"], "uncollected_since": {"disks": 0},
+        "fields_unread": {"since": 0, "due": 0, "who": [["docker.containers", "web"]]}})
     out += uncollected.condition(blind, {}, now.timestamp())[1]["detail"].splitlines()[::2]
     # источники, которых ждут открытые алерты: брокер, Docker и юниты
     old = (now - timedelta(hours=30)).isoformat()

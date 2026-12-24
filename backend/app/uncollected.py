@@ -26,12 +26,16 @@ KIND = "agent_blind"
 AGENT = (2, 83)  # раньше агент об источниках не говорил
 ALERT_AFTER = 24 * 3600
 FIELDS_AFTER = 3600  # поле не того вида само не вернется, а алерты по нему молчат: сутки ждать нечего
+FIELDS_CLEAR = 1800  # столько подряд отчеты целые - поле вернулось
+_GAP = 600  # перерыв между отчетами длиннее этого - сервер молчал: о полях он ничего не говорит
+# в отчете: сколько всего панель не читала поля, на которых держатся алерты, и какие (note)
+UNREAD = "fields_unread"
 # в отчете: раздел кластера -> с какого времени он прежний, а не прочитанный
 KEPT = "kube_kept_since"
 # прежний раздел кластера живет не вечно: доступ к нему могли и отобрать (403 каждый раз)
 KEEP = 24 * 3600
 NAMES = {"backup": "бэкап", "clock": "часы", "disks": "диски", "llm": "LLM-сервисы", "services": "очереди и базы"}
-FIELDS = "fields"  # в SINCE и в алерте: прием выбросил поля, на которых держатся алерты
+FIELDS = "fields"  # в алерте: прием выбросил поля, на которых держатся алерты
 # заглушили все алерты источника на этом сервере (или в режиме "разработка" они молчат сами) - и молчание
 # его не интересно. У FIELDS это виды самих полей
 _ALERTS = {"backup": ("backup_failed", "backup_stale"), "clock": ("clock",), "disks": ("disk",), "llm": ("llm",),
@@ -49,7 +53,7 @@ def sources(rep: object) -> set[str]:
 def carry(prev: object, rep: dict, now_ts: float) -> None:
     """Неузнанное в новом отчете (на месте) - из прежнего отчета prev."""
     prev, miss = prev if isinstance(prev, dict) else {}, sources(rep)
-    for k in (KEY, SINCE, KEPT):  # rep бывает копией prev (разовая проверка): прежние метки не его
+    for k in (KEY, SINCE, KEPT, UNREAD):  # rep бывает копией prev (разовая проверка): прежние метки не его
         rep.pop(k, None)
     if miss:
         rep[KEY], old = sorted(miss), _times(prev, SINCE)
@@ -66,8 +70,8 @@ def carry(prev: object, rep: dict, now_ts: float) -> None:
         rep["backup"] = {**bk, **{k: bw[k] for k in _RUN if k in bw}}
         held |= {f"backup.{k}" for k in _RUN}
     _keep_marks(prev, rep, held)
-    if unobserved.dropped(rep):
-        rep[SINCE] = {**rep.get(SINCE, {}), FIELDS: _times(prev, SINCE).get(FIELDS, now_ts)}
+    if isinstance(prev.get(UNREAD), dict):
+        rep[UNREAD] = prev[UNREAD]
     kube, was = rep.get("kube"), prev.get("kube")
     if not isinstance(kube, dict) or not kube.get("present") or not isinstance(was, dict):
         return
@@ -91,6 +95,31 @@ def carry(prev: object, rep: dict, now_ts: float) -> None:
             _keep_sites(rep["web_services"], webs)
     if kept:
         rep[KEPT] = kept
+
+
+def note(rep: dict, now_ts: float) -> dict:
+    """Отчет с учетом времени, которое панель не может прочитать поля. Кривым бывает и каждый второй отчет:
+    алерты тогда ждут так же, поэтому время копится, целый отчет его только останавливает, а обнуляют
+    FIELDS_CLEAR целых подряд. Зовется, когда разобраны все части отчета: отметки ставят и они."""
+    was = rep.get(UNREAD) or {}
+    odd = [p for p in map(str, rep.get(report_data.INGEST_KEY) or ()) if unobserved.of(p)]
+    if not odd and not was:
+        return rep
+    step = min(max(now_ts - was.get("at", now_ts), 0), _GAP)
+    new = {"since": now_ts, "sum": 0, **was, "at": now_ts, "ok": 0 if odd else was.get("ok", 0) + step}
+    if odd:
+        new["sum"] += step
+        new["who"] = [[p, _who(rep, p)] for p in odd[:_WHO_MAX]]
+        if new["sum"] >= FIELDS_AFTER:
+            new.setdefault("due", now_ts)
+    elif new["ok"] >= FIELDS_CLEAR:
+        return {k: v for k, v in rep.items() if k != UNREAD}
+    return {**rep, UNREAD: new}
+
+
+def _unread(rep: object) -> dict:
+    v = rep.get(UNREAD) if isinstance(rep, dict) else None
+    return v if isinstance(v, dict) else {}
 
 
 def _keep_marks(prev: dict, rep: dict, held: set[str]) -> None:
@@ -172,12 +201,12 @@ def silent(s, now_ts: float, state: dict | None = None) -> dict[str, float]:
     сервере не заглушены."""
     rep, mutes = s.last_report or {}, set(s.alert_mutes or [])
     since = _times(rep, SINCE)
-    held = unobserved.dropped(rep)
     out = {k: now_ts - since[k] for k in sources(rep) if k in since and now_ts - since[k] >= ALERT_AFTER}
     # поле перестали понимать после обновления панели - так у всех серверов сразу: срок считаем до
     # начала часа, и они придут одним сообщением (alerts.merge_storm), а не по одному
-    if held and FIELDS in since and now_ts // 3600 * 3600 - since[FIELDS] >= FIELDS_AFTER:
-        out[FIELDS] = now_ts // 3600 * 3600 - since[FIELDS]
+    bad = _unread(rep)
+    if "due" in bad and bad["due"] <= now_ts // 3600 * 3600:
+        out[FIELDS] = now_ts - bad["since"]
     out |= {k: now_ts - at for k, at in _waiting(rep, state or {}).items() if now_ts - at >= ALERT_AFTER}
     return {k: v for k, v in out.items()
             if not mutes.issuperset(_alerts(rep, k)) and not (k == "backup" and getattr(s, "backup_not_required", False))
@@ -213,6 +242,12 @@ def _records(rep: object, path: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _who(rep: object, path: str) -> str:
+    who = _records(rep, path)
+    return ", ".join(who[:2]) + (f" и еще {len(who) - 2}" if len(who) > 2 else "")
+
+
+_WHO_MAX = 40
 _NAMES_IN = ("name", "unit", "where", "mount", "if", "addr", "container", "dev", "source", "comm", "kind")
 
 
@@ -224,13 +259,12 @@ def held(s) -> tuple[list[str], list[str]]:
     rep, mutes = s.last_report or {}, set(getattr(s, "alert_mutes", None) or [])
     dev = alert_mode.of(s) == alert_mode.DEV
     kinds, fields = [], []
-    for path in map(str, rep.get(report_data.INGEST_KEY) or ()):
+    for path, who in _unread(rep).get("who") or ():
         got = [k for k in sorted(unobserved.of(path)) if k not in mutes and not (dev and dev_mode.quiet(k))]
         if not got:
             continue
         kinds += got
-        who = _records(rep, path)
-        fields.append(path + (f" ({', '.join(who[:2])}" + (f" и еще {len(who) - 2}" if len(who) > 2 else "") + ")" if who else ""))
+        fields.append(path + (f" ({who})" if who else ""))
     return [settings_store.SERVER_ALERT_KINDS.get(k, (k,))[0] for k in dict.fromkeys(kinds)], fields
 
 
@@ -240,7 +274,7 @@ def some(items: list[str], limit: int) -> str:
 
 def _alerts(rep: object, k: str) -> tuple[str, ...]:
     if k == FIELDS:
-        return tuple(unobserved.dropped(rep))
+        return tuple({k for path, _who in _unread(rep).get("who") or () for k in unobserved.of(path)})
     return _ALERTS.get(k) or {DOCKER: ("docker_down", "docker_loop"), UNITS: ("unit_loop",)}.get(k, _ALERTS["services"])
 
 
@@ -259,7 +293,7 @@ def not_back(s, sig: set[str]) -> bool:
     версию, которая о них молчит. Отбой "снова собирает" был бы неправдой. Выброшенные поля отмечает сама
     панель, версия агента тут ни при чем."""
     old, still = _old_agent(s.last_report), sources(s.last_report)
-    if unobserved.dropped(s.last_report):
+    if _unread(s.last_report):
         still.add(FIELDS)
     return all(k in still or (old if k in NAMES else k != FIELDS and _mute(s.last_report, k)) for k in sig)
 
@@ -301,7 +335,7 @@ def condition(s, state: dict, now_ts: float) -> tuple[int, dict] | None:
                                 "was": sorted(state.get(f"{KIND}_sig") or []),
                                 "parts": [(k, _names((k,))) for k in sorted(late)],
                                 # источник молчит дальше, просто о нем просили не говорить
-                                "left": bool(sources(s.last_report or {}) or unobserved.dropped(s.last_report))}
+                                "left": bool(sources(s.last_report or {}) or _unread(s.last_report))}
 
 
 def recovery_text(ctx: dict) -> str:
