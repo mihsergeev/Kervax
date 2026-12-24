@@ -1464,8 +1464,8 @@ const EN: Record<string, string> = {
     'containers hold keys to the host - breaking into the app gives root on the server',
   'По бэкапам': 'Backups',
   'выключить': 'turn off',
-  'Выключить дампы {eng}? Локальные файлы дампов будут удалены; история останется в restic.':
-    'Turn off {eng} dumps? Local dump files will be deleted; history stays in restic.',
+  'Выключить дампы {eng}? Локальные файлы дампов будут удалены. Останется только то, что уже попало в файловый бэкап.':
+    'Turn off {eng} dumps? Local dump files will be deleted. Only what is already in the file backup remains.',
   'дамп включён — снимается перед каждым бэкапом в /backup/{eng}, хранится {k} последних':
     'dump enabled — taken before every backup into /backup/{eng}, {k} latest kept',
   'ещё не снимался': 'not taken yet',

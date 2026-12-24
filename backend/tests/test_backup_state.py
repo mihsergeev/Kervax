@@ -98,6 +98,9 @@ def test_fail_short_says_what_broke():
     assert backup_state.fail_short("Fatal: something new happened") == "something new happened"
     assert len(backup_state.fail_short("Fatal: " + "x" * 400)) <= 122
     assert backup_state.fail_short("") == ""
+    # 0.62: прогон неполный, потому что из бэкапа пропал каталог
+    lost = "Fatal: gone from the backup, though it was there before: /srv/a /srv/b (a disk that is not mounted? if it was ...)"
+    assert backup_state.fail_short(lost) == "пропало то, что раньше бэкапилось: /srv/a, /srv/b (не смонтирован диск?)"
 
 
 def test_alert_and_home_get_the_short_reason():

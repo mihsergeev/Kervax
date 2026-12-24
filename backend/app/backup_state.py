@@ -111,6 +111,10 @@ _FAIL_SHORT: tuple[tuple[re.Pattern, str], ...] = tuple((re.compile(p, re.I), t)
 ))
 
 
+# backup-setup 0.62: каталог из списка раньше попадал в бэкап, а теперь его нет
+_LOST_PATHS_RE = re.compile(r"gone from the backup, though it was there before: ([^(]+)")
+
+
 def fail_line(msg: str) -> str:
     """Первая осмысленная строка ошибки: строка Fatal, иначе первая ошибка без повторов restic."""
     msg = (msg or "").strip()
@@ -125,6 +129,11 @@ def fail_short(msg: str) -> str:
     Незнакомая ошибка - ее первая осмысленная строка."""
     if not msg:
         return ""
+    lost = _LOST_PATHS_RE.search(msg)
+    if lost:
+        paths = lost.group(1).split()
+        more = f" и еще {len(paths) - 3}" if len(paths) > 3 else ""
+        return f"пропало то, что раньше бэкапилось: {', '.join(paths[:3])}{more} (не смонтирован диск?)"
     for rx, text in _FAIL_SHORT:
         if rx.search(msg):
             return text
