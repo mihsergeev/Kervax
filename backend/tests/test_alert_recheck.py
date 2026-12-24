@@ -1,4 +1,5 @@
 """Fresh manual recovery, failure, scope, retries and stale-answer boundaries."""
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -333,6 +334,27 @@ async def test_kube_missing_cert_is_not_recovery(client, auth_headers):
     await tasks(client)
     await answer(client, job["id"], {"kube_expiry": [], "flux": []})
     assert (await result(client, auth_headers, job["id"]))["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("kind", ("kube_expiry", "disk"))
+@pytest.mark.parametrize("value", (10**400, float("nan"), float("inf")), ids=("range", "nan", "inf"))
+async def test_nulled_number_is_not_a_verified_fix(client, auth_headers, kind, value):
+    """Число, которое прием обнуляет, ничего не доказывает: ни нового срока, ни свободного места."""
+    now = datetime.now(timezone.utc)
+    certs = [{"kind": "pki", "where": f"/etc/kubernetes/pki/{n}.crt", "expires": int(now.timestamp()) + 86400} for n in "ab"]
+    disks = [{"mount": m, "total": 100, "used": 95, "avail": 5} for m in ("/", "/data")]
+    rep = {"caps": {"alert_recheck": True}, "setup_versions": {"recheck-setup": "0.1"}, "kube_expiry": certs, "flux": [],
+           "disks": disks}
+    oid = await server(client, last_report=rep, alert_state={kind: 1}, disk_alert_percent=90)
+    job = await start(client, auth_headers, oid, kind)
+    await tasks(client)
+    snap = ({"kube_expiry": [{**certs[0], "expires": int(now.timestamp()) + 365 * 86400}, {**certs[1], "expires": value}], "flux": []}
+            if kind == "kube_expiry" else {"disks": [{**disks[0], "used": 5, "avail": 95}, {**disks[1], "used": value}]})
+    r = await client.post("/api/agent/alert-recheck-result", content=json.dumps({"id": job["id"], "ok": True, "snapshot": snap}),
+                          headers={"Authorization": "Bearer neutral-test-token", "Content-Type": "application/json"})
+    assert r.status_code == 200, r.text
+    got = await result(client, auth_headers, job["id"])
+    assert got["status"] == "unavailable" and "Не удалось проверить" in got["message"]
 
 
 async def test_kube_renewed_cert_is_verified(client, auth_headers):

@@ -4,11 +4,11 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, FailFast, Field, field_validator, model_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
-from app import alert_recheck as recheck, audit, probe_scope
+from app import alert_recheck as recheck, audit, probe_scope, report_data, report_shape
 from app.collector import _aware
 from app.deps import CurrentUser, SessionDep, group_allowed, user_sections
 from app.models import AlertRecheck, Check, ProbeRequest, Server, User
@@ -168,6 +168,16 @@ class ResultIn(FromNode):
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     ok: bool
     snapshot: dict = Field(default_factory=dict)
+    # что обнулила чистка снимка; от ноды не принимается
+    nulled: Annotated[list[str], FailFast()] = Field(default=[], exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _storable(cls, data):
+        if not isinstance(data, dict):
+            return data
+        snap, lost = report_shape.storable(data.get("snapshot", {}))
+        return {**report_data.nul_free({k: v for k, v in data.items() if k != "snapshot"}), "snapshot": snap, "nulled": lost}
 
     @model_validator(mode="before")
     @classmethod
@@ -194,6 +204,7 @@ async def result(body: ResultIn, session: SessionDep, request: Request, authoriz
     if server is None or not server.enabled:
         raise HTTPException(401, "Неверный токен агента")
     await require_agent_source(server, request, session)
-    await recheck.ingest(session, server, body.id, body.ok, body.snapshot, datetime.now(timezone.utc))
+    await recheck.ingest(session, server, body.id, body.ok, body.snapshot, datetime.now(timezone.utc),
+                         nulled=body.nulled)
     await session.commit()
     return {"ok": True}
