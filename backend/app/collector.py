@@ -1435,7 +1435,7 @@ def _site_news(item: Pending, notice: dict, was: dict) -> dict:
     said = was.get(_SITE_SAID[item.kind])
     if said is None or said is False or said == []:
         return {**notice, "closed": True}
-    if item.kind == "tamper" and set(dict([item.flag]).get("tamper_sent") or []) - set(said):
+    if item.kind in ("tamper", "locpart") and set(dict([item.flag]).get(_SITE_SAID[item.kind]) or []) - set(said):
         return {**notice, "news": True}
     return notice
 
@@ -2335,6 +2335,7 @@ async def evaluate_location_alerts(
     НЕ доступен из других — шлём разбивку (откуда работает, откуда нет). При
     возврате к полной доступности — recovery. Полная недоступность отдельно не
     алертится тут (её покрывает основной инцидент)."""
+    from app import notification_store
     async with session_factory() as session:
         enabled = list(
             await session.scalars(select(Location).where(Location.enabled.is_(True), Location.monitors.is_(True)))
@@ -2413,10 +2414,18 @@ async def evaluate_location_alerts(
             since = _aware(c.loc_partial_since) if c.loc_partial_since else now
             if down_ids != prev or c.loc_partial_since is None:
                 state_updates.append((c.id, down_ids, since))
-            if (now - since).total_seconds() >= _LOC_PARTIAL_SUSTAIN and down_ids != notified:
+            tell = down_ids
+            if (now - since).total_seconds() >= _LOC_PARTIAL_SUSTAIN and notified and set(down_ids) - set(notified):
+                # Точка поднялась и упала снова, пока сайт не виден из другой: новость, но не на каждый
+                # заход мигающего прокси (_NAME_AGAIN_S). Держится дольше - скажем
+                async with session_factory() as session:
+                    said = await notification_store.members_said(session, f"check:{c.id}:locpart")
+                tell = [i for i in down_ids if i in notified or f"location:{i}" not in said
+                        or (now - said[f"location:{i}"]).total_seconds() >= _NAME_AGAIN_S]
+            if (now - since).total_seconds() >= _LOC_PARTIAL_SUSTAIN and tell != notified:
                 pending.append(
                     ("locpart", c.name, "", "\n".join(lines), None, c.id,
-                     ("loc_notified", down_ids), "")
+                     ("loc_notified", tell), "")
                 )
         elif n_up and n_up == len(locations) - n_blind:
             # все точки, которым можно верить, подтвердили, что сайт доступен. Сломанный прокси

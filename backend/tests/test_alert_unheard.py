@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from app import alert_delivery, collector, settings_store
-from app.models import AlertEvent, MaintenanceWindow, NotificationEvent, Server
+from app.models import AlertEvent, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server
 from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
 
 pytestmark = pytest.mark.pg
@@ -475,4 +475,55 @@ async def test_repository_broken_again_for_good_is_told(n):
     assert len(got) == 1 and not got[0].startswith("✅"), got
     box["check"] = ()
     got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
+# --- локации ------------------------------------------------------------------------------------------------
+
+async def test_location_lost_again_beside_a_lost_one(n, monkeypatch):
+    """Сайт не виден из A; из B пропал, вернулся и пропал снова: о втором разе скажут, но не на каждый заход."""
+    async with n.factory() as s:
+        s.add_all([Check(name="site", type="http", target="https://site.example.com", enabled=True, check_locations=True,
+                         last_status="up"),
+                   Location(name="Прямая", url="", enabled=True),
+                   *(Location(name=x, url=f"http://{x}.example.com:1", enabled=True) for x in "AB")])
+        await s.commit()
+
+    async def ok(_url):
+        return True, "", 1
+    monkeypatch.setattr(collector.checks_exec, "test_proxy", ok)
+
+    async def put(lid: int, down: bool) -> None:
+        async with n.factory() as s:
+            q = (await s.scalars(select(LocationResult).where(LocationResult.location_id == lid))).first()
+            if q is None:
+                s.add(q := LocationResult(check_id=1, location_id=lid))
+            q.status, q.message, q.consecutive_fails = ("down", "x", 3) if down else ("up", "", 0)
+            await s.commit()
+
+    async def go(minutes: int) -> list[str]:
+        k = len(n.sent)
+        for _ in range(minutes // 10):
+            n.at += timedelta(minutes=10)
+            await collector.evaluate_location_alerts(n.factory, n.cfg, n.at)
+        return n.sent[k:]
+
+    await put(1, False)
+    await put(2, True)
+    await put(3, False)
+    assert len(await go(60)) == 1
+    await put(3, True)
+    assert len(await go(60)) == 1
+    out = []
+    for _ in range(3):  # мигает два часа
+        await put(3, False)
+        out += await go(20)
+        await put(3, True)
+        out += await go(20)
+    assert out == []
+    got = await go(60 * 6)
+    assert len(got) == 1 and "B" in got[0], got
+    await put(2, False)
+    await put(3, False)
+    got = await go(30)
     assert len(got) == 1 and got[0].startswith("✅"), got
