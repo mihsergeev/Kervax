@@ -225,7 +225,8 @@ AGENT_USER=kervax
 #       dump keeps its KEEP. What the installer, cron and the panel's commands all rewrite (the dump
 #       scripts, the backup runner with its paths, the env, run-dumps.sh) is changed under one lock: two
 #       refreshes at once paused dumps nobody had paused, and could undo a new list of paths.
-#       A second run of a slot waits an hour, not forever (busy). Grants and
+#       A dump under way is stopped when 2% of the disk are left (space): the unfinished file goes, the
+#       earlier dumps stay. A second run of a slot waits an hour, not forever (busy). Grants and
 #       settings of databases before PostgreSQL 11 come from pg_dumpall. The restore check says why a
 #       dump cannot be judged (code: not_in_backup, newer, not_yet) instead of failing every one. The
 #       runner notices an unmounted disk also when something was written into its directory.
@@ -2195,6 +2196,7 @@ fi
 rm -f "${RUN:?}/.databases" "${RUN:?}/.props"
 for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || kv_fail "$(basename "$gz") is corrupt"; done
 ! kv_hollow "$RUN" || kv_fail "nothing but the roles in the dump"
+kv_watch_stop || exit 1
 chmod 0700 "$RUN"; chmod 0600 "$RUN"/*.gz
 mv -T "$RUN" "$FINAL/$TS" || kv_fail "publication"   # the run is published in a single move
 kv_done "$TS" "$FINAL/$TS ($(ls -1 "$FINAL/$TS"/*.gz | wc -l) files)"
@@ -2230,8 +2232,10 @@ F="$OUT/redis-$TS.rdb"
 if [ -n "$KT" ]; then
   KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; for d in /data /bitnami/redis/data /var/lib/redis /tmp; do if [ -d "$d" ] && [ -w "$d" ]; then f="$d/.kervax-dump.rdb"; redis-cli --rdb "$f" >/dev/null 2>&1 && cat "$f"; rc=$?; rm -f "${f:?}"; exit $rc; fi; done; exit 1' > "$F" || kv_fail "redis-cli --rdb"
 elif [ -n "$CONT" ]; then
+  # also when the dump is stopped halfway
+  kv_cleanup() { docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1; }
   rc=0; { docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.rdb > "$F"; } || rc=$?
-  docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1
+  kv_cleanup; kv_cleanup() { :; }
   [ "$rc" = 0 ] || kv_fail "redis-cli --rdb"
 else redis-cli --rdb "$F" >/dev/null 2>&1 || kv_fail "redis-cli --rdb"; fi
 head -c 6 "$F" 2>/dev/null | grep -aqE "^(REDIS|VALKEY)" || kv_fail "the file is not a Redis dump"
@@ -2245,8 +2249,9 @@ F="$OUT/rabbitmq-defs-$TS.json"
 # from a container read back with cat inside it, not docker cp (see redis)
 if [ -n "$KT" ]; then KEX rabbitmqctl -q export_definitions - > "$F" 2>/dev/null || kv_fail "export_definitions"
 elif [ -n "$CONT" ]; then
+  kv_cleanup() { docker exec "$CONT" rm -f /tmp/kervax.json >/dev/null 2>&1; }
   rc=0; { docker exec "$CONT" rabbitmqctl export_definitions /tmp/kervax.json >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.json > "$F"; } || rc=$?
-  docker exec "$CONT" rm -f /tmp/kervax.json >/dev/null 2>&1
+  kv_cleanup; kv_cleanup() { :; }
   [ "$rc" = 0 ] || kv_fail "export_definitions"
 else rabbitmqctl export_definitions "$F" >/dev/null 2>&1 || kv_fail "export_definitions"; fi
 head -c 64 "$F" 2>/dev/null | grep -q "^[[:space:]]*{" || kv_fail "the file is not a definitions export"
@@ -2350,14 +2355,25 @@ neo4j_recover_maybe() {
 # ---- the common parts of a dump script ----
 dump_script_head() { cat <<'HEAD'
 umask 077
-KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"
+KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2
 kv_cleanup() { :; }
+kv_low() {  # less than KV_LOW% of the filesystem of the dumps is free
+  local a t
+  read -r a t <<<"$(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')"
+  [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ]
+}
 # "<ts>\t<why>" for the panel. A container that is down stays one event: its first time is kept
 kv_exit() {
   local rc=$?
   trap '' TERM INT HUP
+  if ! kv_watch_stop; then
+    KV_WHY=space
+    echo "kervax-dump: $SLOT dump stopped - less than ${KV_LOW}% of the filesystem is free. The unfinished file is removed, the earlier dumps stay" >&2
+  fi
   kv_cleanup
   [ "$rc" -ne 0 ] || exit 0
+  # the disk filled up between two looks at it, and the write failed first
+  [ -n "$KV_WHY" ] || [ -z "$FINAL" ] || [ "$MINFREE" -eq 0 ] || ! kv_low || KV_WHY=space
   [ -z "$FINAL" ] || rm -rf "${FINAL:?}"/.partial*
   case "$KV_WHY" in
     stopped|gone) [ "$(cut -f2 "$ERRF" 2>/dev/null)" = "$KV_WHY" ] || printf '%s\t%s\n' "$(date +%s)" "$KV_WHY" > "$ERRF" ;;
@@ -2368,6 +2384,80 @@ kv_exit() {
 trap kv_exit EXIT
 trap 'exit 143' TERM INT HUP
 kv_fail() { echo "kervax-dump: $SLOT dump failed: $*" >&2; exit 1; }
+# While the dump is written, the free space is looked at every 2 seconds: the check before it knows
+# only the size of the last dump, and the first one has none. Below KV_LOW% everything the dump has
+# started is stopped, and the exit above removes the unfinished file.
+kv_watch() {
+  [ "$MINFREE" -gt 0 ] || return 0
+  [ "$MINFREE" -ge "$KV_LOW" ] || KV_LOW="$MINFREE"
+  # A client that is killed leaves the command it ran inside a container running. The mark in its
+  # environment is how it is found from the host. docker before 1.13 has no exec -e: the command
+  # ends there with its next write
+  export KV_DUMP_ID="$SLOT.$$.$(date +%s)"
+  if [ -n "$CONT" ] && docker exec --help 2>/dev/null | grep -e '--env ' >/dev/null; then
+    docker() { if [ "$1" = exec ]; then shift; command docker exec -e "KV_DUMP_ID=$KV_DUMP_ID" "$@"; else command docker "$@"; fi; }
+  fi
+  (
+    exec 9>&-
+    while kill -0 "$$" 2>/dev/null; do
+      sleep 2
+      kv_low || continue
+      trap '' TERM INT HUP
+      kv_stop_all "$$" "$BASHPID"
+      exit 7
+    done
+  ) >/dev/null 2>&1 &
+  KV_WATCH=$!
+}
+# ends the watch; fails when it has stopped the dump
+kv_watch_stop() {
+  local rc=0
+  if [ -n "$KV_WATCH" ]; then
+    kill "$KV_WATCH" 2>/dev/null; wait "$KV_WATCH" 2>/dev/null || rc=$?
+    [ "$rc" -ne 7 ] || KV_FULL=1
+    KV_WATCH=""
+  fi
+  [ -z "$KV_FULL" ]
+}
+kv_stat() {  # $1 pid: sets KV_PP, the parent, and KV_PT, the start time; fails for one that has ended
+  local line="" f
+  { IFS= read -r -d '' line < "/proc/$1/stat"; } 2>/dev/null
+  read -r -a f <<<"${line##*) }"
+  [ -n "${f[1]:-}" ] && [ "${f[0]}" != Z ] || return 1
+  KV_PP="${f[1]}"; KV_PT="${f[19]}"
+}
+# The script itself is told first: its shell acts on that when the command it waits for is gone, and
+# nothing it does on the way out (starting a database again) is on the list any more
+kv_stop_all() {  # $1 the script, $2 the watch
+  local p n=0 more=1 all=() up=() born=() hit=() left
+  for p in /proc/[0-9]*; do
+    p="${p#/proc/}"; kv_stat "$p" || continue
+    all+=("$p"); up[p]="$KV_PP"; born[p]="$KV_PT"
+  done
+  hit[$1]=1
+  while [ "$more" = 1 ]; do
+    more=0
+    for p in "${all[@]}"; do
+      [ -z "${hit[p]:-}" ] && [ "$p" != "$2" ] && [ -n "${hit[${up[p]}]:-}" ] || continue
+      hit[p]=1; more=1
+    done
+  done
+  unset "hit[$1]"
+  kill -TERM "$1"
+  [ "${#hit[@]}" -eq 0 ] || kill -TERM "${!hit[@]}"
+  for p in $(grep -lzxF -- "KV_DUMP_ID=$KV_DUMP_ID" /proc/[0-9]*/environ 2>/dev/null); do
+    p="${p#/proc/}"; p="${p%/environ}"
+    [ -n "${born[p]:-}" ] && [ -z "${hit[p]:-}" ] && [ "$p" != "$1" ] && [ "$p" != "$2" ] || continue
+    hit[p]=1; kill -TERM "$p"
+  done
+  while [ "$n" -lt 4 ]; do
+    left=()
+    for p in ${hit[@]+"${!hit[@]}"}; do kv_stat "$p" && [ "$KV_PT" = "${born[p]}" ] && left+=("$p"); done
+    [ "${#left[@]}" -gt 0 ] || return 0
+    [ "$n" -lt 3 ] || kill -KILL "${left[@]}"
+    sleep 1; n=$((n + 1))
+  done
+}
 # One run per slot at a time: the timer, the file backup and a start by hand share the temporary
 # directory
 exec 9>"${ERRF%.error}.lock"
@@ -2412,6 +2502,7 @@ if [ "$MINFREE" -gt 0 ]; then
   fi
 fi
 rm -f "${SKIPF:?}"
+kv_watch
 kv_done() {  # the name just published, what to print
   kv_rotate "$FINAL" "$ENGINE" "$KEEP" "$1"
   rm -rf "${FINAL:?}"/.partial*
@@ -2427,6 +2518,7 @@ dump_script_tail() { cat <<'TAIL'
 # gzip -t catches a truncation: the file is there and not empty but cannot be decompressed
 gzip -t "$F" 2>/dev/null || kv_fail "the file is corrupt (write interrupted)"
 ! kv_hollow "$F" || kv_fail "the dump is empty"
+kv_watch_stop || exit 1
 chmod 0600 "$F" && mv -f "$F" "$FINAL/" || kv_fail "publication"
 kv_done "$(basename "$F")" "$FINAL/$(basename "$F")"
 TAIL
@@ -2980,11 +3072,12 @@ cmd_get_config() {
       skip_free="$(cut -d'|' -f2 "$DUMPS_D/$slot.skip")"; [ -z "$skip_free" ] && skip_free=0
     fi
     # "<ts>", or "<ts>\t<why>": the memory guard of the dump script (memory, frozen), a Grafana dump
-    # that did not find the database of its target (nodb, 0.61), a container that is stopped or gone
+    # that did not find the database of its target (nodb, 0.61), a container that is stopped or gone,
+    # a dump stopped halfway because the disk was filling up (space)
     error_ts="$(head -c 64 "$DUMPS_D/$slot.error" 2>/dev/null | head -1 || true)"
     error_why="${error_ts#*$'\t'}"; error_ts="${error_ts%%$'\t'*}"
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
-    case "$error_why" in memory|frozen|nodb|stopped|gone|busy) ;; *) error_why="" ;; esac
+    case "$error_why" in memory|frozen|nodb|stopped|gone|busy|space) ;; *) error_why="" ;; esac
     # warn: what the last dump had to leave out (routines events dbprops), or space: it was taken with
     # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed)
     warn="$(head -c 64 "$DUMPS_D/$slot.warn" 2>/dev/null | head -n 1 | tr -cd 'a-z ' || true)"

@@ -1080,3 +1080,93 @@ def test_a_script_left_unfinished_by_a_killed_refresh_is_removed(installed):
     os.utime(left, (time.time() - 3600,) * 2)
     refresh(helper, environ(scratch))
     assert not left.exists() and fresh.exists()
+
+
+# ---------------------------------------------------------------- the disk fills up during the dump
+
+SLOW_DUMP = r"""#!/bin/sh
+[ "$1" != --version ] || { echo "pg_dump (PostgreSQL) 16.4"; exit 0; }
+echo $$ >> "$FX_PIDS"
+echo "-- PostgreSQL database dump"
+echo "fs 1000000 0 $FX_FREE 0% /" > "$FX_DF"
+trap '' TERM
+while :; do head -c 65536 /dev/urandom | base64; sleep 0.1; done
+"""
+
+# as docker does it: the command is not a child of the client and outlives it, with the -e of the client
+DETACHED = r"""#!/usr/bin/env python3
+import os, subprocess, sys
+args = sys.argv[1:]
+if args[:2] == ["exec", "--help"]:
+    print("  -e, --env list   Set environment variables"); sys.exit(0)
+if args[0] == "inspect":
+    print("running" if ".State.Status" in " ".join(args) else "POSTGRES_USER=owner"); sys.exit(0)
+if args[0] != "exec":
+    sys.exit(0)
+args.pop(0)
+env = {k: v for k, v in os.environ.items() if k != "KV_DUMP_ID"}
+while args[0] in ("-u", "-e", "-i"):
+    if args.pop(0) == "-e":
+        k, v = args[0].split("=", 1); env[k] = v
+    if "=" in args[0] or args[0] == "postgres":
+        args.pop(0)
+args.pop(0)
+if "pg_dump" not in args or "--version" in args:
+    os.execvpe(args[0], args, env)
+r, w = os.pipe()
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        os.close(r)
+        os.execvpe(args[0], args, env)
+    os._exit(0)
+os.close(w)
+while True:
+    data = os.read(r, 65536)
+    if not data:
+        break
+    os.write(1, data)
+"""
+
+
+@pytest.mark.parametrize("container", ["", "kv-cont"])
+@pytest.mark.parametrize("free,why", [(19000, "space"), (21000, None)])
+def test_a_dump_that_fills_the_disk_is_stopped_with_everything_it_started(installed, container, free, why):
+    """The 2% were checked before the dump only: a first or a grown one took the disk down to nothing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    slot = "pg" + (f"@{container}" if container else "")
+    out = subprocess.run(["bash", str(helper), "dump-setup", "pg", container], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "KV_DUMP_DIR": str(scratch / "backup"), "KV_DUMP_MINFREE": "10", "KV_DUMP_KEEP": "2"})
+    assert out.returncode == 0, out.stderr
+    if container:
+        tool(scratch, "docker", DETACHED)
+    tool(scratch, "pg_dump", SLOW_DUMP)
+    tool(scratch, "df", f"#!/bin/sh\necho Filesystem\ncat {scratch}/df\n")
+    (scratch / "df").write_text("fs 1000000 0 600000 0% /\n")
+    base = scratch / "backup/pg" / container
+    kept = [pg_run_dir(base, f"2026010{n}-000000") for n in (1, 2, 3)]
+    script = scratch / f"lib65/dumps.d/{slot}.sh"
+    script.write_text(script.read_text().replace('export PATH="', f'export PATH="{scratch}/bin:'))
+    env = environ(scratch, FX_PIDS=str(scratch / "pids"), FX_DF=str(scratch / "df"), FX_FREE=str(free))
+    proc = subprocess.Popen(["bash", str(script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    alive = lambda: [p for p in (scratch / "pids").read_text().split() if Path(f"/proc/{p}/cmdline").exists()
+                     and Path(f"/proc/{p}/cmdline").read_bytes()]
+    try:
+        if why:
+            err = proc.communicate(timeout=30)[1]
+            assert proc.returncode != 0 and "less than 2% of the filesystem is free" in err, err
+            assert alive() == []
+            assert (scratch / f"lib65/dumps.d/{slot}.error").read_text().split("\t")[1].strip() == "space"
+            assert slots(helper, environ(scratch))[slot]["error_why"] == "space"
+            assert sorted(p.name for p in base.iterdir()) == [k.name for k in kept]
+        else:
+            time.sleep(7)
+            assert proc.poll() is None and alive()
+    finally:
+        for p in (scratch / "pids").read_text().split() if (scratch / "pids").exists() else []:
+            try:
+                os.kill(int(p), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.communicate(timeout=30)
