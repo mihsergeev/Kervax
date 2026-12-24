@@ -4999,8 +4999,27 @@ verify_locks_clear() {
 # dumps, any other dump starts like one of its engine. 1 - it does not, the reason on stdout.
 # head cuts restic off after 8 MB (SIGPIPE): a dump is gigabytes, and the signature is in the first
 # kilobytes. Harmless with --no-lock: a restic that holds no lock leaves nothing behind.
+#
+# A dump is whole when gzip gets to its end and, for SQL, the last line of the tool is there.
+verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
+  local re="" rc=0 last
+  case "$1" in pg) re='^-- PostgreSQL database (cluster )?dump complete' ;; mysql) re='^-- Dump completed' ;; esac
+  last=$(set -o pipefail; timeout "$3" nice -n 19 gzip -dc "$2" 2>/dev/null | tail -c 4096 | tr -d '\000') || rc=$?
+  [ "$rc" -ne 124 ] || return 0  # not enough time: not judged
+  [ "$rc" -eq 0 ] || { echo "$4: cut off or damaged"; return 1; }
+  [ -z "$re" ] || LC_ALL=C grep -a -E "$re" >/dev/null <<<"$last" || { echo "$4: the end of the dump is missing"; return 1; }
+}
+# A large one is not downloaded for that: it must be as long in the snapshot as on the node, and the
+# file on the node is read to its end, within the time left for all of them ($end_by of cmd_verify)
+verify_big() {  # $1 engine, $2 file, $3 snapshot
+  local size left=$(( ${end_by:-0} - $(date +%s) ))
+  size=$(verify_restic ls --no-lock --json "$3" "$2" 2>/dev/null | grep -a '"type":"file"' | sed -n 's/.*"size":\([0-9]\{1,\}\).*/\1/p' | tail -n 1) || size=""
+  [ -z "$size" ] || [ "$size" = "$(stat -c %s "$2")" ] \
+    || { echo "${2##*/}: $size bytes in the snapshot, $(stat -c %s "$2") on the node"; return 1; }
+  [ "$left" -le 0 ] || verify_end "$1" "$2" "$left" "${2##*/}"
+}
 verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporary file
-  local g list="$2" re
+  local g list="$2" re rc
   if [ -d "$2" ]; then
     list=$(find "$2" -maxdepth 1 -type f -name '*.sql.gz' ! -name 'create+databases.sql.gz' -printf '%s %p\n' | sort -rn | cut -d' ' -f2-)
     verify_restic ls --no-lock "$3" "$2" > "$4" 2>/dev/null || true
@@ -5010,8 +5029,11 @@ verify_dump() {  # $1 engine, $2 file or run directory, $3 snapshot, $4 temporar
     list=$(head -n 5 <<<"$list")
   fi
   while IFS= read -r g; do
-    verify_restic dump --no-lock "$3" "$g" 2>/dev/null | head -c 8388608 > "$4" || true
+    rc=0; verify_restic dump --no-lock "$3" "$g" 2>/dev/null | head -c 8388608 > "$4" || rc=$?
     [ -s "$4" ] || { echo "${g##*/} is not in the snapshot"; return 1; }
+    if [ "$(stat -c %s "$4")" -ge 8388608 ]; then verify_big "$1" "$g" "$3" || return 1
+    elif [ "$rc" -ne 0 ]; then echo "${g##*/}: reading it from the snapshot broke off"; return 1
+    else verify_end "$1" "$4" 60 "${g##*/}" || return 1; fi
     case "$1" in
       pg) re='PostgreSQL database' ;;
       mysql) re='(MySQL|MariaDB) dump' ;;
@@ -5046,7 +5068,7 @@ verify_covers() {
 }
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc
-  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w
+  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w vlink="" end_by=0
   now=$(date +%s); t0=$now
   if ! verify_ctx; then
     printf '{"v":1,"ts":%s,"skip":"no restic backup with an env file"}\n' "$now"; return 0
@@ -5107,6 +5129,7 @@ cmd_verify() {
   fi
   # the newest dump of every slot, read back from the snapshot
   if [ -z "$err" ]; then
+    end_by=$(( $(date +%s) + 180 ))
     for f in "$DUMPS_D"/*.sh; do
       [ -x "$f" ] || continue  # paused
       e=$(basename "$f" .sh)

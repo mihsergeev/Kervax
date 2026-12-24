@@ -162,8 +162,8 @@ printf -- '--\n-- PostgreSQL database dump\n--\nthe data\n--\n-- PostgreSQL data
 def pg_run_dir(base, name):
     d = base / name
     d.mkdir(parents=True)
-    (d / "appdb.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database dump\ngood\n"))
-    (d / "globals.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database cluster dump\n"))
+    (d / "appdb.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database dump\ngood\n-- PostgreSQL database dump complete\n"))
+    (d / "globals.sql.gz").write_bytes(gzip.compress(b"-- PostgreSQL database cluster dump\n-- PostgreSQL database cluster dump complete\n"))
     return d
 
 
@@ -1219,3 +1219,79 @@ def test_a_number_typed_on_the_node_is_an_answer(installed):
     out = subprocess.run(["bash", str(helper), "dump-setup", "pg", "kv-cont"], capture_output=True, text=True,
                          env=environ(scratch, KV_DUMP_KEEP="3"))
     assert out.returncode == 0 and "holds 8 dumps, the next run leaves 3" in out.stdout, out.stdout + out.stderr
+
+
+# ---------------------------------------------------------------- the restore check: the end, links
+
+VERIFY_STUB = r"""
+verify_ctx() { return 0; }
+verify_locks_clear() { echo 0; }
+verify_locks() { :; }
+VSCRIPT="$FX_RUNNER"
+# the snapshot is a tree of its own: nothing is found through a link of the node
+verify_restic() {
+  local p="${@: -1}"
+  [ "$1" = snapshots ] || [ "$(realpath -m "$FX_SNAP$p")" = "$FX_SNAP$p" ] || return 1
+  case "$1" in
+    snapshots) printf '[{"time":"%s","id":"%064d"}]' "$(date -d '-1 hour' +%FT%T%:z)" 7 ;;
+    ls) case "$*" in
+      *--json*) [ ! -f "$FX_SNAP$p" ] || printf '{"name":"x","type":"file","path":"%s","size":%s,"mode":384}\n' "$p" "$(stat -c %s "$FX_SNAP$p")" ;;
+      *) [ ! -d "$FX_SNAP$p" ] || ls -d "$FX_SNAP$p"/* | sed "s|^$FX_SNAP||" ;; esac ;;
+    dump) [ -f "$FX_SNAP$p" ] && cat "$FX_SNAP$p" || { echo "path not found in snapshot" >&2; return 1; } ;;
+  esac
+}
+cmd_verify
+"""
+
+
+def verify(scratch, helper, runner=""):
+    probe = scratch / "verify.sh"
+    probe.write_text(helper.read_text().split('case "${1:-}" in\n')[0] + VERIFY_STUB)
+    (scratch / "runner").write_text(runner)
+    out = subprocess.run(["bash", str(probe)], capture_output=True, text=True, timeout=120,
+                         env=environ(scratch, FX_SNAP=str(scratch / "snap"), FX_RUNNER=str(scratch / "runner")))
+    assert out.returncode == 0, out.stderr
+    return {d["engine"]: d for d in json.loads(out.stdout)["dumps"]}
+
+
+def snapshot_of(scratch, path):
+    """the way restic stores it: links stay links"""
+    to = Path(f"{scratch}/snap{path}")
+    to.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cp", "-a", str(path), str(to)], check=True)
+
+
+def make_old(*roots):
+    old = time.time() - 7200
+    for path in [p for r in roots for p in r.rglob("*")]:
+        os.utime(path, (old, old), follow_symlinks=False)
+
+
+SQL = b"-- MySQL dump 10.13\n" + b"INSERT INTO t VALUES (1);\n" * 2000 + b"-- Dump completed on 2026-01-01\n"
+
+
+@pytest.mark.parametrize("case,why", [
+    ("whole", None), ("cut", "cut off or damaged"), ("no end", "the end of the dump is missing"),
+    ("big", None), ("big cut", "cut off or damaged"), ("big no end", "the end of the dump is missing"),
+    ("big short in snapshot", "bytes in the snapshot"),
+])
+def test_restore_check_reads_a_dump_to_its_end(installed, case, why):
+    """Only the first 4 KB were looked at: a dump cut in half was reported as good"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="", engine="mysql").returncode == 0
+    sql = SQL if "no end" not in case else SQL[:-40]
+    data = gzip.compress(sql)
+    if case.startswith("big"):
+        head, tail = sql[:len(sql) // 2], sql[len(sql) // 2:]
+        data = gzip.compress(head) + gzip.compress(os.urandom(9 * 1024 * 1024), 1) + gzip.compress(tail)
+    if case.endswith("cut"):
+        data = data[:-60]
+    dump = scratch / "backup/mysql/mysqldump-all-20260101-000000.sql.gz"
+    dump.write_bytes(data)
+    make_old(scratch / "backup", scratch / "lib65/dumps.d")
+    snapshot_of(scratch, scratch / "backup")
+    if case == "big short in snapshot":
+        Path(f"{scratch}/snap{dump}").write_bytes(data[:-1000])
+    got = verify(scratch, helper)["mysql"]
+    assert got["ok"] is (why is None) and (why or "") in got["why"], got
