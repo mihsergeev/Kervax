@@ -50,6 +50,7 @@ from sqlalchemy import delete, func, select
 
 from app import api_token
 from app.backup_state import BACKUP_EXISTS
+from app.body_limit import ANONYMOUS
 from app.config import get_settings
 from app.deps import LOGS_CLOSED, VIEWER_READ_ONLY
 from app.fixed import NOT_FIXED
@@ -550,7 +551,7 @@ class PanelErrorMiddleware:
             self._note(scope, path, method, 500, req, b"", exc)
             raise
         kind = should_record(method, path, code)
-        if kind == "api" and expected_refusal(code, bytes(resp)):
+        if kind == "api" and (scope.get(ANONYMOUS) or expected_refusal(code, bytes(resp))):
             kind = None
         if kind:
             self._note(scope, path, method, code, req, bytes(resp), None)

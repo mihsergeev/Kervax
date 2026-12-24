@@ -93,7 +93,7 @@ class GzipRequestMiddleware:
         if not path.startswith(_PREFIX) or path.startswith(_PUSH) or scope["method"] in ("GET", "HEAD"):
             return await self.app(scope, receive, send)
         if path in _TOKEN_IN_BODY:
-            return await self.app(scope, capped(receive, _MAX_TOKEN_BODY), send)
+            return await self.app(scope, capped(receive, _MAX_TOKEN_BODY, scope), send)
         headers = Headers(scope=scope)
 
         sid = await _server_id(scope, headers)
