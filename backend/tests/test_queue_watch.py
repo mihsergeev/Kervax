@@ -105,6 +105,30 @@ def test_a_dozen_messages_is_not_an_alert():
     assert qw.stuck(st[f"{SRC}|//mail"], 8, int(NOW.timestamp()), consumers=0) == 0
 
 
+@pytest.mark.parametrize("consumers", [0, 2])
+@pytest.mark.parametrize("gap", [20, 90, 1440])
+def test_gap_does_not_recover_an_announced_queue(gap, consumers):
+    """Брокер или весь сервер молчал, а очередь росла дальше: ход объявленной стоит, отбоя нет."""
+    key = f"{SRC}|//mail"
+    st, _age = _run([300 + 5 * i for i in range(61)], consumers=consumers)
+    back = NOW + timedelta(minutes=gap)
+
+    def seen(state, depth, at):
+        rep = _rep(consumers=consumers, mail=depth)
+        return [x["key"] for x in qw.problems(_srv({"qwatch": state, "queue_stuck_sig": [key]}, rep), at)]
+
+    for i in range(40):
+        depth, at = 600 + 5 * (gap + i), back + timedelta(minutes=i)
+        assert seen(st, depth, at) == [key], i
+        st = qw.update(st, _rep(consumers=consumers, mail=depth), at, {key})
+        assert seen(st, depth, at) == [key], i
+    # пока молчал, очередь разобрали
+    done = qw.update(st, _rep(consumers=consumers, mail=3), at + timedelta(minutes=gap), {key})
+    assert seen(done, 3, at + timedelta(minutes=gap)) == []
+    # необъявленная после перерыва начинает заново, как раньше
+    assert qw.why(st[key], depth, int((at + timedelta(minutes=gap)).timestamp()), consumers) == ("", 0)
+
+
 def test_gap_in_reports_starts_over():
     st, _age = _run([5 * i for i in range(41)])
     key = f"{SRC}|//mail"

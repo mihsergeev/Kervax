@@ -48,7 +48,8 @@ alert_state["qwatch"]: {ключ очереди: {"t0", "d0", "p", "nd", "last",
 момента их нет и сколько тогда было в очереди, zc - когда очередь последний раз убыла без
 потребителей, dm - пик разобранных ходов по суткам {номер суток UTC: глубина}. Ведет цикл алертов,
 пока нода на связи; провал в отчетах дольше GAP_S начинает ход заново: что было с очередью, пока нода
-молчала, неизвестно. Очередь, которой нет в отчете дольше KEEP_S, забываем, а ее обычный уровень и
+молчала, неизвестно. Объявленную очередь перерыв не закрывает: ее ход на это время стоит (_resumed).
+Очередь, которой нет в отчете дольше KEEP_S, забываем, а ее обычный уровень и
 разбор без потребителей помним неделю.
 
 Упавшие задачи (queues-setup 0.4, раз в 5 минут): у брокера "failed" - сколько упало за час (h1) и
@@ -298,6 +299,14 @@ def muted_keys(s: Server, now: datetime) -> set[str]:
     return _muted(s, now, MUTE_PREFIX)
 
 
+def _resumed(e: dict | None, ts: int) -> dict | None:
+    """Ход объявленной очереди после перерыва в отчетах: перерыв в него не входит."""
+    lag = ts - int(e.get("seen") or 0) if isinstance(e, dict) else 0
+    if lag <= GAP_S:
+        return e
+    return {**e, "seen": ts, **{k: int(e[k]) + lag for k in ("t0", "z0", "ocs") if e.get(k)}}
+
+
 def step(e: dict | None, d: int, ts: int, oldest: int | None = None, consumers: int | None = None) -> dict:
     """Следующее состояние хода очереди по новой глубине, самой старой задаче и потребителям"""
     gap = not isinstance(e, dict) or ts - int(e.get("seen") or 0) > GAP_S
@@ -351,14 +360,15 @@ def update(state: dict | None, rep: dict, now: datetime, held: set[str] | None =
     ts = int(now.timestamp())
     held = held or set()
     st = {k: v for k, v in (state or {}).items() if isinstance(v, dict) and ts - int(v.get("seen") or 0)
-          <= (BASE_DAYS * 86400 if v.get("dm") or v.get("zc") else KEEP_S)}
+          <= (BASE_DAYS * 86400 if v.get("dm") or v.get("zc") or k in held else KEEP_S)}
     if "queue_stuck" in unobserved.kinds(rep):
         # у какой-то очереди выброшено поле: ее ход ждет, а не прерывается (GAP_S)
         now_seen = {q["key"] for q in queues(rep)}
         st = {k: v if k in now_seen else {**v, "seen": ts} for k, v in st.items()}
     for q in queues(rep):
-        e = step(st.get(q["key"]), q["depth"], ts, q["oldest"], q["consumers"])
         h = q["key"] in held
+        was = st.get(q["key"])
+        e = step(_resumed(was, ts) if h else was, q["depth"], ts, q["oldest"], q["consumers"])
         if why(e, q["depth"], ts, q["consumers"], h)[0] or stalled(e, q["depth"], ts, h):
             e["bad"] = int(e.get("bad") or ts)
         else:
@@ -387,6 +397,7 @@ def why(e: dict | None, d: int, ts: int, consumers: int | None = None, held: boo
     сколько не отдает ни одного), ("grow", сколько растет) или ("", 0). held - алерт по ней уже ушел:
     отбой, когда в ней меньше половины MIN_DEPTH, рост от начала хода меньше половины GROW_MIN или
     глубина меньше половины порога по обычному уровню"""
+    e = _resumed(e, ts) if held else e
     if not isinstance(e, dict) or ts - int(e.get("seen") or 0) > GAP_S or d < (MIN_DEPTH // 2 if held else MIN_DEPTH):
         return "", 0
     if consumers == 0 and e.get("z0") and not pull(e, ts) and d - int(e.get("zd") or 0) >= SLOW_GROW:
@@ -410,6 +421,7 @@ def stuck(e: dict | None, d: int, ts: int, consumers: int | None = None, held: b
 def stalled(e: dict | None, d: int, ts: int, held: bool = False) -> int:
     """Сколько секунд ждет самая старая задача очереди, которая стоит: та же задача не взята за
     STALL_S и ждет дольше AGE_S (0 - не стоит)"""
+    e = _resumed(e, ts) if held else e
     if not isinstance(e, dict) or ts - int(e.get("seen") or 0) > GAP_S or d < (MIN_DEPTH // 2 if held else MIN_DEPTH):
         return 0
     oc, ocs = int(e.get("oc") or 0), int(e.get("ocs") or 0)
