@@ -102,6 +102,10 @@ async function runAndWait(
   return waitCommand(c, () => backupCommandStatus(serverId, c.id), 60, signal, 400)
 }
 
+// Сколько раз, по одному в 5 с, досматриваем итог, на который нода сразу не ответила: панель закрывает
+// команду через 10 минут (backend collector.py _CMD_STUCK_SECONDS), и отказ надо застать
+const LATE_TRIES = 180
+
 // Вкладка «Бэкапы» (Фаза 1 — статус, read-only): компактный список нод с restic-бэкапом;
 // клик по ноде → модалка с деталями (свежесть, успех, таймер, длительность, заметки).
 // Агент снимает статус БЕЗ секретов (метрики node_exporter + systemctl show) — панель
@@ -499,7 +503,7 @@ function ManageSection({ server: s, backup: b, onChanged, onUnsaved }: {
       const r = await waitCommand(c, poll, 60, undefined, 400)
       if (cmdState(r) === 'wait') {
         w.mark ??= w.sent()
-        waitCommand(r, poll, 120, undefined, 5000).then((x) => {
+        waitCommand(r, poll, LATE_TRIES, undefined, 5000).then((x) => {
           finish(w, x)
           if (w.over) setMsg({ ok: true, text: t('Сохранено') })
         }).catch((e) => refused(w, e))

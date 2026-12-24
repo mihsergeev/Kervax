@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from app import collector
+
 FRONT = Path(__file__).resolve().parents[2] / "frontend"
 SRC = FRONT / "src"
 CLI = FRONT / "node_modules" / "rolldown" / "bin" / "cli.mjs"
@@ -690,6 +692,15 @@ def test_backup_save_finishes_after_close():
     assert "w.mark = w.sent(); post(w).catch(() => undefined)" in save
     assert "await waitCommand(c, poll, 60, undefined, 400)" in save
     assert "if (getToken() !== token) throw new DOMException(" in save
+
+
+def test_backup_result_is_awaited_longer_than_the_panel_waits():
+    # панель закрывает команду через 10 минут: окно перестало бы ждать почти в ту же секунду, и отказ
+    # никто не увидел бы
+    text = src("BackupsPage.tsx")
+    tries = int(re.search(r"const LATE_TRIES = (\d+)", text)[1])
+    assert "waitCommand(r, poll, LATE_TRIES, undefined, 5000)" in text
+    assert 60 * 0.4 + tries * 5 >= collector._CMD_STUCK_SECONDS + 5 * 60
 
 
 def test_autoban_command_wait_takes_signal():
