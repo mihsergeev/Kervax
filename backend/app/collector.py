@@ -2997,24 +2997,35 @@ def offline_extra(s, quick: bool = False) -> int:
 # "недоступен" по всему парку и потом отбоев - одно сообщение. Отметка - в памяти планировщика
 _GAP_MIN = 5
 _GAP_SHARE = 0.6
+_GAP_SPAN = 900  # сбой приема обрывает отчеты у всех сразу, а не у одного утром и у другого вечером
 _gap_said: dict[str, object] = {}
 
 
-def ingest_gap(servers, now: datetime) -> tuple[int, int]:
+def ingest_gap(servers, now: datetime, expected: set[int] | frozenset[int] = frozenset(),
+               said: bool = False) -> tuple[int, int]:
     """(сколько нод замолчали дольше выдержки и еще не объявлены, сколько всего было на связи);
-    первое 0 - массового молчания нет."""
-    fresh_off, talking = 0, 0
+    первое 0 - массового молчания нет. expected - чье молчание и так не алертится (заглушено, снуз,
+    обслуживание, молчит родитель): о приеме отчетов оно не говорит. Замолчать должны в одном окне
+    _GAP_SPAN; said - о сбое уже сказали: до его конца окно не нужно, иначе беда рассыпалась бы на
+    "недоступен" по каждому."""
+    talking = 0
+    since: list[float] = []
     for s in servers:
         if s.last_seen is None:
             continue
         if seen_online(s, now):
             talking += 1
             continue
+        if expected and s.id in expected:
+            continue
         silent = (now - _aware(s.last_seen)).total_seconds()
         if not int((s.alert_state or {}).get("offline", 0) or 0) and \
                 silent > max(s.offline_after_seconds, 30) + offline_extra(s):
-            fresh_off += 1
-    total = fresh_off + talking
+            since.append(silent)
+    since.sort()
+    fresh_off = len(since) if said else max(
+        (sum(x <= y <= x + _GAP_SPAN for y in since) for x in since), default=0)
+    total = len(since) + talking
     if fresh_off >= _GAP_MIN and fresh_off > total * _GAP_SHARE:
         return fresh_off, total
     return 0, total
@@ -8456,7 +8467,7 @@ async def _evaluate_servers_serial(
                       if any(str(m).startswith(home_mute.PREFIX + "k-noagent") for x in servers for m in x.alert_mutes or [])
                       else None)
     can_send = alerts.alerts_enabled(cfg) and not muted
-    gap_n, gap_total = (0, 0) if panel_just_started(now) else ingest_gap(servers, now)
+    gap_was_announced = gap_phase if gap_phase is not None else bool(_gap_said.get("at"))
     # окна обслуживания: сервер в идущем окне молчит, как под снузом (app/maint.py)
     maint_srv, _mc = maint.active(windows, now, cfg.get("tz") or "Europe/Moscow")
     # Зависимости (app/parents.py): кто сейчас молчит, что из-за этого лежит и кто стоит за ним.
@@ -8464,6 +8475,10 @@ async def _evaluate_servers_serial(
     # в сообщении про родителя; так же названы лежащие мониторы родителя.
     pidx = await parents_mod.resolve_for(parents_mod.Index(servers), down_checks)
     silent = parents_mod.silent_ids(servers, now, seen_online, panel_just_started(now))
+    gap_n, gap_total = (0, 0) if panel_just_started(now) else ingest_gap(
+        servers, now, {s.id for s in servers if s.id in maint_srv or s.parent_id in silent or s.parent_id in maint_srv
+                       or (s.snooze_until is not None and _aware(s.snooze_until) > now)
+                       or "offline" in oom_mod.mutes_now(s, now)}, gap_was_announced)
     kids_down: dict[int, list[int]] = {}
     for _c in sorted(down_checks, key=lambda c: c.name):
         for _pid, _why in parents_mod.parents_of(_c, pidx):
@@ -10432,7 +10447,6 @@ async def _evaluate_servers_serial(
         heartbeat.stage_partial("серверные алерты", ", ".join(failed[:5]) + (f" и еще {len(failed) - 5}"
                                                                             if len(failed) > 5 else ""))
 
-    gap_was_announced = gap_phase if gap_phase is not None else bool(_gap_said.get("at"))
     if gap_n and not gap_was_announced:
         full = (f"🔴📡 Панель не получает отчеты\nЗамолчали разом {gap_n} из {gap_total} серверов. "
                 "Похоже на сбой приема на стороне панели (backend, прокси, сеть панели), а не на серверах: "
