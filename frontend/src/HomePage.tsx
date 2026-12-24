@@ -729,7 +729,8 @@ export function HomePage({ view, onNavigate, onOpen, onUnauthorized }: Props) {
     if (isAdmin)
       wait.push(alertCoverage(signal)
         .then((r) => setMutes(r.items))
-        .catch(() => setMutes([])))
+        // сбой опроса - не "все покрыто": прежний список остается до следующего ответа
+        .catch(() => {}))
     else setMutes([])
     return Promise.all(wait)
   }, [pollSites, pollServers, showSites, showServerData, isAdmin])

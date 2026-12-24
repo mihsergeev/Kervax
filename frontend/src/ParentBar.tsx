@@ -7,7 +7,7 @@ import {
   type Check,
   type Server,
 } from './api'
-import { useI18n } from './i18n'
+import { tr, useI18n } from './i18n'
 
 // Зависимости (backend app/parents.py). Сервер замолчал - то, что на нем держится, не шумит
 // отдельными алертами: оно строкой в его сообщении, а свой алерт ждет, пока сервер вернется.
@@ -22,14 +22,15 @@ function whyText(why: string, t: (k: string) => string): string {
 
 type SrvOpt = { id: number; name: string; parent_id?: number | null; online?: boolean }
 
-function useServerOpts(active: boolean) {
+function useServerOpts(active: boolean, fail: (text: string) => void) {
   const [opts, setOpts] = useState<SrvOpt[] | null>(null)
   useEffect(() => {
     if (!active || opts) return
     listServers()
       .then((ss) => setOpts(ss.map((s) => ({ id: s.id, name: s.name, parent_id: s.parent_id, online: s.online }))))
-      .catch(() => setOpts([]))
-  }, [active, opts])
+      // без списка в выборе остались бы только "сама" и "ни от какого", и "Сохранить" сняло бы связь
+      .catch((e) => fail(tr('Не удалось загрузить: {e}', { e: e instanceof Error && e.message ? e.message : tr('Ошибка') })))
+  }, [active, opts, fail])
   return opts
 }
 
@@ -48,7 +49,7 @@ export function CheckParentBar({
   const [draft, setDraft] = useState('auto')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  const opts = useServerOpts(editing)
+  const opts = useServerOpts(editing, setErr)
   const mode = check.parent_mode ?? 'auto'
   const parents = check.parents ?? []
 

@@ -15,7 +15,7 @@ import {
 } from './api'
 import { useAuth } from './auth'
 import { MultiLineChart } from './charts/MultiLineChart'
-import { uiLocale, useI18n } from './i18n'
+import { uiLocale, tr, useI18n } from './i18n'
 import { activateHomeRow } from './homeKeyboard'
 import { toastError } from './toast'
 import { byteUnits, trafficLimitOk } from './units'
@@ -180,12 +180,12 @@ function LinkChart({ serverId, linkId }: { serverId: number; linkId: number }) {
   const { t } = useI18n()
   const [hours, setHours] = useState(24)
   // точки помнят, за какой период загружены: сменили период - до ответа показываем загрузку
-  const [res, setRes] = useState<{ h: number; pts: LinkPoint[] } | null>(null)
+  const [res, setRes] = useState<{ h: number; pts: LinkPoint[]; err?: string } | null>(null)
   useEffect(() => {
     let alive = true
     getLinkHistory(serverId, linkId, hours)
       .then((r) => alive && setRes({ h: hours, pts: r.points }))
-      .catch(() => alive && setRes({ h: hours, pts: [] }))
+      .catch((e) => alive && setRes({ h: hours, pts: [], err: e instanceof Error && e.message ? e.message : tr('Ошибка') }))
     return () => {
       alive = false
     }
@@ -206,6 +206,8 @@ function LinkChart({ serverId, linkId }: { serverId: number; linkId: number }) {
       </div>
       {pts == null ? (
         <div className="muted small">{t('загрузка…')}</div>
+      ) : res?.err ? (
+        <div className="form-error small">{t('Не удалось загрузить: {e}', { e: res.err })}</div>
       ) : (
         <div className="lk-chart-grid">
           <div>

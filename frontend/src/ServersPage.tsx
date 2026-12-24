@@ -81,7 +81,7 @@ import { agentTrialTip, diskHealth, diskUsage, fmtSetupVersion, limText, memLimF
 import { OsIcon } from './osIcon'
 import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
-import { uiLocale, currentLang, useI18n } from './i18n'
+import { uiLocale, tr, currentLang, useI18n } from './i18n'
 import { copyText } from './clipboard'
 import { readPref, savePref } from './localPref'
 import { useEscape } from './useEscape'
@@ -1366,13 +1366,14 @@ function OomBlock({
 }) {
   const { t } = useI18n()
   const [legacy, setLegacy] = useState<OomEvent[] | null>(null)
+  const [legacyErr, setLegacyErr] = useState('')
   const none = eps != null && eps.length === 0
   useEffect(() => {
     if (!none) return
     let alive = true
     serverOomEvents(s.id, 50)
       .then((e) => alive && setLegacy(e))
-      .catch(() => alive && setLegacy([]))
+      .catch((e) => alive && setLegacyErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
     return () => {
       alive = false
     }
@@ -1380,7 +1381,7 @@ function OomBlock({
   useEffect(() => {
     if (open) document.getElementById(`oom-ep-${open}`)?.scrollIntoView({ block: 'center' })
   }, [open, eps])
-  if (eps == null || (!eps.length && !legacy?.length)) return null
+  if (eps == null || (!eps.length && !legacy?.length && !legacyErr)) return null
   const when = (ts: number) =>
     new Date(ts * 1000).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   const kb = (v?: number | null) => (v == null ? '—' : fmtBytes(v * 1024))
@@ -1391,7 +1392,8 @@ function OomBlock({
         {eps.length > 0 && <span className="muted small">{t('за 30 дней: {n}', { n: eps.length })}</span>}
       </div>
       {eps.length > 0 && <OomMute server={s} culprit={s.oom?.culprit || eps[0].culprit || ''} onChanged={onChanged} />}
-      {!eps.length && legacy && (
+      {!eps.length && legacyErr && <div className="form-error small">{t('Не удалось загрузить: {e}', { e: legacyErr })}</div>}
+      {!eps.length && !!legacy?.length && (
         <>
           <div className="muted small du-note">
             {t('Кто занимал память и какие службы задело, видно с helper units-setup 0.5. Пока только счетчик агента:')}
@@ -1569,6 +1571,11 @@ function WebErrorList({
   const serverId = s.id
   const { isViewer } = useAuth()
   const [rows, setRows] = useState<WebErrorRow[] | null>(null)
+  const [loadErr, setLoadErr] = useState('')
+  const actFail = (e: unknown) => {
+    if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+    toastError(e)
+  }
   const [picking, setPicking] = useState<string | null>(null) // лог, для которого выбирают срок
   const [openLines, setOpenLines] = useState<string | null>(null) // у какого лога раскрыты строки
   // Все строки с 5xx лога за сутки одним файлом: смотреть ошибку, не заходя на сервер
@@ -1584,7 +1591,7 @@ function WebErrorList({
       a.click()
       URL.revokeObjectURL(url)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) onUnauthorized()
+      actFail(e)
     }
   }
   const [busy, setBusy] = useState(false)
@@ -1613,8 +1620,13 @@ function WebErrorList({
     let alive = true
     const load = () =>
       serverWebErrors(serverId, 24)
-        .then((r) => alive && setRows(r))
-        .catch(() => alive && setRows([]))
+        .then((r) => {
+          if (!alive) return
+          setRows(r)
+          setLoadErr('')
+        })
+        // не загрузилось - это не "ошибок не было": прежние строки остаются
+        .catch((e) => alive && setLoadErr(e instanceof Error && e.message ? e.message : tr('Ошибка')))
     load()
     const id = window.setInterval(load, 60000)
     return () => {
@@ -1622,16 +1634,17 @@ function WebErrorList({
       window.clearInterval(id)
     }
   }, [serverId])
-  if (rows == null) return null
+  if (rows == null && !loadErr) return null
+  const failed = loadErr && <div className="form-error small">{t('Не удалось загрузить: {e}', { e: loadErr })}</div>
   const fmt = (ts: string) =>
     new Date(ts).toLocaleString(uiLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
-  if (rows.length === 0)
+  if (!rows?.length)
     return (
       <div className="chart-card net-card net-card-wide">
         <div className="net-head">
           <div className="chart-cap">{t('Ответы 5xx за сутки')}</div>
         </div>
-        <div className="muted small">{t('За сутки ответов 5xx не было.')}</div>
+        {failed || <div className="muted small">{t('За сутки ответов 5xx не было.')}</div>}
       </div>
     )
   return (
@@ -1640,6 +1653,7 @@ function WebErrorList({
         <div className="chart-cap">{t('Ответы 5xx за сутки')}</div>
         <span className="muted small">{t('по логам веб-сервера')}</span>
       </div>
+      {failed}
       {rows.map((r) => {
         const codes = Object.entries(r.codes || {}).sort((a, b) => b[1] - a[1])
         const kind = WEB_MUTE + (r.key || r.label || r.log)
@@ -8084,7 +8098,7 @@ function ServerDetail({
                     await dropServerKnown(s.id, kind)
                     onChanged()
                   } catch (e) {
-                    if (e instanceof ApiError && e.status === 401) onUnauthorized()
+                    actFail(e)
                   }
                 }}
               />

@@ -191,10 +191,9 @@ export function UsersModal({ onClose, onUnauthorized }: Props) {
     getPanelRequests()
       .then(setPreq)
       .catch(() => setPreq(null))
-    listAccessGroups()
-      .then(setGroups)
-      .catch(() => setGroups({ servers: [], sites: [] }))
-  }, [load, loadGuard, loadTokens])
+    // без групп выбор доступа пуст: это сбой, а не "групп пока нет"
+    listAccessGroups().then(setGroups).catch(fail)
+  }, [load, loadGuard, loadTokens, fail])
 
   const users = ov?.users ?? []
   const curUser = sec.startsWith('u') ? users.find((u) => `u${u.id}` === sec) : undefined
