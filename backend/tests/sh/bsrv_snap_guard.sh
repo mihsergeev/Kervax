@@ -16,6 +16,8 @@ cat > "$T/bin/restic" <<EOF
 # restic 0.20 without HOME does not start: the service that runs the panel's requests has none
 [ -n "\${HOME:-}" ] || { echo "Fatal: unable to locate cache directory: neither \\\$XDG_CACHE_HOME nor \\\$HOME are defined" >&2; exit 1; }
 S="$R/data/node-a/snapshots"
+# a restic check holds the repository: only what asks for no lock gets through
+[ -z "\${FX_CHECK:-}" ] || case "\$*" in *--help*|*--no-lock*|version*|unlock*) ;; *) echo "unable to create lock in backend: repository is already locked exclusively" >&2; exit 1 ;; esac
 case "\$*" in
   version*) echo "restic 0.20.0 compiled with go1.26 on linux/amd64" ;;
   "forget --help") echo "--retry-lock" ;;
@@ -60,6 +62,8 @@ check "the first run after the update cleans as before" 'ok && [ -s "$T/pruned" 
 snap 6 "now"; prune
 check "the usual night" 'ok && ! have 2 && have 6'
 FX_LOCKED=1 prune
+FX_CHECK=1 prune
+check "a restic check next to it is a busy repository, not an error" 'ok && [ ! -e "$T/pruned" ] && tail -n 3 "$R"/system/logs/*node-a.log | grep -q "^BUSY"'
 snap 7 "-3 days"
 touch -d '-3 days' "$T/var/bsrv-check/node-a.snaps"
 sed -i "1s/.*/$(date -d '-4 days' +%s)/" "$T/var/bsrv-check/node-a.snaps"
@@ -77,7 +81,7 @@ for i in 21 22 23 24; do snap $i "-$i days"; done
 prune
 check "so do backdated ones" '! ok && [ ! -e "$T/pruned" ] && have 5 && have 6'
 out="$("$H" prune-suspects node-a 2>&1)"
-check "prune-suspects lists them: $out" '[[ "$out" == *"4 new snapshot(s)"* && "$out" == *"prune-accept node-a"* ]]'
+check "prune-suspects lists them: $out" '[[ "$out" == *"4 new snapshot(s)"* && "$out" == *"prune-accept node-a"* && "$out" == *"  node-a"* ]]'
 "$H" prune-accept node-a >/dev/null 2>&1
 prune
 check "accepted, the policy applies" 'ok && [ -s "$T/pruned" ] && have 6'
@@ -94,4 +98,11 @@ rm -f "$S/$(printf %064d 99)"
 rm -f "$S"/*; for i in 41 42 43; do snap $i "-$i days"; done
 prune
 check "another repository in its place starts anew" 'ok && have 41'
+# merge-group writes the renamed snapshots down as seen, and nothing else: a snapshot without
+# "original" matched the missing "original" of the old ones
+sed -n "/^import json, sys$/,/print(snap\[\"id\"\])$/p" "$H" | tail -n 9 > "$T/seen.py"
+echo '[{"id":"a1","hostname":"old"},{"id":"a2","hostname":"old","original":"a0"}]' > "$T/before.json"
+echo '[{"id":"b1","hostname":"new","original":"a1"},{"id":"b2","hostname":"new","original":"a0"},{"id":"x9","hostname":"new"}]' > "$T/after.json"
+got="$(python3 "$T/seen.py" old "$T/before.json" "$T/after.json" 2>&1 | tr '\n' ' ')"
+check "merge-group: $got" '[ "$got" = "b1 b2 " ]'
 [ "$fail" = 0 ] && echo PASS

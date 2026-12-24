@@ -923,7 +923,7 @@ check_state_read
 SEEN="$(dirname "$CHECK_STATE")/${CLIENT}.snaps"
 snap_list() {  # "<id> <unix time>" of every snapshot; the quotes inside JSON strings are escaped
   local j rows
-  j="$("$BIN" snapshots --json 2>/dev/null)" || return 1
+  j="$("$BIN" snapshots --json --no-lock 2>/dev/null)" || return 1
   rows="$(printf '%s' "$j" | grep -oE '[{]"time":"[^"]*"|"id":"[0-9a-f]{64}"' \
     | awk -F'"' '/"time":/ { t = $4; sub(/\.[0-9]+/, "", t); next } { print $4, t }')"
   [ -n "$rows" ] || { [[ "$j" =~ ^(\[\]|null)?[[:space:]]*$ ]]; return; }
@@ -949,7 +949,10 @@ case "${1:-}" in
     snap_list > "$SNAPS" || { echo "the snapshots of $CLIENT could not be read" >&2; rm -f "$SNAPS"; exit 2; }
     n=0
     while read -r id ts; do
-      n=$((n + 1)); echo "${id:0:8}  $(date -d "@${ts:-0}" '+%F %T')"
+      n=$((n + 1)); host=""
+      # the host is what the client wrote there
+      [ "$n" -gt 50 ] || host="$("$BIN" snapshots --json --no-lock "$id" 2>/dev/null | grep -oE '"hostname":"[^"]*"' | head -n 1 | cut -d'"' -f4 | tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
+      echo "${id:0:8}  $(date -d "@${ts:-0}" '+%F %T')  ${host:-?}"
     done < <(snap_suspects "$SNAPS")
     echo "$CLIENT: $n new snapshot(s) that do not fit"
     if [ "$1" = --accept ]; then
@@ -961,13 +964,15 @@ esac
 
 # Snapshots are counted WITHOUT jq: backup servers do not have it, and the metric sat at -1
 # for years. In the --json output there is exactly one "short_id" per snapshot.
-count_snaps() { "$BIN" snapshots --json 2>/dev/null | grep -o '"short_id"' | wc -l | tr -d ' '; }
+# --no-lock: a restic check running next to this holds the repository, and reading failed then with
+# "not accessible" or "could not be read" instead of waiting its turn at forget.
+count_snaps() { "$BIN" snapshots --json --no-lock 2>/dev/null | grep -o '"short_id"' | wc -l | tr -d ' '; }
 # The timestamp of the OLDEST snapshot (unix). It is the main sign of a living rotation: it
 # does not depend on why the rotation stopped - broken grouping, a failed prune, a removed
 # cron entry. Fractional seconds are trimmed: not every date accepts them.
 oldest_snap_ts() {
   local iso
-  iso="$("$BIN" snapshots --json 2>/dev/null | grep -o '"time":"[^"]*"' | cut -d'"' -f4 | sort | head -1)"
+  iso="$("$BIN" snapshots --json --no-lock 2>/dev/null | grep -o '"time":"[^"]*"' | cut -d'"' -f4 | sort | head -1)"
   [ -n "$iso" ] || { echo 0; return; }
   date -d "$(printf '%s' "$iso" | sed 's/\.[0-9]*//')" +%s 2>/dev/null || echo 0
 }
@@ -976,7 +981,7 @@ repo_size() { du -sb "$RESTIC_REPOSITORY" 2>/dev/null | awk '{print $1}'; }
   echo "=== $(date -Is) ${CLIENT}: start forget/prune ==="
   # the reason restic gives goes into the log too (wrong password, no config, no access): the
   # panel shows it next to "cleanup is not working" instead of a bare "not accessible"
-  if ! cfg_err="$("$BIN" cat config 2>&1 >/dev/null)"; then
+  if ! cfg_err="$("$BIN" cat config --no-lock 2>&1 >/dev/null)"; then
     echo "ERROR: repo not accessible at $RESTIC_REPOSITORY: $(printf '%s\n' "$cfg_err" | grep -v '^[[:space:]]*$' | tail -n1)"
   else
     snap_before="$(count_snaps)"; [ -n "$snap_before" ] || snap_before=-1
@@ -1224,7 +1229,8 @@ cmd_prune_snaps() {
   out="$(bash "$ps" "--$what")" || return
   printf '%s\n' "$out"
   case "$what:$out" in accept:*|*": 0 new snapshot(s)"*) return 0 ;; esac
-  echo "a copied or moved repository, a node with a wrong clock: $HELPER_PATH prune-accept $name"
+  echo "a copied or moved repository: $HELPER_PATH prune-accept $name"
+  echo "a node with a wrong clock: set the clock first, then the same; until then every backup of it puts the cleanup on hold again"
   echo "nobody made them: remove them first, then the cleanup goes on by itself:"
   echo "  (set -a; . $ENV_DIR/$name.env; $(sed -n 's/^BIN=//p' "$ps" | head -n1) forget <id> ...)"
 }
@@ -2644,7 +2650,7 @@ for _, ident in rows:
 import json, sys
 before, after = (json.load(open(path)) or [] for path in sys.argv[2:])
 known = {snap["id"] for snap in before}
-renamed = {i for snap in before if snap.get("hostname") == sys.argv[1] for i in (snap["id"], snap.get("original"))}
+renamed = {i for snap in before if snap.get("hostname") == sys.argv[1] for i in (snap["id"], snap.get("original")) if i}
 for snap in after:
     if snap["id"] not in known and snap.get("original") in renamed:
         print(snap["id"])
