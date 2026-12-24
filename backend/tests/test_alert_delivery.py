@@ -320,7 +320,8 @@ async def test_offline_completed_episode_is_summarized_and_new_incident_survives
         assert stream.phase == "fire" and stream.episode == 2
 
 
-async def test_three_uncertain_attempts_require_explicit_operator_retry(database, http):
+async def test_three_uncertain_attempts_then_rare_copies_of_a_live_alarm(database, http):
+    """Ответа нет трижды: дальше открытую тревогу повторяем, но редко (дубль лучше потери), ручной повтор - сразу."""
     factory, _url = database
     http.answer = lost_response
     for attempt in range(3):
@@ -330,11 +331,15 @@ async def test_three_uncertain_attempts_require_explicit_operator_retry(database
     assert job.status == "attention" and job.uncertain_count == job.attempts == 3
     later = NOW + timedelta(hours=3)
     assert not await dispatch(factory, message(at=later), later)
-    assert len(http.sent()) == 3 and await rows(factory, AlertEvent) == []
+    assert len(http.sent()) == 4 and await rows(factory, AlertEvent) == []
+    for minutes in range(5, 65, 5):  # следующая копия - не раньше чем через часы
+        await alert_delivery.drain(factory, configuration(), later + timedelta(minutes=minutes))
+    assert len(http.sent()) == 4
+    later += timedelta(hours=1, minutes=5)
     assert await store.retry(factory, [job.id], later) == [job.id]
     http.answer = None
     await alert_delivery.drain(factory, configuration(), later)
-    assert len(http.sent()) == 4
+    assert len(http.sent()) == 5
     assert (await rows(factory, NotificationDelivery))[0].status == "confirmed"
     assert len(await rows(factory, AlertEvent)) == 1
 
@@ -990,3 +995,29 @@ async def test_deferred_drain_keeps_fires_and_recoveries_of_a_tick_apart(databas
     texts = [" ".join(str(post.get("text", "")).split()) for post in http.sent()[before:]]
     assert len(texts) == 4
     assert all("node-1" in t or "node-2" in t for t in texts[:2]) and all("восстановилась" in t for t in texts[2:])
+
+
+async def test_webhook_refusal_is_final_and_costs_only_its_message(database, http, monkeypatch):
+    """Вебхук ответил 400 на одно сообщение: пачку делим, его больше не шлем, остальные доходят. 429 - ждем."""
+    factory, _ = database
+    monkeypatch.setattr(http, "calls", [])
+    cfg = configuration(telegram_token="", telegram_chat="", webhook="http://1.1.1.1/hook")
+    code = {"v": 400}
+    monkeypatch.setattr(http, "answer", staticmethod(
+        lambda _u, p: Response({}, code["v"]) if len(http.calls) == 1 or "node-1" in p["text"]
+        else Response({"ok": True}, 200)))
+    await dispatch(factory, [message(i) for i in range(1, 5)], cfg=cfg, threshold=2)
+    at = NOW
+    for _ in range(6):
+        at += timedelta(minutes=2)
+        await alert_delivery.drain(factory, cfg, at)
+    jobs = await rows(factory, NotificationDelivery)
+    assert sorted(j.status for j in jobs) == ["confirmed"] * 3 + ["rejected"]
+    calls = len(http.calls)
+    for _ in range(40):
+        at += timedelta(minutes=30)
+        await alert_delivery.drain(factory, cfg, at)
+    assert len(http.calls) == calls
+    code["v"] = 429
+    await dispatch(factory, message(1, at=at, counter=9, members=["queue:other"]), at=at, cfg=cfg)
+    assert (await rows(factory, NotificationDelivery))[-1].status == "pending"

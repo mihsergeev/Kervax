@@ -236,11 +236,29 @@ async def test_ambiguity_budget_attention_and_explicit_operator_retry(db):
         await store.finish(factory, [row["id"]], "worker", "uncertain", now, error="ReadTimeout")
     persisted = (await deliveries(factory))[0]
     assert persisted.status == "attention" and persisted.attempts == persisted.uncertain_count == 3
-    assert await store.due(factory, T0 + timedelta(days=1)) == []
+    # тревога еще открыта: одна новая попытка с пометкой, и только после отсрочки
+    assert await store.due(factory, now + timedelta(minutes=14)) == []
     manual = T0 + timedelta(minutes=31)
     assert await store.retry(factory, [row["id"]], manual) == [row["id"]]
     retried = await store.claim(factory, [row["id"]], "operator-probe", manual)
     assert retried[0]["attempts"] == 1 and retried[0]["uncertain_count"] == 0
+    assert not store.revived(retried[0]["target"])
+
+
+async def test_unclear_alarm_is_revived_only_while_open(db):
+    """Три неясные попытки: открытую тревогу повторяем, закрытую - нет."""
+    _, factory, _ = db
+    for name in ("open", "closed"):
+        await store.admit(factory, [spec(stream=name, recipients=[{"key": name, "transport": name, "target": {}}])], T0)
+    for attempt in range(3):
+        now = T0 + timedelta(minutes=15 * attempt)
+        for row in await store.due(factory, now):
+            await store.claim(factory, [row["id"]], "worker", now)
+            await store.finish(factory, [row["id"]], "worker", "uncertain", now, error="ReadTimeout")
+    async with factory() as session, session.begin():
+        assert await store.close(session, "closed")
+    (row,) = await store.due(factory, now + timedelta(hours=1))
+    assert row["stream_key"] == store.key("open") and store.revived(row["target"])
 
 
 async def test_retry_budget_backoff_and_retry_after(db):

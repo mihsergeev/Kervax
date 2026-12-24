@@ -4,10 +4,11 @@
 
 from datetime import timedelta
 
+import httpx
 import pytest
 from sqlalchemy import select
 
-from app import alert_delivery, collector, settings_store, tg_bot
+from app import alert_delivery, alerts, collector, settings_store, tg_bot
 from app.models import AlertEvent, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server, TgAlert
 from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
 
@@ -587,3 +588,121 @@ async def test_long_telegram_outage_does_not_lose_the_alert(node, monkeypatch, f
     tg.down = False
     got = await node.run(120)
     assert len(got) == 1 and "md0" in got[0] and ("уведомления не доходили" in got[0]) is fixed, got
+
+
+# --- канал лежал, источник молчал, снуз сняли раньше --------------------------------------------------
+
+class Posts:
+    """Канал с ответом по правилу: answer(text) - None (приняли), "HTTP 500" или исключение."""
+
+    def __init__(self, sent):
+        self.sent, self.answer, self.posts = sent, lambda _t: None, 0
+
+    async def __call__(self, cfg, text, parse_mode=None):
+        self.posts += 1
+        bad = self.answer(str(text))
+        if isinstance(bad, Exception):
+            raise bad
+        if bad:
+            return alerts.SendErrors([bad])
+        self.sent.append(text)
+        return []
+
+
+async def test_one_unacceptable_message_does_not_hold_the_channel(n, monkeypatch):
+    """Канал не берет одно сообщение (md0). Остальные доходят сразу, а не через трое суток."""
+    d = Posts(n.sent)
+    d.answer = lambda t: "HTTP 500" if "md0" in t else None
+    monkeypatch.setattr("app.alerts.send_alert", d)
+    await n.run(6)
+    n.raid = 1
+    await n.run(180)
+    n.docker = "exited"
+    got = await n.run(60)
+    assert any("app" in x for x in got), got
+    n.disk = 91
+    got = await n.run(60)
+    assert any("91%" in x for x in got), got
+    before = d.posts
+    for _ in range(48):
+        await n.tick(30)
+    assert d.posts - before <= 30  # а само сообщение пробуем раз в час, не каждый проход
+    d.answer = lambda _t: None
+    got = await n.run(120)
+    assert any("md0" in x for x in got), got
+
+
+async def test_live_alarm_is_repeated_after_an_unclear_attempt(n, monkeypatch):
+    """Ответа однажды не было, дальше Telegram лежал: массив все еще сломан - сообщение приходит. Починили -
+    старое не повторяем."""
+    d = Posts(n.sent)
+    monkeypatch.setattr("app.alerts.send_alert", d)
+    await n.run(6)
+    state = {"n": 0}
+
+    def down(_t):
+        state["n"] += 1
+        return httpx.ReadTimeout("x") if state["n"] == 1 else httpx.ConnectError("x")
+
+    d.answer = down
+    n.raid = 1
+    for _ in range(40):
+        await n.tick(12)
+    d.answer = lambda _t: None
+    got = await n.run(90)
+    assert sum("md0" in x for x in got) == 1, got
+    n.raid = 2
+    got = await n.run(60)
+    assert len(got) == 1 and got[0].startswith("✅")
+
+
+async def test_long_outage_ends_with_one_reminder(n, monkeypatch):
+    """Канал лежал четверо суток, три беды живы до сих пор: одно сообщение, а не тишина до починки."""
+    d = Posts(n.sent)
+    monkeypatch.setattr("app.alerts.send_alert", d)
+    await n.run(6)
+    d.answer = lambda _t: httpx.ConnectError("x")
+    n.raid, n.disk, n.docker = 1, 91, "exited"
+    for _ in range(4 * 24 * 2):
+        await n.tick(30)
+    before = d.posts
+    for _ in range(24):
+        await n.tick(30)
+    assert d.posts - before <= 40
+    d.answer = lambda _t: None
+    got = await n.run(240)
+    text = "\n".join(got)
+    assert "md0" in text and "91%" in text and "app" in text and len(got) <= 2, got
+    assert "раньше не доходило, еще не закрыто" in text
+    assert await n.run(300) == []
+
+
+async def test_snooze_lifted_early_releases_the_waiting_alarm(n, monkeypatch):
+    d = Posts(n.sent)
+    monkeypatch.setattr("app.alerts.send_alert", d)
+    await n.run(6)
+    d.answer = lambda _t: httpx.ConnectError("x")
+    n.raid = 1
+    await n.run(30)
+    await n.tick(5, snooze_until=n.at + timedelta(hours=8))
+    d.answer = lambda _t: None
+    assert await n.run(60) == []  # под снузом молчит
+    got = await n.tick(5, snooze_until=None)
+    got += await n.run(12)
+    assert sum("md0" in x for x in got) == 1, got
+
+
+def test_digest_reads_in_the_order_of_events():
+    """"Диск занят на 91%" не стоит над более поздним "диск снова в норме", и наоборот."""
+    def msg(text, minute, recovery=False):
+        m = alerts.Msg(text, "servers", "", kind="disk", target="web-a", recovery=recovery, line=text)
+        m.notice = {"observed_at": (T0 + timedelta(minutes=minute)).isoformat()}
+        return m
+
+    fire, back = "⚠️ web-a: диск 91%", "✅ web-a: диск снова в норме"
+    assert alerts._digest([msg(fire, 0), msg(back, 5, True)]).split("\n") == [fire, back]
+    assert alerts._digest([msg(back, 0, True), msg(fire, 5)]).split("\n") == [back, fire]
+    # случилось разом - по важности; критичное из длинной пачки не выпадает
+    assert alerts._digest([msg(back, 0, True), msg(fire, 0)]).split("\n") == [fire, back]
+    many = [msg(f"✅ {i}", i, True) for i in range(5)] + [msg("🚨 web-a: диск 99%", 9)]
+    assert "🚨 web-a: диск 99%" in alerts._digest(many)

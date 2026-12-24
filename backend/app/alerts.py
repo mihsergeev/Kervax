@@ -817,6 +817,8 @@ async def send_alert(cfg: dict, text: str, parse_mode: str | None = None,
             err = await link.hook(cfg["webhook"], text, parse_mode)
             if err:
                 errors.append(f"Webhook: {err}")
+                # получатель разобрал запрос и отказал: повтор того же не поможет. 408 и 429 - про время
+                errors.rejected += re.fullmatch(r"HTTP 4\d\d", err) is not None and err not in ("HTTP 408", "HTTP 429")
                 log.warning("Вебхук-алерт не отправлен: %s", err)
     return errors
 
@@ -839,7 +841,16 @@ def _digest_line(m: str) -> str:
     return notification_text.brief(text, True, max_lines=1, max_chars=150)
 
 
-def _digest(messages: list[str]) -> str:
+def _seen_at(m) -> str:
+    """Когда случилось то, о чем сообщение; неизвестно - пусто."""
+    at = (getattr(m, "notice", None) or {}).get("observed_at") or ""
+    at = at.isoformat() if isinstance(at, datetime) else str(at)
+    return at or max((_seen_at(p) for p in getattr(m, "parts", None) or []), default="")
+
+
+def _digest(messages: list[str], note: str = "") -> str:
+    """Пачка одним сообщением. Какие строки показать - по важности, порядок - по времени: иначе "диск занят
+    на 91%" стояло над более поздним "диск снова в норме", и наоборот. note - последней строкой."""
     def priority(m):
         if getattr(m, 'recovery', False) or str(m).startswith('✅'):
             return 3
@@ -847,7 +858,10 @@ def _digest(messages: list[str]) -> str:
             return 0
         return 1 if str(m).startswith(('🔴', '🔥')) else 2
     ordered = sorted(messages, key=priority)
-    head = [_digest_line(m) for m in ordered[:_DIGEST_LINES]]
+    head = ordered[:_DIGEST_LINES]
+    if all(map(_seen_at, head)):
+        head = sorted(head, key=_seen_at)
+    head = [_digest_line(m) for m in head]
     extra = len(messages) - len(head)
     body = "\n".join(head)
     if extra:
@@ -855,6 +869,8 @@ def _digest(messages: list[str]) -> str:
         crit = sum(critical(m) for m in ordered[_DIGEST_LINES:])
         if crit:
             body += f', критичных: {crit}'
+    if note:
+        body += (", " if extra else "\n") + note
     # без заголовка "N алертов за раз": счетчик ничего не говорит, строки и так видны
     return body
 

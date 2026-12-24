@@ -15,7 +15,7 @@ import weakref
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from sqlalchemy import and_, delete, exists, func, or_, select, update
+from sqlalchemy import and_, case, delete, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import aliased
@@ -34,8 +34,16 @@ PREPARE_DELAY = 5 * 60
 MAX_PREPARE = 3
 # пачка упала до POST, виновная строка неизвестна: столько секунд строки пачки идут по одной
 SOLO_WINDOW = 60 * 60
-# канал лежал дольше, чем на MAX_ATTEMPTS: столько еще пробуем досказать идущий эпизод (_revive)
+# канал лежал дольше, чем на MAX_ATTEMPTS: столько еще досказываем идущий эпизод (_revive). Дальше - только
+# открытые тревоги, раз в час и одной сводкой, и не вечно (REMIND_FOR)
 REVIVE_FOR = timedelta(days=3)
+REMIND_FOR = timedelta(days=30)
+# пауза оживленной строки после неудачи: канал лежит; канал жив, а не берут именно ее; пачка упала, а чья
+# строка виновата, неизвестно (дальше эти строки идут по одной, REVIVE_SOLO)
+REVIVE_DELAY, REVIVE_ALIVE_DELAY, REVIVE_SPLIT_DELAY = 15 * 60, 60 * 60, 5 * 60
+REVIVE_SOLO = 3 * 60 * 60
+# ответа не было (могло и дойти): каждая следующая копия реже, часы по числу неясных попыток
+_UNCLEAR_HOURS = (1, 1, 1, 2, 4, 8, 8, 24)
 _PREPARE_MARKS = frozenset({"prepare_failures", "solo_until"})
 _READY = ("pending", "uncertain")
 
@@ -297,19 +305,65 @@ async def _expired(factory, now: datetime) -> None:
                     transport.lease_owner, transport.lease_until = "", None
 
 
+def revived(target: dict | None) -> bool:
+    return bool((target or {}).get("revived"))
+
+
 async def _revive(factory, now: datetime) -> None:
-    """Точно не ушедшее (отказ до отправки, без uncertain) из идущего эпизода ленты: беда жива, а о ней не
-    сказали. По одной новой попытке на каждую отсрочку, при неудаче строка снова attention."""
+    """Не доставленное из идущего эпизода ленты: беда жива, а о ней не сказали. По одной новой попытке на
+    каждую отсрочку, при неудаче строка снова attention.
+
+    Ответа не было, а сообщение могло дойти (uncertain): повторяем только открытую тревогу, дубль лучше
+    потери. Старше REVIVE_FOR - тоже только открытую: это напоминание после долгого простоя канала.
+    Метка revived: такая строка идет после свежих, отдельно от них, и ее неудача канал не закрывает."""
+    fire = exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
+                          Stream.episode == Event.episode, Event.phase == "fire", Stream.phase == "fire")
     async with factory() as session, session.begin():
-        ids = list(await session.scalars(select(Delivery.id).where(
-            Delivery.status == "attention", Delivery.uncertain_count == 0, Delivery.reviewed_at.is_(None),
+        rows = list(await session.scalars(select(Delivery).where(
+            Delivery.status == "attention", Delivery.reviewed_at.is_(None),
             Delivery.last_error != "PrepareError", Delivery.next_attempt_at <= now,
-            Delivery.created_at >= now - REVIVE_FOR,
-            exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
-                           Stream.episode == Event.episode)).with_for_update(skip_locked=True)))
-        if ids:
-            await session.execute(update(Delivery).where(Delivery.id.in_(ids))
-                                  .values(status="pending", attempts=MAX_ATTEMPTS - 1))
+            Delivery.created_at >= now - REMIND_FOR,
+            or_(fire, and_(Delivery.uncertain_count == 0, Delivery.created_at >= now - REVIVE_FOR,
+                           exists().where(Event.id == Delivery.event_id, Stream.key == Event.stream_key,
+                                          Stream.episode == Event.episode)))).with_for_update(skip_locked=True)))
+        for row in rows:
+            row.status, row.attempts = "pending", MAX_ATTEMPTS - 1
+            row.target = {**(row.target or {}), "revived": True}
+
+
+async def alive(factory, transport_key: str) -> bool:
+    """Последняя обычная отправка в канал удалась (или их еще не было)."""
+    async with factory() as session:
+        return not await session.scalar(select(Transport.failures).where(Transport.key == transport_key))
+
+
+async def wake(factory, transport_key: str, now: datetime) -> None:
+    """Канал вернулся: не дошедшее раньше пробовали вразнобой, а прийти должно вместе - срок всем сейчас.
+    Дальняя отсрочка (на прошлые копии не было ответа) остается."""
+    async with factory() as session, session.begin():
+        await session.execute(update(Delivery).where(
+            Delivery.transport_key == transport_key, Delivery.reviewed_at.is_(None),
+            Delivery.target["revived"].as_boolean().is_(True), Delivery.status.in_((*_READY, "attention")),
+            Delivery.next_attempt_at > now, Delivery.next_attempt_at <= now + timedelta(seconds=REVIVE_ALIVE_DELAY),
+        ).values(next_attempt_at=now))
+
+
+async def postpone(factory, ids: list[int], until: datetime) -> None:
+    """Канал лежит: остальные оживленные строки ждут, пробует одна за проход."""
+    async with factory() as session, session.begin():
+        await session.execute(update(Delivery).where(
+            Delivery.id.in_(ids), Delivery.status.in_(_READY), Delivery.next_attempt_at < until,
+        ).values(next_attempt_at=until))
+
+
+def _revived_again(row: Delivery, status: str, now: datetime, live: bool, many: bool) -> datetime:
+    """Когда пробовать оживленную строку снова."""
+    if many and live:
+        return now + timedelta(seconds=REVIVE_SPLIT_DELAY)
+    if status == "uncertain":
+        return now + timedelta(hours=_UNCLEAR_HOURS[min(row.uncertain_count, len(_UNCLEAR_HOURS) - 1)])
+    late = live or _aware(row.created_at) < now - REVIVE_FOR
+    return now + timedelta(seconds=REVIVE_ALIVE_DELAY if late else REVIVE_DELAY)
 
 
 async def due(factory, now: datetime, limit: int = 100, exclude=None) -> list[dict]:
@@ -326,7 +380,8 @@ async def due(factory, now: datetime, limit: int = 100, exclude=None) -> list[di
             )
         if exclude:
             query = query.where(Delivery.event_id.not_in(sorted(exclude)))
-        rows = (await session.execute(query.order_by(Event.occurred_at, Delivery.id)
+        old = case((Delivery.target["revived"].as_boolean().is_(True), 1), else_=0)
+        rows = (await session.execute(query.order_by(old, Event.occurred_at, Delivery.id)
                                       .limit(max(0, int(limit))))).all()
         return [_view(row, event) for row, event in rows]
 
@@ -436,7 +491,11 @@ async def finish(factory, ids: list[int], owner: str, status: str, now: datetime
         ).with_for_update()))
         if not rows:
             return []
-        failures = transport.failures + 1 if status in {"uncertain", "retry"} else transport.failures
+        # Оживленная строка канал не закрывает: одно сообщение, которое не берут, трое суток держало бы
+        # остальные. Просьба подождать (429) - про весь канал
+        apart = status in {"uncertain", "retry"} and retry_after is None and all(revived(row.target) for row in rows)
+        live = not transport.failures
+        failures = transport.failures + 1 if status in {"uncertain", "retry"} and not apart else transport.failures
         delay = min(30 * (2 ** min(failures - 1, 5)), UNCERTAIN_DELAY) if failures else 0
         if status == "uncertain":
             delay = max(delay, UNCERTAIN_DELAY)
@@ -456,12 +515,16 @@ async def finish(factory, ids: list[int], owner: str, status: str, now: datetime
                 row.status = "attention"
             # у rejected повторов нет: next_attempt_at - время отказа (по нему страховка копии в основной чат)
             row.next_attempt_at = now if status == "rejected" else next_attempt
+            if apart:
+                row.next_attempt_at = _revived_again(row, status, now, live, len(rows) > 1)
+                if live and len(rows) > 1:
+                    row.target = {**row.target, "solo_until": (now + timedelta(seconds=REVIVE_SOLO)).isoformat()}
             row.message_id = int(message_id) if status == "confirmed" and message_id is not None else row.message_id
             row.last_error = "" if status == "confirmed" else _safe_error(error)
             row.lease_owner, row.lease_until = "", None
         if status == "confirmed":
             transport.failures, transport.blocked_until = 0, None
-        elif status in {"uncertain", "retry"}:
+        elif status in {"uncertain", "retry"} and not apart:
             transport.failures = failures
             transport.blocked_until = max(_aware(transport.blocked_until), next_attempt) if transport.blocked_until else next_attempt
         # Partial finalization must not release a lease covering unfinished rows.
@@ -578,8 +641,8 @@ async def retry(factory, ids: list[int], now: datetime, *, acknowledge_uncertain
                       lease_owner="", lease_until=None, last_error="").returning(Delivery.id)))
         # ручной повтор - с чистого листа и для сбоев подготовки, иначе одна неудача снова attention
         for row in await session.scalars(select(Delivery).where(Delivery.id.in_(queued))):
-            if _PREPARE_MARKS & (row.target or {}).keys():
-                row.target = _fresh(row.target)
+            if (_PREPARE_MARKS | {"revived"}) & (row.target or {}).keys():
+                row.target = {k: v for k, v in _fresh(row.target).items() if k != "revived"}
         return queued
 
 

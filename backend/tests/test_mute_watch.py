@@ -356,5 +356,6 @@ async def test_hold_release_cas_preserves_new_operator_snooze_before_post(tmp_pa
     async with factory() as session:
         job = (await session.scalars(select(NotificationDelivery))).one()
         assert job.status == "pending" and job.attempts == job.uncertain_count == 0
-        assert mw._ts(job.next_attempt_at) == operator_until
+        # ждет, но перепроверяется чаще: снуз могут снять раньше срока
+        assert until < mw._ts(job.next_attempt_at) <= until + timedelta(minutes=10)
     await engine.dispose()

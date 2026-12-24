@@ -36,6 +36,8 @@ DELIVERY_STAGE = "доставка уведомлений"
 _LOGS_CLOSED = "_logs_closed"
 # сбой пачки до POST, не привязанный к строке: отсрочка всей пачки
 _BUNDLE_DELAY = 120
+# снуз, под который попало ждущее сообщение, могут снять раньше срока: перепроверяем не реже
+_DEFER_CHECK = timedelta(minutes=5)
 # страховка копии отказа группы в основной чат: только отказы не старше этого (_reconcile_rejected).
 # Она нужна лишь на падение процесса между записью отказа и копией: поздно настроенный основной чат
 # не получает устаревшую копию
@@ -661,7 +663,8 @@ def _delivery_note(message, row, now):
         # A tail can disappear when the notification budget is already full.
         message.line = (severity + " " if severity else "") + label + " · " + alerts._digest_line(prior)
     elif now - _utc(row["occurred_at"]) > timedelta(minutes=10):
-        at = _utc(row["occurred_at"]).strftime("%H:%M UTC")
+        at = _utc(row["occurred_at"])
+        at = at.strftime("%H:%M UTC" if now - at < timedelta(days=1) else "%d.%m %H:%M UTC")
         message = message.tail("\nОтправлено после восстановления доставки.",
                                f"\nСобытие в {at}, доставка задержалась")
     if row["target"].get("reason") == "group_rejected":
@@ -1092,7 +1095,7 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
     if unavailable:  # база или сеть, не сама строка: без счетчика
         await store.fail_prepare(factory, unavailable, owner, checked_at, _BUNDLE_DELAY, count=False)
     for until, ids in deferred.items():
-        await store.defer(factory, ids, owner, checked_at, until)
+        await store.defer(factory, ids, owner, checked_at, min(until, checked_at + _DEFER_CHECK))
     if rejected:
         await store.finish(factory, [row["id"] for row, _, _ in rejected], owner, "rejected", checked_at,
                            error="DestinationChanged")
@@ -1117,7 +1120,9 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
         # личный чат учетки без галки "может читать логи": без строк логов с ноды
         texts = [alerts.without_log_text(t) for t in texts]
         configuration = {k: v for k, v in configuration.items() if k != _LOGS_CLOSED}
-    message = alerts._digest(texts) if len(texts) > 1 else texts[0]
+    # напоминание после долгого простоя канала: тревоги открыты до сих пор
+    old = all(store.revived(row["target"]) and _utc(row["occurred_at"]) < now - store.REVIVE_FOR for row, _, _ in allowed)
+    message = alerts._digest(texts, "раньше не доходило, еще не закрыто" if old else "") if len(texts) > 1 else texts[0]
     aid = await _button(factory, configuration, event_ids[0], message) if (
         len(texts) == 1 and allowed[0][0]["target"].get("bot") != "personal") else None
     if aid:
@@ -1163,6 +1168,10 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
         status = "confirmed" if not errors else "uncertain" if getattr(errors, "uncertain", False) else \
                  "rejected" if getattr(errors, "rejected", 0) == len(errors) else "retry"
         completed_at = now + timedelta(seconds=max(0, _monotonic() - started))
+        if status == "rejected" and len(ids) > 1 and allowed[0][0]["target"]["type"] == "webhook":
+            # получатель отказал из-за одной строки пачки, а какой, неизвестно: дальше по одной
+            await store.fail_prepare(factory, ids, owner, completed_at, 0, count=False, solo=True)
+            return sent, status, completed_at, []
         finished = await store.finish(factory, ids, owner, status, completed_at,
                            message_id=sent[0]["id"] if sent else None,
                            error=getattr(errors, "code", "") or (
@@ -1365,15 +1374,47 @@ async def _drain(factory, cfg, now, limit, exclude=None):
     for row in due:
         groups[(row["recipient_key"], row["transport_key"], row["payload"].get("parse_mode"))].append(row)
     checked = True  # пауза и остановка проверены в начале прохода
-    for rows in groups.values():
-        alone = {row["id"] for row in rows if _solo(row, now)}
-        bundles = [[row] for row in rows if row["id"] in alone] + _group(
-            alerts, [row for row in rows if row["id"] not in alone])
+
+    async def post(bundles) -> bool:
+        nonlocal checked
         for bundle in bundles:
             if not checked and await _paused_between(factory):
-                return  # остановка или пауза: идущая пачка доведена, следующие ждут нетронутыми
+                return False  # остановка или пауза: идущая пачка доведена, следующие ждут нетронутыми
             checked = False
             await _post(factory, cfg, bundle, current_time())
+        return True
+
+    def split(rows, together=False):
+        alone = {row["id"] for row in rows if _solo(row, now)}
+        rest = [row for row in rows if row["id"] not in alone]
+        return [[row] for row in rows if row["id"] in alone] + (
+            [rest] if together and len(rest) > 1 else _group(alerts, rest))
+
+    was_down = {key for key in {row["transport_key"] for row in due} if not await store.alive(factory, key)}
+    for rows in groups.values():
+        channel = rows[0]["transport_key"]
+        if not await post(split([row for row in rows if not store.revived(row["target"])])):
+            return
+        old = [row for row in rows if store.revived(row["target"])]
+        if channel in was_down and await store.alive(factory, channel):
+            await store.wake(factory, channel, current_time())
+            continue  # не дошедшее раньше уйдет следующим проходом, одной пачкой
+        if not old:
+            continue
+        # не дошедшее раньше (store._revive) - после свежего. Канал лежит - пробует одна строка за проход,
+        # иначе долгий простой кончался бы сотнями попыток
+        if channel in was_down:
+            if not await post([old[:1]]):
+                return
+            if await store.alive(factory, channel):
+                await store.wake(factory, channel, current_time())
+            elif old[1:]:
+                await store.postpone(factory, [row["id"] for row in old[1:]], current_time() + _DEFER_CHECK)
+            continue
+        late = now - store.REVIVE_FOR
+        if not await post(split([row for row in old if row["occurred_at"] >= late])
+                          + split([row for row in old if row["occurred_at"] < late], together=True)):
+            return
 
 
 async def _paused_between(factory) -> bool:
