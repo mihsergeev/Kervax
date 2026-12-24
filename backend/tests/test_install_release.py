@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -371,19 +372,31 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
         _stub(b, "openssl", 'echo synthetic00secret00\n')
         # режим .env В МОМЕНТ создания копией, до любых chmod
         _stub(b, "cp", f'"{real_cp}" "$@" || exit $?\nfor last; do :; done\n'
-                       'case "$last" in *.env) stat -c %a "$last" >> "$MODES" ;; esac\n')
+                       'case "$last" in *.env.first) stat -c %a "$last" >> "$MODES" ;; esac\n')
         # строка лога: аргументы, KERVAX_DEPS_EPOCH из окружения и каталог, где вызван docker
         _stub(b, "docker", 'echo "docker $*${KERVAX_DEPS_EPOCH:+ [epoch=$KERVAX_DEPS_EPOCH]} @$PWD" >> "$LOG"\n'
                            'case "$1" in\n'
                            '  --version) echo "Docker version 0.0.0-test" ;;\n'
-                           '  network) case "$*" in *EnableIPv6*) echo true ;; *Gateway*) echo "192.0.2.1 " ;; esac ;;\n'
+                           '  network) case "$*" in *EnableIPv6*) echo true ;; *Gateway*) case "$*" in *" web "*) echo "192.0.2.9 " ;;\n'
+                           '    *) echo "192.0.2.1 " ;; esac ;; esac ;;\n'
                            # запущенный caddy и каталог compose, из которого он поднят ($CADDY_WD)
-                           '  ps) [ -n "$NO_CADDY" ] || echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
+                           # каталоги, из которых подняты контейнеры проекта ($PROJECT_DIRS)
+                           '  ps) case "$*" in *service=scheduler*) [ -z "$OLD_SCHEDULER" ] || echo old-scheduler; exit 0 ;;\n'
+                           '      "ps -a "*compose.project=*) printf "%s" "$PROJECT_DIRS"; exit 0 ;; esac\n'
+                           '    [ -n "$NO_CADDY" ] || echo "caddy-ct lucaslorentz/caddy-docker-proxy:test $CADDY_WD" ;;\n'
                            # контейнер базы ($DB_ID, или поднятый отдельно при $DB_START); сбой ps
                            # при $DB_PS_FAIL; up, который падает в каталоге $UP_FAIL
                            # метка config-hash запущенной db ($DB_HASH_RUN) и образ базы на диске ($DB_IMG_LOCAL)
-                           '  inspect) case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;; esac ;;\n'
-                           '  image) [ -z "$DB_IMG_LOCAL" ] || echo sha256:fixture ;;\n'
+                           # окружение и сети чужого caddy ($CADDY_ENV, $CADDY_NETS), проект compose и команда
+                           # оставшегося планировщика ($OLD_SCHEDULER)
+                           '  inspect) case "$*" in *config-hash*) [ -z "$DB_HASH_RUN" ] || echo "$DB_HASH_RUN" ;;\n'
+                           '    *Config.Env*) [ -z "$CADDY_ENV" ] || echo "$CADDY_ENV" ;;\n'
+                           '    *NetworkSettings*) echo "$CADDY_NETS" ;;\n'
+                           '    *compose.project*) echo kervax ;;\n'
+                           '    *Config.Cmd*) echo "$OLD_SCHEDULER" ;; esac ;;\n'
+                           # неделя последней сборки caddy ($CADDY_WEEK), без нее - текущая
+                           '  image) case "$*" in *deps-epoch*) echo "${CADDY_WEEK-$(date -u +%G-%V)}" ;;\n'
+                           '    *) [ -z "$DB_IMG_LOCAL" ] || echo sha256:fixture ;; esac ;;\n'
                            # хеш определения db в файлах ($DB_HASH), pull, который падает при $PULL_FAIL
                            '  compose) case "$*" in *" config --hash db"*) [ -z "$DB_HASH" ] || echo "db $DB_HASH" ;;\n'
                            '    *" config --services"*) [ -z "$SERVICES_FAIL" ] || exit 1\n'
@@ -405,7 +418,8 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '  manifest) case " $MISSING " in *" ${3##*/} "*) exit 1 ;; esac ;;\n'
                            'esac\nexit 0\n')
         _stub(b, "curl", 'echo "curl $*" >> "$LOG"\n'
-                         'case "$*" in *api/health*) printf 200 ;; *) exit 7 ;; esac\n')
+                         'case "$*" in *api/health*|*api/agent/install.sh*) printf "${HTTPS_CODE:-200}" ;;\n'
+                         '*) exit 7 ;; esac\n')
         _stub(b, "git", 'echo "git $*" >> "$LOG"\n'
                         'case "$1 $3" in\n'
                         '  ls-remote*) cat "$TAGS" ;;\n'
@@ -610,7 +624,7 @@ def test_quickstart_documents_the_release_pinning(name):
     s = (ROOT / "ops" / name).read_text(encoding="utf-8")
     head = s[:s.index("\nset -eu\n")]
     assert "--version <vX.Y.Z>" in head and "--allow-downgrade" in head and "KERVAX_VERSION" in head
-    assert "git pull" not in s and "(umask 077 && cp .env.example .env)" in s
+    assert "git pull" not in s and "(umask 077 && cp .env.example .env.first)" in s
 
 
 def test_quickstart_commands_take_the_released_script():
@@ -620,7 +634,7 @@ def test_quickstart_commands_take_the_released_script():
     raw = re.compile(r"raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/ops/quickstart")
     asset = re.compile(r"github\.com/mihsergeev/Kervax/releases/latest/download/quickstart(-ru)?\.sh")
     for name in ("README.md", "README.ru.md", "docs/install.md", "docs/install.ru.md",
-                 "ops/quickstart.sh", "ops/quickstart-ru.sh"):
+                 "ops/quickstart.sh", "ops/quickstart-ru.sh", "landing/site/index.html", "landing/site/en/index.html"):
         text = (root / name).read_text(encoding="utf-8")
         assert not raw.search(text), name
         assert asset.search(text), name
@@ -716,6 +730,12 @@ networks:
 """
 
 
+def _caddy_up(c: Path, build: str = "") -> str:
+    """Строка лога: caddy поднят из $c с номером текущей недели."""
+    week = datetime.now(timezone.utc).strftime("%G-%V")
+    return f"docker compose up -d {build + ' ' if build else ''}[epoch={week}] @{c.as_posix()}"
+
+
 def _caddy_dir(tmp_path: Path, text: str) -> Path:
     c = tmp_path / "srv-caddy"
     c.mkdir(exist_ok=True)
@@ -727,6 +747,15 @@ def test_both_quickstarts_write_the_same_caddy_file():
     # файл один на сервер: английский скрипт должен узнать файл русского и наоборот
     assert _caddy_template("quickstart.sh") == _caddy_template("quickstart-ru.sh")
     assert "image: local/kervax-caddy-docker-proxy:" in _caddy_template("quickstart.sh")
+
+
+@pytest.mark.parametrize("doc", ["docs/install.md", "docs/install.ru.md"])
+def test_the_guide_gives_the_caddy_file_of_quickstart(doc):
+    # Было: в инструкции caddy, открытый в интернет, получал сокет docker, а файл отставал от скрипта
+    text = (ROOT / doc).read_text(encoding="utf-8")
+    text = text[text.index("```yaml\nservices:\n  caddy:") + len("```yaml\n"):]
+    want = _caddy_template("quickstart.sh").replace("__PORTS__", '["80:80", "443:443"]').replace("__DGID__", "988")
+    assert text[:text.index("```")] == want[want.index("services:"):]
 
 
 @posix
@@ -741,7 +770,7 @@ def test_quickstart_rerun_updates_its_own_caddy(name, tmp_path):
     assert "lucaslorentz/caddy-docker-proxy:2.10" not in new and "image: local/kervax-caddy-docker-proxy:" in new
     # сеть caddy с IPv6 (заглушка): порты без привязки к IPv4, плейсхолдеры подставлены
     assert 'ports: ["80:80", "443:443"]' in new and "__" not in new
-    assert f"docker compose up -d --build @{c.as_posix()}" in log
+    assert _caddy_up(c, "--build") in log
     assert not (c / "compose.yml.prev").exists()
     # свой файл узнается и в следующий раз, а без изменений caddy не пересобирается
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
@@ -766,13 +795,24 @@ PREV_CADDY_LINES = {
         ("--replace github.com/klauspost/compress=", "--replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2"),
         ("wollomatic/socket-proxy:", "wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848"),
     ],
+    # 1.8.220
+    "2026-12-23": [
+        ("--replace github.com/klauspost/compress=", "--replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0"),
+    ],
 }
+
+
+# строк этих выпуск 1.8.221 еще не писал: номер недели, ротация логов, чистка кэша Go
+NEW_CADDY_LINES = ("      args:", "        DEPS_EPOCH:", "      labels:", "        kervax.deps-epoch:", "        ARG DEPS_EPOCH",
+                   "    logging: {driver", "              go clean -cache")
 
 
 def _prev_caddy(name: str, when: str) -> str:
     out = []
     for line in _caddy_template(name).replace("__PORTS__", '["0.0.0.0:80:80", "0.0.0.0:443:443"]') \
             .replace("__DGID__", "988").splitlines():
+        if line.startswith(NEW_CADDY_LINES):
+            continue
         for key, old in PREV_CADDY_LINES[when]:
             if key in line:
                 line = None if old is None else line[:line.index(key)] + old
@@ -793,7 +833,7 @@ def test_quickstart_rerun_updates_caddy_of_a_previous_release(name, when, tmp_pa
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "WARNING: caddy-docker-proxy" not in r.stdout and "ВНИМАНИЕ: caddy-docker-proxy" not in r.stdout
-    assert f"docker compose up -d --build @{c.as_posix()}" in log
+    assert _caddy_up(c, "--build") in log
     assert (c / "compose.yml").read_text() != prev and "__" not in (c / "compose.yml").read_text()
 
 
@@ -831,13 +871,13 @@ def test_quickstart_first_caddy_is_recognized_later(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     first = (c / "compose.yml").read_text()
-    assert f"docker compose up -d --build @{c.as_posix()}" in log and "__PORTS__" not in first
+    assert _caddy_up(c, "--build") in log and "__PORTS__" not in first
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()})
     assert r.returncode == 0 and f"@{c.as_posix()}" not in log, r.stdout + r.stderr
     assert (c / "compose.yml").read_text() == first
     # caddy остановлен: свой неизмененный файл поднимается без сборки
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"KERVAX_CADDY_DIR": c.as_posix(), "NO_CADDY": "1"})
-    assert r.returncode == 0 and f"docker compose up -d @{c.as_posix()}" in log, r.stdout + r.stderr
+    assert r.returncode == 0 and _caddy_up(c) in log, r.stdout + r.stderr
 
 
 @posix
@@ -851,7 +891,7 @@ def test_quickstart_with_caddy_stopped_rewrites_only_its_own_file(name, own, tmp
     assert r.returncode == 0, r.stdout + r.stderr
     if own:
         assert "image: local/kervax-caddy-docker-proxy:" in (c / "compose.yml").read_text()
-        assert f"docker compose up -d --build @{c.as_posix()}" in log
+        assert _caddy_up(c, "--build") in log
     else:
         assert (c / "compose.yml").read_text() == text and f"@{c.as_posix()}" not in log
         assert ("WARNING: caddy-docker-proxy" in r.stdout) or ("ВНИМАНИЕ: caddy-docker-proxy" in r.stdout)
@@ -1030,7 +1070,7 @@ def test_quickstart_stops_the_services_before_a_changed_db_is_recreated(name, bu
     r, d, log = _quickstart(name, tmp_path, args, env_extra=CHANGED_DB)
     assert r.returncode == 0, r.stdout + r.stderr
     stop, up = _at(log, " stop backend"), _at(log, " up -d")
-    assert log.splitlines()[stop].split(" stop ", 1)[1].split() == ["backend", "@" + d.as_posix()]
+    assert log.splitlines()[stop].split(" stop ", 1)[1].split()[0::2] == ["backend", "@" + d.as_posix()]
     if build:
         # сборка и образ базы - пока панель работает; up без --build: все уже собрано
         assert _at(log, " build") < _at(log, " pull db") < stop < up
@@ -1123,3 +1163,292 @@ def _start_code(name: str) -> str:
 def test_both_quickstarts_start_the_panel_the_same_way():
     assert _start_code("quickstart.sh") == _start_code("quickstart-ru.sh")
     assert "stop_db_clients" in _start_code("quickstart.sh")
+
+
+# --- обновление стоящей панели: режим, список адресов, чужой каталог, сеть caddy, .env ---
+
+
+def _set_env(d: Path, key: str, value: str) -> None:
+    rows = [x for x in (d / ".env").read_text().splitlines() if not x.startswith(key + "=")]
+    (d / ".env").write_text("\n".join([*rows, f"{key}={value}"]) + "\n")
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("before,args,after", [
+    # Было: набор писался заново, и режим масштабирования и свои файлы пропадали при обновлении
+    ("compose.yml:compose.scale.yml:compose.ghcr.yml:compose.ghcr-scale.yml:compose.caddy.yml", [],
+     "compose.yml:compose.ghcr.yml:compose.scale.yml:compose.ghcr-scale.yml:compose.caddy.yml"),
+    ("compose.yml:compose.ghcr.yml:compose.caddy.yml:/etc/kervax/mine.yml", [],
+     "compose.yml:compose.ghcr.yml:compose.caddy.yml:/etc/kervax/mine.yml"),
+    ("compose.yml:compose.ghcr.yml:mine.yml:compose.caddy.yml:compose.localca.yml", [],
+     "compose.yml:compose.ghcr.yml:mine.yml:compose.caddy.yml:compose.localca.yml"),
+    ('"compose.yml:compose.scale.yml:compose.caddy.yml"', [], "compose.yml:compose.scale.yml:compose.caddy.yml"),
+    ("compose.yml:compose.scale.yml:compose.caddy.yml", ["--no-build"],
+     "compose.yml:compose.ghcr.yml:compose.scale.yml:compose.ghcr-scale.yml:compose.caddy.yml"),
+    ("compose.yml:compose.ghcr.yml:compose.scale.yml:compose.ghcr-scale.yml:compose.caddy.yml:mine.yml", ["--build"],
+     "compose.yml:compose.scale.yml:compose.caddy.yml:mine.yml"),
+])
+def test_quickstart_upgrade_keeps_the_overlays_of_the_panel(name, before, args, after, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    _set_env(d, "COMPOSE_FILE", before)
+    r, d, log = _quickstart(name, tmp_path, args)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "COMPOSE_FILE") == ["COMPOSE_FILE=" + after]
+    up = next(x for x in log.splitlines() if " up -d" in x and "compose.yml" in x)
+    assert "-f " + " -f ".join(after.split(":")) + " up -d" in re.sub(" +", " ", up)
+    # и во второй раз набор тот же
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0 and _env_lines(d, "COMPOSE_FILE") == ["COMPOSE_FILE=" + after], r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("value", ["compose.yml:my file.yml", "compose.yml:$X.yml", "compose.yml:a;id>proof"])
+def test_quickstart_stops_on_overlays_it_cannot_pass_on(name, value, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    _set_env(d, "COMPOSE_FILE", value)
+    before = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 1 and "COMPOSE_FILE" in r.stderr and " up -d" not in log.replace("--build", "")
+    assert (d / ".env").read_bytes() == before and not list(tmp_path.rglob("proof"))
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_removes_a_scheduler_left_from_scale_mode(name, tmp_path):
+    # Было: контейнер, которого нет в файлах, жил на старом коде и держал блокировку планировщика
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    ours = {"DB_ID": "db-ct-fixture", "OLD_SCHEDULER": '["python","-m","app.scheduler_run"]'}
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=ours)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _at(log, " up -d --pull always") < _at(log, "docker stop -t 60 old-scheduler") < _at(log, "docker rm old-scheduler")
+    assert "compose.scale.yml" in r.stdout and "remove-orphans" not in log
+    # чужой контейнер с таким именем сервиса остается
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**ours, "OLD_SCHEDULER": '["cron","-f"]'})
+    assert r.returncode == 0 and "docker rm" not in log and "docker stop" not in log, r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_allow_ips_replaces_the_list_of_an_installed_panel(name, tmp_path):
+    # Было: --allow-ips у стоящей панели молча не действовал, а в итоге печаталось, что действует
+    r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", "203.0.113.10"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    r, d, log = _quickstart(name, tmp_path, ["--allow-ips", "198.51.100.0/24"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_ALLOW_IPS") == ["KERVAX_ALLOW_IPS=198.51.100.0/24"]
+    assert "203.0.113.10" in r.stdout    # прежнее значение видно, его можно вернуть
+    # без ключа действует и называется список из .env
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_ALLOW_IPS") == ["KERVAX_ALLOW_IPS=198.51.100.0/24"]
+    opened = "open to the whole internet" if name == "quickstart.sh" else "открыта всему интернету"
+    assert "198.51.100.0/24" in r.stdout and opened not in r.stdout
+    # проверка https идет по пути агентов: его список адресов не закрывает
+    assert "/api/agent/install.sh" in log and "/api/health" not in log.replace("localhost:8000/api/health", "")
+    _set_env(d, "KERVAX_ALLOW_IPS", "")
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0 and opened in r.stdout, r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_allow_ips_is_not_written_when_the_dump_fails(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    before = (d / ".env").read_bytes()
+    r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", "203.0.113.10"],
+                          env_extra={"DB_ID": "db-ct-fixture", "DB_REV": "0001", "DUMP_FAIL": "1"})
+    assert r.returncode == 1 and (d / ".env").read_bytes() == before
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("ssh,ips,warned", [
+    ("203.0.113.10", "198.51.100.7", True), ("203.0.113.10", "203.0.113.0/28", False),
+    ("203.0.113.10", "203.0.113.10", False), ("203.0.113.10", "203.0.113.64/26 2001:db8::/32", True),
+    ("::ffff:203.0.113.10", "203.0.113.10/32", False), ("2001:db8::5", "203.0.113.10", True),
+    ("2001:db8::5", "2001:db8::/32", False), ("203.0.113.10", "0.0.0.0/0", False), ("", "198.51.100.7", False),
+])
+def test_quickstart_warns_when_the_list_leaves_out_who_runs_it(name, ssh, ips, warned, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, ["--allow-ips", ips],
+                          env_extra={"SSH_CONNECTION": f"{ssh} 50000 192.0.2.10 22" if ssh else ""})
+    assert r.returncode == 0, r.stdout + r.stderr
+    said = "you are connected from" if name == "quickstart.sh" else "вы подключены с"
+    assert (said in r.stdout) == warned, r.stdout
+    if warned:
+        assert f'--allow-ips "{ips} {ssh}"' in r.stdout
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_change_the_domain_of_an_installed_panel(name, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    r, d, log = _quickstart(name, tmp_path, ["--domain", "other.example.test"])
+    assert r.returncode == 1 and "panel.example.test" in r.stderr and " up -d" not in log
+    assert _env_lines(d, "KERVAX_DOMAIN") == ["KERVAX_DOMAIN=panel.example.test"]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_stops_when_the_project_runs_from_another_directory(name, tmp_path):
+    # Было: --dir /srv/kervax забирал контейнеры работающей /opt/kervax и поднимал пустую панель
+    old = tmp_path / "old" / "kervax"
+    old.mkdir(parents=True)
+    (old / ".env").write_text("X=1\n")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"{old.as_posix()}\n"})
+    assert r.returncode == 1 and old.as_posix() in r.stderr and "docker compose down" in r.stderr
+    assert not d.exists() and " up -d" not in log and "network create" not in log and "clone" not in log
+    # свои контейнеры - обычное обновление, в том числе через ссылку на каталог
+    r, d, log = _quickstart(name, tmp_path, [], tags=["v1.9.9"], env_extra={"PROJECT_DIRS": f"{d.as_posix()}\n"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    link = tmp_path / "link"
+    link.symlink_to(d.parent)
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"{link.as_posix()}/kervax\n"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    # каталог перенесли сюда целиком: старого больше нет, контейнеры - этой панели
+    (old / ".env").unlink()
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"PROJECT_DIRS": f"{old.as_posix()}\n"})
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("env,nets,want", [
+    ("CADDY_INGRESS_NETWORKS=web", "web docker-api", "web"),
+    ("CADDY_INGRESS_NETWORKS=web,caddy", "web caddy", "caddy"),
+    ("", "web ", "web"),
+    ("", "caddy web ", "caddy"),
+    ("", "web other ", None),
+    ("", "host ", None),
+])
+def test_quickstart_joins_the_network_of_someone_elses_caddy(name, env, nets, want, tmp_path):
+    # Было: панель всегда входила в сеть caddy, а caddy из другой сети ее не видел
+    extra = {"CADDY_WD": "/srv/proxy", "CADDY_ENV": env, "CADDY_NETS": nets}
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra=extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=" + (want or "caddy")]
+    gw = "192.0.2.9" if want == "web" else "192.0.2.1"
+    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=" + gw]
+    said = "could not tell which docker network" if name == "quickstart.sh" else "не удалось понять, в какой сети"
+    assert (said in r.stdout) == (want is None)
+    # своя сеть в .env важнее догадки
+    _set_env(d, "KERVAX_CADDY_NETWORK", "web")
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={**extra, "CADDY_ENV": "CADDY_INGRESS_NETWORKS=third"})
+    assert r.returncode == 0 and _env_lines(d, "KERVAX_CADDY_NETWORK") == ["KERVAX_CADDY_NETWORK=web"], r.stderr
+    assert _env_lines(d, "KERVAX_PROXY_GATEWAY") == ["KERVAX_PROXY_GATEWAY=192.0.2.9"]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("args", [[], ["--allow-ips", "203.0.113.10"]])
+def test_quickstart_does_not_call_an_unreachable_panel_ready(name, args, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, args, env_extra={"HTTPS_CODE": "503"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    ready = "The panel is ready" if name == "quickstart.sh" else "Панель готова"
+    assert ready not in r.stdout and "503" in r.stdout
+    # подсказка - команда, которая работает: сервиса caddy в файлах панели нет
+    assert "docker logs caddy-ct --tail=50" in r.stdout and "logs caddy --tail" not in r.stdout
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_needs_amd64_before_it_downloads_anything(name, tmp_path):
+    _quickstart(name, tmp_path, ["--no-such-flag"])    # только ради заглушек в bin/
+    _stub(tmp_path / "bin", "uname", "echo aarch64\n")
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 1 and "amd64" in r.stderr and "aarch64" in r.stderr
+    assert log == "" and not d.exists()
+    # сборка из исходников не запрещена, и собранная так панель обновляется
+    for args in (["--build"], []):
+        r, d, log = _quickstart(name, tmp_path, args)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("at", ["KERVAX_JWT_SECRET", "KERVAX_ALLOW_IPS"])
+def test_quickstart_cut_short_leaves_no_half_written_env(name, at, tmp_path):
+    # Было: .env заполнялся на месте; обрыв оставлял пустые секреты, и повтор принимал файл за готовый
+    _quickstart(name, tmp_path, ["--no-such-flag"])    # только ради заглушек в bin/
+    b = tmp_path / "bin"
+    awk = shutil.which("awk")
+    _stub(b, "awk", f'[ "$K" != "{at}" ] || {{ printf "KERVAX_"; exit 2; }}\nexec "{awk}" "$@"\n')
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 1 and at in r.stderr and not (d / ".env").exists() and " up -d --pull" not in log
+    (b / "awk").unlink()
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not [p.name for p in d.glob(".env.*") if p.name != ".env.example"]
+    assert "" not in [_env_lines(d, k)[0].split("=", 1)[1]
+                      for k in ("KERVAX_JWT_SECRET", "KERVAX_ADMIN_PASSWORD", "KERVAX_DB_PASSWORD")]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("key", ["COMPOSE_FILE", "KERVAX_VERSION"])
+def test_quickstart_keeps_env_whole_when_it_cannot_be_rewritten(name, key, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    before = (d / ".env").read_text().splitlines()
+    awk = shutil.which("awk")
+    # полный диск: записана часть файла, а awk этого не заметил
+    _stub(tmp_path / "bin", "awk", f'[ "$K" != "{key}" ] || {{ echo cut; exit 0; }}\nexec "{awk}" "$@"\n')
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 1 and key in r.stderr and " up -d --pull" not in log
+    after = (d / ".env").read_text().splitlines()
+    assert [x for x in after if not x.startswith("COMPOSE_FILE=")] == [x for x in before if not x.startswith("COMPOSE_FILE=")]
+    assert not (d / ".env.new").exists()
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("key", ["KERVAX_JWT_SECRET", "KERVAX_ADMIN_PASSWORD", "KERVAX_DB_PASSWORD"])
+@pytest.mark.parametrize("value", ["", '""'])
+def test_quickstart_stops_on_an_env_with_an_empty_secret(name, key, value, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    _set_env(d, key, value)
+    r, d, log = _quickstart(name, tmp_path, [])
+    assert r.returncode == 1 and key in r.stderr and " up -d" not in log and "checkout" not in log
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("mode,after", [(0o644, "0o640"), (0o640, "0o640"), (0o600, "0o600")])
+def test_quickstart_closes_an_env_everyone_can_read(name, mode, after, tmp_path):
+    r, d, _ = _quickstart(name, tmp_path, [])
+    (d / ".env").chmod(mode)
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0 and oct((d / ".env").stat().st_mode & 0o777) == after, r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_rebuilds_its_caddy_once_a_week(name, tmp_path):
+    # Было: слой apk upgrade брался из кэша, и caddy не получал исправлений Alpine до смены файла
+    c = _caddy_dir(tmp_path, OLD_CADDY)
+    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+    assert r.returncode == 0 and _caddy_up(c, "--build") in log, r.stderr
+    text = (c / "compose.yml").read_text()
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+    assert r.returncode == 0 and f"@{c.as_posix()}" not in log, r.stderr
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={**extra, "CADDY_WEEK": "2026-01"})
+    assert r.returncode == 0 and _caddy_up(c, "--build") in log, r.stderr
+    assert (c / "compose.yml").read_text() == text and not list(c.glob("compose.yml.*"))
+
+
+def _code(name: str) -> list[str]:
+    """Код quickstart без комментариев и текстов сообщений."""
+    s = (ROOT / "ops" / name).read_text(encoding="utf-8")
+    s = "\n".join(x for x in s[s.index("\nset -eu\n"):].splitlines() if not x.lstrip().startswith("#"))
+    s = re.sub(r"[ \t]+# .*", "", s)
+    s = re.sub(r"""(die|say|echo|dump_warn|BACK=|stay=) ?"(?:[^"\\]|\\.|(?<=C )"\$DIR")*\"""", r"\1 MSG", s)
+    s = re.sub(r"""printf '(?:[^']|'"'"')*'""", "printf MSG", s)
+    s = re.sub(r"<[^<>]*caddy[^<>]*>", "<caddy>", s)
+    return re.sub(r"[ \t]+", " ", s).splitlines()
+
+
+def test_both_quickstarts_have_the_same_logic():
+    assert _code("quickstart.sh") == _code("quickstart-ru.sh")

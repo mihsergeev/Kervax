@@ -30,7 +30,7 @@
 #   --domain <name>      domain instead of <IP>.sslip.io
 #   --local-ca           local network: caddy's internal CA instead of Let's Encrypt,
 #                        the LAN address instead of sslip.io (docs/install.md)
-#   --allow-ips "A B"    let only these addresses reach the panel (see below)
+#   --allow-ips "A B"    let only these addresses reach the panel (on an installed one: a new list)
 #   --build              build images from source instead of pulling from GHCR
 #                        (a repeated run keeps building)
 #   --no-build           a repeated run after --build: the images from GHCR again
@@ -102,6 +102,14 @@ case "$DIR" in
     *) DIR="$(pwd 2>/dev/null || echo /root)/$DIR" ;;
 esac
 cd / || die "could not change to /"
+[ "$DIR" = / ] || DIR=${DIR%/}
+
+# The released images are amd64 only: said before Docker or anything else is downloaded.
+case "$(uname -m)" in
+    x86_64|amd64) ;;
+    *) [ "$BUILD" = 1 ] || [ -f "$DIR/.env" ] || die "the released images are for amd64 (x86_64) only, and this server is $(uname -m).
+  Take an amd64 server. A build from source (--build) is not tested on other processors" ;;
+esac
 
 # ── 1. Ports ─────────────────────────────────────────────────────────────────
 # Caddy needs ports 80/443 to obtain a certificate. A busy port is the most common
@@ -136,6 +144,33 @@ case "$compose_ver" in
             die "Docker Compose 2.23.1 or newer is required, this one is $compose_ver: update the docker-compose-plugin package" ;;
 esac
 
+# compose names a project after its directory: /opt/kervax and /srv/kervax are both "kervax". A
+# panel started from the second one took the containers of the first and came up empty, while the
+# data stayed in the first directory. Checked before anything is changed.
+name=$(grep '^COMPOSE_PROJECT_NAME=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)
+[ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
+other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
+    --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | sort -u)
+here=$(readlink -f "$DIR" || echo "$DIR")
+for d in $other; do
+    [ "$(readlink -f "$d" || echo "$d")" != "$here" ] || other=""
+done
+if [ -f "$DIR/.env" ]; then
+    # the directory was moved here together with its .env: the containers are this panel's own
+    for d in $other; do [ -f "$d/.env" ] || other=""; done
+elif [ -z "$other" ] && [ "$name" = kervax ] && [ "$here" != /opt/kervax ] && [ -f /opt/kervax/.env ]; then
+    other=/opt/kervax    # stopped with docker compose down
+fi
+if [ -n "$other" ]; then
+    other=$(printf '%s\n' "$other" | head -n 1)
+    die "a panel is already installed in $other, and docker compose would mix the two up
+  (it names a project after the directory: $name). Nothing was changed.
+  To upgrade that panel:  run this with --dir $other
+  To move it to $DIR:  cd $other && docker compose down && cd / && mv $other $DIR
+    and run this again with --dir $DIR
+  A second panel next to it needs a directory of another name, for example --dir ${DIR}2"
+fi
+
 # ── 3. Domain ────────────────────────────────────────────────────────────────
 # A repeated run (an upgrade: quickstart without arguments) keeps what the first one
 # chose. Otherwise a panel installed with --local-ca was switched back to Let's Encrypt
@@ -159,15 +194,23 @@ if [ -f "$DIR/.env" ]; then
     # The domain the first run wrote. A value edited by hand is cleaned of quotes and of the CR of a
     # Windows editor; anything else odd in it only gets a warning below: it goes into no sed, awk or
     # command text here, and caddy takes it from .env as before
+    env_domain=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/^[\"']//; s/[\"']\$//")
     if [ -z "$DOMAIN" ]; then
-        DOMAIN=$(grep '^KERVAX_DOMAIN=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/^[\"']//; s/[\"']\$//")
+        DOMAIN=$env_domain
         [ -z "$DOMAIN" ] || DOMAIN_FROM_ENV=1
+    elif [ -n "$env_domain" ] && [ "$DOMAIN" != "$env_domain" ]; then
+        # the first run writes the domain once. Changing it here would leave every agent on the old address
+        die "this panel is installed as $env_domain, --domain does not change that. Run this without --domain;
+  to give the panel another name see docs/install.md (Your own domain)"
     fi
     # compose passes the panel's secrets as files made from .env (secrets: environment) and refuses
     # to start the panel when a line of them is missing: said now, before any file is replaced
     for k in KERVAX_JWT_SECRET KERVAX_ADMIN_PASSWORD KERVAX_DB_PASSWORD; do
         grep -Eq "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*=" "$DIR/.env" ||
             die "$DIR/.env has no $k line, the panel cannot start without it. Put it back (docs/install.md, Secrets) and run this again"
+        grep -Eq "^[[:space:]]*(export[[:space:]]+)?${k}[[:space:]]*=[[:space:]\"']*[^[:space:]\"']" "$DIR/.env" ||
+            die "$DIR/.env has an empty $k: a first run that was cut short leaves it so. If no panel ever ran
+  from here, remove $DIR/.env and run this again; otherwise put the value back"
     done
 fi
 if [ -z "$DOMAIN" ] && [ "$LOCAL_CA" = "1" ]; then
@@ -200,6 +243,10 @@ if ! valid_host "$DOMAIN"; then
     echo "  The upgrade goes on with it, caddy takes it from .env as before. If the panel does not open, fix it there."
 fi
 
+# The week number: the layers of OS packages (caddy, --build) are rebuilt when it changes.
+KERVAX_DEPS_EPOCH=$(date -u +%G-%V)
+export KERVAX_DEPS_EPOCH
+
 # ── 4. Caddy ─────────────────────────────────────────────────────────────────
 # --ipv6 here is not cosmetic. In an IPv4-only network docker forwards IPv6
 # connections through its own userland proxy, and caddy then sees the bridge gateway
@@ -230,6 +277,10 @@ services:
     pull_policy: build
     build:
       context: .
+      args:
+        DEPS_EPOCH: ${KERVAX_DEPS_EPOCH:-}
+      labels:
+        kervax.deps-epoch: ${KERVAX_DEPS_EPOCH:-}
       dockerfile_inline: |
         FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
         FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
@@ -237,12 +288,15 @@ services:
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
               --replace golang.org/x/net=golang.org/x/net@v0.65.0 \
-              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0 && \
+              go clean -cache -modcache
         FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        ARG DEPS_EPOCH
         RUN apk upgrade --no-cache
         COPY --from=build /out/caddy /usr/bin/caddy
         CMD ["caddy", "docker-proxy"]
     restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
     ports: __PORTS__
     environment:
       CADDY_INGRESS_NETWORKS: caddy
@@ -254,6 +308,7 @@ services:
   docker-api:
     image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
     restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
     user: "65534:__DGID__"
     read_only: true
     mem_limit: 64M
@@ -297,6 +352,7 @@ caddy_ours() {
               --replace golang.org/x/net=golang.org/x/net@v0.62.0
               --replace golang.org/x/net=golang.org/x/net@v0.64.0 \
               --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
     networks: [caddy]
       - -allowHEAD=^/_ping$$
       - -allowGET=^/(v[0-9.]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9_.-]+)?)$$
@@ -310,6 +366,36 @@ OLD
     )
 }
 
+# The docker network the panel joins for caddy (KERVAX_CADDY_NETWORK). caddy of this script looks for
+# sites in "caddy"; someone else's may look in another one, and the panel in "caddy" would then be
+# up and unreachable. A name of your own in .env or in the environment of this script stays.
+CADDY_NET=${KERVAX_CADDY_NETWORK:-}
+if [ -z "$CADDY_NET" ] && [ -f "$DIR/.env" ]; then
+    CADDY_NET=$(grep '^KERVAX_CADDY_NETWORK=' "$DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d "\r\"' ")
+fi
+CADDY_NET=${CADDY_NET:-caddy}
+caddy_network() {   # the network that caddy $1 looks in, if it is not "caddy"
+    [ "$CADDY_NET" = caddy ] || return 0
+    nets=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
+        | sed -n 's/^CADDY_INGRESS_NETWORKS=//p' | tr ',' ' ')
+    if [ -z "$nets" ]; then
+        nets=$(docker inspect -f '{{range $n, $v := .NetworkSettings.Networks}}{{$n}} {{end}}' "$1" 2>/dev/null \
+            | tr ' ' '\n' | grep -vx -e bridge -e host -e none -e '' | tr '\n' ' ')
+        case "${nets% }" in *' '*) many=1 ;; *) many=0 ;; esac
+    else
+        many=0
+    fi
+    case " $nets " in *" caddy "*) return 0 ;; esac
+    if [ -z "$nets" ] || [ "$many" = 1 ]; then
+        say "WARNING: could not tell which docker network this caddy looks for sites in"
+        echo "  Its networks: ${nets:-none of its own}. The panel joins 'caddy'. If it does not open, put the right"
+        echo "  one into KERVAX_CADDY_NETWORK in $DIR/.env and run this script again."
+        return 0
+    fi
+    CADDY_NET=$(echo "$nets" | awk '{ print $1 }')
+    echo "  It looks in the network '$CADDY_NET': the panel joins that one."
+}
+
 # A repeated run updates caddy too, when it is ours: the compose file in $CADDY_DIR that this
 # script wrote, and the running caddy started from it. Otherwise the caddy of the first install
 # stayed as it was for good. Someone else's caddy is not touched, only named.
@@ -319,13 +405,15 @@ caddy_wd=$(printf '%s\n' "$caddy_line" | cut -d' ' -f3-)
 if [ -n "$caddy_line" ] && { [ "$caddy_wd" != "$CADDY_DIR" ] || ! caddy_ours; }; then
     say "WARNING: caddy-docker-proxy is running, but not from this script's $CADDY_DIR/compose.yml"
     echo "  (${caddy_wd:-started outside docker compose}). It is not updated here: keep it up to date"
-    echo "  yourself, the panel only needs its 'caddy' network."
+    echo "  yourself, the panel only needs the docker network it looks for sites in."
+    caddy_network "${caddy_line%% *}"
+    NET_IPV6=$(docker network inspect "$CADDY_NET" -f '{{.EnableIPv6}}' 2>/dev/null || true)
     if [ "$NET_IPV6" != "true" ] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-        say "NOTE: the caddy network has no IPv6 and this host has a public one"
+        say "NOTE: the docker network $CADDY_NET has no IPv6 and this host has a public one"
         echo "  An IPv6 client then reaches caddy from the bridge gateway, and the IP"
         echo "  allow-list cannot stop it. Either publish caddy's ports on 0.0.0.0 only,"
         echo "  or recreate the network with IPv6 (stop every stack in it, then"
-        echo "  docker network rm caddy && docker network create --ipv6 caddy)."
+        echo "  docker network rm $CADDY_NET && docker network create --ipv6 $CADDY_NET)."
     fi
 elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
     say "WARNING: caddy-docker-proxy is not running, and $CADDY_DIR/compose.yml is not this script's"
@@ -334,7 +422,11 @@ elif [ -s "$CADDY_DIR/compose.yml" ] && ! caddy_ours; then
 else
     mkdir -p "$CADDY_DIR"
     caddy_write "$CADDY_DIR/compose.yml.new"
-    if [ -s "$CADDY_DIR/compose.yml" ] && cmp -s "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"; then
+    # rebuilt when the file changed or was last built in another week: the Alpine packages of the image
+    # are upgraded once a week then, the build cache keeps the rest
+    caddy_week=$(docker image inspect -f '{{index .Config.Labels "kervax.deps-epoch"}}' \
+        "$(sed -n 's/^    image: \(local\/.*\)/\1/p' "$CADDY_DIR/compose.yml.new")" 2>/dev/null || true)
+    if [ "$caddy_week" = "$KERVAX_DEPS_EPOCH" ] && cmp -s "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml"; then
         rm -f "$CADDY_DIR/compose.yml.new"
         caddy_build=""
     else
@@ -465,48 +557,86 @@ fi
 cd "$DIR"
 
 # ── 6. Configuration ─────────────────────────────────────────────────────────
-# The set of overlays is decided HERE because it has to be written into .env (below).
-if [ "$BUILD" = "1" ]; then
-    COMPOSE_LIST="compose.yml:compose.caddy.yml"
-else
-    COMPOSE_LIST="compose.yml:compose.ghcr.yml:compose.caddy.yml"
-fi
-[ "$LOCAL_CA" = "1" ] && COMPOSE_LIST="$COMPOSE_LIST:compose.localca.yml"
+# The set of overlays is decided HERE because it has to be written into .env (below). An installed
+# panel keeps its own set and order - scale mode, files of yours - and only the overlays this
+# script answers for are switched: released images or a build, caddy, the internal CA.
+env_get() { grep "^$1=" .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed "s/[[:space:]]#.*//; s/^[\"']//; s/[\"']\$//"; }
+OLD_LIST=$(env_get COMPOSE_FILE || true)
+case "$OLD_LIST" in
+    *[!A-Za-z0-9._/:@+=,-]*) die "COMPOSE_FILE in $DIR/.env has characters this script cannot pass on: $OLD_LIST
+  Use plain file names separated by colons. The containers were not touched" ;;
+esac
+COMPOSE_LIST=compose.yml
+[ "$BUILD" = "1" ] || COMPOSE_LIST="$COMPOSE_LIST:compose.ghcr.yml"
+[ "$LOCAL_CA" = "1" ] && localca=compose.localca.yml || localca=""
+for f in $(echo "$OLD_LIST" | tr ':' ' ') compose.caddy.yml $localca; do
+    case "$f" in
+        compose.ghcr.yml|compose.ghcr-scale.yml) continue ;;
+        compose.scale.yml) [ "$BUILD" = "1" ] || f="$f:compose.ghcr-scale.yml" ;;
+    esac
+    case ":$COMPOSE_LIST:" in *":$f:"*) ;; *) COMPOSE_LIST="$COMPOSE_LIST:$f" ;; esac
+done
 FILES=$(printf -- '-f %s ' $(echo "$COMPOSE_LIST" | tr ':' ' '))
 
+# One KEY=value of .env: replaced in place, added at the end when missing. The value reaches awk
+# through the environment, never the text of a program (sed "s|..|$2|" ran a crafted value as a
+# command). The new text is written whole next to .env, with its owner and mode, and renamed over it.
+ENV_FILE=.env
+set_env() {
+    if cp -p "$ENV_FILE" "$ENV_FILE.new" && K="$1" V="$2" awk '
+            index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next } { print }
+            END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }' "$ENV_FILE" > "$ENV_FILE.new" &&
+            [ "$(wc -l < "$ENV_FILE.new")" -ge "$(wc -l < "$ENV_FILE")" ]; then
+        mv -f "$ENV_FILE.new" "$ENV_FILE"
+    else
+        rm -f "$ENV_FILE.new"
+        die "could not write $1 into $DIR/.env, it stays as it was: is there free space?"
+    fi
+}
 UPGRADE=0
 OLD_VER=""
+IPS_CHANGED=0
 if [ -f .env ]; then
-    say ".env already exists — leaving it as is"
+    say ".env already exists — its secrets stay as they are"
     # the release the panel runs until the start below (its database is dumped below)
     UPGRADE=1
     OLD_VER=$(grep '^KERVAX_VERSION=' .env | tail -n 1 | cut -d= -f2-)
     printf '%s\n' "$OLD_VER" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' || OLD_VER=""
+    case "$(stat -c %a .env)" in
+        *0) ;;
+        *) chmod o-rwx .env
+           echo "  every user of this server could read it, now only its owner and group can" ;;
+    esac
     # compose needs a KERVAX_BACKUP_KEY line (secrets: environment), an empty one will do, and installs
-    # older than 1.8.27 have none. Appended in place: the rest of .env, its mode and inode stay
+    # older than 1.8.27 have none
     if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?KERVAX_BACKUP_KEY[[:space:]]*=' .env; then
-        { [ -z "$(tail -c 1 .env)" ] || echo; echo 'KERVAX_BACKUP_KEY='; } >> .env
+        set_env KERVAX_BACKUP_KEY ""
         echo "  an empty KERVAX_BACKUP_KEY= added to it (compose needs the line)"
+    fi
+    # --allow-ips replaces the list (written below, after the dump); without it the list of .env is in
+    # force, and the checks and messages at the end go by it
+    OLD_IPS=$(env_get KERVAX_ALLOW_IPS)
+    if [ -n "$ALLOW_IPS" ] && [ "$ALLOW_IPS" != "$OLD_IPS" ]; then
+        IPS_CHANGED=1
+    else
+        ALLOW_IPS=$OLD_IPS
     fi
 else
     say "Writing .env with random secrets"
-    # 0600 from the start: with the default umask the copy was readable by everyone until
-    # the chmod below, and the secrets go into it in between
-    (umask 077 && cp .env.example .env)
+    # Filled in under another name and renamed when complete: a run cut short or a full disk left an
+    # .env with empty values, and the next run took it for a finished one. 0600 from the start: with
+    # the default umask the copy was readable by everyone
+    (umask 077 && cp .env.example .env.first) || die "could not write $DIR/.env.first: is there free space?"
+    ENV_FILE=.env.first
     ADMIN_PW=$(openssl rand -base64 18)
-    # The value reaches awk through the environment, never the text of a program (sed "s|..|$2|"
-    # ran a crafted value as a command). The copy is 0600 too, and .env keeps its inode and mode.
-    set_env() {
-        (umask 077 && K="$1" V="$2" awk 'index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next }
-            { print }' .env > .env.new) && cat .env.new > .env && rm -f .env.new
-    }
     set_env KERVAX_ADMIN_PASSWORD "$ADMIN_PW"
     set_env KERVAX_JWT_SECRET "$(openssl rand -hex 32)"
     set_env KERVAX_DB_PASSWORD "$(openssl rand -hex 24)"
     set_env KERVAX_DOMAIN "$DOMAIN"
     set_env KERVAX_PANEL_URL "https://$DOMAIN"
     set_env KERVAX_ALLOW_IPS "$ALLOW_IPS"
-    chmod 600 .env
+    mv -f .env.first .env
+    ENV_FILE=.env
 fi
 
 # Before an upgrade the database is dumped: the backend migrates it at start (alembic upgrade
@@ -650,20 +780,13 @@ fi
 # without the caddy network and its labels — the panel silently disappears from its
 # domain. That is exactly what the documented upgrade command does, since it carries
 # no -f flags.
-if grep -q '^COMPOSE_FILE=' .env; then
-    sed -i "s|^COMPOSE_FILE=.*|COMPOSE_FILE=$COMPOSE_LIST|" .env
-else
-    printf 'COMPOSE_FILE=%s\n' "$COMPOSE_LIST" >> .env
-fi
+set_env COMPOSE_FILE "$COMPOSE_LIST"
+echo "  COMPOSE_FILE=$COMPOSE_LIST"
 
 # KERVAX_VERSION is written ALWAYS as well: it pins the images (compose.ghcr.yml) to the
 # release checked out above. Without it they follow latest, and the panel's files and
 # images drift apart.
-if grep -q '^KERVAX_VERSION=' .env; then
-    sed -i "s|^KERVAX_VERSION=.*|KERVAX_VERSION=${TAG#v}|" .env
-else
-    printf 'KERVAX_VERSION=%s\n' "${TAG#v}" >> .env
-fi
+set_env KERVAX_VERSION "${TAG#v}"
 
 # KERVAX_PROXY_GATEWAY is written ALWAYS too. The caddy overlay allows that one
 # address so a local probe works: the agent checks a whitelisted site from inside
@@ -671,13 +794,17 @@ fi
 # gateway of its network rather than the loopback. One address, never the whole
 # 172.16.0.0/12 - a range there would also let in every neighbouring container and,
 # on an IPv4-only network, every IPv6 client.
-PROXY_GW=$(docker network inspect caddy \
+PROXY_GW=$(docker network inspect "$CADDY_NET" \
     -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' 2>/dev/null \
     | sed 's/ *$//')
-if grep -q '^KERVAX_PROXY_GATEWAY=' .env; then
-    sed -i "s|^KERVAX_PROXY_GATEWAY=.*|KERVAX_PROXY_GATEWAY=$PROXY_GW|" .env
-else
-    printf 'KERVAX_PROXY_GATEWAY=%s\n' "$PROXY_GW" >> .env
+set_env KERVAX_PROXY_GATEWAY "$PROXY_GW"
+net=$(env_get KERVAX_CADDY_NETWORK)
+[ "${net:-caddy}" = "$CADDY_NET" ] || set_env KERVAX_CADDY_NETWORK "$CADDY_NET"
+if [ "$IPS_CHANGED" = 1 ]; then
+    set_env KERVAX_ALLOW_IPS "$ALLOW_IPS"
+    say "KERVAX_ALLOW_IPS in .env is changed on --allow-ips"
+    echo "  before: ${OLD_IPS:-(empty, open to everyone)}"
+    echo "  now:    $ALLOW_IPS"
 fi
 
 # ── 7. Start ─────────────────────────────────────────────────────────────────
@@ -719,7 +846,6 @@ up_failed() {
 STOPPED=""
 DB_CHANGED=0
 db_changed && DB_CHANGED=1
-EPOCH=$(date -u +%G-%V)
 # shellcheck disable=SC2086  # $FILES is a list of words
 if [ "$BUILD" = "1" ]; then
     say "Building images from source (a few minutes, needs about 2 GB of RAM)"
@@ -727,16 +853,16 @@ if [ "$BUILD" = "1" ]; then
     # apk in the frontend) is rebuilt once a week, the build cache keeps everything else
     if [ "$DB_CHANGED" = 1 ]; then
         # the build and the db image before the stop: the panel keeps running meanwhile
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES build </dev/null || die "the build failed"
+        docker compose $FILES build </dev/null || die "the build failed"
         img=$(docker compose $FILES config --images db </dev/null 2>/dev/null | head -n 1)
         if [ -z "$img" ] || [ -z "$(docker image inspect -f '{{.Id}}' "$img" </dev/null 2>/dev/null)" ]; then
             docker compose $FILES pull db </dev/null \
                 || die "the database image could not be pulled - the running panel was not stopped"
         fi
         stop_db_clients
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d || up_failed
+        docker compose $FILES up -d || up_failed
     else
-        env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --build || die "the build failed"
+        docker compose $FILES up -d --build || die "the build failed"
     fi
 else
     say "Pulling released images from GHCR"
@@ -752,6 +878,28 @@ else
         docker compose $FILES up -d --pull always || die "startup failed (the images of a release appear a few minutes after its tag)"
     fi
 fi
+
+# Without scale mode the backend runs the scheduler itself. A scheduler container left from scale mode is
+# in no compose file then: `up` passes it by, it stays on the old code and holds the lock, and the
+# new release never sends alerts. Only that container goes: --remove-orphans would also take the
+# containers of other people's files that were started under the same project.
+# shellcheck disable=SC2086  # $FILES is a list of words
+drop_old_scheduler() {
+    svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null) || return 0
+    if [ -z "$svcs" ] || printf '%s\n' "$svcs" | grep -qx scheduler; then return 0; fi
+    ct=$(db_container) && [ -n "$ct" ] || return 0
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ct" </dev/null 2>/dev/null)
+    [ -n "$project" ] || return 0
+    for ct in $(docker ps -aq --filter "label=com.docker.compose.project=$project" \
+            --filter label=com.docker.compose.service=scheduler </dev/null); do
+        docker inspect -f '{{json .Config.Cmd}}' "$ct" </dev/null 2>/dev/null | grep -qF app.scheduler_run || continue
+        say "Removing the scheduler container left from scale mode ($ct)"
+        echo "  It is not in COMPOSE_FILE, so it kept running the previous release. The backend does its work now."
+        echo "  For scale mode again: add compose.scale.yml to COMPOSE_FILE in $DIR/.env and run this script."
+        docker stop -t 60 "$ct" </dev/null >/dev/null && docker rm "$ct" </dev/null >/dev/null || echo "  could not remove it: docker rm -f $ct"
+    done
+}
+drop_old_scheduler
 
 sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR" $FILES || die "proxy peer snapshot could not be refreshed"
 say "Waiting for the panel to answer"
@@ -778,8 +926,8 @@ while [ $i -lt 90 ]; do
     sleep 2
 done
 
-# The public address is only checked when the panel is open to everyone: otherwise a
-# request from the server is doomed (see above). It doubles as a certificate check.
+# The public address, which doubles as a certificate check. With an allow-list a request from the
+# server is doomed (see above), except for the agents' paths: caddy lets everyone in there.
 CADDY_CT=$(docker ps --format '{{.Names}} {{.Image}}' | grep caddy-docker-proxy | head -1 | cut -d' ' -f1)
 
 # Local network: the root of caddy's internal CA goes to data/panel-ca.crt. The panel
@@ -817,16 +965,16 @@ if [ "$LOCAL_CA" = "1" ]; then
     fi
 fi
 
+health=/api/health
+[ -z "$ALLOW_IPS" ] || health=/api/agent/install.sh
 code=""
-if [ -z "$ALLOW_IPS" ]; then
-    i=0
-    while [ $i -lt 30 ]; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' $CURL_CA "https://$DOMAIN/api/health" --max-time 5 || true)
-        [ "$code" = "200" ] && break
-        i=$((i + 1))
-        sleep 2
-    done
-fi
+i=0
+while [ $i -lt 30 ]; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' $CURL_CA "https://$DOMAIN$health" --max-time 5 || true)
+    [ "$code" = "200" ] && break
+    i=$((i + 1))
+    sleep 2
+done
 
 # Let's Encrypt counts issuances per SET of names: five for the same name per 168
 # hours. Reinstalling the panel while deleting the caddy directory throws away the
@@ -847,16 +995,17 @@ if [ "$RATE_LIMITED" = "1" ]; then
     printf '  or wait for the limit to lift. The exact time is in the log:\n'
     printf '    docker logs %s | grep rateLimited\n' "$CADDY_CT"
     printf '  For the future: do not delete /srv/caddy/data — the certificates live there.\n'
-elif [ "$ready" = "1" ] && { [ -z "$ALLOW_IPS" ] && [ "$code" = "200" ] || [ -n "$ALLOW_IPS" ]; }; then
+elif [ "$ready" = "1" ] && [ "$code" = "200" ]; then
     printf '  The panel is ready:  \033[1mhttps://%s\033[0m\n' "$DOMAIN"
     if [ -n "$ALLOW_IPS" ]; then
         printf '  Open it from the allowed addresses: %s\n' "$ALLOW_IPS"
         printf '  From the server itself it deliberately does not answer — it is not on the list.\n'
     fi
 elif [ "$ready" = "1" ]; then
-    printf '  The panel works, but https has not answered yet (the first certificate\n'
+    printf '  The panel works, but does not open over https yet (curl: %s; the first certificate\n' "${code:-000}"
     printf '  takes up to a minute). Address: https://%s\n' "$DOMAIN"
-    printf '  If nothing appears in a couple of minutes: docker compose %s logs caddy --tail=50\n' "$FILES"
+    printf '  If it does not open in a couple of minutes: docker logs %s --tail=50\n' "${CADDY_CT:-<caddy container>}"
+    printf '  caddy must look for sites in the docker network %s (KERVAX_CADDY_NETWORK in .env)\n' "$CADDY_NET"
 else
     printf '  The containers are up, but the panel does not answer from the inside yet.\n'
     printf '  Address: https://%s\n' "$DOMAIN"
@@ -891,6 +1040,39 @@ if [ "$LOCAL_CA" = "1" ]; then
             printf '  The name %s must resolve on every agent machine and on your computer:\n' "$DOMAIN"
             printf '  local DNS or a line in /etc/hosts (see docs/install.md).\n' ;;
     esac
+fi
+# An allow-list without the address of whoever runs this is most often a mistake. sudo drops
+# SSH_CONNECTION, the parent processes still have it.
+ssh_from() {
+    p=$$
+    while [ "${p:-0}" -gt 1 ]; do
+        from=$(tr '\0' '\n' 2>/dev/null < "/proc/$p/environ" | sed -n 's/^SSH_CONNECTION=\(::ffff:\)\{0,1\}\([^ ]*\) .*/\2/p' | head -n 1)
+        [ -z "$from" ] || { printf '%s\n' "$from"; return 0; }
+        p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null || true)
+    done
+}
+ip_listed() {       # is address $1 in list $2 (yes also for IPv6 networks, which are not computed here)
+    A="$1" L="$2" awk '
+        function num(s, p) { split(s, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+        BEGIN {
+            a = ENVIRON["A"]; n = split(ENVIRON["L"], l, " ")
+            for (i = 1; i <= n; i++) {
+                split(l[i], c, "/")
+                if (c[1] == a || (a ~ /:/ && l[i] ~ /:.*\//)) exit 0
+                if (a ~ /:/ || l[i] ~ /:/ || c[2] == "") continue
+                size = 2 ^ (32 - c[2])
+                if (int(num(c[1]) / size) == int(num(a) / size)) exit 0
+            }
+            exit 1
+        }'
+}
+if [ -n "$ALLOW_IPS" ]; then
+    me=$(ssh_from || true)
+    if [ -n "$me" ] && ! ip_listed "$me" "$ALLOW_IPS"; then
+        printf '\n\033[33m  WARNING: you are connected from %s, and the list does not let it in:\n' "$me"
+        printf '  the panel will not open from there. To add it, run this script again:\n'
+        printf '    ... | sudo sh -s -- --allow-ips "%s %s"\033[0m\n' "$ALLOW_IPS" "$me"
+    fi
 fi
 if [ -z "$ALLOW_IPS" ] && [ "$LOCAL_CA" = "1" ]; then
     printf '\n\033[33m  WARNING: the whole local network reaches the panel, only the password\n'

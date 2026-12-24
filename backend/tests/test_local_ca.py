@@ -126,7 +126,7 @@ def test_quickstart_local_ca(name):
     s = src(ROOT / "ops" / name)
     assert "\r" not in s
     assert "--local-ca) LOCAL_CA=1; shift ;;" in s
-    assert '[ "$LOCAL_CA" = "1" ] && COMPOSE_LIST="$COMPOSE_LIST:compose.localca.yml"' in s
+    assert '[ "$LOCAL_CA" = "1" ] && localca=compose.localca.yml || localca=""' in s
     # повторный запуск (обновление) не переключает панель обратно на Let's Encrypt
     assert "grep -q '^COMPOSE_FILE=.*compose\\.localca\\.yml' \"$DIR/.env\" && LOCAL_CA=1" in s
     # адрес - IP в локалке (src из маршрута), а не публичный через ipify
@@ -136,7 +136,7 @@ def test_quickstart_local_ca(name):
     assert ('docker exec "$CADDY_CT" cat /data/caddy/pki/authorities/local/root.crt </dev/null' in s)
     assert 'CA_FILE="$DIR/data/panel-ca.crt"' in s
     # https проверяется этим корнем, а не пропускается и не -k
-    assert "$CURL_CA \"https://$DOMAIN/api/health\"" in s
+    assert "$CURL_CA \"https://$DOMAIN$health\"" in s
     assert "curl -k" not in s and "--insecure" not in s
     # CADDY_CT нужен до чтения корня
     assert s.index("CADDY_CT=$(docker ps") < s.index('docker exec "$CADDY_CT"')
