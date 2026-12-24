@@ -401,7 +401,8 @@ func TestBackupBusHung(t *testing.T) {
 	os.WriteFile(filepath.Join(bin, "restic"), []byte("#!/bin/sh\necho restic 0.18.0\n"), 0o755)
 	os.WriteFile(filepath.Join(prom, "b.prom"), []byte("restic_last_backup_timestamp 1700000000\nrestic_last_backup_success 0\n"), 0o644)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	oB, oD, oDs, oP := resticBins, backupUnitDir, backupUnitDirs, resticPromDirs
+	oB, oD, oDs, oP, oR := resticBins, backupUnitDir, backupUnitDirs, resticPromDirs, systemdRunDir
+	systemdRunDir = d
 	resticBins, backupUnitDir, backupUnitDirs, resticPromDirs = []string{filepath.Join(bin, "restic")}, units, []string{units}, []string{prom}
 	reset := func() {
 		busAsk.Lock()
@@ -409,7 +410,10 @@ func TestBackupBusHung(t *testing.T) {
 		busAsk.Unlock()
 	}
 	reset()
-	t.Cleanup(func() { resticBins, backupUnitDir, backupUnitDirs, resticPromDirs = oB, oD, oDs, oP; reset() })
+	t.Cleanup(func() {
+		resticBins, backupUnitDir, backupUnitDirs, resticPromDirs, systemdRunDir = oB, oD, oDs, oP, oR
+		reset()
+	})
 
 	// юнита в файлах нет, но restic с метрикой - уже бэкап: последний прогон упал
 	bi, known := collectBackup()
@@ -445,6 +449,20 @@ func TestBackupBusHung(t *testing.T) {
 	if bi, known = collectBackup(); known || bi.ServiceResult != "exit-code" || bi.TsSource != "systemd" || bi.LastBackupTs != ts {
 		t.Errorf("прежний итог потерян: %v %+v", known, bi)
 	}
+	// systemctl есть, а systemd не запущен (контейнер): отвечает сразу ошибкой, это не молчание
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\necho 'System has not been booted with systemd' >&2\nexit 1\n"), 0o755)
+	backupRun.service = ""
+	reset()
+	if _, known = collectBackup(); known {
+		t.Error("systemd работает, но не ответил об итоге, а пометки нет")
+	}
+	systemdRunDir = filepath.Join(d, "no")
+	if bi, known = collectBackup(); !known || bi == nil || !bi.Configured || bi.TsSource != "" {
+		t.Errorf("systemd не запущен: %v %+v", known, bi)
+	}
+	systemdRunDir = d
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755)
+	reset()
 	// ни юнита, ни метрики: есть ли бэкап, без systemd не сказать
 	os.RemoveAll(units)
 	os.RemoveAll(prom)
