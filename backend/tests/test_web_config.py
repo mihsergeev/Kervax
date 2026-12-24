@@ -142,10 +142,13 @@ def test_case_inside_substitution_opens_its_patterns():
     """bash 4.2 (CentOS 7) принимает ")" шаблона case за конец $( ), если case там не первое слово: helper не
     разбирается целиком"""
     bad = re.compile(r"\$\((?!\s*case\b)[^#]*\bcase\b.*?\bin\s+[^(\s][^()]*\)")
-    assert bad.search('out=$({ case "$1" in a|b) "$@" ;; esac; })')
+    done = re.compile(r"\$\((?![^()]*\bcase\b)[^()]*\)")  # закрытая подстановка без case внутри: дальше уже не она
+    assert bad.search(done.sub("", 'out=$({ case "$1" in a|b) "$@" ;; esac; })'))
+    assert bad.search(done.sub("", 'out=$(x=$(id); case "$x" in a|b) y ;; esac)'))
+    assert not bad.search(done.sub("", 'err=$(cmd 2>&1) || { case "$err" in *no*) false ;; esac; }'))
     for f in (Path(__file__).resolve().parents[2] / "agent").glob("*.sh"):
         for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-            assert line.lstrip().startswith("#") or not bad.search(line), f"{f.name}:{n}: {line.strip()[:120]}"
+            assert line.lstrip().startswith("#") or not bad.search(done.sub("", line)), f"{f.name}:{n}: {line.strip()[:120]}"
 
 
 def test_installers_swap_helpers_in_with_mv():
