@@ -208,6 +208,59 @@ async def test_a_day_of_silence_is_an_alert(tmp_path, monkeypatch):
         await engine.dispose()
 
 
+@pytest.mark.parametrize("why", ["mutes", "agent", "dev", "alive"])
+async def test_close_is_said_only_when_the_source_answered(tmp_path, monkeypatch, why):
+    """Источники глушат, агента откатили, сервер стал сервером разработки - отбоя нет, ожили - есть"""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        now = datetime.now(timezone.utc) + timedelta(days=1)
+        ok = _rep(now)["disks"][0] | {"used": 40 * GB, "avail": 60 * GB}
+        src = ("llm", "services") if why == "dev" else ("backup", "llm")
+        async with factory() as s:
+            await s.execute(update(Server).values(backup_not_required=False))
+            await s.commit()
+
+        def rep(t, blind=True, **kw):
+            return _rep(t, disks=[ok], backup=None, **(_late(t, 30, *src) if blind else {}), **kw)
+
+        now = await _open(factory, cfg, now, rep)
+        assert (await _server(factory)).alert_state.get(uncollected.KIND) == 1
+        n, new = len(sent), {"mutes": {"alert_mutes": ["backup_failed", "backup_stale", "llm"]}, "dev": {"alert_mode": "dev"}}
+        if why in new:
+            async with factory() as s:
+                await s.execute(update(Server).values(**new[why]))
+                await s.commit()
+        last = {"agent": lambda t: rep(t, False) | {"agent_version": "2.82"}, "alive": lambda t: rep(t, False)}.get(why, rep)
+        await _open(factory, cfg, now, last)
+        assert not (await _server(factory)).alert_state.get(uncollected.KIND)
+        assert len([x for x in sent[n:] if "снова собирает" in str(x)]) == (why == "alive"), sent[n:]
+    finally:
+        await engine.dispose()
+
+
+def test_dev_server_is_silent_about_apps_only():
+    def srv(mode, *src):
+        return Server(name="d", alert_mode=mode, alert_mutes=[], last_report=_late(datetime.fromtimestamp(10**9, timezone.utc), 30, *src))
+
+    assert uncollected.condition(srv("dev", "llm", "services"), {}, 10**9) is None
+    assert uncollected.condition(srv("prod", "llm", "services"), {}, 10**9)[1]["sig"] == ["llm", "services"]
+    assert uncollected.condition(srv("dev", "llm", "disks", "backup"), {}, 10**9)[1]["sig"] == ["backup", "disks"]
+
+
+def test_words_of_many_dumps_are_dropped(monkeypatch):
+    """Маска слов стоит дорого: тысячи дампов от злой ноды держали прием десять секунд"""
+    from app import backup_state, secret_masks
+
+    calls = []
+    real = secret_masks._mask
+    monkeypatch.setattr(secret_masks, "_mask", lambda v, pod=False: calls.append(1) or real(v, pod))
+    word = {"error_why": "memory", "warn": "dbprops", "legacy": "edited"}
+    dumps = [{"engine": "pg", "n": i, **(word if i >= 5 else {})} for i in range(3200)]
+    got = backup_state.clean_reasons({"dumps": dumps})["dumps"]
+    assert len(calls) <= 200 and len(got) == 3200 and got[:55] == dumps[:55]
+    assert got[55:] == [{"engine": "pg", "n": i} for i in range(55, 3200)]
+
+
 def test_silence_is_counted_from_its_start():
     a = {"uncollected": ["backup", "llm"]}
     uncollected.carry({}, a, 1000)
@@ -356,3 +409,16 @@ async def test_kept_marks_survive_when_another_part_fails(client, auth_headers):
     assert await marks(services=[bad]) == ["services.queues.ready"]
     assert await marks(uncollected=["services"], extras={"units": "x"}) == ["extras.units", "services.queues.ready"]
     assert await marks(services=[{**bad, "queues": []}]) is None
+
+
+def test_dropped_fields_and_agent_version_do_not_mix():
+    """Выброшенные поля отмечает панель: для них "агент старый" - не повод закрыть алерт молча."""
+    def srv(**rep):
+        return Server(name="a", token_hash="x", last_report=rep, alert_mutes=[])
+
+    old = {"agent_version": "2.70"}
+    assert not uncollected.not_back(srv(**old), {"fields"})  # поля снова читаются - обычный отбой
+    assert uncollected.not_back(srv(**old, ingest_failed=["docker.containers"]), {"fields"})
+    assert uncollected.not_back(srv(**old), {"disks"}) and not uncollected.not_back(srv(**old), {"disks", "fields"})
+    assert uncollected.not_back(srv(agent_version="2.83", uncollected=["disks"]), {"disks"})
+    assert not uncollected.not_back(srv(agent_version="2.83", uncollected=["disks"]), {"disks", "llm"})

@@ -22,7 +22,7 @@ import re
 from datetime import datetime, timezone
 
 from app.models import Server
-from app.secret_masks import mask_secrets
+from app.secret_masks import mask_pod_text
 
 # helper backup-setup пишет ошибку прогона в backup-runs.json с этой версии
 FAIL_REASON_HELPER = "0.39"
@@ -46,13 +46,15 @@ def backup_alive(bk: dict | None) -> bool:
 
 # слова helper'а о дампе (агент 2.83): error_why, warn, legacy; незнакомое слово не отбрасываем
 _DUMP_WORDS = ("error_why", "warn", "legacy")
+_DUMPS_MAX = 50  # у скольких дампов слова разбираем: маска стоит дорого, а список присылает нода
 
 
 def clean_reasons(bk: dict) -> dict:
     """Прием отчета: причины сбоя дампов и пропавшие каталоги (missing) - строки без секретов и с
-    ограничением длины, прочее не хранится. Остальной блок как есть."""
+    ограничением длины, прочее не хранится. Слова - у первых _DUMPS_MAX дампов, где они есть, у остальных
+    отбрасываются: злая нода не займет прием. Остальной блок как есть."""
     def text(v: object, n: int) -> str:
-        return mask_secrets(v)[:n] if isinstance(v, str) else ""
+        return mask_pod_text(v)[:n] if isinstance(v, str) else ""
 
     out = dict(bk)
     if "missing" in out:
@@ -60,9 +62,14 @@ def clean_reasons(bk: dict) -> dict:
         if m := [p for x in (m[:50] if isinstance(m, list) else ()) if (p := text(x, 260))]:
             out["missing"] = m
     if isinstance(out.get("dumps"), list):
-        out["dumps"] = [{**{k: v for k, v in x.items() if k not in _DUMP_WORDS},
-                         **{k: w for k in _DUMP_WORDS if (w := text(x.get(k), 70))}} if isinstance(x, dict) else x
-                        for x in out["dumps"]]
+        dumps, left = [], _DUMPS_MAX
+        for x in out["dumps"]:
+            if isinstance(x, dict) and any(k in x for k in _DUMP_WORDS):
+                words = {k: w for k in _DUMP_WORDS if (w := text(x.get(k), 70))} if left > 0 else {}
+                left -= 1
+                x = {**{k: v for k, v in x.items() if k not in _DUMP_WORDS}, **words}
+            dumps.append(x)
+        out["dumps"] = dumps
     return out
 
 

@@ -8220,7 +8220,7 @@ var (
 
 	// адрес с отрезанным концом: "@" после пароля нет. Порт (:5432) - не пароль, если за ним не многоточие
 	secretURLCut = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)?(://[^/\s:@"'\[]*:)([^\s"'@]+)`)
-	portLike     = regexp.MustCompile(`^(?:[$%{<*]|port\b|\d{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))`)
+	portLike     = regexp.MustCompile(`^(?:[$%{<*]|port(?:$|[/\s])|\d{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))`)
 	// docker://nginx:latest - образ и тег, file://C:/x - путь: пароля там нет
 	urlNoPass = regexp.MustCompile(`(?i)^(?:docker.*|oci|containerd|cri-o|podman|image|file)$`)
 	// у адреса сайта двоеточие и до пяти цифр - порт, и когда строку обрезали (http://x:8080...)
@@ -9668,6 +9668,15 @@ func keptBackupRun(service string) backupInfo {
 	return backupRun.bi
 }
 
+// каталог есть, только пока systemd работает (sd_booted). var: тесты подменяют путь
+var systemdRunDir = "/run/systemd/system"
+
+// fileMissing - пути точно нет; не смогли проверить - false
+func fileMissing(p string) bool {
+	_, err := os.Stat(p)
+	return errors.Is(err, os.ErrNotExist)
+}
+
 func askBackupUnits() backupUnits {
 	f := findBackup()
 	u := backupUnits{timer: f.timer, known: true}
@@ -9700,8 +9709,8 @@ func askBackupUnits() backupUnits {
 		// Без итога время не отдаем: панель прочла бы пустой итог как "не упал"
 		if u.bi.ServiceResult != "" {
 			u.ran = f.bi.MetricPresent || backupFromSystemd(&u.bi, f.service)
-		} else if _, err := exec.LookPath("systemctl"); err != nil {
-			u.ran = true // systemd на ноде нет: спросить некого, и ответа не будет
+		} else if _, err := exec.LookPath("systemctl"); err != nil || fileMissing(systemdRunDir) {
+			u.ran = true // systemd на ноде нет или не запущен (контейнер): спросить некого, и ответа не будет
 		}
 		// полная длительность (дампы + restic) — всегда из systemd, даже когда время берём из
 		// prom-метрики: та знает только restic-фазу, а нам нужно сколько шёл весь запуск
