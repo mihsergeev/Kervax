@@ -205,7 +205,7 @@ func TestKubeDeadNode(t *testing.T) {
 		case p == "/apis/batch/v1/cronjobs":
 			return fmt.Sprintf(`{"items":[{"metadata":{"name":"dump","namespace":"demo"},"spec":{"schedule":"0 1 * * *"},"status":{"lastScheduleTime":%q}}]}`, fin), 0, false
 		case p == "/apis/batch/v1/jobs":
-			return fmt.Sprintf(`{"items":[{"metadata":{"name":"dump-m","namespace":"demo","creationTimestamp":"2099-01-01T00:00:00Z","ownerReferences":[{"kind":"CronJob","name":"dump"}]},"status":{"conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded"}]}}]}`), 0, false
+			return `{"items":[{"metadata":{"name":"dump-m","namespace":"demo","creationTimestamp":"2099-01-01T00:00:00Z","ownerReferences":[{"kind":"CronJob","name":"dump"}]},"status":{"conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded"}]}}]}`, 0, false
 		case p == "/api/v1/namespaces/demo/pods":
 			return `{"items":[{"metadata":{"name":"dump-m-x"},"spec":{"nodeName":"n1"},"status":{"containerStatuses":[{"name":"c","state":{"terminated":{"exitCode":3,"reason":"Error"}}}]}}]}`, 0, false
 		case p == "/api/v1/services":
