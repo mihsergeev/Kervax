@@ -358,6 +358,8 @@ func TestCleanLogLineSecrets(t *testing.T) {
 		"mysql --no-password app":                   "mysql --no-password app",
 		"dial http://x:8080...":                     "dial http://x:8080...",
 		"dial https://x:8080…":                      "dial https://x:8080…",
+		"dial postgres://app:port-7x9":              "dial postgres://app:***",
+		"listen on http://host:port":                "listen on http://host:port",
 		"see http://host:port/path":                 "see http://host:port/path",
 		"dial http://app:s3cretpw...":               "dial http://app:***",
 		"dial http://app:12345678":                  "dial http://app:***",

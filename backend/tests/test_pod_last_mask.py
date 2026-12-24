@@ -68,9 +68,20 @@ async def test_agent_report_and_recheck_store_no_secrets(client, auth_headers):
     ("see http://[::1]:8080/x and http://h:80.", None), ("listening on http://:8080", None),
     ("curl http://$HOST:$PORT/x", None), ("curl http://{host}:{port}/x", None), ("unknown flag --password", None)])
 def test_flag_value_and_cut_address(text, want):
-    from app.secret_masks import mask_secrets
+    from app.secret_masks import mask_pod_text
 
-    assert mask_secrets(text) == (want or text) and mask_secrets(want or text) == (want or text)
+    assert mask_pod_text(text) == (want or text) and mask_pod_text(want or text) == (want or text)
+
+
+@pytest.mark.parametrize("a,b", [
+    ("git pull ssh://host:group/a", "git pull ssh://host:group/b"), ("curl http://web:PORT/a", "curl http://web:PORT/b"),
+    ("load jdbc:oracle:thin://db:orcl/x", "load jdbc:oracle:thin://db:test/x"),
+    ("docker run docker://app:v1", "docker run docker://app:v2")])
+def test_cron_commands_keep_the_address(a, b):
+    """Маска обрезанного адреса - только для подов: в командах кронов она сливала ключи двух задач"""
+    from app.secret_masks import cron_key_form, mask_secrets
+
+    assert mask_secrets(a) == a and mask_secrets(b) == b and cron_key_form(a) != cron_key_form(b)
 
 
 @pytest.mark.parametrize("text,want", [
@@ -82,7 +93,8 @@ def test_flag_value_and_cut_address(text, want):
     ('args ["--password","--verbose"]', None), ("pull docker://nginx:latest: not found", None),
     ("docker-pullable://nginx:1.27-alpine", None), ("flag --token is required", None),
     ("--password or --password-file must be set", None), ("ffmpeg --pass 1 done", None), ("dial http://x:8080...", None),
-    ("dial https://x:8080…", None), ("see http://host:port/path", None), ("docker run --user 1000:1000 app", None)])
+    ("dial https://x:8080…", None), ("see http://host:port/path", None), ("listen on http://host:port", None),
+    ("dial postgres://app:port-7x9", "dial postgres://app:***"), ("dial postgres://app:port,", "dial postgres://app:***"), ("docker run --user 1000:1000 app", None)])
 def test_pod_text_keeps_words_and_hides_lists(text, want):
     from app.secret_masks import clean_pod_last
 

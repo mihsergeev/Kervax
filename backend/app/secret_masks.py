@@ -69,8 +69,9 @@ _AWS = re.compile(r"(AKIA|ASIA)[0-9A-Z]{16}")
 _PRIVKEY = re.compile(r"(-----begin [a-z ]*private key-----)[^*-]+(?:-----end [a-z ]*private key-----)?", re.I)
 _URL_USER = re.compile(r"""(://[^/ :@"']*:)[^/ ,]+@""")
 # адрес с отрезанным концом (строку обрезали до "@"). Порт - не пароль, если за ним не многоточие;
-# $PORT, {port} и *** - тоже. Есть только в панели: helper'ы такой конец не узнают
-_URL_CUT = re.compile(r"""(://[^/ :@"'\[]*:)(?![$%{<*]|port\b|[0-9]{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))[^ "'@]+""")
+# $PORT, {port} и *** - тоже. Только для текстов подов (_mask, pod):
+# helper'ы такой конец не узнают, а в команде крона ssh://host:group/a и /b стали бы одним ключом заглушки
+_URL_CUT = re.compile(r"""(://[^/ :@"'\[]*:)(?![$%{<*]|port(?:$|[/\s])|[0-9]{1,5}(?:$|[^\w.…]|\.(?:$|[^.])))[^ "'@]+""")
 _SCHEME = re.compile(r"[a-z][a-z0-9+.-]{0,20}$", re.I)
 # docker://nginx:latest - образ и тег, file://C:/x - путь: пароля там нет
 _URL_NO_PASS = re.compile(r"(?:docker.*|oci|containerd|cri-o|podman|image|file)$", re.I)
@@ -373,7 +374,8 @@ def _mask(text: Any, pod: bool = False) -> Any:
     s = " " + s
     s = _PRIVKEY.sub(r"\1***", s)
     s = _URL_USER.sub(r"\1***@", s)
-    s = _URL_CUT.sub(_url_cut, s)
+    if pod:
+        s = _URL_CUT.sub(_url_cut, s)
     s = _QUERY.sub(r"\1***", s)
     for rx in _HOOKS:
         s = rx.sub(r"\1***", s)
