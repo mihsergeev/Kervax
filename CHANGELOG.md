@@ -4,6 +4,58 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.223] - 2026-12-25
+
+After updating the panel, update the agents to 2.83 and the helpers listed at the end. The panel update alone does not change scripts on the nodes.
+
+Alerts
+- A source that goes silent no longer closes its alerts. If the agent or a helper stops reporting backups, units, queues, RAID and so on, the alert is held. After three days without data it closes without a recovery message and the history says why. RAID, a read-only partition, a nearly full disk and a failed backup are never closed by time.
+- New warning: the agent cannot see part of a server. You get one message per server that names what is not watched and which alerts are on hold; many such servers are put into one digest.
+- After a long Telegram outage the last message now matches the real state. Alerts that used to be lost in such an outage are delivered, and one refused message no longer blocks the whole channel.
+- What breaks under a held server snooze, or behind a gateway that was announced and then muted, is reported.
+- Repeated messages about the same OOM, about containers that no longer exist and about a queue whose broker is silent are gone. A grouped site alert is repeated while any of its sites is down.
+- One digest lists the nodes whose Kervax scripts fell behind.
+- A container or queue that was fixed while its alert was muted or snoozed closes without a recovery message, as units and file systems already did.
+
+Backups (backup-setup 0.62, backupserver-setup 0.48)
+- The dump scripts are generated anew. An empty or unfinished dump is never published, and old dumps are removed only after a new one has been checked. A dump that would fill the disk is stopped, and the panel shows the reason.
+- MySQL and MariaDB dumps include routines and events. A PostgreSQL dump can recreate its databases with their grants and settings. SQLite of k3s and k0s is copied.
+- An update rebuilds the scripts made by earlier versions. Scripts edited by hand are left alone and listed; review them yourself.
+- The restore check reads dumps to the end and tells apart a broken dump, a dump outside the backup and one that is newer than the backup.
+- The backup server holds the cleanup of a repository whose snapshots have suspicious dates until you confirm it. Updating the rest-server image goes back to the previous image when the new one does not answer.
+- You may get new warnings about dumps and paths that were not checked before.
+
+Security
+- Messages, log lines and probe answers of pods are masked before they are stored and sent. Migrations 0161 and 0162 also clean what is already in the database.
+- Text and numbers from nodes and from external sites are cleaned before they are stored. One bad value no longer breaks a page or stops the processing of other servers; the server card names the fields that were dropped.
+- quickstart: the allow-list could be bypassed over IPv6 when caddy is published on IPv6 and its docker network has no IPv6. Upgrading with ops/deploy.sh or ops/deploy-remote.sh does not close this on an installed panel behind your own caddy. Run quickstart.sh once, or edit .env: move the gateway address from KERVAX_PROXY_GATEWAY (leave it empty) to KERVAX_SHARED_GATEWAY and recreate the containers of the panel.
+
+Panel
+- Settings windows send only what you changed and no longer undo changes made elsewhere. Unsaved backup paths and schedules stay while the window is open.
+- A failed load is shown as an error instead of an empty list. Silent nodes stay in the Services list.
+- Dates, numbers and all problem texts follow the language of the panel. Windows fit a phone screen.
+- The server list and report intake need fewer database queries on large installations.
+
+Agent 2.83
+- A hung command, a stuck process, a dead docker or a silent Kubernetes API no longer holds up the whole report. The agent says what it could not collect.
+- An old ext4 shutdown line in the kernel log is no longer taken for the current mount.
+
+Installation
+- Running quickstart again keeps scale mode, your own compose files and .env. --allow-ips now works on an installed panel, and every address is checked before any change.
+- quickstart and deploy stop before any change when caddy would refuse the settings of the panel, and call the panel ready only after it has answered over https.
+- The panel needs an amd64 server; this is now checked before the first download.
+
+Versions
+- Python 3.15.3, Node 26.15.1, Go 1.27.5, nginx 1.31.11, caddy 2.11.9 with docker-proxy 2.13.1, restic 0.20.0, rest-server 0.15.0, socket-proxy 1.14.0. PostgreSQL stays at 18.7 with a rebuilt image, so the database container is recreated during the update.
+
+Known limitations
+- An alert that has not reached Telegram yet can be lost if its kind is muted and unmuted while the server is snoozed. Disk alerts are not affected.
+- "GPU cooled down" can still arrive when the card dropped off the bus or its readings froze. A recovery of the repository cleanup can arrive when the backup server helper goes silent while the retention policy is empty.
+- If the registry fails once while quickstart looks for the newest release, quickstart installs the previous one and says so in the middle of its output.
+- Pulling a new rest-server image for longer than 90 seconds is shown in the panel as a timeout, although the update continues on the server.
+
+Helpers to update: autoban 0.5, backup 0.62, backupserver 0.48, diskusage 0.10, gitlab 0.4, kube 0.18, mirror 0.8, sockfix 0.5, timesync 0.10, units 0.13.
+
 ## [1.8.222] - 2026-12-24
 
 - Security: three root helpers on the nodes trusted names they had not chosen. Update queues-setup to 0.18, webserver-setup to 0.41 and dbstat-setup to 0.29 on every node; updating the panel alone does not change the helpers.
