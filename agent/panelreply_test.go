@@ -100,9 +100,9 @@ func TestDockerStopSlow(t *testing.T) {
 	})}
 	go srv.Serve(ln)
 	defer srv.Close()
-	oldHost, oldWait := dockerHost, dockerActWait
-	dockerHost = ln.Addr().String()
-	defer func() { dockerHost, dockerActWait = oldHost, oldWait }()
+	useDocker(t, ln.Addr().String())
+	oldWait := dockerActWait
+	defer func() { dockerActWait = oldWait }()
 	var got struct {
 		OK     bool
 		Output string

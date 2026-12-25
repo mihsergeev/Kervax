@@ -97,9 +97,7 @@ func TestImageBuildDatesConcurrent(t *testing.T) {
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(sb.String())) })}
 	go srv.Serve(ln)
 	defer srv.Close()
-	old := dockerHost
-	dockerHost = filepath.Join(d, "s")
-	defer func() { dockerHost = old }()
+	useDocker(t, filepath.Join(d, "s"))
 	for i := 0; i < 20; i++ {
 		imageList.at = time.Time{}
 		cs := [2][]dockerContainer{{{imageID: "img"}}, {{imageID: "img"}}}

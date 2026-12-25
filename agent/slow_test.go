@@ -306,9 +306,10 @@ func TestCollectHungSources(t *testing.T) {
 	proc := filepath.Join(d, "proc", "9")
 	os.MkdirAll(proc, 0o755)
 	os.WriteFile(filepath.Join(proc, "comm"), []byte("k3s\n"), 0o644)
-	oldHost, oldConf, oldProc := dockerHost, kubeConfigPath, procRoot
-	dockerHost, kubeConfigPath, procRoot = filepath.Join(d, "s"), conf, filepath.Join(d, "proc")
-	defer func() { dockerHost, kubeConfigPath, procRoot = oldHost, oldConf, oldProc }()
+	useDocker(t, filepath.Join(d, "s"))
+	oldConf, oldProc := kubeConfigPath, procRoot
+	kubeConfigPath, procRoot = conf, filepath.Join(d, "proc")
+	defer func() { kubeConfigPath, procRoot = oldConf, oldProc }()
 
 	r, cur := collect(snap(), time.Now().Add(collectBudget))
 	if !dockerWhole(r.Docker) || r.Docker == nil || !kubeWhole(r.Kube) || r.Kube == nil || r.BackupServer == nil {

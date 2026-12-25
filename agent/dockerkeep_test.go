@@ -10,6 +10,18 @@ import (
 	"time"
 )
 
+// useDocker - docker теста вместо docker машины. Соединения у агента общие и живут дольше теста: без своего
+// транспорта запрос уходил в открытое раньше соединение, то есть в настоящий docker машины
+func useDocker(t *testing.T, host string) {
+	t.Helper()
+	oldHost, oldTransport := dockerHost, dockerTransport
+	dockerHost, dockerTransport = host, dockerTransport.Clone()
+	t.Cleanup(func() {
+		dockerTransport.CloseIdleConnections()
+		dockerHost, dockerTransport = oldHost, oldTransport
+	})
+}
+
 // Сбой одного inspect не обнуляет счетчик перезапусков, policy и здоровье, но и прежние данные не вечны
 func TestInspectFailureKeepsLast(t *testing.T) {
 	d := t.TempDir()
@@ -35,9 +47,7 @@ func TestInspectFailureKeepsLast(t *testing.T) {
 	})}
 	go srv.Serve(ln)
 	defer srv.Close()
-	old := dockerHost
-	dockerHost = filepath.Join(d, "s")
-	defer func() { dockerHost = old }()
+	useDocker(t, filepath.Join(d, "s"))
 	one := func() dockerContainer { return collectDocker().Containers[0] }
 	for i, b := range []bool{false, true, true, false} {
 		bad.Store(b)
