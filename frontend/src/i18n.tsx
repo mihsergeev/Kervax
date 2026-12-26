@@ -8437,6 +8437,153 @@ const EN: Record<string, string> = {
     'Wrong password or 2FA code',
   'Недоступно по API-токену':
     'Not available with an API token',
+  // отказы API (HTTPException в backend/app/api), проверяет backend/tests/test_problem_text_front.py
+  'Проверку внутреннего адреса (localhost, частные сети, имя без точки) задает только администратор':
+    'Only an administrator can set a check of an internal address (localhost, private networks, a name without a dot)',
+  'Раздел недоступен для этой учетной записи': 'This section is not available to this account',
+  'Объект не найден': 'Object not found',
+  'Проверка только что завершилась; повторите через 5 секунд':
+    'The check has just finished, try again in 5 seconds',
+  'Слишком много проверок, повторите через минуту': 'Too many checks, try again in a minute',
+  'слишком много полей': 'too many fields',
+  'слишком большой результат': 'the result is too large',
+  'Слишком много повторов доставки, повторите через минуту': 'Too many delivery retries, try again in a minute',
+  'Сначала укажите токен бота': 'Enter the bot token first',
+  'Учётка не найдена': 'Account not found',
+  'Подождите секунду и попробуйте снова': 'Wait a second and try again',
+  'Недействительный или отсутствующий токен': 'The token is missing or not valid',
+  '2FA уже включена — сначала отключите её': '2FA is already on. Turn it off first',
+  '2FA уже включена': '2FA is already on',
+  'Сначала запросите настройку (setup)': 'Start the 2FA setup first',
+  'Обновите страницу: нужен текущий пароль': 'Reload the page: the current password is required',
+  '2FA не включена': '2FA is not on',
+  'Бот не настроен: укажите свой токен или попросите админа заполнить общий':
+    'The bot is not set up: enter your own token or ask an administrator to set the shared one',
+  'Сначала получите код': 'Get a code first',
+  'Код устарел, получите новый': 'The code has expired, get a new one',
+  'Бот не настроен': 'The bot is not set up',
+  'Код еще не дошел до бота - отправьте его и нажмите еще раз через пару секунд':
+    'The code has not reached the bot yet. Send it and press the button again in a couple of seconds',
+  'Сообщение с кодом не найдено — отправьте его боту и попробуйте снова':
+    'No message with the code was found. Send it to the bot and try again',
+  'Не удалось опросить бота': 'Could not read messages from the bot',
+  'Чат привязывается кодом: получите код и отправьте его боту':
+    'A chat is linked with a code: get a code and send it to the bot',
+  'Это не похоже на токен бота (123456:ABC...)': 'This does not look like a bot token (123456:ABC...)',
+  'Telegram не привязан': 'Telegram is not linked',
+  'Не удалось отправить проверочное сообщение': 'Could not send the test message',
+  'Пустой файл': 'The file is empty',
+  'Файл повреждён': 'The file is damaged',
+  'Нужен файл PNG, JPEG, WebP, GIF или SVG': 'A PNG, JPEG, WebP, GIF or SVG file is required',
+  'В SVG есть скрипты или внешние ссылки — сохраните логотип без них или загрузите PNG':
+    'The SVG contains scripts or external links. Save the logo without them or upload a PNG',
+  'Логотип не задан': 'No logo is set',
+  'Выберите файл логотипа': 'Choose a logo file',
+  'Монитор не найден': 'Monitor not found',
+  'Выберите сервер, от которого зависит монитор': 'Choose the server this monitor depends on',
+  'Такого сервера нет': 'There is no such server',
+  'Токен агента не дает доступ к этой группе сайтов. Перевыпустите его с нужными правами':
+    'The agent token does not give access to this site group. Reissue it with the right permissions',
+  'Выберите монитор и укажите каждый ID один раз': 'Choose a monitor and list each ID once',
+  'Связи мониторов изменились. Обновите список и повторите выбор':
+    'The links between monitors have changed. Refresh the list and choose again',
+  'Группа недоступна для этой учётной записи': 'This group is not available to this account',
+  'Это проверяется только у сайтов': 'This is checked for sites only',
+  'Проверка изнутри сервера - только методом GET или HEAD':
+    'A check from inside the server can use only GET or HEAD',
+  'Проверку изнутри сервера на порт, кроме 80 и 443, задает только администратор':
+    'Only an administrator can set a check from inside the server on a port other than 80 and 443',
+  'Проверка не найдена': 'Check not found',
+  'Монитор сейчас работает': 'The monitor is up now',
+  'Это не push-монитор': 'This is not a push monitor',
+  'Для DNS-монитора нужно имя домена, например example.com':
+    'A DNS monitor needs a domain name, for example example.com',
+  'DNS-сервер - это IP-адрес, например 1.1.1.1': 'A DNS server is an IP address, for example 1.1.1.1',
+  'Принимать нечего: ответа DNS еще не было': 'Nothing to accept: there has been no DNS answer yet',
+  'Принимать нечего': 'Nothing to accept',
+  'Неверный адрес для проверки': 'The address to check is not valid',
+  'Настройки проверки уже изменились. Обновите монитор и повторите правку':
+    'The check settings have already changed. Refresh the monitor and make the change again',
+  'Сервер проверки не найден': 'The server that runs the check was not found',
+  'Локация не найдена': 'Location not found',
+  'Недопустимое правило блокировки': 'The ban rule is not valid',
+  'Повторяющееся окно - не длиннее суток': 'A repeating window can last up to 24 hours',
+  'Окно - не длиннее месяца': 'A window can last up to a month',
+  'Выберите дни недели': 'Choose the days of the week',
+  'День недели - от 0 (пн) до 6 (вс)': 'A day of the week is a number from 0 (Mon) to 6 (Sun)',
+  'Выберите хотя бы один сервер или монитор': 'Choose at least one server or monitor',
+  'Среди выбранных есть недоступные вам серверы или мониторы':
+    'Some of the chosen servers or monitors are not available to you',
+  'Окно не найдено': 'Window not found',
+  'В окне есть серверы или мониторы чужих групп':
+    'The window includes servers or monitors from groups you have no access to',
+  'Адрес - IP или имя хоста, без http:// и порта':
+    'The address is an IP or a host name, without http:// and a port',
+  'localhost и адреса метаданных облака проверять нельзя':
+    'localhost and cloud metadata addresses cannot be checked',
+  'Такая связь уже есть': 'This link already exists',
+  'Связь можно завести только на внешний адрес сервера панели из своих групп, который видела панель. Связь с другим адресом может создать администратор':
+    'A link can only be added to an external address of a panel server from your groups that the panel has seen. An administrator can add a link to another address',
+  'Связь сервера с самим собой не нужна': 'A server does not need a link to itself',
+  'Связь не найдена': 'Link not found',
+  'Слишком много сообщений за час, попробуйте позже': 'Too many messages in an hour, try again later',
+  'Не удалось сохранить сообщение': 'Could not save the message',
+  'Неверный токен агента': 'The agent token is not valid',
+  'Сервер не найден': 'Server not found',
+  'Это имя уже занято, выберите другое.': 'This name is already taken, choose another one.',
+  'На панели нет подписанного релиза агента': 'The panel has no signed agent release',
+  'Нет такой части': 'There is no such part',
+  'Недоступность так не отмечается: для работ на сервере нужен снуз':
+    'An outage cannot be marked this way: use a snooze for work on the server',
+  'Этой проблемы сейчас нет': 'This problem is not present now',
+  'Агент на ноде старше 2.26 и не сообщает, какие порты слушает':
+    'The agent on the node is older than 2.26 and does not report which ports are open',
+  'Проверка только что была, подождите минуту': 'A check has just run, wait a minute',
+  'Нужны права оператора': 'Operator rights are required',
+  'Выбор служб доступен только для Windows': 'Choosing services is available for Windows only',
+  'Авто-очистку диска включает только админ': 'Only an administrator can turn on automatic disk cleanup',
+  'Сервер не может стоять сам за собой': 'A server cannot be behind itself',
+  'Перевыпустить токен подключенного агента может только администратор':
+    'Only an administrator can reissue the token of a connected agent',
+  'Для перевыпуска токена недостаточно прав на проверки сайтов агента':
+    'You do not have enough rights on the site checks of this agent to reissue its token',
+  'не адрес': 'not an address',
+  'Команда не найдена': 'Command not found',
+  'Такого срока в отчете нет': 'The report has no such expiry date',
+  'Слишком много отметок': 'Too many marks',
+  'Слишком много скрытых нод': 'Too many hidden nodes',
+  'Недостаточно прав': 'Not enough rights',
+  'такого раздела на ноде нет': 'the node has no such partition',
+  'Требуются права администратора': 'Administrator rights are required',
+  'не указано действие или режим': 'no action or mode given',
+  'не указан контейнер': 'no container given',
+  'не указан юнит или действие': 'no unit or action given',
+  'не указан юнит': 'no unit given',
+  'этот режим - только у disk_fix и unit_fix': 'only disk_fix and unit_fix have this mode',
+  'не указан движок дампа': 'no dump engine given',
+  'дампы MongoDB из Kubernetes пока не поддерживаются; настройте отдельный бэкап кластера':
+    'MongoDB dumps from Kubernetes are not supported yet; set up a separate cluster backup',
+  'контейнер Qdrant не найден среди запущенных': 'the Qdrant container is not among the running ones',
+  'выбранный сервер не является бэкап-сервером': 'the chosen server is not a backup server',
+  'не удалось определить IP клиента/сервера': 'could not determine the IP of the client or the server',
+  'для режима include укажите пути': 'the include mode needs paths',
+  'на ноде нет helper\'а бэкап-сервера — сначала выполните backupserver-setup.sh':
+    'the node has no backup server helper. Run backupserver-setup.sh first',
+  'на ноде нет helper\'а бэкап-сервера': 'the node has no backup server helper',
+  'Сервер бэкапов не найден': 'Backup server not found',
+  'Задача не найдена': 'Job not found',
+  'не удалось получить данные (клиент недоступен и на бэкап-сервере не нашлось; helper < 1.44?)':
+    'could not get the data (the client is unreachable and the backup server does not have it; helper < 1.44?)',
+  'Для получения пароля с бэкап-сервера нужны права администратора без ограничений по группам':
+    'Getting the password from the backup server needs administrator rights with no group limits',
+  'Такой логин уже есть': 'This login already exists',
+  'Нельзя снять роль с последнего администратора': 'The last administrator must keep the role',
+  'Нельзя удалить свою учётку': 'You cannot delete your own account',
+  'Под своей учеткой вы и так': 'You are already using your own account',
+  'Под другим администратором войти нельзя: у него те же права, что у вас':
+    'You cannot sign in as another administrator: they have the same rights as you',
+  'Вход не найден': 'Sign-in not found',
+  'слишком много записей за раз': 'too many records at once',
 }
 
 type Ctx = {

@@ -308,7 +308,7 @@ export function invalidDetail(detail: unknown): { text: string; fields: string[]
 }
 
 // отказ бэкенд пишет по-русски: английской панели - перевод из словаря или по фразам, если есть
-function errText(s: string): string {
+export function errText(s: string): string {
   if (currentLang() !== 'en') return s
   const t = tr(s)
   return t !== s ? t : trBackend(s)

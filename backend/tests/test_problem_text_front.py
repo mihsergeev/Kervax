@@ -14,7 +14,7 @@ import subprocess
 
 import pytest
 
-from app import checks
+from app import checks, net_guard
 from tests.test_backup_text_front import CLI, FRONT
 
 APP = FRONT.parent / "backend" / "app"
@@ -23,6 +23,16 @@ CYR = re.compile("[а-яё]", re.I)
 SKIP = {
     ("client_ip.py", "check_config"),  # предупреждения в журнал бэкенда при старте
 }
+# Отказы вне app/api, которые доходят до окна
+REFUSING = ("deps.py", "mute_limits.py", "schemas.py", "settings_store.py", "backup.py")
+# отвечают агенту, скриптам установки и ansible, в панели этих ответов не видно
+FOR_AGENTS = {
+    ("servers.py", n) for n in (
+        "install_script", "install_script_ru", "kube_setup_script", "backup_setup_script", "backupserver_setup_script",
+        "windows_monitor_download", "setup_script", "download_agent", "download_agent_gz", "agent_manifest",
+        "agent_manifest_sig", "agent_report", "agent_packages")
+} | {("ansible.py", "_unauthorized"), ("ansible.py", "ansible_enroll"), ("ansible.py", "ansible_gre"),
+     ("alert_recheck.py", "ingest"), ("alert_rechecks.py", "result")}
 # Текст целиком из данных и поля "why": число на их месте фразы не дает, здесь примеры
 SHAPES = {
     ("cron_watch.py", "_all"): [
@@ -64,6 +74,27 @@ MONITORS = [
         "addr:192.0.2.10", "cluster:shop/web:80", "proxy:caddy container web:8080", "proxy:nginx addr 127.0.0.1:8080")),
     "HTTP 200 · 35 мс · повтор прерван: проверка не уложилась в 30 с",
 ]
+# Тексты _server_problems и changes, которые складываются из словарей и разобранных кортежей: сборщик
+# вариантов их не соберет, а невозможные сочетания (IMPOSSIBLE) соберет зря
+WHOLE = [
+    *(f"foo.service перезапускается в цикле: {n} за 10 минут{why}" for n, why in (
+        ("1 перезапуск", ""), ("3 перезапуска", ", последний раз: код 1"), ("7 перезапусков", ", последний раз: упал"))),
+    *(f"foo.service: {why}" for why in (
+        "код 3", "убит сигналом KILL", "не уложился во время", "упал с дампом памяти", "слишком часто перезапускался",
+        "не хватило ресурсов", "убит из-за нехватки памяти", "перестал отвечать watchdog", "нарушил протокол запуска")),
+    "inode на /var кончатся через 6 ч", "/data заполнится через 3 дн", "/data заполнится меньше чем через час",
+    "CPU 97% за 30 мин, сейчас 80% - снимется, если продержится ниже 85% еще 5 мин", "диск 61°C",
+    "CPU без ожидания I/O 97%", "DNS: резолвер 192.0.2.1 отвечает ошибкой SERVFAIL",
+    "DNS: резолвер 192.0.2.1 отвечает 2100 мс", "DNS: резолверы 192.0.2.1 нет ответа, 192.0.2.2 2100 мс, 192.0.2.3 SERVFAIL",
+    "диск не успевает: процессы ждут диск 50% времени (во время бэкапа (restic) так бывает, но не дольше 6 ч)",
+    "диск не успевает: процессы ждут диск 50% времени (во время бэкапа (бэкап) так бывает, но не дольше 6 ч)",
+    "диск не успевает: процессы ждут диск 50% времени (так каждый день в 03:00-05:00, алерт не шлем)",
+    "под не работает: shop/web-0 (CrashLoopBackOff, 83 рестарта)",
+    "поды не работают: shop/web-0 (Pending: 0/3 nodes are available), shop/web-1 (Error), и ещё 2",
+    "изменился доступ: новый пользователь bob (uid 1001, /bin/bash); bob добавлен в группу sudo; добавлен крон root; и еще 2",
+    "ошибка чтения логов",
+]
+IMPOSSIBLE = re.compile(r"минут(?=[а-я])|отвечает нет ответа|отвечает ошибкой (?:нет ответа|\d+ мс)|из панели нельзя: 5$")
 _ANY = ["5"]
 _CAP = 40
 
@@ -143,6 +174,10 @@ def _texts_of(fn):
             level = first.body if isinstance(first, ast.IfExp) else first
             if isinstance(level, ast.Constant) and level.value in (1, 2, 3):
                 yield from rest
+        # collector._server_problems: add(вид, уровень, текст) и metric(вид, уровень, текст),
+        # changes.diff: add(группа, вид, текст)
+        elif isinstance(x, ast.Call) and getattr(x.func, "id", "") in ("add", "metric") and len(x.args) >= 3:
+            yield x.args[2]
         elif isinstance(x, ast.Dict):
             keys = {k.value: v for k, v in zip(x.keys, x.values) if isinstance(k, ast.Constant)}
             if "text" in keys and ("level" in keys or "problems" in fn.name):
@@ -151,7 +186,7 @@ def _texts_of(fn):
 
 def problem_texts() -> dict[str, str]:
     """{текст: где в коде}"""
-    out: dict[str, str] = {}
+    out: dict[str, str] = dict.fromkeys(WHOLE, "WHOLE")
     for p in sorted(APP.glob("*.py")):
         tree = ast.parse(p.read_text(encoding="utf-8"))
         funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
@@ -165,7 +200,7 @@ def problem_texts() -> dict[str, str]:
             for expr in _texts_of(fn):
                 for text in ctx.variants(expr):
                     # "!контейнера" - имя по умолчанию, вместо него код пишет "!<адрес>"
-                    if CYR.search(text) and "!контейнера" not in text:
+                    if CYR.search(text) and "!контейнера" not in text and not IMPOSSIBLE.search(text):
                         out.setdefault(text, f"{p.name}:{expr.lineno} {name}")
     return out
 
@@ -187,6 +222,57 @@ def monitor_texts() -> dict[str, str]:
                         if CYR.search(text):
                             out.setdefault(text, f"checks.py:{kw.value.lineno} {name}")
     return out
+
+
+def refusal_texts() -> dict[str, str]:
+    """Отказы API: HTTPException(detail) и ValueError полей (schemas.py). Окно показывает их как есть."""
+    out = {net_guard.ADMIN_ONLY_TEXT: "net_guard.py", "Этот адрес проверять из панели нельзя: "
+           + net_guard.FORBIDDEN_TEXT: "net_guard.py"}
+    for p in [*sorted((APP / "api").glob("*.py")), *(APP / n for n in REFUSING)]:
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        # валидаторы - методы схем, отказы бывают и во вложенных функциях
+        nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        funcs = {n.name: n for n in nodes}
+        for fn in nodes:
+            if (p.name, fn.name) in FOR_AGENTS:
+                continue
+            ctx = _Fn(funcs, fn)
+            for x in ast.walk(fn):
+                if not isinstance(x, ast.Call):
+                    continue
+                name = getattr(x.func, "id", "")
+                args = [k.value for k in x.keywords if k.arg == "detail"] + x.args[1:2] if name == "HTTPException" \
+                    else x.args[:1] if name == "ValueError" else []
+                for text in (t for a in args for t in ctx.variants(a)):
+                    if CYR.search(text) and not IMPOSSIBLE.search(text):
+                        out.setdefault(text, f"{p.name}:{x.lineno} {fn.name}")
+    return out
+
+
+def _refusals(tmp_path, texts: dict[str, str]) -> dict:
+    """Вывод frontend/tests/refusalText.check.ts: {"texts": переводы по порядку, "memo": ...}"""
+    node = shutil.which("node")
+    if not node or not CLI.exists():
+        pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
+    src, out = tmp_path / "texts.json", tmp_path / "check.mjs"
+    src.write_text(json.dumps(list(texts), ensure_ascii=False), encoding="utf-8")
+    subprocess.run([node, str(CLI), "tests/refusalText.check.ts", "--format", "esm", "--platform", "node",
+                    "--banner", "globalThis.localStorage={getItem(){return 'en'},setItem(){},removeItem(){}};",
+                    "-o", str(out)], cwd=FRONT, check=True, capture_output=True)
+    run = subprocess.run([node, str(out), str(src)], cwd=FRONT, check=True, capture_output=True, text=True,
+                         encoding="utf-8")
+    return json.loads(run.stdout)
+
+
+def test_every_refusal_is_translated(tmp_path):
+    texts = refusal_texts()
+    for part in ("Монитор не найден", "Такой логин уже есть", "Сервер 5 уже есть в панели"):
+        assert any(part in t for t in texts), part
+    got = _refusals(tmp_path, texts)
+    left = [f"{texts[ru]}: {ru}" for ru, en in zip(texts, got["texts"]) if CYR.search(en)]
+    assert not left, "нет перевода в i18n.tsx или backendText.ts:\n" + "\n".join(left)
+    # перевод запоминается, но не без конца: вкладка бывает открыта неделями
+    assert got["memo"] == {"same": True, "bounded": True, "kept": 1}
 
 
 def test_every_problem_text_is_translated(tmp_path):
