@@ -718,6 +718,7 @@ curl -fsSL https://<ваша-панель>/api/agent/install.sh | sudo sh -s -- 
 | Соединение обрывается: пустой ответ, `curl` показывает код `000` | ваш адрес не в `KERVAX_ALLOW_IPS` — Caddy рвёт соединение молча, не показывая, что панель здесь есть | впишите свой IP или очистите список |
 | Панель и агенты получают `000` сразу после правки `.env`, в `docker logs <caddy>` есть `Failed to send configuration` | Caddy отверг всю конфигурацию из-за неверного адреса или домена, причина в конце этой строки. После перезапуска Caddy не откроются и остальные его сайты | запустите quickstart с `--allow-ips "верный список"` или исправьте `.env` и выполните `sudo docker compose up -d frontend` |
 | Контейнер `backend` перезапускается | слабый или пустой секрет в `.env` | `docker compose logs backend \| tail -20` — там прямо написано, какой |
+| После оборванного обновления `docker ps` показывает контейнер как `c154e07c4639_kervax-backend-1`, а `ops/deploy.sh` или дамп не находят `kervax-backend-1` | обновление прервалось, пока compose заменял этот контейнер | `cd /opt/kervax && sudo docker compose up -d --force-recreate backend` (сервис этого контейнера) вернет имя |
 | Сборка падает без внятной ошибки | не хватило памяти | ставьте из готовых образов (`compose.ghcr.yml`) |
 | Агент установился, но ноды нет в панели | нода не достучалась до панели | на ноде: `systemctl status kervax-agent`, `journalctl -u kervax-agent -n 30` |
 | В команде установки агента написано `https://ПАНЕЛЬ` | не задан `KERVAX_PANEL_URL` | впишите в `.env` и `docker compose up -d backend` |

@@ -747,6 +747,7 @@ lifts.
 | Connection drops: empty reply, `curl` reports code `000` | your address is not in `KERVAX_ALLOW_IPS` — Caddy drops the connection silently, without revealing that a panel is here | add your IP, or clear the list |
 | The panel and agents get `000` right after an edit of `.env`, `docker logs <caddy>` says `Failed to send configuration` | Caddy refused its whole configuration over a wrong address or domain, the reason is at the end of that line. After a restart of Caddy its other sites do not open either | run quickstart with `--allow-ips "the right list"`, or fix `.env` and run `sudo docker compose up -d frontend` |
 | The `backend` container keeps restarting | a weak or empty secret in `.env` | `docker compose logs backend \| tail -20` says which one |
+| After an upgrade that was cut off `docker ps` shows a container as `c154e07c4639_kervax-backend-1`, and `ops/deploy.sh` or a dump does not find `kervax-backend-1` | the upgrade stopped while compose was replacing that container | `cd /opt/kervax && sudo docker compose up -d --force-recreate backend` (the service of that container) gives the name back |
 | The build dies without a clear error | out of memory | use the prebuilt images (`compose.ghcr.yml`) |
 | The agent installed but the node is missing | the node cannot reach the panel | on the node: `systemctl status kervax-agent`, `journalctl -u kervax-agent -n 30` |
 | The install command reads `https://ПАНЕЛЬ` | `KERVAX_PANEL_URL` is not set | set it in `.env`, then `docker compose up -d backend` |
