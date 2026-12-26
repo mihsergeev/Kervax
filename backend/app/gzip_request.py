@@ -13,11 +13,13 @@
 Токен проверяется здесь для любого тела, сжатого и нет: FastAPI разбирает JSON и строит ошибки
 полей до обработчика, и чужой запрос на мегабайт занимал единственный процесс панели надолго.
 
-У отчета предел еще и на число значений: разбор стоит по числу, а не по мегабайтам. Отчет на 8 МБ из
-длинных строк - доли секунды, из миллионов коротких чисел - десять секунд простоя всей панели.
+Предел есть и на число значений: разбор стоит по числу, а не по мегабайтам. Тело на 8 МБ из длинных
+строк - доли секунды, из миллионов коротких чисел - несколько секунд простоя всей панели.
 """
 
+import re
 import zlib
+from itertools import islice
 
 from sqlalchemy import select
 from starlette.datastructures import Headers, MutableHeaders
@@ -36,6 +38,13 @@ _MAX_COMPRESSED = 2 * 1024 * 1024
 _MAX_VALUES = 400_000
 _PREFIX = "/api/agent/"
 _REPORT = _PREFIX + "report"
+# Перепроверка присылает кусок отчета: предел тот же
+_LIKE_REPORT = {_REPORT, _PREFIX + "alert-recheck-result"}
+# У остальных ручек значений единицы, у куска списка пакетов - до 1200 (600 пакетов по два поля), у ответов на
+# проверки сайтов - до 50 по десятку. Запятые здесь считаем вне строк: вывод docker и kubectl - одна строка
+# на мегабайты, и запятых в ней сколько угодно
+_MAX_FEW = 20_000
+_TOKEN = re.compile(rb'"(?:[^"\\]++|\\.)*+"|,', re.S)
 # Несжатое тело с верным токеном - столько же, сколько распакованное. Результат docker/kube (логи
 # контейнера, до 22 млн знаков) агент шлет несжатым: предел как у nginx фронта
 _MAX_RAW = {_PREFIX + "docker-result": 25 * 1024 * 1024, _PREFIX + "kube-result": 25 * 1024 * 1024}
@@ -83,6 +92,16 @@ def _gunzip(raw: bytes) -> bytes | None:
     return out
 
 
+def _too_many(path: str, body: bytes) -> str:
+    """Почему тело не разбирать: значений больше, чем бывает на этой ручке. Пусто - можно."""
+    limit = _MAX_VALUES if path in _LIKE_REPORT else _MAX_FEW
+    n = body.count(b",")
+    if n > limit and path not in _LIKE_REPORT:
+        # дальше предела не считаем: само тело - те же мегабайты
+        n = sum(m[0] == b"," for m in islice(_TOKEN.finditer(body), 4 * limit))
+    return f"в нем {n if path in _LIKE_REPORT else 'больше ' + str(limit)} значений при пределе {limit}" if n > limit else ""
+
+
 class GzipRequestMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -107,10 +126,7 @@ class GzipRequestMiddleware:
             await JSONResponse({"detail": f"{TOO_LARGE}: {why}"}, status_code=413)(scope, receive, send)
 
         packed = headers.get("content-encoding", "").lower() == "gzip"
-        if not packed and path != _REPORT:
-            return await self.app(scope, capped(receive, _MAX_RAW.get(path, _MAX_DECOMPRESSED)), send)
-
-        limit = _MAX_COMPRESSED if packed else _MAX_DECOMPRESSED
+        limit = _MAX_COMPRESSED if packed else _MAX_RAW.get(path, _MAX_DECOMPRESSED)
         data = bytearray()
         while True:
             message = await receive()
@@ -126,8 +142,8 @@ class GzipRequestMiddleware:
         body = _gunzip(raw) if packed else raw
         if body is None:
             return await refuse(f"больше {_MAX_DECOMPRESSED >> 20} МБ")
-        if path == _REPORT and (n := body.count(b",")) > _MAX_VALUES:
-            return await refuse(f"в нем {n} значений при пределе {_MAX_VALUES}")
+        if why := _too_many(path, body):
+            return await refuse(why)
         if body is not raw:
             # Агент кладет файлы helper'ов в отчет как есть, и один битый байт UTF-8 (helper обрезал
             # пример строки лога посреди русской буквы) ронял разбор всего тела: FastAPI отвечал 400,

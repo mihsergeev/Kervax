@@ -1,6 +1,7 @@
 """Очень большой отчет одной ноды не занимает панель: длина списков ограничена, а обрезанный конец списка не
 читается как "удалено" или "починилось" (report_shape.shorten). Файл *_pg.py: в CI идет и на PostgreSQL."""
 import copy
+import gzip
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -8,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import func, select
 
-from app import autoban, collector, listen_watch, oom, report_shape, row_limit, timeline, unobserved
+from app import autoban, collector, gzip_request, listen_watch, oom, report_shape, row_limit, timeline, unobserved
 from app.config import Settings
 from app.models import AutobanBan, OomKill, Server, ServerEvent, ServerMetric, TimelineState, WebErrorSample
 from app.report_data import INGEST_KEY, LOST_KEY
@@ -243,6 +244,43 @@ async def test_history_rows_of_one_server_are_bounded(node, monkeypatch):
             await s.commit()
         assert await s.scalar(select(func.count()).select_from(OomKill)) == 5
         assert await s.scalar(select(func.count()).select_from(AutobanBan)) == 7
+
+
+SMALL = {"going-down": {"kind": "reboot"}, "site-probe-result": {"site_probes": []}, "docker-result": {"id": 1, "ok": True},
+         "kube-result": {"id": 1, "ok": True}, "backup-result": {"id": 1, "ok": True}, "gre": {}, "relay": {},
+         "packages": {"h": "a", "part": 0, "parts": 1, "items": []}, "alert-recheck-result": {}}
+
+
+@pytest.mark.parametrize("path", SMALL)
+@pytest.mark.parametrize("packed", [True, False])
+async def test_millions_of_values_are_refused_before_parsing(client, auth_headers, path, packed):
+    _, ah = await _server(client, auth_headers, "node-a")
+    body = json.dumps(SMALL[path])[:-1] + (", " if SMALL[path] else "") + '"zz": [' + "0," * 1_000_000 + "0]}"
+    raw = body.encode()
+    head = {"Content-Type": "application/json", **ah, **({"Content-Encoding": "gzip"} if packed else {})}
+    r = await client.post(f"/api/agent/{path}", content=gzip.compress(raw, 1) if packed else raw, headers=head)
+    assert r.status_code == 413 and "значений" in r.json()["detail"]
+
+
+async def test_usual_bodies_are_not_refused(client, auth_headers):
+    """Полный кусок пакетов и вывод docker и kubectl в мегабайты, где запятых и кавычек больше предела."""
+    _, ah = await _server(client, auth_headers, "node-a")
+    text = '{"level":"info","msg":"a, b, \\"c\\", d"}\n' * 200_000
+    bodies = {"packages": {"h": "a", "mgr": "dpkg", "part": 0, "parts": 10,
+                           "items": [[f"lib,{i}", "1:2.3,4"] for i in range(600)]},
+              "docker-result": {"id": 1, "ok": True, "output": text}, "kube-result": {"id": 1, "ok": True, "output": text}}
+    for path, body in bodies.items():
+        r = await client.post(f"/api/agent/{path}", json=body, headers=ah)
+        assert r.status_code != 413, (path, r.text)
+
+
+def test_counting_values_stops_at_the_limit():
+    bad = b'{"a": [' + b'"",' * 2_600_000 + b'""]}'
+    t0 = time.process_time()
+    assert gzip_request._too_many("/api/agent/packages", bad)
+    assert time.process_time() - t0 < 0.5
+    assert not gzip_request._too_many("/api/agent/docker-result", b'{"output": "' + b'\\"' * 10_000_000)
+    assert time.process_time() - t0 < 3
 
 
 def test_listeners_beyond_the_limit_are_not_a_full_list():
