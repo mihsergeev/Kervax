@@ -679,34 +679,61 @@ stable_tags() {                # stable tags of the repository, highest first
         | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
         | sort -t . -k 1.2,1nr -k 2,2nr -k 3,3nr
 }
-published() {                  # both images of release $1 are in the registry
-    docker manifest inspect "$IMAGES/kervax-backend:${1#v}" >/dev/null 2>&1 &&
-        docker manifest inspect "$IMAGES/kervax-frontend:${1#v}" >/dev/null 2>&1
+# 0 - both images of release $1 are in the registry, 1 - the registry says there is no such image,
+# 2 - it did not answer in three tries, 3 - it refused access: these two say nothing about the release
+published() {
+    for image in kervax-backend kervax-frontend; do
+        try=1
+        until REG_ERR=$(docker manifest inspect "$IMAGES/$image:${1#v}" 2>&1 >/dev/null); do
+            case "$REG_ERR" in
+                *"manifest unknown"*|*"no such manifest"*) return 1 ;;
+                *denied*|*nauthorized*|*"authentication required"*) return 3 ;;
+            esac
+            [ "$try" -lt 3 ] || return 2
+            try=$((try + 1))
+            sleep 5
+        done
+    done
+}
+registry_failed() {            # $1 - the code of published
+    [ "$1" != 3 ] || die "${IMAGES%%/*} refused access to $IMAGES: $REG_ERR
+  The images of the panel are public there, so it is most likely an old login: docker logout ${IMAGES%%/*} (as root).
+  For a closed registry of your own: docker login ${IMAGES%%/*} (as root). Then run this again. The panel was not touched"
+    die "${IMAGES%%/*} did not answer in three tries: $REG_ERR
+  Run this again later, or build from source: --build. The panel was not touched"
 }
 # ver_lt A B: version A (without v) is lower than B, by numbers; pre-release suffixes are ignored
 ver_lt() {
     [ "${1%%-*}" != "${2%%-*}" ] &&
         [ "$(printf '%s\n%s\n' "${1%%-*}" "${2%%-*}" | sort -t . -k 1,1n -k 2,2n -k 3,3n | head -n 1)" = "${1%%-*}" ]
 }
+SKIPPED=""
 if [ -n "$VERSION" ]; then
     TAG="v${VERSION#v}"
     # the whole value, not line by line: a newline would smuggle anything past grep
     case "$TAG" in *[!0-9A-Za-z.-]*) TAG="" ;; esac
     printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' \
         || die "--version must look like vX.Y.Z"
-    [ "$BUILD" = 1 ] || published "$TAG" || die "the images of $TAG are not in $IMAGES (not published yet, or is ghcr.io out of reach?).
+    rc=0
+    [ "$BUILD" = 1 ] || published "$TAG" || rc=$?
+    [ "$rc" -lt 2 ] || registry_failed "$rc"
+    [ "$rc" = 0 ] || die "the images of $TAG are not in $IMAGES (not published yet?).
   Pick another release, wait a few minutes after a fresh tag, or build from source: --build"
 else
     TAG=""
     n=0
     for t in $(stable_tags); do
-        if [ "$BUILD" = 1 ] || published "$t"; then TAG=$t; break; fi
+        rc=0
+        [ "$BUILD" = 1 ] || published "$t" || rc=$?
+        [ "$rc" -lt 2 ] || registry_failed "$rc"
+        if [ "$rc" = 0 ]; then TAG=$t; break; fi
         echo "  $t: its images are not in $IMAGES (yet), looking at the previous release"
+        SKIPPED=${SKIPPED:-$t}
         n=$((n + 1))
         [ "$n" -lt 5 ] || break
     done
-    [ -n "$TAG" ] || [ "$n" = 0 ] || die "none of the latest $n releases has its images in $IMAGES: is ghcr.io reachable?
-  Or build from source: --build"
+    [ -n "$TAG" ] || [ "$n" = 0 ] || die "none of the latest $n releases has its images in $IMAGES
+  Build from source: --build"
     [ -n "$TAG" ] || die "could not get the releases from github.com: is it reachable? Or pass --version vX.Y.Z"
 fi
 if [ -d "$DIR/.git" ]; then
@@ -1279,6 +1306,7 @@ else
     printf '  Password:  \033[1m%s\033[0m\n' "$ADMIN_PW"
     printf '  It is also stored in %s/.env\n' "$DIR"
 fi
+[ -z "$SKIPPED" ] || printf '  \033[33mNOTE: this is %s. The images of %s, the newest release, are not published yet:\033[0m\n  run this script again in half an hour\n' "$TAG" "$SKIPPED"
 [ -z "$DUMP_FILE" ] || printf '  Database before the upgrade: %s (how to go back: above)\n' "$DUMP_FILE"
 [ -z "$DUMP_WARN" ] || printf '  \033[31mWARNING: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then

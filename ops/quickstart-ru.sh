@@ -680,34 +680,61 @@ stable_tags() {                # стабильные теги репозито�
         | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
         | sort -t . -k 1.2,1nr -k 2,2nr -k 3,3nr
 }
-published() {                  # оба образа выпуска $1 есть в реестре
-    docker manifest inspect "$IMAGES/kervax-backend:${1#v}" >/dev/null 2>&1 &&
-        docker manifest inspect "$IMAGES/kervax-frontend:${1#v}" >/dev/null 2>&1
+# 0 - оба образа выпуска $1 есть в реестре, 1 - реестр ответил, что образа нет,
+# 2 - не ответил с трех попыток, 3 - отказал в доступе: эти два о самом выпуске ничего не говорят
+published() {
+    for image in kervax-backend kervax-frontend; do
+        try=1
+        until REG_ERR=$(docker manifest inspect "$IMAGES/$image:${1#v}" 2>&1 >/dev/null); do
+            case "$REG_ERR" in
+                *"manifest unknown"*|*"no such manifest"*) return 1 ;;
+                *denied*|*nauthorized*|*"authentication required"*) return 3 ;;
+            esac
+            [ "$try" -lt 3 ] || return 2
+            try=$((try + 1))
+            sleep 5
+        done
+    done
+}
+registry_failed() {            # $1 - код published
+    [ "$1" != 3 ] || die "${IMAGES%%/*} отказал в доступе к $IMAGES: $REG_ERR
+  Образы панели там открытые, так что скорее всего мешает старый вход: docker logout ${IMAGES%%/*} (от root).
+  Для своего закрытого реестра: docker login ${IMAGES%%/*} (от root). И запустите снова. Панель не тронута"
+    die "${IMAGES%%/*} не ответил с трех попыток: $REG_ERR
+  Запустите скрипт позже или соберите из исходников: --build. Панель не тронута"
 }
 # ver_lt A B: версия A (без v) ниже B, по числам; суффиксы пре-релизов не учитываются
 ver_lt() {
     [ "${1%%-*}" != "${2%%-*}" ] &&
         [ "$(printf '%s\n%s\n' "${1%%-*}" "${2%%-*}" | sort -t . -k 1,1n -k 2,2n -k 3,3n | head -n 1)" = "${1%%-*}" ]
 }
+SKIPPED=""
 if [ -n "$VERSION" ]; then
     TAG="v${VERSION#v}"
     # значение целиком, а не построчно: перевод строки протащил бы мимо grep что угодно
     case "$TAG" in *[!0-9A-Za-z.-]*) TAG="" ;; esac
     printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' \
         || die "--version должен выглядеть как vX.Y.Z"
-    [ "$BUILD" = 1 ] || published "$TAG" || die "образов $TAG нет в $IMAGES (еще не опубликованы или ghcr.io недоступен?).
+    rc=0
+    [ "$BUILD" = 1 ] || published "$TAG" || rc=$?
+    [ "$rc" -lt 2 ] || registry_failed "$rc"
+    [ "$rc" = 0 ] || die "образов $TAG нет в $IMAGES (еще не опубликованы?).
   Выберите другой выпуск, подождите несколько минут после свежего тега или соберите из исходников: --build"
 else
     TAG=""
     n=0
     for t in $(stable_tags); do
-        if [ "$BUILD" = 1 ] || published "$t"; then TAG=$t; break; fi
+        rc=0
+        [ "$BUILD" = 1 ] || published "$t" || rc=$?
+        [ "$rc" -lt 2 ] || registry_failed "$rc"
+        if [ "$rc" = 0 ]; then TAG=$t; break; fi
         echo "  $t: образов в $IMAGES (еще) нет, смотрю предыдущий выпуск"
+        SKIPPED=${SKIPPED:-$t}
         n=$((n + 1))
         [ "$n" -lt 5 ] || break
     done
-    [ -n "$TAG" ] || [ "$n" = 0 ] || die "ни у одного из последних $n выпусков нет образов в $IMAGES: доступен ли ghcr.io?
-  Или соберите из исходников: --build"
+    [ -n "$TAG" ] || [ "$n" = 0 ] || die "ни у одного из последних $n выпусков нет образов в $IMAGES
+  Соберите из исходников: --build"
     [ -n "$TAG" ] || die "не удалось получить выпуски с github.com: доступен ли он? Или укажите --version vX.Y.Z"
 fi
 if [ -d "$DIR/.git" ]; then
@@ -1276,6 +1303,7 @@ else
     printf '  Пароль:  \033[1m%s\033[0m\n' "$ADMIN_PW"
     printf '  Он же лежит в %s/.env\n' "$DIR"
 fi
+[ -z "$SKIPPED" ] || printf '  \033[33mЭто выпуск %s. Образы %s, самого нового, еще не опубликованы:\033[0m\n  запустите скрипт снова через полчаса\n' "$TAG" "$SKIPPED"
 [ -z "$DUMP_FILE" ] || printf '  База до обновления: %s (как вернуться - выше)\n' "$DUMP_FILE"
 [ -z "$DUMP_WARN" ] || printf '  \033[31mВНИМАНИЕ: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then

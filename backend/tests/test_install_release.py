@@ -440,7 +440,11 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '    *psql*) [ -z "$DB_REV" ] || echo "$DB_REV" ;; esac ;;\n'
                            '  logs) [ -z "$CADDY_LOG" ] || printf "%s\\n" "$CADDY_LOG" ;;\n'
                            # образ в реестре есть, если его нет в $MISSING (имя:версия через пробел)
-                           '  manifest) case " $MISSING " in *" ${3##*/} "*) exit 1 ;; esac ;;\n'
+                           # и не отвечает первые $REG_DOWN раз; $REG_REFUSED - отказ в доступе
+                           '  manifest) n=$(cat "$LOG.reg" 2>/dev/null || echo 0); echo $((n + 1)) > "$LOG.reg"\n'
+                           '    [ -z "$REG_REFUSED" ] || { echo "$REG_REFUSED" >&2; exit 1; }\n'
+                           '    [ "$n" -ge "${REG_DOWN:-0}" ] || { echo "dial tcp: i/o timeout" >&2; exit 1; }\n'
+                           '    case " $MISSING " in *" ${3##*/} "*) echo "manifest unknown" >&2; exit 1 ;; esac ;;\n'
                            'esac\nexit 0\n')
         _stub(b, "curl", 'echo "curl $*" >> "$LOG"\n'
                          'case "$*" in *api/health*|*api/agent/install.sh*) printf "${HTTPS_CODE:-200}" ;;\n'
@@ -572,6 +576,32 @@ def test_quickstart_skips_a_release_without_images(name, missing, tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "v1.10.0" in r.stdout and "git clone -q --branch v1.9.9 " in log
     assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.9.9"]
+    # и в самом конце, рядом с адресом панели, сказано, что это не самый новый выпуск
+    end = r.stdout[r.stdout.index("https://panel.example.test"):]
+    assert "v1.9.9" in end and "v1.10.0" in end
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_take_a_silent_registry_for_a_missing_release(name, tmp_path):
+    # один сбой ghcr.io ставил прежний выпуск: две неудачи - еще не ответ об образе
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"REG_DOWN": "2"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.10.0"] and "v1.9.9" not in r.stdout
+    env = (d / ".env").read_bytes()
+    for args in ([], ["--version", "1.10.1"]):
+        r, d, log = _quickstart(name, tmp_path, args, env_extra={"REG_DOWN": "99"})
+        assert r.returncode == 1 and "ghcr.io" in r.stderr and "i/o timeout" in r.stderr, args
+        assert log.count("manifest inspect") == 3 and "checkout" not in log and " up -d" not in log
+        assert (d / ".env").read_bytes() == env
+    # отказ в доступе (старый docker login, закрытый реестр) - не молчание: своя причина и без повторов
+    for said in ("denied: denied", "unauthorized: authentication required"):
+        r, d, log = _quickstart(name, tmp_path, [], env_extra={"REG_REFUSED": said})
+        assert r.returncode == 1 and said in r.stderr and "docker logout ghcr.io" in r.stderr, r.stderr
+        assert log.count("manifest inspect") == 1 and "checkout" not in log and " up -d" not in log
+        assert (d / ".env").read_bytes() == env
+
+
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
 def test_quickstart_does_not_pass_the_shells_version_to_compose(name, tmp_path):
