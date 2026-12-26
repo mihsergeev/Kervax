@@ -2762,6 +2762,8 @@ button.ghost.sw-tog-btn { align-self: flex-start; margin: 0; padding: 0.15rem 0.
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
+  max-width: 100%;
+  overflow: hidden;
   white-space: nowrap;
 }
 .repo-mute-btn {
@@ -6172,7 +6174,10 @@ textarea:focus {
 /* «куда бэкапится» — своя колонка справа от метаданных, перед статусом */
 .backup-dest {
   flex-shrink: 0;
+  max-width: 45%;
   margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding-right: 0.9rem;
   white-space: nowrap;
 }
@@ -8674,7 +8679,7 @@ button.tl-tile-off .net-tile-value {
 .hs-tiles { margin: 0.2rem 0 0.75rem; }
 .net-cards.hs-groups { margin-top: 0; }
 .loc-res.hs-host { gap: 0.7rem; padding: 0.55rem 0.8rem; }
-.hs-host-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.15rem; }
+.hs-host-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.15rem; overflow-wrap: anywhere; }
 .hs-host-name { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; font-weight: 600; }
 /* чип со списком контейнеров (ключи от хоста у трех агентов CI) распирал страницу на телефоне */
 .hs-host-name .type-chip { flex-shrink: 1; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
@@ -9249,7 +9254,7 @@ button.upd-go.upd-sure, button.upd-go.upd-sure:hover {
   font-size: 0.8rem; overflow-wrap: normal; overflow-x: auto;
 }
 /* слово целиком (Words в FleetUpdate.tsx): перенос только по пробелам */
-.upd-nw { white-space: nowrap; }
+.upd-nw { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 .upd-err { margin-top: 0.4rem; color: var(--down); font-size: 0.85rem; }
 /* баннер "Серверов": та же строка агента, что на главной */
 .agent-update-banner.upd-banner { display: block; padding: 0.35rem 0.6rem; }
