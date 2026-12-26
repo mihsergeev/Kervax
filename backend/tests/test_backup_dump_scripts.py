@@ -726,10 +726,10 @@ def test_dumps_of_a_script_that_is_not_ours_are_counted_by_any_name(installed, h
     partial = directory / ".partial/x.sql.gz"
     partial.parent.mkdir()
     partial.write_bytes(gzip.compress(b"unfinished"))
-    trap = directory / "x\n9999999999 q[$(touch trap)] z.gz"  # a name is not numbers, nor a command
+    trap = directory / "x\n9999999999 BASH_VERSINFO[$(touch${IFS}trap)] z.gz"  # a name is not numbers, nor a command
     trap.write_bytes(gzip.compress(b"data"))
     # the same behind a byte that is not UTF-8: find of musl let it through
-    deep = os.fsencode(directory) + b"/\xff\n9999999999 BASH_VERSINFO[$(touch trap)] "
+    deep = os.fsencode(directory) + b"/\xff\n9999999999 BASH_VERSINFO[$(touch${IFS}trap)] "
     os.mkdir(deep)
     with open(deep + b"/x.gz", "wb") as f:
         f.write(gzip.compress(b"data"))
