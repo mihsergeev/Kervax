@@ -297,6 +297,16 @@ def test_conditions_and_home():
     for silent in (_block(ts=TS - 3600), _block(ok=False, gpus=[], err="NVIDIA-SMI has failed")):
         conds = collector._server_conditions(_srv({**held, "gpu_heat": 2}, rep=_rep(silent)), NOW)
         assert "gpu_heat" not in conds and conds["gpu"][0]
+    # горячая карта отвалилась от шины или показания застыли: тоже не "остыла"
+    cold = _g(1, "00000000:81:00.0", U1, temp=40)
+    lost = _block(gpus=[cold])
+    stuck = _block(gpus=[{**_g(0, "00000000:41:00.0", U0, temp=91), "frz": 7200}, cold])
+    for b in (lost, stuck):
+        conds = collector._server_conditions(_srv({**held, "gpu_heat": 2}, rep=_rep(b)), NOW)
+        assert "gpu_heat" not in conds and conds["gpu"][0]
+    # обе карты видны и холодные: отбой идет своим ходом
+    cool = _block(gpus=[_g(0, "00000000:41:00.0", U0, temp=40), cold])
+    assert "gpu_heat" in collector._server_conditions(_srv({**held, "gpu_heat": 2}, rep=_rep(cool)), NOW)
 
 
 def test_setup_needed():

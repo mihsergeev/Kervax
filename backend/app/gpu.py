@@ -400,6 +400,18 @@ def read(rep: dict, now: datetime) -> bool:
     return b is not None and bool(b.get("ok")) and age(b, now, rep) <= STALE
 
 
+def heat_known(rep: dict, now: datetime) -> bool:
+    """Температура видна у всех карт. Горячая карта отвалилась, показания застыли или температура не
+    прочиталась - это не "остыла": heat() такую карту пропускает, и без проверки алерт ушел бы отбоем"""
+    b = block(rep)
+    if b is None or not read(rep, now):
+        return False
+    gs, blind = _gpus(b), _blind(b, _xids(b, now))
+    if any(frozen(g) or bus_key(g.get("bus") or "") in blind or "temp" in unobserved.lost(g) for g in gs):
+        return False
+    return not any(k.startswith("gpu:lost:") for _lvl, _txt, k, _since in problems(rep, now))
+
+
 def heat(rep: dict, now: datetime) -> tuple[int, str]:
     """Перегрев по самой горячей карте: замедление из-за температуры или температура дошла до
     порога замедления - проблема, за HEAT_MARGIN до него (или выше рабочего предела) - предупреждение"""
