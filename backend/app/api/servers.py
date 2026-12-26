@@ -2931,9 +2931,10 @@ def _point_list(items, room: list[int]) -> list | None:
     """Записи по порядку, пока помещаются в room[0] знаков; не поместилось - на графике этой записи нет."""
     out = []
     for x in items:
-        room[0] -= len(json.dumps(x)) + 2
-        if room[0] < 0:
+        size = len(json.dumps(x)) + 2
+        if size > room[0]:
             break
+        room[0] -= size
         out.append(x)
     return out or None
 
@@ -4811,13 +4812,15 @@ async def agent_report(
     if write_metric:
         server.metric_written_at = now
         web_top, web_codes = web_breakdown(body.extras, now, body.clock_unix)
-        # списки точки графика, вместе не больше _POINT_MAX: у имен своя длина, а точка пишется раз в минуту
+        # списки точки графика, вместе не больше _POINT_MAX: у имен своя длина, а точка пишется раз в минуту.
+        # Интерфейсы последними: у узла с тысячами виртуальных они заняли бы все место, и на графике не стало
+        # бы дисков, температур и видеокарт
         room = [_POINT_MAX]
-        pt_ifaces = _point_list(({k: v for k, v in i.items() if k not in _IFACE_TOTALS}
-                                 for i in body.net_ifaces if isinstance(i, dict)), room)
         pt_disks, pt_devs = _point_list(disks_pct, room), _point_list(body.disk_devs, room)
         pt_gpu = _point_list(gpu_mod.metric_gpu(body.extras, now, body.clock_unix) or (), room)
         pt_llm = _point_list(gpu_mod.metric_llm(body.llm) or (), room)
+        pt_ifaces = _point_list(({k: v for k, v in i.items() if k not in _IFACE_TOTALS}
+                                 for i in body.net_ifaces if isinstance(i, dict)), room)
         session.add(
             ServerMetric(
                 server_id=server.id,

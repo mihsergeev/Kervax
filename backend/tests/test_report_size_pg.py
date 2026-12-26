@@ -196,7 +196,7 @@ async def test_graph_point_is_bounded(node):
     async with node.factory() as s:
         m = await s.scalar(select(ServerMetric))
     size = sum(len(json.dumps(v or [])) for v in (m.net_ifaces, m.disks, m.disk_devs))
-    assert size <= 200 * 1024 and m.net_ifaces[0]["if"] == "0" * 200
+    assert size <= 200 * 1024 and m.disks[0]["mount"][0] == "/" and len(m.disks) > 100
 
 
 def _web(ts, logs):
@@ -240,6 +240,20 @@ async def test_history_rows_of_one_server_are_bounded(node, monkeypatch):
         srv = await s.get(Server, node.sid)
         for n in range(3):
             t = now.timestamp() - 100 + n
+async def test_disks_and_cards_stay_on_the_graph_of_a_node_with_thousands_of_interfaces(node):
+    rep = {"net_ifaces": [{"if": f"cali{i:011x}", "rx": 1234567.891 + i, "tx": 234567.123 + i, "errs": 0, "drops": 0}
+                          for i in range(5000)],
+           "disks": [{"mount": "/", "used": 96, "total": 100, "avail": 4}],
+           "disk_devs": [{"dev": "sda", "util": 1, "await": 1, "temp": 60}],
+           "extras": {"gpu": {"v": 1, "ts": int(time.time()), "ok": True, "gpus": [
+               {"i": 0, "name": "GPU", "util": 50, "mem": 1, "memt": 2, "temp": 70}]}}}
+    await _send(node.client, node.ah, {**_report(), **rep})
+    async with node.factory() as s:
+        m = await s.scalar(select(ServerMetric))
+    assert [d["mount"] for d in m.disks] == ["/"] and m.disk_devs[0]["temp"] == 60 and m.gpu[0]["t"] == 70
+    assert m.net_ifaces[0]["if"] == "cali" + "0" * 11 and len(m.net_ifaces) > 1000
+
+
             oom._STORED.clear()
             await oom.store(s, srv, {oom.EXTRA_KEY: {"ts": t, "kills": [{"ts": t - k, "pid": n * 100 + k, "name": "x"}
                                                                        for k in range(10)]}}, now)
