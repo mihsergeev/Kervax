@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from app import tg_fmt, unobserved
+from app import report_data, tg_fmt, unobserved
 
 STALE = 600  # блок helper'а старше 10 минут: nvidia-smi завис или таймер не идет
 XID_HOLD = 3600  # ошибка Xid держится проблемой час: за это время ее разберут или она повторится
@@ -400,6 +400,16 @@ def read(rep: dict, now: datetime) -> bool:
     return b is not None and bool(b.get("ok")) and age(b, now, rep) <= STALE
 
 
+def gone(rep: dict) -> list[tuple[int, str, str, str | None]]:
+    """Helper стоит, карта на драйвере NVIDIA есть (ее видит сам агент), а блока нет совсем: без него о
+    картах не известно ничего. Блок, который выбросил прием, называет agent_blind (app/uncollected.py)"""
+    if block(rep) is not None or "extras.gpu" in (rep.get(report_data.INGEST_KEY) or ()) \
+            or "gpu-setup" not in (rep.get("setup_versions") or {}) \
+            or not any(p.get("drv") == "nvidia" for p in pci_list(rep)):
+        return []
+    return [(1, "данных о GPU нет: helper gpu-setup установлен, но ничего не отдает", "gpu:gone", None)]
+
+
 def heat_known(rep: dict, now: datetime) -> bool:
     """Температура видна у всех карт. Горячая карта отвалилась, показания застыли или температура не
     прочиталась - это не "остыла": heat() такую карту пропускает, и без проверки алерт ушел бы отбоем"""
@@ -775,6 +785,8 @@ def _gpu_one(p) -> tuple[str, list[str]]:
     if kind == "stale":
         m = re.search(r"не обновлялись (.+?):", text)
         return "Нет свежих данных о GPU" + (f" {m.group(1)}" if m else ""), ["helper gpu-setup не отрабатывает"]
+    if kind == "gone":
+        return "Нет данных о GPU", ["helper gpu-setup ничего не отдает"]
     if kind == "drv":
         if re.search(r"RmInitAdapter failed|rm_init_adapter failed", text, re.I):
             return "Драйвер NVIDIA не поднял карту", [

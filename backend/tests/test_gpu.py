@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from app import collector, gpu, llm_lat
+from app import collector, gpu, llm_lat, report_data
 from app.models import Server
 from app.setup_scripts import setup_needed
 
@@ -578,3 +578,29 @@ def test_llm_spikes_kept_for_a_day():
     assert [e["peak"] for e in llm_lat.recent(lat, night, later)] == [3.1]
     # раз в минуту, не чаще
     assert llm_lat.update(lat, {"llm": [night]}, base, end + timedelta(seconds=20)) == lat
+
+
+def test_block_gone_is_said():
+    """Helper стоит, карта на шине есть, а блока нет: раньше раздел просто пропадал"""
+    def rep(**kw):
+        return {"mem_total": 8 * 2**30, "clock_unix": TS, "extras": {}, "setup_versions": {"gpu-setup": "0.5"},
+                "gpu_pci": [{"bus": "0000:41:00.0", "dev": "20b5", "drv": "nvidia"}], **kw}
+
+    def cond(state, r):
+        return collector._server_conditions(_srv(state, rep=r), NOW).get("gpu")
+
+    since = {"gpu_since": (NOW - timedelta(minutes=20)).isoformat()}
+    lvl, ctx = cond({}, rep())
+    assert lvl == 0 and ctx["since"]  # один пустой отчет - еще не беда
+    lvl, ctx = cond(since, rep())
+    assert lvl == 1 and ctx["sig"] == ["gpu:gone"] and gpu.tg_short(ctx["items"])[0] == "Нет данных о GPU"
+    assert [r["kind"] for r in collector.server_problems(_srv(since, rep=rep()), NOW)] == ["gpu"]
+    # открытый алерт о пропавшей карте ждет данных, а не сменяется этим
+    assert cond({**since, "gpu": 2, "gpu_sig": ["gpu:lost:41:00"]}, rep()) is None
+    # блок вернулся: отбой, и выдержка начнется заново
+    lvl, ctx = cond({**since, "gpu": 1, "gpu_sig": ["gpu:gone"]}, _rep())
+    assert lvl == 0 and ctx["since"] is None
+    # helper не ставили, карта отдана виртуалке, блок выбросил прием (об этом скажет agent_blind)
+    for r in (rep(setup_versions={}), rep(gpu_pci=[{"bus": "0000:41:00.0", "drv": "vfio-pci"}]), rep(gpu_pci=[]),
+              rep(**{report_data.INGEST_KEY: ["extras.gpu"]})):
+        assert gpu.gone(r) == [] and cond(since, r) is None
