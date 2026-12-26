@@ -1918,7 +1918,8 @@ printf 'REDIS0011 synthetic' > "$2"
 
 # ---------------------------------------------------------------- names and dates
 
-def test_databases_whose_names_meet_in_one_file_name(installed):
+@pytest.mark.parametrize("props", [True, False])
+def test_databases_whose_names_meet_in_one_file_name(installed, props):
     """Two Cyrillic names of the same length, or a database called globals, ended every dump of the server"""
     scratch, helper = installed
     pg_tools(scratch)
@@ -1926,6 +1927,10 @@ def test_databases_whose_names_meet_in_one_file_name(installed):
     listed = "".join("".join(f"\\{b:03o}" for b in n.encode()) + "\\000" for n in names)
     tool(scratch, "psql", f"#!/bin/sh\ncase \"$*\" in *'select 1'*) echo 1 ;; *) printf '{listed}' ;; esac\n")
     env = environ(scratch)
+    if not props:  # pg_dump -C says nothing: which file is whose must be there all the same
+        real = scratch / "bin/pg_dump"
+        real.rename(real.with_name("pg_dump.real"))
+        tool(scratch, "pg_dump", f'#!/bin/sh\ncase " $* " in *" -C "*) exit 1 ;; esac\nexec {real}.real "$@"\n')
     assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
     out = scratch / "backup/pg/kv-cont"
     for day in (1, 2, 3):  # with the names of 0.63
@@ -1941,6 +1946,7 @@ def test_databases_whose_names_meet_in_one_file_name(installed):
     assert set(told) == files - {"appdb.sql.gz", "a_b.sql.gz"}
     assert set(told.values()) == {"a b", "globals", names[4], names[5], "$'x\\ny'"}
     assert b"-- roles" in gzip.decompress((out / runs[1] / "globals.sql.gz").read_bytes())
+    assert ("CREATE DATABASE" in head) is props and ("createdb them" in head) is not props
 
 
 def test_dumps_of_a_clock_that_ran_ahead_do_not_take_the_place_of_real_ones(installed):

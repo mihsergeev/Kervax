@@ -2241,11 +2241,12 @@ while IFS= read -r -d '' db; do
 done < "$RUN/.databases"
 [ "$db_count" -gt 0 ] || kv_fail "no databases"
 if [ "$PGV" -lt 11 ]; then pg_props_all 2>/dev/null > "$RUN/.props" && [ -s "$RUN/.props" ] || KV_WARN="$KV_WARN dbprops"; fi
-if [ -s "$RUN/.props" ]; then
+if [ -s "$RUN/.props" ] || [ -s "$RUN/.names" ]; then
   { printf '%s\n' "-- Restore: 1. globals.sql.gz  2. this file  3. every <database>.sql.gz with psql -d <database>" \
       "-- (1 and 2 with psql -d postgres; \"already exists\" about postgres and its role is normal)"
+    [ -s "$RUN/.props" ] || printf '%s\n' "-- Nothing here creates the databases, how they were made could not be read: createdb them before step 3"
     [ ! -s "$RUN/.names" ] || cat "$RUN/.names"
-    cat "$RUN/.props"; } | $GZ > "$RUN/create+databases.sql.gz" || kv_fail "database properties"
+    [ ! -s "$RUN/.props" ] || cat "$RUN/.props"; } | $GZ > "$RUN/create+databases.sql.gz" || kv_fail "database properties"
 fi
 rm -f "${RUN:?}/.databases" "${RUN:?}/.props" "${RUN:?}/.names"
 for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || kv_fail "$(basename "$gz") is corrupt"; done
