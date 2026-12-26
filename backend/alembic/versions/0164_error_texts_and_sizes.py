@@ -6,11 +6,15 @@ helper'ов теперь маскируются на приеме. Старое 
 В хронологии (server_events) таких текстов нет, историю алертов она берет оттуда же.
 Отчет, который приняли до пределов длины (app/report_shape.py), обрезается как на приеме, а раздутое им
 состояние - до размера, с которым панель работает: иначе она читала бы его каждый тик, пока нода не ответит.
-Сначала только чтение и разбор, запись - в конце разом: строки заперты секунды. Повтор ничего не меняет;
-downgrade ничего не делает (вернуть секреты нельзя и не нужно)."""
+Сначала только чтение и разбор, запись - в конце разом: строки заперты секунды. В режиме scale старый планировщик
+в это время работает: каждую строку перед записью перечитываем под замком. Повтор ничего не меняет;
+downgrade ничего не делает (вернуть секреты нельзя и не нужно). Здесь же идет то, что описано в 0163."""
 
+import hashlib
+import importlib.util
 import json
 import logging
+from pathlib import Path
 
 import sqlalchemy as sa
 from alembic import op
@@ -71,68 +75,107 @@ def _target(t: dict) -> dict:
     return t
 
 
-def _json(bind, table: str, column: str, fix, check=None, key: str = "id", batch: int = BATCH) -> list[tuple]:
-    """[(ключ, новый json)] изменившихся строк. Читаем частями по ключу и текстом."""
-    t = sa.table(table, sa.column(key), sa.column(column))
-    raw, out, last = sa.cast(t.c[column], sa.Text), [], None
-    while True:
-        q = sa.select(t.c[key], raw).where(t.c[column].is_not(None)).order_by(t.c[key]).limit(batch)
-        if last is not None:
-            q = q.where(t.c[key] > last)
-        rows = bind.execute(q).all()
-        for rid, text in rows:
-            last = rid
-            if check and not check(text):
-                continue
-            try:
-                old = json.loads(text)
-                new = fix(json.loads(text)) if isinstance(old, dict) else old
-                if new != old:
-                    out.append((rid, json.dumps(finite(new), allow_nan=False)))
-            except Exception as exc:  # noqa: BLE001 - одна кривая строка не должна останавливать обновление
-                log.warning("%s.%s, строка %s: не разобрать (%s), осталась как была", table, column, rid, type(exc).__name__)
-        if len(rows) < batch:
-            return out
+class _Column:
+    """Колонка с текстом или json: что в ней исправить (fix: текст -> новый текст или None)."""
+
+    def __init__(self, table: str, column: str, fix, key: str = "id", where=None, batch: int = BATCH, js: bool = True) -> None:
+        self.table, self.column, self.fix, self.key, self.batch, self.js = table, column, fix, key, batch, js
+        names = dict.fromkeys((key, column, *(where or {})))
+        self.t = sa.table(table, *(sa.column(c) for c in names))
+        self.k, col = self.t.c[key], self.t.c[column]
+        self.raw = sa.cast(col, sa.Text) if js else col
+        self.where = [col.is_not(None), *(rule(self.t.c[c]) for c, rule in (where or {}).items())]
+        self.last = None
+        self.todo: dict[int, tuple[str, str]] = {}  # ключ -> (отпечаток прочитанного, новое значение)
+
+    def scan(self, bind) -> None:
+        """Прочитать строки после последней прочитанной, частями по ключу. Ничего не запирает."""
+        while True:
+            q = sa.select(self.k, self.raw).where(*self.where).order_by(self.k).limit(self.batch)
+            rows = bind.execute(q if self.last is None else q.where(self.k > self.last)).all()
+            for rid, text in rows:
+                self.last = rid
+                if (new := self._fixed(rid, text)) is not None:
+                    self.todo[rid] = _print(text), new
+            if len(rows) < self.batch:
+                return
+
+    def write(self, bind) -> None:
+        """Записать. Пока шло чтение, строку мог поменять работающий планировщик: читаем ее еще раз под замком, и
+        если она уже другая, исправляем нынешнюю, а не возвращаем прежнюю."""
+        val = "CAST(:v AS JSON)" if self.js and bind.dialect.name == "postgresql" else ":v"
+        q = sa.text(f"UPDATE {self.table} SET {self.column} = {val} WHERE {self.key} = :i")  # noqa: S608 - имена ниже, постоянные
+        ids, n = sorted(self.todo), 0
+        for i in range(0, len(ids), self.batch):
+            now = bind.execute(sa.select(self.k, self.raw).where(self.k.in_(ids[i:i + self.batch]), *self.where)
+                               .order_by(self.k).with_for_update()).all()
+            out = []
+            for rid, text in now:
+                was, new = self.todo[rid]
+                if _print(text) != was:
+                    new = self._fixed(rid, text)
+                if new is not None:
+                    out.append({"i": rid, "v": new})
+            if out:
+                bind.execute(q, out)
+                n += len(out)
+        if n:
+            log.info("%s.%s: исправлено строк %s", self.table, self.column, n)
+        self.todo = {}
+
+    def _fixed(self, rid, text: str) -> str | None:
+        if not self.js:
+            new = self.fix(text)
+            return new if new != text else None
+        try:
+            old = json.loads(text)
+            new = self.fix(json.loads(text), text) if isinstance(old, dict) else old
+            return json.dumps(finite(new), allow_nan=False) if new != old else None
+        except Exception as exc:  # noqa: BLE001 - одна кривая строка не должна останавливать обновление
+            log.warning("%s.%s, строка %s: не разобрать (%s), осталась как была", self.table, self.column, rid, type(exc).__name__)
+            return None
 
 
-def _texts(bind, table: str, markup: bool) -> list[tuple]:
-    t = sa.table(table, *(sa.column(c) for c in ("id", "text", "kind", "section" if table == "alert_events" else "ref")))
-    out, last = [], 0
-    while True:
-        q = sa.select(t.c.id, t.c.text).where(t.c.id > last, t.c.kind != "access_change").order_by(t.c.id).limit(BATCH)
-        q = q.where(t.c.section != "sites") if table == "alert_events" else q.where(t.c.ref.not_like("chk:%"))
-        rows = bind.execute(q).all()
-        for rid, text in rows:
-            last = rid
-            if (new := mask_message(text, markup=markup)) != text:
-                out.append((rid, new))
-        if len(rows) < BATCH:
-            return out
+def _print(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+
+
+def _saved_keys():
+    spec = importlib.util.spec_from_file_location("saved_0163", Path(__file__).with_name("0163_mask_mysql_dsn.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _if(check, fix):
+    return lambda v, text: fix(v) if check(text) else v
 
 
 def upgrade() -> None:
     bind = op.get_bind()
-    pg = bind.dialect.name == "postgresql"
-    if pg:
+    if bind.dialect.name == "postgresql":
         # сборщик держит строки серверов в своих транзакциях: ждать его дольше - не выкатка, а зависание
         bind.execute(sa.text("SET LOCAL lock_timeout = '10s'"))
-    js = "CAST(:v AS JSON)" if pg else ":v"
-    todo = [
-        ("notification_events", "payload", js, "id", _json(bind, "notification_events", "payload", _payload, may_hide)),
-        ("notification_deliveries", "target", js, "id",
-         _json(bind, "notification_deliveries", "target", _target, lambda x: "policy_message" in x and may_hide(x))),
-        ("alert_events", "text", ":v", "id", _texts(bind, "alert_events", False)),
-        ("tg_alerts", "text", ":v", "id", _texts(bind, "tg_alerts", True)),
-        ("timeline_state", "state", js, "server_id", _json(bind, "timeline_state", "state", _timeline, key="server_id", batch=1)),
-        ("servers", "last_report", js, "id", _json(bind, "servers", "last_report", _report, batch=1)),
-        ("servers", "alert_state", js, "id", _json(bind, "servers", "alert_state", _state, batch=1)),
+    texts = {"kind": lambda c: c != "access_change"}
+    # порядок записи - как запирает панель: сообщение, сервер, запись с кнопками. История алертов только дописывается,
+    # и строк в ней больше всего: она первой, пока серверы еще свободны
+    cols = [
+        _Column("alert_events", "text", mask_message, js=False, where={**texts, "section": lambda c: c != "sites"}),
+        _Column("notification_events", "payload", _if(may_hide, _payload)),
+        _Column("notification_deliveries", "target", _if(lambda x: "policy_message" in x and may_hide(x), _target)),
+        _Column("servers", "last_report", lambda v, _: _report(v), batch=1),
+        _Column("servers", "alert_state", lambda v, _: _state(v), batch=1),
+        _Column("timeline_state", "state", lambda v, _: _timeline(v), key="server_id", batch=1),
+        _Column("tg_alerts", "text", lambda x: mask_message(x, markup=True), js=False,
+                where={**texts, "ref": lambda c: c.not_like("chk:%")}),
     ]
-    for table, column, val, key, rows in todo:
-        if rows:
-            log.info("%s.%s: исправлено строк %s", table, column, len(rows))
-            q = sa.text(f"UPDATE {table} SET {column} = {val} WHERE {key} = :i")  # noqa: S608 - имена выше, постоянные
-            for i in range(0, len(rows), BATCH):
-                bind.execute(q, [{"i": rid, "v": v} for rid, v in rows[i:i + BATCH]])
+    for c in cols:
+        c.scan(bind)
+    for c in cols:
+        c.scan(bind)  # что панель дописала, пока шло чтение остального
+        c.write(bind)
+        if c.column == "alert_state":  # отчеты и состояния уже в пределах длины: проход по ним короткий
+            _saved_keys().rewrite()
 
 
 def downgrade() -> None:

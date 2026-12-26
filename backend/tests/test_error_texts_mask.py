@@ -129,33 +129,6 @@ async def test_viewer_without_logs_sees_the_cause_but_not_the_command(client, au
     assert d["last_report"]["docker"]["containers"][0]["err"] == CLEAN_ERR
 
 
-def test_quoted_command_is_cut_and_the_cause_is_not():
-    from app.api.servers import _strip_logs
-
-    def cut(err):
-        return _strip_logs({"docker": {"containers": [{"err": err}]}})["docker"]["containers"][0]["err"]
-
-    port = "Bind for 0.0.0.0:80 failed: port is already allocated"
-    assert cut(port) == port and cut("can't find user app") == "can't find user app"
-    assert cut('exec: "sh -c \\"run x\\" y": not found') == 'exec: "...": not found'
-    assert cut('exec: "/run --opt value cut at the end') == 'exec: "..."'
-    assert cut('"/run"') == '"..."'  # пустая ошибка значила бы, что ее нет
-
-
-def test_ready_message_keeps_its_markup():
-    text = f"🔴🐳 node\n<b>Не работает контейнер web</b>\nдокер: run --password {S}&quot; &lt;x&gt;<i>TOKEN={S}</i>\nхвост"
-    out = mask_message(text, markup=True)
-    assert S not in out and out.count("\n") == 3 and "<b>Не работает контейнер web</b>" in out
-    assert "<i>TOKEN=***</i>" in out and "&lt;x&gt;" in out and mask_message(out, markup=True) == out
-    plain = "диск 85% на /srv: password не нужен\n↳ за час до этого: перезапущен app-1"
-    assert mask_message(plain) == plain
-
-
-DDL = ("CREATE TABLE servers (id integer PRIMARY KEY, last_report json, alert_state json)",
-       "CREATE TABLE timeline_state (server_id integer PRIMARY KEY, state json)",
-       "CREATE TABLE notification_events (id integer PRIMARY KEY, payload json)",
-       "CREATE TABLE notification_deliveries (id integer PRIMARY KEY, target json)",
-       "CREATE TABLE alert_events (id integer PRIMARY KEY, kind varchar(40), section varchar(20), text text)",
 CMD = "/srv/run.sh --mode internal-cmd"
 
 
@@ -209,7 +182,35 @@ def test_private_chat_without_logs_gets_no_quoted_command():
     assert alerts.without_log_text(same) is same
 
 
-       "CREATE TABLE tg_alerts (id integer PRIMARY KEY, kind varchar(40), ref varchar(64), text text)")
+def test_quoted_command_is_cut_and_the_cause_is_not():
+    from app.api.servers import _strip_logs
+
+    def cut(err):
+        return _strip_logs({"docker": {"containers": [{"err": err}]}})["docker"]["containers"][0]["err"]
+
+    port = "Bind for 0.0.0.0:80 failed: port is already allocated"
+    assert cut(port) == port and cut("can't find user app") == "can't find user app"
+    assert cut('exec: "sh -c \\"run x\\" y": not found') == 'exec: "...": not found'
+    assert cut('exec: "/run --opt value cut at the end') == 'exec: "..."'
+    assert cut('"/run"') == '"..."'  # пустая ошибка значила бы, что ее нет
+
+
+def test_ready_message_keeps_its_markup():
+    text = f"🔴🐳 node\n<b>Не работает контейнер web</b>\nдокер: run --password {S}&quot; &lt;x&gt;<i>TOKEN={S}</i>\nхвост"
+    out = mask_message(text, markup=True)
+    assert S not in out and out.count("\n") == 3 and "<b>Не работает контейнер web</b>" in out
+    assert "<i>TOKEN=***</i>" in out and "&lt;x&gt;" in out and mask_message(out, markup=True) == out
+    plain = "диск 85% на /srv: password не нужен\n↳ за час до этого: перезапущен app-1"
+    assert mask_message(plain) == plain
+
+
+DDL = ("CREATE TABLE servers (id integer PRIMARY KEY, last_report json, alert_state json, alert_mutes json, "
+       "alert_snoozes json, known_issues json)",
+       "CREATE TABLE timeline_state (server_id integer PRIMARY KEY, state json)",
+       "CREATE TABLE notification_events (id integer PRIMARY KEY, payload json)",
+       "CREATE TABLE notification_deliveries (id integer PRIMARY KEY, target json)",
+       "CREATE TABLE alert_events (id integer PRIMARY KEY, kind varchar(40), section varchar(20), text text)",
+       "CREATE TABLE tg_alerts (id integer PRIMARY KEY, kind varchar(40), ref varchar(64), text text, undo json)")
 
 
 @functools.cache
@@ -282,6 +283,62 @@ def _check(conn) -> None:
     _run(conn)
     _run(conn, "downgrade")
     assert _dump(conn) == now
+
+
+@pytest.mark.pg
+@pytest.mark.skipif(not os.getenv("KERVAX_TEST_PG"), reason="PostgreSQL: KERVAX_TEST_PG")
+async def test_migration_keeps_what_the_scheduler_writes_meanwhile(client, auth_headers):
+    """Режим scale: пока обновляется база, прежний планировщик пишет. Его запись остается, и секретов в ней нет."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    now = datetime.now(timezone.utc)
+    key = f"cron:root|/srv/dump app:{S}@tcp(db:3306)/shop"
+    sid, _ = await _server(client, auth_headers, "node-a")
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+
+    def fill(srv, tl, ev, new: str):
+        """Прежнее ("") и записанное во время обновления: и то и другое миграции есть за что править."""
+        srv.alert_state = {"mark": new, "docker": {"web": {"rc": 0, "loops": [], "down": False, "down_since": None}},
+                           "mute_live": {"docker_down": {"on": 1, "w": ERR}}}
+        srv.last_report = {**_rep(), "hostname": new}
+        srv.alert_mutes, srv.alert_snoozes = [key, *([new] if new else [])], {key: "2027-01-01T00:00:00+00:00"}
+        tl.state = {"mark": new, "snap": {"c": {str(i): {"i": "x"} for i in range(30_000)}, "p": {}}, "pend": {}} if not new else {
+            "mark": new, "snap": {"c": {}, "p": {}}, "pend": {}}
+        ev.text = f"web {new}: {ERR}"
+
+    async with factory() as s:
+        srv, tl, ev = await s.get(Server, sid), TimelineState(server_id=sid), AlertEvent(kind="docker_down", section="servers", ts=now)
+        fill(srv, tl, ev, "")
+        s.add_all((tl, ev))
+        await s.commit()
+        eid = ev.id
+    eng = create_async_engine(os.environ["KERVAX_TEST_PG"])
+
+    async def upgrade():
+        async with eng.begin() as conn:
+            await conn.run_sync(_run)
+
+    try:
+        async with factory() as s:
+            srv = await s.get(Server, sid, with_for_update=True)
+            fill(srv, await s.get(TimelineState, sid), await s.get(AlertEvent, eid), "fresh")
+            await s.flush()
+            task = asyncio.create_task(upgrade())
+            await asyncio.wait([task], timeout=2)
+            assert not task.done()
+            s.add(AlertEvent(kind="docker_down", section="servers", ts=now, text=f"late: {ERR}"))
+            await s.commit()
+        await asyncio.wait_for(task, 30)
+    finally:
+        await eng.dispose()
+    async with factory() as s:
+        srv, tl = await s.get(Server, sid), await s.get(TimelineState, sid)
+        texts = list(await s.scalars(sa.select(AlertEvent.text).order_by(AlertEvent.id)))
+        assert srv.alert_state["mark"] == srv.last_report["hostname"] == tl.state.get("mark") == "fresh"
+        assert srv.alert_mutes[1:] == ["fresh"] and texts == [f"web fresh: {CLEAN_ERR}", f"late: {CLEAN_ERR}"]
+        assert S not in json.dumps([srv.alert_state, srv.last_report, srv.alert_mutes, srv.alert_snoozes])
 
 
 def test_migration_on_sqlite():
