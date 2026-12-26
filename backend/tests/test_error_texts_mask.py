@@ -15,7 +15,7 @@ from alembic.operations import Operations
 from app import collector, report_shape, unobserved
 from app.models import Server
 from app.report_data import INGEST_KEY
-from app.secret_masks import clean_helper_report, mask_message
+from app.secret_masks import clean_helper_report, mask_message, mask_pod_text, may_hide
 from tests.test_api_access import _report, _server
 from tests.test_viewer_logs import _viewer
 
@@ -50,6 +50,16 @@ async def test_error_texts_are_masked_on_the_way_in(client, auth_headers):
     again = json.loads(json.dumps(rep))
     clean_helper_report(again)
     assert again == rep
+
+
+def test_every_text_the_mask_changes_is_looked_at():
+    """Быстрый отбор строк не пропускает ничего из того, что скрывает маска."""
+    from tests import test_helper_secret_mask as v
+
+    texts = [x if isinstance(x, str) else x[0] for x in (*v.MASKED, *v.OLD_LINES)]
+    lost = [t for t in texts if not may_hide(t) and mask_pod_text(t) != t]
+    assert not lost and sum(mask_pod_text(t) != t for t in texts) > 100
+    assert not may_hide("🔴 node-1\nДиск / заполнен на 95% (190 из 200 ГБ), был 80%")
 
 
 def test_usual_errors_stay_as_they_are():

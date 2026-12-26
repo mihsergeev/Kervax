@@ -18,7 +18,7 @@ from alembic import op
 from app.collector import docker_state_slim, state_fit
 from app.report_data import INGEST_KEY, finite
 from app.report_shape import mark, shorten
-from app.secret_masks import SUSPECT, clean_helper_report, mask_message
+from app.secret_masks import clean_helper_report, mask_message, may_hide
 from app.unobserved import HELD_MAX, keep
 
 revision = "0164"
@@ -71,7 +71,7 @@ def _target(t: dict) -> dict:
     return t
 
 
-def _json(bind, table: str, column: str, fix, where: str = "", key: str = "id", batch: int = BATCH) -> list[tuple]:
+def _json(bind, table: str, column: str, fix, check=None, key: str = "id", batch: int = BATCH) -> list[tuple]:
     """[(ключ, новый json)] изменившихся строк. Читаем частями по ключу и текстом."""
     t = sa.table(table, sa.column(key), sa.column(column))
     raw, out, last = sa.cast(t.c[column], sa.Text), [], None
@@ -79,11 +79,11 @@ def _json(bind, table: str, column: str, fix, where: str = "", key: str = "id", 
         q = sa.select(t.c[key], raw).where(t.c[column].is_not(None)).order_by(t.c[key]).limit(batch)
         if last is not None:
             q = q.where(t.c[key] > last)
-        if where and bind.dialect.name == "postgresql":
-            q = q.where(raw.op("~*")(where))
         rows = bind.execute(q).all()
         for rid, text in rows:
             last = rid
+            if check and not check(text):
+                continue
             try:
                 old = json.loads(text)
                 new = fix(json.loads(text)) if isinstance(old, dict) else old
@@ -101,8 +101,6 @@ def _texts(bind, table: str, markup: bool) -> list[tuple]:
     while True:
         q = sa.select(t.c.id, t.c.text).where(t.c.id > last, t.c.kind != "access_change").order_by(t.c.id).limit(BATCH)
         q = q.where(t.c.section != "sites") if table == "alert_events" else q.where(t.c.ref.not_like("chk:%"))
-        if bind.dialect.name == "postgresql":
-            q = q.where(t.c.text.op("~*")(SUSPECT))
         rows = bind.execute(q).all()
         for rid, text in rows:
             last = rid
@@ -120,9 +118,9 @@ def upgrade() -> None:
         bind.execute(sa.text("SET LOCAL lock_timeout = '10s'"))
     js = "CAST(:v AS JSON)" if pg else ":v"
     todo = [
-        ("notification_events", "payload", js, "id", _json(bind, "notification_events", "payload", _payload, SUSPECT)),
+        ("notification_events", "payload", js, "id", _json(bind, "notification_events", "payload", _payload, may_hide)),
         ("notification_deliveries", "target", js, "id",
-         _json(bind, "notification_deliveries", "target", _target, "policy_message.*(" + SUSPECT + ")")),
+         _json(bind, "notification_deliveries", "target", _target, lambda x: "policy_message" in x and may_hide(x))),
         ("alert_events", "text", ":v", "id", _texts(bind, "alert_events", False)),
         ("tg_alerts", "text", ":v", "id", _texts(bind, "tg_alerts", True)),
         ("timeline_state", "state", js, "server_id", _json(bind, "timeline_state", "state", _timeline, key="server_id", batch=1)),

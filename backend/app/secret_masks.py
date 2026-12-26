@@ -551,22 +551,31 @@ def _mask_errors(rep: dict) -> None:
                 x[k] = seen[v]
 
 
-# слова, без которых секрета в тексте не бывает: по ним миграция выбирает строки, не читая остальные
-SUSPECT = (r"pass|pwd|secret|token|key|auth|cred|dsn|bearer|basic|cookie|response|sig=|akia|asia|gh[a-z]_|github_|glpat"
-           r"|xox|hooks|eyj|@(tcp|udp|unix)|://[^/ ]*@| -[a-z]{1,2} | -p[^ ]")
-_SUSPECT = re.compile(SUSPECT, re.I)
+# без чего из этого _mask ничего не найдет: подстроки ищутся в десятки раз быстрее самих правил
+_HINTS = ("pass", "pwd", "secret", "token", "key", "auth", "cred", "dsn", "bearer", "basic", "digest", "cookie", "sig",
+          "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_", "glpat", "xox", "sk-", "sk_", "rk_", "kvx_",
+          "hooks", "eyj", "sudo", "vault", "://", "@")
+_HINT = re.compile(r" -[a-z]|[0-9]{6}:")
+
+
+def may_hide(text: str) -> bool:
+    """Стоит ли прогонять текст через маску. Для миграции 0164 - не переименовывать и не удалять."""
+    low = text.lower()
+    return any(x in low for x in _HINTS) or _HINT.search(low) is not None
+
+
 _TEXT_PARTS = re.compile(r"(<[^<>]{1,1000}>|\n)")
 
 
 def mask_message(text: Any, markup: bool = False) -> Any:
     """Готовый текст алерта: каждая строка через маску, разбивка и теги (markup) на месте. Для миграции 0164 -
     не переименовывать и не удалять."""
-    if not isinstance(text, str) or not _SUSPECT.search(text):
+    if not isinstance(text, str) or not may_hide(text):
         return text
     parts = _TEXT_PARTS.split(text) if markup else re.split(r"(\n)", text)
     for i in range(0, len(parts), 2):  # нечетные - теги и переводы строк
         s = html.unescape(parts[i]) if markup else parts[i]
-        if not _SUSPECT.search(s):
+        if not may_hide(s):
             continue
         new = _mask(s, pod=True, limit=5000)
         if new != _CNTRL.sub(" ", s).strip(" "):
