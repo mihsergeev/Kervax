@@ -4,7 +4,7 @@
 // как пришла - полурусская-полуанглийская строка хуже русской. Новую фразу бэкенда сюда надо
 // дописать, иначе в английской панели она так и будет по-русски.
 
-import { enText } from './i18n'
+import { currentLang, enText } from './i18n'
 
 type Rule = [RegExp, string]
 
@@ -1308,6 +1308,31 @@ function translate(s: string): string {
 // по группам в настройках алертов): английской панели - перевод по фразам, русской - как есть
 export function backendFor(lang: string, s: string): string {
   return lang === 'en' ? trBackend(s) : s
+}
+
+// Подписи мест: «контейнер X», «под ns/имя», «Redis, на хосте, db 1», «контейнер X, пул www». По тем же
+// словам строятся ключи заглушек и порогов, поэтому в ответе API они остаются как есть, а переводит их
+// показ. Имена баз и таблиц - данные, они бывают и по-русски. Новую подпись бэкенда проверяет
+// backend/tests/test_place_text_front.py
+const PLACES: Rule[] = [
+  [/^PHP на ноде \(журнал ядра\)$/, 'PHP on the server (kernel log)'],
+  [/^ядро$/, 'kernel'], // ключ заглушки того же раздела
+  [/^(\d+) под(?:а|ов)? (?=\S)/, '$1 pods '],
+  [/(^|, )на хосте(?=$|, | \()/g, '$1on the host'],
+  [/(^|, )контейнер (?=\S)/g, '$1container '],
+  [/(^|, )под (?=\S)/g, '$1pod '],
+  [/(^|, )юнит (?=\S)/g, '$1unit '],
+  [/(^|, )процесс (?=\S)/g, '$1process '],
+  [/, пул (?=\S|$)/g, ', pool '],
+  [/, префикс (?=\S)/g, ', prefix '],
+  [/, база (?=\S)/g, ', database '],
+  [/, таблица (?=\S)/g, ', table '],
+  [/ и еще (\d+)$/, ' and $1 more'],
+]
+
+export function placeText(s: string): string {
+  if (currentLang() !== 'en' || !CYR.test(s)) return s
+  return PLACES.reduce((out, [re, to]) => out.replace(re, to), s)
 }
 
 // Поля ответов API, где лежат такие тексты. Ключи и идентификаторы (mute, key, kind) не трогаем:

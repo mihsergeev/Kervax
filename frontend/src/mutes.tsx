@@ -5,7 +5,8 @@
 // этом можно было, только открыв карточку сервера. Поэтому заглушённое видно в
 // списке, причём КАЖДОЕ на своей странице: серверные пороги — в «Серверах»,
 // репозитории и покрытие бэкапа — в «Бэкапах» (иначе одна сводка мешала бы всё).
-import { uiLocale } from './i18n'
+import { currentLang, uiLocale } from './i18n'
+import { backendFor, placeText } from './backendText'
 import {
   backupAuditMute,
   backupRepoMute,
@@ -235,26 +236,26 @@ export function muteKindLabel(k: string, t: TFn): string | null {
   if (k.startsWith(LISTEN_MUTE)) return `${t('пропавший порт')}: ${k.slice(LISTEN_MUTE.length)}`
   if (k.startsWith(QSTUCK_MUTE)) {
     const [src, q] = k.slice(QSTUCK_MUTE.length).split('|')
-    return `${t('очередь')}: ${(q ?? '').replace(/^\/\//, '').replace(/^[^/]*\//, '')}${src ? ` (${src})` : ''}`
+    return `${t('очередь')}: ${(q ?? '').replace(/^\/\//, '').replace(/^[^/]*\//, '')}${src ? ` (${placeText(src)})` : ''}`
   }
-  if (k.startsWith(QFAIL_MUTE)) return `${t('упавшие задачи')}: ${k.slice(QFAIL_MUTE.length)}`
+  if (k.startsWith(QFAIL_MUTE)) return `${t('упавшие задачи')}: ${placeText(k.slice(QFAIL_MUTE.length))}`
   if (k.startsWith(WORKER_MUTE)) {
     const [src, name] = k.slice(WORKER_MUTE.length).split('|')
-    return `${t('воркер')}: ${name ?? ''}${src ? ` (${src})` : ''}`
+    return `${t('воркер')}: ${name ?? ''}${src ? ` (${placeText(src)})` : ''}`
   }
   if (k.startsWith(CRON_MUTE)) {
     const key = k.slice(CRON_MUTE.length)
     const i = key.indexOf('|')
-    return `${t('крон')}: ${i < 0 ? key : `${key.slice(i + 1)} (${key.slice(0, i)})`}`
+    return `${t('крон')}: ${i < 0 ? key : `${key.slice(i + 1)} (${placeText(key.slice(0, i))})`}`
   }
   if (k.startsWith(LOGERR_MUTE)) {
     const [w, c] = k.slice(LOGERR_MUTE.length).split('|')
-    return `${t('ошибки в логе')}: ${w}${c ? ` (${c})` : ''}`
+    return `${t('ошибки в логе')}: ${placeText(w)}${c ? ` (${c})` : ''}`
   }
   if (k.startsWith(OOM_MUTE)) return `${t('OOM из-за')}: ${oomCulpritLabel(k.slice(OOM_MUTE.length), t)}`
   if (k.startsWith(FPM_MUTE)) {
     const [w, p] = k.slice(FPM_MUTE.length).split('|')
-    return `${t('пул PHP-FPM')}: ${p ?? ''} (${w})`
+    return `${t('пул PHP-FPM')}: ${p ?? ''} (${placeText(w)})`
   }
   if (k.startsWith(GITLAB_MUTE)) return `GitLab: ${k.slice(GITLAB_MUTE.length)}`
   if (k.startsWith(TORRENT_MUTE) || k.startsWith(VPNHEAVY_MUTE)) {
@@ -377,7 +378,7 @@ export const muteQuiet = (i: MuteItem, now = Date.now()) =>
 export function muteLiveText(i: MuteItem, t: TFn, now = Date.now()): string {
   if (!i.live) return ''
   if (i.live.on === 0) return t('тихо {d}', { d: agoShort(i.live.t, t, now) })
-  return i.live.w ? t('сейчас есть: {w}', { w: i.live.w }) : t('проблема сейчас есть')
+  return i.live.w ? t('сейчас есть: {w}', { w: backendFor(currentLang(), i.live.w) }) : t('проблема сейчас есть')
 }
 
 // Всё заглушённое по серверу. groups сужает до «своей» страницы.

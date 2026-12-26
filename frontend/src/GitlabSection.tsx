@@ -4,6 +4,7 @@
 import { useState } from 'react'
 import { muteServerKeys, snoozeServerAlert, type GitlabInfo, type GitlabInst, type Server } from './api'
 import { uiLocale, useI18n } from './i18n'
+import { placeText } from './backendText'
 import { safeHref } from './shell'
 import { toastError } from './toast'
 import { useAuth } from './auth'
@@ -94,7 +95,7 @@ function GitlabRow({ server, x, onChanged }: { server: Server; x: GitlabInst; on
       <span className={`lk-dot${x.mute ? '' : DOT[tone]}`} />
       <div className="docker-c-main">
         <div className="docker-c-name">
-          {safeHref(x.url) ? <a href={safeHref(x.url)!} target="_blank" rel="noreferrer" className="mono">{x.label}</a> : <span className="mono">{x.label}</span>}{' '}
+          {safeHref(x.url) ? <a href={safeHref(x.url)!} target="_blank" rel="noreferrer" className="mono">{placeText(x.label)}</a> : <span className="mono">{placeText(x.label)}</span>}{' '}
           {x.edition && <span className="type-chip">{x.edition.toUpperCase()}</span>}{' '}
           <span className="mono">{x.version || t('версия неизвестна')}</span>
           {x.state !== 'running' && <span className="q-stuck small"> · {t('контейнер {s}', { s: x.state })}</span>}

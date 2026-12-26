@@ -39,7 +39,7 @@ export function NoiseTable({
                 ]),
             ...shown.map((x) => (
               <tr key={`${k}|${x.kind}|${x.what}`}>
-                <td title={x.label}>
+                <td title={t(x.label)}>
                   <div>
                     {onPick ? (
                       <button className="linklike rp-noise-pick" onClick={() => onPick(x)}>
