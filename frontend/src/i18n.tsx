@@ -8587,6 +8587,53 @@ const EN: Record<string, string> = {
     'You cannot sign in as another administrator: they have the same rights as you',
   'Вход не найден': 'Sign-in not found',
   'слишком много записей за раз': 'too many records at once',
+  // стандартные тексты правил алертов (settings_store.py), показывает ruleText.ts
+  'недоступен, агент не шлёт метрики': 'unreachable, the agent sends no metrics',
+  'диск {value}% ≥ {threshold}%{cause}': 'disk {value}% ≥ {threshold}%{cause}',
+  'устойчивый тепловой троттлинг CPU ({streak} интервала подряд)': 'sustained CPU thermal throttling ({streak} intervals in a row)',
+  'CPU ограничен по частоте: {value} из {max} МГц при загрузке {cpu}% уже {minutes} мин. Похоже на ограничение питания или BMC: проверьте блоки питания и журнал IPMI':
+    'CPU frequency is capped: {value} of {max} MHz at {cpu}% load for {minutes} min. It looks like a power or BMC limit: check the power supplies and the IPMI log',
+  'таблица conntrack заполнена на {value}% ≥ {threshold}%': 'the conntrack table is {value}% full ≥ {threshold}%',
+  '{engine}: занято {used} из {limit} подключений ({value}% ≥ {threshold}%)': '{engine}: {used} of {limit} connections in use ({value}% ≥ {threshold}%)',
+  'диск {value}°C ≥ {threshold}°C': 'disk {value}°C ≥ {threshold}°C',
+  'inode на {mount}: занято {value}% ≥ {threshold}%{cause}': 'inodes on {mount}: {value}% in use ≥ {threshold}%{cause}',
+  '{unit} перезапускается в цикле: {count} за {window} мин{why}': '{unit} restarts in a loop: {count} in {window} min{why}',
+  'CronJob не отрабатывает: {jobs}': 'CronJob does not complete: {jobs}',
+  'перезагружен (аптайм сброшен)': 'rebooted (uptime was reset)',
+  'контейнер {container} не работает: {why}': 'container {container} is not working: {why}',
+  'контейнер {container} постоянно перезапускается ({restarts} рестарта за {window} мин)':
+    'container {container} keeps restarting ({restarts} restarts in {window} min)',
+  'на сервере не настроен бэкап{why} (галочка «не требуется» снимает алерт)':
+    'backup is not set up on the server{why} (the “not needed” checkbox clears the alert)',
+  'последний бэкап завершился с ошибкой{why}': 'the last backup ended with an error{why}',
+  'бэкап не обновлялся {days} дн. (последний успех устарел)': 'no new backup for {days} d (the last successful one is outdated)',
+  'репозитории требуют внимания: {repos}': 'repositories need attention: {repos}',
+  'сюда пишет бэкап нода без агента в панели: {repos}. Её сломанный бэкап панель заметит только по ритму, ежедневный через 30 часов, а агент на ноде сказал бы сразу':
+    'a server without an agent in the panel backs up here: {repos}. The panel will notice its broken backup only by the schedule, a daily one after 30 hours, while an agent on the server would tell at once',
+  'чистка репозиториев не работает: {repos}': 'repository cleanup does not work: {repos}',
+  'DNS тормозит или не отвечает: {details}': 'DNS is slow or does not answer: {details}',
+  'restic check нашел ошибки в репозиториях: {repos}. Вывод проверки в логе prune-скрипта на бэкап-сервере (/app/rest-server/system/logs)':
+    'restic check found errors in repositories: {repos}. The output of the check is in the log of the prune script on the backup server (/app/rest-server/system/logs)',
+  'висячий лок держится больше суток, чистка и проверка не идут: {repos}':
+    'a stale lock has been held for over a day, cleanup and check do not run: {repos}',
+  'дамп не обновляется: {engines} ({reason})': 'the dump is not updated: {engines} ({reason})',
+  'дамп не снят из-за нехватки места (свободно {free}%): {engines} — расчистите раздел':
+    'the dump was not taken for lack of space ({free}% free): {engines} — free up the partition',
+  'дамп-CronJob не отрабатывает (приостановлен / прогон упал / давно нет успешного дампа): {jobs}':
+    'the dump CronJob does not complete (suspended / a run failed / no successful dump for long): {jobs}',
+  'старые снапшоты не вычищаются: {repos}': 'old snapshots are not cleaned up: {repos}',
+  'очередь {queue} ({source}): {value} сообщений ≥ {threshold}': 'queue {queue} ({source}): {value} messages ≥ {threshold}',
+  '{value}% запросов за 15 минут закончились ошибкой 5xx ({errs} из {total}){where}':
+    '{value}% of requests in 15 minutes ended with a 5xx error ({errs} of {total}){where}',
+  'не поднимаются поды: {pods}': 'pods do not start: {pods}',
+  'часы разошлись на {value} с временем панели — ломает TOTP/TLS/корреляцию логов, синхронизируйте время':
+    'the clock differs from the panel by {value} — this breaks TOTP, TLS and log correlation, sync the clock',
+  'доставка встала: {reason}\n↳ {what} {where}{more}\n↳ {message}{hint}': 'delivery is stuck: {reason}\n↳ {what} {where}{more}\n↳ {message}{hint}',
+  'репозиторий чартов недоступен, развернутое работает, не придут только новые версии чартов\n{what} {where}{more}\n{message}{hint}':
+    'the chart repository is unavailable, what is deployed keeps working, only new chart versions will not arrive\n{what} {where}{more}\n{message}{hint}',
+  'новое без покрытия мониторингом:\n{list}\n↳ поставить: {cmd}': 'new and not monitored yet:\n{list}\n↳ install: {cmd}',
+  'скрипты Kervax на серверах отстали:\n{list}\n↳ обновить: {cmd}': 'Kervax scripts on the servers are behind:\n{list}\n↳ update: {cmd}',
+  'в панель идут левые запросы {who}: {what}\n↳ {hint}': 'the panel receives bogus requests {who}: {what}\n↳ {hint}',
 }
 
 type Ctx = {

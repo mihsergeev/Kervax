@@ -463,10 +463,11 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
                   </>
                 )}
 
-                {cur.id === 'srv' && <AlertRulesList data={srv} onChange={editSrv} />}
+                {cur.id === 'srv' && <AlertRulesList data={srv} saved={saved.srv} onChange={editSrv} />}
                 {cur.id === 'site' && (
                   <AlertRulesList
                     data={site}
+                    saved={saved.site}
                     onChange={editSite}
                     hint={t('По умолчанию алерт выглядит так: «адрес 🔴 — имя-ссылкой на монитор — текст ошибки». Свой текст в поле выше отключает адрес и ссылку.')}
                   />

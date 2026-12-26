@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { type ServerAlertRule as Rule, type ServerAlertRules as Rules } from './api'
 import { useI18n } from './i18n'
+import { ruleTyped, ruleView } from './ruleText'
 import { activateHomeRow } from './homeKeyboard'
 
 // Редактор ГЛОБАЛЬНЫХ правил алертов (серверов или сайтов): тумблер вкл/выкл + текст.
@@ -36,14 +37,16 @@ export function ScopedNote({ n, onUnscope }: { n: number; onUnscope: () => void 
 
 export function AlertRulesList({
   data,
+  saved,
   onChange,
   hint,
 }: {
   data: Rules | null
+  saved: Rules['rules'] | null // записанное: по нему видно, что текст вернули к прежнему
   onChange: (d: Rules) => void
   hint?: string
 }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [open, setOpen] = useState<string | null>(null)
 
   if (!data) return <p className="muted small">{t('загрузка…')}</p>
@@ -97,9 +100,9 @@ export function AlertRulesList({
                     <span className="muted small">{t('Текст сообщения')}</span>
                     <input
                       className="rule-text"
-                      value={r.text}
-                      placeholder={k.default_text}
-                      onChange={(e) => setRule(k.key, { text: e.target.value })}
+                      value={ruleView(r.text, k.default_text, lang)}
+                      placeholder={ruleView(k.default_text, k.default_text, lang)}
+                      onChange={(e) => setRule(k.key, { text: ruleTyped(e.target.value, saved?.[k.key]?.text ?? r.text, k.default_text, lang) })}
                     />
                   </label>
                 </div>
