@@ -396,6 +396,58 @@ async def test_long_silent_muted_servers_do_not_hold_an_intake_outage(fleet):
     assert len(got) == 1 and "снова получает" in got[0], got
 
 
+async def _return(n, ids, batch: int, dead: tuple = ()) -> list[str]:
+    """Прием ожил: агенты возвращаются по batch штук раз в 15 с, dead не вернулись."""
+    start, back = len(n.sent), [x for x in ids if x not in dead]
+    for i in range(0, len(back) + batch, batch):
+        n.at += timedelta(seconds=15)
+        async with n.factory() as s:
+            for x in back[:i + batch]:
+                srv = await s.get(Server, ids[x])
+                srv.last_seen, srv.last_report = n.at, {"clock_unix": int(n.at.timestamp()), "uptime_seconds": 10**6}
+            await s.commit()
+        await collector.evaluate_servers(n.factory, n.cfg, n.at)
+    return n.sent[start:]
+
+
+@pytest.mark.parametrize("size,batch", [(10, 1), (30, 10)])
+async def test_agents_return_one_by_one_after_an_intake_outage(fleet, size, batch):
+    """Прием ожил, а отчеты приходят не разом: о тех, чья очередь еще не дошла, "недоступен" не шлем."""
+    n = fleet
+    ids = await _park(n, {f"s{i}": None for i in range(size)})
+    assert await _beat(n, ids, 15) == []
+    assert len(await _beat(n, [], 30)) == 1
+    out = await _return(n, ids, batch) + await _beat(n, ids, 30)
+    assert len(out) == 1 and "снова получает" in out[0], out
+
+
+async def test_server_lost_during_an_intake_outage_is_told_once(fleet):
+    """Сервер лег, пока отчетов не было ни от кого: после паузы - один алерт, поднялся - один отбой."""
+    n = fleet
+    ids = await _park(n, {f"s{i}": None for i in range(10)})
+    await _beat(n, ids, 15)
+    await _beat(n, [], 30)
+    out = await _return(n, ids, 3, dead=("s3",))
+    assert len(out) == 1 and "снова получает" in out[0], out
+    out = await _beat(n, [x for x in ids if x != "s3"], 180)
+    assert len(out) == 1 and "s3" in out[0] and "Не на связи" in out[0], out
+    out = await _beat(n, ids, 60)
+    assert len(out) == 1 and "s3" in out[0] and out[0].startswith("✅"), out
+
+
+async def test_repeated_intake_outages_do_not_hide_a_dead_server(fleet):
+    """Прием пропадает каждые несколько минут. О сервере, который лежит с первого сбоя, скажут в первом же
+    промежутке и один раз."""
+    n = fleet
+    ids = await _park(n, {f"s{i}": None for i in range(10)})
+    await _beat(n, ids, 15)
+    out, up = [], [x for x in ids if x != "s3"]
+    for _ in range(6):
+        out += await _beat(n, [], 9) + await _beat(n, up, 6)
+    assert sum("не получает" in x for x in out) >= 3, out
+    assert sum("s3" in x for x in out) == 1 and "Не на связи" in next(x for x in out if "s3" in x), out
+
+
 @pytest.mark.parametrize("slow", [False, True])
 async def test_intake_outage_of_hypervisors_and_their_guests(fleet, slow):
     """Три гипервизора и 24 ВМ: прием упал целиком - одно сообщение о приеме, а не о каждом гипервизоре.

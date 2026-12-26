@@ -3021,6 +3021,15 @@ _GAP_SHARE = 0.6
 _GAP_SPAN = 900  # сбой приема обрывает отчеты у всех сразу, а не у одного утром и у другого вечером
 _GAP_WITH = 120  # замолчал вместе с родителем: последний отчет не позже его последнего на столько
 _gap_said: dict[str, object] = {}
+# Прием ожил, а отчеты возвращаются не разом (агент шлет раз в 15 с и реже): столько после сбоя новых
+# "недоступен" не шлем, как после старта панели. Скрыть лежащий сервер частыми сбоями пауза не может:
+# сбой считается с 210 с молчания (30 с и _OFFLINE_ALERT_EXTRA), до следующего она всегда кончается
+_GAP_AFTER = _START_GRACE_SECONDS
+
+
+def _gap_after(now: datetime) -> bool:
+    back = _gap_said.get("back")
+    return isinstance(back, datetime) and 0 <= (now - back).total_seconds() < _GAP_AFTER
 
 
 def ingest_gap(servers, now: datetime, expected: set[int] | frozenset[int] = frozenset(),
@@ -8755,6 +8764,9 @@ async def _evaluate_servers_serial(
                        or "offline" in oom_mod.mutes_now(s, now)},
         {s.id for s in servers if s.parent_id in silent},
         (gap_at or _gap_said.get("at") or now) if gap_was_announced else None)
+    if gap_was_announced and not gap_n:
+        _gap_said["back"] = now
+    gap_after = _gap_after(now)
     kids_down: dict[int, list[int]] = {}
     for _c in sorted(down_checks, key=lambda c: c.name):
         for _pid, _why in parents_mod.parents_of(_c, pidx):
@@ -9609,8 +9621,9 @@ async def _evaluate_servers_serial(
             rule = rules.get(key) or _fallback_rule(key)
             if not rule["enabled"] or not _rule_scope_ok(rule, s):
                 continue  # правило выключено или сервер вне области применения
-            if key == "offline" and level > int(st.get(key, 0)) and gap_n:
-                # замолчало большинство разом: сбой приема у панели, сообщение одно (ниже)
+            if key == "offline" and level > int(st.get(key, 0)) and (gap_n or gap_after):
+                # замолчало большинство разом: сбой приема у панели, сообщение одно (ниже). И сразу после
+                # него: остальные еще возвращаются
                 continue
             if key == "offline" and level > int(st.get(key, 0)) and s.parent_id \
                     and (s.parent_id in silent or s.parent_id in maint_srv):
@@ -11157,7 +11170,7 @@ async def _evaluate_servers_serial(
         if rec_ok or rec_ack(sid, key):
             apply(sid, key, value)
 
-    if can_send and not gap_n and not panel_just_started(now):
+    if can_send and not gap_n and not gap_after and not panel_just_started(now):
         # молчащий сервер заглушен, а за ним лежит незаглушенное: одна сводка (app/behind.py)
         try:
             await behind.tick(session_factory, cfg, now, servers=servers, silent=silent, maint=(maint_srv, maint_chk),
