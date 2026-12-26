@@ -134,8 +134,11 @@ class Node:
 
 @pytest.fixture
 async def node(tmp_path, monkeypatch):
-    engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 'k.db').as_posix()}")
+    pg = os.getenv("KERVAX_TEST_PG", "")
+    engine, factory = create_engine_and_factory(pg or f"sqlite+aiosqlite:///{(tmp_path / 'k.db').as_posix()}")
     async with engine.begin() as conn:
+        if pg:
+            await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
     async with factory() as s:
         s.add(Server(
