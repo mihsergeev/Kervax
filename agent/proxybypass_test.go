@@ -329,3 +329,34 @@ func TestProbeSiteProxyBypass(t *testing.T) {
 		t.Fatalf("no route: %+v", r)
 	}
 }
+
+// Молчащий сайт не задерживает остальные
+func TestSiteProbesParallel(t *testing.T) {
+	hold := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "slow.test" {
+			<-hold
+		}
+	}))
+	defer slow.Close()
+	defer close(hold)
+	oldLoad := proxyRoutesLoad
+	addr := strings.TrimPrefix(slow.URL, "http://")
+	proxyRoutesLoad = func() []proxyRoute {
+		return []proxyRoute{{hosts: []string{"slow.test", "fast.test"}, proxy: "nginx", scheme: "http", addr: addr, name: "x"}}
+	}
+	proxyRoutesCache = nil
+	t.Cleanup(func() { proxyRoutesLoad, proxyRoutesCache = oldLoad, nil })
+	list := []siteProbe{{ID: 9001, URL: "http://slow.test:81/", TimeoutMs: 8000, Interval: 60}, {ID: 9002, URL: "http://fast.test:81/", TimeoutMs: 8000, Interval: 60}}
+	runSiteProbes(list)
+	for i := 0; i < 30; i++ {
+		time.Sleep(100 * time.Millisecond)
+		siteMu.Lock()
+		_, ok := siteLast[9002]
+		siteMu.Unlock()
+		if ok {
+			return
+		}
+	}
+	t.Error("быстрый сайт ждет медленный")
+}

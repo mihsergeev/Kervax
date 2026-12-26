@@ -1563,11 +1563,10 @@ func isPermanent(err error) bool {
 // Результаты последних локальных проверок: собираются по своему расписанию, а
 // уезжают со следующим отчётом.
 var (
-	siteKnown   atomic.Value // *map[int]bool — задания, присланные панелью в прошлый раз
-	siteMu      sync.Mutex
-	siteLast    = map[int]siteProbeResult{}
-	siteRunAt   = map[int]time.Time{}
-	siteProbing atomic.Bool
+	siteKnown atomic.Value // *map[int]bool — задания, присланные панелью в прошлый раз
+	siteMu    sync.Mutex
+	siteLast  = map[int]siteProbeResult{}
+	siteRunAt = map[int]time.Time{}
 )
 
 // Проверка изнутри ходит только на порты сайтов. На localhost ноды слушают и чужие для нее
@@ -3127,33 +3126,38 @@ func probeSiteProxy(p siteProbe, front string) (siteProbeResult, bool) {
 	return res, true
 }
 
-// runSiteProbes — прогоняет созревшие задания в фоне. Каждое со своим интервалом:
-// панель может проверять сайт раз в минуту, а отчёт агента идёт своим тактом.
+// sitePar - столько сайтов проверяем разом
+const sitePar = 8
+
+var (
+	siteBusy = map[int]bool{} // проверка идет или ждет очереди (под siteMu)
+	siteSem  = make(chan struct{}, sitePar)
+)
+
+// runSiteProbes — прогоняет созревшие задания в фоне, каждое в своей горутине: сайт, который молчит
+// до таймаута, не задерживает остальные. Каждое со своим интервалом: панель может проверять сайт раз
+// в минуту, а отчёт агента идёт своим тактом.
 func runSiteProbes(list []siteProbe) {
-	if len(list) == 0 || !siteProbing.CompareAndSwap(false, true) {
-		return
-	}
-	go func() {
-		defer siteProbing.Store(false)
-		now := time.Now()
-		for _, p := range list {
-			every := time.Duration(p.Interval) * time.Second
-			if every < 15*time.Second {
-				every = 15 * time.Second
-			}
-			siteMu.Lock()
-			last, seen := siteRunAt[p.ID]
-			siteMu.Unlock()
-			if seen && now.Sub(last) < every {
-				continue
-			}
+	siteMu.Lock()
+	defer siteMu.Unlock()
+	now := time.Now()
+	for _, p := range list {
+		every := max(time.Duration(p.Interval)*time.Second, 15*time.Second)
+		if last, seen := siteRunAt[p.ID]; siteBusy[p.ID] || seen && now.Sub(last) < every {
+			continue
+		}
+		siteBusy[p.ID] = true
+		go func(p siteProbe) {
+			siteSem <- struct{}{}
+			defer func() { <-siteSem }()
 			r := probeSite(p)
 			siteMu.Lock()
+			defer siteMu.Unlock()
+			delete(siteBusy, p.ID)
 			siteRunAt[p.ID] = time.Now()
 			siteLast[p.ID] = r
-			siteMu.Unlock()
-		}
-	}()
+		}(p)
+	}
 }
 
 // collectSiteProbes — то, что накопили с прошлого отчёта. Чистим задания, которых
