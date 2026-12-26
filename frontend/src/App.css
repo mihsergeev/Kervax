@@ -1814,7 +1814,8 @@ label.home-sel-all { display: inline-flex; flex-direction: row; align-items: cen
   font-size: 0.9rem;
 }
 .backup-time-inp {
-  max-width: 7rem;
+  /* 12-часовой формат браузера ("03:20 AM") длиннее, в 7rem пропадал час */
+  max-width: 9.5rem;
   min-width: 5rem;
 }
 .backup-paths {
