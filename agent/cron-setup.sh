@@ -64,9 +64,14 @@
 # gets a new key in the cache: its durations start over. Two commands the mask makes the same
 # (a password or a DSN apart) were one job: their copies counted together (a false overlap), one
 # mute on the panel held both. The second is a job of its own now, " #2" after its command.
+#
+# 0.11: the mask also hides the password of a MySQL address of Go programs (user:password@tcp(db:3306)/app)
+# and secretKey:, accessKey:, privateKey: written in one word. A message about a cookie
+# ("invalid cookie: name is empty") stays: only name=value after "Cookie:" is hidden. A job whose command
+# changes with it gets a new key in the cache: its durations start over; its mutes on the panel hold.
 set -euo pipefail
 
-KERVAX_SETUP_VERSION=0.10  # MAJOR.MINOR; compared component-wise
+KERVAX_SETUP_VERSION=0.11  # MAJOR.MINOR; compared component-wise
 KERVAX_SETUP_ALWAYS=1     # safe on any node: without a cron daemon it runs one ps and exits
 
 HELPER_DIR=/lib65/kervax
@@ -468,6 +473,7 @@ function pct(c,   i, ch, o, n) { if (!index(c, "%")) return c; o = ""; n = lengt
 # >>> secret mask: the same text in cron-, logerr-, queues- and workers-setup; the panel applies
 # the same rules (app/secret_masks.py) to what older helpers sent. mask(s) is the line with the
 # value of every secret replaced by ***, the name of its key or flag kept: user:pass@ of a URL,
+# user:pass@tcp(host) of the MySQL driver for Go,
 # token=, key=, sig= and the like in a query, Bearer and Basic, NAME_PASSWORD= NAME_SECRET=
 # NAME_TOKEN= NAME_KEY= NAME_PASSPHRASE= (an env prefix, export, a config line, JSON), a password
 # flag with its value apart, -p of the mysql and mongo clients and docker login, -a of redis-cli
@@ -506,7 +512,7 @@ function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
   MKWD = "(pass|passwd|password|passwords|passphrase|pwd|secret|secrets|token|apikey|api[_-]key|key|credential|credentials|authorization|auth|dsn)[0-9]*([_.-][a-z0-9_.-]*)?$"
   MKP = "^[ ]*((bearer|basic|token|digest) +)?"
   MKV = "^([\\\\]?\"[^\"]*\"?|[\\\\]?\047[^\047]*\047?|[^ \"\047,;&]+)"
-  MKW = "(pass|passwd|password|passwords|passphrase|pwd|secret|secrets|token|apikey|api[_-]key|access[_-]key|private[_-]key|credential|credentials|authorization|dsn)[0-9]*([_.-][a-z0-9_.-]*)?$"
+  MKW = "(pass|passwd|password|passwords|passphrase|pwd|secret|secrets|token|apikey|api[_-]key|secret[_-]?key|access[_-]?key|private[_-]?key|credential|credentials|authorization|dsn)[0-9]*([_.-][a-z0-9_.-]*)?$"
   MKX = "^(file|path|dir|type|name|count|len|length|min|max|ttl|timeout|expires|expiry|expiration|url|uri|endpoint|header|stdin|env|mode|policy|limit|size|hint|prompt|reset|required|enabled|changed|version|format|id|ids|field|column|pattern|rotation|age)$"
   MQT = "^[\\\\]?[\"\047]"; MQS = "[\\\\\"\047)}]"; MKN = "^(yes|no|on|off|true|false|null|none|nil)$" }
 # every match of r in s (in the lower-case copy when lc): its start that k matches stays, the
@@ -627,6 +633,15 @@ function mdig(s,   o) { o = ""
     else if (substr(s, 1, 1) == "\"") { o = o "\"***"; s = "" }
     else if (match(s, "^[^ ,\"\047]+")) { o = o "***"; s = substr(s, RLENGTH + 1) } }
   return o s }
+# user:password@tcp(db:3306)/app, the address of the MySQL driver for Go, has no ://. The password goes
+# from the first : of the word up to "@tcp(": it may have an @, a : and a / of its own
+function mdsn(s,   o, b, m, w, i, c) { o = ""
+  while (match(tolower(s), /@(tcp|udp|unix)[46]?[(]/)) { b = substr(s, 1, RSTART - 1); m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+    for (i = length(b); i > 0 && substr(b, i, 1) !~ /[ "\047]/; i--);
+    w = substr(b, i + 1); c = index(w, ":")
+    if (c && c < length(w) && w !~ /:[*][*][*]$/) b = substr(b, 1, i + c) "***"
+    o = o b m }
+  return o s }
 # what the mask of older helpers left of a quoted value after a flag: the rest of the word up to
 # the quote when the quotes of the line do not pair (mysql -p*** 2x" db -> mysql -p***" db)
 function mqt(s,   q, c, w, mln) {
@@ -643,10 +658,11 @@ function mask(s,   i, mln) { if (!MI) minit()
   s = " " s
   s = msub(s, MPK, "^-----begin [a-z ]*private key-----", "", 1, "")
   s = msub(s, "://[^/ :@\"\047]*:[^/ ,]+@", "^://[^/ :@\"\047]*:", "@", 1, "")
+  s = mdsn(s)
   s = msub(s, MQ, MQK, "", 1, "")
   s = msub(s, "hooks[.]slack[.]com/(services|workflows|triggers)/[^ \"\047?#]+", "^hooks[.]slack[.]com/[a-z]+/", "", 1, "")
   s = msub(s, "discord(app)?[.]com/api/webhooks/[^ \"\047?#]+", "^discord(app)?[.]com/api/webhooks/", "", 1, "")
-  s = msub(s, "[^a-z0-9_-](set-)?cookie *: *[^ \"\047][^\"\047]*", "^[^a-z0-9_-](set-)?cookie *: *", "", 1, "")
+  s = msub(s, "[^a-z0-9_-](set-)?cookie *: *[^ \"\047=;]+=[^\"\047]*", "^[^a-z0-9_-](set-)?cookie *: *", "", 1, "")
   s = mbear(s)
   for (i = 1; i <= NT; i++) s = msub(s, TR[i], TK[i], "", 1, "")
   s = msub(s, MAK, "^(AKIA|ASIA)", "", 0, "")

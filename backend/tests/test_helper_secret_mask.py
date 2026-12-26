@@ -187,6 +187,15 @@ MASKED = [
     (f"auth: {OPQ}", "auth: ***"),
     (f"proxy_auth: {S}2", "proxy_auth: ***"),
     (f"auth={S}", "auth=***"),
+    # адрес базы у драйвера MySQL для Go: в пароле бывают @, : и /
+    (f"dial root:{S}@tcp(mysql:3306)/shop: i/o timeout", "dial root:***@tcp(mysql:3306)/shop: i/o timeout"),
+    (f'open "app:{S}@/:x@unix(/run/mysqld/mysqld.sock)/shop"', 'open "app:***@unix(/run/mysqld/mysqld.sock)/shop"'),
+    (f"primary a:{S}@tcp(db1:3306)/x replica b:{S}@tcp6([::1]:3306)/x",
+     "primary a:***@tcp(db1:3306)/x replica b:***@tcp6([::1]:3306)/x"),
+    (f"open mysql://root:{S}@tcp(db:3306)/x", "open mysql://root:***@tcp(db:3306)/x"),
+    (f"minio: secretKey: {S} rejected", "minio: secretKey: *** rejected"),
+    (f"config &{{Host:s3 SecretKey:{S} Region:eu}}", "config &{Host:s3 SecretKey:*** Region:eu}"),
+    (f"accessKey: {S} privateKey: {S}", "accessKey: *** privateKey: ***"),
 ]
 # ложные срабатывания: пути, имена, числа, обычные ошибки - как есть
 KEPT = [
@@ -271,6 +280,16 @@ KEPT = [
     "auth: none",
     "smtp auth: login",
     "auth: /etc/app/htpasswd",
+    "invalid cookie: name is empty",
+    "failed to parse cookie: unexpected end of input at line 3",
+    "user: bob logged in from 192.0.2.7",
+    "chown user:group /srv/app",
+    "listen tcp(0.0.0.0:80): address already in use",
+    "dial app@tcp(db:3306)/shop: connection refused",
+    "token count: 512, limit: 4096",
+    "curl https://api.example.test:8443/v1/users returned 502",
+    "curl: (7) Failed to connect to 192.0.2.7 port 8443: Connection refused",
+    "secretKeyRef: name db-credentials not found",
 ]
 
 
@@ -346,8 +365,8 @@ def test_mask_names_are_not_taken_by_the_helpers():
         assert not used, (n, used)
 
 
-@pytest.mark.parametrize("name,ver", [("cron-setup.sh", "0.10"), ("logerr-setup.sh", "0.7"),
-                                      ("queues-setup.sh", "0.18"), ("workers-setup.sh", "0.16")])
+@pytest.mark.parametrize("name,ver", [("cron-setup.sh", "0.11"), ("logerr-setup.sh", "0.8"),
+                                      ("queues-setup.sh", "0.19"), ("workers-setup.sh", "0.17")])
 def test_versions_raised(name, ver):
     src = _src(name)
     assert re.search(r"^KERVAX_SETUP_VERSION=%s\b" % re.escape(ver), src, re.M)

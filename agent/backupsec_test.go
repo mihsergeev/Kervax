@@ -387,3 +387,50 @@ func TestScrubURLStaysInsideJSONString(t *testing.T) {
 		}
 	}
 }
+
+// Те же строки, что у маски панели и helper'ов (backend/tests/test_helper_secret_mask.py)
+func TestScrubLogMoreForms(t *testing.T) {
+	for in, want := range map[string]string{
+		`dial root:S3cret@tcp(mysql:3306)/shop: i/o timeout`:   `dial root:***@tcp(mysql:3306)/shop: i/o timeout`,
+		`open "app:S3@/:x@unix(/run/mysqld/mysqld.sock)/shop"`: `open "app:***@unix(/run/mysqld/mysqld.sock)/shop"`,
+		`a:S3cret@tcp(db1:3306)/x b:S3cret@tcp6([::1]:3306)/x`: `a:***@tcp(db1:3306)/x b:***@tcp6([::1]:3306)/x`,
+		`minio: secretKey: S3cret rejected`:                    `minio: secretKey: *** rejected`,
+		`config &{Host:s3 SecretKey:S3cret Region:eu}`:         `config &{Host:s3 SecretKey:*** Region:eu}`,
+		`body {\"password\":\"S3cret\",\"user\":\"bob\"}`:      `body {\"password\":\"***\",\"user\":\"bob\"}`,
+		`'password' => 'S3cret', 'host' => 'db'`:               `'password' => '***', 'host' => 'db'`,
+		`Cookie: session=S3cret; theme=dark`:                   `Cookie: ***`,
+		// обычные строки целы
+		`invalid cookie: name is empty`:                            "",
+		`user: bob logged in from 192.0.2.7`:                       "",
+		`chown user:group /srv/app`:                                "",
+		`listen tcp(0.0.0.0:80): address already in use`:           "",
+		`dial app@tcp(db:3306)/shop: connection refused`:           "",
+		`token count: 512, limit: 4096`:                            "",
+		`curl https://api.example.test:8443/v1/users returned 502`: "",
+		`curl: (7) Failed to connect to 192.0.2.7 port 8443`:       "",
+		`curl failed; docker run -u 1000:1000 app`:                 "",
+		`secretKeyRef: name db-credentials not found`:              "",
+		"Set-Cookie: a=1\nnext line":                               "Set-Cookie: ***\nnext line",
+	} {
+		if want == "" {
+			want = in
+		}
+		if got := scrubLog(in); got != want || scrubLog(got) != got {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+// Злая строка в 64 КБ не должна занять агент: журнал узла пишет кто угодно
+func TestScrubLogLongLine(t *testing.T) {
+	for _, unit := range []string{"a:", "@tcp(", "a:b@tcp(", "cookie: a", "cookie:a=", "curl ", "secretkey", "password=>", `\`, "://a:"} {
+		s := strings.Repeat(unit, 64<<10/len(unit))
+		st := time.Now()
+		scrubSecrets(s + "@tcp(")
+		if d := time.Since(st); d > 2*time.Second {
+			t.Errorf("%q: %s", unit, d)
+		} else {
+			t.Logf("%q: %s", unit, d)
+		}
+	}
+}

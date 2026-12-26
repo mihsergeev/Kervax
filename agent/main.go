@@ -8271,10 +8271,17 @@ func kubeCronEvents(cl *http.Client, kc *kubeConf, now time.Time) (map[string]ku
 // Секреты в строке лога: key=value / key: value с ключом-паролем, Bearer, логин:пароль в адресе,
 // длинные токены. Строка уходит в отчет и в алерт в чате - пароля там быть не должно
 var (
-	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;&]+`)
+	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd|phrase)?|pwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)\\?["']?\s*(?:=>|[:=])\s*\\?["']?(?:(?:bearer|basic)\s+)?)(?:[^\s"',;&\\]|\\[^\s"'])+`)
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	secretURL   = regexp.MustCompile(`(://[^/\s:@"]*):[^/\s"]+@`) // и без логина, и с @ в пароле; не за кавычку строки JSON
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
+	// у cookie всегда имя=значение: "invalid cookie: name is empty" - текст ошибки
+	secretCookie = regexp.MustCompile(`(?i)((?:^|[^a-z0-9_-])(?:set-)?cookie[ \t]*:[ \t]*)[^\s"'=;]+=[^"'\n]*`)
+	// -u логин:пароль у curl и wget, в пределах одной команды
+	secretCurl  = regexp.MustCompile(`(?i)(?:^|[\s/"'=(;|&])(?:curl|wget)[ \t][^;|&\n]*`)
+	secretCurlU = regexp.MustCompile(`([ \t](?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)?["']?[^\s:"']*:)[^\s"']+`)
+	// root:пароль@tcp(db:3306)/shop - адрес базы у драйвера MySQL для Go, схемы :// у него нет
+	secretDSN = regexp.MustCompile(`(?i)@(?:tcp|udp|unix)[46]?\(`)
 
 	// адрес с отрезанным концом: "@" после пароля нет. Порт (:5432) - не пароль, если за ним не многоточие
 	secretURLCut = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)?(://[^/\s:@"'\[]*:)([^\s"'@]+)`)
@@ -8285,6 +8292,22 @@ var (
 	urlSite  = regexp.MustCompile(`(?i)^(?:https?|wss?|tcp[46]?|udp[46]?|grpc)$`)
 	portHead = regexp.MustCompile(`^\d{1,5}(?:$|[^\w])`)
 )
+
+// scrubDSN - пароль от первого ":" слова до "@tcp(": в нем самом бывают и @, и :, и /
+func scrubDSN(s string) string {
+	var out strings.Builder
+	pos := 0
+	for _, m := range secretDSN.FindAllStringIndex(s, -1) {
+		b := s[pos:m[0]]
+		w := strings.LastIndexAny(b, " \t\r\n\"'") + 1
+		if c := strings.IndexByte(b[w:], ':'); c >= 0 && w+c < len(b)-1 && !strings.HasSuffix(b, ":***") {
+			b = b[:w+c+1] + "***"
+		}
+		out.WriteString(b + s[m[0]:m[1]])
+		pos = m[1]
+	}
+	return out.String() + s[pos:]
+}
 
 func scrubSecrets(s string) string {
 	s = scrubLog(s)
@@ -8359,6 +8382,9 @@ func scrubLog(s string) string {
 		}
 		return p[1] + p[2] + "***"
 	})
+	s = scrubDSN(s)
+	s = secretCookie.ReplaceAllString(s, "${1}***")
+	s = secretCurl.ReplaceAllStringFunc(s, func(m string) string { return secretCurlU.ReplaceAllString(m, "${1}***") })
 	s = secretBear.ReplaceAllString(s, "$1 ***")
 	s = secretKV.ReplaceAllString(s, "${1}***")
 	s = logSecretFlag.ReplaceAllStringFunc(s, func(m string) string {
