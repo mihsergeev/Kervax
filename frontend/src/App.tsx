@@ -92,6 +92,8 @@ export default function App() {
   useScrollbarWidth()
   const { t, lang, setLang } = useI18n()
   const [authed, setAuthed] = useState<boolean | null>(null)
+  // учетку прочитать не вышло не из-за входа (панель перезапускается, нет сети)
+  const [down, setDown] = useState<{ text: string } | null>(null)
   const [role, setRole] = useState<Role>('admin')
   // разделы, разрешённые учётке; пустой список = все (см. backend/app/deps.py)
   const [sections, setSections] = useState<string[]>([])
@@ -321,7 +323,7 @@ export default function App() {
 
   const loadMe = useCallback(() => {
     const token = getToken()
-    me()
+    me(AbortSignal.timeout(20_000))
       .then((u) => {
         if (!isCurrentSession(token) || leaving.current) return
         // вход под чужой учеткой уже закрыт, а в соседней вкладке вошли заново: старый токен
@@ -341,13 +343,21 @@ export default function App() {
             ? { by: u.impersonator, expires: u.imp_expires, serverGroups: u.server_groups ?? [], siteGroups: u.site_groups ?? [] }
             : null,
         )
+        setDown(null)
         setAuthed(true)
       })
       .catch((err) => {
         if (!isCurrentSession(token) || leaving.current) return
+        // 502 на обновлении панели или обрыв сети - не выход: открытая страница остается, а если ее
+        // еще нет, показываем причину и спрашиваем снова. Вход заканчивает только 401
+        if (!(err instanceof ApiError) || err.status !== 401) {
+          setDown({ text: err instanceof Error ? err.message : String(err) })
+          setAuthed((x) => x || null)
+          return
+        }
         // вход под чужой учеткой истек или закрыт в другой вкладке - обратно к себе
-        if (err instanceof ApiError && err.status === 401 && impersonating()) return returnToSelf()
-        if (err instanceof ApiError && err.status === 401) setToken(null)
+        if (impersonating()) return returnToSelf()
+        setToken(null)
         setAuthed(false)
       })
   }, [returnToSelf])
@@ -397,6 +407,11 @@ export default function App() {
     else if (impersonating()) returnToSelf()
     else setAuthed(false)
   }, [loadMe, returnToSelf])
+  useEffect(() => {
+    if (authed !== null || !down) return
+    const id = window.setTimeout(loadMe, 5000)
+    return () => window.clearTimeout(id)
+  }, [authed, down, loadMe])
 
   const logout = useCallback(() => {
     if (!isCurrentSession(getToken())) return
@@ -780,7 +795,12 @@ export default function App() {
         )}
       </div>
 
-      {authed === null ? (
+      {authed === null && down ? (
+        <div className="al-note al-note-warn" role="alert">
+          <span>{down.text}. {t('Вход сохранен, панель спрашивается снова каждые 5 секунд.')}</span>
+          <button className="ghost small" onClick={loadMe}>{t('Повторить запрос')}</button>
+        </div>
+      ) : authed === null ? (
         <p className="muted">{t('загрузка…')}</p>
       ) : authed ? (
         <>

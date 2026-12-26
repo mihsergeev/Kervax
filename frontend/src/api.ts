@@ -413,8 +413,8 @@ export type UserOut = {
   imp_expires?: string | null
 }
 
-export function me(): Promise<UserOut> {
-  return api<UserOut>('/api/auth/me')
+export function me(signal?: AbortSignal): Promise<UserOut> {
+  return api<UserOut>('/api/auth/me', { signal })
 }
 
 export function revokeSession(): Promise<void> {

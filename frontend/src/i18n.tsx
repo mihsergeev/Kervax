@@ -124,6 +124,8 @@ const EN: Record<string, string> = {
   'Не удалось обновить данные о серверах': 'Could not refresh server data',
   'Данные на {time}': 'Data as of {time}',
   'Повторить запрос': 'Retry',
+  'Вход сохранен, панель спрашивается снова каждые 5 секунд.':
+    'You are still signed in, the panel is asked again every 5 seconds.',
   'Все разделы': 'All sections',
   'Открыть раздел': 'Open section',
   'Показать еще {n}': 'Show {n} more',
