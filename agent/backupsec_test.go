@@ -427,7 +427,7 @@ func TestScrubLogLongLine(t *testing.T) {
 		s := strings.Repeat(unit, 64<<10/len(unit))
 		st := time.Now()
 		scrubSecrets(s + "@tcp(")
-		if d := time.Since(st); d > 2*time.Second {
+		if d := time.Since(st); d > 20*time.Second { // обычно десятки мс, с -race на занятой машине - секунды
 			t.Errorf("%q: %s", unit, d)
 		} else {
 			t.Logf("%q: %s", unit, d)
