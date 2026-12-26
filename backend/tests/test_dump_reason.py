@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,47 @@ from app.dump_reason import PROBE_PREFIX, fill_dump_reason
 ROOT = Path(__file__).resolve().parents[2]
 SRC = (ROOT / "agent" / "backup-setup.sh").read_text(encoding="utf-8")
 HELPER_TEXT = (ROOT / "frontend" / "src" / "helperText.ts").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- панель: дамп, который базу не вернет
+
+def _covered(image, dump, **bk):
+    from app.api.servers import _backup_coverage
+    from app.models import Server
+    now = time.time()
+    rep = {"docker": {"present": True, "access": True, "containers": [
+               {"name": "db-1", "image": image, "state": "running"}]},
+           "backup": {"present": True, "manageable": True, "configured": True, "last_backup_ts": now - 600,
+                      "started_ts": now - 1200, "dumps": [{"container": "db-1", **dump}], **bk}}
+    srv = Server(name="node-a", token_hash="x", enabled=True, last_report=rep, backup_not_required=False,
+                 agent_version="2.90")
+    return next(a for a in _backup_coverage(srv) if a.instance == "db-1")
+
+
+@pytest.mark.parametrize("engine,image,words", [
+    ("ch", "clickhouse/clickhouse-server:26", "только схема, данные таблиц бэкапьте отдельно"),
+    ("rabbitmq", "rabbitmq:4", "без сообщений"),
+])
+def test_a_dump_without_the_data_says_so(engine, image, words):
+    """Зеленое "дамп перед каждым бэкапом" про ClickHouse читалось как "данные в безопасности" """
+    now = time.time()
+    taken = {"engine": engine, "files": 2, "last_ts": now - 3600}
+    for dump, bk in ((taken, {}), (taken, {"configured": False}), ({"engine": engine, "files": 0, "enabled_ts": now - 60}, {})):
+        a = _covered(image, dump, **bk)
+        # дамп снят, как задуман: строка зеленая, пробела в покрытии и алерта нет
+        assert (a.kind, a.gap) == ("db_ok", False) and words in a.detail and words in a.note
+    # что снимает скрипт владельца, панель не знает
+    for own in ("edited", "foreign", "unsafe"):
+        a = _covered(image, {**taken, "legacy": own})
+        assert a.kind == "db_ok" and words not in f"{a.detail} {a.note} {a.remarks}"
+    # скрипт не обновлен, но он helper'а
+    assert words in _covered(image, {**taken, "legacy": "failed"}).note
+
+
+def test_dumps_with_the_data_get_no_such_words():
+    a = _covered("postgres:18", {"engine": "pg", "files": 2, "last_ts": time.time() - 3600})
+    assert a.kind == "db_ok" and a.note == "дамп перед каждым бэкапом"
+    assert dump_reason.remarks({"legacy": "broken"}) == [dump_reason.LEGACY["broken"]]
 
 
 # ---------------------------------------------------------------- панель: пустая причина

@@ -91,6 +91,12 @@ def _servers() -> list[Server]:
                         {"engine": "pg", "container": "pg-wait", "files": 0, "enabled_ts": NOW - 60},
                         {"engine": "pg", "container": "pg-old", "files": 2, "last_ts": NOW - 5 * 86400}]})
     local.last_seen = None
+    # дампы без данных: схема ClickHouse и определения RabbitMQ
+    partial = [_docker([_running("ch-dumped", "clickhouse/clickhouse-server:26"), _running("mq-dumped", "rabbitmq:4")],
+                       bk={"present": True, "manageable": True, "configured": conf, "last_backup_ts": NOW - 600, "dumps": [
+                           {"engine": "ch", "container": "ch-dumped", "files": 1, "last_ts": NOW - 3600},
+                           {"engine": "rabbitmq", "container": "mq-dumped", "files": 0, "enabled_ts": NOW - 60}]})
+               for conf in (True, False)]
 
     # нативная база: место запуска PostgreSQL не подтверждено, процесс на хосте
     native = _docker([], db_engines=["PostgreSQL", "Redis", "Qdrant"],
@@ -128,7 +134,7 @@ def _servers() -> list[Server]:
     down.last_report["kube"]["cronjobs"] = [
         {"ns": "db", "name": "mariadb-backup", "image": "mariadb:11", "schedule": "0 3 * * *"}]
     return [plain, fresh, old_helper_docker, with_backup, local, native, kube, old_helper, no_access, no_forward,
-            not_ready, down, custom_server()]
+            not_ready, down, custom_server(), *partial]
 
 
 def backend_texts() -> list[str]:
@@ -210,7 +216,8 @@ def test_texts_cover_every_branch():
                  "полный снапшот Qdrant",
                  "смонтированная ФС с данными", "данные контейнера «app»", "том kubernetes «data-a» (10Gi)",
                  "тома вне ноды (csi × 2, nfs × 1)", "реплики/MirrorMaker", "grafana.db / API дашбордов",
-                 "дамп снят без процедур", "изменен руками", "каталог дампов не входит",
+                 "дамп снят без процедур", "изменен руками", "перед каждым бэкапом: только схема",
+                 "ближайший бэкап: только определения", "пустой или обрезан", "каталог дампов не входит",
                  "каталог данных (persistent volume)", "дамп не обновляется: pg@db-main"):
         assert part in texts, part
 

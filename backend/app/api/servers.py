@@ -1676,6 +1676,7 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
             # его сервису. Без бэкапа helper ставит свой суточный таймер, и копия остаётся на
             # самой ноде (k8s-c). configured — агент нашёл таймер бэкапа.
             noted = partial(BackupAudit, remarks=dump_reason.remarks(dump) if dump else [])
+            only = dump_reason.partial_line(code, dump) if dump else ""
             own_timer = not bk.get("configured")
             # На такой ноде сломанный дамп виден только по часам — тот же признак, что у
             # алерта backup_dump. Отсчёт от последнего отчёта ноды: у замолчавшей ноды файлы
@@ -1706,9 +1707,9 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                     kind="db_ok", subject=eng, gap=False, instance=inst,
                     detail=(f"{where_txt} — дамп снимается раз в сутки по своему таймеру, "
                             "копия только на этой ноде" if own_timer
-                            else f"{where_txt} — дамп снимает панель перед каждым бэкапом"),
+                            else f"{where_txt} — дамп снимает панель перед каждым бэкапом") + only,
                     note=("дамп раз в сутки по своему таймеру, копия только на ноде" if own_timer
-                          else "дамп перед каждым бэкапом"),
+                          else "дамп перед каждым бэкапом") + only,
                     dump_engine=code, can_dump=True, container=inst, pods=inst_pods[:4],
                 ))
                 continue
@@ -1732,9 +1733,9 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                         kind="db_ok", subject=eng, gap=False, instance=inst,
                         detail=(f"{where_txt} — дамп включён, первый снимется ночью по своему таймеру"
                                 if own_timer
-                                else f"{where_txt} — дамп включён, первый снимется в ближайший бэкап"),
+                                else f"{where_txt} — дамп включён, первый снимется в ближайший бэкап") + only,
                         note=("первый дамп снимется ночью по своему таймеру" if own_timer
-                              else "первый дамп снимется в ближайший бэкап"),
+                              else "первый дамп снимется в ближайший бэкап") + only,
                         dump_engine=code, can_dump=True, container=inst, pods=inst_pods[:4],
                     ))
                 continue
