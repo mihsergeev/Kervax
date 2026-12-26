@@ -1677,6 +1677,80 @@ def no_room(helper, *args, env):
                           env=env, capture_output=True, text=True, timeout=120)
 
 
+def test_an_update_on_a_full_disk_leaves_every_script_as_it_was(installed):
+    """0.63 moved an empty file into the place of the script: it ran, ended with 0 and dumped nothing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch, KV_DUMP_DIR=str(scratch / "backup"), KV_DUMP_MINFREE="0", KV_DUMP_KEEP="5")
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    assert setup_dump(helper, scratch / "backup", container="kv-new", engine="pg").returncode == 0
+    lib = scratch / "lib65"
+    files = [script, lib / "dumps.d/pg@kv-new.sh", lib / "dumps.d/pg@kv-new.meta", lib / "run-dumps.sh",
+             scratch / "etc/systemd/system/kervax-dumps.service"]
+    before = {f: (f.read_text(), f.stat().st_mode) for f in files}
+    assert all(text for text, _ in before.values())
+    assert no_room(helper, "refresh", env=env).returncode == 0
+    result = no_room(helper, "dump-setup", "pg", "kv-new", env=env)
+    assert result.returncode != 0 and "OK" not in result.stdout, result.stdout
+    assert {f: (f.read_text(), f.stat().st_mode) for f in files} == before
+    assert not [p.name for p in lib.rglob(".*new*")]
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text() and "KEEP=5\n" in script.read_text()
+
+
+@pytest.mark.parametrize("left", [0, 4096])
+@pytest.mark.parametrize("mode", [0o700, 0o600])
+def test_a_script_cut_short_is_made_anew_from_the_copy_beside_it(installed, left, mode):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", out)
+    script.chmod(mode)
+    os.utime(script, (1_700_000_000, 1_700_000_000))
+    refresh(helper, env)
+    prev = script.with_name(script.name + ".kervax-prev")
+    whole, copy = script.read_text(), prev.read_text()
+    assert whole != copy
+    script.write_text(whole[:left])
+    os.utime(script, (1_700_000_000, 1_700_000_000))
+    refresh(helper, env)
+    assert script.read_text() == whole and prev.read_text() == copy
+    assert stat.S_IMODE(script.stat().st_mode) == mode and int(script.stat().st_mtime) == 1_700_000_000
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == ""
+
+    # cut while the dump was being set again: the settings asked for then
+    script.write_text("")
+    script.with_name("pg@kv-cont.meta").write_text(f"dir={out}\nkeep=9\nminfree=20\n")
+    refresh(helper, env)
+    assert script.read_text() == whole.replace("KEEP=5\n", "KEEP=9\n").replace("MINFREE=10\n", "MINFREE=20\n").replace(
+        whole.splitlines()[-1], script.read_text().splitlines()[-1])
+
+
+@pytest.mark.parametrize("copy", ["none", "cut", "edited"])
+def test_a_script_cut_short_without_a_whole_copy_is_reported(installed, copy):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    text = script.read_text()
+    prev = script.with_name(script.name + ".kervax-prev")
+    if copy != "none":
+        prev.write_text(text[:4096] if copy == "cut" else text.replace("KEEP=5\n", "KEEP=5\nKEEP=30\n"))
+    script.write_text("")
+    for _ in range(2):
+        refresh(helper, env)
+    assert script.read_text() == ""
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == "broken"
+    out = subprocess.run(["bash", str(helper), "dump-legacy"], env=env, capture_output=True, text=True).stdout
+    assert out == "pg@kv-cont broken\n"
+    # an edited script that still publishes its dump is nobody's accident
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    script.write_text("".join(script.read_text().splitlines(keepends=True)[:-1]))
+    refresh(helper, env)
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == "edited"
+
+
 # ---------------------------------------------------------------- setting the backup up
 
 def provision(scratch, helper, mode, *paths, full=False):
