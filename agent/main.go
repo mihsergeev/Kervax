@@ -64,7 +64,9 @@ var (
 	rejectedVersion atomic.Value // string — отвергнута ОКОНЧАТЕЛЬНО, больше не пробуем
 	updateRetryAt   atomic.Value // time.Time — не раньше этого момента после временной неудачи
 	updateLaterFor  atomic.Value // string — версия, отказ которой ждет своей паузы (laterError)
-	updateLaterAt   atomic.Value // time.Time — до этого момента ее не пробуем; другие версии - сразу
+	// func() bool - причина отказа ушла, паузу можно не ждать (nil - ждать целиком)
+	updateLaterReady atomic.Value
+	updateLaterAt    atomic.Value // time.Time — до этого момента ее не пробуем; другие версии - сразу
 )
 
 // разделы меньше этого не мониторим (мелкая системщина: /boot и т.п.)
@@ -3361,8 +3363,10 @@ func selfUpdate(panelURL, want string) error {
 	if bin != nil {
 		need = 0 // пробный бинарь уже на диске
 	}
-	if err := updateRoom(self, need, partPath(m.Version, art.Size)); err != nil {
-		return retryLater(err, noRoomPause)
+	room := func() error { return updateRoom(self, need, partPath(m.Version, art.Size)) }
+	enough := func() bool { return room() == nil }
+	if err := room(); err != nil {
+		return laterError{err, noRoomPause, enough}
 	}
 	if bin == nil {
 		if bin, err = downloadBinary(base, m.Version, art); err != nil {
@@ -3388,7 +3392,11 @@ func selfUpdate(panelURL, want string) error {
 	}
 	err = startTrial(self, m.Version, bin)
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
-		return retryLater(err, noRoomPause) // место кончилось уже во время записи
+		// место кончилось уже во время записи. statfs его видит (квота) - ждем паузу целиком
+		if enough() {
+			enough = nil
+		}
+		return laterError{err, noRoomPause, enough}
 	}
 	return err
 }
@@ -11518,8 +11526,9 @@ func main() {
 				retryAt, _ := updateRetryAt.Load().(time.Time)
 				laterFor, _ := updateLaterFor.Load().(string)
 				laterAt, _ := updateLaterAt.Load().(time.Time)
+				ready, _ := updateLaterReady.Load().(func() bool)
 				switch {
-				case laterFor == want && time.Now().Before(laterAt):
+				case laterFor == want && time.Now().Before(laterAt) && (ready == nil || !ready()):
 					// отказ этой версии с собственной паузой (laterError): ждем ее
 					updating.Store(false)
 				case prev == want:
@@ -11547,6 +11556,7 @@ func main() {
 						var le laterError
 						if errors.As(uerr, &le) {
 							updateLaterFor.Store(want)
+							updateLaterReady.Store(le.ready)
 							updateLaterAt.Store(time.Now().Add(le.pause))
 							return
 						}

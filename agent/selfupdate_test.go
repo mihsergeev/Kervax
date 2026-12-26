@@ -1297,24 +1297,38 @@ func TestUpdateNoSpace(t *testing.T) {
 	_, p := trialSetup(t)
 	oldFree := diskFree
 	defer func() { diskFree = oldFree }()
-	hour := func(err error) {
+	hour := func(err error) laterError {
 		t.Helper()
 		var le laterError
 		if !errors.As(err, &le) || le.pause != time.Hour || isPermanent(err) {
 			t.Fatalf("нужна пауза на час: %v", err)
 		}
+		return le
 	}
 	free := int64(3 << 20)
 	diskFree = func(string) (int64, bool) { return free, true }
 	err := selfUpdate(url, "9.98")
-	hour(err)
+	le := hour(err)
+	if le.ready == nil || le.ready() {
+		t.Error("места все еще мало, а паузу сняли")
+	}
+	if free = 1 << 40; !le.ready() {
+		t.Error("место появилось, а пауза держится")
+	}
 	if downloads.Load() != 0 || !strings.Contains(err.Error(), "мало места для обновления: свободно 3 МБ") {
 		t.Errorf("скачиваний %d: %v", downloads.Load(), err)
 	}
 
 	free = 1 << 40
 	execFn = func(string, []string, []string) error { return syscall.ENOSPC }
-	hour(selfUpdate(url, "9.98"))
+	if hour(selfUpdate(url, "9.98")).ready != nil { // квота: statfs места не видит, качать каждый отчет незачем
+		t.Error("пауза снимется сразу")
+	}
+	execFn = func(string, []string, []string) error { free = 3 << 20; return syscall.ENOSPC }
+	if le := hour(selfUpdate(url, "9.98")); le.ready == nil || le.ready() {
+		t.Error("место кончилось во время записи: ждем, пока появится")
+	}
+	free = 1 << 40
 	if downloads.Load() == 0 {
 		t.Error("место есть, а бинарь не скачан")
 	}

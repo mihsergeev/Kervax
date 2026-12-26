@@ -347,7 +347,7 @@ func trialBinary(self string, art artifact) []byte {
 	return b
 }
 
-// noRoomPause - место само не освободится, а каждая попытка - это весь бинарь по каналу ноды
+// noRoomPause - каждая попытка - это весь бинарь по каналу ноды. Место появилось - паузу снимаем (laterError.ready)
 const noRoomPause = time.Hour
 
 // diskFree - сколько байт в каталоге доступно этому процессу; false - узнать не вышло. Подменяется в тестах
@@ -379,8 +379,8 @@ func updateRoom(self string, need int64, part string) error {
 		free += fi.Size()
 	}
 	if free < need {
-		return fmt.Errorf("в %s мало места для обновления: свободно %d МБ, нужно %d МБ, повтор через %s",
-			dir, free>>20, need>>20+1, fmtPause(noRoomPause))
+		return fmt.Errorf("в %s мало места для обновления: свободно %d МБ, нужно %d МБ, обновимся, когда место появится",
+			dir, free>>20, need>>20+1)
 	}
 	return nil
 }
@@ -991,12 +991,13 @@ func otaFreshErr(m manifest, err error, st otaState) error {
 type laterError struct {
 	err   error
 	pause time.Duration
+	ready func() bool // причина ушла раньше паузы; спрашиваем раз в отчет
 }
 
 func (e laterError) Error() string { return e.err.Error() }
 func (e laterError) Unwrap() error { return e.err }
 
-func retryLater(err error, pause time.Duration) error { return laterError{err, pause} }
+func retryLater(err error, pause time.Duration) error { return laterError{err, pause, nil} }
 
 func fmtPause(d time.Duration) string {
 	if d >= time.Hour && d%time.Hour == 0 {
