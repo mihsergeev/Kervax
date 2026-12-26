@@ -8357,8 +8357,12 @@ var (
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
 	// у cookie всегда имя=значение: "invalid cookie: name is empty" - текст ошибки
 	secretCookie = regexp.MustCompile(`(?i)((?:^|[^a-z0-9_-])(?:set-)?cookie[ \t]*:[ \t]*)[^\s"'=;]+=[^"'\n]*`)
-	// -u логин:пароль у curl и wget, в пределах одной команды
-	secretCurl  = regexp.MustCompile(`(?i)(?:^|[\s/"'=(;|&])(?:curl|wget)[ \t][^;|&\n]*`)
+	// в заголовке команды (curl -H "Cookie: X") секрет и без "="
+	secretCookieH = regexp.MustCompile(`(?i)([ \t](?:-H|--header)(?:[ \t]+|=)?\\?["']?(?:set-)?cookie[ \t]*:[ \t]*)[^\s"'][^"'\n]*`)
+	// -b cookie у curl; без "=" это имя файла
+	secretCurlB = regexp.MustCompile(`([ \t](?:-b|--cookie)(?:[ \t]+|=))(?:"[^"\n]*=[^"\n]*"?|'[^'\n]*=[^'\n]*'?|[^\s"'=-][^\s"'=]*=[^\s"']*)`)
+	// -u логин:пароль у curl и wget, в пределах одной команды; ; | & в кавычках ее не кончают
+	secretCurl  = regexp.MustCompile(`(?i)(?:^|[\s/"'=(;|&])(?:curl|wget)[ \t](?:"[^"\n]*"|'[^'\n]*'|[^;|&\n"'])*(?:["'][^;|&\n]*)?`)
 	secretCurlU = regexp.MustCompile(`([ \t](?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)?["']?[^\s:"']*:)[^\s"']+`)
 	// root:пароль@tcp(db:3306)/shop - адрес базы у драйвера MySQL для Go, схемы :// у него нет
 	secretDSN = regexp.MustCompile(`(?i)@(?:tcp|udp|unix)[46]?\(`)
@@ -8464,9 +8468,18 @@ func scrubLog(s string) string {
 	})
 	s = scrubDSN(s)
 	s = secretCookie.ReplaceAllString(s, "${1}***")
-	s = secretCurl.ReplaceAllStringFunc(s, func(m string) string { return secretCurlU.ReplaceAllString(m, "${1}***") })
+	s = secretCookieH.ReplaceAllString(s, "${1}***")
+	s = secretCurl.ReplaceAllStringFunc(s, func(m string) string {
+		return secretCurlB.ReplaceAllString(secretCurlU.ReplaceAllString(m, "${1}***"), "${1}***")
+	})
 	s = secretBear.ReplaceAllString(s, "$1 ***")
-	s = secretKV.ReplaceAllString(s, "${1}***")
+	s = secretKV.ReplaceAllStringFunc(s, func(m string) string {
+		p := secretKV.FindStringSubmatch(m)
+		if strings.EqualFold(m[len(p[1]):], "loaded") {
+			return m // privateKey: loaded from disk
+		}
+		return p[1] + "***"
+	})
 	s = logSecretFlag.ReplaceAllStringFunc(s, func(m string) string {
 		p := logSecretFlag.FindStringSubmatch(m)
 		if logNotSecret.MatchString(p[2]) || logFlagOff.MatchString(p[1]) {

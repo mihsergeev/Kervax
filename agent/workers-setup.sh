@@ -48,7 +48,7 @@
 #
 # 0.17: the mask also hides the password of a MySQL address of Go programs (user:password@tcp(db:3306)/app)
 # and secretKey:, accessKey:, privateKey: written in one word. A message about a cookie
-# ("invalid cookie: name is empty") stays: only name=value after "Cookie:" is hidden.
+# ("invalid cookie: name is empty") stays: only name=value after "Cookie:" and the header given to a command are hidden.
 # 0.16: a control character or a backslash in the path of a config (PM2_HOME) of a user's own process
 # broke the fields of the row, and the report was dropped as invalid JSON.
 # 0.15: the mask also hides the token of "vault login <token>", the password in "echo <password> |
@@ -607,6 +607,7 @@ MASK_AWK='
 function mrep(c, mln,   r) { r = ""; while (mln-- > 0) r = r c; return r }
 function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
   MV = "(" q "|[^ \"\047]+)"; MVD = "(" q "|[^ \"\047-][^ \"\047]*)"; MB = "[ /\"\047=(;|&]"
+  MCS = "(\"[^\"]*\"|\047[^\047]*\047|[^;|&\"\047])*([\"\047][^;|&]*)?"
   NT = 0; w = "[a-z0-9]"
   TR[++NT] = "[^a-z0-9_]gh[pousr]_" mrep(w, 20) w "*"; TK[NT] = "^[^a-z0-9_]gh[pousr]_"
   TR[++NT] = "[^a-z0-9_]github_pat_" mrep("[a-z0-9_]", 20) "[a-z0-9_]*"; TK[NT] = "^[^a-z0-9_]github_pat_"
@@ -632,7 +633,7 @@ function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
   MKV = "^([\\\\]?\"[^\"]*\"?|[\\\\]?\047[^\047]*\047?|[^ \"\047,;&]+)"
   MKW = "(pass|passwd|password|passwords|passphrase|pwd|secret|secrets|token|apikey|api[_-]key|secret[_-]?key|access[_-]?key|private[_-]?key|credential|credentials|authorization|dsn)[0-9]*([_.-][a-z0-9_.-]*)?$"
   MKX = "^(file|path|dir|type|name|count|len|length|min|max|ttl|timeout|expires|expiry|expiration|url|uri|endpoint|header|stdin|env|mode|policy|limit|size|hint|prompt|reset|required|enabled|changed|version|format|id|ids|field|column|pattern|rotation|age)$"
-  MQT = "^[\\\\]?[\"\047]"; MQS = "[\\\\\"\047)}]"; MKN = "^(yes|no|on|off|true|false|null|none|nil)$" }
+  MQT = "^[\\\\]?[\"\047]"; MQS = "[\\\\\"\047)}]"; MKN = "^(yes|no|on|off|true|false|null|none|nil|loaded)$" }
 # every match of r in s (in the lower-case copy when lc): its start that k matches stays, the
 # rest becomes *** followed by t; a match that x matches stays as it is
 function msub(s, r, k, t, lc, x,   o, st, ln, m, l) { o = ""
@@ -781,13 +782,14 @@ function mask(s,   i, mln) { if (!MI) minit()
   s = msub(s, "hooks[.]slack[.]com/(services|workflows|triggers)/[^ \"\047?#]+", "^hooks[.]slack[.]com/[a-z]+/", "", 1, "")
   s = msub(s, "discord(app)?[.]com/api/webhooks/[^ \"\047?#]+", "^discord(app)?[.]com/api/webhooks/", "", 1, "")
   s = msub(s, "[^a-z0-9_-](set-)?cookie *: *[^ \"\047=;]+=[^\"\047]*", "^[^a-z0-9_-](set-)?cookie *: *", "", 1, "")
+  s = msub(s, " (-h|--header)( +|=)?[\\\\]?[\"\047]?(set-)?cookie *: *[^ \"\047][^\"\047]*", "^ (-h|--header)( +|=)?[\\\\]?[\"\047]?(set-)?cookie *: *", "", 1, "")
   s = mbear(s)
   for (i = 1; i <= NT; i++) s = msub(s, TR[i], TK[i], "", 1, "")
   s = msub(s, MAK, "^(AKIA|ASIA)", "", 0, "")
   s = mseg(s, MB "(mysql[a-z_-]*|mariadb[a-z_-]*|mydumper|myloader) [^;|&]*", " -p" MV, "^ -p", "^ -port")
   s = mseg(s, MB "(redis|valkey|keydb)-cli [^;|&]*", " -a +" MVD, "^ -a +", "")
-  s = mseg(s, MB "(curl|wget) [^;|&]*", " (-u|-U|--user|--proxy-user)( +|=)?[\"\047]?[^ :\"\047]*:[^ \"\047]+", "^ (-u|-U|--user|--proxy-user)( +|=)?[\"\047]?[^ :\"\047]*:", "")
-  s = mseg(s, MB "curl [^;|&]*", " (-b|--cookie)( +|=)" MVD, "^ (-b|--cookie)( +|=)", "^ (-b|--cookie)( +|=)[^=]*$")
+  s = mseg(s, MB "(curl|wget) " MCS, " (-u|-U|--user|--proxy-user)( +|=)?[\"\047]?[^ :\"\047]*:[^ \"\047]+", "^ (-u|-U|--user|--proxy-user)( +|=)?[\"\047]?[^ :\"\047]*:", "")
+  s = mseg(s, MB "curl " MCS, " (-b|--cookie)( +|=)" MVD, "^ (-b|--cookie)( +|=)", "^ (-b|--cookie)( +|=)[^=]*$")
   s = mseg(s, MB "(mongo[a-z]*|(docker|podman|nerdctl|buildah) +login) [^;|&]*", " -p +" MVD, "^ -p +", "")
   s = mseg(s, MB "(zip|unzip|zipcloak) [^;|&]*", " -P +" MVD, "^ -P +", "")
   s = mseg(s, MB "7z[ar]? [^;|&]*", " -p" MV, "^ -p", "")

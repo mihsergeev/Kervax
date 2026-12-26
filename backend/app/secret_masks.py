@@ -84,11 +84,15 @@ _HOOKS = (re.compile(r"""(hooks\.slack\.com/(?:services|workflows|triggers)/)[^ 
           re.compile(r"""(discord(?:app)?\.com/api/webhooks/)[^ "'?#]+""", re.I))
 # у cookie всегда имя=значение: "invalid cookie: name is empty" - текст ошибки
 _COOKIE = re.compile(r"""([^a-z0-9_-](?:set-)?cookie *: *)[^ "'=;]+=[^"']*""", re.I)
+# в заголовке команды (curl -H "Cookie: X") секрет и без "="
+_COOKIE_HEAD = re.compile(r"""( (?:-H|--header)(?: +|=)?\\?["']?(?:set-)?cookie *: *)[^ "'][^"']*""", re.I)
 # user:пароль@tcp(db:3306)/app - адрес базы у драйвера MySQL для Go, схемы :// у него нет
 _DSN_NET = re.compile(r"@(?:tcp|udp|unix)[46]?\(", re.I)
 _BEARER = re.compile(r"((?:bearer|basic) +)([a-z0-9._~+/-]+=*)", re.I)
+# команда curl до ; | & - знаки внутри кавычек (-b "a=1; b=2", "https://x/?a=1&b=2") ее не кончают
+_MC = r"""(?:"[^"]*"|'[^']*'|[^;|&"'])*(?:["'][^;|&]*)?"""
 # (программа, флаг с паролем: группа 1 остается, исключение) - флаги с регистром как написаны
-_SEGMENTS = tuple((re.compile(_MB + p + r" [^;|&]*", re.I), re.compile(r), re.compile(x) if x else None) for p, r, x in (
+_SEGMENTS = tuple((re.compile(_MB + p + " " + (_MC if "curl" in p else "[^;|&]*"), re.I), re.compile(r), re.compile(x) if x else None) for p, r, x in (
     # -p<пароль> клиентов MySQL (-P и -port - порт)
     (r"(?:mysql[a-z_-]*|mariadb[a-z_-]*|mydumper|myloader)", r"( -p)" + _MV, r" -port"),
     # -a <пароль> redis-cli, valkey-cli, keydb-cli
@@ -135,7 +139,7 @@ _MAX_CHARS = 100_000
 _KV_NOT = re.compile(r"^(?:file|path|dir|type|name|count|len|length|min|max|ttl|timeout|expires|expiry|expiration|url|uri"
                      r"|endpoint|header|stdin|env|mode|policy|limit|size|hint|prompt|reset|required|enabled|changed|version"
                      r"|format|id|ids|field|column|pattern|rotation|age)$")
-_KV_EMPTY = re.compile(r"^(?:yes|no|on|off|true|false|null|none|nil)$")
+_KV_EMPTY = re.compile(r"^(?:yes|no|on|off|true|false|null|none|nil|loaded)$")  # privateKey: loaded from disk
 _CNTRL = re.compile(r"[\x00-\x1f\x7f]")
 _TAIL_WORD = re.compile(r" +[A-Za-z0-9][A-Za-z0-9_.~+/-]*=*")
 _QUOTE_TAIL = {c: re.compile(r"\*\*\* [^ %s]+%s(?=[ ,;)]|$)" % (c, c)) for c in ('"', "'")}
@@ -396,7 +400,7 @@ def _mask(text: Any, pod: bool = False) -> Any:
     s = _QUERY.sub(r"\1***", s)
     for rx in _HOOKS:
         s = rx.sub(r"\1***", s)
-    s = _COOKIE.sub(r"\1***", s)
+    s = _COOKIE_HEAD.sub(r"\1***", _COOKIE.sub(r"\1***", s))
     s = _BEARER.sub(_bearer, s)
     for rx in _TOKENS:
         s = rx.sub(r"\1***", s)
