@@ -232,7 +232,10 @@ AGENT_USER=kervax
 #       runner notices an unmounted disk also when something was written into its directory.
 #       Requests of one batch run by command number: by the text of the name 100 came before 99, and
 #       the older setting won.
-KERVAX_SETUP_VERSION=0.62  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.63: the dumps of a script that was edited by hand or put there by the owner are counted under any
+#       name again. 0.62 looked only for the names it gives itself, so the panel said that a dump
+#       taken every night was not updated, and the weekly restore check found nothing to read.
+KERVAX_SETUP_VERSION=0.63  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -2596,6 +2599,9 @@ dump_script_write() {  # $1 file, $2 "<mode> <uid>:<gid> <mtime>" to keep or "",
 dump_script_intact() {  # a script with a checksum nobody edited
   [ "$(tail -n 1 "$1")" = "# kervax-dump-sum: $(sed '$d' "$1" | cksum | cut -d' ' -f1)" ]
 }
+# Whether the names of the dumps are those of kv_list. A script edited by hand or put there by the owner
+# (a link too) names its dumps as it likes
+dump_script_ours() { [ ! -L "$1" ] && dump_script_intact "$1" 2>/dev/null; }
 
 # A setting of a generated script, read as data: the literal of its first NAME= line. Anything but a
 # plain word is refused, nothing is executed.
@@ -3040,17 +3046,31 @@ cmd_dump_status() {
   printf '[%s]\n' "$j"
 }
 # the finished dumps of a slot: SF_N files, SF_SIZE bytes, SF_TS of the newest. An empty archive an
-# older script left counts for nothing: it must not look like a fresh dump
+# older script left counts for nothing: it must not look like a fresh dump. Of a script that is not
+# ours every other archive counts too, except in the directories of other slots: 0.62 looked for its
+# own names only and called working dumps missing.
 slot_files() {  # $1 slot
-  local dir b sz ts
+  local dir b sz ts x m n=0 skip=()
   SF_N=0; SF_SIZE=0; SF_TS=0
   dir="$(slot_val "$1" dir)"
   while IFS= read -r b; do
+    skip+=(! -path "$dir/$b" ! -path "$dir/$b/*")
     ! kv_hollow "$dir/$b" || continue
     while read -r sz ts; do
       ts="${ts%%.*}"; SF_N=$((SF_N + 1)); SF_SIZE=$((SF_SIZE + sz)); [ "$ts" -le "$SF_TS" ] || SF_TS="$ts"
     done < <(find "$dir/$b" -type f -name '*.gz' -printf '%s %T@\n' 2>/dev/null)
   done < <(kv_list "$dir" "${1%%@*}")
+  ! dump_script_ours "$DUMPS_D/$1.sh" || return 0
+  for m in "$DUMPS_D"/*.meta; do
+    x="$(sed -n 's/^dir=//p' "$m" 2>/dev/null | head -n 1)"
+    case "$x" in "$dir"/?*) skip+=(! -path "$x/*") ;; esac
+  done
+  while read -r ts sz x; do
+    # this runs every minute: only the newest are looked into
+    n=$((n + 1)); [ "$n" -gt 20 ] || ! kv_blank "$x" || continue
+    ts="${ts%%.*}"; SF_N=$((SF_N + 1)); SF_SIZE=$((SF_SIZE + sz)); [ "$ts" -le "$SF_TS" ] || SF_TS="$ts"
+  done < <(find "$dir" -type f -name '*.gz' ! -path '*/.partial*' ${skip[@]+"${skip[@]}"} -printf '%T@ %s %p\n' 2>/dev/null | sort -rn)
+  return 0
 }
 
 cmd_get_config() {
@@ -5134,7 +5154,7 @@ verify_covers() {
 }
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc
-  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w vlink="" end_by=0
+  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w vlink="" end_by=0 eng ours
   now=$(date +%s); t0=$now
   if ! verify_ctx; then
     printf '{"v":1,"ts":%s,"skip":"no restic backup with an env file"}\n' "$now"; return 0
@@ -5207,11 +5227,24 @@ cmd_verify() {
         [ -n "$(find "$dir/$d" -maxdepth 0 ! -newermt "@$sts" 2>/dev/null)" ] && { newest="$dir/$d"; break; }
         newer="$dir/$d"
       done < <(kv_list "$dir" "${e%%@*}")
+      # the dumps of a script that is not ours have names, and a content, of their own: what is not SQL
+      # is only read to its end, and a layout unknown here is not judged
+      eng="${e%%@*}"; ours=1; dump_script_ours "$f" || ours=""
+      if [ -z "$ours" ]; then
+        d=$(find "$dir" -maxdepth 1 -type f -name '*.gz' ! -newermt "@$sts" -printf '%T@ %p\n' 2>/dev/null \
+            | sort -rn | head -n 1 | cut -d' ' -f2- || true)
+        if [ -n "$d" ] && ! kv_blank "$d" && { [ -z "$newest" ] || [ "$d" -nt "$newest" ]; }; then
+          newest="$d"; case "$d" in *.sql.gz) ;; *) eng="" ;; esac
+        fi
+        if [ -z "$newest$newer" ]; then
+          slot_files "$e"; [ "$SF_N" -eq 0 ] || ! verify_covers "$dir" || continue
+        fi
+      fi
       # code, for the panel: not_in_backup is one thing to set right, not a broken dump of each slot;
       # not_yet and newer (ok null): nothing to judge yet; not_checked (ok null): the part that was
       # read is good, the time was over before the end
       # The snapshot is asked first: the list of paths may have been changed after this backup
-      rc=1; [ -z "$newest" ] || { rc=0; why=$(verify_slot "${e%%@*}" "$newest" "$snapid" "$tmpf") || rc=$?; }
+      rc=1; [ -z "$newest" ] || { rc=0; why=$(verify_slot "$eng" "$newest" "$snapid" "$tmpf") || rc=$?; }
       if [ "$rc" -eq 0 ]; then :
       elif [ "$rc" -eq 3 ]; then got=null; code=not_checked
       elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then

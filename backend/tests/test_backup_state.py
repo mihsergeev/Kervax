@@ -524,12 +524,12 @@ def test_panel_asks_to_update_backup_setup_059(monkeypatch):
 
     monkeypatch.setattr(get_settings(), "agent_dist_dir", str(ROOT / "agent"))
     cur = {"backup-setup": current_setup_versions()["backup-setup"]}
-    assert cur == {"backup-setup": "0.62"}
+    assert cur == {"backup-setup": "0.63"}
     s = Server(name="n1", token_hash="x", enabled=True,
                first_report_at=datetime.now(timezone.utc) - timedelta(days=30),
                last_report={"agent_version": "2.76", "setup_versions": {"backup-setup": "0.59"}})
-    assert [(a.name, a.installed, a.current) for a in _helper_advice(s, cur)] == [("backup-setup", "0.59", "0.62")]
-    s.last_report = {"agent_version": "2.76", "setup_versions": {"backup-setup": "0.62"}}
+    assert [(a.name, a.installed, a.current) for a in _helper_advice(s, cur)] == [("backup-setup", "0.59", "0.63")]
+    s.last_report = {"agent_version": "2.76", "setup_versions": {"backup-setup": "0.63"}}
     assert _helper_advice(s, cur) == []
 
 

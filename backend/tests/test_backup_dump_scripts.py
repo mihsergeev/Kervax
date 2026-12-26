@@ -669,6 +669,120 @@ def test_paused_slot_stays_paused_and_edited_ones_are_reported(installed):
     assert slots(helper, env)["pg@edited"]["legacy"] == ""
 
 
+# What scripts that are not ours left on the nodes: the single file of the old helpers, archives of the
+# owner's own program behind a link, runs in directories of their own
+OWN = {
+    "single": ("pg_dumpall-20260102-030405.sql.gz", b"-- PostgreSQL database cluster dump\n\n-- PostgreSQL database cluster dump complete\n"),
+    "tar": ("pg-20260102T030405Z-0a1b2c3d.tar.gz", None),
+    "nested": ("2026-01-02/appdb.sql.gz", b"-- PostgreSQL database dump\n\n-- PostgreSQL database dump complete\n"),
+}
+
+
+def own_dump(directory, kind, when):
+    name, body = OWN[kind]
+    path = directory / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if body is None:
+        with tarfile.open(path, "w:gz") as archive:
+            info = tarfile.TarInfo("appdb.dump")
+            info.size = 4
+            archive.addfile(info, io.BytesIO(b"PGDM"))
+    else:
+        path.write_bytes(gzip.compress(body))
+    os.utime(path, (when, when))
+    return path
+
+
+def own_script(scratch, helper, how, container="own"):
+    """Слот, скрипт которого helper не писал: ссылка на программу владельца или правка руками."""
+    assert setup_dump(helper, scratch / "backup", container=container, engine="pg").returncode == 0
+    script = scratch / f"lib65/dumps.d/pg@{container}.sh"
+    if how == "link":
+        target = scratch / "archive.py"
+        target.write_text("#!/usr/bin/env python3\n")
+        target.chmod(0o755)
+        script.unlink()
+        script.symlink_to(target)
+    else:
+        script.write_text(script.read_text().replace("KEEP=2", "KEEP=3"))
+    return script
+
+
+@pytest.mark.parametrize("how", ["link", "edited"])
+@pytest.mark.parametrize("kind", sorted(OWN))
+def test_dumps_of_a_script_that_is_not_ours_are_counted_by_any_name(installed, how, kind):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    own_script(scratch, helper, how)
+    directory = scratch / "backup/pg/own"
+    when = int(time.time()) - 3600
+    refresh(helper, env)
+    got = slots(helper, env)["pg@own"]
+    assert (got["files"], got["last_ts"]) == (0, 0)  # no dump at all is still seen
+    path = own_dump(directory, kind, when)
+    fresh = directory / "empty.sql.gz"
+    fresh.write_bytes(gzip.compress(b""))  # nothing in it: not a fresh dump
+    partial = directory / ".partial/x.sql.gz"
+    partial.parent.mkdir()
+    partial.write_bytes(gzip.compress(b"unfinished"))
+    got = slots(helper, env)["pg@own"]
+    assert (got["files"], got["size_bytes"], got["last_ts"]) == (1, path.stat().st_size, when)
+
+
+def test_dumps_of_other_slots_and_strange_files_beside_our_script_do_not_count(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    for container in ("", "app-pg"):
+        assert setup_dump(helper, scratch / "backup", container=container, engine="pg").returncode == 0
+    host = scratch / "lib65/dumps.d/pg.sh"
+    pg_run_dir(scratch / "backup/pg/app-pg", "20260101-000000")
+    own_dump(scratch / "backup/pg", "single", int(time.time()) - 60)
+    assert slots(helper, env)["pg"]["files"] == 0  # our script does not write such names
+    host.write_text(host.read_text().replace("KEEP=2", "KEEP=3"))
+    assert slots(helper, env)["pg"]["files"] == 1  # the own file, not the run of app-pg
+
+
+@pytest.mark.parametrize("kind, state", [
+    ("single", True), ("tar", True), ("nested", None), ("cut", False), ("none", False)])
+def test_restore_check_reads_the_dumps_of_a_script_that_is_not_ours(installed, kind, state):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    script = own_script(scratch, helper, "edited")
+    directory = scratch / "backup/pg/own"
+    old = time.time() - 7200
+    path = directory
+    if kind != "none":
+        path = own_dump(directory, "tar" if kind == "cut" else kind, old)
+    if kind == "cut":
+        path.write_bytes(path.read_bytes()[:-20])
+        os.utime(path, (old, old))
+    os.utime(script, (old, old))
+    probe = scratch / "verify.sh"
+    probe.write_text(helper.read_text().split('case "${1:-}" in\n')[0].replace("/lib65/kervax", str(scratch / "lib65")) + r"""
+verify_ctx() { return 0; }
+verify_locks_clear() { echo 0; }
+verify_locks() { :; }
+VSCRIPT=""
+verify_restic() {
+  case "$1" in
+    snapshots) printf '[{"time":"%s","id":"%064d"}]' "$(date -d '-1 hour' +%FT%T%:z)" 7 ;;
+    dump) [ -f "${@: -1}" ] && cat "${@: -1}" ;;
+  esac
+}
+cmd_verify
+""")
+    out = subprocess.run(["bash", str(probe)], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)["dumps"]
+    if state is None:
+        assert got == []  # the layout is not known: no verdict, and no false one
+    else:
+        assert [(d["engine"], d["ok"], d["file"]) for d in got] == [("pg@own", state, str(path))], got
+
+
 SIX = [f"db-{n}" for n in "abcdef"]
 
 
