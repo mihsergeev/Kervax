@@ -119,3 +119,9 @@ func TestDockerStopSlow(t *testing.T) {
 		t.Errorf("не дождались: %+v", got)
 	}
 }
+
+func TestConfigReplyLimit(t *testing.T) {
+	if _, err := readConfigReply(strings.NewReader(`{"x":"` + strings.Repeat("a", configReplyMax) + `"}`)); err == nil {
+		t.Error("ответ без предела")
+	}
+}

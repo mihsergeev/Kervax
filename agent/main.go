@@ -10772,13 +10772,16 @@ func send(url, token string, r report) (config, error) {
 	return readConfigReply(resp.Body)
 }
 
+// Настоящий ответ - десятки КБ. Без предела испорченный ответ целиком лег бы в память агента
+const configReplyMax = 16 << 20
+
 // readConfigReply - ответ панели на отчет. 200 с чужой страницей (прокси, заглушка провайдера) или
 // оборванный - не принятый отчет: иначе агент месяцами слал бы их в пустоту, а страж по результату
 // (maxSilence) молчал. Поле незнакомого типа - не повод: панель любой версии отвечает объектом, и
 // остальные поля из него берутся.
 func readConfigReply(r io.Reader) (config, error) {
 	var c config
-	err := json.NewDecoder(r).Decode(&c)
+	err := json.NewDecoder(io.LimitReader(r, configReplyMax)).Decode(&c)
 	var te *json.UnmarshalTypeError
 	if errors.As(err, &te) && te.Field != "" {
 		err = nil
