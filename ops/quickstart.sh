@@ -981,6 +981,10 @@ pre_upgrade_dump() {
         die "$dd belongs to another user: give it to $(id -un) or move it away. $stay"
     fi
     chmod 700 "$dd"
+    # what a killed run left half-written: it takes the room the next dump needs
+    for f in "$dd"/.pre-upgrade.??????????; do
+        [ ! -f "$f" ] || [ -L "$f" ] || rm -f -- "$f"
+    done
     # the dump is about as big as the database (-Fc compresses, but indexes and bloat vary)
     size=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
         'select pg_database_size(current_database())' </dev/null 2>/dev/null || true)

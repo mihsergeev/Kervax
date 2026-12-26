@@ -1027,6 +1027,9 @@ def test_quickstart_dumps_the_database_before_an_upgrade(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], tags=["v1.9.9"], env_extra=db)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "pg_dump" not in log  # первая установка: сохранять нечего
+    # запуск, оборванный посреди дампа, оставил свой временный файл
+    (d / "pre-upgrade").mkdir()
+    (d / "pre-upgrade" / ".pre-upgrade.killedrun0").write_text("PGDMP half")
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0001"})
     assert r.returncode == 0, r.stdout + r.stderr
     # не в data/, куда пишет контейнер панели: свой каталог 0700
