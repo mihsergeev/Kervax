@@ -2035,7 +2035,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
       rate ? t('{n} запросов/мин', { n: rpmText(rate.rpm) }) : false,
     ),
     sites: sites.hosts ? t('всего {n}, все на мониторинге', { n: siteList.length }) : t('всего {n}', { n: siteList.length }),
-    certs: nextCert ? t('ближайший: {l} через {n} дн', { l: nextCert.label, n: nextCert.days }) : '',
+    certs: nextCert ? t('ближайший: {l} через {n} дн', { l: placeText(nextCert.label), n: nextCert.days }) : '',
     files: webfilesBad(s) ? '' : t('веб-корней: {n}, признаков взлома нет', { n: (s.webfiles?.roots ?? []).length }),
     db: subOf(
       [...new Set(dbItems.map((it) => it.kind))].join(', '),
@@ -2557,7 +2557,7 @@ function svcHit(f: SFilter, r: SrvServices, ctx: SitesCtx, t: TFn): string | nul
     const s = r.server
     const miss = missingSites([...new Set(r.items.flatMap((it) => it.sites ?? []))], ctx)
     const cfg = (s.web_config ?? []).filter((c) => !c.ok).map((c) => c.where || c.server)
-    const certs = (s.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS).map((c) => c.label)
+    const certs = (s.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS).map((c) => placeText(c.label))
     return subOf(
       t('сайтов: {n}', { n: r.items.filter(SVC_OF.web).reduce((n, it) => n + (it.sites?.length ?? 0), 0) }),
       ctx.hosts != null && miss > 0 && t('без монитора: {n}', { n: miss }),
@@ -2856,7 +2856,7 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   const [dbOff, webOff] = [noFresh(dbItems), noFresh(webItems)]
   const webNote = subOf(
     cfgBad.length > 0 && t('конфиг с ошибкой: {list}', { list: names(cfgBad) }),
-    certs.length > 0 && t('сертификаты истекают: {list}', { list: names(certs.map((c) => c.label)) }),
+    certs.length > 0 && t('сертификаты истекают: {list}', { list: names(certs.map((c) => placeText(c.label))) }),
   )
   const probIss = tileIssues(probs, (_sec, id, _srv, sec) => {
     if (id == null) return

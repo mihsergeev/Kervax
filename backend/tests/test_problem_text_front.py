@@ -124,12 +124,16 @@ class _Fn:
                 self.names.setdefault(x.targets[0].id, []).append(x)
 
     def _const(self, node) -> list | None:
-        """Константа модуля: сама строка или все значения словаря, из которого берут по ключу"""
+        """Константа модуля: сама строка или все значения словаря (и записанного на месте), из которого
+        берут по ключу"""
         name = node.func.value if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "get" \
             else node.value if isinstance(node, ast.Subscript) else node
-        if not isinstance(name, ast.Name) or name.id in self.names or name.id not in self.consts:
+        if isinstance(name, ast.Dict) and name is not node:
+            value = name
+        elif not isinstance(name, ast.Name) or name.id in self.names or name.id not in self.consts:
             return None
-        value = self.consts[name.id]
+        else:
+            value = self.consts[name.id]
         if isinstance(value, ast.Dict):
             return [v for v in value.values if isinstance(v, (ast.Constant, ast.JoinedStr, ast.BinOp))]
         return [value] if name is node else None

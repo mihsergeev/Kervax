@@ -28,6 +28,7 @@ SERVICES = {"cron_watch.py", "fpm_pools.py", "gitlab.py", "gpu.py", "log_errors.
 SKIP = {
     ("collector.py", "_server_conditions"), ("collector.py", "_evaluate_servers_serial"),
     ("collector.py", "flux_state"), ("collector.py", "kube_expiry_ctx"), ("expiry_snooze.py", "label"),
+    ("custom_backups.py", "label"),  # часть строки "свой бэкап: ...", ее проверяет test_backup_text_front.py
     ("software.py", "advice"),  # название с числами вместо версий, пример - в WHOLE
 }
 WORDS = {"label", "_label", "where_text", "llm_where"}  # функции, которые возвращают саму подпись

@@ -280,6 +280,9 @@ const PROBLEMS: Rule[] = [
   [/конфиг (.+?) в контейнере (\S+) не проходит проверку/g, '$1 config in container $2 fails its check'],
   [/\. Следующий reload или перезапуск уронит сайты/g, '. The next reload or restart will take the sites down'],
   [/сертификат (.+?) истек (\d+) дн назад \((.+?)\), сайты на нем уже отдают ошибку/g, 'certificate $1 expired $2 d ago ($3), sites using it already return an error'],
+  // приписка о продлении у сертификата сервера (web_certs)
+  [/, продление certbot не настроено$/g, ', certbot renewal is not set up'],
+  [/, certbot\.service упал$/g, ', certbot.service failed'],
   [/очередь (\S+) (\(.+?\) )?стоит: самая старая задача ждет (.+?), в очереди /g, 'queue $1 $2is stuck: the oldest job has been waiting for $3, queued: '],
   [/всплеск упавших задач \((.+?)\): ([\d ]+) за час, обычно около ([\d ]+) в час/g, 'spike of failed jobs ($1): $2 in an hour, usually about $3 an hour'],
   [/всплеск упавших задач \((.+?)\): ([\d ]+) за час/g, 'spike of failed jobs ($1): $2 in an hour'],
@@ -1545,6 +1548,7 @@ const FRAGMENTS: Rule[] = [
   [/^порт (\S+) открыт, медленно$/g, 'port $1 is open, slow'],
   [/^порт (\S+)$/g, 'port $1'],
   [/^сертификат$/g, 'certificate'],
+  [/^продление certbot не настроено$/g, 'certbot renewal is not set up'],
   [/^сигнал(?= \d|$)/g, 'signal'],
   [/^скрипт сообщил об ошибке$/g, 'the script reported an error'],
   [/^сигнала от скрипта не было ни разу$/g, 'the script has never sent a signal'],
