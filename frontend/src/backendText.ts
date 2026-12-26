@@ -154,6 +154,7 @@ const PROBLEMS: Rule[] = [
   [/данные о GPU не обновлялись (.+?): helper gpu-setup не отрабатывает \(nvidia-smi мог зависнуть на неисправной карте\)/g,
     'GPU data has not been updated for $1: the gpu-setup helper is not working (nvidia-smi may be stuck on a faulty card)'],
   [/данных о GPU нет: helper gpu-setup установлен, но ничего не отдает/g, 'no GPU data: the gpu-setup helper is installed but reports nothing'],
+  [/датчик температуры не отвечает: /g, 'temperature sensor is not responding: '],
   [/ пропала: на шине PCI она есть, драйвер NVIDIA ее не видит/g, ' disappeared: it is on the PCI bus, but the NVIDIA driver does not see it'],
   [/\(Xid 79: отвалилась от шины\)/g, '(Xid 79: fell off the bus)'],
   [/: не удалось исключить сбойную память - карту под замену/g, ': failed memory could not be retired - replace the card'],

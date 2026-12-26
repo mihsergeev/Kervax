@@ -576,6 +576,12 @@ func TestDiskTempHung(t *testing.T) {
 			t.Fatalf("отчет %d: %s %+v", i, time.Since(st), devs)
 		}
 	}
+	if devs := []devRate{{Dev: "sda"}, {Dev: "sdb"}}; true {
+		diskTemps(devs, time.Now().Add(100*time.Millisecond))
+		if js, _ := json.Marshal(devs); !strings.Contains(string(js), `"temp":null,"temp_late":true}`) || strings.Count(string(js), "temp_late") != 1 {
+			t.Errorf("молчащий датчик не помечен: %s", js)
+		}
+	}
 	n := 0
 	for len(asked) > 0 {
 		if <-asked == "sda" {

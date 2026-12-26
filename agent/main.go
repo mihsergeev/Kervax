@@ -936,6 +936,8 @@ type devRate struct {
 	Util  float64  `json:"util"`  // % времени, когда диск был занят I/O (как iostat %util)
 	Await float64  `json:"await"` // средняя задержка операции, мс (как iostat await)
 	Temp  *float64 `json:"temp"`  // °C из hwmon (drivetemp/nvme); null = датчика нет (напр. VM)
+	// датчик есть, но не отвечает, а прежнее значение устарело: температура неизвестна, а не "датчика нет"
+	TempLate bool `json:"temp_late,omitempty"`
 }
 
 // строка топа процессов (снапшот, не тайм-серия)
@@ -5395,7 +5397,7 @@ func collect(prev sample, until time.Time) (report, sample) {
 					await = float64(dt) / float64(di)
 				}
 			}
-			diskDevs = append(diskDevs, devRate{name, round1(util), round1(await), nil})
+			diskDevs = append(diskDevs, devRate{Dev: name, Util: round1(util), Await: round1(await)})
 		}
 		sort.Slice(diskDevs, func(i, j int) bool { return diskDevs[i].Dev < diskDevs[j].Dev })
 		diskTemps(diskDevs, time.Now().Add(diskTempWait))

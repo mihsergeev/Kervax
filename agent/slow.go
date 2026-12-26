@@ -226,7 +226,8 @@ func diskTemps(devs []devRate, until time.Time) {
 		wait[i] = p.start(func() *float64 { return diskTempRead(dev) })
 	}
 	for i := range devs {
-		if t, st := wait[i](until); st != partGone {
+		t, st := wait[i](until)
+		if devs[i].TempLate = st == partGone; !devs[i].TempLate {
 			devs[i].Temp = t
 		}
 	}

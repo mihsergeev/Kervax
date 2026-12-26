@@ -5238,7 +5238,12 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     if getattr(s, "conntrack_alert_percent", 0) and ctmax > 0:
         metric("conntrack", 2, _metric_row(s, state, now, "conntrack", (rep.get("conntrack_count") or 0) / ctmax * 100))
     dtemps = [d["temp"] for d in rep.get("disk_devs") or [] if isinstance(d, dict) and d.get("temp") is not None]
-    if getattr(s, "disk_temp_alert_c", 0) and dtemps:
+    was_hot = state.get("disktemp_hot")
+    late = [str(d.get("dev")) for d in rep.get("disk_devs") or [] if isinstance(d, dict) and d.get("temp_late") is True
+            and (was_hot is None or str(d.get("dev")) in was_hot)]
+    if getattr(s, "disk_temp_alert_c", 0) and late and max(dtemps, default=0) < s.disk_temp_alert_c:
+        metric("disktemp", 2, f"датчик температуры не отвечает: {', '.join(late)}")
+    elif getattr(s, "disk_temp_alert_c", 0) and dtemps:
         metric("disktemp", 2, _metric_row(s, state, now, "disktemp", max(dtemps)))
     if rep.get("cpu_throttle") is not None:
         metric("throttle", 1, "троттлинг CPU от перегрева")
@@ -7822,11 +7827,18 @@ def _server_conditions(s: Server, now: datetime,
                 below=not bad_pods, cool_s=_POD_CALM_S)
 
     if s.disk_temp_alert_c:  # макс по устройствам с датчиком (на VM датчика обычно нет)
-        temps = [d["temp"] for d in (rep.get("disk_devs") or []) if d.get("temp") is not None]
-        if temps:
-            hottest = max(temps)
-            sustain("disktemp", hottest >= s.disk_temp_alert_c,
-                    {"value": round(hottest), "threshold": s.disk_temp_alert_c})
+        temps = {str(d.get("dev")): d["temp"] for d in (rep.get("disk_devs") or []) if d.get("temp") is not None}
+        # датчик не отвечает (агент 2.84): диск завис, а не остыл
+        late = [str(d.get("dev")) for d in (rep.get("disk_devs") or []) if d.get("temp") is None and d.get("temp_late") is True]
+        if temps or late and state.get("disktemp"):
+            hottest = max(temps.values(), default=0)
+            hot = hottest >= s.disk_temp_alert_c
+            # диска нет в отчете совсем - уровень 0, как раньше
+            levels = {**dict.fromkeys(state.get("disktemp_hot") or (), 0), **dict.fromkeys(late),
+                      **{d: int(t >= s.disk_temp_alert_c) for d, t in temps.items()}}
+            sustain_hot("disktemp", int(hot), {"value": round(hottest), "threshold": s.disk_temp_alert_c}, levels,
+                        unobserved.LOST, "датчик горячего диска так и не ответил: остыл ли он, неизвестно",
+                        lambda c: sustain("disktemp", hot, c))
 
     # Поломка физического диска (helper diskhealth-setup). Повод - k8s-d 05.10.2026:
     # NVMe умер, оба RAID1 работали на одном диске, а панель молчала. Нет свежего блока -
