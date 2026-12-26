@@ -5473,6 +5473,8 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     # как у алерта, когда держится дольше выдержки
     for lv, txt, _k, g_since in gpu_mod.problems(rep, now):
         add("gpu", lv, txt, "gpu", "gpu", g_since)
+    for lv, txt, _k, _s in gpu_mod.gone(rep) if state.get("gpu") or _held_long(s, state, "gpu", now) else ():
+        add("gpu", lv, txt, "gpu", "gpu", state.get("gpu_since"))
     hl, htext = gpu_mod.heat(rep, now)
     if hl and _held_long(s, state, "gpu_heat", now):
         add("gpu_heat", hl, htext, "gpu", "gpu_heat", state.get("gpu_heat_since"))
@@ -8223,10 +8225,14 @@ def _server_conditions(s: Server, now: datetime,
         gp = gpu_mod.problems(rep, now)
         out["gpu"] = (max((p[0] for p in gp), default=0),
                       {"detail": "; ".join(p[1] for p in gp[:3]), "sig": [p[2] for p in gp], "items": gp,
-                       "parts": [(p[2], p[1]) for p in gp]})
+                       "parts": [(p[2], p[1]) for p in gp], "since": None})
         if gpu_mod.read(rep, now):  # температур нет: перегрев не прошел, о самом молчании скажет gpu
             hl, htext = gpu_mod.heat(rep, now)
-            sustain_lvl("gpu_heat", hl, {"detail": htext, "items": (hl, htext)}, cool_s=_CALM_S)
+            if hl or not state.get("gpu_heat") or gpu_mod.heat_known(rep, now):
+                sustain_lvl("gpu_heat", hl, {"detail": htext, "items": (hl, htext)}, cool_s=_CALM_S)
+    elif online and (gp := gpu_mod.gone(rep)) and set(state.get("gpu_sig") or ()) <= {gp[0][2]}:
+        # открытый алерт о самой карте так и ждет: без данных он не прошел и не изменился
+        sustain_lvl("gpu", gp[0][0], {"detail": gp[0][1], "sig": [gp[0][2]], "items": gp, "parts": [(gp[0][2], gp[0][1])]})
     # LLM-сервисы (агент 2.36): молчание /metrics, очередь при полном KV-кэше, задержки в разы выше
     # обычного - когда держится дольше выдержки
     if online and gpu_mod.llm_list(rep):

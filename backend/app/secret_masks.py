@@ -82,7 +82,10 @@ _QUERY = re.compile(r"""([?&][a-z0-9_.%-]*(?:token|key|secret|password|passwd|pa
                     r"""|credential|credentials)=)[^&# "']+""", re.I)
 _HOOKS = (re.compile(r"""(hooks\.slack\.com/(?:services|workflows|triggers)/)[^ "'?#]+""", re.I),
           re.compile(r"""(discord(?:app)?\.com/api/webhooks/)[^ "'?#]+""", re.I))
-_COOKIE = re.compile(r"""([^a-z0-9_-](?:set-)?cookie *: *)[^ "'][^"']*""", re.I)
+# у cookie всегда имя=значение: "invalid cookie: name is empty" - текст ошибки
+_COOKIE = re.compile(r"""([^a-z0-9_-](?:set-)?cookie *: *)[^ "'=;]+=[^"']*""", re.I)
+# user:пароль@tcp(db:3306)/app - адрес базы у драйвера MySQL для Go, схемы :// у него нет
+_DSN_NET = re.compile(r"@(?:tcp|udp|unix)[46]?\(", re.I)
 _BEARER = re.compile(r"((?:bearer|basic) +)([a-z0-9._~+/-]+=*)", re.I)
 # (программа, флаг с паролем: группа 1 остается, исключение) - флаги с регистром как написаны
 _SEGMENTS = tuple((re.compile(_MB + p + r" [^;|&]*", re.I), re.compile(r), re.compile(x) if x else None) for p, r, x in (
@@ -123,7 +126,7 @@ _KV = re.compile(
 _W = (r"pass|passwd|password|passwords|passphrase|pwd|secret|secrets|token|apikey|api[_-]key|credential|credentials"
       r"|authorization|dsn")
 _KV_WORD = re.compile(r"(?:" + _W + r"|key|auth)[0-9]*(?:[_.-][a-z0-9_.-]*)?$")
-_KV_STRONG = re.compile(r"(?:" + _W + r"|access[_-]key|private[_-]key)[0-9]*(?:[_.-][a-z0-9_.-]*)?$")
+_KV_STRONG = re.compile(r"(?:" + _W + r"|secret[_-]?key|access[_-]?key|private[_-]?key)[0-9]*(?:[_.-][a-z0-9_.-]*)?$")
 _MAX_TEXT = 600  # helper'ы присылают до 300 символов
 _MAX_ITEMS = 500  # строк с текстом на блок helper'а: у лишних текст стирается, сама строка остается
 # и символов на блок: злая строка в 600 символов разбирается до 2 мс, 2500 таких - 5 с приема. У
@@ -156,6 +159,19 @@ _HERE_VAL = re.compile(r"""(?:"[^"]*"|'[^']*'|[^|;&"'])*(?:"[^"]*|'[^']*)?""")
 _DIGEST = re.compile(r"""authorization["']? *[:=] *["']?digest """, re.I)
 _DIGEST_RESP = re.compile(r"[^|;&]*[ ,]response *= *", re.I)
 _DIGEST_WORD = re.compile(r"""[^ ,"']+""")
+
+
+def _dsn(s: str) -> str:
+    """Пароль - от первого ":" слова до "@tcp(": в нем самом бывают и @, и :, и /."""
+    out, pos = [], 0
+    for m in _DSN_NET.finditer(s):
+        b = s[pos:m.start()]
+        c = b.find(":", max(map(b.rfind, " \"'")) + 1)
+        if 0 <= c < len(b) - 1 and not b.endswith(":***"):
+            b = b[:c + 1] + "***"
+        out += b, m.group()
+        pos = m.end()
+    return "".join(out) + s[pos:]
 
 
 def _url_cut(m: re.Match) -> str:
@@ -347,7 +363,7 @@ def mask_secrets(text: Any) -> Any:
     _MAX_TEXT теряет слово, на котором обрезана (одно слово без пробела - до последнего знака, без
     знаков - целиком становится ***). Не строка - как есть.
 
-    Используется миграциями 0158, 0159 и 0161 (ключи заглушек кронов, сохраненные отчеты) - не
+    Используется миграциями 0158, 0159, 0161 и 0163 (ключи заглушек кронов, сохраненные отчеты) - не
     переименовывать и не удалять."""
     return _mask(text)
 
@@ -376,6 +392,7 @@ def _mask(text: Any, pod: bool = False) -> Any:
     s = _URL_USER.sub(r"\1***@", s)
     if pod:
         s = _URL_CUT.sub(_url_cut, s)
+    s = _dsn(s)
     s = _QUERY.sub(r"\1***", s)
     for rx in _HOOKS:
         s = rx.sub(r"\1***", s)

@@ -179,7 +179,7 @@ func kubeStand(t *testing.T, answer func(r *http.Request) (body string, code int
 	kubeConfigPath, procRoot = filepath.Join(d, "kube.json"), filepath.Join(d, "proc")
 	t.Cleanup(func() { kubeConfigPath, procRoot = oldConf, oldProc })
 	// память процесса о прошлых ответах кластера: тест не зависит от прежних (и от -count)
-	kubeLastSeen, kubeLastNew = map[string]kubeLastMem{}, map[string]kubeLastMem{}
+	kubeLastSeen = map[string]kubeLastMem{}
 	kubeNodeMute.Lock()
 	kubeNodeMute.until = map[string]time.Time{}
 	kubeNodeMute.Unlock()
@@ -372,6 +372,39 @@ func TestCleanLogLineSecrets(t *testing.T) {
 		}
 		if got := cleanLogLine(cleanLogLine(in)); got != want {
 			t.Errorf("повтор %q -> %q", in, got)
+		}
+	}
+}
+
+// Отчет и повторная проверка читают кластер одновременно: найденное по старым завершениям остается
+func TestKubeLastTwoReaders(t *testing.T) {
+	old := time.Now().Add(-2 * time.Hour).Unix()
+	kubeLastSeen = map[string]kubeLastMem{}
+	t.Cleanup(func() { kubeLastSeen = map[string]kubeLastMem{} })
+	for i := 0; i < 10; i++ {
+		kubeLastSeen[fmt.Sprintf("u%d/c/%d", i, old)] = kubeLastMem{kubeLast: kubeLast{Log: "строка"}}
+	}
+	n := 0
+	one := func(l *kubeLater, i int) string {
+		kp := kubePod{uid: fmt.Sprintf("u%d", i), Last: &kubeLast{C: "c", T: old}}
+		kubeLastExtra(&kubeConf{}, &kp, time.Now(), &n, l)
+		return kp.Last.Log
+	}
+	var a, b, c kubeLater
+	for i := 0; i < 5; i++ {
+		one(&a, i)
+	}
+	for i := 0; i < 10; i++ {
+		one(&b, i)
+	}
+	kubeLastRotate(&b)
+	for i := 5; i < 10; i++ {
+		one(&a, i)
+	}
+	kubeLastRotate(&a)
+	for i := 0; i < 10; i++ {
+		if one(&c, i) == "" {
+			t.Errorf("завершение %d забыто", i)
 		}
 	}
 }

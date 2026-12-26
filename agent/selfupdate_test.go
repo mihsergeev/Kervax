@@ -1242,20 +1242,20 @@ func TestExecFailureRollsBackTry(t *testing.T) {
 	}
 }
 
-// Бинарь скачан, а записать его некуда (на разделе нет места): следующая попытка - через обычную паузу.
-// Иначе нода качала бы его целиком каждые 20 секунд, пока место не освободят.
-func TestUpdateWithoutRoomWaitsFullPause(t *testing.T) {
+// binaryPanel - панель с подписанной 9.98 и ее бинарем; считает скачивания
+func binaryPanel(t *testing.T) (url string, downloads *atomic.Int32) {
+	t.Helper()
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	oldPub, oldKey, oldSync, oldPath := updatePubKeyB64, instKey, clockSynced, otaClockPath
-	defer func() { updatePubKeyB64, instKey, clockSynced, otaClockPath = oldPub, oldKey, oldSync, oldPath }()
+	oldPub, oldSync, oldPath := updatePubKeyB64, clockSynced, otaClockPath
+	t.Cleanup(func() { updatePubKeyB64, clockSynced, otaClockPath = oldPub, oldSync, oldPath })
 	updatePubKeyB64 = base64.StdEncoding.EncodeToString(pub)
-	instKey = "no-such-dir/x" // писать пробный бинарь некуда
 	clock := filepath.Join(t.TempDir(), "clock")
 	otaClockPath, clockSynced = func() string { return clock }, func() bool { return true }
 	bin := strings.Repeat("binary ", 5000)
 	art := map[string]any{"sha256": shaOf(bin), "size": len(bin)}
 	man, _ := json.Marshal(map[string]any{"version": "9.98", "released_at": time.Now().UTC().Format(time.RFC3339),
 		"artifacts": map[string]any{"amd64": art, "arm64": art}})
+	downloads = &atomic.Int32{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/agent/manifest":
@@ -1263,18 +1263,69 @@ func TestUpdateWithoutRoomWaitsFullPause(t *testing.T) {
 		case r.URL.Path == "/api/agent/manifest.sig":
 			w.Write([]byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, man))))
 		case strings.HasPrefix(r.URL.Path, "/api/agent/download/"):
+			downloads.Add(1)
 			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(bin))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv.URL, downloads
+}
+
+// Бинарь скачан, а записать его нельзя: следующая попытка - через обычную паузу.
+// Иначе нода качала бы его целиком каждые 20 секунд.
+func TestUpdateWithoutRoomWaitsFullPause(t *testing.T) {
+	url, _ := binaryPanel(t)
+	oldKey := instKey
+	defer func() { instKey = oldKey }()
+	instKey = "no-such-dir/x" // писать пробный бинарь некуда
 	dlProgress.Store(false)
-	err := selfUpdate(srv.URL, "9.98")
+	err := selfUpdate(url, "9.98")
 	if err == nil || isPermanent(err) || !strings.Contains(err.Error(), "запись ") {
 		t.Fatalf("ошибка записи пробы: %v", err)
 	}
 	if dlProgress.Load() {
 		t.Error("повтор пойдет сразу и скачает бинарь заново")
+	}
+}
+
+// Места не хватит: бинарь не качаем, панель видит причину, следующая попытка через час. То же, если место
+// кончилось уже во время записи.
+func TestUpdateNoSpace(t *testing.T) {
+	url, downloads := binaryPanel(t)
+	_, p := trialSetup(t)
+	oldFree := diskFree
+	defer func() { diskFree = oldFree }()
+	hour := func(err error) {
+		t.Helper()
+		var le laterError
+		if !errors.As(err, &le) || le.pause != time.Hour || isPermanent(err) {
+			t.Fatalf("нужна пауза на час: %v", err)
+		}
+	}
+	free := int64(3 << 20)
+	diskFree = func(string) (int64, bool) { return free, true }
+	err := selfUpdate(url, "9.98")
+	hour(err)
+	if downloads.Load() != 0 || !strings.Contains(err.Error(), "мало места для обновления: свободно 3 МБ") {
+		t.Errorf("скачиваний %d: %v", downloads.Load(), err)
+	}
+
+	free = 1 << 40
+	execFn = func(string, []string, []string) error { return syscall.ENOSPC }
+	hour(selfUpdate(url, "9.98"))
+	if downloads.Load() == 0 {
+		t.Error("место есть, а бинарь не скачан")
+	}
+	if self, err := selfExe(); err == nil { // пробный лег рядом с бинарем теста
+		p = trialPaths(self, instKey)
+		os.Remove(p.bin)
+		os.Remove(p.prev)
+	}
+
+	diskFree = func(string) (int64, bool) { return 0, false } // не узнать - не повод не обновляться
+	if err := updateRoom("/x/kervax-agent", 1<<40, ""); err != nil {
+		t.Error(err)
 	}
 }

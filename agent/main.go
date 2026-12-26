@@ -46,7 +46,7 @@ import (
 	"time"
 )
 
-const version = "2.83"
+const version = "2.84"
 
 // Публичный ключ для проверки подписи релизов агента (Ed25519, base64).
 // ПУСТО по умолчанию → самообновление ВЫКЛЮЧЕНО (агент никогда не заменяет себя).
@@ -1563,11 +1563,10 @@ func isPermanent(err error) bool {
 // Результаты последних локальных проверок: собираются по своему расписанию, а
 // уезжают со следующим отчётом.
 var (
-	siteKnown   atomic.Value // *map[int]bool — задания, присланные панелью в прошлый раз
-	siteMu      sync.Mutex
-	siteLast    = map[int]siteProbeResult{}
-	siteRunAt   = map[int]time.Time{}
-	siteProbing atomic.Bool
+	siteKnown atomic.Value // *map[int]bool — задания, присланные панелью в прошлый раз
+	siteMu    sync.Mutex
+	siteLast  = map[int]siteProbeResult{}
+	siteRunAt = map[int]time.Time{}
 )
 
 // Проверка изнутри ходит только на порты сайтов. На localhost ноды слушают и чужие для нее
@@ -2377,6 +2376,30 @@ type proxyRoute struct {
 	scheme string   // http или https до бэкенда
 	addr   string   // хост:порт бэкенда
 	name   string   // как назвать бэкенд в мониторе: "container app-1:80" или "addr 127.0.0.1:8080"
+	// прокси меняет начало пути: cut срезает (handle_path, uri strip_prefix), на его место ставит to
+	// (proxy_pass с путем)
+	cut, to string
+}
+
+// uri - с каким путем и параметрами прокси спросит бэкенд
+func (r proxyRoute) uri(u *url.URL) string {
+	rest, ok := strings.CutPrefix(u.EscapedPath(), r.cut)
+	if r.cut == "" || !ok {
+		return u.RequestURI()
+	}
+	rest = r.to + rest
+	if !strings.HasPrefix(rest, "/") {
+		rest = "/" + rest
+	}
+	if u.RawQuery != "" {
+		rest += "?" + u.RawQuery
+	}
+	return rest
+}
+
+// caddyCut - что срежет handle_path с этим матчером: "/api/*" -> "/api"
+func caddyCut(m string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(m, "*"), "/")
 }
 
 var (
@@ -2641,8 +2664,8 @@ func caddyLabelRoutes(cs []proxyCtr) []proxyRoute {
 			if len(hosts) == 0 {
 				continue
 			}
-			type rp struct{ key, path string }
-			cand := []rp{{k + ".reverse_proxy", ""}}
+			type rp struct{ key, path, cut string }
+			cand := []rp{{k + ".reverse_proxy", "", ""}}
 			for _, blk := range []string{"handle", "handle_path", "route"} {
 				for _, bk := range keys {
 					// порядок и номер у одинаковых директив: caddy.1_handle, caddy.handle_1
@@ -2652,7 +2675,11 @@ func caddyLabelRoutes(cs []proxyCtr) []proxyRoute {
 					}
 					m := strings.TrimSpace(c.labels[bk])
 					if m == "" || strings.HasPrefix(m, "/") {
-						cand = append(cand, rp{bk + ".reverse_proxy", caddyPath(m)})
+						cut := ""
+						if blk == "handle_path" {
+							cut = caddyCut(m)
+						}
+						cand = append(cand, rp{bk + ".reverse_proxy", caddyPath(m), cut})
 					}
 				}
 			}
@@ -2662,7 +2689,7 @@ func caddyLabelRoutes(cs []proxyCtr) []proxyRoute {
 					continue
 				}
 				for _, r := range caddyLabelUpstream(v, c, cs, nets) {
-					r.hosts, r.path = hosts, cd.path
+					r.hosts, r.path, r.cut = hosts, cd.path, cd.cut
 					out = append(out, r)
 				}
 			}
@@ -2728,7 +2755,7 @@ func caddyAdminRoutes(cs []proxyCtr) []proxyRoute {
 	}
 	var out []proxyRoute
 	for _, s := range servers {
-		out = append(out, caddyJSONRoutes(s.Routes, nil, "", cs)...)
+		out = append(out, caddyJSONRoutes(s.Routes, nil, "", "", cs)...)
 	}
 	return out
 }
@@ -2740,6 +2767,7 @@ type caddyJRoute struct {
 	} `json:"match"`
 	Handle []struct {
 		Handler   string        `json:"handler"`
+		Strip     string        `json:"strip_path_prefix"`
 		Routes    []caddyJRoute `json:"routes"`
 		Upstreams []struct {
 			Dial string `json:"dial"`
@@ -2750,7 +2778,7 @@ type caddyJRoute struct {
 	} `json:"handle"`
 }
 
-func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path string, cs []proxyCtr) []proxyRoute {
+func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path, cut string, cs []proxyCtr) []proxyRoute {
 	var out []proxyRoute
 	for _, rt := range routes {
 		h, p := hosts, path
@@ -2767,8 +2795,12 @@ func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path string, cs []pro
 		}
 		for _, hd := range rt.Handle {
 			switch hd.Handler {
+			case "rewrite":
+				if hd.Strip != "" && len(rt.Match) == 0 {
+					cut = hd.Strip // handle_path: действует и на следующие маршруты этого блока
+				}
 			case "subroute":
-				out = append(out, caddyJSONRoutes(hd.Routes, h, p, cs)...)
+				out = append(out, caddyJSONRoutes(hd.Routes, h, p, cut, cs)...)
 			case "reverse_proxy":
 				if len(h) == 0 || len(hd.Upstreams) == 0 {
 					continue
@@ -2778,7 +2810,7 @@ func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path string, cs []pro
 					up = "https://" + up
 				}
 				if r, ok := upstreamAddr("caddy", up, cs, caddyNets(cs), "", false); ok {
-					r.hosts, r.path = h, p
+					r.hosts, r.path, r.cut = h, p, cut
 					out = append(out, r)
 				}
 			}
@@ -2881,8 +2913,8 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 	pos := 0
 	nets := caddyNets(cs)
 	var out []proxyRoute
-	var walk func(nodes []confNode, hosts []string, path string)
-	walk = func(nodes []confNode, hosts []string, path string) {
+	var walk func(nodes []confNode, hosts []string, path, cut string)
+	walk = func(nodes []confNode, hosts []string, path, cut string) {
 		for _, n := range nodes {
 			if len(n.args) == 0 {
 				continue
@@ -2911,7 +2943,7 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 					p = caddyPath(n.args[1])
 				}
 				if r, ok := upstreamAddr("caddy", ups[0], cs, nets, "", !onHost); ok {
-					r.hosts, r.path = hosts, p
+					r.hosts, r.path, r.cut = hosts, p, cut
 					out = append(out, r)
 				}
 			case "handle", "handle_path", "route":
@@ -2922,7 +2954,11 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 					}
 					p = caddyPath(n.args[1])
 				}
-				walk(n.children, hosts, p)
+				c := cut
+				if n.args[0] == "handle_path" && len(n.args) > 1 {
+					c = caddyCut(n.args[1])
+				}
+				walk(n.children, hosts, p, c)
 			}
 		}
 	}
@@ -2931,7 +2967,7 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 			continue // глобальные опции и сниппеты
 		}
 		if hosts := caddyHosts(strings.Join(site.args, " ")); len(hosts) > 0 {
-			walk(site.children, hosts, "")
+			walk(site.children, hosts, "", "")
 		}
 	}
 	return out
@@ -3033,7 +3069,11 @@ func nginxRoutes(conf string, cs []proxyCtr) []proxyRoute {
 				if i := strings.Index(pp, "://"); i > 0 {
 					scheme, rest = pp[:i], pp[i+3:]
 				}
+				cut, to := "", ""
 				if i := strings.Index(rest, "/"); i >= 0 {
+					if to = rest[i:]; !strings.Contains(to, "$") {
+						cut = path // у proxy_pass есть путь: nginx ставит его вместо location
+					}
 					rest = rest[:i]
 				}
 				if a, ok := ups[rest]; ok {
@@ -3043,7 +3083,7 @@ func nginxRoutes(conf string, cs []proxyCtr) []proxyRoute {
 					continue
 				}
 				if r, ok := upstreamAddr("nginx", scheme+"://"+rest, cs, nil, "", false); ok {
-					r.hosts, r.path = hosts, path
+					r.hosts, r.path, r.cut, r.to = hosts, path, cut, to
 					if r.path == "/" {
 						r.path = ""
 					}
@@ -3073,7 +3113,7 @@ func probeSiteProxy(p siteProbe, front string) (siteProbeResult, bool) {
 	}
 	res := siteProbeResult{ID: p.ID, KwUpFound: true, Via: "proxy:" + rt.proxy + " " + rt.name}
 	timeout := probeTimeout(p)
-	req, err := probeRequest(p, rt.scheme+"://"+rt.addr+u.RequestURI())
+	req, err := probeRequest(p, rt.scheme+"://"+rt.addr+rt.uri(u))
 	if err != nil {
 		res.Error = err.Error()
 		return res, true
@@ -3127,33 +3167,38 @@ func probeSiteProxy(p siteProbe, front string) (siteProbeResult, bool) {
 	return res, true
 }
 
-// runSiteProbes — прогоняет созревшие задания в фоне. Каждое со своим интервалом:
-// панель может проверять сайт раз в минуту, а отчёт агента идёт своим тактом.
+// sitePar - столько сайтов проверяем разом
+const sitePar = 8
+
+var (
+	siteBusy = map[int]bool{} // проверка идет или ждет очереди (под siteMu)
+	siteSem  = make(chan struct{}, sitePar)
+)
+
+// runSiteProbes — прогоняет созревшие задания в фоне, каждое в своей горутине: сайт, который молчит
+// до таймаута, не задерживает остальные. Каждое со своим интервалом: панель может проверять сайт раз
+// в минуту, а отчёт агента идёт своим тактом.
 func runSiteProbes(list []siteProbe) {
-	if len(list) == 0 || !siteProbing.CompareAndSwap(false, true) {
-		return
-	}
-	go func() {
-		defer siteProbing.Store(false)
-		now := time.Now()
-		for _, p := range list {
-			every := time.Duration(p.Interval) * time.Second
-			if every < 15*time.Second {
-				every = 15 * time.Second
-			}
-			siteMu.Lock()
-			last, seen := siteRunAt[p.ID]
-			siteMu.Unlock()
-			if seen && now.Sub(last) < every {
-				continue
-			}
+	siteMu.Lock()
+	defer siteMu.Unlock()
+	now := time.Now()
+	for _, p := range list {
+		every := max(time.Duration(p.Interval)*time.Second, 15*time.Second)
+		if last, seen := siteRunAt[p.ID]; siteBusy[p.ID] || seen && now.Sub(last) < every {
+			continue
+		}
+		siteBusy[p.ID] = true
+		go func(p siteProbe) {
+			siteSem <- struct{}{}
+			defer func() { <-siteSem }()
 			r := probeSite(p)
 			siteMu.Lock()
+			defer siteMu.Unlock()
+			delete(siteBusy, p.ID)
 			siteRunAt[p.ID] = time.Now()
 			siteLast[p.ID] = r
-			siteMu.Unlock()
-		}
-	}()
+		}(p)
+	}
 }
 
 // collectSiteProbes — то, что накопили с прошлого отчёта. Чистим задания, которых
@@ -3240,6 +3285,13 @@ func selfUpdate(panelURL, want string) error {
 	}
 	self = stagedPath(self) // процесс снятой пробы работает из пробного файла
 	bin := trialBinary(self, art)
+	need := int64(art.Size)
+	if bin != nil {
+		need = 0 // пробный бинарь уже на диске
+	}
+	if err := updateRoom(self, need, partPath(m.Version, art.Size)); err != nil {
+		return retryLater(err, noRoomPause)
+	}
 	if bin == nil {
 		if bin, err = downloadBinary(base, m.Version, art); err != nil {
 			return err
@@ -3262,7 +3314,11 @@ func selfUpdate(panelURL, want string) error {
 	if pp := partPath(m.Version, art.Size); pp != "" {
 		os.Remove(pp)
 	}
-	return startTrial(self, m.Version, bin)
+	err = startTrial(self, m.Version, bin)
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return retryLater(err, noRoomPause) // место кончилось уже во время записи
+	}
+	return err
 }
 
 // --- сбор метрик из /proc и statfs ---
@@ -5259,9 +5315,10 @@ func collect(prev sample, until time.Time) (report, sample) {
 					await = float64(dt) / float64(di)
 				}
 			}
-			diskDevs = append(diskDevs, devRate{name, round1(util), round1(await), readDiskTemp(name)})
+			diskDevs = append(diskDevs, devRate{name, round1(util), round1(await), nil})
 		}
 		sort.Slice(diskDevs, func(i, j int) bool { return diskDevs[i].Dev < diskDevs[j].Dev })
+		diskTemps(diskDevs, time.Now().Add(diskTempWait))
 	}
 	// топ процессов: CPU% по дельте тиков, RSS — мгновенный
 	topCPU, topMem := topProcs(prev, cur)
@@ -7480,6 +7537,7 @@ func collectKube() *kubeInfo {
 // отчета важнее, а лог kube-api берет у ноды пода, и если она умерла, запрос висит до таймаута.
 type kubeLater struct {
 	jobs []func(cl *http.Client)
+	seen map[string]kubeLastMem // разобранные раньше завершения, которые встретил этот сбор
 }
 
 const (
@@ -8213,10 +8271,17 @@ func kubeCronEvents(cl *http.Client, kc *kubeConf, now time.Time) (map[string]ku
 // Секреты в строке лога: key=value / key: value с ключом-паролем, Bearer, логин:пароль в адресе,
 // длинные токены. Строка уходит в отчет и в алерт в чате - пароля там быть не должно
 var (
-	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^\s"',;&]+`)
+	secretKV    = regexp.MustCompile(`(?i)((?:pass(?:word|wd|phrase)?|pwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|private[_-]?key|auth(?:orization)?|credentials?|dsn)\\?["']?\s*(?:=>|[:=])\s*\\?["']?(?:(?:bearer|basic)\s+)?)(?:[^\s"',;&\\]|\\[^\s"'])+`)
 	secretBear  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	secretURL   = regexp.MustCompile(`(://[^/\s:@"]*):[^/\s"]+@`) // и без логина, и с @ в пароле; не за кавычку строки JSON
 	secretToken = regexp.MustCompile(`[A-Za-z0-9+/_=-]{32,}`)
+	// у cookie всегда имя=значение: "invalid cookie: name is empty" - текст ошибки
+	secretCookie = regexp.MustCompile(`(?i)((?:^|[^a-z0-9_-])(?:set-)?cookie[ \t]*:[ \t]*)[^\s"'=;]+=[^"'\n]*`)
+	// -u логин:пароль у curl и wget, в пределах одной команды
+	secretCurl  = regexp.MustCompile(`(?i)(?:^|[\s/"'=(;|&])(?:curl|wget)[ \t][^;|&\n]*`)
+	secretCurlU = regexp.MustCompile(`([ \t](?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)?["']?[^\s:"']*:)[^\s"']+`)
+	// root:пароль@tcp(db:3306)/shop - адрес базы у драйвера MySQL для Go, схемы :// у него нет
+	secretDSN = regexp.MustCompile(`(?i)@(?:tcp|udp|unix)[46]?\(`)
 
 	// адрес с отрезанным концом: "@" после пароля нет. Порт (:5432) - не пароль, если за ним не многоточие
 	secretURLCut = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)?(://[^/\s:@"'\[]*:)([^\s"'@]+)`)
@@ -8227,6 +8292,22 @@ var (
 	urlSite  = regexp.MustCompile(`(?i)^(?:https?|wss?|tcp[46]?|udp[46]?|grpc)$`)
 	portHead = regexp.MustCompile(`^\d{1,5}(?:$|[^\w])`)
 )
+
+// scrubDSN - пароль от первого ":" слова до "@tcp(": в нем самом бывают и @, и :, и /
+func scrubDSN(s string) string {
+	var out strings.Builder
+	pos := 0
+	for _, m := range secretDSN.FindAllStringIndex(s, -1) {
+		b := s[pos:m[0]]
+		w := strings.LastIndexAny(b, " \t\r\n\"'") + 1
+		if c := strings.IndexByte(b[w:], ':'); c >= 0 && w+c < len(b)-1 && !strings.HasSuffix(b, ":***") {
+			b = b[:w+c+1] + "***"
+		}
+		out.WriteString(b + s[m[0]:m[1]])
+		pos = m[1]
+	}
+	return out.String() + s[pos:]
+}
 
 func scrubSecrets(s string) string {
 	s = scrubLog(s)
@@ -8301,6 +8382,9 @@ func scrubLog(s string) string {
 		}
 		return p[1] + p[2] + "***"
 	})
+	s = scrubDSN(s)
+	s = secretCookie.ReplaceAllString(s, "${1}***")
+	s = secretCurl.ReplaceAllStringFunc(s, func(m string) string { return secretCurlU.ReplaceAllString(m, "${1}***") })
 	s = secretBear.ReplaceAllString(s, "$1 ***")
 	s = secretKV.ReplaceAllString(s, "${1}***")
 	s = logSecretFlag.ReplaceAllStringFunc(s, func(m string) string {
@@ -8607,7 +8691,7 @@ func kubePods(cl *http.Client, kc *kubeConf, later *kubeLater) ([]kubePod, bool)
 	if kubeGet(cl, kc, "/api/v1/pods", &d) != nil {
 		return nil, false
 	}
-	defer kubeLastRotate()
+	defer kubeLastRotate(later)
 	lookups := 0 // событий и логов прошлого запуска за один отчет - не больше kubeLastLookups
 	mem := podMem("/sys/fs/cgroup")
 	cpu := podCPU("/sys/fs/cgroup")
@@ -8748,12 +8832,12 @@ type kubeTerm struct {
 // полсотни подов, не должен надолго занять агента. Остальные - в следующих отчетах
 const kubeLastLookups = 6
 
-// Уже разобранные завершения: ключ uid/контейнер/finishedAt -> что нашли. kubeLastNew собирается
-// текущим отчетом и в конце его становится kubeLastSeen, поэтому ушедшие поды забываются.
+// Уже разобранные завершения: ключ uid/контейнер/finishedAt -> что нашли. kubeLater.seen
+// собирается текущим сбором и в конце его становится kubeLastSeen, поэтому ушедшие поды забываются. У
+// каждого сбора он свой: отчет и повторная проверка алерта читают кластер одновременно.
 var (
 	kubeLastMu   sync.Mutex
 	kubeLastSeen = map[string]kubeLastMem{}
-	kubeLastNew  = map[string]kubeLastMem{}
 )
 
 // kubeLastMem - что нашли по завершению; retry - kube-api или нода не ответили, спросить не раньше
@@ -8776,7 +8860,10 @@ func kubeLastExtra(kc *kubeConf, kp *kubePod, now time.Time, lookups *int, later
 	kubeLastMu.Lock()
 	got, ok := kubeLastSeen[key]
 	if ok {
-		kubeLastNew[key] = got
+		if later.seen == nil {
+			later.seen = map[string]kubeLastMem{}
+		}
+		later.seen[key] = got
 	}
 	kubeLastMu.Unlock()
 	l.Probe, l.PMsg, l.Log = got.Probe, got.PMsg, got.Log
@@ -8813,9 +8900,11 @@ func kubeLastExtra(kc *kubeConf, kp *kubePod, now time.Time, lookups *int, later
 }
 
 // kubeLastRotate - конец разбора подов: завершения подов, которых больше нет, забываем
-func kubeLastRotate() {
+func kubeLastRotate(later *kubeLater) {
 	kubeLastMu.Lock()
-	kubeLastSeen, kubeLastNew = kubeLastNew, map[string]kubeLastMem{}
+	if kubeLastSeen = later.seen; kubeLastSeen == nil {
+		kubeLastSeen = map[string]kubeLastMem{}
+	}
 	kubeLastMu.Unlock()
 }
 
@@ -10723,7 +10812,10 @@ func send(url, token string, r report) (config, error) {
 	r.ClockUnix = time.Now().Unix()
 	r.Draining = tasks.isDraining()
 	r.Trial, r.TrialFrom = trialState()
-	raw, _ := json.Marshal(r)
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return config{}, fmt.Errorf("отчет не собрать: %w", err)
+	}
 	// Тело сжимаем: DPI рубит соединение по счётчику отданных байт (~16-24 КБ,
 	// см. panelTransport). Отчёт в 13 КБ ужимается примерно до 2 КБ, самый жирный
 	// в парке (96 КБ) — до ~15 КБ, то есть запас остаётся даже там. Панель понимает
@@ -10768,13 +10860,16 @@ func send(url, token string, r report) (config, error) {
 	return readConfigReply(resp.Body)
 }
 
+// Настоящий ответ - десятки КБ. Без предела испорченный ответ целиком лег бы в память агента
+const configReplyMax = 16 << 20
+
 // readConfigReply - ответ панели на отчет. 200 с чужой страницей (прокси, заглушка провайдера) или
 // оборванный - не принятый отчет: иначе агент месяцами слал бы их в пустоту, а страж по результату
 // (maxSilence) молчал. Поле незнакомого типа - не повод: панель любой версии отвечает объектом, и
 // остальные поля из него берутся.
 func readConfigReply(r io.Reader) (config, error) {
 	var c config
-	err := json.NewDecoder(r).Decode(&c)
+	err := json.NewDecoder(io.LimitReader(r, configReplyMax)).Decode(&c)
 	var te *json.UnmarshalTypeError
 	if errors.As(err, &te) && te.Field != "" {
 		err = nil
@@ -13364,7 +13459,7 @@ func promParse(body []byte, prefixes ...string) promSet {
 			continue
 		}
 		v, err := strconv.ParseFloat(f[0], 64)
-		if err != nil || v != v {
+		if err != nil || math.IsNaN(v) || math.Abs(v) > 1e18 { // Inf не ложится в JSON, и пропал бы весь отчет
 			continue
 		}
 		out[name] = append(out[name], promSeries{labels, v})

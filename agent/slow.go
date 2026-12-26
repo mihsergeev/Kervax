@@ -49,8 +49,9 @@ const (
 )
 
 type partRun[T any] struct {
-	done chan struct{}
-	val  T
+	done  chan struct{}
+	val   T
+	since time.Time // начало сбора: данные не новее его
 }
 
 // start запускает сбор (или присоединяется к незаконченному) и возвращает ожидание: результат, а
@@ -59,28 +60,34 @@ func (p *part[T]) start(f func() T) func(until time.Time) (T, partState) {
 	p.mu.Lock()
 	r := p.run
 	if r == nil {
-		r = &partRun[T]{done: make(chan struct{})}
+		r = &partRun[T]{done: make(chan struct{}), since: time.Now()}
 		p.run = r
 		go func() {
 			v := f()
 			p.mu.Lock()
-			r.val, p.last, p.at, p.run = v, v, time.Now(), nil
+			r.val, p.last, p.at, p.run = v, v, r.since, nil
 			p.mu.Unlock()
 			close(r.done)
 		}()
 	}
 	p.mu.Unlock()
+	ready := func() (T, partState) {
+		if time.Since(r.since) >= staleKeep {
+			return r.val, partGone // висел и ожил: начало данных давнее, свежее соберет следующий отчет
+		}
+		return r.val, partFresh
+	}
 	return func(until time.Time) (T, partState) {
 		t := time.NewTimer(time.Until(until))
 		defer t.Stop()
 		select {
 		case <-r.done:
-			return r.val, partFresh
+			return ready()
 		case <-t.C:
 		}
 		select { // срок вышел, пока ждали другой источник, а этот давно готов
 		case <-r.done:
-			return r.val, partFresh
+			return ready()
 		default:
 		}
 		p.mu.Lock()
@@ -196,6 +203,33 @@ func keepKubeSections(ki *kubeInfo, now time.Time) {
 	ki.Volumes, _ = keptVolumes.pick(ki.Volumes, ki.VolumesComplete, now)
 	rt, _ := keptRoutes.pick(kubeRouteSeen{ki.ingressHosts, ki.RouteHosts}, ki.routesRead, now)
 	ki.ingressHosts, ki.RouteHosts = rt.hosts, rt.by
+}
+
+// Температура дисков. drivetemp и nvme за каждым чтением идут к самому диску: пока тот завис или ядро его
+// сбрасывает, чтение не возвращается минутами, и сервер выглядел бы пропавшим как раз тогда, когда у него
+// умирает диск. Поэтому каждый диск спрашиваем в своей горутине, вместе не дольше diskTempWait.
+const diskTempWait = 2 * time.Second
+
+var (
+	diskTempParts = map[string]*part[*float64]{} // как и остальные: трогает только collect
+	diskTempRead  = readDiskTemp                 // подменяется в тестах
+)
+
+func diskTemps(devs []devRate, until time.Time) {
+	wait := make([]func(time.Time) (*float64, partState), len(devs))
+	for i, d := range devs {
+		p, dev := diskTempParts[d.Dev], d.Dev
+		if p == nil {
+			p = &part[*float64]{}
+			diskTempParts[dev] = p
+		}
+		wait[i] = p.start(func() *float64 { return diskTempRead(dev) })
+	}
+	for i := range devs {
+		if t, st := wait[i](until); st != partGone {
+			devs[i].Temp = t
+		}
+	}
 }
 
 type tcpPeers struct {

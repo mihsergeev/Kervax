@@ -378,7 +378,7 @@ func TestCollectUncollected(t *testing.T) {
 // hangPart - источник, который отдал last в at и с тех пор висит
 func hangPart[T any](t *testing.T, p *part[T], last T, at time.Time, hold chan struct{}) {
 	p.mu.Lock()
-	p.run, p.last, p.at = &partRun[T]{done: hold}, last, at
+	p.run, p.last, p.at = &partRun[T]{done: hold, since: time.Now()}, last, at
 	p.mu.Unlock()
 	t.Cleanup(func() {
 		var zero T
@@ -550,5 +550,57 @@ func TestChildGroup(t *testing.T) {
 	}
 	if n, err := strconv.Atoi(pid); err == nil {
 		syscall.Kill(n, syscall.SIGKILL)
+	}
+}
+
+// Диск завис вместе со своим датчиком: отчет не ждет его дольше diskTempWait, остальные диски с температурой,
+// и второй раз к зависшему не ходим
+func TestDiskTempHung(t *testing.T) {
+	hold := make(chan struct{})
+	asked := make(chan string, 16)
+	old := diskTempRead
+	t.Cleanup(func() { close(hold); diskTempRead, diskTempParts = old, map[string]*part[*float64]{} })
+	diskTempParts = map[string]*part[*float64]{}
+	diskTempRead = func(dev string) *float64 {
+		asked <- dev
+		if dev == "sda" {
+			<-hold
+		}
+		return fptr(41)
+	}
+	for i := 0; i < 3; i++ {
+		devs := []devRate{{Dev: "sda"}, {Dev: "sdb"}}
+		st := time.Now()
+		diskTemps(devs, st.Add(100*time.Millisecond))
+		if time.Since(st) > time.Second || devs[0].Temp != nil || devs[1].Temp == nil || *devs[1].Temp != 41 {
+			t.Fatalf("отчет %d: %s %+v", i, time.Since(st), devs)
+		}
+	}
+	n := 0
+	for len(asked) > 0 {
+		if <-asked == "sda" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("зависший диск спросили %d раз", n)
+	}
+}
+
+// Источник висел дольше staleKeep и ответил: начало его данных давнее, свежими их отдавать нельзя
+func TestPartOldRun(t *testing.T) {
+	var p part[int]
+	hold := make(chan struct{})
+	w := p.start(func() int { <-hold; return 1 })
+	if _, st := w(time.Now()); st != partGone {
+		t.Fatal(st)
+	}
+	p.run.since = time.Now().Add(-3 * time.Hour)
+	close(hold)
+	if v, st := w(time.Now().Add(5 * time.Second)); v != 1 || st != partGone {
+		t.Error("данные трехчасовой давности:", v, st)
+	}
+	if v, st := p.start(func() int { return 2 })(time.Now().Add(5 * time.Second)); v != 2 || st != partFresh {
+		t.Error("следующий отчет:", v, st)
 	}
 }
