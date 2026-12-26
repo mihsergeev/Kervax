@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -513,7 +514,9 @@ func TestSiteProbesLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const want = 8 // не sitePar: предел 1 - это снова сайты по очереди
 	hold, asked := make(chan struct{}), make(chan struct{}, 64)
+	release := sync.OnceFunc(func() { close(hold) })
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		asked <- struct{}{}
 		<-hold
@@ -522,7 +525,8 @@ func TestSiteProbesLimit(t *testing.T) {
 	srv.Listener = l
 	srv.Start()
 	defer srv.Close()
-	const n = 3 * sitePar
+	defer release()
+	const n = 3 * want
 	var list []siteProbe
 	known := map[int]bool{}
 	for i := 0; i < n; i++ {
@@ -530,14 +534,18 @@ func TestSiteProbesLimit(t *testing.T) {
 		known[9100+i] = true
 	}
 	runSiteProbes(list)
-	for i := 0; i < sitePar; i++ {
-		<-asked
+	for i := 0; i < want; i++ {
+		select {
+		case <-asked:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("разом проверяются %d, должно %d", i, want)
+		}
 	}
 	time.Sleep(500 * time.Millisecond)
 	if len(asked) > 0 {
-		t.Errorf("разом проверяются %d, предел %d", sitePar+len(asked), sitePar)
+		t.Errorf("разом проверяются %d, предел %d", want+len(asked), want)
 	}
-	close(hold)
+	release()
 	for st := time.Now(); ; time.Sleep(50 * time.Millisecond) {
 		siteMu.Lock()
 		done := 0
