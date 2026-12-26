@@ -5,6 +5,7 @@ A nightly dump of a stopped container used to "succeed" with an empty archive, a
 removed the good dumps one by one. Everything here runs the real installer and the real generated
 scripts in a private root-owned tree; the databases are stubs, names are synthetic.
 """
+import base64
 import contextlib
 import gzip
 import io
@@ -1729,7 +1730,6 @@ def test_a_script_cut_short_is_made_anew_from_the_copy_beside_it(installed, left
         whole.splitlines()[-1], script.read_text().splitlines()[-1])
 
 
-@pytest.mark.parametrize("copy", ["none", "cut", "edited"])
 @pytest.mark.parametrize("meta", ["", "dir=/srv/x\nkee", None])
 def test_a_number_of_dumps_nobody_knows_is_not_taken_from_an_older_copy(installed, meta):
     """2 dumps were kept, then 20 were asked for, and a full disk emptied the script and .meta: written anew
@@ -1783,6 +1783,7 @@ def test_a_broken_dump_is_enabled_again_with_the_number_it_had(installed):
     assert result.returncode == 0 and "it kept 5 dumps, now it is 3" in result.stdout, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("copy", ["none", "cut", "edited"])
 def test_a_script_cut_short_without_a_whole_copy_is_reported(installed, copy):
     scratch, helper = installed
     pg_tools(scratch)
@@ -1859,7 +1860,6 @@ def test_old_grafana_scripts_are_known_with_a_real_path_of_the_database(installe
     assert script.read_text().endswith("/ping\n") and slots(helper, env)["grafana@kv-cont"]["legacy"] == "edited"
 
 
-@pytest.mark.parametrize("last_mb,free_kb,slow,why", [
 @pytest.mark.parametrize("name", ["kv-cont", "grafana", "my-grafana", "db", "d", "OUT", "if", "path"])
 def test_an_old_grafana_script_is_known_whatever_the_container_is_called(installed, name):
     """0.61 wrote the name of the container into a line that has other words in it: with a container called
@@ -1879,6 +1879,7 @@ def test_an_old_grafana_script_is_known_whatever_the_container_is_called(install
     assert slots(helper, env)[slot]["legacy"] == "edited"
 
 
+@pytest.mark.parametrize("last_mb,free_kb,slow,why", [
     (40, 30_000, 0, "space"),   # the last one was bigger than what is left: not even begun
     (40, 100_000, 0, None),
     (0, 30_000, 0, None),       # nobody knows the size: taken as before
@@ -1926,11 +1927,11 @@ def test_databases_whose_names_meet_in_one_file_name(installed, props):
     names = ["appdb", "a_b", "a b", "globals", "\u0441\u043a\u043b\u0430\u0434", "\u043a\u0430\u0441\u0441\u0430", "x\ny"]
     listed = "".join("".join(f"\\{b:03o}" for b in n.encode()) + "\\000" for n in names)
     tool(scratch, "psql", f"#!/bin/sh\ncase \"$*\" in *'select 1'*) echo 1 ;; *) printf '{listed}' ;; esac\n")
-    env = environ(scratch)
     if not props:  # pg_dump -C says nothing: which file is whose must be there all the same
         real = scratch / "bin/pg_dump"
         real.rename(real.with_name("pg_dump.real"))
         tool(scratch, "pg_dump", f'#!/bin/sh\ncase " $* " in *" -C "*) exit 1 ;; esac\nexec {real}.real "$@"\n')
+    env = environ(scratch)
     assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
     out = scratch / "backup/pg/kv-cont"
     for day in (1, 2, 3):  # with the names of 0.63
@@ -1945,8 +1946,8 @@ def test_databases_whose_names_meet_in_one_file_name(installed, props):
     told = dict(re.findall(r"^-- (\S+\.sql\.gz) is the database (.*)$", head, flags=re.M))
     assert set(told) == files - {"appdb.sql.gz", "a_b.sql.gz"}
     assert set(told.values()) == {"a b", "globals", names[4], names[5], "$'x\\ny'"}
-    assert b"-- roles" in gzip.decompress((out / runs[1] / "globals.sql.gz").read_bytes())
     assert ("CREATE DATABASE" in head) is props and ("createdb them" in head) is not props
+    assert b"-- roles" in gzip.decompress((out / runs[1] / "globals.sql.gz").read_bytes())
 
 
 def test_dumps_of_a_clock_that_ran_ahead_do_not_take_the_place_of_real_ones(installed):
@@ -1964,7 +1965,8 @@ def test_dumps_of_a_clock_that_ran_ahead_do_not_take_the_place_of_real_ones(inst
 
 # ---------------------------------------------------------------- setting the backup up
 
-def provision(scratch, helper, mode, *paths, full=False):
+def provision(scratch, helper, mode, *paths, full=False, url="rest:http://node-a:fake-http-word@203.0.113.9:64100/node-a",
+              cert="-", fail=""):
     """cmd_provision of the real helper without the user, restic and the unit manager"""
     code = helper.read_text(encoding="utf-8")
     lib = scratch / "provision.sh"
@@ -1972,13 +1974,14 @@ def provision(scratch, helper, mode, *paths, full=False):
 ensure_restic() { :; }
 backup_perms_maybe() { :; }
 metrics_dir_prepare() { :; }
+[ -z "${FX_FAIL:-}" ] || eval "$FX_FAIL() { return 2; }"
 [ -z "${FX_FULL:-}" ] || { trap '' XFSZ; ulimit -f 0; }
 cmd_provision "$@"
 """, encoding="utf-8")
     (scratch / "restic").mkdir(exist_ok=True)
-    return subprocess.run(["bash", str(lib), "rest:http://node-a:fake-http-word@203.0.113.9:64100/node-a", "fake-repo-word",
-                           mode, "03:30", "1h", "-", "-", *map(str, paths)], capture_output=True, text=True, timeout=60,
-                          env=environ(scratch, FX_FULL="1" if full else ""))
+    return subprocess.run(["bash", str(lib), url, "fake-repo-word",
+                           mode, "03:30", "1h", "-", cert, *map(str, paths)], capture_output=True, text=True, timeout=60,
+                          env=environ(scratch, FX_FULL="1" if full else "", FX_FAIL=fail))
 
 
 @pytest.mark.parametrize("mode,paths,added", [("include", ["/etc"], True), ("include", ["/etc", "@"], False),
@@ -2004,3 +2007,47 @@ def test_setting_the_backup_up_on_a_full_disk_keeps_the_old_one(installed):
     result = provision(scratch, helper, "include", "/etc", "/home", full=True)
     assert result.returncode != 0 and "OK" not in result.stdout
     assert [f.read_text() for f in files] == before
+
+
+HTTPS, HTTP = (f"rest:{p}://node-a:fake-http-word@203.0.113.9:{n}/node-a" for p, n in (("https", 64101), ("http", 64100)))
+
+
+def cert(word):
+    return base64.b64encode(f"-----BEGIN CERTIFICATE-----\n{word}\n-----END CERTIFICATE-----\n".encode()).decode()
+
+
+@pytest.mark.parametrize("before,after", [((HTTPS, cert("one")), (HTTP, "-")), ((HTTP, "-"), (HTTPS, cert("one"))),
+                                          ((HTTPS, cert("one")), (HTTPS, cert("two")))])
+@pytest.mark.parametrize("fails", ["disk", "write_runner", "put_file"])
+def test_the_certificate_changes_together_with_the_address(installed, before, after, fails):
+    """The certificate was removed or replaced before the env was written: on a full disk the node was left
+    with https and no certificate for it, and the backup that had worked failed every night"""
+    scratch, helper = installed
+    ca, env, runner = scratch / "restic/backup-ca.pem", scratch / "etc/backup.env", scratch / "etc/backup.sh"
+
+    def state():
+        return [f.read_text() if f.exists() else None for f in (ca, env, runner)]
+
+    def rest():
+        return sorted(p.name for d in ("restic", "etc") for p in (scratch / d).iterdir())
+
+    result = provision(scratch, helper, "include", "/etc", url=before[0], cert=before[1])
+    assert result.returncode == 0, result.stderr
+    was, names = state(), rest()
+    assert (was[0] is not None) is before[0].startswith("rest:https") and ("--cacert" in was[2]) is (was[0] is not None)
+    result = provision(scratch, helper, "include", "/etc", url=after[0], cert=after[1], full=fails == "disk",
+                       fail="" if fails == "disk" else fails)
+    assert result.returncode != 0 and "OK" not in result.stdout
+    assert state() == was and rest() == names
+    # and with room on the disk all three change
+    assert provision(scratch, helper, "include", "/etc", url=after[0], cert=after[1]).returncode == 0
+    now = state()
+    assert now[0] == (None if after[1] == "-" else base64.b64decode(after[1]).decode())
+    assert after[0] in now[1] and ("--cacert" in now[2]) is (now[0] is not None)
+
+
+def test_a_first_setup_that_did_not_fit_leaves_nothing_behind(installed):
+    scratch, helper = installed
+    result = provision(scratch, helper, "include", "/etc", url=HTTPS, cert=cert("one"), fail="write_runner")
+    assert result.returncode != 0
+    assert not (scratch / "etc/backup.env").exists() and not list((scratch / "restic").iterdir())

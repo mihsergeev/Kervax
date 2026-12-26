@@ -2952,11 +2952,11 @@ cmd_dump_setup() {
   # enabled again without them, a dump keeps the settings it has
   local keep="${KV_DUMP_KEEP:-}" minfree="${KV_DUMP_MINFREE:-}" was="" slot="$engine${container:+@$container}"
   [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(dump_keep_was "$DUMPS_D/$slot.sh")" || was=""
-  keep="${keep:-${was:-$DUMP_KEEP}}"
   # a script cut short by a full disk does not say it, .meta does
   if [ -z "$was" ] && [ -f "$DUMPS_D/$slot.sh" ] && dump_script_cut "$DUMPS_D/$slot.sh" && was="$(dump_meta_read "$slot")"; then
     read -r _ was _ < <(printf '%s\n' "$was")
   fi
+  keep="${keep:-${was:-$DUMP_KEEP}}"
   [ -n "$minfree" ] || [ ! -f "$DUMPS_D/$slot.sh" ] || minfree="$(slot_val "$slot" minfree)"
   minfree="${minfree:-10}"
   case "$dir_base" in
@@ -3861,7 +3861,7 @@ write_runner() {
       exc="${exc:+$exc }--exclude=$p"
     fi
   done
-  local restic="$RESTIC_BIN"; [ -f "$PROV_CACERT" ] && restic="$RESTIC_BIN --cacert $PROV_CACERT"
+  local restic="$RESTIC_BIN"; [ -z "${no_ca:-}" ] && [ -f "$PROV_CACERT" ] && restic="$RESTIC_BIN --cacert $PROV_CACERT"
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'RESTIC=%q\n' "$restic"
@@ -3919,6 +3919,30 @@ RUNNER_BODY
   mv -fT "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
 }
 
+# The env, the certificate and the script of the backup work only together: https without the certificate,
+# or http with the script asking for one that is gone, is a backup that fails every night. So they change
+# together: when one of them does not fit on the disk, the others go back and the backup goes on as before.
+# Under the lock; works with the variables of cmd_provision.
+provision_files() {
+  local e="$PROV_ENV.before" c="$RESTIC_BIN_DIR/.backup-ca.before" no_ca="" f
+  [ -n "$ca" ] || no_ca=1
+  rm -f "$e" "$c"
+  for f in "$PROV_ENV $e" "$PROV_CACERT $c"; do
+    # a second name of the same file takes no room
+    [ ! -f "${f% *}" ] || ln "${f% *}" "${f#* }" 2>/dev/null || { cp -p "${f% *}" "${f#* }" && cmp -s "${f% *}" "${f#* }"; } \
+      || { rm -f "$e" "$c"; echo "could not keep a copy of ${f% *} (is the disk full?), nothing was changed" >&2; return 2; }
+  done
+  if { [ -z "$ca" ] || mv -fT "$ca" "$PROV_CACERT"; } \
+     && { put_file "$PROV_ENV" 0600 root:root "RESTIC_PASSWORD=$repopass"$'\n'"RESTIC_REPOSITORY=$repo_url" \
+          || { echo "could not write $PROV_ENV (is the disk full?), it stays as it was" >&2; false; }; } \
+     && write_runner "$mode" "${paths[@]}"; then
+    [ -n "$ca" ] || rm -f "$PROV_CACERT"
+    rm -f "$e" "$c"; return 0
+  fi
+  if [ -f "$e" ]; then mv -fT "$e" "$PROV_ENV"; else rm -f "$PROV_ENV"; fi
+  if [ -f "$c" ]; then mv -fT "$c" "$PROV_CACERT"; else rm -f "$PROV_CACERT"; fi
+  rm -f "$e" "$c"; return 2
+}
 cmd_provision() {
   # provision <repo_url> <repopass> <mode> <schedule> <delay> <restic_ver> <cacert_b64|-> <path...>
   local repo_url="$1" repopass="$2" mode="$3" sched="$4" delay="$5" ver="$6" cacert_b64="$7"; shift 7
@@ -3946,24 +3970,19 @@ cmd_provision() {
   # the directory and the binary stay root's: bx231 only runs restic, root runs it too
   backup_perms_maybe
   # 3) cacert (for a self-signed backup server), if supplied
+  local ca=""
   if [ "$cacert_b64" != "-" ] && [ -n "$cacert_b64" ]; then
-    local ca; ca="$(mktemp "$RESTIC_BIN_DIR/.backup-ca.XXXXXX")" || { echo "mktemp failed" >&2; return 2; }
-    if printf '%s' "$cacert_b64" | base64 -d > "$ca" 2>/dev/null && grep -q 'BEGIN CERTIFICATE' "$ca"; then
-      chmod 0644 "$ca"; mv -fT "$ca" "$PROV_CACERT"
-    else
-      rm -f "$ca"; echo "bad cacert" >&2; return 2
+    ca="$(mktemp "$RESTIC_BIN_DIR/.backup-ca.XXXXXX")" || { echo "mktemp failed" >&2; return 2; }
+    if ! printf '%s' "$cacert_b64" | base64 -d > "$ca" 2>/dev/null || ! grep -q 'END CERTIFICATE' "$ca"; then
+      rm -f "$ca"; echo "bad cacert (or the disk is full), nothing was changed" >&2; return 2
     fi
-  else
-    rm -f "$PROV_CACERT" 2>/dev/null || true
+    chmod 0644 "$ca"
   fi
-  # 4) the env file (0600 root)
-  put_file "$PROV_ENV" 0600 root:root "RESTIC_PASSWORD=$repopass"$'\n'"RESTIC_REPOSITORY=$repo_url" \
-    || { echo "could not write $PROV_ENV (is the disk full?), it stays as it was" >&2; return 2; }
-  # 5) the metrics directory: the backup user writes its own file there (root:bx231 1775, see
+  # 4) the metrics directory: the backup user writes its own file there (root:bx231 1775, see
   # backup_perms_maybe); 0.42 and older gave bx231 the whole directory
   metrics_dir_prepare 1 || true
-  # 6) the backup script. The dumps that are on already must reach the backup: the list of the panel is
-  # made for the files of the node and knows nothing of a directory of dumps
+  # 5) the env file, the certificate and the backup script. The dumps that are on already must reach the
+  # backup: the list of the panel is made for the files of the node and knows nothing of a directory of dumps
   local d added=""
   if [ "$mode" = include ]; then
     while IFS= read -r d; do
@@ -3971,8 +3990,8 @@ cmd_provision() {
       paths+=("$d"); added="$added $d"
     done < <(dump_roots)
   fi
-  locked write_runner "$mode" "${paths[@]}" || return 2
-  # 7) service + timer
+  locked provision_files || { rm -f "$ca"; return 2; }
+  # 6) service + timer
   put_file "/etc/systemd/system/$PROV_SERVICE" 0644 root:root "[Unit]
 Description=Kervax restic backup
 Wants=network-online.target
