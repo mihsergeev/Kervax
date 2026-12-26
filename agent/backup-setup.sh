@@ -632,6 +632,17 @@ dump_root_of() {  # $1 directory, $2 engine, $3 container
   if [ "$cur" = "$old" ]; then printf '%s' "$d"; else printf '%s' "$d/kervax-dumps"; fi
 }
 
+# The directories the enabled dumps lie under, as dump-setup adds them to the backup list
+dump_roots() {
+  local s d
+  for s in "$DUMPS_D"/*.sh; do
+    [ -x "$s" ] || continue
+    s="${s##*/}"; s="${s%.sh}"
+    case "$s" in *[!A-Za-z0-9@._-]*) continue ;; esac
+    d="$(slot_val "$s" dir)"; d="${d%"/${s/@//}"}"
+    [ -d "$d" ] && valid_path "$d" && [ "$d" != / ] && printf '%s\n' "$d"
+  done | sort -u
+}
 # run-dumps.sh runs every enabled dump. It is attached to the backup service as
 # ExecStartPre=- (note the minus): a failed dump must NOT cancel the file backup.
 write_run_dumps() {
@@ -3812,7 +3823,7 @@ cmd_restic_update() {
 }
 
 write_runner() {
-  local mode="$1"; shift
+  local mode="$1" cut=""; shift
   local paths=("$@") p exc="" inc=""
   # ONLY the list of the active mode is filled in: both used to be written, and get-config
   # handed the panel paths in includes and excludes at once (it did not affect the backup - the
@@ -3837,7 +3848,7 @@ write_runner() {
     printf 'INCLUDE_MODE="%s"\n' "$mode"
     printf 'EXCLUDES_STR="%s"\n' "$exc"
     printf 'INCLUDES_STR="%s"\n' "$inc"
-    cat <<'RUNNER_BODY' || return 2
+    cat <<'RUNNER_BODY' || cut=1
 mkdir -p "$(dirname "$LOCKFILE")" "$METRICS_DIR"
 prev_val(){ local n="$1" d="$2" v=""; [ -f "$METRICS_FILE" ] && v="$(awk -v m="$n" 'index($0,m"{")==1{print $NF}' "$METRICS_FILE"|tail -n1)"; [ -n "$v" ]&&echo "$v"||echo "$d"; }
 write_metrics(){ local s="$1" sk="$2" du="$3" ts tmp; ts="$(date +%s)"; tmp="${METRICS_FILE}.$$.tmp"
@@ -3852,8 +3863,8 @@ if ! flock -n 9; then
 fi
 source "$ENV_FILE"
 RUNNER_BODY
-    unlock_block
-    cat <<'RUNNER_BODY' || return 2
+    unlock_block || cut=1
+    cat <<'RUNNER_BODY' || cut=1
 if [ "$INCLUDE_MODE" = include ]; then
   [ -n "$INCLUDES_STR" ] || { echo "include mode without paths" >&2; exit 2; }
   BACKUP_CMD="$RESTIC backup ${INCLUDES_STR}"
@@ -3868,15 +3879,15 @@ case "$(${BACKUP_CMD%% *} --help 2>/dev/null)" in *--retry-lock*) KV_RETRY_LOCK=
 ts_start=$(date +%s); set +e
 RUNNER_BODY
     # the duration covers all the attempts
-    net_retry_block
-    cat <<'RUNNER_BODY' || return 2
+    net_retry_block || cut=1
+    cat <<'RUNNER_BODY' || cut=1
 set -e; dur=$(( $(date +%s) - ts_start ))
 if [ $RC -eq 0 ] || [ $RC -eq 3 ]; then write_metrics 1 0 "$dur"; else write_metrics 0 0 "$dur"; fi
 RUNNER_BODY
-    vanished_ok_block
-    lost_paths_block
+    vanished_ok_block || cut=1
+    lost_paths_block || cut=1
     echo 'exit $RC'
-  } > "$PROV_SCRIPT.tmp" && bash -n "$PROV_SCRIPT.tmp" && [ "$(tail -n 1 "$PROV_SCRIPT.tmp")" = 'exit $RC' ] || {
+  } > "$PROV_SCRIPT.tmp" && [ -z "$cut" ] && bash -n "$PROV_SCRIPT.tmp" && [ "$(tail -n 1 "$PROV_SCRIPT.tmp")" = 'exit $RC' ] || {
     rm -f "$PROV_SCRIPT.tmp"; echo "could not write $PROV_SCRIPT (is the disk full?)" >&2; return 2; }
   chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
   # in one move: a backup that runs now goes on reading the old one
@@ -3926,7 +3937,15 @@ cmd_provision() {
   # 5) the metrics directory: the backup user writes its own file there (root:bx231 1775, see
   # backup_perms_maybe); 0.42 and older gave bx231 the whole directory
   metrics_dir_prepare 1 || true
-  # 6) the backup script
+  # 6) the backup script. The dumps that are on already must reach the backup: the list of the panel is
+  # made for the files of the node and knows nothing of a directory of dumps
+  local d added=""
+  if [ "$mode" = include ]; then
+    while IFS= read -r d; do
+      for p in "${paths[@]}"; do ! path_under "$d" "${p%/}" || continue 2; done
+      paths+=("$d"); added="$added $d"
+    done < <(dump_roots)
+  fi
   locked write_runner "$mode" "${paths[@]}" || return 2
   # 7) service + timer
   put_file "/etc/systemd/system/$PROV_SERVICE" 0644 root:root "[Unit]
@@ -3956,7 +3975,7 @@ WantedBy=timers.target" || { echo "could not write the units of the backup (is t
   systemctl daemon-reload
   systemctl enable --now "$PROV_TIMER" >/dev/null 2>&1 || { echo "could not enable the timer" >&2; return 2; }
   refresh_config
-  echo "OK provisioned ($mode, $sched)"
+  echo "OK provisioned ($mode, $sched)${added:+, added for the database dumps:$added}"
 }
 
 # cmd_deprovision takes off the client exactly what cmd_provision puts there (the panel's "remove

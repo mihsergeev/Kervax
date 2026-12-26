@@ -1903,6 +1903,19 @@ cmd_provision "$@"
                           env=environ(scratch, FX_FULL="1" if full else ""))
 
 
+@pytest.mark.parametrize("mode,paths,added", [("include", ["/etc"], True), ("include", ["/etc", "@"], False),
+                                              ("exclude", ["/var/cache"], False)])
+def test_setting_the_backup_up_takes_the_enabled_dumps_along(installed, mode, paths, added):
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    result = provision(scratch, helper, mode, *[str(scratch) if p == "@" else p for p in paths])
+    assert result.returncode == 0, result.stderr
+    runner = (scratch / "etc/backup.sh").read_text()
+    assert (f'"{scratch}/backup"' in re.search(r"^INCLUDES_STR=.*$", runner, re.M).group()) is added
+    assert ("added for the database dumps" in result.stdout) is added
+
+
 def test_setting_the_backup_up_on_a_full_disk_keeps_the_old_one(installed):
     """The env was opened for writing first: with it went the only copy of the repository password on the node"""
     scratch, helper = installed
