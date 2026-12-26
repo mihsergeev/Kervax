@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -122,7 +123,7 @@ func TestCaddyJSONRoutes(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &routes); err != nil {
 		t.Fatal(err)
 	}
-	got := caddyJSONRoutes(routes, nil, "", nil)
+	got := caddyJSONRoutes(routes, nil, "", "", nil)
 	if r := routeOf(t, got, "site.example.com", "/"); r.addr != "172.18.0.3:80" || r.scheme != "http" {
 		t.Fatalf("main: %+v", r)
 	}
@@ -359,4 +360,33 @@ func TestSiteProbesParallel(t *testing.T) {
 		}
 	}
 	t.Error("быстрый сайт ждет медленный")
+}
+
+func TestProxyPathCut(t *testing.T) {
+	conf := "a.test {\n handle_path /api/* {\n  reverse_proxy 127.0.0.1:9001\n }\n handle {\n  reverse_proxy 127.0.0.1:9002\n }\n}\n"
+	var js []caddyJRoute
+	if err := json.Unmarshal([]byte(`[{"match":[{"host":["a.test"]}],"handle":[{"handler":"subroute","routes":[
+	 {"match":[{"path":["/api/*"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"rewrite","strip_path_prefix":"/api"}]},{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:9001"}]}]}]}]},
+	 {"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:9002"}]}]}]}]}]}]}]`), &js); err != nil {
+		t.Fatal(err)
+	}
+	for name, rs := range map[string][]proxyRoute{"Caddyfile": caddyfileRoutes(conf, nil, true), "admin": caddyJSONRoutes(js, nil, "", "", nil)} {
+		for in, want := range map[string]string{"http://a.test/api/health?x=1": "127.0.0.1:9001/health?x=1",
+			"http://a.test/api/": "127.0.0.1:9001/", "http://a.test/api/a%2Fb": "127.0.0.1:9001/a%2Fb", "http://a.test/apix": "127.0.0.1:9002/apix"} {
+			u, _ := url.Parse(in)
+			r, ok := matchProxyRoute(rs, "a.test", u.EscapedPath())
+			if got := r.addr + r.uri(u); !ok || got != want {
+				t.Errorf("%s %s: %s, нужно %s", name, in, got, want)
+			}
+		}
+	}
+	u, _ := url.Parse("http://a.test/api/health")
+	for to, want := range map[string]string{"/": "/health", "/v2/": "/v2/health", "": "/api/health"} {
+		conf := filepath.Join(t.TempDir(), "nginx.conf")
+		os.WriteFile(conf, []byte("server {\n server_name a.test;\n location /api/ {\n  proxy_pass http://127.0.0.1:9001"+to+";\n }\n}\n"), 0o644)
+		rs := nginxRoutes(conf, nil)
+		if r, ok := matchProxyRoute(rs, "a.test", "/api/health"); !ok || r.addr+r.uri(u) != "127.0.0.1:9001"+want {
+			t.Errorf("proxy_pass с %q: %v %+v %s", to, ok, r, r.uri(u))
+		}
+	}
 }

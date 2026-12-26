@@ -2376,6 +2376,30 @@ type proxyRoute struct {
 	scheme string   // http или https до бэкенда
 	addr   string   // хост:порт бэкенда
 	name   string   // как назвать бэкенд в мониторе: "container app-1:80" или "addr 127.0.0.1:8080"
+	// прокси меняет начало пути: cut срезает (handle_path, uri strip_prefix), на его место ставит to
+	// (proxy_pass с путем)
+	cut, to string
+}
+
+// uri - с каким путем и параметрами прокси спросит бэкенд
+func (r proxyRoute) uri(u *url.URL) string {
+	rest, ok := strings.CutPrefix(u.EscapedPath(), r.cut)
+	if r.cut == "" || !ok {
+		return u.RequestURI()
+	}
+	rest = r.to + rest
+	if !strings.HasPrefix(rest, "/") {
+		rest = "/" + rest
+	}
+	if u.RawQuery != "" {
+		rest += "?" + u.RawQuery
+	}
+	return rest
+}
+
+// caddyCut - что срежет handle_path с этим матчером: "/api/*" -> "/api"
+func caddyCut(m string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(m, "*"), "/")
 }
 
 var (
@@ -2640,8 +2664,8 @@ func caddyLabelRoutes(cs []proxyCtr) []proxyRoute {
 			if len(hosts) == 0 {
 				continue
 			}
-			type rp struct{ key, path string }
-			cand := []rp{{k + ".reverse_proxy", ""}}
+			type rp struct{ key, path, cut string }
+			cand := []rp{{k + ".reverse_proxy", "", ""}}
 			for _, blk := range []string{"handle", "handle_path", "route"} {
 				for _, bk := range keys {
 					// порядок и номер у одинаковых директив: caddy.1_handle, caddy.handle_1
@@ -2651,7 +2675,11 @@ func caddyLabelRoutes(cs []proxyCtr) []proxyRoute {
 					}
 					m := strings.TrimSpace(c.labels[bk])
 					if m == "" || strings.HasPrefix(m, "/") {
-						cand = append(cand, rp{bk + ".reverse_proxy", caddyPath(m)})
+						cut := ""
+						if blk == "handle_path" {
+							cut = caddyCut(m)
+						}
+						cand = append(cand, rp{bk + ".reverse_proxy", caddyPath(m), cut})
 					}
 				}
 			}
@@ -2661,7 +2689,7 @@ func caddyLabelRoutes(cs []proxyCtr) []proxyRoute {
 					continue
 				}
 				for _, r := range caddyLabelUpstream(v, c, cs, nets) {
-					r.hosts, r.path = hosts, cd.path
+					r.hosts, r.path, r.cut = hosts, cd.path, cd.cut
 					out = append(out, r)
 				}
 			}
@@ -2727,7 +2755,7 @@ func caddyAdminRoutes(cs []proxyCtr) []proxyRoute {
 	}
 	var out []proxyRoute
 	for _, s := range servers {
-		out = append(out, caddyJSONRoutes(s.Routes, nil, "", cs)...)
+		out = append(out, caddyJSONRoutes(s.Routes, nil, "", "", cs)...)
 	}
 	return out
 }
@@ -2739,6 +2767,7 @@ type caddyJRoute struct {
 	} `json:"match"`
 	Handle []struct {
 		Handler   string        `json:"handler"`
+		Strip     string        `json:"strip_path_prefix"`
 		Routes    []caddyJRoute `json:"routes"`
 		Upstreams []struct {
 			Dial string `json:"dial"`
@@ -2749,7 +2778,7 @@ type caddyJRoute struct {
 	} `json:"handle"`
 }
 
-func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path string, cs []proxyCtr) []proxyRoute {
+func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path, cut string, cs []proxyCtr) []proxyRoute {
 	var out []proxyRoute
 	for _, rt := range routes {
 		h, p := hosts, path
@@ -2766,8 +2795,12 @@ func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path string, cs []pro
 		}
 		for _, hd := range rt.Handle {
 			switch hd.Handler {
+			case "rewrite":
+				if hd.Strip != "" && len(rt.Match) == 0 {
+					cut = hd.Strip // handle_path: действует и на следующие маршруты этого блока
+				}
 			case "subroute":
-				out = append(out, caddyJSONRoutes(hd.Routes, h, p, cs)...)
+				out = append(out, caddyJSONRoutes(hd.Routes, h, p, cut, cs)...)
 			case "reverse_proxy":
 				if len(h) == 0 || len(hd.Upstreams) == 0 {
 					continue
@@ -2777,7 +2810,7 @@ func caddyJSONRoutes(routes []caddyJRoute, hosts []string, path string, cs []pro
 					up = "https://" + up
 				}
 				if r, ok := upstreamAddr("caddy", up, cs, caddyNets(cs), "", false); ok {
-					r.hosts, r.path = h, p
+					r.hosts, r.path, r.cut = h, p, cut
 					out = append(out, r)
 				}
 			}
@@ -2880,8 +2913,8 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 	pos := 0
 	nets := caddyNets(cs)
 	var out []proxyRoute
-	var walk func(nodes []confNode, hosts []string, path string)
-	walk = func(nodes []confNode, hosts []string, path string) {
+	var walk func(nodes []confNode, hosts []string, path, cut string)
+	walk = func(nodes []confNode, hosts []string, path, cut string) {
 		for _, n := range nodes {
 			if len(n.args) == 0 {
 				continue
@@ -2910,7 +2943,7 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 					p = caddyPath(n.args[1])
 				}
 				if r, ok := upstreamAddr("caddy", ups[0], cs, nets, "", !onHost); ok {
-					r.hosts, r.path = hosts, p
+					r.hosts, r.path, r.cut = hosts, p, cut
 					out = append(out, r)
 				}
 			case "handle", "handle_path", "route":
@@ -2921,7 +2954,11 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 					}
 					p = caddyPath(n.args[1])
 				}
-				walk(n.children, hosts, p)
+				c := cut
+				if n.args[0] == "handle_path" && len(n.args) > 1 {
+					c = caddyCut(n.args[1])
+				}
+				walk(n.children, hosts, p, c)
 			}
 		}
 	}
@@ -2930,7 +2967,7 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 			continue // глобальные опции и сниппеты
 		}
 		if hosts := caddyHosts(strings.Join(site.args, " ")); len(hosts) > 0 {
-			walk(site.children, hosts, "")
+			walk(site.children, hosts, "", "")
 		}
 	}
 	return out
@@ -3032,7 +3069,11 @@ func nginxRoutes(conf string, cs []proxyCtr) []proxyRoute {
 				if i := strings.Index(pp, "://"); i > 0 {
 					scheme, rest = pp[:i], pp[i+3:]
 				}
+				cut, to := "", ""
 				if i := strings.Index(rest, "/"); i >= 0 {
+					if to = rest[i:]; !strings.Contains(to, "$") {
+						cut = path // у proxy_pass есть путь: nginx ставит его вместо location
+					}
 					rest = rest[:i]
 				}
 				if a, ok := ups[rest]; ok {
@@ -3042,7 +3083,7 @@ func nginxRoutes(conf string, cs []proxyCtr) []proxyRoute {
 					continue
 				}
 				if r, ok := upstreamAddr("nginx", scheme+"://"+rest, cs, nil, "", false); ok {
-					r.hosts, r.path = hosts, path
+					r.hosts, r.path, r.cut, r.to = hosts, path, cut, to
 					if r.path == "/" {
 						r.path = ""
 					}
@@ -3072,7 +3113,7 @@ func probeSiteProxy(p siteProbe, front string) (siteProbeResult, bool) {
 	}
 	res := siteProbeResult{ID: p.ID, KwUpFound: true, Via: "proxy:" + rt.proxy + " " + rt.name}
 	timeout := probeTimeout(p)
-	req, err := probeRequest(p, rt.scheme+"://"+rt.addr+u.RequestURI())
+	req, err := probeRequest(p, rt.scheme+"://"+rt.addr+rt.uri(u))
 	if err != nil {
 		res.Error = err.Error()
 		return res, true
