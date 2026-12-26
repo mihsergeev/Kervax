@@ -5731,9 +5731,9 @@ def _again_of(st: dict, key: str, level: int, sig, now: datetime) -> dict | None
     if not sig and key not in _ONE_THING_KINDS:
         return None  # о ком тревога - неизвестно: не волна, а новость
     ts, first = _parse_iso(str(was.get("ts") or "")), _parse_iso(str(was.get("first") or ""))
-    if ts is None or first is None or (now - ts).total_seconds() > _AGAIN_S \
+    if ts is None or first is None or not -60 <= (now - ts).total_seconds() <= _AGAIN_S \
             or (now - first).total_seconds() > _AGAIN_MAX:
-        return None
+        return None  # отбой "из будущего" - часы панели перевели назад, давно он был или нет, неизвестно
     if level > int(was.get("lvl") or 0) or not set(sig or []) <= set(was.get("sig") or []):
         return None  # хуже, чем было, или сломалось новое - это новость
     return was

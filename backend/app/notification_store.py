@@ -153,6 +153,9 @@ async def unheard(session) -> set[str]:
         Event.episode == Stream.episode, ~heard))) - {None}
 
 
+_CLOCK_SLACK = timedelta(minutes=1)  # настолько расходятся часы сборщика и наблюдения
+
+
 async def admit(factory, specs: list[dict], now: datetime, callback=None) -> list[int | None]:
     """Atomically own transitions and observer patches, including duplicate admissions.
 
@@ -197,7 +200,8 @@ async def admit(factory, specs: list[dict], now: datetime, callback=None) -> lis
             if occurrence:
                 event = await session.scalar(select(Event).where(Event.stream_key == stream_key,
                                                                  Event.occurrence == occurrence))
-            stale = observed < _aware(stream.observed_at)
+            # отметка из будущего - часы панели перевели назад: по ней лента молчала бы, пока время ее не догонит
+            stale = observed < _aware(stream.observed_at) <= now + _CLOCK_SLACK
             if event is None and stale and stream.last_event_id:
                 event = await session.get(Event, stream.last_event_id)
             if event is None and spec.get("closed") and phase == stream.phase == "fire":

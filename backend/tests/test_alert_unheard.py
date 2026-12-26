@@ -148,6 +148,35 @@ async def test_flapping_unit_under_a_held_snooze(n):
     assert len(held) <= len(plain) + 1, (held, plain)
 
 
+# --- часы панели --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("ahead", [timedelta(hours=5), timedelta(days=30)])
+async def test_trouble_after_the_clock_of_the_panel_was_set_back(n, ahead):
+    """Часы панели спешили, за это время была беда с отбоем. Часы поправили, и то же упало снова: алерт сразу,
+    а не когда время догонит прежнюю отметку."""
+    await n.run(6)
+    skew, own = {"by": ahead}, n.report
+
+    def report() -> dict:  # часы ноды идут верно
+        at, n.at = n.at, n.at - skew["by"]
+        try:
+            return own()
+        finally:
+            n.at = at
+    n.report = report
+    n.at += ahead
+    n.unit = True
+    assert sum("app-worker" in x for x in await n.run(30)) == 1
+    n.unit = False
+    assert sum("юнит" in x for x in await n.run(120)) == 1
+    n.at -= ahead
+    skew["by"] = timedelta(0)
+    assert await n.run(30) == []
+    n.unit = True
+    out = await n.run(30)
+    assert sum("app-worker" in x for x in out) == 1, out
+
+
 # --- пропавшее из отчета -----------------------------------------------------------------------------
 
 @pytest.mark.parametrize("how", ["second_broker", "alone", "helper_stale", "truncated"])
