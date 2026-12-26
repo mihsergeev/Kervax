@@ -726,8 +726,18 @@ def test_dumps_of_a_script_that_is_not_ours_are_counted_by_any_name(installed, h
     partial = directory / ".partial/x.sql.gz"
     partial.parent.mkdir()
     partial.write_bytes(gzip.compress(b"unfinished"))
+    trap = directory / "x\n9999999999 q[$(touch trap)] z.gz"  # a name is not numbers, nor a command
+    trap.write_bytes(gzip.compress(b"data"))
     got = slots(helper, env)["pg@own"]
     assert (got["files"], got["size_bytes"], got["last_ts"]) == (1, path.stat().st_size, when)
+
+
+def test_a_script_of_the_owner_without_settings_beside_it(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    own_script(scratch, helper, "edited")
+    (scratch / "lib65/dumps.d/pg@own.meta").unlink()
+    assert slots(helper, environ(scratch))["pg@own"]["files"] == 0  # the report is still whole
 
 
 def test_dumps_of_other_slots_and_strange_files_beside_our_script_do_not_count(installed):

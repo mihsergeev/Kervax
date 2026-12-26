@@ -10,7 +10,7 @@ from app.config import Settings
 from app.db import Base, create_engine_and_factory
 from app.models import Server
 
-CUR = {"units-setup": "0.13", "backup-setup": "0.62"}
+CUR = {"units-setup": "0.13", "backup-setup": "0.63"}
 CFG = Settings(alert_webhook="http://hook", panel_url="https://panel.example.test")
 
 

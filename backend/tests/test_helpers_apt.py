@@ -46,7 +46,7 @@ def test_apt_only_through_quiet_wrapper():
 
 
 def test_versions_bumped_for_the_apt_fix():
-    for name, ver in (("diskhealth-setup.sh", "0.6"), ("backup-setup.sh", "0.62"), ("backupserver-setup.sh", "0.48")):
+    for name, ver in (("diskhealth-setup.sh", "0.6"), ("backup-setup.sh", "0.63"), ("backupserver-setup.sh", "0.48")):
         assert f"\nKERVAX_SETUP_VERSION={ver}  # MAJOR.MINOR" in _src(name), name
 
 
