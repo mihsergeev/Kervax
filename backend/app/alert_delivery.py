@@ -330,6 +330,31 @@ async def _mark_unsaid(factory, cancelled) -> None:
             server.alert_state = alert_mode.cancelled(server.alert_state or {}, message)
 
 
+async def _forget_unsaid(factory, cancelled) -> None:
+    """Тревогу заглушили насовсем, пока она ждала отправки, и о беде не узнал никто. Сборщик считает ее
+    объявленной и после снятия заглушки молчал бы, пока беда не пройдет. Возвращаем состояние до алерта: под
+    заглушкой новое не пишется, а переживет беда заглушку - придет обычной тревогой. Дошло хотя бы до одного
+    получателя - не трогаем: он ждет отбоя, а не второй тревоги."""
+    from app import collector
+
+    for row, message in cancelled:
+        if row["phase"] != "fire" or not row.get("stream_key"):
+            continue
+        async with factory() as session, session.begin():
+            # замки в том же порядке, что у приема алертов (store.admit): лента, потом сервер
+            stream = await session.get(NotificationStream, row["stream_key"], with_for_update=True)
+            if stream is None or stream.phase != "fire" or stream.last_event_id != row["event_id"]:
+                continue  # эпизод уже закрыт, или есть событие новее: решит его строка
+            _fires, said = await _episode_fires(session, row)
+            _known, server = await _source(session, message)
+            if said or not isinstance(server, Server):
+                continue
+            await session.refresh(server, with_for_update=True)  # состояние тем временем пишет и сборщик
+            server.alert_state = collector.unannounced(
+                server.alert_state or {}, message.kind, (getattr(message, "notice", None) or {}).get("instance"))
+            store.close_row(stream)
+
+
 async def _source_policy(session, row, message, now):
     """True sends, False cancels, a timestamp defers without a POST attempt.
 
@@ -370,6 +395,7 @@ async def _source_policy(session, row, message, now):
     kind, level = message.kind, int(row.get("level") or 0)
     permanent = set(source.alert_mutes or [])
     if collector._muted(kind, level, permanent):
+        row["mute_cancelled"] = True  # _forget_unsaid
         return False
     keys = set(getattr(message, "mutes", None) or [])
     notice = getattr(message, "notice", None) or {}
@@ -383,6 +409,7 @@ async def _source_policy(session, row, message, now):
         if prefix:
             keys.add(prefix + str(notice["instance"]))
     if keys and keys.issubset(permanent):
+        row["mute_cancelled"] = True
         return False
     # Сервисные алерты сервера молчат (app/alert_category.py): бессрочно - как мьют, на срок - как снуз.
     # В алерте есть инфраструктурный юнит (docker, kubelet, sshd) - он devops и идет. Его ищем и в
@@ -391,6 +418,7 @@ async def _source_policy(session, row, message, now):
     svc_on, svc_until = alert_category.mute(source, now) if isinstance(source, Server) else (False, None)
     svc_on = svc_on and alert_category.service(kind) and not alert_category.infra_keys(kind, keys, notice)
     if svc_on and svc_until is None:
+        row["mute_cancelled"] = True
         return False
     deadlines = [svc_until] if svc_on else []
     if until := _active_until(source.snooze_until, now):
@@ -1063,7 +1091,7 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
     claimed.sort(key=lambda row: (row["occurred_at"], row["payload"].get("batch_order", 0), row["id"]))
     if not claimed:
         return
-    allowed, rejected, obsolete, broken, unavailable, unsaid = [], [], [], [], [], []
+    allowed, rejected, obsolete, broken, unavailable, unsaid, muted = [], [], [], [], [], [], []
     deferred = defaultdict(list)
     for row in claimed:
         try:
@@ -1076,6 +1104,8 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
                 if row.get("mode_cancelled"):
                     unsaid.append((row, message))
                 else:
+                    if row.get("mute_cancelled"):
+                        muted.append((row, message))
                     obsolete.append(row["id"])
                 continue
             message = getattr(message, "delivery_replacement", message)
@@ -1103,6 +1133,8 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
         await _mark_unsaid(factory, unsaid)  # до закрытия строк: оборвется - отмена повторится
         await store.finish(factory, [row["id"] for row, _ in unsaid], owner, "superseded", checked_at,
                            target_patch={"mode_changed": True})  # для отбоя: _unsaid_recovery
+    if muted:
+        await _forget_unsaid(factory, muted)  # тоже до закрытия строк
     if obsolete:
         await store.finish(factory, obsolete, owner, "superseded", checked_at)
     if not allowed:

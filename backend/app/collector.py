@@ -5956,6 +5956,23 @@ def _closed_tail(key: str, st: dict) -> list[tuple[str, object]]:
     return out
 
 
+def unannounced(st: dict, kind: str, name: str | None) -> dict:
+    """Состояние, как будто об этой беде еще не говорили (alert_delivery._forget_unsaid): вид целиком или одна
+    вещь из него - контейнер, юнит в цикле, очередь."""
+    if name is not None:
+        where, flag = _INST_STATE[kind]
+        box = dict(st.get(where) or {})
+        if name in box:
+            box[name] = {**(box[name] or {}), flag: False} if flag else False
+        return {**st, where: box}
+    if key := alert_mode._STATE.get(kind):  # noqa: SLF001
+        return {**st, key: 0 if key == "rotation_stale" else {}}
+    out = {**st, **dict(_closed_tail(kind, st))}
+    if (cnt := int(st.get(f"flap_{kind}_count") or 0)) and kind in _FLAP_METRIC_KINDS:
+        out |= {f"flap_{kind}_count": cnt - 1, f"flap_{kind}_muted": 0}  # иначе первое же сообщение - "скачет"
+    return out
+
+
 _OWN_GONE_WHY = "задания больше нет среди своих бэкапов ноды"
 
 

@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from app import alert_delivery, alerts, collector, settings_store, tg_bot
+from app.config import Settings
 from app.models import AlertEvent, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server, TgAlert
 from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
 
@@ -364,6 +365,74 @@ async def test_still_broken_after_the_snooze_and_the_outage(n, tg, what):
     out += await n.run(180)
     out = [x for x in out if "не разбирается" not in x]
     assert len(out) == 1 and not out[0].startswith("✅"), out
+
+
+@pytest.mark.parametrize("snooze", [False, True])
+@pytest.mark.parametrize("what,kind", [("unit", "units"), ("container", "docker_down"), ("disk", "disk"), ("queue", "queue")])
+async def test_muted_while_telegram_was_down_is_told_after_the_mute(n, tg, what, kind, snooze):
+    """Беда случилась при лежащем Telegram, вид заглушили насовсем и вернули. Ее никто не слышал: придет
+    обычной тревогой, а починят - отбоем."""
+    await n.run(6)
+    tg.down = True
+    _break(n, what)
+    await n.run(30)
+    if snooze:
+        await n.tick(snooze_until=n.at + timedelta(hours=2))
+    own = "не разбирается" if what == "queue" else "\0"  # queue_stuck - другой вид, он не заглушен
+    await n.run(9, alert_mutes=[kind])
+    tg.down = False
+    assert [x for x in await n.run(30) if own not in x] == []
+    out = [x for x in await n.run(30, alert_mutes=[]) + await n.run(180) if own not in x]
+    assert len(out) == 1 and not out[0].startswith("✅") and "скачет" not in out[0], out
+    _break(n, what, False)
+    out = [x for x in await n.run(90) if "разбира" not in x]
+    assert len(out) == 1 and out[0].startswith("✅"), out
+
+
+async def test_muted_while_telegram_was_down_and_repaired_is_silent(n, tg):
+    await n.run(6)
+    tg.down = True
+    _break(n, "unit")
+    await n.run(9)
+    await n.run(9, alert_mutes=["units"])
+    tg.down = False
+    _break(n, "unit", False)
+    assert await n.run(60) + await n.run(60, alert_mutes=[]) == []
+
+
+async def test_mute_when_only_one_of_two_chats_got_the_alarm(n, monkeypatch):
+    """Основной чат тревогу получил, чат группы лежал, вид заглушили и вернули. Основному второй раз не
+    говорим, отбой ему приходит. Чату группы не приходит "восстановилось" о том, чего он не слышал."""
+    n.cfg = Settings(alert_telegram_token="fixture-bot-token", alert_telegram_chat="-100", alert_flood_threshold=0)
+    async with n.factory() as s:
+        (await s.get(Server, 1)).group_name = "g"
+        await settings_store.set_routes(s, {"main": "all", "chats": [
+            {"name": "g", "chat": "-200", "server_groups": ["g"], "check_groups": []}]})
+        await s.commit()
+    got, down = {"-100": [], "-200": []}, {"-200"}
+
+    async def send(cfg, text, *_a, **_kw):
+        chat = cfg["telegram_chat"]
+        if chat in down:
+            raise httpx.ConnectError("example")
+        got[chat].append(text)
+        res = alerts.SendErrors()
+        res.receipts.append({"chat": chat, "id": 100 + len(got[chat])})
+        return res
+    monkeypatch.setattr(alerts, "send_alert", send)
+    await n.run(6)
+    _break(n, "unit")
+    await n.run(30)
+    assert len(got["-100"]) == 1 and got["-200"] == []
+    await n.run(9, alert_mutes=["units"])
+    down.clear()
+    await n.run(30)
+    await n.run(180, alert_mutes=[])
+    assert len(got["-100"]) == 1 and got["-200"] == [], got
+    _break(n, "unit", False)
+    await n.run(90)
+    assert len(got["-100"]) == 2 and got["-100"][1].startswith("✅"), got
+    assert not any(x.startswith("✅") for x in got["-200"]), got
 
 
 @pytest.mark.parametrize("what", ["container", "queue", "mount"])
