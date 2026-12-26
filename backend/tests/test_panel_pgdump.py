@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Bash diag
 TABLES = ("alembic_version", "servers", "checks", "users", "app_settings")
 
 
-def _run(tmp_path, tables, filler_lines, detect=False, env_file=True, broken=(), extra=None):
+def _run(tmp_path, tables, filler_lines, detect=False, env_file=True, broken=(), extra=None, log=None):
     """detect: KERVAX_DIR is not given, the panel directory comes from the compose label of the
     database container (the docker stub answers inspect with it). broken: commands that fail, as on a
     disk that has become read-only."""
@@ -70,6 +70,9 @@ def _run(tmp_path, tables, filler_lines, detect=False, env_file=True, broken=(),
     logger = bindir / "logger"
     logger.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSLOG"\n')
     logger.chmod(0o755)
+    if log:     # where cron appends the output
+        with open(log, "w") as f:
+            return subprocess.run(["bash", str(SCRIPT)], env=env, stdout=f, stderr=f, timeout=60), out
     run = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
     return run, out
 
@@ -148,3 +151,24 @@ def test_an_old_dump_that_cannot_be_removed_does_not_spoil_the_new_one(tmp_path)
     run, out = _run(tmp_path, TABLES, filler_lines=10, broken=("rm",), extra={"KERVAX_DUMP_KEEP": "1"})
     assert run.returncode == 0 and "could not remove old dumps" in run.stderr, run.stderr
     assert (out / "last.status").read_text().startswith("ok ") and len(list(out.glob("*.dump"))) == 2
+
+
+@pytest.mark.parametrize("tables,broken,status,said", [
+    (TABLES[:3], (), "fail", "no data of table users"),
+    (TABLES, ("stat",), "fail", "the script stopped with code 1"),
+    (TABLES, (), "ok", "kervax-"),
+])
+def test_a_full_log_disk_does_not_hide_the_result(tmp_path, tables, broken, status, said):
+    """Was: echo into the log of cron failed on a full disk, and syslog, the push monitor and last.status
+    learned nothing."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/curl").write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$FIXTURE_CALLS.push"\n')
+    (tmp_path / "bin/curl").chmod(0o755)
+    run, out = _run(tmp_path, tables, filler_lines=10, broken=broken, log="/dev/full",
+                    extra={"KERVAX_DUMP_PUSH_URL": "https://push.example.test/x"})
+    assert run.returncode == (0 if status == "ok" else 1)
+    last = (out / "last.status").read_text()
+    assert last.startswith(status + " ") and said in last
+    push = (tmp_path / "calls.push").read_text()
+    assert push.count("status=") == 1 and ("status=up" if status == "ok" else "status=down") in push and said in push
+    assert (tmp_path / "syslog").exists() == (status == "fail")
