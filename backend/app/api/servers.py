@@ -3912,6 +3912,8 @@ async def _return_old_login(session_factory, params: dict, repopass: str, step) 
     """Клиент не настроился, а сервер бэкапов уже ждет новый пароль: прежний бэкап клиента получал бы
     401, пока настройка не пройдет. Старый пароль лежит только у самого клиента, берем его оттуда и
     возвращаем на сервер бэкапов. Хвост к сообщению задачи, "" - возвращать нечего."""
+    if params["create_only"]:
+        return ""  # репозиторий новый, прежнего пароля у него не было
     lost = ". Сервер бэкапов уже ждет новый пароль: повторите настройку, иначе бэкапы клиента не пойдут"
     cid = await _bcmd_create(session_factory, params["client_id"], "get_creds", {})
     ok, out = await _bcmd_wait(session_factory, cid, 40)
@@ -3923,14 +3925,21 @@ async def _return_old_login(session_factory, params: dict, repopass: str, step) 
     except (ValueError, AttributeError):
         return lost
     m = re.fullmatch(r"rest:https?://([^:/@]+):([^:/@]+)@(\[[^]]+\]|[^:/@]+):\d+/([^/]+)/?", url)
-    if m is None or m[1] != params["name"] or m[4] != params["name"] or m[3] != params["server_ip"]:
+    if m is None or m[1] != params["name"] or m[4] != params["name"]:
         return ""  # прежний бэкап идет в другой репозиторий, его пароль не менялся
     if m[2] == params["hpass"]:
         return ""  # новый пароль клиент уже записал
     ok, _ = await step("old-login", params["bs_id"], "provision_client",
                        {"name": params["name"], "hpass": m[2], "repopass": repopass,
                         "client_ip": params["client_ip"], **params["retention"]}, 150)
-    return ". Прежний бэкап клиента продолжает работать" if ok else lost
+    if not ok:
+        return lost
+    if m[3].lower() not in params["bs_addrs"]:
+        # у сервера бэкапов сменился адрес (или это другой сервер): пароль на месте, а дойдет ли бэкап,
+        # отсюда не видно
+        return (f". Прежний пароль клиента возвращен, но его бэкап идет на {m[3]}, такого адреса у сервера "
+                "бэкапов сейчас нет: если адрес сменился, повторите настройку")
+    return ". Прежний бэкап клиента продолжает работать"
 
 
 async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None:
@@ -3994,7 +4003,12 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
                             "cacert_b64": cacert_b64}, 200)
         if not ok:
             # опоздавший агент еще может записать новый пароль, поэтому после таймаута не возвращаем
-            tail = "" if "таймаут" in (out or "") else await _return_old_login(session_factory, params, repopass, step)
+            if "таймаут" in (out or ""):
+                tail = "" if create_only else (
+                    ". Клиент не ответил вовремя, а сервер бэкапов уже ждет новый пароль: если бэкап клиента "
+                    "теперь не проходит, повторите настройку")
+            else:
+                tail = await _return_old_login(session_factory, params, repopass, step)
             return await save("error", "не удалось настроить бэкап на клиенте" + tail)
         await step("first-backup", params["client_id"], "run_now", {}, 60)
         await save("done", "бэкап настроен")
@@ -4085,7 +4099,7 @@ async def backup_setup(
         "client_id": client.id, "bs_id": bs.id, "bs_hostname": bs.hostname or "",
         "http_port": int(bs_rep.get("port") or 64100),
         "tls_port": int(bs_rep.get("tls_port") or 64101),
-        "name": name, "client_ip": client_ip, "server_ip": server_ip,
+        "name": name, "client_ip": client_ip, "server_ip": server_ip, "bs_addrs": backup_target.addrs(bs),
         "hpass": _gen_secret(), "repopass": _gen_secret(), "create_only": create_only,
         "mode": body.mode, "schedule": body.schedule, "paths": paths, "tls": body.tls,
         "retention": {"keep_last": body.keep_last, "keep_daily": body.keep_daily,

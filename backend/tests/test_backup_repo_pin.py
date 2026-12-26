@@ -436,10 +436,9 @@ async def test_failed_setup_gives_the_old_password_back(client, auth_headers, st
 
 @pytest.mark.parametrize("creds,told", [
     (lambda p: _creds(login=p["hpass"]), ""),  # новый пароль уже записан
-    (_creds(host="192.0.2.99"), ""),  # другой сервер бэкапов
     (_creds(name="other"), ""),  # другой репозиторий
     ((False, "env not found (the backup was not configured by this panel)"), ""),  # возвращать нечего
-    ((False, "таймаут"), "Сервер бэкапов уже ждет новый пароль"),
+    ((False, "таймаут ожидания агента"), "Сервер бэкапов уже ждет новый пароль"),
     ((True, "not base64"), "Сервер бэкапов уже ждет новый пароль"),
 ])
 async def test_failed_setup_does_not_return_what_was_not_there(client, auth_headers, started, monkeypatch, creds, told):
@@ -448,6 +447,30 @@ async def test_failed_setup_does_not_return_what_was_not_there(client, auth_head
     assert (told in job.message) if told else job.message == "не удалось настроить бэкап на клиенте"
 
 
+async def test_failed_setup_after_the_backup_server_moved(client, auth_headers, started, monkeypatch):
+    """У того же сервера бэкапов сменился адрес: прежний пароль не возвращался, и панель об этом молчала"""
+    _, job, sent, _ = await _setup_again(client, auth_headers, started, monkeypatch, _creds(host="192.0.2.99"))
+    assert [a for _, a, _ in sent] == ["provision_client", "provision", "get_creds", "provision_client"]
+    assert sent[-1][2]["hpass"] == OLD_LOGIN
+    assert "бэкап идет на 192.0.2.99" in job.message and "повторите настройку" in job.message
+    assert "продолжает работать" not in job.message
+
+
+async def test_failed_first_setup_has_nothing_to_return(client, auth_headers, started, monkeypatch):
+    """Новый репозиторий: прежнего пароля у него не было, о нем и говорить нечего"""
+    bs = await _bsrv(client, auth_headers)
+    sid = await _node(client, auth_headers, "n5", "n5")
+    await client.post(f"/api/servers/{sid}/backup/setup", json=BODY | {"backup_server_id": bs}, headers=auth_headers)
+    assert started[-1]["create_only"]
+    for why in ("disk is full", "таймаут ожидания агента"):
+        job, sent = await _orchestrate(client, dict(started[-1]), {
+            "provision_new": (True, "OK provisioned n5"), "provision": (False, why)}, monkeypatch)
+        assert job.message == "не удалось настроить бэкап на клиенте"
+        assert [a for _, a, _ in sent] == ["provision_new", "provision"]
+
+
 async def test_setup_that_timed_out_may_still_finish_on_the_client(client, auth_headers, started, monkeypatch):
-    _, _, sent, _ = await _setup_again(client, auth_headers, started, monkeypatch, _creds(), (False, "таймаут"))
+    _, job, sent, _ = await _setup_again(client, auth_headers, started, monkeypatch, _creds(),
+                                         (False, "таймаут ожидания агента"))
     assert [a for _, a, _ in sent] == ["provision_client", "provision"]
+    assert "сервер бэкапов уже ждет новый пароль" in job.message
