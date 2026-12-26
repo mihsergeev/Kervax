@@ -510,3 +510,82 @@ async def test_containers_with_dropped_fields_are_not_compared(tmp_path, monkeyp
     done["docker"]["containers"].pop()
     assert ("gone", "db") in await kinds(done)
     await engine.dispose()
+
+
+def _busy(n, kind="gone", minute=5):
+    ts = (datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc) - timedelta(minutes=minute)).isoformat()
+    return [{"ts": ts, "cat": "deploy", "kind": kind, "obj": f"app-{i}", "text": f"app-{i}"} for i in range(n)]
+
+
+def test_before_text_of_a_busy_hour_is_quick():
+    """Раньше каждое имя искалось в списке: на 30 тысячах событий одна строка собиралась секунды."""
+    import time
+
+    end = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+    events, t0 = _busy(30_000), time.process_time()
+    text = timeline.before_text(events, [], end - timedelta(minutes=60), end)
+    assert time.process_time() - t0 < 1.5
+    assert text == "↳ за час до этого: удален контейнер: app-0, app-1, app-2 и еще 29997"
+
+
+def test_before_is_built_once_for_many_alerts():
+    end = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+    b = timeline.Before(_busy(6) + _busy(1, "stop", 1), [], end - timedelta(minutes=60), end)
+    # событие самого контейнера уходит из его строки и из счета, порядок подписей пересчитан
+    assert b.text(frozenset({"app-0"})) == "↳ за час до этого: удален контейнер: app-1, app-2, app-3 и еще 2"
+    assert b.text(frozenset({"app-5"})) == \
+        "↳ за час до этого: остановлен: app-0; удален контейнер: app-0, app-1, app-2 и еще 2"
+    assert b.text() == "↳ за час до этого: остановлен: app-0; удален контейнер: app-0, app-1, app-2 и еще 3"
+    assert timeline.Before(_busy(1), [], end - timedelta(minutes=60), end).text(frozenset({"app-0"})) == ""
+
+
+async def test_before_reads_the_newest_events_only(tmp_path, monkeypatch):
+    """Событий за час больше предела: названы самые свежие, а число остальных не выдается за точное."""
+    engine, factory = await _panel(tmp_path)
+    end = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(timeline, "_BEFORE_MAX", 10, raising=False)
+    async with factory() as s:
+        for i in range(30):
+            s.add(ServerEvent(server_id=1, ts=end - timedelta(minutes=50) + timedelta(minutes=i), cat="deploy",
+                              kind="restart", obj=f"app-{i}", text=""))
+        for i in range(40):  # падения в строку не идут и места не занимают
+            s.add(ServerEvent(server_id=1, ts=end - timedelta(minutes=1), cat="crash", kind="crash", obj=f"c-{i}", text=""))
+        s.add(ServerEvent(server_id=2, ts=end, cat="deploy", kind="stop", obj="чужой", text=""))
+        await s.commit()
+        b = await timeline.before(s, {1: [{"ts": end.isoformat(), "kind": "cron"}]}, end - timedelta(minutes=60), end)
+    assert b.text() == ("↳ за час до этого: перезапущен или пересоздан: app-29, app-28, app-27 и еще больше 7; "
+                        "изменились кроны")
+    await engine.dispose()
+
+
+async def test_containers_down_together_read_the_events_once(tmp_path, monkeypatch):
+    engine, factory = await _panel(tmp_path)
+    now = datetime.now(timezone.utc)
+    names = [f"app-{i}" for i in range(30)]
+    async with factory() as s:
+        s.add(Server(id=1, name="web-a", token_hash="t", enabled=True, last_seen=now, first_report_at=now,
+                     created_at=now - timedelta(days=30), alert_sustain_seconds=0, agent_version="2.80",
+                     last_report={"uptime_seconds": 90000, "docker": {
+                         "present": True, "access": True, "containers_complete": True, "containers": [
+                             {"name": n, "state": "exited", "exit": 128, "err": "port is already allocated", "policy": "always",
+                              "compose": {}} for n in names]}}))
+        s.add(ServerEvent(server_id=1, ts=now - timedelta(minutes=5), cat="deploy", kind="image", obj="app-1", text=""))
+        await s.commit()
+    calls, sent, real = [], [], timeline.before
+
+    async def counted(*a, **kw):
+        calls.append(1)
+        return await real(*a, **kw)
+
+    async def fake_send(cfg, text, parse_mode=None):
+        sent.append(text)
+        return []
+
+    monkeypatch.setattr(timeline, "before", counted)
+    monkeypatch.setattr("app.alerts.send_alert", fake_send)
+    await collector.evaluate_servers(factory, Settings(alert_webhook="http://hook"), now)
+    async with factory() as s:
+        down = (await s.get(Server, 1)).alert_state["docker"]
+    assert all(down[n]["alerted_down"] for n in names) and sent
+    assert len(calls) == 1
+    await engine.dispose()

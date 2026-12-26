@@ -1450,14 +1450,17 @@ _SITE_SAID = {"flaky": "flaky_notified", "ssl": "ssl_alerted_days", "domain": "d
 
 
 async def _with_before(session_factory, msg: "alerts.Msg", s, end: datetime,
-                       exclude: frozenset = frozenset()) -> "alerts.Msg":
-    """Дописывает к алерту, что менялось на сервере за час до сбоя (app/timeline.py)."""
+                       exclude: frozenset = frozenset(), cache: dict | None = None) -> "alerts.Msg":
+    """Дописывает к алерту, что менялось на сервере за час до сбоя (app/timeline.py). cache - на тик:
+    у контейнеров, упавших разом, события одни и те же."""
     try:
-        start = end - timeline_mod.BEFORE
-        async with session_factory() as ses:
-            evs = (await timeline_mod.events_between(ses, [s.id], start, end)).get(s.id, [])
-        ch = s.changes.get("log") if isinstance(getattr(s, "changes", None), dict) else []
-        tail = timeline_mod.before_text(evs, ch or [], start, end, exclude)
+        cache = {} if cache is None else cache
+        what = cache.get((s.id, end))
+        if what is None:
+            ch = s.changes.get("log") if isinstance(getattr(s, "changes", None), dict) else []
+            async with session_factory() as ses:
+                what = cache[(s.id, end)] = await timeline_mod.before(ses, {s.id: ch or []}, end - timeline_mod.BEFORE, end)
+        tail = what.text(exclude)
     except Exception:
         log.warning("не собрал, что менялось перед сбоем на %s", getattr(s, "name", "?"), exc_info=True)
         return msg
@@ -1607,14 +1610,16 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                     try:
                         all_p = set().union(*pids_by.values())
                         b_start = now - timeline_mod.BEFORE
-                        evs = await timeline_mod.events_between(session, all_p, b_start, now)
                         chl = {sid: (ch or {}).get("log") or [] for sid, ch in (await session.execute(
                             select(Server.id, Server.changes).where(Server.id.in_(all_p)))).all()
                             if isinstance(ch, dict)}
+                        tails: dict[frozenset[int], str] = {}  # у сайтов одного сервера строка общая
                         for cid, pids in pids_by.items():
-                            tail = timeline_mod.before_text(
-                                [e for p_ in pids for e in evs.get(p_, [])],
-                                [e for p_ in pids for e in chl.get(p_, [])], b_start, now)
+                            who = frozenset(pids)
+                            if who not in tails:
+                                tails[who] = (await timeline_mod.before(
+                                    session, {p_: chl.get(p_) or [] for p_ in who}, b_start, now)).text()
+                            tail = tails[who]
                             if tail:
                                 before_by[cid] = tail
                     except Exception:
@@ -8980,6 +8985,7 @@ async def _evaluate_servers_serial(
     offline_level: dict[int, int] = {}  # дошло ли молчание до алерта (для app/behind.py)
 
     report_gap = _report_gap(session_factory, now)
+    before_cache: dict = {}  # что менялось перед сбоем (_with_before)
 
     def apply(sid: int, key: str, value: object) -> None:
         cur_by_id[sid][key] = value
@@ -10398,7 +10404,7 @@ async def _evaluate_servers_serial(
                         fires.append(await _with_before(session_factory, srv_fire(
                             s, "docker_down", r_down,
                             {"container": name, "state": state, "policy": policy or "no", "why": why, "_instance": name},
-                        ), s, started or now, frozenset({name})))
+                        ), s, started or now, frozenset({name}), before_cache))
                         cs["alerted_down"] = True
                 else:
                     cs["down_since"] = None

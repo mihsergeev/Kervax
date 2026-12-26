@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 
 from sqlalchemy import delete, or_, select, update
 
@@ -427,60 +428,76 @@ _CHANGE_LABEL = {"key": "SSH-ключи", "user": "пользователи", "s
                  "unit": "юниты", "login": "вход по паролю"}
 
 
+class Before:
+    """Что менялось на сервере за окно, разложенное один раз: у упавших разом контейнеров алерт у
+    каждого свой, а события общие. more - событий было больше _BEFORE_MAX, здесь самые свежие."""
+
+    def __init__(self, events: list[dict], changes_log: list[dict], start: datetime, end: datetime,
+                 more: bool = False) -> None:
+        lo, hi = start.isoformat(), end.isoformat()
+        self.more = more
+        self.mins = max(1, round((end - start).total_seconds() / 60))
+        # подпись -> {объект: что показать}, все от свежих к старым; номер - место в общем порядке
+        self.groups: dict[str, dict[str, tuple[int, str]]] = {}
+        for n, e in enumerate(sorted(events, key=lambda x: x["ts"], reverse=True)):
+            if not (lo <= e["ts"] <= hi) or e["kind"] in _BEFORE_SKIP:
+                continue
+            obj = e.get("obj") or ""
+            label = _BEFORE_LABEL.get(e["kind"])
+            self.groups.setdefault(label or e["text"], {}).setdefault(obj, (n, obj if label else ""))
+        for n, e in enumerate(changes_log or [], len(events)):
+            if not isinstance(e, dict) or not (lo <= str(e.get("ts") or "") <= hi):
+                continue
+            label = f"изменились {_CHANGE_LABEL.get(str(e.get('kind')), 'настройки доступа')}"
+            self.groups.setdefault(label, {}).setdefault("", (n, ""))
+
+    def text(self, exclude_objs: set[str] | frozenset = frozenset(), limit: int = 4) -> str:
+        """Строка "↳ за час до этого: ..." или пусто. Однотипное сворачивается: "перезапущены: a, b
+        и еще 3"."""
+        found: list[tuple[int, str, list[str], int]] = []
+        for label, objs in self.groups.items():
+            out = sum(1 for o in exclude_objs if o and o in objs)
+            left = (v for o, v in objs.items() if not o or o not in exclude_objs)
+            head = list(islice(left, 4))
+            if head:
+                items = [item for _, item in head if item][:3]
+                found.append((head[0][0], label, items, len(objs) - out - ("" in objs)))
+        if not found:
+            return ""
+        found.sort(key=lambda x: x[0])
+        # всего событий больше, чем взяли из базы: сколько еще - известно только снизу
+        rest = "и еще больше" if self.more else "и еще"
+        parts = []
+        for _, label, items, total in found[:limit]:
+            if items:
+                parts.append(f"{label}: {', '.join(items)}" + (f" {rest} {total - 3}" if total > 3 else ""))
+            else:
+                parts.append(label)
+        if len(found) > limit:
+            parts.append(f"{rest} {len(found) - limit}")
+        head = "за час до этого" if self.mins == 60 else f"за {self.mins} мин до этого"
+        return f"↳ {head}: " + "; ".join(parts)
+
+
 def before_text(events: list[dict], changes_log: list[dict], start: datetime, end: datetime,
                 exclude_objs: set[str] | frozenset = frozenset(), limit: int = 4) -> str:
-    """Строка "↳ за час до этого: ..." или пусто. events - строки server_events (dict),
-    changes_log - servers.changes["log"]. Однотипное сворачивается: "перезапущены: a, b и еще 3"."""
-    lo, hi = start.isoformat(), end.isoformat()
-    groups: dict[str, list[str]] = {}
-    order: list[str] = []
-
-    def add(label: str, item: str) -> None:
-        if label not in groups:
-            groups[label] = []
-            order.append(label)
-        if item and item not in groups[label]:
-            groups[label].append(item)
-
-    for e in sorted(events, key=lambda x: x["ts"], reverse=True):
-        if not (lo <= e["ts"] <= hi) or e["kind"] in _BEFORE_SKIP or (e.get("obj") and e["obj"] in exclude_objs):
-            continue
-        if e["kind"] in _BEFORE_LABEL:
-            add(_BEFORE_LABEL[e["kind"]], e["obj"])
-        else:
-            add(e["text"], "")
-    for e in changes_log or []:
-        if not isinstance(e, dict) or not (lo <= str(e.get("ts") or "") <= hi):
-            continue
-        add(f"изменились {_CHANGE_LABEL.get(str(e.get('kind')), 'настройки доступа')}", "")
-    if not order:
-        return ""
-    parts = []
-    for label in order[:limit]:
-        items = groups[label]
-        if items:
-            shown = ", ".join(items[:3]) + (f" и еще {len(items) - 3}" if len(items) > 3 else "")
-            parts.append(f"{label}: {shown}")
-        else:
-            parts.append(label)
-    if len(order) > limit:
-        parts.append(f"и еще {len(order) - limit}")
-    mins = max(1, round((end - start).total_seconds() / 60))
-    head = "за час до этого" if mins == 60 else f"за {mins} мин до этого"
-    return f"↳ {head}: " + "; ".join(parts)
+    """Строка для одного алерта. events - строки server_events (dict), changes_log - servers.changes["log"]."""
+    return Before(events, changes_log, start, end).text(exclude_objs, limit)
 
 
-async def events_between(session, server_ids, start: datetime, end: datetime) -> dict[int, list[dict]]:
-    out: dict[int, list[dict]] = {}
-    ids = list(server_ids)
-    if not ids:
-        return out
-    for e in await session.scalars(
-        select(ServerEvent).where(ServerEvent.server_id.in_(ids), ServerEvent.ts >= start, ServerEvent.ts <= end)
-    ):
-        out.setdefault(e.server_id, []).append(
-            {"ts": _iso(e.ts), "cat": e.cat, "kind": e.kind, "obj": e.obj, "text": e.text})
-    return out
+# столько самых свежих событий сервера читаем для строки "перед этим"
+_BEFORE_MAX = 5000
+
+
+async def before(session, logs: dict[int, list], start: datetime, end: datetime) -> Before:
+    """logs - {сервер: его servers.changes["log"]}."""
+    E = ServerEvent
+    rows = (await session.execute(
+        select(E.ts, E.kind, E.obj, E.text).where(E.server_id.in_(list(logs)), E.ts >= start, E.ts <= end,
+                                                  E.kind.not_in(_BEFORE_SKIP))
+        .order_by(E.ts.desc(), E.id.desc()).limit(_BEFORE_MAX + 1))).all()
+    return Before([{"ts": _iso(ts), "kind": kind, "obj": obj, "text": text} for ts, kind, obj, text in rows[:_BEFORE_MAX]],
+                  [e for log_ in logs.values() for e in log_ or []], start, end, more=len(rows) > _BEFORE_MAX)
 
 
 # --- лента для карточки сервера ----------------------------------------------------------------
