@@ -16,9 +16,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from app import report_data
+from app import report_data, report_progress
 
 # Столько вид ненаблюдаем подряд - открытый алерт по нему закрывается без сообщения: через сутки об
 # источнике уже сказал agent_blind (app/uncollected.py), а беда, которая вернется вместе с данными, -
@@ -348,15 +348,23 @@ def reread(rep: dict, fields: tuple[str, ...], extras: tuple[str, ...] = ()) -> 
         rep[report_data.INGEST_KEY] = left
 
 
-def watch_hot(was: dict | None, opened: bool, levels: dict[str, int | None], now: datetime) -> dict | None:
+def watch_hot(was: dict | None, opened: bool, levels: dict[str, int | None], now: datetime,
+              tick: str | None = None) -> dict | None:
     """Карты или диски, из-за которых держится алерт о перегреве: {имя: "" или с какого времени его не видно}.
     levels - уровень сейчас, None - не видно. Остывший уходит. was None у открытого алерта - он открыт до
-    этого списка: греться мог любой, кого сейчас не видно. Ответ None - следить не за кем."""
+    этого списка: греться мог любой, кого сейчас не видно. Ответ None - следить не за кем.
+
+    tick - когда смотрели в прошлый раз. Время без отчетов (сервер молчал, панель лежала) в срок не идет:
+    от промежутка засчитывается не больше MAX_SAME_SECONDS, как в collector.kube_job_hold. Часы панели
+    перевели назад - начало сдвигается вместе с ними."""
     if was is None:
         was = {k: "" for k, lv in levels.items() if lv is None} if opened else {}
     out = {k: "" for k, lv in levels.items() if lv}
     if opened:
-        out |= {k: at or now.isoformat() for k, at in was.items() if levels.get(k) is None}
+        gap = (now - datetime.fromisoformat(tick)).total_seconds() if tick else 0.0
+        shift = timedelta(seconds=gap if gap < 0 else max(gap - report_progress.MAX_SAME_SECONDS, 0.0))
+        out |= {k: (datetime.fromisoformat(at) + shift if at else now).isoformat()
+                for k, at in was.items() if levels.get(k) is None}
     return out if out or opened else None
 
 

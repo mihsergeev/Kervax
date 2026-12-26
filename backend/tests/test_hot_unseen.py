@@ -1,6 +1,8 @@
 """Перегрев карты или диска, которых не стало видно: "остыло" говорим только о том, кто грелся, и алерт
 не держится вечно из-за соседа, пропавшей карты или удаленного helper'а."""
 
+from datetime import datetime, timedelta
+
 import pytest
 from sqlalchemy import select
 
@@ -38,6 +40,15 @@ async def _forget(n, key):  # noqa: F811
     async with n.factory() as s:
         srv = await s.get(Server, 1)
         srv.alert_state = {k: v for k, v in srv.alert_state.items() if k != key}
+        await s.commit()
+
+
+async def _older(n, key, hours):  # noqa: F811
+    """Не видно уже на столько часов дольше"""
+    async with n.factory() as s:
+        srv = await s.get(Server, 1)
+        hot = {k: (datetime.fromisoformat(at) - timedelta(hours=hours)).isoformat() for k, at in srv.alert_state[key].items()}
+        srv.alert_state = {**srv.alert_state, key: hot}
         await s.commit()
 
 
@@ -104,14 +115,16 @@ async def test_hung_sensor_of_the_hot_disk_is_not_a_recovery(n, old):  # noqa: F
     if old:
         await _forget(n, "disktemp_hot")
     _disks(n, sda=None, sdb=35)
-    got = await n.run(24 * 60)
+    got = await n.run(2 * 60)
     assert got == [] and (await n.state())["disktemp"], got
     if old:  # датчик ожил, и диск холодный
         _disks(n, sda=35, sdb=35)
         assert any(x.startswith("✅") for x in await n.run(60))
         return
-    for _ in range(3 * 24):
-        got += await n.tick(60)
+    await _older(n, "disktemp_hot", 66)  # тик теста - 3 минуты, в срок из них идут две
+    got += await n.run(3 * 60)
+    assert (await n.state())["disktemp"]
+    got += await n.run(8 * 60)
     assert got == [] and not (await n.state()).get("disktemp"), got
     assert any("датчик горячего диска так и не ответил" in x for x in await _closed(n))
 
@@ -128,3 +141,65 @@ async def test_disk_temperature_recovers_as_before(n, how):  # noqa: F811
     else:
         _disks(n, late=False, sda=None, sdb=35)
     assert any(x.startswith("✅") for x in await n.run(60)) and not (await n.state()).get("disktemp")
+
+
+@pytest.mark.parametrize("quiet", ["server", "panel"])
+@pytest.mark.parametrize("what,hours", [("gpu_heat", 5), ("disktemp", 100)])
+async def test_time_without_reports_is_not_in_the_term(n, what, hours, quiet):  # noqa: F811
+    """Горячую карту или диск не видно 9 минут, потом сервер молчит или лежит панель. Первый же отчет после
+    этого не повод закрывать алерт: срок идет только по отчетам."""
+    if what == "gpu_heat":
+        await _hot_gpu(n)
+        _gpu(n, None, 40)
+    else:
+        _disks(n, sda=71, sdb=35)
+        await n.run(30, disk_temp_alert_c=60)
+        _disks(n, sda=None, sdb=35)
+    await n.run(9)
+    if quiet == "server":
+        n.online = False
+        for _ in range(hours * 6):
+            await n.tick(10)
+        n.online = True
+    else:
+        n.at += timedelta(hours=hours)
+    await n.run(30)
+    assert (await n.state()).get(what) and not await _closed(n), await _closed(n)
+    if what == "gpu_heat":  # дальше срок идет сам
+        await n.run(60)
+        assert not (await n.state()).get(what) and await _closed(n)
+
+
+async def test_panel_clock_set_back_does_not_stretch_the_term(n):  # noqa: F811
+    await _hot_gpu(n)
+    _gpu(n, None, 40)
+    await n.run(9)
+    back, report = timedelta(hours=10), n.report
+
+    def ahead():  # часы самого сервера идут как шли
+        n.at += back
+        try:
+            return report()
+        finally:
+            n.at -= back
+    n.report = ahead
+    n.at -= back
+    await n.run(30)
+    assert (await n.state())["gpu_heat"]
+    await n.run(90)
+    assert not (await n.state()).get("gpu_heat"), (await n.state()).get("gpu_heat_hot")
+
+
+async def test_lost_card_alert_ends_three_days_after_the_helper(n):  # noqa: F811
+    _gpu(n, None, 40)
+    await n.run(30)
+    assert (await n.state())["gpu"] == 2
+    n.extra = None  # helper удален: карту больше некому показать
+    got = []
+    for _ in range(70):
+        got += await n.tick(60)
+    assert (await n.state())["gpu"] == 2
+    for _ in range(4):
+        got += await n.tick(60)
+    assert not (await n.state()).get("gpu") and not any(x.startswith("✅") for x in got), got
+    assert any("источник молчит" in x for x in await _closed(n)), await _closed(n)

@@ -7546,12 +7546,14 @@ def _server_conditions(s: Server, now: datetime,
         (unobserved.watch_hot). Кого-то из них не видно - алерт ждет, но не дольше term секунд: потом
         закрывается без отбоя, с причиной why. judge - обычный суд вида"""
         opened = int(state.get(key, 0) or 0)
-        ctx["hot"] = unobserved.watch_hot(state.get(f"{key}_hot"), bool(opened), levels, now)
+        ctx["hot"] = unobserved.watch_hot(state.get(f"{key}_hot"), bool(opened), levels, now,
+                                            state.get(f"{key}_hot_tick"))
+        ctx["hot_tick"] = now.isoformat() if any((ctx["hot"] or {}).values()) else None
         wait, lost = unobserved.hot_unseen(ctx["hot"], now, term)
         if opened and not lvl and wait:
             out[key] = (opened, {**ctx, "items": [], "since": state.get(f"{key}_since"), "cool": None})
         elif opened and not lvl and lost:
-            out[key] = (0, {**ctx, "hot": None, "items": [], "since": None, "cool": None, "_unknown": why})
+            out[key] = (0, {**ctx, "hot": None, "hot_tick": None, "items": [], "since": None, "cool": None, "_unknown": why})
         else:
             judge(ctx)
 
@@ -9346,6 +9348,8 @@ async def _evaluate_servers_serial(
             # какие карты и диски греются (unobserved.watch_hot): {} у открытого алерта - все остыли
             if "hot" in cx and st.get(f"{k}_hot") != cx["hot"]:
                 apply(s.id, f"{k}_hot", cx["hot"])
+            if "hot_tick" in cx and st.get(f"{k}_hot_tick") != cx["hot_tick"]:
+                apply(s.id, f"{k}_hot_tick", cx["hot_tick"])
             # разделы из "<вид>_who" ниже критичного порога и с какого момента; ушедшие забываем
             if "_who_low" in cx and (st.get(f"{k}_who_low") or {}) != cx["_who_low"]:
                 apply(s.id, f"{k}_who_low", cx["_who_low"] or None)
