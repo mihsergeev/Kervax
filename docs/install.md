@@ -692,13 +692,20 @@ V=X.Y.Z    # the release of the old panel, printed above
 sudo git clone --branch "v$V" https://github.com/mihsergeev/Kervax.git /opt/kervax
 cd /opt/kervax && sudo tar xzpf /root/kervax-move.tgz --numeric-owner
 sudo mkdir -p /srv/caddy/data && sudo cp -a caddy-data/caddy /srv/caddy/data/ && sudo rm -rf caddy-data
-sudo docker compose up -d --wait db
-sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump'
+# the first start of PostgreSQL restarts it once: only the final server listens on 127.0.0.1
+sudo docker compose up -d --wait db &&
+sudo docker compose exec -T db sh -c 'until pg_isready -q -h 127.0.0.1; do sleep 1; done' &&
+sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump' &&
 curl -fsSL https://github.com/mihsergeev/Kervax/releases/latest/download/quickstart.sh | sudo sh -s -- --version "v$V"
-sudo rm kervax.dump /root/kervax-move.tgz
 ```
 
-Check the servers and the history, then upgrade as usual. Keep the old panel stopped: two running
+Check the servers and the history, delete the copies and then upgrade as usual:
+
+```bash
+sudo rm /opt/kervax/kervax.dump /root/kervax-move.tgz
+```
+
+Keep the old panel stopped: two running
 copies send every alert twice. To go back, `sudo docker compose start` on the old server and the
 old A record.
 

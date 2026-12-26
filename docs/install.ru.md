@@ -663,13 +663,20 @@ V=X.Y.Z    # выпуск старой панели, напечатан выше
 sudo git clone --branch "v$V" https://github.com/mihsergeev/Kervax.git /opt/kervax
 cd /opt/kervax && sudo tar xzpf /root/kervax-move.tgz --numeric-owner
 sudo mkdir -p /srv/caddy/data && sudo cp -a caddy-data/caddy /srv/caddy/data/ && sudo rm -rf caddy-data
-sudo docker compose up -d --wait db
-sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump'
+# при первом запуске PostgreSQL перезапускается: на 127.0.0.1 слушает только итоговый сервер
+sudo docker compose up -d --wait db &&
+sudo docker compose exec -T db sh -c 'until pg_isready -q -h 127.0.0.1; do sleep 1; done' &&
+sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump' &&
 curl -fsSL https://github.com/mihsergeev/Kervax/releases/latest/download/quickstart-ru.sh | sudo sh -s -- --version "v$V"
-sudo rm kervax.dump /root/kervax-move.tgz
 ```
 
-Проверьте серверы и историю, потом обновляйтесь как обычно. Старую панель держите остановленной: две
+Проверьте серверы и историю, удалите копии и потом обновляйтесь как обычно:
+
+```bash
+sudo rm /opt/kervax/kervax.dump /root/kervax-move.tgz
+```
+
+Старую панель держите остановленной: две
 работающие копии отправляют каждый алерт дважды. Вернуться назад - `sudo docker compose start` на
 старом сервере и прежняя A-запись.
 
