@@ -33,7 +33,8 @@
 # is run.log. A rollback by hand (`ops/deploy.sh <host> --rollback`) uses the directory of the
 # last run that changed the panel, with its own rollback.log and rollback.status. A run that changed
 # nothing or put everything back does not count: its :prev tags return to the images they were on, and
-# a run that failed while unpacking and restored the sources leaves the file `undone`.
+# a run that failed while unpacking and restored the sources leaves the file `undone`. After a run that
+# went back by itself (rolled-back) ops/deploy.sh goes lower only with --rollback-further.
 set -u
 
 RD=$(cd "$(dirname "$0")" && pwd)       # the run directory: <panel>/.deploy/<run>

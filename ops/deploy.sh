@@ -7,6 +7,7 @@
 #   ops/deploy.sh --all                   deploy to every panel listed in ops/prods
 #   ops/deploy.sh <host> --attach         show a deploy that is running (or ran) on <host>
 #   ops/deploy.sh <host> --rollback       put back the version that was there before the last deploy
+#   ops/deploy.sh <host> --rollback-further   one version lower, when the last deploy has already been put back
 #
 # ops/prods is one ssh host per line (blank lines and # comments ignored). It is not
 # in the repository: which panels an installation has is nobody else's business. With
@@ -36,7 +37,7 @@
 # or a closed terminal no longer leaves a panel without containers. See that file for details.
 set -eu
 
-HOST=""; REF="HEAD"; DIR=/app/kervax; DRY=0; ALL=0; ATTACH=0; ROLLBACK=0
+HOST=""; REF="HEAD"; DIR=/app/kervax; DRY=0; ALL=0; ATTACH=0; ROLLBACK=0; FURTHER=0
 # время на панель - в итоговой строке: видно, какая из них тормозит выкладку
 T_HOST=$(date +%s)
 # the script by its absolute path: below it changes into the repository root
@@ -47,8 +48,9 @@ while [ $# -gt 0 ]; do
         --all) ALL=1; shift ;;
         --attach) ATTACH=1; shift ;;
         --rollback) ROLLBACK=1; shift ;;
+        --rollback-further) ROLLBACK=1; FURTHER=1; shift ;;
         --dir) DIR="$2"; shift 2 ;;
-        -h|--help) sed -n '2,9p' "$SELF"; exit 0 ;;
+        -h|--help) sed -n '2,10p' "$SELF"; exit 0 ;;
         -*) echo "unknown argument: $1" >&2; exit 2 ;;
         *) if [ -z "$HOST" ]; then HOST="$1"; else REF="$1"; fi; shift ;;
     esac
@@ -161,20 +163,36 @@ if [ "$ATTACH" = "1" ] || [ "$ROLLBACK" = "1" ]; then
     [ -n "$RD" ] || die "$HOST: no deploy runs found in $DIR/.deploy"
     if [ "$ROLLBACK" = "1" ]; then
         # The way back is in the last run that changed the panel. A run that was refused at the start or put
-        # everything back itself is passed over: it has no snapshot, or only one of what runs now
+        # everything back itself is passed over: it has no snapshot, or only one of what runs now. After one
+        # that failed on the new version and went back by itself the panel is already where --rollback was to
+        # take it, and the run before that leads one version lower: only with --rollback-further
         LAST=$RD
-        RD=$(ssh "$HOST" "sudo sh -s -- '$DIR/.deploy'" <<'EOF'
+        PICK=$(ssh "$HOST" "sudo sh -s -- '$DIR/.deploy' $FURTHER" <<'EOF'
+version() { sed -n "s/^PREV_VERSION='\(.*\)'$/\1/p" "$1/params" 2>/dev/null | head -n 1; }
+back=""
 for rd in $(ls -1dr "$1"/*/ 2>/dev/null); do
     rd=${rd%/}
     [ ! -L "$rd" ] || continue    # current
+    status=$(cat "$rd/run.status" 2>/dev/null)
+    [ "$status" != rolled-back ] || [ -n "$back" ] || back=$rd
     [ -s "$rd/mig-before" ] && [ -s "$rd/images" ] && [ ! -e "$rd/undone" ] || continue
-    case "$(cat "$rd/run.status" 2>/dev/null)" in build-failed|snapshot-failed|rolled-back|busy) continue ;; esac
+    case "$status" in build-failed|snapshot-failed|rolled-back|busy) continue ;; esac
+    # gone back from by hand already: it leads to what runs now
+    [ -z "$back" ] && [ "$2" = 0 ] || [ "$(cat "$rd/rollback.status" 2>/dev/null)" != rolled-back ] || continue
     tar tf "$rd/prev-src.tar" > /dev/null 2>&1 || continue
-    printf '%s\n' "$rd"
+    printf 'run %s\nto %s\n' "$rd" "$(version "$rd")"
     break
 done
+[ -z "$back" ] || printf 'back %s\nnow %s\n' "$back" "$(version "$back")"
 EOF
         ) || true
+        pick() { printf '%s\n' "$PICK" | sed -n "s/^$1 //p"; }
+        RD=$(pick run); BACK=$(pick back)
+        if [ -n "$BACK" ] && [ "$FURTHER" = 0 ]; then
+            die "$HOST: the deploy $(basename "$BACK") failed and has already gone back by itself, the panel is on $(pick now). Nothing was changed.
+  $([ -n "$RD" ] && echo "One version lower is $(pick to), from before the run $(basename "$RD"): ops/deploy.sh $HOST --rollback-further" ||
+    echo "No earlier run has a snapshot to go lower")"
+        fi
         [ -n "$RD" ] || die "$HOST: no run in $DIR/.deploy has a snapshot to go back to"
         [ "$(basename "$RD")" = "$(basename "$LAST")" ] ||
             echo "  the last run $(basename "$LAST") left the panel as it was, the way back is in an earlier one"

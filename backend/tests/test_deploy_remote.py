@@ -545,7 +545,7 @@ def prev_tags(state):
     return {name: image for name, image in tags.items() if name.endswith(':prev')}
 
 
-def roll_back(deployment, tmp_path, mode=''):
+def roll_back(deployment, tmp_path, mode='', flag='--rollback'):
     panel, _, _, env, *_ = deployment
     bin_dir = tmp_path / 'bin'
     for name, body in {'ssh': SSH, 'sudo': '#!/bin/sh\nexec "$@"\n',
@@ -554,7 +554,7 @@ def roll_back(deployment, tmp_path, mode=''):
                                       'while case "$1" in -*) true ;; *) false ;; esac; do shift; done\n"$@" >> "$log" 2>&1 < /dev/null\nexit 0\n'}.items():
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
-    return subprocess.run(['sh', str(DEPLOY), 'panel-a', '--rollback', '--dir', str(panel)],
+    return subprocess.run(['sh', str(DEPLOY), 'panel-a', flag, '--dir', str(panel)],
                           env={**env, 'DEPLOY_FIXTURE_MODE': mode}, text=True, capture_output=True, timeout=TIMEOUT)
 
 
@@ -568,8 +568,7 @@ def refuse(deployment):
 
 
 @pytest.mark.parametrize('failure,expected', [('refused', 'failed'), ('snapshot-tar-fail', 'snapshot-failed'),
-                                              ('unpack-fail', 'failed'), ('build-fail', 'build-failed'),
-                                              ('first-up-fail', 'rolled-back')])
+                                              ('unpack-fail', 'failed'), ('build-fail', 'build-failed')])
 def test_rollback_goes_back_from_the_last_run_that_changed_the_panel(deployment, tmp_path, failure, expected):
     panel, _, state, *_ = deployment
     good = next_run(deployment, '20260101-000000-good')
@@ -591,6 +590,43 @@ def test_rollback_goes_back_from_the_last_run_that_changed_the_panel(deployment,
     assert (good[1] / 'rollback.status').read_text().strip() == 'rolled-back'
     assert not (bad[1] / 'rollback.status').exists()
     assert_old_sources(deployment)
+
+
+@pytest.mark.parametrize('refused_after', [False, True])
+def test_rollback_after_a_deploy_that_went_back_by_itself_needs_the_flag(deployment, tmp_path, refused_after):
+    # 80 -> 81 worked, 81 -> 82 failed and is back on 81: "put back what was there before the last deploy" is done already
+    panel, _, state, *_ = deployment
+    good = next_run(deployment, '20260101-000000-good')
+    assert execute(good)[1] == 'ok'
+    (state / 'tags').write_text(json.dumps({'fixture-backend:prev': 'sha256:older-image', 'fixture-frontend:prev': 'sha256:older-image'}))
+    (state / 'up-count').unlink()
+    bad = next_run(deployment, '20260102-000000-bad', prev='1.8.81')
+    result, status, _ = execute(bad, 'first-up-fail')
+    assert status == 'rolled-back', result.stdout + result.stderr
+    assert prev_tags(state) == {'fixture-backend:prev': 'sha256:older-image', 'fixture-frontend:prev': 'sha256:older-image'}
+    if refused_after:
+        assert refuse(next_run(deployment, '20260103-000000-refused', prev='1.8.81'))[1] == 'failed'
+
+    before = tree(panel)
+    result = roll_back(deployment, tmp_path)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert '20260102-000000-bad' in result.stderr and 'the panel is on 1.8.81' in result.stderr
+    assert 'One version lower is 1.8.80' in result.stderr and '--rollback-further' in result.stderr
+    assert tree(panel) == before
+
+    result = roll_back(deployment, tmp_path, flag='--rollback-further')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'back from the run 20260101-000000-good' in result.stdout and 'the panel is back on 1.8.80' in result.stdout
+    assert_old_sources(deployment)
+    # nothing is lower than that, and the run gone back from by hand is not taken a second time
+    result = roll_back(deployment, tmp_path, flag='--rollback-further')
+    assert result.returncode == 1 and 'has a snapshot to go back to' in result.stderr, result.stdout + result.stderr
+    result = roll_back(deployment, tmp_path)
+    assert result.returncode == 1 and 'No earlier run has a snapshot to go lower' in result.stderr, result.stdout + result.stderr
+
+
+def tree(panel):
+    return {p.relative_to(panel).as_posix(): p.read_bytes() for p in panel.rglob('*') if p.is_file() and not p.is_symlink()}
 
 
 def test_rollback_takes_a_run_whose_own_rollback_did_not_work(deployment, tmp_path):
