@@ -80,8 +80,8 @@ for t in alembic_version servers checks users app_settings; do
     # writer's SIGPIPE failed the check of a complete dump whose listing was long
     grep -q "TABLE DATA public $t " <<<"$toc" || { rm -f "$file.tmp"; fail "no data of table $t in the dump"; }
 done
-mv "$file.tmp" "$file"
-cp "$DIR/.env" "$OUT/dotenv"
+mv "$file.tmp" "$file" || { rm -f "$file.tmp"; fail "could not keep the dump as $file"; }
+cp "$DIR/.env" "$OUT/dotenv" || fail "could not copy .env next to the dump"
 size=$(stat -c %s "$file")
 
 # the newest $KEEP dumps stay
