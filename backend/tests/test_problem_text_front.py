@@ -43,6 +43,12 @@ SHAPES = {
         f"память {what} растет 5 суток подряд: 512 МБ -> 1.4 ГБ, +180 МБ в сутки"
         for what in ("контейнера app-1", "пода shop/web", "процесса php (пользователь www-data)")
     ],
+    ("uncollected.py", "stopped"): [
+        f"не видны {what}: скрипт {helper} не обновляет данные {age}, проверьте на сервере systemctl status {timer}"
+        for what, helper, timer in (("упавшие юниты systemd", "units-setup", "kervax-units.timer"),
+                                    ("поломки дисков и RAID", "diskhealth-setup", "kervax-disk-health.timer"))
+        for age in ("25 ч", "3 дн")
+    ],
     ("webfiles.py", "problems"): [
         "похоже на взлом: php в загрузках в /var/www/shop: a.php, b.php, владелец www-data (веб-сервер)",
     ],

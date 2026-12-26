@@ -157,7 +157,8 @@ def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shado
                     if p.get("kind") == "windows_service" and (key == "windows_service" or p.get("mute") == key)]
             return (True, _texts(rows)) if rows else None
     if key == SERVER:
-        kinds = {k for k, c in conds.items() if _lvl(c) > 0} | {str(p.get("kind")) for p in probs}
+        # untold - строка, о которой алерта не бывает (uncollected.stopped): снуз держать не за что
+        kinds = {k for k, c in conds.items() if _lvl(c) > 0} | {str(p.get("kind")) for p in probs if not p.get("untold")}
         if not kinds and open_blind:
             return None  # открытый алерт вида, о котором панель сейчас не знает: не "тихо"
         return bool(kinds), _texts([str(p.get("text") or "") for p in probs])

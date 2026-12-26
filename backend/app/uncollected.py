@@ -377,3 +377,34 @@ def problem(rep: object) -> str:
     """Строка "что не так": чего панель сейчас не видит. Видна сразу, алерт - через ALERT_AFTER."""
     miss = sources(rep)
     return f"агент давно не может собрать: {_names(miss)} - показано прежнее" if miss else ""
+
+
+# Helper'ы, которые по таймеру переписывают свой файл каждые 1-2 минуты: блок отчета, имя в setup_versions, вид,
+# который без него слеп, чего не видно и таймер
+_TIMED = (("units", "units-setup", "units", "упавшие юниты systemd", "kervax-units.timer"),
+          ("disk-health", "diskhealth-setup", "disk_health", "поломки дисков и RAID", "kervax-disk-health.timer"))
+STOPPED_AFTER = 24 * 3600
+_BOOTED = 900  # сервер пролежал выключенным: файл старый, пока таймер не сработает после загрузки
+
+
+def stopped(s, now_ts: float) -> list[tuple[str, str]]:
+    """Helper стоит, а файл его старше суток: (строка для "Что сломано", с какого времени). Агент шлет файл как
+    есть, устаревший панель не читает, и новая беда не видна нигде: алерт KIND ждет только тот источник, по
+    которому уже есть открытая. Сообщения нет: после обновления панели такие нашлись бы на многих сразу."""
+    rep = s.last_report or {}
+    have, ref = rep.get("setup_versions"), float(rep.get("clock_unix") or now_ts)
+    up = rep.get("uptime_seconds")
+    if not isinstance(have, dict) or isinstance(up, (int, float)) and up < _BOOTED:
+        return []
+    out = []
+    for name, helper, kind, what, timer in _TIMED:
+        b = (rep.get("extras") or {}).get(name)
+        ts = b.get("ts") if isinstance(b, dict) else None
+        if helper not in have or kind in (s.alert_mutes or []) or not isinstance(ts, (int, float)) \
+                or not 0 < ts < ref - STOPPED_AFTER:
+            continue
+        ago = int(ref - ts)
+        age = f"{ago // 86400} дн" if ago >= 2 * 86400 else f"{ago // 3600} ч"
+        out.append((f"не видны {what}: скрипт {helper} не обновляет данные {age}, проверьте на сервере systemctl status {timer}",
+                    datetime.fromtimestamp(ts, timezone.utc).isoformat()))
+    return out

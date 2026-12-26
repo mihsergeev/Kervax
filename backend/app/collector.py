@@ -5450,6 +5450,8 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         add("gre_down", gd["level"], gd["text"], "gre", "gre_down", state.get("gre_down_since"))
     if blind := uncollected.problem(rep):
         add("agent_blind", 1, blind, "", "agent_blind")
+    for text, at in uncollected.stopped(s, now.timestamp()):
+        add("agent_blind", 1, text, "", "agent_blind", at, untold=True)
     tl, tt = traffic_mod.problem(getattr(s, "traffic_sum", None), now)
     if tl and _held_long(s, state, "traffic", now):
         add("traffic", tl, tt, "traffic", "traffic", state.get("traffic_since"))
