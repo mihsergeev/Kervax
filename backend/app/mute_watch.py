@@ -17,8 +17,8 @@ alert_state["mute_over"]: {ключ: {"at": исходный срок, "ext": д
 (у снуза всего сервера - "kinds", "sigs" и "things": уровни и состав видов и то, у чего алерт на каждую
 вещь - контейнеры, юниты в цикле, очереди, OOM). На главной
 строка "заглушка кончилась, а проблема есть" с кнопками продлить, насовсем, вернуть. Держится, пока не
-стало хуже (уровень выше или новое в sig - снимается, и алерт идет как обычно), и снимается молча, когда
-проблемы нет GONE. Человек поменял срок или снял снуз - это его решение, пометка уходит. Короткие снузы
+стало хуже (уровень выше или новое в sig - снимается, и алерт идет как обычно; новое - и то, что починили
+дольше GONE назад и что сломалось снова), и снимается молча, когда проблемы нет GONE. Человек поменял срок или снял снуз - это его решение, пометка уходит. Короткие снузы
 ("1 ч" и "до утра" из Telegram) - это "напомни позже", по ним как раньше.
 
 Насовсем - осознанное решение: сама не снимается и не напоминает, только "тихо 40 дн" рядом.
@@ -296,6 +296,33 @@ def _resnap(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set
     return snap
 
 
+def _mended(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set[str],
+            things: dict[str, set[str]] | None, now: datetime) -> dict:
+    """Снимок удержания снуза сервера без того, чего нет уже GONE: сломается снова - это новое. Снуз держит
+    другая беда, и починенное, о котором уже был отбой, молчало бы, сколько она держится. off - чего нет в
+    этом тике и с какого момента (unix): {"kinds"|"sigs"|"things": {вид: {имя: когда}}}, живет до GONE."""
+    if key != SERVER:
+        return snap
+    known = {k: c for k, c in conds.items() if k not in blind and k not in (snap.get("unk") or [])}
+    left = {("kinds", k): {k} for k in snap.get("kinds") or {} if k in known and not _lvl(known[k])}
+    left |= {("sigs", k): set(v) - set(_sig(known[k]) or []) for k, v in (snap.get("sigs") or {}).items()
+             if k in known and _sig(known[k]) is not None}
+    left |= {("things", k): set(v) - {str(t) for t in things[k]} for k, v in (snap.get("things") or {}).items()
+             if things is not None and k in things}
+    was, off, out, at = snap.get("off") or {}, {}, dict(snap), int(now.timestamp())
+    for (part, k), names in left.items():
+        since = {x: ((was.get(part) or {}).get(k) or {}).get(x, at) for x in sorted(names)}
+        gone = {x for x, t in since.items() if at - t >= GONE}
+        if gone and part == "kinds":
+            out[part] = {x: v for x, v in out[part].items() if x != k}
+        elif gone:
+            out[part] = {**out[part], k: [x for x in out[part][k] if x not in gone]}
+        if len(gone) < len(since):
+            off.setdefault(part, {})[k] = {x: t for x, t in since.items() if x not in gone}
+    out.pop("off", None)
+    return {**out, "off": off} if off else out
+
+
 def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]], sure: set[str] | frozenset[str] = frozenset(),
           muted: set[str] | frozenset[str] = frozenset()) -> str:
     """Стало хуже, чем при начале удержания: что именно ("" - не стало)."""
@@ -352,7 +379,7 @@ def plan(cur: dict[str, str | None], live: dict, over: dict | None, conds: dict[
             over.pop(k)
             acts.append((k, ext, None, "заглушка снята: проблема ушла"))
             continue
-        fresh = _resnap(k, o, conds, blind, things)
+        fresh = _mended(k, _resnap(k, o, conds, blind, things), conds, blind, things, now)
         if fresh != o:
             o = over[k] = fresh
         why = worse(k, o, conds, sure, set(cur))

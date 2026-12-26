@@ -1,5 +1,6 @@
 """Жизнь заглушек (app/mute_watch.py): есть ли сейчас то, что глушит заглушка, автоснятие тихих временных,
 удержание кончившихся при живой проблеме."""
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -151,6 +152,32 @@ def test_server_snooze_worse_by_new_kind():
     assert snap == {"kinds": {"units": 2}}
     assert mw.worse("", snap, {"units": (2, {}), "offline": (0, {})}) == ""
     assert mw.worse("", snap, {"units": (2, {}), "offline": (1, {})}) == "новое: offline"
+
+
+def test_snapshot_of_a_held_snooze_does_not_grow_with_what_was_repaired():
+    """Сотни юнитов починили разом: отметки "с какого момента нет" живут GONE, потом снимок только меньше."""
+    units = [f"example-long-service-name-{i:03}.service" for i in range(500)]
+
+    def size(o) -> int:
+        return len(json.dumps(o, ensure_ascii=False))
+
+    def step(over, sig, now):
+        conds = {"disk": (2, {}), "units": (2 if sig else 0, {"sig": sig})}
+        ext = over[""]["ext"]
+        return mw.plan({"": ext}, {"": {"on": 1, "t": _iso(NOW)}}, over, conds, {"": ext}, now)[0]
+
+    over = {"": {"at": _iso(NOW), "ext": _iso(NOW + timedelta(hours=20)),
+                 **mw.snapshot("", {"disk": (2, {}), "units": (2, {"sig": units})})}}
+    full = size(over)
+    half = step(over, units[:250], NOW)
+    assert size(half) < full * 2 and half[""]["sigs"]["units"] == sorted(units)
+    assert step(half, units[:250], NOW + timedelta(seconds=60)) == half  # отметки не переписываются каждый тик
+    done = step(half, units[:250], NOW + timedelta(seconds=600))
+    assert "off" not in done[""] and done[""]["sigs"]["units"] == sorted(units[:250]) and size(done) < full
+    # вернулось раньше срока - отметка снята, снимок прежний
+    assert step(half, units, NOW + timedelta(seconds=300)) == over
+    # вернулось после - стало хуже, удержание снято
+    assert "" not in step(done, units[:251], NOW + timedelta(seconds=900))
 
 
 def test_problem_kinds_match_server_problems():

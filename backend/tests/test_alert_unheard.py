@@ -101,6 +101,53 @@ async def test_new_member_of_an_announced_trouble_under_a_held_snooze(n):
     assert sum("sdz" in x for x in out) == 1 and sum("app-worker" in x for x in out) == 1, out
 
 
+async def _hold(n) -> None:
+    """Диск 90% и упавший юнит объявлены, снуз сервера на сутки кончился и держится сам."""
+    n.disk, n.unit = 90, True
+    assert len(await n.run(60)) == 2
+    until = n.at + timedelta(hours=24)
+    await n.tick(snooze_until=until)
+    n.at = until - timedelta(minutes=40)
+    assert await n.run(90) == []
+    assert "" in (await n.state())["mute_over"]
+
+
+async def test_repaired_and_broken_again_under_a_held_snooze(n):
+    """Снуз держит диск 90%. Юнит починили, отбой ушел, юнит упал снова: это новость, а не прежняя беда."""
+    await _hold(n)
+    n.unit = False
+    out = await n.run(60)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+    n.unit = True
+    out = await n.run(360)
+    assert sum("app-worker.service" in x for x in out) == 1 and not any("90%" in x for x in out), out
+
+
+async def test_flapping_unit_under_a_held_snooze(n):
+    """Юнит мигает быстрее, чем считается починенным, - снуз держится. Мигает медленно - снуз снят, а дальше
+    сообщений не больше, чем без всякого снуза."""
+    await _hold(n)
+    for _ in range(20):
+        n.unit = not n.unit
+        assert await n.tick(3) == []
+    assert "" in (await n.state())["mute_over"]
+
+    async def slow() -> list[str]:
+        out = []
+        for _ in range(12):
+            for n.unit in (False, True):
+                out += await n.run(57)
+        return [x for x in out if "юнит" in x or "app-worker" in x]
+
+    held = await slow()
+    assert "" not in ((await n.state()).get("mute_over") or {})
+    n.unit = False
+    n.at += timedelta(days=2)
+    await n.run(60)
+    plain = await slow()
+    assert len(held) <= len(plain) + 1, (held, plain)
+
+
 # --- пропавшее из отчета -----------------------------------------------------------------------------
 
 @pytest.mark.parametrize("how", ["second_broker", "alone", "helper_stale", "truncated"])
