@@ -499,16 +499,22 @@ async def set_alert_config(
     })
 
 
-async def _locked_json(session: AsyncSession, key: str) -> dict:
+async def _locked_json(session: AsyncSession, key: str, broken_ok: bool = False) -> dict:
     """Сохраненное значение под замком до commit: читаем, меняем часть и пишем обратно, а соседний
     запрос ждет и видит уже записанное. Строки еще нет - вставка on_conflict: второй ждет первого
-    на ней, иначе из двух первых записей одна падала на ключе (500)."""
+    на ней, иначе из двух первых записей одна падала на ключе (500). broken_ok - испорченный JSON
+    читается как "не задано": так его видит и окно (get_routes, get_escalation)."""
     insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
     await session.execute(insert(AppSetting).values(key=key, value="")
                           .on_conflict_do_nothing(index_elements=["key"]))
     row = await session.scalar(select(AppSetting).where(AppSetting.key == key)
                                .with_for_update().execution_options(populate_existing=True))
-    data = json.loads(row.value) if row.value else {}
+    try:
+        data = json.loads(row.value) if row.value else {}
+    except ValueError:
+        if not broken_ok:
+            raise
+        data = {}
     return data if isinstance(data, dict) else {}
 
 
@@ -580,6 +586,10 @@ def _main_by(v) -> dict[str, bool]:
 MAX_ROUTES = 20
 
 
+class TooManyRoutes(Exception):
+    """Чатов групп вместе с добавленными в другом месте больше предела; текст - отказ для окна"""
+
+
 def _routes_clean(data: dict) -> dict:
     """main: "all" - основной чат получает все алерты, "rest" - только то, что не ушло в чаты по
     группам. main_by - то же по группе, если она решена иначе, чем main. chats: [{name, chat,
@@ -640,10 +650,10 @@ def merge_routes(mine: dict, was: dict, now: dict) -> dict:
 
 
 async def update_routes(session: AsyncSession, mine: dict, was: dict) -> None:
-    """Записать правку маршрутов поверх нынешних. ValueError - чатов вместе стало слишком много."""
-    routes = merge_routes(mine, was, await _locked_json(session, ROUTES_KEY))
+    """Записать правку маршрутов поверх нынешних. TooManyRoutes - чатов вместе стало слишком много."""
+    routes = merge_routes(mine, was, await _locked_json(session, ROUTES_KEY, broken_ok=True))
     if len(routes["chats"]) > MAX_ROUTES:
-        raise ValueError(f"Чатов по группам не больше {MAX_ROUTES}, часть уже добавили в другом месте")
+        raise TooManyRoutes(f"Чатов по группам не больше {MAX_ROUTES}, часть уже добавили в другом месте")
     await set_routes(session, routes)
 
 
@@ -730,7 +740,7 @@ async def set_escalation(session: AsyncSession, data: dict) -> None:
 
 async def update_escalation(session: AsyncSession, mine: dict, was: dict) -> None:
     """Записать правку эскалации поверх нынешней: поля, которых в окне не меняли, остаются."""
-    now = _esc_clean(await _locked_json(session, ESC_KEY))
+    now = _esc_clean(await _locked_json(session, ESC_KEY, broken_ok=True))
     await set_escalation(session, _merged(_esc_clean(mine), _esc_clean(was), now))
 
 

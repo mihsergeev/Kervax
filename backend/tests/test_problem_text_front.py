@@ -299,7 +299,7 @@ def refusal_texts() -> dict[str, str]:
                     continue
                 name = getattr(x.func, "id", "")
                 args = [k.value for k in x.keywords if k.arg == "detail"] + x.args[1:2] if name == "HTTPException" \
-                    else x.args[:1] if name == "ValueError" else []
+                    else x.args[:1] if name in ("ValueError", "TooManyRoutes") else []
                 for text in (t for a in args for t in ctx.variants(a)):
                     if CYR.search(text) and not IMPOSSIBLE.search(text):
                         out.setdefault(text, f"{p.name}:{x.lineno} {fn.name}")

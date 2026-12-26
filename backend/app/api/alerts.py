@@ -260,7 +260,7 @@ async def put_alerts(
     if body.routes is not None and body.routes_was is not None:
         try:
             await settings_store.update_routes(session, body.routes.model_dump(), body.routes_was.model_dump())
-        except ValueError as e:
+        except settings_store.TooManyRoutes as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     elif body.routes is not None:
         await settings_store.set_routes(session, body.routes.model_dump())
