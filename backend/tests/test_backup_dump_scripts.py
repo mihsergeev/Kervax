@@ -730,8 +730,8 @@ def test_dumps_of_a_script_that_is_not_ours_are_counted_by_any_name(installed, h
     trap.write_bytes(gzip.compress(b"data"))
     # the same behind a byte that is not UTF-8: find of musl let it through
     deep = os.fsencode(directory) + b"/\xff\n9999999999 BASH_VERSINFO[$(touch${IFS}trap)] "
-    os.mkdir(deep)
-    with open(deep + b"/x.gz", "wb") as f:
+    os.makedirs(deep + os.fsencode(path.parent))  # the second line ends with the path of a real dump
+    with open(deep + os.fsencode(path), "wb") as f:
         f.write(gzip.compress(b"data"))
     got = slots(helper, env)["pg@own"]
     assert (got["files"], got["size_bytes"], got["last_ts"]) == (1, path.stat().st_size, when)
