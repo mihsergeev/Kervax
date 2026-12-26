@@ -172,6 +172,9 @@ def backend_texts() -> list[str]:
                collector._DUMP_REASON_LOCAL]
     template = settings_store.SERVER_ALERT_KINDS["backup_dump"][1]
     out += reasons + [template.format(engines="pg@db-main, mysql", reason=r) for r in reasons]
+    # скрипт чистки на сервере бэкапов испорчен полным диском
+    broken = {"repos": {"repo-a": {"cleaner": "script", "prune_broken": 1}}}
+    out += [why for _kind, why in collector.prune_problems({"repos": [{"name": "repo-a"}]}, broken, now).values()]
     # свой бэкап ноды: cron, таймер systemd и задания из метрик
     for kind in ("cron", "systemd", "metrics"):
         v = custom_backups.CustomBackupOut.model_construct(kind=kind, name="pg-dump", schedule="")
@@ -235,6 +238,8 @@ def test_backup_texts_spot_check(translated):
     assert translated[why["space"]] == ("the dump was not taken: the disk is almost out of space, "
                                         "the earlier dumps are intact")
     assert translated["свой бэкап: pg-dump (таймер)"] == "own backup: pg-dump (timer)"
+    assert translated["скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются"] == (
+        "the cleanup script was damaged when the disk ran out of space: snapshots are not removed")
 
 
 def test_dump_downtime_has_english():

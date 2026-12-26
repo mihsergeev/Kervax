@@ -7570,6 +7570,10 @@ const EN: Record<string, string> = {
     'The cleanup takes the password from the env file on the server (the RESTIC_PASSWORD line). The right one is on the client in /etc/systemd-resta.conf or in the panel, in the recovery data of its backup.',
   'Политика хранения в скрипте пустая (все keep-* = 0), и чистка пропускается, чтобы не удалить все. Задайте ее в строке KEEP=(...), например --keep-daily 7 --keep-weekly 4 --keep-monthly 6.':
     'The retention policy in the script is empty (every keep-* is 0), so the cleanup is skipped to avoid removing everything. Set it in the KEEP=(...) line, for example --keep-daily 7 --keep-weekly 4 --keep-monthly 6.',
+  'Место на диске кончалось, и скрипт чистки испорчен. Освободите место и соберите его заново: политика возьмется из последней целой копии, у остальных репозиториев она не изменится.':
+    'The disk ran out of space, and the cleanup script is damaged. Free some space and build it anew: the retention is taken from the last whole copy, the other repositories keep theirs.',
+  'Если ответ называет репозиторий в "no whole copy left", прежняя политика неизвестна. Впишите в скрипт одну строку со своими числами, например KEEP=(--keep-last 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6), и соберите еще раз.':
+    'If the answer names the repository under "no whole copy left", the earlier retention is not known. Put one line with your own numbers into the script, for example KEEP=(--keep-last 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6), and build it once more.',
   'Есть ли запись в cron и запускал ли ее cron.':
     'Whether cron has the entry and whether cron ran it.',
   'Запустить чистку и посмотреть итог: в строке done должно быть success=1. Чистка удаляет снапшоты сверх политики, это необратимо.':

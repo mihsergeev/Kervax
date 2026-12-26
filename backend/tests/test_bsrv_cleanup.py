@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -312,6 +312,116 @@ def test_prune_problem_steps_by_kind():
     # заглушенный репозиторий - не пункт, как в алерте
     v = bsrv_cleanup.view(_server(now, mutes=["repo-c"]), now)
     assert not v["prune"]
+
+
+def _broken(now, **flags):
+    """repo-b с целой чисткой вчера, а скрипт с тех пор обнулил полный диск (helper 0.49)"""
+    s = _server(now, helper="0.49")
+    s.last_report["extras"]["backup-server"]["repos"]["repo-b"].update({"prune_broken": 1} | flags)
+    return s
+
+
+def test_a_damaged_prune_script_is_a_problem_at_once():
+    """Пустой скрипт выходит с 0 и ничего не пишет: последний итог (успех 5 часов назад) от целого, и три
+    дня панель показывала исправную чистку."""
+    now = datetime.now(timezone.utc)
+    s = _broken(now)
+    assert collector.prune_problems(s.last_report["backup_server"], collector.bsrv_extra(s.last_report), now)["repo-b"] == (
+        "broken", "скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются")
+    pr = {x["repo"]: x for x in bsrv_cleanup.view(s, now)["prune"]}
+    # сначала regen-prune (политика из целой копии), вписать ее руками - если копии не нашлось
+    fix = pr["repo-b"]["fix"]
+    assert pr["repo-b"]["kind"] == "broken" and _ids(fix) == ["prune_regen", "prune_keep", "prune_run"]
+    regen = "sudo /lib65/kervax/kervax-backupserver-helper regen-prune"
+    assert fix[0]["cmd"] == regen
+    assert fix[1]["cmd"] == f"sudoedit /app/rest-server/system/scripts/restic-prune-repo-b.sh\n{regen}"
+    # другая беда того же репозитория вторым пунктом не идет
+    s = _broken(now)
+    s.last_report["extras"]["backup-server"]["repos"]["repo-c"]["prune_broken"] = 1
+    pr = [(x["repo"], x["kind"]) for x in bsrv_cleanup.view(s, now)["prune"]]
+    assert pr == [("repo-b", "broken"), ("repo-c", "broken")]
+
+
+def test_a_damaged_prune_script_nobody_needs_is_not_a_problem():
+    """Чистка выключена, репозиторий в архиве или заглушен; helper без prune_broken - как раньше; нули,
+    которые вписал владелец в целый скрипт (helper отдает 0), - пропущенная чистка, а не поломка."""
+    now = datetime.now(timezone.utc)
+
+    def problems(s, muted=(), arch=None):
+        return collector.prune_problems(s.last_report["backup_server"], collector.bsrv_extra(s.last_report), now,
+                                        set(muted), arch)
+
+    assert "repo-b" in problems(_broken(now))
+    assert "repo-b" not in problems(_broken(now, prune_off=1))
+    assert "repo-b" not in problems(_broken(now), arch={"repo-b": {}})
+    assert "repo-b" not in problems(_broken(now), muted=["repo-b"])
+    assert "repo-b" not in problems(_server(now))
+    zeros = "SAFETY: every keep-* is 0 -> forget/prune SKIPPED (protection against wiping everything)"
+    assert problems(_broken(now, prune_broken=0, prune_err=zeros))["repo-b"][0] == "skipped"
+    assert "repo-b" not in problems(_broken(now, prune_broken=0))
+
+
+def test_steps_of_a_damaged_prune_script_have_words():
+    """Шаг без текста в BsrvCleanup.tsx карточка показывает его id, без ключа в словаре - по-русски"""
+    front = Path(__file__).resolve().parents[2] / "frontend" / "src"
+    tsx, i18n = ((front / f).read_text(encoding="utf-8") for f in ("BsrvCleanup.tsx", "i18n.tsx"))
+    for step in _ids(bsrv_cleanup.prune_fix("repo-b", "broken")):
+        text = re.search(rf"case '{step}': return t\('(.+)'\)\n", tsx)
+        assert text and f"  '{text[1]}':\n" in i18n, step
+
+
+async def test_damaged_prune_scripts_are_one_alert(client, auth_headers, monkeypatch):
+    """Полный диск портит скрипты всех репозиториев разом: в "Что сломано" (bsrv_prune) они сразу, в
+    Telegram - одно сообщение backup_prune на сервер, без второго о репозитории, о чистке которого уже сказано."""
+    from app import config
+    from app.models import Server
+
+    r = await client.post("/api/servers", json={"name": "backup-a"}, headers=auth_headers)
+    sid = r.json()["server"]["id"]
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+    sent = []
+
+    async def send(_cfg, text, parse_mode=None):
+        sent.append(text)
+        return []
+
+    monkeypatch.setattr("app.alerts.send_alert", send)
+    settings = config.get_settings().model_copy(update={"alert_webhook": "http://hook"})
+    names = [f"repo-{i:02}" for i in range(40)]
+    start = datetime.now(timezone.utc)
+
+    async def step(minutes, broken, idle=()):
+        at = start + timedelta(minutes=minutes)
+        ts = int(at.timestamp())
+        async with factory() as s:
+            srv = await s.get(Server, sid)
+            srv.created_at = start - timedelta(days=30)  # о только что добавленном первый день молчат
+            srv.last_seen = at
+            srv.last_report = {
+                "cpu_percent": 5, "clock_unix": ts, "setup_versions": {"backupserver-setup": "0.49"},
+                "backup_server": {"present": True, "running": True, "repos": [
+                    {"name": n, "valid": True, "snapshots": 5, "last_activity": ts - 3600, "rotation_ok": 1,
+                     "rotation_removed": 1, "rotation_ts": ts - (4 * DAY if n in idle else 3600)} for n in names]},
+                "extras": {"backup-server": {"v": 1, "ts": ts - 30, "repos": {
+                    n: {"cleaner": "script", "prune_broken": int(n in broken)} for n in names}}}}
+            await s.commit()
+        before = len(sent)
+        await collector.evaluate_servers(factory, settings, at)
+        return [x for x in sent[before:] if getattr(x, "kind", "") == "backup_prune"]
+
+    from app.alerts import full_text
+
+    got = await step(0, (), idle=names[:1])
+    assert len(got) == 1 and "repo-00" in got[0] and "не запускается 4 дн" in full_text(got[0])
+    got = await step(10, names)
+    assert len(got) == 1, got
+    text = full_text(got[0])
+    assert "скрипт чистки испорчен" in text and "repo-00" not in text and "и еще 33" in text, text
+    srv = [x for x in (await client.get("/api/servers", headers=auth_headers)).json() if x["id"] == sid][0]
+    assert sorted(srv["bsrv_prune"]) == names
+    assert await step(20, names) == [] and await step(30, names[:5]) == []
+    got = await step(40, ())
+    assert len(got) == 1 and "снова работает" in full_text(got[0]), got
 
 
 def test_script_cause_steps_use_its_policy():

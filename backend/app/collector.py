@@ -3866,7 +3866,8 @@ def prune_problems(
 ) -> dict[str, tuple[str, str]]:
     """Репозитории, у которых не работает чистка: имя -> (вид, причина словами). Виды: access -
     не открывает репозиторий, failed - команды упали, skipped - пропущена (пустая политика),
-    idle - не запускается. Без заглушенных и архива."""
+    broken - скрипт испорчен полным диском (helper 0.49), idle - не запускается. Без заглушенных
+    и архива."""
     out: dict[str, tuple[str, str]] = {}
     nowts = now.timestamp()
     obs = (extra or {}).get("repos") or {}
@@ -3880,7 +3881,10 @@ def prune_problems(
         removed = int(r.get("rotation_removed") if r.get("rotation_removed") is not None else -1)
         err = str(o.get("prune_err") or "")
         fresh = ts > 0 and nowts - ts < _PRUNE_FRESH
-        if fresh and err.startswith("SAFETY:"):
+        if o.get("prune_broken") == 1:
+            # пустой скрипт выходит с 0 и метрик не пишет: итог последнего прогона остался от целого
+            out[name] = ("broken", "скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются")
+        elif fresh and err.startswith("SAFETY:"):
             out[name] = ("skipped", "чистка пропущена: политика хранения пустая, все keep-* = 0")
         elif fresh and ok == 0 and removed < 0:
             out[name] = ("access", "чистка не открывает репозиторий: "

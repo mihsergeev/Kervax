@@ -176,7 +176,8 @@ def script_fix(repo: str, r: dict, ver: tuple[int, ...] = ()) -> list[dict]:
 
 
 def prune_fix(repo: str, kind: str) -> list[dict]:
-    """Чистка репозитория не работает: не открывает его, падает, пропущена или не запускается."""
+    """Чистка репозитория не работает: не открывает его, падает, пропущена, не запускается или ее
+    скрипт испорчен."""
     if not _NAME.match(repo):
         return []
     log = f"{LOG_DIR}/restic-prune-{repo}.log"
@@ -189,6 +190,10 @@ def prune_fix(repo: str, kind: str) -> list[dict]:
         return [{"id": "prune_log", "cmd": f"sudo tail -n 40 {log}"}, run]
     if kind == "skipped":
         return [{"id": "prune_policy", "cmd": f"sudo grep -n '^KEEP=' {script}\nsudoedit {script}"}, run]
+    if kind == "broken":
+        # целая копия рядом есть - regen-prune возьмет политику из нее, нет - ее вписывает владелец
+        return [{"id": "prune_regen", "cmd": f"{HELPER} regen-prune"},
+                {"id": "prune_keep", "cmd": f"sudoedit {script}\n{HELPER} regen-prune"}, run]
     if kind == "idle":
         return [{"id": "prune_cron", "cmd": f"cat /etc/cron.d/kervax-prune-{repo}\n"
                                             f"sudo grep -h 'restic-prune-{repo}' /var/log/syslog /var/log/cron 2>/dev/null | tail -n 3"},

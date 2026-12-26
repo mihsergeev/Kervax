@@ -773,7 +773,9 @@ const PHRASES: Rule[] = [
   [/не удалось определить IP ноды/g, 'could not determine the server IP'],
   [/клиент не перешел на https, бэкап остался на http/g, 'the client did not move to https, the backup stays on http'],
   [/сбой оркестрации: /g, 'orchestration failure: '],
-  // чистка бэкап-сервера (collector.rotation_stale_repos, rotation_overflow)
+  // чистка бэкап-сервера (collector.prune_problems, rotation_stale_repos, rotation_overflow)
+  [/скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются/g,
+    'the cleanup script was damaged when the disk ran out of space: snapshots are not removed'],
   [/сервер переименовали из (\S+): (\d+) (?:снапшот|снапшота|снапшотов) под старым именем, по (\S+)/g,
     'the server was renamed from $1: $2 snapshots under the old name, up to $3'],
   [/группа (\S+) больше не бэкапится: (\d+) (?:снапшот|снапшота|снапшотов), по (\S+)/g,
