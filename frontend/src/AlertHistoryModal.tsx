@@ -194,7 +194,7 @@ export function AlertHistoryModal({ onClose, onUnauthorized, initialTarget, onOp
                     {e.target}
                   </button>
                 )}
-                {e.kind && <span>{e.label}</span>}
+                {e.kind && <span>{t(e.label)}</span>}
                 {e.recovery && <span className="ah-rec-tag">{t('отбой')}</span>}
               </div>
               <div className="ah-text">{e.text}</div>
@@ -262,7 +262,7 @@ export function AlertHistoryModal({ onClose, onUnauthorized, initialTarget, onOp
             <option value="">{t('любой вид')}</option>
             {s!.kinds.map((k) => (
               <option key={k.kind} value={k.kind}>
-                {k.label}
+                {t(k.label)}
               </option>
             ))}
             {kind && !s!.kinds.some((k) => k.kind === kind) && <option value={kind}>{kind}</option>}

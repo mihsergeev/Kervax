@@ -84,7 +84,7 @@ export function AlertRulesList({
                   onClick={(e) => e.stopPropagation()}
                   onChange={(e) => setRule(k.key, { enabled: e.target.checked })}
                 />
-                <span className="arule-name">{k.label}</span>
+                <span className="arule-name">{t(k.label)}</span>
                 <span className={`arule-sum small${r.enabled && r.scope_type !== 'all' ? ' t-degraded' : ' muted'}`}>
                   {r.enabled ? scopeLabel(r) : t('выключен')}
                 </span>
