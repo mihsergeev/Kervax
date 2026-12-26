@@ -296,14 +296,17 @@ def test_conditions_and_home():
     # helper замолчал или nvidia-smi не ответил: температуры не видно, это не "остыли"
     for silent in (_block(ts=TS - 3600), _block(ok=False, gpus=[], err="NVIDIA-SMI has failed")):
         conds = collector._server_conditions(_srv({**held, "gpu_heat": 2}, rep=_rep(silent)), NOW)
-        assert "gpu_heat" not in conds and conds["gpu"][0]
+        assert conds["gpu_heat"][0] == 2 and conds["gpu"][0]
     # горячая карта отвалилась от шины или показания застыли: тоже не "остыла"
     cold = _g(1, "00000000:81:00.0", U1, temp=40)
     lost = _block(gpus=[cold])
     stuck = _block(gpus=[{**_g(0, "00000000:41:00.0", U0, temp=91), "frz": 7200}, cold])
     for b in (lost, stuck):
         conds = collector._server_conditions(_srv({**held, "gpu_heat": 2}, rep=_rep(b)), NOW)
-        assert "gpu_heat" not in conds and conds["gpu"][0]
+        assert conds["gpu_heat"][0] == 2 and conds["gpu"][0]
+        # греется вторая: ее и ждем, первая остывает своим ходом
+        other = _srv({**held, "gpu_heat": 2, "gpu_heat_hot": {"81:00": ""}}, rep=_rep(b))
+        assert collector._server_conditions(other, NOW)["gpu_heat"][1]["cool"]
     # обе карты видны и холодные: отбой идет своим ходом
     cool = _block(gpus=[_g(0, "00000000:41:00.0", U0, temp=40), cold])
     assert "gpu_heat" in collector._server_conditions(_srv({**held, "gpu_heat": 2}, rep=_rep(cool)), NOW)
@@ -601,6 +604,15 @@ def test_block_gone_is_said():
     lvl, ctx = cond({**since, "gpu": 1, "gpu_sig": ["gpu:gone"]}, _rep())
     assert lvl == 0 and ctx["since"] is None
     # helper не ставили, карта отдана виртуалке, блок выбросил прием (об этом скажет agent_blind)
-    for r in (rep(setup_versions={}), rep(gpu_pci=[{"bus": "0000:41:00.0", "drv": "vfio-pci"}]), rep(gpu_pci=[]),
-              rep(**{report_data.INGEST_KEY: ["extras.gpu"]})):
-        assert gpu.gone(r) == [] and cond(since, r) is None
+    left = (rep(setup_versions={}), rep(gpu_pci=[{"bus": "0000:41:00.0", "drv": "vfio-pci"}]),
+            rep(gpu_pci=[{"bus": "0000:41:00.0", "drv": "nouveau"}]), rep(gpu_pci=[]))
+    lost = rep(**{report_data.INGEST_KEY: ["extras.gpu"]})
+    opened = {**since, "gpu": 1, "gpu_sig": ["gpu:gone"]}
+    for r in (*left, lost):
+        assert gpu.gone(r) == [] and cond({}, r) is None
+    # ждать данных больше не от кого: открытый алерт закрывается с причиной, начатая выдержка сбрасывается
+    for r in left:
+        lvl, ctx = cond(opened, r)
+        assert lvl == 0 and ctx["_unknown"] and cond(since, r)[1]["since"] is None
+        assert cond({**opened, "gpu_sig": ["gpu:lost:41:00"]}, r) is None
+    assert cond(opened, lost) is None and cond(opened, rep())[0] == 1

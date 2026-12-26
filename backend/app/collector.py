@@ -15,6 +15,7 @@ import re
 import statistics
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -7534,6 +7535,21 @@ def _server_conditions(s: Server, now: datetime,
             ctx["cool"] = cool
         out[key] = (lvl, ctx)
 
+    def sustain_hot(key: str, lvl: int, ctx: dict, levels: dict[str, int | None], term: float, why: str,
+                    judge: Callable[[dict], None]) -> None:
+        """Перегрев карт и дисков: "остыло" - только когда видно, что остыли те, кто грелся
+        (unobserved.watch_hot). Кого-то из них не видно - алерт ждет, но не дольше term секунд: потом
+        закрывается без отбоя, с причиной why. judge - обычный суд вида"""
+        opened = int(state.get(key, 0) or 0)
+        ctx["hot"] = unobserved.watch_hot(state.get(f"{key}_hot"), bool(opened), levels, now)
+        wait, lost = unobserved.hot_unseen(ctx["hot"], now, term)
+        if opened and not lvl and wait:
+            out[key] = (opened, {**ctx, "items": [], "since": state.get(f"{key}_since"), "cool": None})
+        elif opened and not lvl and lost:
+            out[key] = (0, {**ctx, "hot": None, "items": [], "since": None, "cool": None, "_unknown": why})
+        else:
+            judge(ctx)
+
     rep = s.last_report or {}
     blind = unobserved.kinds(rep, state, now)  # источник молчит: ни срабатываний, ни отбоев
     if rep.get("platform") == "windows" and (windows_services.names(s) or state.get("windows_service_sig")):
@@ -8211,13 +8227,17 @@ def _server_conditions(s: Server, now: datetime,
         out["gpu"] = (max((p[0] for p in gp), default=0),
                       {"detail": "; ".join(p[1] for p in gp[:3]), "sig": [p[2] for p in gp], "items": gp,
                        "parts": [(p[2], p[1]) for p in gp], "since": None})
-        if gpu_mod.read(rep, now):  # температур нет: перегрев не прошел, о самом молчании скажет gpu
-            hl, htext = gpu_mod.heat(rep, now)
-            if hl or not state.get("gpu_heat") or gpu_mod.heat_known(rep, now):
-                sustain_lvl("gpu_heat", hl, {"detail": htext, "items": (hl, htext)}, cool_s=_CALM_S)
-    elif online and (gp := gpu_mod.gone(rep)) and set(state.get("gpu_sig") or ()) <= {gp[0][2]}:
+    elif online and set(state.get("gpu_sig") or ()) <= {gpu_mod.GONE}:
         # открытый алерт о самой карте так и ждет: без данных он не прошел и не изменился
-        sustain_lvl("gpu", gp[0][0], {"detail": gp[0][1], "sig": [gp[0][2]], "items": gp, "parts": [(gp[0][2], gp[0][1])]})
+        if gp := gpu_mod.gone(rep):
+            sustain_lvl("gpu", gp[0][0], {"detail": gp[0][1], "sig": [gp[0][2]], "items": gp, "parts": [(gp[0][2], gp[0][1])]})
+        elif (state.get("gpu") or state.get("gpu_since")) and (why := gpu_mod.gone_why(rep)):
+            out["gpu"] = (0, {"detail": "", "sig": [], "items": [], "parts": [], "since": None, "_unknown": why})
+    if online and (gpu_mod.read(rep, now) or state.get("gpu_heat")):
+        hl, htext = gpu_mod.heat(rep, now)
+        sustain_hot("gpu_heat", hl, {"detail": htext, "items": (hl, htext)}, gpu_mod.heat_levels(rep, now),
+                    gpu_mod.HEAT_GONE, "горячую карту больше не видно: остыла ли она, неизвестно",
+                    lambda c: sustain_lvl("gpu_heat", hl, c, cool_s=_CALM_S))
     # LLM-сервисы (агент 2.36): молчание /metrics, очередь при полном KV-кэше, задержки в разы выше
     # обычного - когда держится дольше выдержки
     if online and gpu_mod.llm_list(rep):
@@ -9311,6 +9331,9 @@ async def _evaluate_servers_serial(
             # гистерезис CPU и RAM: с какого момента значение ниже линии снятия
             if "cool" in cx and st.get(f"{k}_cool") != cx["cool"]:
                 apply(s.id, f"{k}_cool", cx["cool"])
+            # какие карты и диски греются (unobserved.watch_hot): {} у открытого алерта - все остыли
+            if "hot" in cx and st.get(f"{k}_hot") != cx["hot"]:
+                apply(s.id, f"{k}_hot", cx["hot"])
             # разделы из "<вид>_who" ниже критичного порога и с какого момента; ушедшие забываем
             if "_who_low" in cx and (st.get(f"{k}_who_low") or {}) != cx["_who_low"]:
                 apply(s.id, f"{k}_who_low", cx["_who_low"] or None)

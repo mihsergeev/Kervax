@@ -346,3 +346,21 @@ def reread(rep: dict, fields: tuple[str, ...], extras: tuple[str, ...] = ()) -> 
     rep.pop(report_data.INGEST_KEY)
     if left:
         rep[report_data.INGEST_KEY] = left
+
+
+def watch_hot(was: dict | None, opened: bool, levels: dict[str, int | None], now: datetime) -> dict | None:
+    """Карты или диски, из-за которых держится алерт о перегреве: {имя: "" или с какого времени его не видно}.
+    levels - уровень сейчас, None - не видно. Остывший уходит. was None у открытого алерта - он открыт до
+    этого списка: греться мог любой, кого сейчас не видно. Ответ None - следить не за кем."""
+    if was is None:
+        was = {k: "" for k, lv in levels.items() if lv is None} if opened else {}
+    out = {k: "" for k, lv in levels.items() if lv}
+    if opened:
+        out |= {k: at or now.isoformat() for k, at in was.items() if levels.get(k) is None}
+    return out if out or opened else None
+
+
+def hot_unseen(hot: dict | None, now: datetime, term: float) -> tuple[bool, bool]:
+    """(кого-то из них не видно меньше term секунд, кого-то - дольше)."""
+    ages = [(now - datetime.fromisoformat(at)).total_seconds() for at in (hot or {}).values() if at]
+    return any(a < term for a in ages), any(a >= term for a in ages)

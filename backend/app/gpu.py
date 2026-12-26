@@ -400,6 +400,18 @@ def read(rep: dict, now: datetime) -> bool:
     return b is not None and bool(b.get("ok")) and age(b, now, rep) <= STALE
 
 
+GONE = "gpu:gone"
+
+
+def gone_why(rep: dict) -> str:
+    """Почему "данных о GPU нет" больше не беда, или пусто: ждать данных уже не от кого"""
+    if block(rep) is not None or "extras.gpu" in (rep.get(report_data.INGEST_KEY) or ()):
+        return ""
+    if "gpu-setup" not in (rep.get("setup_versions") or {}):
+        return "helper gpu-setup больше не установлен"
+    return "" if gone(rep) else "карты на драйвере NVIDIA на сервере больше нет"
+
+
 def gone(rep: dict) -> list[tuple[int, str, str, str | None]]:
     """Helper стоит, карта на драйвере NVIDIA есть (ее видит сам агент), а блока нет совсем: без него о
     картах не известно ничего. Блок, который выбросил прием, называет agent_blind (app/uncollected.py)"""
@@ -407,51 +419,67 @@ def gone(rep: dict) -> list[tuple[int, str, str, str | None]]:
             or "gpu-setup" not in (rep.get("setup_versions") or {}) \
             or not any(p.get("drv") == "nvidia" for p in pci_list(rep)):
         return []
-    return [(1, "данных о GPU нет: helper gpu-setup установлен, но ничего не отдает", "gpu:gone", None)]
+    return [(1, "данных о GPU нет: helper gpu-setup установлен, но ничего не отдает", GONE, None)]
 
 
-def heat_known(rep: dict, now: datetime) -> bool:
-    """Температура видна у всех карт. Горячая карта отвалилась, показания застыли или температура не
-    прочиталась - это не "остыла": heat() такую карту пропускает, и без проверки алерт ушел бы отбоем"""
+# Горячую карту не видно столько - алерт о перегреве закрывается без "остыли": о самой карте уже говорит gpu
+# (пропала, застыла), а перегрев соседней под открытым алертом прошел бы молча
+HEAT_GONE = 3600
+
+
+def _heat(g: dict) -> tuple[int, str]:
+    """Перегрев карты: замедление из-за температуры или температура дошла до порога замедления -
+    проблема, за HEAT_MARGIN до него (или выше рабочего предела) - предупреждение"""
+    t = _f(g.get("temp")) or 0.0
+    i = _i(g.get("i"))
+    slow = _f(g.get("slow")) or 90.0
+    maxop = _f(g.get("maxop"))
+    warn = maxop if maxop and maxop < slow else slow - HEAT_MARGIN
+    thr = g.get("thr") if isinstance(g.get("thr"), dict) else {}
+    clk, clkm = _i(g.get("clk")), _i(g.get("clkm"))
+    if thr.get("hw") or thr.get("sw") or t >= slow:
+        txt = f"GPU {i} перегрев {round(t)}°C"
+        if clk and clkm and clk < clkm:
+            return 2, txt + f": частота снижена до {clk} из {clkm} МГц"
+        return 2, txt + f" (замедление с {round(slow)}°C)"
+    if t >= warn:
+        return 1, f"GPU {i} греется: {round(t)}°C, замедление начнется с {round(slow)}°C"
+    return 0, ""
+
+
+def _temps_seen(rep: dict, now: datetime) -> tuple[list[dict], set[str]]:
+    """(карты, чья температура известна; шины карт, которые есть, а температуры не видно: застыла, не
+    прочиталась)"""
     b = block(rep)
     if b is None or not read(rep, now):
-        return False
-    gs, blind = _gpus(b), _blind(b, _xids(b, now))
-    if any(frozen(g) or bus_key(g.get("bus") or "") in blind or "temp" in unobserved.lost(g) for g in gs):
-        return False
-    return not any(k.startswith("gpu:lost:") for _lvl, _txt, k, _since in problems(rep, now))
+        return [], set()
+    blind = _blind(b, _xids(b, now))
+    seen, dark = [], set()
+    for g in _gpus(b):
+        k = bus_key(g.get("bus") or "")
+        if frozen(g) or k in blind or _f(g.get("temp")) is None:
+            dark.add(k)
+        else:
+            seen.append(g)
+    return seen, dark
+
+
+def heat_levels(rep: dict, now: datetime) -> dict[str, int | None]:
+    """Уровень перегрева по картам (ключ - шина), None - температуры не видно (и у пропавшей карты).
+    Данных нет совсем - одна безымянная карта, которую не видно"""
+    if not read(rep, now):
+        return {"": None}
+    seen, dark = _temps_seen(rep, now)
+    lost = {k.removeprefix("gpu:lost:") for _lvl, _txt, k, _since in problems(rep, now) if k.startswith("gpu:lost:")}
+    return {"": 0} | {k: None for k in dark | lost} | {bus_key(g.get("bus") or ""): _heat(g)[0] for g in seen}
 
 
 def heat(rep: dict, now: datetime) -> tuple[int, str]:
-    """Перегрев по самой горячей карте: замедление из-за температуры или температура дошла до
-    порога замедления - проблема, за HEAT_MARGIN до него (или выше рабочего предела) - предупреждение"""
-    b = block(rep)
-    if b is None or not read(rep, now):
-        return 0, ""
+    """Перегрев по самой горячей карте"""
     worst = (0, "", -1.0)
-    blind = _blind(b, _xids(b, now))
-    for g in _gpus(b):
-        if frozen(g) or bus_key(g.get("bus") or "") in blind:
-            continue  # температура застыла: перегрев по ней не судим
-        t = _f(g.get("temp"))
-        if t is None:
-            continue
-        i = _i(g.get("i"))
-        slow = _f(g.get("slow")) or 90.0
-        maxop = _f(g.get("maxop"))
-        warn = maxop if maxop and maxop < slow else slow - HEAT_MARGIN
-        thr = g.get("thr") if isinstance(g.get("thr"), dict) else {}
-        clk, clkm = _i(g.get("clk")), _i(g.get("clkm"))
-        lvl, txt = 0, ""
-        if thr.get("hw") or thr.get("sw") or t >= slow:
-            lvl = 2
-            txt = f"GPU {i} перегрев {round(t)}°C"
-            if clk and clkm and clk < clkm:
-                txt += f": частота снижена до {clk} из {clkm} МГц"
-            else:
-                txt += f" (замедление с {round(slow)}°C)"
-        elif t >= warn:
-            lvl, txt = 1, f"GPU {i} греется: {round(t)}°C, замедление начнется с {round(slow)}°C"
+    for g in _temps_seen(rep, now)[0]:
+        lvl, txt = _heat(g)
+        t = _f(g.get("temp")) or 0.0
         if (lvl, t) > (worst[0], worst[2]):
             worst = (lvl, txt, t)
     return worst[0], worst[1]
