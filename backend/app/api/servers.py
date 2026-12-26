@@ -332,6 +332,9 @@ def _agent_advice(server: Server) -> tuple[list[str], str | None]:
 _LOG_KEYS = frozenset({"cmdline", "log", "pmsg", "msg", "crash_last", "slow_last", "tout_last", "lines"})
 
 
+_QUOTED = re.compile(r'''"(?:\\.|[^"\\])*(?:"|$)|`[^`]*(?:`|$)|(?<!\w)'[^']*(?:'|$)''')
+
+
 def _strip_logs(v, depth: int = 0):
     if depth > 12:
         return v
@@ -351,6 +354,11 @@ def _strip_logs(v, depth: int = 0):
         if isinstance(out.get("kern"), dict):
             # строка падения php из журнала ядра у helper'а PHP-FPM (fpm_pools.kern: crash_last)
             out["kern"] = {k: x for k, x in out["kern"].items() if k != "last"}
+        if isinstance(out.get("containers"), list):
+            # ошибка запуска контейнера от докера: причина остается, а команда и пути, которые он в ней цитирует, - нет
+            out["containers"] = [{**c, "err": _QUOTED.sub('"..."', c["err"])}
+                                 if isinstance(c, dict) and isinstance(c.get("err"), str) else c
+                                 for c in out["containers"]]
         if isinstance(out.get("failed"), dict):
             # ошибка упавшей задачи у helper'а очередей (queues): текст исключения с ноды
             out["failed"] = {k: x for k, x in out["failed"].items() if k != "err"}

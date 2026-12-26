@@ -6383,7 +6383,7 @@ def alert_since(s: Server) -> dict[str, str]:
 
 
 def docker_state_slim(state: dict) -> dict:
-    """Состояние контейнеров (alert_state["docker"]) без пустых полей. Счетчик перезапусков остается и нулевой:
+    """Состояние контейнеров (alert_state["docker"]) без пустых полей (и для миграции 0164). Счетчик перезапусков остается и нулевой:
     от него считается следующий перезапуск, а без записи первый падавший под снузом был бы "новым"."""
     out = {}
     for name, cs in state.items():
@@ -8708,13 +8708,13 @@ _STATE_MAX = 8 * 1024 * 1024
 def state_fit(s: Server, state: dict) -> dict:
     """Состояние алертов сервера не тяжелее _STATE_MAX: его читает каждый тик и каждый показ списка. У настоящих
     серверов это десятки КБ, у узла, который видит кластер на тысячи подов, - единицы МБ. Больше - самые тяжелые
-    счетчики начинаются заново, открытые алерты помнит лента."""
+    счетчики начинаются заново, открытые алерты помнит лента. И для миграции 0164."""
     sizes = {k: len(json.dumps(v)) for k, v in state.items() if isinstance(v, (dict, list)) and v}
     total = sum(sizes.values())
     for k in sorted(sizes, key=sizes.get, reverse=True):
         if total <= _STATE_MAX:
             break
-        log.warning("сервер %s: состояние алертов больше %s МБ, раздел %s начат заново", s.name, _STATE_MAX >> 20, k)
+        log.warning("сервер %s: состояние алертов больше %s МБ, раздел %s начат заново", getattr(s, "name", "?"), _STATE_MAX >> 20, k)
         state = {x: v for x, v in state.items() if x != k}
         total -= sizes[k]
     return state

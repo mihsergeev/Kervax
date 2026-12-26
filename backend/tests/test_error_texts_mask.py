@@ -1,0 +1,219 @@
+"""Тексты ошибок с ноды: докер, поды, Flux и helper'ы - через маску на приеме, в перепроверке и в уже сохраненном
+(миграция 0164). Учетке без права на логи видно, чем упал контейнер, но не команду, которую цитирует докер."""
+import functools
+import importlib.util
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+
+from app import collector, report_shape, unobserved
+from app.models import Server
+from app.report_data import INGEST_KEY
+from app.secret_masks import clean_helper_report, mask_message
+from tests.test_api_access import _report, _server
+from tests.test_viewer_logs import _viewer
+
+S = "s3cr3t-example"
+ERR = f"failed to create task: exec: \"/entry.sh --password {S}\": no such file; DB_PASSWORD={S}"
+CLEAN_ERR = "failed to create task: exec: \"/entry.sh --password ***\": no such file; DB_PASSWORD=***"
+
+
+def _rep():
+    return {"docker": {"present": True, "access": True, "containers_complete": True, "containers": [
+                {"id": "a", "name": "web", "state": "exited", "policy": "always", "exit": 127, "err": ERR}]},
+            "kube": {"pods": [{"ns": "a", "name": "p", "phase": "Pending", "reason": "CreateContainerConfigError",
+                               "msg": f"cannot mount: token={S}"}]},
+            "flux": [{"kind": "GitRepository", "where": "a/b", "ready": False, "reason": "GitOperationFailed",
+                      "message": f"failed to clone https://bot:{S}@git.example.com/x.git: authentication required"}],
+            "extras": {"gre": {"tunnels": [{"error": f"PASSWORD={S}"}]}}}
+
+
+async def test_error_texts_are_masked_on_the_way_in(client, auth_headers):
+    sid, ah = await _server(client, auth_headers, "node-a")
+    assert (await client.post("/api/agent/report", json=_report(**_rep()), headers=ah)).status_code == 200
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        srv = await s.get(Server, sid)
+        rep = srv.last_report
+        assert S not in json.dumps(rep) and S not in json.dumps(srv.alert_state)
+    assert rep["docker"]["containers"][0]["err"] == CLEAN_ERR
+    assert rep["kube"]["pods"][0]["msg"] == "cannot mount: token=***"
+    assert rep["flux"][0]["message"] == "failed to clone https://bot:***@git.example.com/x.git: authentication required"
+    # по тексту панель и дальше узнает, что делать
+    assert collector.docker_down_why(rep["docker"]["containers"][0]) == f"докер не смог его запустить: {CLEAN_ERR}"
+    assert collector._flux_msg_hint(rep["flux"][0]["message"])
+    again = json.loads(json.dumps(rep))
+    clean_helper_report(again)
+    assert again == rep
+
+
+def test_usual_errors_stay_as_they_are():
+    texts = ["driver failed programming external connectivity on endpoint web (4b1c): Bind for 0.0.0.0:80 failed: port is already allocated",
+             "0/5 nodes are available: 3 Insufficient memory, 2 node(s) had untolerated taint {node-role: infra}.",
+             "Back-off pulling image \"registry.example.com/shop/api:1.2.3\": ErrImagePull: 401 Unauthorized",
+             "Helm upgrade failed for release shop/api with chart api@1.2.3: context deadline exceeded",
+             "timeout", "http 401", "no_namespace", "CrashLoopBackOff"]
+    rep = {"docker": {"containers": [{"name": str(i), "err": t} for i, t in enumerate(texts)]}}
+    clean_helper_report(rep)
+    assert [c["err"] for c in rep["docker"]["containers"]] == texts
+
+
+def test_error_texts_have_a_budget():
+    """Тысячи злых строк не занимают прием; ошибка при этом не пропадает - упавший остается упавшим."""
+    rep = {"docker": {"containers": [{"name": str(i), "err": f"-p={i} " * 100, "state": "exited", "policy": "always"}
+                                     for i in range(3000)]},
+           "extras": {str(k): {"err": f"{k} " + "a=" * 299} for k in range(5000)}}
+    t0 = time.process_time()
+    clean_helper_report(rep)
+    assert time.process_time() - t0 < 5
+    errs = [c["err"] for c in rep["docker"]["containers"]] + [x["err"] for x in rep["extras"].values()]
+    assert all(errs) and "***" in errs
+
+
+async def test_viewer_without_logs_sees_the_cause_but_not_the_command(client, auth_headers):
+    sid, ah = await _server(client, auth_headers, "node-a")
+    _, vh = await _viewer(client, auth_headers)
+    await client.post("/api/agent/report", json=_report(**_rep()), headers=ah)
+    uid = next(u["id"] for u in (await client.get("/api/users", headers=auth_headers)).json() if u["username"] == "watcher")
+    seen = []
+    for h in (auth_headers, vh):
+        d = (await client.get(f"/api/servers/{sid}", headers=h)).json()
+        seen.append(d["last_report"]["docker"]["containers"][0])
+    assert seen[0]["err"] == CLEAN_ERR
+    assert seen[1] == {**seen[0], "err": 'failed to create task: exec: "...": no such file; DB_PASSWORD=***'}
+    await client.patch(f"/api/users/{uid}", json={"can_read_logs": True}, headers=auth_headers)
+    d = (await client.get(f"/api/servers/{sid}", headers=vh)).json()
+    assert d["last_report"]["docker"]["containers"][0]["err"] == CLEAN_ERR
+
+
+def test_quoted_command_is_cut_and_the_cause_is_not():
+    from app.api.servers import _strip_logs
+
+    def cut(err):
+        return _strip_logs({"docker": {"containers": [{"err": err}]}})["docker"]["containers"][0]["err"]
+
+    port = "Bind for 0.0.0.0:80 failed: port is already allocated"
+    assert cut(port) == port and cut("can't find user app") == "can't find user app"
+    assert cut('exec: "sh -c \\"run x\\" y": not found') == 'exec: "...": not found'
+    assert cut('exec: "/run --opt value cut at the end') == 'exec: "..."'
+    assert cut('"/run"') == '"..."'  # пустая ошибка значила бы, что ее нет
+
+
+def test_ready_message_keeps_its_markup():
+    text = f"🔴🐳 node\n<b>Не работает контейнер web</b>\nдокер: run --password {S}&quot; &lt;x&gt;<i>TOKEN={S}</i>\nхвост"
+    out = mask_message(text, markup=True)
+    assert S not in out and out.count("\n") == 3 and "<b>Не работает контейнер web</b>" in out
+    assert "<i>TOKEN=***</i>" in out and "&lt;x&gt;" in out and mask_message(out, markup=True) == out
+    plain = "диск 85% на /srv: password не нужен\n↳ за час до этого: перезапущен app-1"
+    assert mask_message(plain) == plain
+
+
+DDL = ("CREATE TABLE servers (id integer PRIMARY KEY, last_report json, alert_state json)",
+       "CREATE TABLE timeline_state (server_id integer PRIMARY KEY, state json)",
+       "CREATE TABLE notification_events (id integer PRIMARY KEY, payload json)",
+       "CREATE TABLE notification_deliveries (id integer PRIMARY KEY, target json)",
+       "CREATE TABLE alert_events (id integer PRIMARY KEY, kind varchar(40), section varchar(20), text text)",
+       "CREATE TABLE tg_alerts (id integer PRIMARY KEY, kind varchar(40), ref varchar(64), text text)")
+
+
+@functools.cache
+def _migration():
+    p = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0164_error_texts_and_sizes.py"
+    spec = importlib.util.spec_from_file_location("m0164", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _run(conn, step="upgrade"):
+    with Operations.context(MigrationContext.configure(conn)):
+        getattr(_migration(), step)()
+
+
+def _dump(conn) -> dict:
+    out = {}
+    for table, cols in (("servers", ("last_report", "alert_state")), ("timeline_state", ("state",)),
+                        ("notification_events", ("payload",)), ("notification_deliveries", ("target",)),
+                        ("alert_events", ("text",)), ("tg_alerts", ("text",))):
+        key = "server_id" if table == "timeline_state" else "id"
+        for row in conn.execute(sa.text(f"SELECT {key}, {', '.join(cols)} FROM {table} ORDER BY 1")):  # noqa: S608
+            for c, v in zip(cols, row[1:]):
+                out[table, row[0], c] = json.loads(v) if isinstance(v, str) and c != "text" else v
+    return out
+
+
+def _check(conn) -> None:
+    def add(table, **kw):
+        js = "CAST(:%s AS JSON)" if conn.dialect.name == "postgresql" else ":%s"
+        vals = ", ".join(js % k if isinstance(v, (dict, list)) else f":{k}" for k, v in kw.items())
+        conn.execute(sa.text(f"INSERT INTO {table} ({', '.join(kw)}) VALUES ({vals})"),  # noqa: S608
+                     {k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in kw.items()})
+
+    msg = {"text": f"<b>web</b> {ERR}", "full": f"web\n{ERR}", "line": "web", "section": "servers", "kind": "docker_down",
+           "mutes": ["docker_down:web"], "notice": {"stream": "server:1:docker_down:web"}}
+    site = {"text": f"key=site {S}", "section": "sites", "kind": "down"}
+    big = {str(i): {"rc": 0, "loops": [], "down": False, "down_since": None} for i in range(30_000)}
+    add("servers", id=1, last_report=_rep(), alert_state={"cpu": 1, "mute_live": {"docker_down": {"on": 1, "w": ERR}}})
+    add("servers", id=2, last_report={"docker": {"access": True, "containers": [{"name": str(i)} for i in range(30_000)]}},
+        alert_state={"cpu": 1, "docker": big, "restarts": {f"docker:{i}": {"rc": 1, "ev": ["x" * 300]} for i in range(30_000)}})
+    add("servers", id=3, last_report={"cpu_percent": 1}, alert_state={"docker": {"web": {"rc": 2, "alerted_down": True}}})
+    add("timeline_state", server_id=1, state={"snap": {"c": {"web": {"i": "a"}}, "p": {}}, "pend": {}})
+    add("timeline_state", server_id=2, state={"snap": {"c": big}, "pend": {}})
+    add("notification_events", id=1, payload={"message": msg})
+    add("notification_events", id=2, payload={"message": site})
+    add("notification_events", id=3, payload={"message": {"text": "диск 85%", "section": "servers", "kind": "disk"}})
+    add("notification_deliveries", id=1, target={"chat": "1", "policy_message": msg})
+    add("alert_events", id=1, kind="docker_down", section="servers", text=f"web: {ERR}")
+    add("alert_events", id=2, kind="access_change", section="servers", text="изменился ключ: key: SHA256:abc")
+    add("tg_alerts", id=1, kind="docker_down", ref="srv:1", text=f"<b>web</b> {ERR}")
+    before = _dump(conn)
+    _run(conn)
+    now = _dump(conn)
+    for k in (("notification_events", 2, "payload"), ("notification_events", 3, "payload"), ("alert_events", 2, "text"),
+              ("servers", 3, "last_report"), ("servers", 3, "alert_state"), ("timeline_state", 1, "state")):
+        assert now[k] == before[k], k
+    assert S not in json.dumps([v for k, v in now.items() if k != ("notification_events", 2, "payload")])
+    got = now["notification_events", 1, "payload"]["message"]
+    assert got == {**msg, "text": f"<b>web</b> {CLEAN_ERR}", "full": f"web\n{CLEAN_ERR}"}
+    assert now["servers", 1, "last_report"]["docker"]["containers"][0]["err"] == CLEAN_ERR
+    assert now["servers", 1, "alert_state"]["mute_live"]["docker_down"]["w"] == CLEAN_ERR
+    # раздутое: отчет обрезан и назван обрезанным, состояние в пределах, остальное в нем цело
+    rep, state = now["servers", 2, "last_report"], now["servers", 2, "alert_state"]
+    assert len(rep["docker"]["containers"]) == report_shape.MAX_CONTAINERS and rep[INGEST_KEY] == ["docker.containers"]
+    assert state["cpu"] == 1 and len(state["docker"]) == unobserved.HELD_MAX
+    assert len(json.dumps(state)) <= collector._STATE_MAX
+    assert now["timeline_state", 2, "state"] is None
+    _run(conn)
+    _run(conn, "downgrade")
+    assert _dump(conn) == now
+
+
+def test_migration_on_sqlite():
+    with sa.create_engine("sqlite://").begin() as conn:
+        for q in DDL:
+            conn.execute(sa.text(q))
+        _check(conn)
+
+
+@pytest.mark.pg
+@pytest.mark.skipif(not os.getenv("KERVAX_TEST_PG"), reason="PostgreSQL: KERVAX_TEST_PG")
+async def test_migration_on_postgresql():
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    eng = create_async_engine(os.environ["KERVAX_TEST_PG"])
+    try:
+        async with eng.begin() as conn:
+            await conn.exec_driver_sql("DROP SCHEMA IF EXISTS mig0164 CASCADE")
+            await conn.exec_driver_sql("CREATE SCHEMA mig0164")
+            await conn.exec_driver_sql("SET LOCAL search_path TO mig0164")
+            for q in DDL:
+                await conn.exec_driver_sql(q)
+            await conn.run_sync(_check)
+            await conn.exec_driver_sql("DROP SCHEMA mig0164 CASCADE")
+    finally:
+        await eng.dispose()

@@ -1,6 +1,7 @@
 """Маскирование секретов: адреса мониторов в ответах для учетки только для просмотра и строки,
 которые присылают helper'ы ноды (команды кронов, строки логов, ошибки задач и воркеров)."""
 
+import html
 import re
 from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
@@ -377,12 +378,12 @@ def _flag(m: re.Match, pod: bool) -> str:
     return m.group(1) + "***" + end
 
 
-def _mask(text: Any, pod: bool = False) -> Any:
+def _mask(text: Any, pod: bool = False, limit: int = _MAX_TEXT) -> Any:
     if not isinstance(text, str) or not text:
         return text
-    s = text[:_MAX_TEXT + 1]
+    s = text[:limit + 1]
     s = _CNTRL.sub(" ", s)
-    if len(text) > _MAX_TEXT:
+    if len(text) > limit:
         i = s.rfind(" ")
         if i < 0 and (m := _CUT_SIGN.search(s)):
             i = m.start()
@@ -524,13 +525,65 @@ def clean_pod_last(last: Any) -> Any:
     return {k: mask_pod_text(v) if k in _POD_LAST else v for k, v in last.items()}
 
 
+# Тексты ошибок, где бы в отчете ни стояли: докер, не запустивший контейнер (в тексте бывает его команда),
+# под, Flux, база, GPU и остальные helper'ы
+_ERR_FIELDS = frozenset({"err", "error", "msg", "message", "reason", "nvrm", "stderr"})
+
+
+def _mask_errors(rep: dict) -> None:
+    """Бюджет один на отчет: блоков нода может прислать сколько угодно. Кончился - *** вместо текста: пустая
+    ошибка значила бы, что ее нет."""
+    left, seen = [4 * _MAX_ITEMS, 2 * _MAX_CHARS], {}
+    stack: list = [rep]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, list):
+            stack.extend(v for v in x if isinstance(v, (dict, list)))
+            continue
+        for k, v in x.items():
+            if isinstance(v, (dict, list)):
+                stack.append(v)
+            elif k in _ERR_FIELDS and v and isinstance(v, str):
+                if v not in seen:  # у подов одной беды текст один
+                    left[0] -= 1
+                    left[1] -= min(len(v), _MAX_TEXT + 1)
+                    seen[v] = mask_pod_text(v) if left[0] >= 0 and left[1] >= 0 else "***"
+                x[k] = seen[v]
+
+
+# слова, без которых секрета в тексте не бывает: по ним миграция выбирает строки, не читая остальные
+SUSPECT = (r"pass|pwd|secret|token|key|auth|cred|dsn|bearer|basic|cookie|response|sig=|akia|asia|gh[a-z]_|github_|glpat"
+           r"|xox|hooks|eyj|@(tcp|udp|unix)|://[^/ ]*@| -[a-z]{1,2} | -p[^ ]")
+_SUSPECT = re.compile(SUSPECT, re.I)
+_TEXT_PARTS = re.compile(r"(<[^<>]{1,1000}>|\n)")
+
+
+def mask_message(text: Any, markup: bool = False) -> Any:
+    """Готовый текст алерта: каждая строка через маску, разбивка и теги (markup) на месте. Для миграции 0164 -
+    не переименовывать и не удалять."""
+    if not isinstance(text, str) or not _SUSPECT.search(text):
+        return text
+    parts = _TEXT_PARTS.split(text) if markup else re.split(r"(\n)", text)
+    for i in range(0, len(parts), 2):  # нечетные - теги и переводы строк
+        s = html.unescape(parts[i]) if markup else parts[i]
+        if not _SUSPECT.search(s):
+            continue
+        new = _mask(s, pod=True, limit=5000)
+        if new != _CNTRL.sub(" ", s).strip(" "):
+            new = s[:len(s) - len(s.lstrip(" "))] + new + s[len(s.rstrip(" ")):]
+            parts[i] = html.escape(new, quote=False) if markup else new
+    return "".join(parts)
+
+
 def clean_helper_report(rep: dict) -> None:
     """На приеме отчета агента: тексты helper'ов cron, logerr, queues и workers без секретов -
-    helper старой версии на ноде прятал не все. И прошлый запуск подов: агент до 2.83 слал его как
-    есть. Используется миграциями 0159 и 0161 - не переименовывать и не удалять."""
+    helper старой версии на ноде прятал не все. Прошлый запуск подов: агент до 2.83 слал его как
+    есть. И все тексты ошибок (_ERR_FIELDS). Используется миграциями 0159, 0161 и 0164 - не переименовывать
+    и не удалять."""
     if isinstance(rep, dict):
         _walk(rep.get("kube"), ("pods",), tuple(("last", f) for f in _POD_LAST), [_MAX_ITEMS, _MAX_CHARS],
               mask_pod_text)
+        _mask_errors(rep)
     extras = rep.get("extras") if isinstance(rep, dict) else None
     if not isinstance(extras, dict):
         return
