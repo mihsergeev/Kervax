@@ -235,7 +235,20 @@ AGENT_USER=kervax
 # 0.63: the dumps of a script that was edited by hand or put there by the owner are counted under any
 #       name again. 0.62 looked only for the names it gives itself, so the panel said that a dump
 #       taken every night was not updated, and the weekly restore check found nothing to read.
-KERVAX_SETUP_VERSION=0.63  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.64: a file is put in place only when all of it is on the disk. A disk that filled up during an update
+#       left empty dump scripts, an empty run-dumps.sh or an empty env: everything went on ending with 0,
+#       and nothing was dumped. A dump script cut short is written anew from the copy next to it, with its
+#       mode, owner and number of dumps; without a whole copy it is reported (legacy: broken).
+#       Grafana scripts of 0.23-0.60 are recognized with a real path of the database in them and get the
+#       fixes too. A script of the owner behind a link is "foreign", "unsafe" only when others can write
+#       to it or to the way there.
+#       Redis in a container: the copy redis-cli writes into /tmp there lies on the disk of docker, and
+#       that one is watched too; a copy that would not fit is not begun.
+#       PostgreSQL: two databases whose names differ only in characters a file name cannot have no longer
+#       end the dump; which file is whose is in create+databases.sql.gz. Dumps dated in the future (the
+#       clock was wrong) no longer take the place of the real ones. Setting the backup up with a list of
+#       paths puts the directories of the enabled dumps on it.
+KERVAX_SETUP_VERSION=0.64  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -3246,7 +3259,7 @@ cmd_get_config() {
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
     case "$error_why" in memory|frozen|nodb|stopped|gone|busy|space) ;; *) error_why="" ;; esac
     # warn: what the last dump had to leave out (routines events dbprops), or space: it was taken with
-    # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed)
+    # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed, broken)
     warn="$(head -c 64 "$DUMPS_D/$slot.warn" 2>/dev/null | head -n 1 | tr -cd 'a-z ' || true)"
     legacy="$(head -c 32 "$DUMPS_D/$slot.legacy" 2>/dev/null | head -n 1 | tr -cd 'a-z' || true)"
     dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$SF_N,\"size_bytes\":$SF_SIZE,\"last_ts\":$SF_TS,\"keep\":$dkeep,\"min_free_pct\":$dminfree,\"dir\":\"$(json_escape "$(slot_val "$slot" dir)")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts,\"error_why\":\"$error_why\",\"warn\":\"$warn\",\"legacy\":\"$legacy\"}"

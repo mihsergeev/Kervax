@@ -135,7 +135,14 @@ fi
 #       older of the HTTP and the TLS one: after a TLS that failed the panel no longer offered the
 #       update. The TLS one of the 0.14 layout is updated too. A storage is moved
 #       with the image it has, also when that is the one of an earlier helper.
-KERVAX_SETUP_VERSION=0.48  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.49: a file is put in place only when all of it is on the disk. An update on a full disk left empty
+#       prune scripts, and the next one wrote them anew with a retention of zeros: nothing was cleaned
+#       any more. A script cut short, or one with those zeros, gets the retention of the last whole copy
+#       (.bak-<date>) back; a cleanup that was off stays off, a retention set by hand stays as it is.
+#       Without a whole copy nothing is guessed: regen-prune names the repository, and the stats say
+#       prune_broken. htpasswd works on a copy: on a full disk it took the logins of all the clients with
+#       it. A client that is being set up again gets its old login back when a later step fails.
+KERVAX_SETUP_VERSION=0.49  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 # Which nodes need this helper at all. Read by the ansible playbook on the
 # CONTROL machine and evaluated as a shell condition ON THE NODE, so a new
 # helper lands where it belongs without anyone editing the playbook.
