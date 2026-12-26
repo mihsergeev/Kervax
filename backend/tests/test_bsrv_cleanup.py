@@ -523,10 +523,10 @@ def test_helper_turns_cleanup_off_and_keeps_it_off():
         assert f'\\"{k}\\":' in stats, k
 
 
-@pytest.mark.parametrize("scenario", ["bsrv_prune_off.sh", "bsrv_snap_guard.sh"])
+@pytest.mark.parametrize("scenario", ["bsrv_prune_off.sh", "bsrv_snap_guard.sh", "bsrv_full_disk.sh"])
 def test_helper_scenario_in_a_shell(scenario):
     """Сценарии tests/sh: настоящий helper в отдельном каталоге с поддельными crontab, restic и docker
-    (выключенная чистка; снимки, даты которых не сходятся). Нужен Linux и root (helper меняет владельца файлов), иначе пропуск;
+    (выключенная чистка; снимки, даты которых не сходятся; полный диск). Нужен Linux и root (helper меняет владельца файлов), иначе пропуск;
     на Windows его гоняют в WSL: wsl -u root -- bash tests/sh/bsrv_prune_off.sh <корень репо>."""
     import os
     if sys.platform != "linux" or os.geteuid() != 0 or not shutil.which("python3"):

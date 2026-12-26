@@ -18,7 +18,9 @@ chmod 0750 "$T/var/bsrv-res"
 # fakes: each logs its argv (and htpasswd/curl their stdin) so the test sees where the password went
 cat > "$T/bin/htpasswd" <<EOF
 #!/usr/bin/env bash
-echo "argv: \$*" >> "$T/htpasswd.log"; echo "stdin: \$(cat)" >> "$T/htpasswd.log"
+echo "argv: \$*" >> "$T/htpasswd.log"; p="\$(cat)"; echo "stdin: \$p" >> "$T/htpasswd.log"
+# the real one writes the line of the user into the file, -iB -C 10 <file> <name>
+sed -i "/^\$5:/d" "\$4"; echo "\$5:synthetic-hash" >> "\$4"
 EOF
 cat > "$T/bin/curl" <<EOF
 #!/usr/bin/env bash
