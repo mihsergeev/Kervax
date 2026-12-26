@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { expirySnooze, type Check, type ExpirySnooze } from './api'
 import { uiLocale, useI18n } from './i18n'
+import { toastError } from './toast'
 
 // Отложенные сроки сайта (backend/app/expiry_snooze.py): "напомнить за 7 дней", "за 1 день",
 // "не следить". Пока до конца больше выбранного, пункт не на главной и алерт молчит; на пороге
@@ -119,7 +120,7 @@ export function ExpirySnoozeState({
   if (!e) return null
   const back = () => {
     setBusy(true)
-    expirySnooze(check.id, kind, null).then(onDone).catch(() => {}).finally(() => setBusy(false))
+    expirySnooze(check.id, kind, null).then(onDone).catch(toastError).finally(() => setBusy(false))
   }
   return (
     <span className="exp-snooze-state" onClick={(ev) => ev.stopPropagation()}>
