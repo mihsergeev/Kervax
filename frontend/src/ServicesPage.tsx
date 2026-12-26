@@ -3,6 +3,7 @@ import { activateHomeRow } from './homeKeyboard'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
+  getServer,
   knownHosts,
   listServers,
   snoozeServerAlert,
@@ -28,6 +29,7 @@ import {
 } from './api'
 import { LlmSection } from './Gpu'
 import { uiLocale, useI18n } from './i18n'
+import { inTurn } from './inTurn'
 import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { blurField, useEscape, useEscapeHold } from './useEscape'
@@ -1056,11 +1058,11 @@ function FailedJobs({ server, svc, f, busy, picking, onPick, mute, fmt }: {
 }
 
 // вторая модалка поверх карточки
-function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
+function QueueList({ server, svc, busy, saveOver, onChanged, onlyProblems }: {
   server: Server
   svc: ServiceInfo
   busy: boolean
-  save: (body: Parameters<typeof updateServer>[1]) => void
+  saveOver: (key: string, depth: number) => void
   onChanged: () => void
   onlyProblems: boolean
 }) {
@@ -1117,10 +1119,8 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
     })
     // пусто и 0 — одно и то же: выключить алерты по этой очереди
     const val = raw === '' ? 0 : Math.max(0, Math.round(Number(raw) || 0))
-    const next = { ...over }
     if (val === thrOf(key)) return // ничего не изменилось — не дёргаем сервер
-    next[key] = val
-    save({ queue_alert_over: next })
+    saveOver(key, val)
   }
   const ql = q.trim().toLowerCase()
   const all = svc.queues ?? []
@@ -1903,10 +1903,10 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
     if (Math.max(0, Math.round(Number(draft) || 0)) !== depth) return blurField()
     onClose()
   })
-  const save = (body: Parameters<typeof updateServer>[1]) => {
+  const write = (send: () => Promise<unknown>) => {
     setBusy(true)
     setSaveErr(null)
-    updateServer(s.id, body)
+    inTurn(s.id, send)
       .then(onChanged)
       .catch((e) => {
         setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
@@ -1914,6 +1914,13 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
       })
       .finally(() => setBusy(false))
   }
+  const save = (body: Parameters<typeof updateServer>[1]) => write(() => updateServer(s.id, body))
+  // Порог одной очереди. Записывается словарь всех порогов, поэтому он берется с сервера прямо перед
+  // записью: в последнем опросе может не быть порога, который только что задали в другом месте
+  const saveOver = (key: string, depth: number) => write(async () => {
+    const now = (await getServer(s.id)).queue_alert_over ?? {}
+    return updateServer(s.id, { queue_alert_over: { ...now, [key]: depth } })
+  })
   const web = srv.items.filter((it) => it.web)
   const siteList = [...new Set(web.flatMap((it) => it.sites ?? []))]
   const missing = missingSites(siteList, sites)
@@ -2516,7 +2523,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                   </div>
                 )}
                 {brokers.map((it) => (
-                  <QueueList key={(it.svc?.source ?? '') + (it.svc?.kind ?? '')} server={s} svc={it.svc!} busy={busy} save={save}
+                  <QueueList key={(it.svc?.source ?? '') + (it.svc?.kind ?? '')} server={s} svc={it.svc!} busy={busy} saveOver={saveOver}
                     onChanged={onChanged} onlyProblems={qOnly} />
                 ))}
               </div>
