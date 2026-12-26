@@ -153,7 +153,7 @@ async def unheard(session) -> set[str]:
         Event.episode == Stream.episode, ~heard))) - {None}
 
 
-async def admit(factory, specs: list[dict], now: datetime, callback=None) -> list[int | None]:
+async def admit(factory, specs: list[dict], now: datetime, callback=None, done=None) -> list[int | None]:
     """Atomically own transitions and observer patches, including duplicate admissions.
 
     A stale observation returns None without reopening or patching its stream.
@@ -161,7 +161,8 @@ async def admit(factory, specs: list[dict], now: datetime, callback=None) -> lis
     The observer's own state decides what is news: "closed" - it holds no open alert (closed
     silently: muted, unmounted, archived), so a stream left open starts a new episode; "news" -
     the members are not in the set it has announced. Read that state under the observer's lock.
-    The callback(session, spec_index, event_id) participates in this transaction.
+    The callback(session, spec_index, event_id) participates in this transaction, and so does done(session),
+    which runs once after all of them.
     """
     now = _aware(now)
     result = []
@@ -265,6 +266,7 @@ async def admit(factory, specs: list[dict], now: datetime, callback=None) -> lis
         for index, event_id in enumerate(result):
             if event_id is not None:
                 await _callback(callback, session, index, event_id)
+        await _callback(done, session)
     return result
 
 

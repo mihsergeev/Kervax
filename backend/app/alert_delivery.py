@@ -17,7 +17,7 @@ import logging
 import re
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import exists, or_, select, update
@@ -169,12 +169,9 @@ async def admit(factory, cfg, messages, threshold, parse_mode, now, on_accept=No
                                envelope_key=_hash(envelope, streams))
             specs.append({**notice, "payload": payload, "recipients": destinations})
             origins.append(index)
-    called = False
     callbacks = set()
-    expected = {index: origins.count(index) for index in set(origins)}
 
     async def callback(session, index, event_id):
-        nonlocal called
         callbacks.add(index)
         spec = specs[index]
         message = unpack(spec["payload"]["message"])
@@ -184,17 +181,20 @@ async def admit(factory, cfg, messages, threshold, parse_mode, now, on_accept=No
             pairs = [list(pair) for pair in alerts._pairs(message)]
             await settings_store.update_main_passed(
                 session, lambda current: current + [pair for pair in pairs if pair not in current])
-        complete = {original for original in expected if sum(
-            origins[item] == original for item in callbacks) == expected[original]}
-        if on_accept is not None and len(inspect.signature(on_accept).parameters) > 1:
-            await on_accept(session, complete)
-        elif on_accept is not None and not called and len(callbacks) == len(specs):
-            # Admission is one transaction for the complete batch. The observer
-            # patch and every recipient job either commit together or roll back.
-            await on_accept(session)
-            called = True
 
-    ids = await store.admit(factory, specs, now, callback=callback)
+    async def done(session):
+        # Admission is one transaction for the complete batch. The observer patch and every recipient
+        # job either commit together or roll back. The patch is applied once: a node can lose thousands
+        # of containers in one report, and a patch rewrites the whole state of the server.
+        if on_accept is None or not callbacks:
+            return
+        if len(inspect.signature(on_accept).parameters) > 1:
+            expected, got = Counter(origins), Counter(origins[item] for item in callbacks)
+            await on_accept(session, {original for original, n in expected.items() if got[original] == n})
+        elif len(callbacks) == len(specs):
+            await on_accept(session)
+
+    ids = await store.admit(factory, specs, now, callback=callback, done=done)
     accepted, event_map = set(), defaultdict(list)
     for index, event_id in zip(origins, ids, strict=True):
         event_map[index].append(event_id)
@@ -1501,18 +1501,17 @@ async def dispatch(cfg, can_send, messages, threshold, parse_mode, factory, *,
         deferred.append((cfg, now, set(all_ids)))  # проход - после снятия блокировки (deferred_drain)
     else:
         await drain(factory, cfg, now)
-    deliveries = await store.deliveries(factory, all_ids)
-    complete = {event_id for event_id in all_ids if any(
-        row["event_id"] == event_id and row["target"].get("required") and row["status"] == "confirmed"
-        for row in deliveries)}
-    terminal = complete | {event_id for event_id in all_ids if any(
-        row["event_id"] == event_id and row["target"].get("required") for row in deliveries) and all(
-        row["status"] in ("confirmed", "rejected")
-        for row in deliveries if row["event_id"] == event_id and row["target"].get("required"))}
+    deliveries = defaultdict(list)
+    for row in await store.deliveries(factory, all_ids):
+        deliveries[row["event_id"]].append(row)
+    needed = {event_id: [row["status"] for row in deliveries[event_id] if row["target"].get("required")]
+              for event_id in all_ids}
+    terminal = {event_id for event_id, states in needed.items() if states and (
+        "confirmed" in states or all(state == "rejected" for state in states))}
     confirmed = {index for index, events in event_map.items() if events and all(event in terminal for event in events)}
     for index, events in event_map.items():
-        receipts = [{"chat": row["target"]["chat"], "id": row["message_id"]} for row in deliveries
-                    if row["event_id"] in events and row["status"] == "confirmed" and row["message_id"]
+        receipts = [{"chat": row["target"]["chat"], "id": row["message_id"]} for event in dict.fromkeys(events) for row in deliveries.get(event, ())
+                    if row["status"] == "confirmed" and row["message_id"]
                     and row["target"].get("editable")
                     and row["target"].get("route") != "personal" and row["target"].get("type") == "telegram"]
         for receipt in receipts:
