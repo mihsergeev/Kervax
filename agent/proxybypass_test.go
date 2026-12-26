@@ -333,29 +333,37 @@ func TestProbeSiteProxyBypass(t *testing.T) {
 
 // Молчащий сайт не задерживает остальные
 func TestSiteProbesParallel(t *testing.T) {
+	port := freePort(t)
+	withProbePort(t, port)
+	l, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatal(err)
+	}
 	hold := make(chan struct{})
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host == "slow.test" {
+	asked := make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Host, "slow.test:") {
+			asked <- struct{}{}
 			<-hold
 		}
 	}))
-	defer slow.Close()
+	srv.Listener.Close()
+	srv.Listener = l
+	srv.Start()
+	defer srv.Close()
 	defer close(hold)
-	oldLoad := proxyRoutesLoad
-	addr := strings.TrimPrefix(slow.URL, "http://")
-	proxyRoutesLoad = func() []proxyRoute {
-		return []proxyRoute{{hosts: []string{"slow.test", "fast.test"}, proxy: "nginx", scheme: "http", addr: addr, name: "x"}}
-	}
-	proxyRoutesCache = nil
-	t.Cleanup(func() { proxyRoutesLoad, proxyRoutesCache = oldLoad, nil })
-	list := []siteProbe{{ID: 9001, URL: "http://slow.test:81/", TimeoutMs: 8000, Interval: 60}, {ID: 9002, URL: "http://fast.test:81/", TimeoutMs: 8000, Interval: 60}}
-	runSiteProbes(list)
+	runSiteProbes([]siteProbe{{ID: 9001, URL: "http://slow.test:" + port + "/", TimeoutMs: 8000, Interval: 60},
+		{ID: 9002, URL: "http://fast.test:" + port + "/", TimeoutMs: 8000, Interval: 60}})
+	<-asked
 	for i := 0; i < 30; i++ {
 		time.Sleep(100 * time.Millisecond)
 		siteMu.Lock()
-		_, ok := siteLast[9002]
+		r, ok := siteLast[9002]
 		siteMu.Unlock()
 		if ok {
+			if r.Code != 200 {
+				t.Errorf("%+v", r)
+			}
 			return
 		}
 	}
