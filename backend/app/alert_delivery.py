@@ -293,6 +293,19 @@ async def _episode_fires(session, row) -> tuple[list, bool]:
     return fires, said
 
 
+async def _cancelled_here(session, row) -> bool:
+    """Отбой получателю, которому тревогу отменили (заглушили, пока его канал лежал), хотя до других она
+    дошла: "восстановилось" о том, чего он не слышал."""
+    if not row.get("stream_key"):
+        return False
+    fires, _said = await _episode_fires(session, row)
+    jobs = list(await session.scalars(select(NotificationDelivery).where(
+        NotificationDelivery.event_id.in_([event.id for event in fires]),
+        NotificationDelivery.recipient_key == row["recipient_key"])))
+    return bool(jobs) and all(job.status == "superseded" and not job.uncertain_count
+                              and not (job.target or {}).get("superseded_by") for job in jobs)
+
+
 async def _unsaid_recovery(session, row, message, source) -> bool:
     """Отбой, а сама беда до чата не дошла: пока ждала очереди, сервер перевели в тихий режим и ее
     отменили. Режим с тех пор могли вернуть. Отбой об аварии уходит. Так же - если тревогу отменили
@@ -391,7 +404,8 @@ async def _source_policy(session, row, message, now):
     if source is None:
         return True
     if recovery:
-        return not (isinstance(source, Server) and await _unsaid_recovery(session, row, message, source))
+        return not await _cancelled_here(session, row) and not (
+            isinstance(source, Server) and await _unsaid_recovery(session, row, message, source))
     kind, level = message.kind, int(row.get("level") or 0)
     permanent = set(source.alert_mutes or [])
     if collector._muted(kind, level, permanent):
