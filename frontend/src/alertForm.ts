@@ -24,11 +24,14 @@ export function afterSave(f: AlertForm, sent: AlertForm, fresh: AlertForm): { f:
   return { f: rebase(f, sent, fresh), base }
 }
 
+// чат, который проверяют, за это время убрали в другом месте: слать в него уже нечего
+export const chatStays = (chat: string, fresh: AlertRoutes): boolean =>
+  fresh.chats.some((c) => c.chat.trim() === chat.trim())
+
 // чаты, которые правили здесь, а в другом месте за это время убрали: правка не записана
 export function goneRoutes(sent: AlertRoutes, base: AlertRoutes, fresh: AlertRoutes): AlertRoute[] {
-  const has = (r: AlertRoutes, chat: string) => r.chats.some((c) => c.chat.trim() === chat.trim())
   return sent.chats.filter((c) => {
     const was = base.chats.find((b) => b.chat === c.chat)
-    return !!was && !same(was, c) && !has(fresh, c.chat)
+    return !!was && !same(was, c) && !chatStays(c.chat, fresh)
   })
 }

@@ -44,6 +44,7 @@ def test_alerts_form_does_not_drop_chats_added_elsewhere(result):
     assert a["shown"] == ["-1", "-2", "-3"]
     assert (a["late"], a["lateBase"]) == (2, ["-1", "-2"])
     assert (a["gone"], a["notGone"]) == (["-1"], 0)
+    assert a["stays"] == [True, True, False]
 
 
 def test_queue_threshold_is_put_over_the_stored_ones():

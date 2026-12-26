@@ -3,7 +3,7 @@
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
-import { afterSave, alertPatch, goneRoutes, type AlertForm } from '../src/alertForm'
+import { afterSave, alertPatch, chatStays, goneRoutes, type AlertForm } from '../src/alertForm'
 import { ApiError, checkToForm, checksOverview, noAnswer, type AllowEntry, type CheckForm, type Server } from '../src/api'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
@@ -65,6 +65,8 @@ const alerts = {
   lateBase: afterSave(whileSaving, edited, written).base.routes.chats.map((c) => c.chat),
   gone: goneRoutes(edited.routes, alertBase.routes, withChats(chatOf('-2', ['b'])).routes).map((c) => c.chat),
   notGone: goneRoutes(edited.routes, alertBase.routes, withChats(chatOf('-1', ['a', 'x'])).routes).length,
+  // чат, который проверяют: остался или убран в другом месте; пробелы в поле - тот же чат
+  stays: ['-1', '-2 ', '-3'].map((c) => chatStays(c, withChats(chatOf('-1', ['a']), chatOf('-2', ['b'])).routes)),
 }
 
 const mon = {

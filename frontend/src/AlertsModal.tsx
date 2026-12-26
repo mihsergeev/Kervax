@@ -18,7 +18,7 @@ import {
   type ServerAlertRules as Rules,
 } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
-import { afterSave, alertPatch, goneRoutes, type AlertForm } from './alertForm'
+import { afterSave, alertPatch, chatStays, goneRoutes, type AlertForm } from './alertForm'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
 import { uiLocale, useI18n } from './i18n'
 import { backendFor } from './backendText'
@@ -163,17 +163,24 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
   const dirtySite = site !== null && !same(site.rules, saved.site)
   const dirty = dirtyF || dirtySrv || dirtySite
 
-  // Сохраняет каналы и возвращает актуальный конфиг
-  async function persist(): Promise<AlertConfig> {
+  // Сохраняет каналы и возвращает актуальный конфиг. Правка чата, который за это время убрали в другом
+  // месте, не записана: об этом говорят все три кнопки, "Сохранить" и обе "Проверить"
+  async function persist(): Promise<{ c: AlertConfig; gone: string }> {
     if (!f || !base) throw new Error(t('загрузка…'))
     const c = await putAlerts(alertPatch(f, base))
     loaded(c, f)
-    return c
+    const lost = goneRoutes(f.routes, base.routes, c.routes)
+    return {
+      c,
+      gone: lost.length
+        ? t('Сохранено, кроме чата группы «{name}»: его за это время убрали в другом месте.', { name: lost.map((x) => x.name || x.chat).join(', ') })
+        : '',
+    }
   }
 
   // все сразу: каналы и правила, что из этого менялось
-  async function saveAll(): Promise<AlertConfig> {
-    const c = dirtyF || !cfg ? await persist() : cfg
+  async function saveAll(): Promise<{ c: AlertConfig; gone: string }> {
+    const res = dirtyF || !cfg ? await persist() : { c: cfg, gone: '' }
     if (srv && saved.srv && dirtySrv) {
       const r = await putServerAlertRules(changedFields(srv.rules, saved.srv))
       setSrv((x) => (x ? { ...r, rules: rebase(x.rules, srv.rules, r.rules) } : r))
@@ -184,7 +191,7 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
       setSite((x) => (x ? { ...r, rules: rebase(x.rules, site.rules, r.rules) } : r))
       setSaved((s) => ({ ...s, site: r.rules }))
     }
-    return c
+    return res
   }
 
   // пауза копий в основной чат - сразу, без "Сохранить": несохраненное в форме не трогаем
@@ -199,9 +206,19 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
   }
 
   // проверка чата по группам: сначала сохраняем каналы, чтобы чат и его группы уже были
-  async function testRoute(chat: string): Promise<string> {
+  // null - проверять нечего: чат за это время убрали в другом месте, и из формы он уже ушел
+  async function testRoute(chat: string): Promise<string | null> {
+    setErr(null)
+    setMsg(null)
     try {
-      if (dirtyF) await persist()
+      if (dirtyF) {
+        const { c, gone } = await persist()
+        if (gone) setErr(gone)
+        if (!chatStays(chat, c.routes)) {
+          if (!gone) setErr(t('Чат {chat} убрали в другом месте, проверять нечего.', { chat }))
+          return null
+        }
+      }
       const r = await testAlertRoute(chat)
       return r.sent ? '' : sendErrors(r.errors) || t('Не отправлено — проверьте настройки.')
     } catch (e) {
@@ -215,10 +232,8 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     setErr(null)
     setMsg(null)
     try {
-      const c = await saveAll()
-      const gone = f && base ? goneRoutes(f.routes, base.routes, c.routes) : []
-      if (gone.length)
-        setErr(t('Сохранено, кроме чата группы «{name}»: его за это время убрали в другом месте.', { name: gone.map((x) => x.name || x.chat).join(', ') }))
+      const { gone } = await saveAll()
+      if (gone) setErr(gone)
       else setMsg(t('Сохранено.'))
     } catch (e) {
       fail(e)
@@ -233,14 +248,15 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     setErr(null)
     setMsg(null)
     try {
-      const c = await saveAll()
+      const { c, gone } = await saveAll()
       if (!c.enabled) {
-        setErr(t('Заполните Telegram (токен и Chat ID) или Webhook.'))
+        setErr([gone, t('Заполните Telegram (токен и Chat ID) или Webhook.')].filter(Boolean).join(' '))
         return
       }
       const r = await testAlerts()
-      if (r.sent) setMsg(t('Тестовое уведомление отправлено.'))
-      else setErr(sendErrors(r.errors) || t('Не отправлено — проверьте настройки.'))
+      if (r.sent && !gone) setMsg(t('Тестовое уведомление отправлено.'))
+      else setErr([gone, r.sent ? t('Тестовое уведомление отправлено.')
+        : sendErrors(r.errors) || t('Не отправлено — проверьте настройки.')].filter(Boolean).join(' '))
     } catch (e) {
       fail(e)
     } finally {
@@ -810,10 +826,11 @@ function RoutesForm({
   groups: AlertConfig['route_groups']
   state: AlertConfig['routes_state']
   onChange: (r: AlertRoutes) => void
-  onTest: (chat: string) => Promise<string>
+  onTest: (chat: string) => Promise<string | null>
 }) {
   const { t, lang } = useI18n()
-  const [tested, setTested] = useState<Record<number, string>>({})
+  // итог проверки - у самого чата, а не у его места в списке: чат убрали или добавили, и места сдвинулись
+  const [tested, setTested] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState<number | null>(null)
   const setChat = (i: number, p: Partial<AlertRoute>) =>
     onChange({ ...routes, chats: routes.chats.map((c, j) => (j === i ? { ...c, ...p } : c)) })
@@ -822,8 +839,9 @@ function RoutesForm({
   const names = (all: string[], mine: string[]) => [...all, ...mine.filter((g) => !all.includes(g))]
   const test = async (i: number) => {
     setBusy(i)
-    const err = await onTest(routes.chats[i].chat)
-    setTested((x) => ({ ...x, [i]: err || 'ok' }))
+    const chat = routes.chats[i].chat.trim()
+    const err = await onTest(chat)
+    if (err !== null) setTested((x) => ({ ...x, [chat]: err || 'ok' }))
     setBusy(null)
   }
   const pick = (i: number, field: 'server_groups' | 'site_groups', all: string[]) => {
@@ -881,7 +899,7 @@ function RoutesForm({
             <span className="muted small">{t('Группы сайтов')}</span>
             <div className="al-chips">{pick(i, 'site_groups', groups.sites)}</div>
           </div>
-          {state[c.chat] && !tested[i] && (
+          {state[c.chat] && !tested[c.chat.trim()] && (
             <p className="form-error small">
               {t('Последнее сообщение чат не принял ({at}): {err}. Такие алерты уходят в основной чат.', {
                 at: new Date(state[c.chat].at).toLocaleString(uiLocale()),
@@ -890,8 +908,8 @@ function RoutesForm({
               })}
             </p>
           )}
-          {tested[i] && tested[i] !== 'ok' && <p className="form-error small">{tested[i]}</p>}
-          {tested[i] === 'ok' && <p className="form-ok small">{t('Проверочное сообщение отправлено.')}</p>}
+          {tested[c.chat.trim()] && tested[c.chat.trim()] !== 'ok' && <p className="form-error small">{tested[c.chat.trim()]}</p>}
+          {tested[c.chat.trim()] === 'ok' && <p className="form-ok small">{t('Проверочное сообщение отправлено.')}</p>}
         </div>
       ))}
       {/* больше 20 чатов бэкенд не принимает */}
