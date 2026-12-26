@@ -331,7 +331,8 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # No quoting means the same to both, so a value goes in only when it holds nothing either of
 # them would interpret: no quotes, $, `, \, ;, spaces or ~. The panel generates letters and
 # digits; the wider set covers passwords of older layouts.
-secret_ok() { [[ "$1" =~ ^[A-Za-z0-9+/=_.,:@%-]{8,256}$ ]]; }
+# the length apart: musl allows no repeat above 255, and in Alpine every password was refused
+secret_ok() { [ "${#1}" -le 256 ] && [[ "$1" =~ ^[A-Za-z0-9+/=_.,:@%-]{8,}$ ]]; }
 REPO_URL_RE='^rest:https?://([A-Za-z0-9._-]+:[A-Za-z0-9._%+=-]+@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._-]+)*/?$'
 repo_url_ok() { [ "${#1}" -le 512 ] && [[ "$1" =~ $REPO_URL_RE ]]; }
 # the host of rest:http(s)://[user:pass@]host[:port]/repo, without brackets for IPv6

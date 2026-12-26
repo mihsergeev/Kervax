@@ -591,7 +591,8 @@ valid_name() {
 }
 # The repository password goes into the prune env, which root sources every night, and back to
 # the client's env (read by systemd and by bash). Only characters neither of them interprets.
-secret_ok() { [[ "$1" =~ ^[A-Za-z0-9+/=_.,:@%-]{8,256}$ ]]; }
+# the length apart: musl allows no repeat above 255, and in Alpine every password was refused
+secret_ok() { [ "${#1}" -le 256 ] && [[ "$1" =~ ^[A-Za-z0-9+/=_.,:@%-]{8,}$ ]]; }
 # the htpasswd password is also the password in the client's rest: URL - URL-safe characters only
 hpass_ok() { [[ "$1" =~ ^[A-Za-z0-9._~-]{8,128}$ ]]; }
 # a DNS name for the certificate SAN
