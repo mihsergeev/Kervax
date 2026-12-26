@@ -1,10 +1,12 @@
 """The independent host watchdog also stays concise and never dumps stage diagnostics."""
 from pathlib import Path
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -19,7 +21,8 @@ def test_watchdog_short_alarm_persistent_debounce_and_recovery(tmp_path, problem
     bindir.mkdir()
     capture, state, heartbeat = (tmp_path/name for name in ('sent.txt', 'state', 'heartbeat'))
     for name, body in {
-        'curl': '#!/bin/sh\nfor arg in "$@"; do case "$arg" in text=*) printf "%s\\n" "${arg#text=}" >> "$CAPTURE";; esac; done\n',
+        'curl': '#!/bin/sh\nfor arg in "$@"; do case "$arg" in text=*) printf "%s\\n" "${arg#text=}" >> "$CAPTURE";; esac; done\n'
+                'printf "200 180"\n',
         'hostname': '#!/bin/sh\nprintf "panel-fixture\\n"\n',
     }.items():
         path = bindir/name
@@ -55,10 +58,148 @@ def test_watchdog_short_alarm_persistent_debounce_and_recovery(tmp_path, problem
     assert 'back to normal' in capture.read_text(encoding='utf-8')
 
 
+def test_watchdog_sends_again_what_no_channel_took(tmp_path):
+    """One attempt used to be all: with the network down at that moment the alarm was never sent."""
+    bash = shutil.which('bash')
+    if not bash:
+        pytest.skip('Bash is required')
+    bindir = tmp_path/'bin'
+    bindir.mkdir()
+    curl = bindir/'curl'
+    # no connection: the request did not leave the host
+    curl.write_text('#!/bin/sh\n[ ! -e "$DOWN" ] || { printf "000 0"; exit 7; }\n'
+                    'for a in "$@"; do case "$a" in text=*) printf "%s\\n" "${a#text=}" >> "$CAPTURE";; esac; done\nprintf "200 180"\n',
+                    encoding='utf-8', newline='\n')
+    curl.chmod(0o755)
+    capture, down, heartbeat = (tmp_path/n for n in ('sent.txt', 'down', 'heartbeat'))
+    env = {**os.environ, 'PATH': str(bindir)+os.pathsep+os.environ['PATH'], 'CAPTURE': capture.as_posix(),
+           'DOWN': down.as_posix(), 'KERVAX_HEARTBEAT': heartbeat.as_posix(),
+           'KERVAX_WD_STATE': (tmp_path/'state').as_posix(), 'KERVAX_WD_STRIKES': '2'}
+
+    def run(age):
+        heartbeat.write_text(f'ts={int(time.time())-age}\nalerts_ok=1\ntg_token=fixture\ntg_chat=1\n', encoding='utf-8')
+        subprocess.run([bash, str(Path(__file__).parents[2]/'ops/panel-watchdog.sh')], env=env, check=True, timeout=20)
+        return capture.read_text(encoding='utf-8').splitlines() if capture.exists() else []
+
+    down.touch()
+    for _ in range(3):
+        assert run(5000) == []
+    down.unlink()
+    assert len(run(5000)) == 1
+    assert len(run(5000)) == 1
+    down.touch()
+    assert len(run(0)) == 1
+    down.unlink()
+    sent = run(0)
+    assert len(sent) == 2 and 'back to normal' in sent[1]
+
+
+class Hook:
+    """A real webhook on this host: keeps the texts it got and answers with `code`, or later than curl waits."""
+
+    def __init__(self):
+        hook = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hook.got.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['text'])
+                if hook.code == 'slow':
+                    time.sleep(3)
+                    return
+                self.send_response(hook.code)
+                if hook.code == 302: self.send_header('Location', '/elsewhere')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args): pass
+
+        self.got, self.code = [], 200
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.handle_error = lambda *args: None
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def watchdog(tmp_path):
+    """run(down, minute) with the real curl, a real webhook and a clock of its own; the state file is watchdog.state."""
+    bash = shutil.which('bash')
+    if sys.platform != 'linux' or not bash or not shutil.which('curl'):
+        pytest.skip('Bash and curl are required')
+    hook, bindir, heartbeat = Hook(), tmp_path/'bin', tmp_path/'heartbeat'
+    bindir.mkdir()
+    script = tmp_path/'watchdog.sh'     # the same script with a shorter wait for an answer
+    text = (Path(__file__).parents[2]/'ops/panel-watchdog.sh').read_text(encoding='utf-8')
+    assert text.count('--max-time 15') == 1
+    script.write_text(text.replace('--max-time 15', '--max-time 1'), encoding='utf-8', newline='\n')
+    (bindir/'date').write_text('#!/bin/sh\necho "$FAKE_NOW"\n', encoding='utf-8', newline='\n')
+    (bindir/'date').chmod(0o755)
+    hook.state, hook.port = tmp_path/'state', hook.server.server_address[1]
+
+    def run(down, minute):
+        now = 1800000000+minute*60
+        heartbeat.write_text(f'ts={now-(5000 if down else 0)}\nalerts_ok=1\npanel=p\nwebhook=http://127.0.0.1:{hook.port}/x\n', encoding='utf-8')
+        subprocess.run([bash, str(script)], check=True, timeout=30, env={
+            **os.environ, 'PATH': str(bindir)+os.pathsep+os.environ['PATH'], 'FAKE_NOW': str(now), 'no_proxy': '*',
+            'KERVAX_HEARTBEAT': str(heartbeat), 'KERVAX_WD_STATE': str(hook.state), 'KERVAX_WD_STRIKES': '2'})
+        return len(hook.got)
+
+    hook.run = run
+    yield hook
+    hook.server.shutdown()
+
+
+@pytest.mark.parametrize('code', [500, 404, 302, 'slow'])
+def test_watchdog_does_not_flood_a_webhook_that_takes_the_message_and_answers_with_an_error(watchdog, code):
+    """Was: the same alarm on every run, and no recovery after it, because the alarm was never counted as sent."""
+    watchdog.code = code
+    assert [watchdog.run(True, 5*n) for n in range(12)] == [0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+    assert watchdog.run(True, 74) == 3 and watchdog.run(True, 75) == 4 and watchdog.run(True, 80) == 4    # once an hour
+    assert all('no heartbeat' in text for text in watchdog.got)
+    # the recovery follows an alarm nobody confirmed, under the same limit
+    assert [watchdog.run(False, 85+5*n) for n in range(5)] == [5, 6, 7, 7, 7]
+    assert all('back to normal' in text for text in watchdog.got[4:])
+    # a new failure is a new alarm, at once
+    watchdog.code = 200
+    assert [watchdog.run(True, 110+5*n) for n in range(4)] == [7, 8, 8, 8]
+    assert watchdog.run(False, 130) == 9 and watchdog.run(False, 135) == 9
+    assert watchdog.state.read_text().split() == ['ok', '0', '0', str(watchdog.state.read_text().split()[3])]
+
+
+def test_watchdog_gives_up_an_unconfirmed_recovery_after_a_day(watchdog):
+    assert watchdog.run(True, 0) == 0 and watchdog.run(True, 5) == 1
+    watchdog.code = 500
+    for hour in range(40): watchdog.run(False, 60+hour*60)
+    assert len(watchdog.got) == 1+27
+    assert watchdog.state.read_text().splitlines()[0] == 'ok'
+
+
+def test_watchdog_sends_as_soon_as_the_network_is_back(watchdog):
+    """A request that did not leave reached nobody: no limit for it, and no recovery of an alarm nobody saw."""
+    port, watchdog.port = watchdog.port, 1
+    assert [watchdog.run(True, 5*n) for n in range(8)] == [0]*8
+    watchdog.port = port
+    assert watchdog.run(True, 40) == 1
+    watchdog.port = 1
+    watchdog.run(False, 45)
+    watchdog.port = port
+    assert watchdog.run(False, 50) == 2 and 'back to normal' in watchdog.got[1]
+    watchdog.port = 1
+    assert [watchdog.run(True, 55), watchdog.run(True, 60), watchdog.run(False, 65)] == [2, 2, 2]
+    watchdog.port = port
+    assert watchdog.run(False, 70) == 2
+
+
+@pytest.mark.parametrize('state,down,sent', [('problem\n7\n', True, 0), ('problem\n7\n', False, 1), ('ok\n1\n', True, 1),
+                                             ('ok\n0\n', False, 0), ('', True, 0), ('x[$(id)]\n1\ny\n-1\n', True, 1)])
+def test_watchdog_reads_the_state_file_of_two_lines(watchdog, state, down, sent):
+    watchdog.state.write_text(state)
+    assert watchdog.run(down, 0) == sent
+
+
 # argv of a curl call, then the lines of its config from stdin (-K -) as cfg:<line>
 CURL_STUB = ('#!/bin/sh\nprintf "%s\\n" "$@" >> "$ARGS"\n'
              'k=""; for a in "$@"; do [ "$k" = -K ] && [ "$a" = - ] && sed "s/^/cfg:/" >> "$ARGS"; k=$a; done\n'
-             'printf "==\\n" >> "$ARGS"\n')
+             'printf "==\\n" >> "$ARGS"\nprintf "200 180"\n')
 
 
 def _url(call):
@@ -158,7 +299,7 @@ def test_watchdog_symlinked_heartbeat_counts_as_missing(tmp_path):
     calls = _watchdog_curl_calls(tmp_path, {
         'alerts_ok': 1, 'tg_token': '123456:TEST-token', 'tg_chat': '-1001234567890'}, link=True, rc=1)
     assert calls == []
-    assert (tmp_path/'state').read_text(encoding='utf-8').splitlines() == ['problem', '1']
+    assert (tmp_path/'state').read_text(encoding='utf-8').splitlines()[:2] == ['problem', '1']
 
 
 @pytest.mark.parametrize('token,chat', [('-o/tmp/x', '-1001234567890'), ('123456:TEST-token', '-100 123'),
@@ -271,7 +412,7 @@ def test_watchdog_without_a_heartbeat_fails_loudly(tmp_path):
     assert p.returncode == 1
     assert calls == []
     assert 'no heartbeat' in syslog and 'kervax-watchdog' in syslog
-    assert (tmp_path/'state').read_text(encoding='utf-8').splitlines() == ['problem', '1']
+    assert (tmp_path/'state').read_text(encoding='utf-8').splitlines()[:2] == ['problem', '1']
 
 
 def test_watchdog_looks_in_the_usual_places_in_the_order_of_the_backup_scripts():

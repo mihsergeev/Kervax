@@ -3,17 +3,47 @@ import shutil
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 
+import bcrypt
 import httpx
 import pytest
 
 from app import config
 
+# bcrypt с рабочей стоимостью - четверть секунды процессора на создание админа и столько же на вход
+# почти в каждом тесте; что панель хеширует с обычной стоимостью, проверяет test_password_cost.py
+_real_gensalt = bcrypt.gensalt
+bcrypt.gensalt = lambda rounds=4, prefix=b"2b": _real_gensalt(4, prefix)
+
+# pytest -n: у каждого процесса своя база <имя>_gw<N>, иначе они пересоздавали бы схему друг другу
+if os.environ.get("KERVAX_TEST_PG") and os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ["KERVAX_TEST_PG"] += "_" + os.environ["PYTEST_XDIST_WORKER"]
+
 
 @pytest.fixture
-async def client(tmp_path, monkeypatch) -> AsyncIterator[httpx.AsyncClient]:
+def usual_password_cost(monkeypatch):
+    monkeypatch.setattr(bcrypt, "gensalt", _real_gensalt)
+
+
+@pytest.fixture(scope="session")
+def _empty_sqlite(tmp_path_factory):
+    """Пустая база со всей схемой: тест берет ее копию, а не создает 48 таблиц заново."""
+    from sqlalchemy import create_engine
+
+    from app import models  # noqa: F401 - таблицы в Base.metadata
+    from app.db import Base
+
+    path = tmp_path_factory.mktemp("schema") / "empty.db"
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    return path
+
+
+@pytest.fixture
+async def client(tmp_path, monkeypatch, _empty_sqlite) -> AsyncIterator[httpx.AsyncClient]:
     # KERVAX_TEST_PG=postgresql+asyncpg://... - те же тесты на PostgreSQL (CI, job migrations):
     # SQLite не ловит aware datetime, JSON-операции и сдвиг sequence после вставки с явным id.
-    # База одна на прогон, поэтому без -n, и перед каждым тестом схема создается заново
+    # База одна на процесс, и перед каждым тестом схема создается заново
     pg = os.environ.get("KERVAX_TEST_PG", "")
     db_path = (tmp_path / "test.db").as_posix()
     monkeypatch.setenv("KERVAX_DB_URL", pg or f"sqlite+aiosqlite:///{db_path}")
@@ -27,13 +57,18 @@ async def client(tmp_path, monkeypatch) -> AsyncIterator[httpx.AsyncClient]:
 
     from app.bootstrap import ensure_admin
     from app.db import Base
+    from app import panel_errors
     from app.main import create_app
 
+    # база новая, а повтор той же ошибки журнал 5 секунд не пишет - по памяти процесса, то есть и чужого теста
+    panel_errors.reset()
     app = create_app()
-    async with app.state.engine.begin() as conn:
-        if pg:
+    if pg:
+        async with app.state.engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(Base.metadata.create_all)
+    else:
+        shutil.copyfile(_empty_sqlite, db_path)
     await ensure_admin(app.state.session_factory, config.get_settings())
 
     transport = httpx.ASGITransport(app=app)
@@ -140,6 +175,16 @@ def _awk_is_mawk() -> bool:
 
     r = subprocess.run(["awk", "-W", "version"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     return (r.stdout + r.stderr).lstrip().startswith("mawk")
+
+
+def pytest_ignore_collect(collection_path, config):
+    """KERVAX_TEST_PART=2/3: только файлы этой части полного набора (tests/parts.py)."""
+    part = os.environ.get("KERVAX_TEST_PART")
+    if part and collection_path.name.startswith("test_") and collection_path.suffix == ".py":
+        from tests.parts import files_of
+
+        return True if collection_path.name not in files_of(part) else None
+    return None
 
 
 def pytest_sessionstart(session):

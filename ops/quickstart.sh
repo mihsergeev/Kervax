@@ -57,6 +57,11 @@ NO_DUMP=0
 REPO=https://github.com/mihsergeev/Kervax.git
 CADDY_DIR="${KERVAX_CADDY_DIR:-/srv/caddy}"
 
+# compose takes a variable of the shell over the same line of .env, and this script goes by .env alone: KERVAX_VERSION
+# left there would start other images than the ones written into .env. The other two are compared with .env below
+ENV_LIST=${COMPOSE_FILE:-}; ENV_PROJECT=${COMPOSE_PROJECT_NAME:-}
+unset KERVAX_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain) DOMAIN="$2"; shift 2 ;;
@@ -153,6 +158,11 @@ esac
 # A panel published without caddy (behind a proxy of your own, or straight on a port) has no compose.caddy.yml
 # in COMPOSE_FILE. This script would add it: caddy takes 80/443 and the port of the panel closes.
 OLD_LIST=$(env_get COMPOSE_FILE)
+if [ -f "$DIR/.env" ] && [ -n "$ENV_LIST" ] && [ "$ENV_LIST" != "$OLD_LIST" ]; then
+    die "COMPOSE_FILE=$ENV_LIST is set in the environment, and $DIR/.env has ${OLD_LIST:-no such line}. This script goes by .env:
+  files named only in the environment (another place of the database, say) would be left out. Nothing was changed.
+  If the panel runs with them: write COMPOSE_FILE=$ENV_LIST into $DIR/.env. If not: unset COMPOSE_FILE. Then run this again"
+fi
 case "$OLD_LIST" in
     *[!A-Za-z0-9._/:@+=,-]*) die "COMPOSE_FILE in $DIR/.env has characters this script cannot pass on: $OLD_LIST
   Use plain file names separated by colons. Nothing was changed" ;;
@@ -210,7 +220,9 @@ if command -v docker >/dev/null 2>&1; then
     say "Docker is already installed: $(docker --version)"
 else
     say "Installing Docker"
-    curl -fsSL https://get.docker.com | sh >/dev/null || die "could not install Docker"
+    # the status of the pipe is that of sh: an empty script (get.docker.com out of reach) is a success
+    curl -fsSL https://get.docker.com | sh >/dev/null && command -v docker >/dev/null 2>&1 ||
+        die "could not install Docker: is get.docker.com reachable? Install Docker yourself and run this again"
     echo "  $(docker --version)"
 fi
 docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (the compose plugin)"
@@ -229,6 +241,12 @@ esac
 # data stayed in the first directory. Checked before anything is changed.
 name=$(env_get COMPOSE_PROJECT_NAME)
 [ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
+if [ -f "$DIR/.env" ] && [ -n "$ENV_PROJECT" ] && [ "$ENV_PROJECT" != "$name" ]; then
+    die "COMPOSE_PROJECT_NAME=$ENV_PROJECT is set in the environment, and by $DIR/.env the project is '$name'. This script goes by
+  .env and would start the panel under that name, next to the containers of the other one. Nothing was changed.
+  If the panel runs as '$ENV_PROJECT': add the line COMPOSE_PROJECT_NAME=$ENV_PROJECT to $DIR/.env.
+  If not: unset COMPOSE_PROJECT_NAME. Then run this again"
+fi
 other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
     --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | grep . | sort -u || true)
 here=$(readlink -f "$DIR" || echo "$DIR")
@@ -458,7 +476,7 @@ services:
         kervax.deps-epoch: ${KERVAX_DEPS_EPOCH:-}
       dockerfile_inline: |
         FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
-        FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
+        FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
         COPY --from=xcaddy /usr/bin/xcaddy /usr/bin/xcaddy
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
@@ -524,6 +542,7 @@ caddy_ours() {
     image: wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848
         FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy
         FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+        FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
               --replace golang.org/x/net=golang.org/x/net@v0.62.0
               --replace golang.org/x/net=golang.org/x/net@v0.64.0 \
               --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
@@ -619,9 +638,16 @@ else
     else
         caddy_build="--build"
     fi
-    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null && rm -f compose.yml.prev); }
+    # the compose project of the caddy that is there, running or stopped: started once with COMPOSE_PROJECT_NAME
+    # in the environment it is not 'caddy', and a plain up would create a second pair next to it on the same ports
+    caddy_project=$(for all in '' -a; do
+        docker ps $all --filter "label=com.docker.compose.project.working_dir=$CADDY_DIR" \
+            --filter label=com.docker.compose.service=caddy --format '{{.Label "com.docker.compose.project"}}'
+    done 2>/dev/null | head -n 1)
+    caddy_compose() { (cd "$CADDY_DIR" && docker compose ${caddy_project:+-p "$caddy_project"} "$@" </dev/null >/dev/null); }
+    caddy_up() { caddy_compose up -d --no-build && rm -f "$CADDY_DIR/compose.yml.prev"; }
     # built from the new file before it takes the place of the old one: a run cut short here builds again next time
-    caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
+    caddy_make() { [ -z "$caddy_build" ] || caddy_compose -f compose.yml.new build; }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
         say "caddy-docker-proxy in $CADDY_DIR is up to date"
         # a run cut short after the build left the container on the previous image; otherwise nothing changes
@@ -632,7 +658,7 @@ else
         if ! { caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; }; then
             rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
-            (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
+            caddy_compose up -d 2>/dev/null || true
             say "WARNING: caddy could not be updated, the previous one stays"
             echo "  Its file is back in $CADDY_DIR/compose.yml. The panel is installed all the same;"
             echo "  run this script again later to update caddy."
@@ -663,34 +689,61 @@ stable_tags() {                # stable tags of the repository, highest first
         | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
         | sort -t . -k 1.2,1nr -k 2,2nr -k 3,3nr
 }
-published() {                  # both images of release $1 are in the registry
-    docker manifest inspect "$IMAGES/kervax-backend:${1#v}" >/dev/null 2>&1 &&
-        docker manifest inspect "$IMAGES/kervax-frontend:${1#v}" >/dev/null 2>&1
+# 0 - both images of release $1 are in the registry, 1 - the registry says there is no such image,
+# 2 - it did not answer in three tries, 3 - it refused access: these two say nothing about the release
+published() {
+    for image in kervax-backend kervax-frontend; do
+        try=1
+        until REG_ERR=$(docker manifest inspect "$IMAGES/$image:${1#v}" 2>&1 >/dev/null); do
+            case "$REG_ERR" in
+                *"manifest unknown"*|*"no such manifest"*) return 1 ;;
+                *denied*|*nauthorized*|*"authentication required"*) return 3 ;;
+            esac
+            [ "$try" -lt 3 ] || return 2
+            try=$((try + 1))
+            sleep 5
+        done
+    done
+}
+registry_failed() {            # $1 - the code of published
+    [ "$1" != 3 ] || die "${IMAGES%%/*} refused access to $IMAGES: $REG_ERR
+  The images of the panel are public there, so it is most likely an old login: docker logout ${IMAGES%%/*} (as root).
+  For a closed registry of your own: docker login ${IMAGES%%/*} (as root). Then run this again. The panel was not touched"
+    die "${IMAGES%%/*} did not answer in three tries: $REG_ERR
+  Run this again later, or build from source: --build. The panel was not touched"
 }
 # ver_lt A B: version A (without v) is lower than B, by numbers; pre-release suffixes are ignored
 ver_lt() {
     [ "${1%%-*}" != "${2%%-*}" ] &&
         [ "$(printf '%s\n%s\n' "${1%%-*}" "${2%%-*}" | sort -t . -k 1,1n -k 2,2n -k 3,3n | head -n 1)" = "${1%%-*}" ]
 }
+SKIPPED=""
 if [ -n "$VERSION" ]; then
     TAG="v${VERSION#v}"
     # the whole value, not line by line: a newline would smuggle anything past grep
     case "$TAG" in *[!0-9A-Za-z.-]*) TAG="" ;; esac
     printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' \
         || die "--version must look like vX.Y.Z"
-    [ "$BUILD" = 1 ] || published "$TAG" || die "the images of $TAG are not in $IMAGES (not published yet, or is ghcr.io out of reach?).
+    rc=0
+    [ "$BUILD" = 1 ] || published "$TAG" || rc=$?
+    [ "$rc" -lt 2 ] || registry_failed "$rc"
+    [ "$rc" = 0 ] || die "the images of $TAG are not in $IMAGES (not published yet?).
   Pick another release, wait a few minutes after a fresh tag, or build from source: --build"
 else
     TAG=""
     n=0
     for t in $(stable_tags); do
-        if [ "$BUILD" = 1 ] || published "$t"; then TAG=$t; break; fi
+        rc=0
+        [ "$BUILD" = 1 ] || published "$t" || rc=$?
+        [ "$rc" -lt 2 ] || registry_failed "$rc"
+        if [ "$rc" = 0 ]; then TAG=$t; break; fi
         echo "  $t: its images are not in $IMAGES (yet), looking at the previous release"
+        SKIPPED=${SKIPPED:-$t}
         n=$((n + 1))
         [ "$n" -lt 5 ] || break
     done
-    [ -n "$TAG" ] || [ "$n" = 0 ] || die "none of the latest $n releases has its images in $IMAGES: is ghcr.io reachable?
-  Or build from source: --build"
+    [ -n "$TAG" ] || [ "$n" = 0 ] || die "none of the latest $n releases has its images in $IMAGES
+  Build from source: --build"
     [ -n "$TAG" ] || die "could not get the releases from github.com: is it reachable? Or pass --version vX.Y.Z"
 fi
 if [ -d "$DIR/.git" ]; then
@@ -936,6 +989,10 @@ pre_upgrade_dump() {
         die "$dd belongs to another user: give it to $(id -un) or move it away. $stay"
     fi
     chmod 700 "$dd"
+    # what a killed run left half-written: it takes the room the next dump needs
+    for f in "$dd"/.pre-upgrade.??????????; do
+        [ ! -f "$f" ] || [ -L "$f" ] || rm -f -- "$f"
+    done
     # the dump is about as big as the database (-Fc compresses, but indexes and bloat vary)
     size=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
         'select pg_database_size(current_database())' </dev/null 2>/dev/null || true)
@@ -1263,6 +1320,7 @@ else
     printf '  Password:  \033[1m%s\033[0m\n' "$ADMIN_PW"
     printf '  It is also stored in %s/.env\n' "$DIR"
 fi
+[ -z "$SKIPPED" ] || printf '  \033[33mNOTE: this is %s. The images of %s, the newest release, are not published yet:\033[0m\n  run this script again in half an hour\n' "$TAG" "$SKIPPED"
 [ -z "$DUMP_FILE" ] || printf '  Database before the upgrade: %s (how to go back: above)\n' "$DUMP_FILE"
 [ -z "$DUMP_WARN" ] || printf '  \033[31mWARNING: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then

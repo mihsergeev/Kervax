@@ -167,7 +167,7 @@ services:
         kervax.deps-epoch: ${KERVAX_DEPS_EPOCH:-}
       dockerfile_inline: |
         FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
-        FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
+        FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
         COPY --from=xcaddy /usr/bin/xcaddy /usr/bin/xcaddy
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
@@ -603,6 +603,11 @@ sudo docker compose pull && sudo docker compose up -d
 
 Панели, собранной из исходников, вместо последней строки нужна `sudo docker compose up -d --build`.
 
+Панель, которую вы выкладываете по ssh из своего клона командой `ops/deploy.sh <host>`, возвращает назад
+`ops/deploy.sh <host> --rollback`: на версию, что работала до последней выкладки, которая ее изменила.
+Выкладка, не прошедшая проверку на новой версии, откатывается сама. `--rollback` тогда ничего не меняет и
+говорит, какая версия работает сейчас, а `--rollback-further` уводит на версию ниже.
+
 Без `KERVAX_VERSION` команда `docker compose pull` обязательна: `up -d` сам по себе поднимает образ
 `latest`, который уже лежит на диске, и панель останется прежней версии, ничего об этом не сказав.
 
@@ -663,13 +668,20 @@ V=X.Y.Z    # выпуск старой панели, напечатан выше
 sudo git clone --branch "v$V" https://github.com/mihsergeev/Kervax.git /opt/kervax
 cd /opt/kervax && sudo tar xzpf /root/kervax-move.tgz --numeric-owner
 sudo mkdir -p /srv/caddy/data && sudo cp -a caddy-data/caddy /srv/caddy/data/ && sudo rm -rf caddy-data
-sudo docker compose up -d --wait db
-sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump'
+# при первом запуске PostgreSQL перезапускается: на 127.0.0.1 слушает только итоговый сервер
+sudo docker compose up -d --wait db &&
+sudo docker compose exec -T db sh -c 'until pg_isready -q -h 127.0.0.1; do sleep 1; done' &&
+sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump' &&
 curl -fsSL https://github.com/mihsergeev/Kervax/releases/latest/download/quickstart-ru.sh | sudo sh -s -- --version "v$V"
-sudo rm kervax.dump /root/kervax-move.tgz
 ```
 
-Проверьте серверы и историю, потом обновляйтесь как обычно. Старую панель держите остановленной: две
+Проверьте серверы и историю, удалите копии и потом обновляйтесь как обычно:
+
+```bash
+sudo rm /opt/kervax/kervax.dump /root/kervax-move.tgz
+```
+
+Старую панель держите остановленной: две
 работающие копии отправляют каждый алерт дважды. Вернуться назад - `sudo docker compose start` на
 старом сервере и прежняя A-запись.
 
@@ -711,6 +723,7 @@ curl -fsSL https://<ваша-панель>/api/agent/install.sh | sudo sh -s -- 
 | Соединение обрывается: пустой ответ, `curl` показывает код `000` | ваш адрес не в `KERVAX_ALLOW_IPS` — Caddy рвёт соединение молча, не показывая, что панель здесь есть | впишите свой IP или очистите список |
 | Панель и агенты получают `000` сразу после правки `.env`, в `docker logs <caddy>` есть `Failed to send configuration` | Caddy отверг всю конфигурацию из-за неверного адреса или домена, причина в конце этой строки. После перезапуска Caddy не откроются и остальные его сайты | запустите quickstart с `--allow-ips "верный список"` или исправьте `.env` и выполните `sudo docker compose up -d frontend` |
 | Контейнер `backend` перезапускается | слабый или пустой секрет в `.env` | `docker compose logs backend \| tail -20` — там прямо написано, какой |
+| После оборванного обновления `docker ps` показывает контейнер как `c154e07c4639_kervax-backend-1`, а `ops/deploy.sh` или дамп не находят `kervax-backend-1` | обновление прервалось, пока compose заменял этот контейнер | `cd /opt/kervax && sudo docker compose up -d --force-recreate backend` (сервис этого контейнера) вернет имя |
 | Сборка падает без внятной ошибки | не хватило памяти | ставьте из готовых образов (`compose.ghcr.yml`) |
 | Агент установился, но ноды нет в панели | нода не достучалась до панели | на ноде: `systemctl status kervax-agent`, `journalctl -u kervax-agent -n 30` |
 | В команде установки агента написано `https://ПАНЕЛЬ` | не задан `KERVAX_PANEL_URL` | впишите в `.env` и `docker compose up -d backend` |

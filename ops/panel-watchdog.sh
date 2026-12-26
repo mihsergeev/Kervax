@@ -13,8 +13,8 @@
 #   * a scheduler stage has been failing for STAGE_STRIKES ticks in a row (stage_fail), e.g.
 #     the server alerts stage crashing on one node - the details are in "Panel errors".
 # Credentials (token, chat, mirror) come from the heartbeat itself, so it gets through even
-# when the panel and the database no longer answer. It alerts only on a state change, without
-# repeating itself.
+# when the panel and the database no longer answer. It alerts only on a state change. A message
+# that no channel confirmed is repeated: see say_state below.
 #
 # INSTALLATION (on the panel host, as root):
 #   install -D -m755 ops/panel-watchdog.sh /lib65/scripts/kervax-panel-watchdog.sh
@@ -61,8 +61,20 @@ val() { printf '%s\n' "$hb" | grep -m1 "^$1=" | cut -d= -f2-; }
 # reaches arithmetic: "NOW[$(cmd)]" would run cmd), base 10 ("08" is not octal), at most 18 digits
 num() { case "$1" in ''|*[!0-9]*) echo 0;; *) [ "${#1}" -gt 18 ] && echo 0 || echo $(( 10#$1 ));; esac; }
 
+# One request; $1 the address, then the arguments of curl. 0 - accepted (HTTP 2xx, a redirect is not one:
+# nobody follows it), 1 - refused or no answer in time: the other side may have taken the message all the
+# same, 2 - the request did not leave (no DNS, no connection, no TLS): nobody has it
+post() {
+  local url="$1" out; shift
+  out=$(printf 'url = "%s"\n' "$url" | curl -q -g -s --max-time 15 --proto =http,https -K - \
+    -o /dev/null -w '%{http_code} %{size_request}' "$@" 2>/dev/null)
+  case "$out" in 2??" "*) return 0;; ""|*" 0") return 2;; esac
+  return 1
+}
+
+# 0 - a channel accepted the message, or there is none at all; otherwise the best guess of post: 1 or 2
 send() {
-  local msg="$1" token chat api hook
+  local msg="$1" token chat api hook tried=0 sent=0 maybe=0
   token=$(val tg_token); chat=$(val tg_chat); api=$(val tg_api); hook=$(val webhook)
   # The heartbeat is written by the container, while this curl runs as root: values go only as
   # the address and data. A non-http(s) address ("-K file", file://) is dropped; addresses,
@@ -77,12 +89,19 @@ send() {
   case "$token" in -*|*[[:space:][:cntrl:]\"\\]*) token="";; esac
   case "$chat" in -|-*[!0-9]*|*[[:space:][:cntrl:]]*) chat="";; esac
   if [ -n "$token" ] && [ -n "$chat" ]; then
-    printf 'url = "%s"\n' "$api/bot$token/sendMessage" | curl -q -g -s --max-time 15 --proto =http,https -K - \
-      --data-urlencode "chat_id=$chat" --data-urlencode "text=$msg" \
-      --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
+    tried=1
+    post "$api/bot$token/sendMessage" --data-urlencode "chat_id=$chat" --data-urlencode "text=$msg" \
+      --data-urlencode "disable_web_page_preview=true"
+    case $? in 0) sent=1;; 1) maybe=1;; esac
   fi
-  [ -n "$hook" ] && printf 'url = "%s"\n' "$hook" | curl -q -g -s --max-time 15 --proto =http,https -K - \
-    -H 'Content-Type: application/json' --data "$(json_text "$msg")" >/dev/null 2>&1
+  if [ -n "$hook" ]; then
+    tried=1
+    post "$hook" -H 'Content-Type: application/json' --data "$(json_text "$msg")"
+    case $? in 0) sent=1;; 1) maybe=1;; esac
+  fi
+  [ "$tried" = 1 ] && [ "$sent" = 0 ] || return 0
+  [ "$maybe" = 1 ] && return 1
+  return 2
 }
 
 # {"text": <msg>} for the webhook. The panel name comes from the heartbeat and may carry control
@@ -130,25 +149,37 @@ tag="🚑 Kervax watchdog [$panel]"
 
 # Debounce: an alarm is sent only after STRIKES consecutive failing checks, so short-lived
 # events (a panel restart during a deploy, a single channel blip) do not wake the watchdog.
-# State: line 1 = whether an alarm was already sent (ok|problem), line 2 = the streak.
-# alerted is the outstanding alarm; strikes counts consecutive detections before the first one.
-alerted=$(sed -n 1p "$STATE" 2>/dev/null); [ -z "$alerted" ] && alerted=ok
+# State, one value per line: what was said last (ok|problem, with "?" when it was sent and nobody confirmed
+# it), the streak, how many times in a row that message was sent unconfirmed, the time of the last one.
+# Two lines only, as before 1.8.225, read as confirmed.
+alerted=$(sed -n 1p "$STATE" 2>/dev/null)
+case "$alerted" in ok|problem|ok\?|problem\?) ;; *) alerted=ok;; esac
 strikes=$(num "$(sed -n 2p "$STATE" 2>/dev/null)")
+tries=$(num "$(sed -n 3p "$STATE" 2>/dev/null)"); last=$(num "$(sed -n 4p "$STATE" 2>/dev/null)")
+
+# Tell the state $1 (ok|problem) with the text $2. A webhook that takes the message and answers with an
+# error would get it on every run: three times in a row, then once an hour. That the message was sent is
+# remembered, so the recovery follows an alarm nobody confirmed. A request that did not leave the host
+# reached nobody: it is not counted, and the next run sends it at once. The recovery is given up after a day
+say_state() {
+  [ "$alerted" = "$1?" ] || tries=0
+  [ "$tries" -lt 3 ] || [ $(( NOW - last )) -ge 3600 ] || [ "$last" -gt "$NOW" ] || return 0
+  send "$2"
+  case $? in
+    0) alerted=$1; tries=0;;
+    1) alerted="$1?"; tries=$(( tries + 1 )); last=$NOW
+       [ "$1" = ok ] && [ "$tries" -ge 27 ] && { alerted=ok; tries=0; };;
+  esac
+}
 
 if [ -n "$problem" ]; then
   strikes=$(( 10#$strikes + 1 ))
-  if [ "$alerted" != "problem" ] && [ "$strikes" -ge "$STRIKES" ]; then
-    send "$tag: $problem"
-    alerted=problem
-  fi
+  [ "$alerted" = problem ] || [ "$strikes" -lt "$STRIKES" ] || say_state problem "$tag: $problem"
 else
   strikes=0
-  if [ "$alerted" = "problem" ]; then
-    send "✅ Kervax watchdog [$panel]: the panel is back to normal."
-    alerted=ok
-  fi
+  [ "$alerted" = ok ] || say_state ok "✅ Kervax watchdog [$panel]: the panel is back to normal."
 fi
-printf '%s\n%s\n' "$alerted" "$strikes" > "$STATE"
+printf '%s\n%s\n%s\n%s\n' "$alerted" "$strikes" "$tries" "$last" > "$STATE"
 
 # No heartbeat - no channel either (token, chat and webhook come from it): such a watchdog alarms
 # nobody, and a wrong path kept it silent for good. Say it where root will see it.

@@ -54,6 +54,7 @@ push() {  # status, message
 }
 
 fail() {
+    trap - EXIT
     echo "$(date '+%F %T') FAIL: $*" >&2
     # and to syslog: the output of a cron line may go nowhere, and without a push monitor
     # nothing else would tell that the dumps stopped
@@ -63,6 +64,13 @@ fail() {
     exit 1
 }
 
+# whatever set -e stops on without a fail of its own (an unreadable file, a full disk) is reported too
+on_exit() {
+    local rc=$?
+    [ "$rc" = 0 ] || fail "the script stopped with code $rc, see its output"
+}
+trap on_exit EXIT
+
 mkdir -p "$OUT" || fail "cannot create $OUT"
 [ -f "$DIR/.env" ] || fail "no $DIR/.env (the panel directory: KERVAX_DIR)"
 PW=$(envval KERVAX_DB_PASSWORD)
@@ -71,24 +79,26 @@ DBNAME=$(envval KERVAX_DB_NAME); DBNAME=${DBNAME:-kervax}
 
 file="$OUT/kervax-$(date +%Y%m%d-%H%M%S).dump"
 PGPASSWORD="$PW" docker exec -e PGPASSWORD "$DB_CT" pg_dump -U "$DBUSER" -d "$DBNAME" -Fc > "$file.tmp" \
-    || { rm -f "$file.tmp"; fail "pg_dump failed"; }
+    || { rm -f "$file.tmp" || true; fail "pg_dump failed"; }
 
 # The archive's table of contents, read by pg_restore of the same container (no client on the host)
-toc=$(docker exec -i "$DB_CT" pg_restore --list < "$file.tmp") || { rm -f "$file.tmp"; fail "the dump is not a readable archive"; }
+toc=$(docker exec -i "$DB_CT" pg_restore --list < "$file.tmp") || { rm -f "$file.tmp" || true; fail "the dump is not a readable archive"; }
 for t in alembic_version servers checks users app_settings; do
     # here-string, not "printf | grep -q": grep exits at the first match, and under pipefail the
     # writer's SIGPIPE failed the check of a complete dump whose listing was long
-    grep -q "TABLE DATA public $t " <<<"$toc" || { rm -f "$file.tmp"; fail "no data of table $t in the dump"; }
+    grep -q "TABLE DATA public $t " <<<"$toc" || { rm -f "$file.tmp" || true; fail "no data of table $t in the dump"; }
 done
-mv "$file.tmp" "$file"
-cp "$DIR/.env" "$OUT/dotenv"
+mv "$file.tmp" "$file" || { rm -f "$file.tmp" || true; fail "could not keep the dump as $file"; }
+cp "$DIR/.env" "$OUT/dotenv" || fail "could not copy .env next to the dump"
 size=$(stat -c %s "$file")
 
 # the newest $KEEP dumps stay
-ls -1t "$OUT"/kervax-*.dump 2>/dev/null | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do rm -f -- "$old"; done
+ls -1t "$OUT"/kervax-*.dump 2>/dev/null | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do rm -f -- "$old"; done \
+    || echo "could not remove old dumps from $OUT, the new one is kept" >&2
 
 if [ -n "$RESTIC_ENV" ]; then
     command -v restic >/dev/null || fail "restic is not installed"
+    [ -r "$RESTIC_ENV" ] || fail "cannot read $RESTIC_ENV"
     set -a; . "$RESTIC_ENV"; set +a
     restic backup --quiet --host "$(hostname)" --tag kervax-panel "$file" "$OUT/dotenv" \
         || fail "restic backup failed"

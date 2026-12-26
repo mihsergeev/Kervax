@@ -57,6 +57,11 @@ NO_DUMP=0
 REPO=https://github.com/mihsergeev/Kervax.git
 CADDY_DIR="${KERVAX_CADDY_DIR:-/srv/caddy}"
 
+# compose ставит переменную оболочки выше такой же строки .env, а скрипт смотрит только в .env: забытая KERVAX_VERSION
+# запустила бы не те образы, что записаны в .env. Две другие сверяются с .env ниже
+ENV_LIST=${COMPOSE_FILE:-}; ENV_PROJECT=${COMPOSE_PROJECT_NAME:-}
+unset KERVAX_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain) DOMAIN="$2"; shift 2 ;;
@@ -153,6 +158,11 @@ esac
 # У панели без caddy (за своим прокси или прямо на порту) в COMPOSE_FILE нет compose.caddy.yml. Этот скрипт
 # добавил бы его: caddy занимает 80/443, а порт панели закрывается.
 OLD_LIST=$(env_get COMPOSE_FILE)
+if [ -f "$DIR/.env" ] && [ -n "$ENV_LIST" ] && [ "$ENV_LIST" != "$OLD_LIST" ]; then
+    die "в окружении задано COMPOSE_FILE=$ENV_LIST, а в $DIR/.env - ${OLD_LIST:-такой строки нет}. Скрипт смотрит в .env:
+  файлы, названные только в окружении (например, другое место базы), в запуск не попали бы. Ничего не изменено.
+  Если панель работает с ними: впишите COMPOSE_FILE=$ENV_LIST в $DIR/.env. Если нет: unset COMPOSE_FILE. И запустите снова"
+fi
 case "$OLD_LIST" in
     *[!A-Za-z0-9._/:@+=,-]*) die "в COMPOSE_FILE в $DIR/.env есть символы, которые скрипт не может передать дальше: $OLD_LIST
   Оставьте простые имена файлов через двоеточие. Ничего не изменено" ;;
@@ -210,7 +220,9 @@ if command -v docker >/dev/null 2>&1; then
     say "Docker уже есть: $(docker --version)"
 else
     say "Ставлю Docker"
-    curl -fsSL https://get.docker.com | sh >/dev/null || die "не удалось поставить Docker"
+    # статус конвейера - это статус sh: пустой скрипт (get.docker.com недоступен) - успех
+    curl -fsSL https://get.docker.com | sh >/dev/null && command -v docker >/dev/null 2>&1 ||
+        die "не удалось поставить Docker: доступен ли get.docker.com? Поставьте Docker сами и запустите скрипт снова"
     echo "  $(docker --version)"
 fi
 docker compose version >/dev/null 2>&1 || die "нужен Docker Compose v2 (плагин compose)"
@@ -229,6 +241,12 @@ esac
 # первом каталоге. Проверяется до любых изменений.
 name=$(env_get COMPOSE_PROJECT_NAME)
 [ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
+if [ -f "$DIR/.env" ] && [ -n "$ENV_PROJECT" ] && [ "$ENV_PROJECT" != "$name" ]; then
+    die "в окружении задано COMPOSE_PROJECT_NAME=$ENV_PROJECT, а по $DIR/.env проект называется '$name'. Скрипт смотрит в
+  .env и запустил бы панель под этим именем рядом с контейнерами другого. Ничего не изменено.
+  Если панель работает как '$ENV_PROJECT': добавьте в $DIR/.env строку COMPOSE_PROJECT_NAME=$ENV_PROJECT.
+  Если нет: unset COMPOSE_PROJECT_NAME. И запустите снова"
+fi
 other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
     --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | grep . | sort -u || true)
 here=$(readlink -f "$DIR" || echo "$DIR")
@@ -459,7 +477,7 @@ services:
         kervax.deps-epoch: ${KERVAX_DEPS_EPOCH:-}
       dockerfile_inline: |
         FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
-        FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
+        FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
         COPY --from=xcaddy /usr/bin/xcaddy /usr/bin/xcaddy
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
@@ -525,6 +543,7 @@ caddy_ours() {
     image: wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848
         FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy
         FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+        FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
               --replace golang.org/x/net=golang.org/x/net@v0.62.0
               --replace golang.org/x/net=golang.org/x/net@v0.64.0 \
               --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
@@ -620,9 +639,16 @@ else
     else
         caddy_build="--build"
     fi
-    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null && rm -f compose.yml.prev); }
+    # проект compose того caddy, что уже есть, запущенного или остановленного: поднятый когда-то с COMPOSE_PROJECT_NAME
+    # в окружении, он не 'caddy', и простой up создал бы рядом вторую пару контейнеров на тех же портах
+    caddy_project=$(for all in '' -a; do
+        docker ps $all --filter "label=com.docker.compose.project.working_dir=$CADDY_DIR" \
+            --filter label=com.docker.compose.service=caddy --format '{{.Label "com.docker.compose.project"}}'
+    done 2>/dev/null | head -n 1)
+    caddy_compose() { (cd "$CADDY_DIR" && docker compose ${caddy_project:+-p "$caddy_project"} "$@" </dev/null >/dev/null); }
+    caddy_up() { caddy_compose up -d --no-build && rm -f "$CADDY_DIR/compose.yml.prev"; }
     # сборка из нового файла до того, как он встанет на место прежнего: оборванный здесь запуск соберет снова
-    caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
+    caddy_make() { [ -z "$caddy_build" ] || caddy_compose -f compose.yml.new build; }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
         say "caddy-docker-proxy в $CADDY_DIR уже свежий"
         # оборванный после сборки запуск оставил контейнер на прежнем образе; иначе ничего не меняется
@@ -633,7 +659,7 @@ else
         if ! { caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; }; then
             rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
-            (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
+            caddy_compose up -d 2>/dev/null || true
             say "ВНИМАНИЕ: caddy обновить не удалось, остается прежний"
             echo "  Его файл возвращен в $CADDY_DIR/compose.yml. Панель ставится все равно;"
             echo "  чтобы обновить caddy, запустите этот скрипт еще раз позже."
@@ -664,34 +690,61 @@ stable_tags() {                # стабильные теги репозито�
         | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
         | sort -t . -k 1.2,1nr -k 2,2nr -k 3,3nr
 }
-published() {                  # оба образа выпуска $1 есть в реестре
-    docker manifest inspect "$IMAGES/kervax-backend:${1#v}" >/dev/null 2>&1 &&
-        docker manifest inspect "$IMAGES/kervax-frontend:${1#v}" >/dev/null 2>&1
+# 0 - оба образа выпуска $1 есть в реестре, 1 - реестр ответил, что образа нет,
+# 2 - не ответил с трех попыток, 3 - отказал в доступе: эти два о самом выпуске ничего не говорят
+published() {
+    for image in kervax-backend kervax-frontend; do
+        try=1
+        until REG_ERR=$(docker manifest inspect "$IMAGES/$image:${1#v}" 2>&1 >/dev/null); do
+            case "$REG_ERR" in
+                *"manifest unknown"*|*"no such manifest"*) return 1 ;;
+                *denied*|*nauthorized*|*"authentication required"*) return 3 ;;
+            esac
+            [ "$try" -lt 3 ] || return 2
+            try=$((try + 1))
+            sleep 5
+        done
+    done
+}
+registry_failed() {            # $1 - код published
+    [ "$1" != 3 ] || die "${IMAGES%%/*} отказал в доступе к $IMAGES: $REG_ERR
+  Образы панели там открытые, так что скорее всего мешает старый вход: docker logout ${IMAGES%%/*} (от root).
+  Для своего закрытого реестра: docker login ${IMAGES%%/*} (от root). И запустите снова. Панель не тронута"
+    die "${IMAGES%%/*} не ответил с трех попыток: $REG_ERR
+  Запустите скрипт позже или соберите из исходников: --build. Панель не тронута"
 }
 # ver_lt A B: версия A (без v) ниже B, по числам; суффиксы пре-релизов не учитываются
 ver_lt() {
     [ "${1%%-*}" != "${2%%-*}" ] &&
         [ "$(printf '%s\n%s\n' "${1%%-*}" "${2%%-*}" | sort -t . -k 1,1n -k 2,2n -k 3,3n | head -n 1)" = "${1%%-*}" ]
 }
+SKIPPED=""
 if [ -n "$VERSION" ]; then
     TAG="v${VERSION#v}"
     # значение целиком, а не построчно: перевод строки протащил бы мимо grep что угодно
     case "$TAG" in *[!0-9A-Za-z.-]*) TAG="" ;; esac
     printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' \
         || die "--version должен выглядеть как vX.Y.Z"
-    [ "$BUILD" = 1 ] || published "$TAG" || die "образов $TAG нет в $IMAGES (еще не опубликованы или ghcr.io недоступен?).
+    rc=0
+    [ "$BUILD" = 1 ] || published "$TAG" || rc=$?
+    [ "$rc" -lt 2 ] || registry_failed "$rc"
+    [ "$rc" = 0 ] || die "образов $TAG нет в $IMAGES (еще не опубликованы?).
   Выберите другой выпуск, подождите несколько минут после свежего тега или соберите из исходников: --build"
 else
     TAG=""
     n=0
     for t in $(stable_tags); do
-        if [ "$BUILD" = 1 ] || published "$t"; then TAG=$t; break; fi
+        rc=0
+        [ "$BUILD" = 1 ] || published "$t" || rc=$?
+        [ "$rc" -lt 2 ] || registry_failed "$rc"
+        if [ "$rc" = 0 ]; then TAG=$t; break; fi
         echo "  $t: образов в $IMAGES (еще) нет, смотрю предыдущий выпуск"
+        SKIPPED=${SKIPPED:-$t}
         n=$((n + 1))
         [ "$n" -lt 5 ] || break
     done
-    [ -n "$TAG" ] || [ "$n" = 0 ] || die "ни у одного из последних $n выпусков нет образов в $IMAGES: доступен ли ghcr.io?
-  Или соберите из исходников: --build"
+    [ -n "$TAG" ] || [ "$n" = 0 ] || die "ни у одного из последних $n выпусков нет образов в $IMAGES
+  Соберите из исходников: --build"
     [ -n "$TAG" ] || die "не удалось получить выпуски с github.com: доступен ли он? Или укажите --version vX.Y.Z"
 fi
 if [ -d "$DIR/.git" ]; then
@@ -936,6 +989,10 @@ pre_upgrade_dump() {
         die "$dd принадлежит другому пользователю: отдайте его $(id -un) или уберите. $stay"
     fi
     chmod 700 "$dd"
+    # недописанное оборванным запуском: оно занимает место, нужное новому дампу
+    for f in "$dd"/.pre-upgrade.??????????; do
+        [ ! -f "$f" ] || [ -L "$f" ] || rm -f -- "$f"
+    done
     # дамп примерно с базу (-Fc сжимает, но индексы и раздувание бывают разные)
     size=$(docker exec -e PGPASSWORD "$db_ct" psql -U "$db_user" -d "$db_name" -tAc \
         'select pg_database_size(current_database())' </dev/null 2>/dev/null || true)
@@ -1260,6 +1317,7 @@ else
     printf '  Пароль:  \033[1m%s\033[0m\n' "$ADMIN_PW"
     printf '  Он же лежит в %s/.env\n' "$DIR"
 fi
+[ -z "$SKIPPED" ] || printf '  \033[33mЭто выпуск %s. Образы %s, самого нового, еще не опубликованы:\033[0m\n  запустите скрипт снова через полчаса\n' "$TAG" "$SKIPPED"
 [ -z "$DUMP_FILE" ] || printf '  База до обновления: %s (как вернуться - выше)\n' "$DUMP_FILE"
 [ -z "$DUMP_WARN" ] || printf '  \033[31mВНИМАНИЕ: %s\033[0m\n' "$DUMP_WARN"
 if [ "$LOCAL_CA" = "1" ]; then

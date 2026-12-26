@@ -18,9 +18,10 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Bash diag
 TABLES = ("alembic_version", "servers", "checks", "users", "app_settings")
 
 
-def _run(tmp_path, tables, filler_lines, detect=False, env_file=True):
+def _run(tmp_path, tables, filler_lines, detect=False, env_file=True, broken=(), extra=None):
     """detect: KERVAX_DIR is not given, the panel directory comes from the compose label of the
-    database container (the docker stub answers inspect with it)."""
+    database container (the docker stub answers inspect with it). broken: commands that fail, as on a
+    disk that has become read-only."""
     panel = tmp_path / "panel"
     panel.mkdir()
     if env_file:
@@ -28,7 +29,7 @@ def _run(tmp_path, tables, filler_lines, detect=False, env_file=True):
                                     "KERVAX_DB_PASSWORD=fixture-only-placeholder\n")
     out = tmp_path / "dumps"
     bindir = tmp_path / "bin"
-    bindir.mkdir()
+    bindir.mkdir(exist_ok=True)
     # pg_restore --list: the needed entries first, then a long tail, as in a real listing
     toc = "".join(f"{n}; 0 1 TABLE DATA public {t} fixture_admin\n" for n, t in enumerate(tables))
     toc += "".join(f"{n}; 0 1 INDEX public fixture_index_{n} fixture_admin\n" for n in range(filler_lines))
@@ -62,6 +63,10 @@ def _run(tmp_path, tables, filler_lines, detect=False, env_file=True):
     }
     if detect:
         del env["KERVAX_DIR"]
+    env |= extra or {}
+    for name in broken:
+        (bindir / name).write_text(f"#!/bin/sh\necho '{name}: Read-only file system' >&2\nexit 1\n")
+        (bindir / name).chmod(0o755)
     logger = bindir / "logger"
     logger.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSLOG"\n')
     logger.chmod(0o755)
@@ -108,3 +113,38 @@ def test_missing_env_without_a_push_monitor_reaches_syslog(tmp_path):
     assert run.returncode == 1
     assert "kervax-panel-pgdump" in (tmp_path / "syslog").read_text() and ".env" in (tmp_path / "syslog").read_text()
     assert (out / "last.status").read_text().startswith("fail ")
+
+
+@pytest.mark.parametrize("broken,tables,reason", [
+    (("mv", "rm"), TABLES, "could not keep the dump"),
+    (("rm",), TABLES[:3], "no data of table users"),
+    (("cp",), TABLES, "could not copy .env"),
+    # nothing of the script reports this one: set -e ends it
+    (("stat",), TABLES, "the script stopped with code 1"),
+])
+def test_every_failure_is_reported_when_the_cleanup_fails_too(tmp_path, broken, tables, reason):
+    """Was: rm of the unfinished file failed as well, set -e ended the script there, and nobody learned of it:
+    the last status stayed "ok"."""
+    (tmp_path / "dumps").mkdir()
+    (tmp_path / "dumps/last.status").write_text("ok 1 yesterday 1\n")
+    run, out = _run(tmp_path, tables, filler_lines=10, broken=broken)
+    assert run.returncode == 1
+    assert reason in run.stderr and run.stderr.count("FAIL: ") == 1
+    assert reason in (tmp_path / "syslog").read_text()
+    assert (out / "last.status").read_text().startswith("fail ") and reason in (out / "last.status").read_text()
+
+
+def test_unreadable_restic_settings_are_reported(tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/restic").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "bin/restic").chmod(0o755)
+    run, out = _run(tmp_path, TABLES, filler_lines=10, extra={"KERVAX_DUMP_RESTIC_ENV": str(tmp_path / "none")})
+    assert run.returncode == 1 and "cannot read" in (out / "last.status").read_text()
+
+
+def test_an_old_dump_that_cannot_be_removed_does_not_spoil_the_new_one(tmp_path):
+    (tmp_path / "dumps").mkdir()
+    (tmp_path / "dumps/kervax-20260101-000000.dump").write_text("old")
+    run, out = _run(tmp_path, TABLES, filler_lines=10, broken=("rm",), extra={"KERVAX_DUMP_KEEP": "1"})
+    assert run.returncode == 0 and "could not remove old dumps" in run.stderr, run.stderr
+    assert (out / "last.status").read_text().startswith("ok ") and len(list(out.glob("*.dump"))) == 2

@@ -383,7 +383,10 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '    *) echo "192.0.2.1 " ;; esac ;; esac ;;\n'
                            # запущенный caddy и каталог compose, из которого он поднят ($CADDY_WD)
                            # каталоги, из которых подняты контейнеры проекта ($PROJECT_DIRS)
-                           '  ps) case "$*" in *service=scheduler*) [ -z "$OLD_SCHEDULER" ] || echo old-scheduler; exit 0 ;;\n'
+                           # проект compose этого caddy ($CADDY_PROJECT); остановленный ($NO_CADDY) виден только с -a
+                           '  ps) case "$*" in *service=caddy*) case "$NO_CADDY$2" in 1--filter) exit 0 ;; esac\n'
+                           '        [ -z "$CADDY_PROJECT" ] || echo "$CADDY_PROJECT"; exit 0 ;; esac\n'
+                           '    case "$*" in *service=scheduler*) [ -z "$OLD_SCHEDULER" ] || echo old-scheduler; exit 0 ;;\n'
                            '      "ps -a "*compose.project=*) printf "%s" "$PROJECT_DIRS"; exit 0 ;; esac\n'
                            # docker ps называет образ caddy голым id, как после пересборки с тем же именем
                            '    [ -z "$PORT_CT" ] || case "$*" in *.Ports*) echo "$PORT_CT 0.0.0.0:80->80/tcp"; exit 0 ;; esac\n'
@@ -411,7 +414,8 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '    *) [ -z "$DB_IMG_LOCAL" ] || echo sha256:fixture ;; esac ;;\n'
                            # хеш определения db в файлах ($DB_HASH), pull, который падает при $PULL_FAIL
                            # метки панели, какими их видит compose: переменная окружения важнее .env
-                           '  compose) case "$*" in *" config --format json"*)\n'
+                           '  compose) echo "${KERVAX_VERSION-}${COMPOSE_PROJECT_NAME-}" >> "$LOG.env"\n'
+                           '    case "$*" in *" config --format json"*)\n'
                            '      ips=${KERVAX_ALLOW_IPS-$(sed -n "s/^KERVAX_ALLOW_IPS=//p" .env)}\n'
                            '      dom=$(sed -n "s/^KERVAX_DOMAIN=//p" .env)\n'
                            '      printf \'        "caddy": "%s",\\n        "caddy.handle_1.@denied.not.remote_ip": "::1/128  %s",\\n\' \\\n'
@@ -439,7 +443,11 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '    *psql*) [ -z "$DB_REV" ] || echo "$DB_REV" ;; esac ;;\n'
                            '  logs) [ -z "$CADDY_LOG" ] || printf "%s\\n" "$CADDY_LOG" ;;\n'
                            # образ в реестре есть, если его нет в $MISSING (имя:версия через пробел)
-                           '  manifest) case " $MISSING " in *" ${3##*/} "*) exit 1 ;; esac ;;\n'
+                           # и не отвечает первые $REG_DOWN раз; $REG_REFUSED - отказ в доступе
+                           '  manifest) n=$(cat "$LOG.reg" 2>/dev/null || echo 0); echo $((n + 1)) > "$LOG.reg"\n'
+                           '    [ -z "$REG_REFUSED" ] || { echo "$REG_REFUSED" >&2; exit 1; }\n'
+                           '    [ "$n" -ge "${REG_DOWN:-0}" ] || { echo "dial tcp: i/o timeout" >&2; exit 1; }\n'
+                           '    case " $MISSING " in *" ${3##*/} "*) echo "manifest unknown" >&2; exit 1 ;; esac ;;\n'
                            'esac\nexit 0\n')
         _stub(b, "curl", 'echo "curl $*" >> "$LOG"\n'
                          'case "$*" in *api/health*|*api/agent/install.sh*) printf "${HTTPS_CODE:-200}" ;;\n'
@@ -452,7 +460,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                         '  "-C rev-parse") echo abc1234 ;;\n'
                         'esac\nexit 0\n')
     (tmp_path / "tags").write_text("".join(f"{i:040x}\trefs/tags/{t}\n" for i, t in enumerate(tags)))
-    for f in (log, tmp_path / "log.dbup"):
+    for f in (log, tmp_path / "log.dbup", tmp_path / "log.reg", tmp_path / "log.env"):
         if f.exists():
             f.unlink()
     d = tmp_path / "opt" / "kervax"
@@ -571,6 +579,74 @@ def test_quickstart_skips_a_release_without_images(name, missing, tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "v1.10.0" in r.stdout and "git clone -q --branch v1.9.9 " in log
     assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.9.9"]
+    # и в самом конце, рядом с адресом панели, сказано, что это не самый новый выпуск
+    end = r.stdout[r.stdout.index("https://panel.example.test"):]
+    assert "v1.9.9" in end and "v1.10.0" in end
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_take_a_silent_registry_for_a_missing_release(name, tmp_path):
+    # один сбой ghcr.io ставил прежний выпуск: две неудачи - еще не ответ об образе
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={"REG_DOWN": "2"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.10.0"] and "v1.9.9" not in r.stdout
+    env = (d / ".env").read_bytes()
+    for args in ([], ["--version", "1.10.1"]):
+        r, d, log = _quickstart(name, tmp_path, args, env_extra={"REG_DOWN": "99"})
+        assert r.returncode == 1 and "ghcr.io" in r.stderr and "i/o timeout" in r.stderr, args
+        assert log.count("manifest inspect") == 3 and "checkout" not in log and " up -d" not in log
+        assert (d / ".env").read_bytes() == env
+    # отказ в доступе (старый docker login, закрытый реестр) - не молчание: своя причина и без повторов
+    for said in ("denied: denied", "unauthorized: authentication required"):
+        r, d, log = _quickstart(name, tmp_path, [], env_extra={"REG_REFUSED": said})
+        assert r.returncode == 1 and said in r.stderr and "docker logout ghcr.io" in r.stderr, r.stderr
+        assert log.count("manifest inspect") == 1 and "checkout" not in log and " up -d" not in log
+        assert (d / ".env").read_bytes() == env
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_pass_the_shells_version_to_compose(name, tmp_path):
+    # compose берет переменную оболочки вместо строки .env: файлы нового выпуска, а образы старого
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"KERVAX_VERSION": "1.8.150", "COMPOSE_PROJECT_NAME": "other"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert set((tmp_path / "log.env").read_text().split()) == set()
+    assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.10.0"]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("key,value", [("COMPOSE_PROJECT_NAME", "mypanel"),
+                                       ("COMPOSE_FILE", "compose.yml:compose.ghcr.yml:compose.caddy.yml:my-database.yml")])
+def test_quickstart_stops_when_the_environment_names_another_panel(name, key, value, tmp_path):
+    # проект или набор файлов только в окружении: по одному .env поднялась бы вторая панель или база на другом месте
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    env = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={key: value})
+    assert r.returncode == 1 and f"{key}={value}" in r.stderr and f"unset {key}" in r.stderr, r.stdout + r.stderr
+    assert " up -d" not in log and "checkout" not in log and (d / ".env").read_bytes() == env
+    # то же значение в .env - спора нет
+    lines = [x for x in env.decode().splitlines() if not x.startswith(key + "=")]
+    (d / ".env").write_text("\n".join([*lines, f"{key}={value}"]) + "\n")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={key: value})
+    assert r.returncode == 0 and " up -d" in log, r.stdout + r.stderr
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_says_that_docker_was_not_installed(name, tmp_path):
+    # curl | sh: пустой скрипт недоступного get.docker.com - успех для sh, и дальше шла чужая причина (compose)
+    s = (ROOT / "ops" / name).read_text(encoding="utf-8")
+    block = s[s.index("if command -v docker >/dev/null 2>&1; then"):s.index("docker compose version >/dev/null")]
+    b = tmp_path / "bin"
+    b.mkdir()
+    _stub(b, "curl", "exit 7\n")
+    os.symlink(shutil.which("sh"), b / "sh")
+    r = subprocess.run([shutil.which("sh"), "-c", 'say() { :; }\ndie() { echo "$*" >&2; exit 1; }\nset -eu\n' + block],
+                       env={"PATH": b.as_posix()}, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert r.returncode == 1 and "get.docker.com" in r.stderr, r.stdout + r.stderr
 
 
 @posix
@@ -810,63 +886,66 @@ def test_quickstart_rerun_updates_its_own_caddy(name, tmp_path):
     assert (c / "compose.yml").read_text() == new and not (c / "compose.yml.new").exists()
 
 
-# Строки шаблона, которые писали прошлые выпуски quickstart (сборка caddy из исходников):
-# 19.11.2026 (Go 1.27.4) и 17.12.2026 (Go 1.27.5). Их файл - тоже свой: повторный запуск
-# его обновляет, а не оставляет с предупреждением о чужом caddy.
-PREV_CADDY_LINES = {
-    "2026-11": [
-        ("caddy:2.11.9-builder-alpine@", "caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy"),
-        ("golang:", "golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build"),
-        ("--replace golang.org/x/net=", "--replace golang.org/x/net=golang.org/x/net@v0.62.0"),
-        ("--replace github.com/klauspost/compress=", None),
-        ("wollomatic/socket-proxy:", "wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848"),
-    ],
-    "2026-12": [
-        ("caddy:2.11.9-builder-alpine@", "caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy"),
-        ("--replace golang.org/x/net=", "--replace golang.org/x/net=golang.org/x/net@v0.64.0 \\"),
-        ("--replace github.com/klauspost/compress=", "--replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2"),
-        ("wollomatic/socket-proxy:", "wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848"),
-    ],
-    # 1.8.220
-    "2026-12-23": [
-        ("--replace github.com/klauspost/compress=", "--replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0"),
-    ],
-}
+# Файлы caddy, какими их записали выпуски: fixtures/caddy/<первый выпуск с этим текстом>-<начало sha256>.yml, последний -
+# нынешний шаблон. Готовые файлы, а не замена строк в шаблоне: так не видно строку, которую сменили и забыли
+CADDY_FILES = sorted((ROOT / "backend/tests/fixtures/caddy").glob("*.yml"), key=lambda p: tuple(map(int, p.name.split("-")[0].split("."))))
 
 
-# строк этих выпуск 1.8.221 еще не писал: номер недели, ротация логов, чистка кэша Go
-NEW_CADDY_LINES = ("      args:", "        DEPS_EPOCH:", "      labels:", "        kervax.deps-epoch:", "        ARG DEPS_EPOCH",
-                   "    logging: {driver", "              go clean -cache")
-
-
-def _prev_caddy(name: str, when: str) -> str:
-    out = []
-    for line in _caddy_template(name).replace("__PORTS__", '["0.0.0.0:80:80", "0.0.0.0:443:443"]') \
-            .replace("__DGID__", "988").splitlines():
-        if line.startswith(NEW_CADDY_LINES):
-            continue
-        for key, old in PREV_CADDY_LINES[when]:
-            if key in line:
-                line = None if old is None else line[:line.index(key)] + old
-                break
-        if line is not None:
-            out.append(line)
-    return "\n".join(out) + "\n"
+def test_every_caddy_file_of_quickstart_is_kept_as_it_was_written():
+    """Сменилась строка шаблона - рядом с прежними файлами появляется новый, прежние остаются: по ним видно, что caddy
+    установленных панелей скрипт все еще считает своим."""
+    for f in CADDY_FILES:
+        assert f.stem.split("-")[1] == hashlib.sha256(f.read_bytes()).hexdigest()[:8], f"{f.name}: файл выпуска не правят, а добавляют новый"
+    assert len(CADDY_FILES) >= 11
+    now = _caddy_template("quickstart.sh").replace("__PORTS__", '["80:80", "443:443"]').replace("__DGID__", "988")
+    assert CADDY_FILES[-1].read_text(encoding="utf-8") == now, (
+        "шаблон caddy изменился: добавьте его файлом fixtures/caddy/<выпуск>-<sha256>.yml, а прежние строки - в OLD функции caddy_ours")
 
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
-@pytest.mark.parametrize("when", sorted(PREV_CADDY_LINES))
-def test_quickstart_rerun_updates_caddy_of_a_previous_release(name, when, tmp_path):
-    prev = _prev_caddy(name, when)
-    assert prev != _caddy_template(name)
-    c = _caddy_dir(tmp_path, prev)
-    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
+def test_quickstart_knows_the_caddy_file_of_every_release(name, tmp_path):
+    """Было: у шаблона сменился digest golang, а прежней строки в OLD нет - caddy выпусков 1.8.211-1.8.224 стал чужим."""
+    s = (ROOT / "ops" / name).read_text(encoding="utf-8")
+    ours = s[s.index("caddy_template() {"):s.index("\n}\n", s.index("caddy_ours() {")) + 3]
+    c = _caddy_dir(tmp_path, "")
+    lost = []
+    for f in CADDY_FILES:
+        for ports in ('["80:80", "443:443"]', '["0.0.0.0:80:80", "0.0.0.0:443:443"]'):
+            (c / "compose.yml").write_text(f.read_text(encoding="utf-8").replace('["80:80", "443:443"]', ports).replace(":988", ":104"))
+            r = subprocess.run(["sh", "-c", ours + "caddy_ours"], env={**os.environ, "CADDY_DIR": c.as_posix()}, timeout=60)
+            lost += [f.name] if r.returncode else []
+    assert not lost
+
+
+@posix
+@pytest.mark.parametrize("running", [True, False], ids=["running", "stopped"])
+@pytest.mark.parametrize("prev", [p for p in CADDY_FILES[:-1] if p.name.startswith("1.8.")], ids=lambda p: p.stem)
+def test_quickstart_rerun_updates_caddy_of_a_previous_release(prev, running, tmp_path):
+    c = _caddy_dir(tmp_path, prev.read_text(encoding="utf-8"))
+    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()} | ({} if running else {"NO_CADDY": "1"})
+    r, d, log = _quickstart("quickstart.sh", tmp_path, [], env_extra=extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "WARNING: caddy-docker-proxy" not in r.stdout
+    assert _caddy_rebuilt(c, log)
+    now = (c / "compose.yml").read_text(encoding="utf-8")
+    assert "__" not in now and all(line in now for line in _caddy_template("quickstart.sh").splitlines() if "__" not in line)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("state", ["running", "stopped", "up fails"])
+def test_quickstart_keeps_caddy_in_its_compose_project(name, state, tmp_path):
+    """Было: COMPOSE_PROJECT_NAME первой установки действовало и на caddy. Скрипт переменную теперь снимает, и up в проекте
+    'caddy' создал бы вторую пару контейнеров на занятых портах."""
+    c = _caddy_dir(tmp_path, OLD_CADDY)
+    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix(), "CADDY_PROJECT": "mypanel"}
+    extra |= {"stopped": {"NO_CADDY": "1"}, "up fails": {"UP_FAIL": c.as_posix()}}.get(state, {})
     r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "WARNING: caddy-docker-proxy" not in r.stdout and "ВНИМАНИЕ: caddy-docker-proxy" not in r.stdout
-    assert _caddy_rebuilt(c, log)
-    assert (c / "compose.yml").read_text() != prev and "__" not in (c / "compose.yml").read_text()
+    calls = [line for line in log.splitlines() if line.startswith("docker compose") and line.endswith(f"@{c.as_posix()}")]
+    assert len(calls) == (3 if state == "up fails" else 2), calls
+    assert all(line.startswith("docker compose -p mypanel ") for line in calls), calls
 
 
 @posix
@@ -954,6 +1033,9 @@ def test_quickstart_dumps_the_database_before_an_upgrade(name, tmp_path):
     r, d, log = _quickstart(name, tmp_path, [], tags=["v1.9.9"], env_extra=db)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "pg_dump" not in log  # первая установка: сохранять нечего
+    # запуск, оборванный посреди дампа, оставил свой временный файл
+    (d / "pre-upgrade").mkdir()
+    (d / "pre-upgrade" / ".pre-upgrade.killedrun0").write_text("PGDMP half")
     r, d, log = _quickstart(name, tmp_path, [], env_extra={**db, "DB_REV": "0001"})
     assert r.returncode == 0, r.stdout + r.stderr
     # не в data/, куда пишет контейнер панели: свой каталог 0700

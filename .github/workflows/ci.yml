@@ -21,6 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.12", "3.15"] # минимальная версия и версия runtime-образа
+        # полный набор тестов в трех частях на отдельных машинах (tests/parts.py) и отдельно остальные проверки
+        part: ["1/3", "2/3", "3/3", "checks"]
     defaults:
       run:
         working-directory: backend
@@ -50,6 +52,7 @@ jobs:
       # Правка requirements*.in без пересборки lock (sh backend/lock.sh) или хеш, которого нет
       # на PyPI, здесь падает
       - name: Lock is up to date
+        if: matrix.part == 'checks'
         run: sh lock.sh --check
       - name: Install frontend
         working-directory: frontend
@@ -65,22 +68,33 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends gawk mawk restic busybox
           sudo update-alternatives --set awk /usr/bin/mawk
       - name: Lint (ruff, pyflakes)
+        if: matrix.part == 'checks'
         run: ruff check --config pyproject.toml . ../ops # ruff из requirements-dev.txt
+      # Новый файл тестов, который не попал ни в одну часть, не запускался бы нигде
+      - name: Every test is in one part
+        if: matrix.part == 'checks'
+        run: python tests/parts.py --check 3
       - name: Tests
+        if: matrix.part != 'checks'
         env:
+          KERVAX_TEST_PART: ${{ matrix.part }}
           KERVAX_REQUIRE_FRONT: "1" # пропуск теста фронта - падение, а не тихий skip
           KERVAX_REQUIRE_TOOLS: "1" # нет утилиты из tests/conftest.py REQUIRED_TOOLS - падение, а не skip
         run: pytest -q -n auto
       - name: Agent source host security regression
+        if: matrix.part == 'checks'
         run: python -m pytest --noconftest -q ../ops/tests
       # Реальные uid/права/симлинки: установщик пишет только в изолированное дерево теста.
       - name: Backup installer security regression
+        if: matrix.part == 'checks'
         run: sudo env PATH="$PATH" "$(command -v python)" -m pytest --noconftest -q tests/test_backup_dump_paths_security.py tests/test_backup_pg_dump_runner.py tests/test_mongo_dump_runner.py tests/test_backup_dump_scripts.py tests/test_backup_runner_guards.py tests/test_web_config.py tests/test_recheck_helper.py
       # То же для отдельных тестов в обычных файлах: без root они тихо пропускаются
       - name: Helper tests that need root
+        if: matrix.part == 'checks'
         run: sudo env PATH="$PATH" "$(command -v python)" -m pytest -q tests/test_dump_secret_files.py tests/test_custom_backups.py tests/test_bsrv_cleanup.py tests/test_compose_root.py tests/test_gre_helper.py tests/test_helper_r3.py
       # Аудит lock-файлов, а не окружения раннера: requirements.txt - ровно то, что уходит в образ
       - name: Dependency audit (pip-audit)
+        if: matrix.part == 'checks'
         run: pip-audit --disable-pip --require-hashes -r requirements.txt -r requirements-dev.txt
 
   # Миграции и PostgreSQL. Тесты выше идут на SQLite через create_all: миграция, которая не
@@ -132,8 +146,12 @@ jobs:
         env:
           KERVAX_TEST_PG: postgresql+asyncpg://kervax:kervax@localhost:5432/kervax_tests
         run: |
-          PGPASSWORD=kervax psql -h localhost -U kervax -d kervax -c 'create database kervax_tests'
-          pytest -q -m pg
+          sql() { PGPASSWORD=kervax psql -h localhost -U kervax -d kervax -v ON_ERROR_STOP=1 -c "$1"; }
+          # тестовой базе не нужно переживать сбой питания, а схема пересоздается на каждый тест
+          for s in fsync synchronous_commit full_page_writes; do sql "alter system set $s = off"; done
+          sql 'select pg_reload_conf()'
+          for i in 0 1 2 3; do sql "create database kervax_tests_gw$i"; done
+          pytest -q -m pg -n 4
 
   # Проверка «панель не молчит»: рядом с кодом живут списки, написанные руками
   # (виды алертов, подписи helper'ов, разделы, переводы). Код уходит вперёд —

@@ -168,7 +168,7 @@ services:
         kervax.deps-epoch: ${KERVAX_DEPS_EPOCH:-}
       dockerfile_inline: |
         FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
-        FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
+        FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
         COPY --from=xcaddy /usr/bin/xcaddy /usr/bin/xcaddy
         RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
               --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
@@ -631,6 +631,11 @@ sudo docker compose pull && sudo docker compose up -d
 
 A panel built from source needs `sudo docker compose up -d --build` instead of the last line.
 
+A panel that you deploy over ssh from your own clone with `ops/deploy.sh <host>` goes back with
+`ops/deploy.sh <host> --rollback`: to the version that ran before the last deploy that changed it. A
+deploy that fails on the new version goes back by itself. `--rollback` changes nothing then and tells
+which version runs now; `--rollback-further` goes one version lower.
+
 The `docker compose pull` is not optional without `KERVAX_VERSION`: `up -d` on its own starts the
 `latest` image already on disk, and the panel stays on the old version without saying a word.
 
@@ -692,13 +697,20 @@ V=X.Y.Z    # the release of the old panel, printed above
 sudo git clone --branch "v$V" https://github.com/mihsergeev/Kervax.git /opt/kervax
 cd /opt/kervax && sudo tar xzpf /root/kervax-move.tgz --numeric-owner
 sudo mkdir -p /srv/caddy/data && sudo cp -a caddy-data/caddy /srv/caddy/data/ && sudo rm -rf caddy-data
-sudo docker compose up -d --wait db
-sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump'
+# the first start of PostgreSQL restarts it once: only the final server listens on 127.0.0.1
+sudo docker compose up -d --wait db &&
+sudo docker compose exec -T db sh -c 'until pg_isready -q -h 127.0.0.1; do sleep 1; done' &&
+sudo sh -c 'docker compose exec -T db pg_restore -U kervax -d kervax --no-owner --exit-on-error < kervax.dump' &&
 curl -fsSL https://github.com/mihsergeev/Kervax/releases/latest/download/quickstart.sh | sudo sh -s -- --version "v$V"
-sudo rm kervax.dump /root/kervax-move.tgz
 ```
 
-Check the servers and the history, then upgrade as usual. Keep the old panel stopped: two running
+Check the servers and the history, delete the copies and then upgrade as usual:
+
+```bash
+sudo rm /opt/kervax/kervax.dump /root/kervax-move.tgz
+```
+
+Keep the old panel stopped: two running
 copies send every alert twice. To go back, `sudo docker compose start` on the old server and the
 old A record.
 
@@ -740,6 +752,7 @@ lifts.
 | Connection drops: empty reply, `curl` reports code `000` | your address is not in `KERVAX_ALLOW_IPS` — Caddy drops the connection silently, without revealing that a panel is here | add your IP, or clear the list |
 | The panel and agents get `000` right after an edit of `.env`, `docker logs <caddy>` says `Failed to send configuration` | Caddy refused its whole configuration over a wrong address or domain, the reason is at the end of that line. After a restart of Caddy its other sites do not open either | run quickstart with `--allow-ips "the right list"`, or fix `.env` and run `sudo docker compose up -d frontend` |
 | The `backend` container keeps restarting | a weak or empty secret in `.env` | `docker compose logs backend \| tail -20` says which one |
+| After an upgrade that was cut off `docker ps` shows a container as `c154e07c4639_kervax-backend-1`, and `ops/deploy.sh` or a dump does not find `kervax-backend-1` | the upgrade stopped while compose was replacing that container | `cd /opt/kervax && sudo docker compose up -d --force-recreate backend` (the service of that container) gives the name back |
 | The build dies without a clear error | out of memory | use the prebuilt images (`compose.ghcr.yml`) |
 | The agent installed but the node is missing | the node cannot reach the panel | on the node: `systemctl status kervax-agent`, `journalctl -u kervax-agent -n 30` |
 | The install command reads `https://ПАНЕЛЬ` | `KERVAX_PANEL_URL` is not set | set it in `.env`, then `docker compose up -d backend` |

@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import importlib.util
+from itertools import product
 from pathlib import Path
 import re
 
@@ -46,12 +47,12 @@ class API:
         return self.jobs
 
 
-def test_exact_commit_reuses_all_eight_successful_main_jobs():
+def test_exact_commit_reuses_all_successful_main_jobs():
     receipt = gate.verify(API(), REPO, SHA, NOW)
-    assert receipt['sha'] == SHA and receipt['run_id'] == 100 and receipt['jobs'] == 8
+    assert receipt['sha'] == SHA and receipt['run_id'] == 100 and receipt['jobs'] == len(gate.REQUIRED) == 14
 
 
-@pytest.mark.parametrize('backend', ['backend (3.12)', 'backend (3.15)'])
+@pytest.mark.parametrize('backend', ['backend (3.12, checks)', 'backend (3.15, checks)'])
 @pytest.mark.parametrize('state', ['missing', 'skipped'])
 def test_host_source_security_checks_cannot_be_omitted(backend, state):
     api = API()
@@ -167,6 +168,26 @@ def test_workflow_keeps_full_ci_and_release_image_scans_without_a_second_suite()
         for step in steps:
             assert 'name: ' + step in ci
     assert 'cancel-in-progress: true' in ci
+
+
+def test_every_job_of_the_workflow_is_registered_under_the_name_github_gives_it():
+    """Имя job в матрице GitHub собирает сам. Шаги, которые в этом job пропускает условие, требовать нельзя."""
+    jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))['jobs']
+    names = {}
+    for key, job in jobs.items():
+        matrix = job.get('strategy', {}).get('matrix', {})
+        rows = matrix.get('include') or [dict(zip(matrix, row)) for row in product(*matrix.values())]
+        for row in rows:
+            names[f"{key} ({', '.join(row.values())})" if row else key] = [
+                step['name'] for step in job['steps'] if 'name' in step and (
+                    'if' not in step or 'matrix.part' not in step['if']
+                    or (row['part'] == 'checks') == (step['if'] == "matrix.part == 'checks'"))]
+    assert set(names) == set(gate.REQUIRED)
+    # подготовка (установка, сборка фронта для тестов) видна по следующим шагам; остальные шаги - проверки
+    setup = {'Install', 'Install frontend', 'Install test tools'}
+    for name, steps in names.items():
+        checks = {'Image smoke'} if name.startswith('image-scan (frontend') else set()
+        assert set(steps) - setup - checks == gate.REQUIRED[name] - setup, name
 
 
 def test_release_scanner_never_runs_with_the_publishing_token():
