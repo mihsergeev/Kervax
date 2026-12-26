@@ -738,6 +738,36 @@ def test_a_script_of_the_owner_without_settings_beside_it(installed):
     own_script(scratch, helper, "edited")
     (scratch / "lib65/dumps.d/pg@own.meta").unlink()
     assert slots(helper, environ(scratch))["pg@own"]["files"] == 0  # the report is still whole
+    own_dump(scratch / "backup/pg/own", "single", int(time.time()))
+    assert setup_dump(helper, scratch / "backup", container="", engine="pg").returncode == 0
+    host = scratch / "lib65/dumps.d/pg.sh"
+    host.write_text(host.read_text().replace("KEEP=2", "KEEP=3"))
+    got = slots(helper, environ(scratch))
+    assert (got["pg@own"]["files"], got["pg"]["files"]) == (1, 0)  # the dump of one is not that of the other
+
+
+def test_empty_archives_of_a_script_that_is_not_ours_never_look_fresh(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    script = own_script(scratch, helper, "edited")
+    directory = scratch / "backup/pg/own"
+    directory.mkdir(parents=True, exist_ok=True)
+    now = int(time.time())
+    for n in range(25):
+        (directory / f"db{n}.sql.gz").write_bytes(gzip.compress(b""))
+    (directory / "globals.sql.gz").write_bytes(gzip.compress(b"CREATE ROLE app;"))
+    assert slots(helper, env)["pg@own"]["files"] == 0
+    own_dump(directory, "single", now - 90000)
+    got = slots(helper, env)["pg@own"]
+    assert (got["files"], got["last_ts"]) == (1, now - 90000)
+    # a slash at the end of the directory, and a directory that is a link
+    script.write_text(re.sub(r"^OUT=.*$", f"OUT={directory}/", script.read_text(), flags=re.M))
+    assert slots(helper, env)["pg@own"]["files"] == 1
+    moved = scratch / "data"
+    directory.rename(moved)
+    directory.symlink_to(moved)
+    assert slots(helper, env)["pg@own"]["files"] == 1
 
 
 def test_dumps_of_other_slots_and_strange_files_beside_our_script_do_not_count(installed):
@@ -754,9 +784,10 @@ def test_dumps_of_other_slots_and_strange_files_beside_our_script_do_not_count(i
     assert slots(helper, env)["pg"]["files"] == 1  # the own file, not the run of app-pg
 
 
-@pytest.mark.parametrize("kind, state", [
-    ("single", True), ("tar", True), ("nested", None), ("cut", False), ("none", False)])
-def test_restore_check_reads_the_dumps_of_a_script_that_is_not_ours(installed, kind, state):
+@pytest.mark.parametrize("kind, state, code", [
+    ("single", True, ""), ("tar", True, ""), ("nested", None, "not_checked"), ("cut", False, ""), ("none", False, ""),
+    ("custom", True, ""), ("newer", None, "newer"), ("latin", True, ""), ("behind an empty one", True, "")])
+def test_restore_check_reads_the_dumps_of_a_script_that_is_not_ours(installed, kind, state, code):
     scratch, helper = installed
     pg_tools(scratch)
     env = environ(scratch)
@@ -765,7 +796,18 @@ def test_restore_check_reads_the_dumps_of_a_script_that_is_not_ours(installed, k
     old = time.time() - 7200
     path = directory
     if kind != "none":
-        path = own_dump(directory, "tar" if kind == "cut" else kind, old)
+        path = own_dump(directory, {"cut": "tar", "nested": "nested", "tar": "tar"}.get(kind, "single"), old)
+    if kind == "custom":  # pg_dump -Fc under the name of a text dump
+        path.write_bytes(gzip.compress(b"PGDMP\0" + b"data" * 9))
+        os.utime(path, (old, old))
+    if kind == "newer":
+        os.utime(path, None)
+    if kind == "latin":  # one such byte in the JSON, and the panel refuses the whole report
+        path = path.rename(os.fsdecode(os.fsencode(directory) + b"/d\xe9.sql.gz"))
+    if kind == "behind an empty one":
+        empty = directory / "later.sql.gz"
+        empty.write_bytes(gzip.compress(b""))
+        os.utime(empty, (old + 60, old + 60))
     if kind == "cut":
         path.write_bytes(path.read_bytes()[:-20])
         os.utime(path, (old, old))
@@ -784,13 +826,11 @@ verify_restic() {
 }
 cmd_verify
 """)
-    out = subprocess.run(["bash", str(probe)], env=env, capture_output=True, text=True, timeout=120)
+    out = subprocess.run(["bash", str(probe)], env=env, capture_output=True, timeout=120)
     assert out.returncode == 0, out.stderr
-    got = json.loads(out.stdout)["dumps"]
-    if state is None:
-        assert got == []  # the layout is not known: no verdict, and no false one
-    else:
-        assert [(d["engine"], d["ok"], d["file"]) for d in got] == [("pg@own", state, str(path))], got
+    got = json.loads(out.stdout.decode("utf-8"))["dumps"]
+    shown = {"nested": directory, "newer": directory, "latin": directory / "d.sql.gz"}.get(kind, path)
+    assert [(d["engine"], d["ok"], d["code"], d["file"]) for d in got] == [("pg@own", state, code, str(shown))], got
 
 
 SIX = [f"db-{n}" for n in "abcdef"]

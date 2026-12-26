@@ -3045,14 +3045,21 @@ cmd_dump_status() {
   done
   printf '[%s]\n' "$j"
 }
+# The archives a script that is not ours left in its directory (it may be a link), without unfinished
+# ones and those of the roles only
+own_archives() {  # $1 directory, the rest is for find: its tests and the action
+  local dir="$1"; shift
+  find -H "$dir" -type f -name '*.gz' ! -name globals.sql.gz ! -name create+databases.sql.gz \
+    ! -path '*/.partial*' ! -path $'*\n*' "$@" 2>/dev/null || true
+}
 # the finished dumps of a slot: SF_N files, SF_SIZE bytes, SF_TS of the newest. An empty archive an
 # older script left counts for nothing: it must not look like a fresh dump. Of a script that is not
 # ours every other archive counts too, except in the directories of other slots: 0.62 looked for its
 # own names only and called working dumps missing.
 slot_files() {  # $1 slot
-  local dir b sz ts x m n=0 skip=()
+  local dir b sz ts x m n=0 good="" skip=()
   SF_N=0; SF_SIZE=0; SF_TS=0
-  dir="$(slot_val "$1" dir)"
+  dir="$(slot_val "$1" dir)"; dir="${dir%/}"
   while IFS= read -r b; do
     skip+=(! -path "$dir/$b" ! -path "$dir/$b/*")
     ! kv_hollow "$dir/$b" || continue
@@ -3061,17 +3068,21 @@ slot_files() {  # $1 slot
     done < <(find "$dir/$b" -type f -name '*.gz' -printf '%s %T@\n' 2>/dev/null)
   done < <(kv_list "$dir" "${1%%@*}")
   ! dump_script_ours "$DUMPS_D/$1.sh" || return 0
-  for m in "$DUMPS_D"/*.meta; do
-    [ -f "$m" ] || continue
-    x="$(sed -n 's/^dir=//p' "$m" 2>/dev/null | head -n 1 || true)"
+  for m in "$DUMPS_D"/*.sh; do
+    x="$(slot_val "$(basename "$m" .sh)" dir)"; x="${x%/}"
     case "$x" in "$dir"/?*) skip+=(! -path "$x/*") ;; esac
   done
   while read -r ts sz x; do
-    # this runs every minute: only the newest are looked into. No name with a line break gets here: its
-    # second line would be taken for numbers
-    n=$((n + 1)); [ "$n" -gt 20 ] || ! kv_blank "$x" || continue
+    # this runs every minute: only the newest are looked into, up to the first good one at least. No name
+    # with a line break gets here: its second line would be taken for numbers
+    n=$((n + 1))
+    if [ -z "$good" ] || [ "$n" -le 20 ]; then
+      [ "$n" -le 200 ] || break
+      ! kv_blank "$x" || continue
+      good=1
+    fi
     ts="${ts%%.*}"; SF_N=$((SF_N + 1)); SF_SIZE=$((SF_SIZE + sz)); [ "$ts" -le "$SF_TS" ] || SF_TS="$ts"
-  done < <(find "$dir" -type f -name '*.gz' ! -path '*/.partial*' ! -path $'*\n*' ${skip[@]+"${skip[@]}"} -printf '%T@ %s %p\n' 2>/dev/null | sort -rn)
+  done < <(own_archives "$dir" ${skip[@]+"${skip[@]}"} -printf '%T@ %s %p\n' | sort -rn)
   return 0
 }
 
@@ -4984,7 +4995,13 @@ verify_restic() {
   )
 }
 
-verify_json_str() { printf '%s' "$1" | tr -d '\000-\037' | cut -c1-200 | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+# A name that is not UTF-8, or one cut in the middle of a letter, would make the panel refuse the whole
+# report of the node: the bytes that do not belong go, without iconv everything that is not ASCII
+verify_json_str() {
+  printf '%s' "$1" | LC_ALL=C tr -d '\000-\037' | LC_ALL=C cut -b1-200 \
+    | if command -v iconv >/dev/null 2>&1; then iconv -c -f UTF-8 -t UTF-8 2>/dev/null || true; else LC_ALL=C tr -d '\200-\377'; fi \
+    | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
 
 # The locks in the repository, one line each: "<kind> <id>". mine - left by a restic of this check
 # that is gone (this host, the backup user, shared, not refreshed for 30 minutes); stale - one
@@ -5050,6 +5067,12 @@ verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
   # taken without comments (skip-comments in a my.cnf): there is no last line to ask for
   [ -z "$first" ] || { { gzip -dc "$2" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$first" >/dev/null; } || return 0
   [ -z "$re" ] || LC_ALL=C grep -a -E "$re" >/dev/null <<<"$last" || { echo "$4: the end of the dump is missing"; return 1; }
+}
+# whether it is a text dump of the tool of this engine, by its first lines
+verify_sql() {  # $1 engine, $2 file
+  local re
+  case "$1" in pg) re='^-- PostgreSQL database' ;; mysql) re='^-- (MySQL|MariaDB) dump' ;; *) return 1 ;; esac
+  { gzip -dc "$2" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$re" >/dev/null
 }
 # A large one is not downloaded for that: it must be as long in the snapshot as on the node, and the
 # file on the node is read to its end, within the time left for all of them ($end_by of cmd_verify)
@@ -5156,7 +5179,7 @@ verify_covers() {
 }
 cmd_verify() {
   local now t0 err="" errf tmpf snapj snapid="" stime sts=0 lock="--no-lock" mode incs excs dirs=() d f live got rc
-  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w vlink="" end_by=0 eng ours
+  local ok=0 skipped=0 bad="" checked=0 dumps="" e dir newest newer why code cleared=0 w vlink="" end_by=0 eng odd n
   now=$(date +%s); t0=$now
   if ! verify_ctx; then
     printf '{"v":1,"ts":%s,"skip":"no restic backup with an env file"}\n' "$now"; return 0
@@ -5229,17 +5252,23 @@ cmd_verify() {
         [ -n "$(find "$dir/$d" -maxdepth 0 ! -newermt "@$sts" 2>/dev/null)" ] && { newest="$dir/$d"; break; }
         newer="$dir/$d"
       done < <(kv_list "$dir" "${e%%@*}")
-      # the dumps of a script that is not ours have names, and a content, of their own: what is not SQL
-      # is only read to its end, and a layout unknown here is not judged
-      eng="${e%%@*}"; ours=1; dump_script_ours "$f" || ours=""
-      if [ -z "$ours" ]; then
-        d=$(find "$dir" -maxdepth 1 -type f -name '*.gz' ! -path $'*\n*' ! -newermt "@$sts" -printf '%T@ %p\n' 2>/dev/null \
-            | sort -rn | head -n 1 | cut -d' ' -f2- || true)
-        if [ -n "$d" ] && ! kv_blank "$d" && { [ -z "$newest" ] || [ "$d" -nt "$newest" ]; }; then
-          newest="$d"; case "$d" in *.sql.gz) ;; *) eng="" ;; esac
-        fi
+      # the dumps of a script that is not ours have names, and a content, of their own: what does not
+      # start like a dump of pg_dump or mysqldump is only read to its end, and of files in directories
+      # of their own it is not known which make up one dump
+      eng="${e%%@*}"; odd=""
+      if ! dump_script_ours "$f"; then
+        n=0
+        while IFS= read -r d; do
+          n=$((n + 1)); [ "$n" -le 200 ] || break
+          ! kv_blank "$d" || continue
+          if [ -z "$newest" ] || [ "$d" -nt "$newest" ]; then newest="$d"; verify_sql "$eng" "$d" || eng=""; fi
+          break
+        done < <(own_archives "$dir" -maxdepth 1 ! -newermt "@$sts" -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
         if [ -z "$newest$newer" ]; then
-          slot_files "$e"; [ "$SF_N" -eq 0 ] || ! verify_covers "$dir" || continue
+          slot_files "$e"
+          if [ "$SF_N" -eq 0 ]; then :
+          elif [ -n "$(own_archives "$dir" -maxdepth 1 -newermt "@$sts" -print | head -n 1 || true)" ]; then newer="$dir"
+          else odd=1; fi
         fi
       fi
       # code, for the panel: not_in_backup is one thing to set right, not a broken dump of each slot;
@@ -5258,6 +5287,8 @@ cmd_verify() {
         got=null; code=not_yet; why="no dump yet, it was set up after this backup"
       elif [ -n "$newer" ]; then
         got=null; code=newer; why="every dump on the node is newer than this backup"
+      elif [ -n "$odd" ]; then
+        got=null; code=not_checked; why="the dumps are in directories of their own, the check does not know this layout"
       else
         got=false; why="no dump older than the snapshot"
       fi
