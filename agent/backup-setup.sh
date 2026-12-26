@@ -3046,10 +3046,11 @@ cmd_dump_status() {
   printf '[%s]\n' "$j"
 }
 # The archives a script that is not ours left in its directory (it may be a link), without unfinished
-# ones and those of the roles only
+# ones and those of the roles only. The C locale: in another one a name with a byte that is not UTF-8
+# does not match a pattern, and one with a line break got through on musl
 own_archives() {  # $1 directory, the rest is for find: its tests and the action
   local dir="$1"; shift
-  find -H "$dir" -type f -name '*.gz' ! -name globals.sql.gz ! -name create+databases.sql.gz \
+  LC_ALL=C find -H "$dir" -type f -name '*.gz' ! -name globals.sql.gz ! -name create+databases.sql.gz \
     ! -path '*/.partial*' ! -path $'*\n*' "$@" 2>/dev/null || true
 }
 # the finished dumps of a slot: SF_N files, SF_SIZE bytes, SF_TS of the newest. An empty archive an
@@ -3073,15 +3074,17 @@ slot_files() {  # $1 slot
     case "$x" in "$dir"/?*) skip+=(! -path "$x/*") ;; esac
   done
   while read -r ts sz x; do
-    # this runs every minute: only the newest are looked into, up to the first good one at least. No name
-    # with a line break gets here: its second line would be taken for numbers
+    # a name with a line break does not get here. Were its second line taken for numbers, bash would
+    # run a command written in it
+    ts="${ts%%.*}"; case "$ts" in ''|*[!0-9]*) continue ;; esac; case "$sz" in ''|*[!0-9]*) continue ;; esac
+    # this runs every minute: only the newest are looked into, up to the first good one at least
     n=$((n + 1))
     if [ -z "$good" ] || [ "$n" -le 20 ]; then
       [ "$n" -le 200 ] || break
       ! kv_blank "$x" || continue
       good=1
     fi
-    ts="${ts%%.*}"; SF_N=$((SF_N + 1)); SF_SIZE=$((SF_SIZE + sz)); [ "$ts" -le "$SF_TS" ] || SF_TS="$ts"
+    SF_N=$((SF_N + 1)); SF_SIZE=$((SF_SIZE + sz)); [ "$ts" -le "$SF_TS" ] || SF_TS="$ts"
   done < <(own_archives "$dir" ${skip[@]+"${skip[@]}"} -printf '%T@ %s %p\n' | sort -rn)
   return 0
 }
@@ -5071,9 +5074,11 @@ verify_end() {  # $1 engine, $2 file, $3 seconds, $4 its name for the reason
 # whether it is a text dump of the tool of this engine, by its first lines
 verify_sql() {  # $1 engine, $2 file
   local re
-  case "$1" in pg) re='^-- PostgreSQL database' ;; mysql) re='^-- (MySQL|MariaDB) dump' ;; *) return 1 ;; esac
+  case "$1" in pg) re='^-- PostgreSQL database' ;; mysql) re='^-- (MySQL|MariaDB) dump|^/\*M?!|^(CREATE DATABASE|USE|SET) ' ;; *) return 1 ;; esac
   { gzip -dc "$2" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C grep -a -E "$re" >/dev/null
 }
+# text and not an archive: there is no zero byte at its start. It may be the error of the tool
+verify_text() { [ "$({ gzip -dc "$1" 2>/dev/null || true; } | head -c 4096 | LC_ALL=C tr -dc '\000' | wc -c)" -eq 0 ]; }
 # A large one is not downloaded for that: it must be as long in the snapshot as on the node, and the
 # file on the node is read to its end, within the time left for all of them ($end_by of cmd_verify)
 verify_big() {  # $1 engine, $2 file, $3 snapshot
@@ -5261,7 +5266,12 @@ cmd_verify() {
         while IFS= read -r d; do
           n=$((n + 1)); [ "$n" -le 200 ] || break
           ! kv_blank "$d" || continue
-          if [ -z "$newest" ] || [ "$d" -nt "$newest" ]; then newest="$d"; verify_sql "$eng" "$d" || eng=""; fi
+          if [ -z "$newest" ] || [ "$d" -nt "$newest" ]; then newest="$d"
+            if ! verify_sql "$eng" "$d"; then
+              case "$eng" in pg|mysql) ! verify_text "$d" || odd=1 ;; esac
+              eng=""
+            fi
+          fi
           break
         done < <(own_archives "$dir" -maxdepth 1 ! -newermt "@$sts" -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
         if [ -z "$newest$newer" ]; then
@@ -5276,6 +5286,7 @@ cmd_verify() {
       # read is good, the time was over before the end
       # The snapshot is asked first: the list of paths may have been changed after this backup
       rc=1; [ -z "$newest" ] || { rc=0; why=$(verify_slot "$eng" "$newest" "$snapid" "$tmpf") || rc=$?; }
+      if [ "$rc" -eq 0 ] && [ -n "$odd" ]; then rc=3; why="${newest##*/}: whole, but it does not start like a dump"; fi
       if [ "$rc" -eq 0 ]; then :
       elif [ "$rc" -eq 3 ]; then got=null; code=not_checked
       elif [[ -z "$newest" || "$why" == *" is not in the snapshot" ]] && ! verify_covers "$dir"; then

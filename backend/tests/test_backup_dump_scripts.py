@@ -728,6 +728,11 @@ def test_dumps_of_a_script_that_is_not_ours_are_counted_by_any_name(installed, h
     partial.write_bytes(gzip.compress(b"unfinished"))
     trap = directory / "x\n9999999999 q[$(touch trap)] z.gz"  # a name is not numbers, nor a command
     trap.write_bytes(gzip.compress(b"data"))
+    # the same behind a byte that is not UTF-8: find of musl let it through
+    deep = os.fsencode(directory) + b"/\xff\n9999999999 BASH_VERSINFO[$(touch trap)] "
+    os.mkdir(deep)
+    with open(deep + b"/x.gz", "wb") as f:
+        f.write(gzip.compress(b"data"))
     got = slots(helper, env)["pg@own"]
     assert (got["files"], got["size_bytes"], got["last_ts"]) == (1, path.stat().st_size, when)
 
@@ -786,7 +791,7 @@ def test_dumps_of_other_slots_and_strange_files_beside_our_script_do_not_count(i
 
 @pytest.mark.parametrize("kind, state, code", [
     ("single", True, ""), ("tar", True, ""), ("nested", None, "not_checked"), ("cut", False, ""), ("none", False, ""),
-    ("custom", True, ""), ("newer", None, "newer"), ("latin", True, ""), ("behind an empty one", True, "")])
+    ("custom", True, ""), ("error", None, "not_checked"), ("newer", None, "newer"), ("latin", True, ""), ("behind an empty one", True, "")])
 def test_restore_check_reads_the_dumps_of_a_script_that_is_not_ours(installed, kind, state, code):
     scratch, helper = installed
     pg_tools(scratch)
@@ -799,6 +804,9 @@ def test_restore_check_reads_the_dumps_of_a_script_that_is_not_ours(installed, k
         path = own_dump(directory, {"cut": "tar", "nested": "nested", "tar": "tar"}.get(kind, "single"), old)
     if kind == "custom":  # pg_dump -Fc under the name of a text dump
         path.write_bytes(gzip.compress(b"PGDMP\0" + b"data" * 9))
+        os.utime(path, (old, old))
+    if kind == "error":  # the script wrote what the tool said, and nothing else
+        path.write_bytes(gzip.compress(b"pg_dump: error: connection to server failed\n"))
         os.utime(path, (old, old))
     if kind == "newer":
         os.utime(path, None)
