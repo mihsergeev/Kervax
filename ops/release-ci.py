@@ -16,11 +16,13 @@ from urllib.request import Request, urlopen
 WORKFLOW = '.github/workflows/ci.yml'
 MAX_AGE = 24 * 3600
 REQUIRED = {
-    'backend (3.12)': {'Lock is up to date', 'Tests', 'Agent source host security regression', 'Backup installer security regression', 'Dependency audit (pip-audit)'},
-    'backend (3.15)': {'Lock is up to date', 'Tests', 'Agent source host security regression', 'Backup installer security regression', 'Dependency audit (pip-audit)'},
+    'backend (3.12)': {'Lock is up to date', 'Lint (ruff, pyflakes)', 'Tests', 'Agent source host security regression',
+                       'Backup installer security regression', 'Helper tests that need root', 'Dependency audit (pip-audit)'},
+    'backend (3.15)': {'Lock is up to date', 'Lint (ruff, pyflakes)', 'Tests', 'Agent source host security regression',
+                       'Backup installer security regression', 'Helper tests that need root', 'Dependency audit (pip-audit)'},
     'migrations': {'Upgrade from scratch', 'Models match the schema', 'Downgrade one and upgrade again', 'Tests on PostgreSQL'},
     'selfcheck': {'Consistency selfcheck'},
-    'frontend': {'Install', 'Dependency audit (npm audit)', 'Build'},
+    'frontend': {'Install', 'Dependency audit (npm audit)', 'Lint (oxlint)', 'Build'},
     'agent': {'Vet', 'Tests', 'Build'},
     'image-scan (backend, backend/Dockerfile, .)': {'Build image', 'Image smoke', 'Trivy scan (image)'},
     'image-scan (frontend, frontend/Dockerfile, ./frontend)': {'Build image', 'Trivy scan (image)'},
