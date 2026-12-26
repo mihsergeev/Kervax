@@ -109,7 +109,7 @@ export function HomeCommand({ model }: { model: HomeModel }) {
           </h2>
           {model.blocks.length
             ? model.blocks.map((block) => <BlockCard key={block.key} block={block} />)
-            : <p className="muted small home-empty">{t('Разбирать нечего')}</p>}
+            : <EmptyNote model={{ loading: model.loading, incomplete: model.incomplete }} text={t('Разбирать нечего')} />}
         </section>
       </div>
       <HomeDrawer open={!!pick.key} onClose={pick.close} label={t('Карточка проблемы')} contentKey={pick.key}>
