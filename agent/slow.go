@@ -49,8 +49,9 @@ const (
 )
 
 type partRun[T any] struct {
-	done chan struct{}
-	val  T
+	done  chan struct{}
+	val   T
+	since time.Time // начало сбора: данные не новее его
 }
 
 // start запускает сбор (или присоединяется к незаконченному) и возвращает ожидание: результат, а
@@ -59,28 +60,34 @@ func (p *part[T]) start(f func() T) func(until time.Time) (T, partState) {
 	p.mu.Lock()
 	r := p.run
 	if r == nil {
-		r = &partRun[T]{done: make(chan struct{})}
+		r = &partRun[T]{done: make(chan struct{}), since: time.Now()}
 		p.run = r
 		go func() {
 			v := f()
 			p.mu.Lock()
-			r.val, p.last, p.at, p.run = v, v, time.Now(), nil
+			r.val, p.last, p.at, p.run = v, v, r.since, nil
 			p.mu.Unlock()
 			close(r.done)
 		}()
 	}
 	p.mu.Unlock()
+	ready := func() (T, partState) {
+		if time.Since(r.since) >= staleKeep {
+			return r.val, partGone // висел и ожил: начало данных давнее, свежее соберет следующий отчет
+		}
+		return r.val, partFresh
+	}
 	return func(until time.Time) (T, partState) {
 		t := time.NewTimer(time.Until(until))
 		defer t.Stop()
 		select {
 		case <-r.done:
-			return r.val, partFresh
+			return ready()
 		case <-t.C:
 		}
 		select { // срок вышел, пока ждали другой источник, а этот давно готов
 		case <-r.done:
-			return r.val, partFresh
+			return ready()
 		default:
 		}
 		p.mu.Lock()
