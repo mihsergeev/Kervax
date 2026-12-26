@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, forgetImpersonation, getAlertDeliveries, getPanelErrorCount, getToken, impersonating, keepImpersonationAlive, me, revokeSession, setReadOnly, setToken, stopImpersonation, type Role } from './api'
+import { accountView, loadAccount } from './accountLoad'
+import { forgetImpersonation, getAlertDeliveries, getPanelErrorCount, getToken, impersonating, keepImpersonationAlive, me, revokeSession, setReadOnly, setToken, stopImpersonation, type Role } from './api'
 import { isCurrentSession, TOKEN_KEY } from './sessionToken'
 import { AuthProvider } from './auth'
 import { useI18n, type Lang } from './i18n'
@@ -323,9 +324,11 @@ export default function App() {
 
   const loadMe = useCallback(() => {
     const token = getToken()
-    me(AbortSignal.timeout(20_000))
-      .then((u) => {
-        if (!isCurrentSession(token) || leaving.current) return
+    void loadAccount({
+      me: () => me(AbortSignal.timeout(20_000)),
+      stale: () => !isCurrentSession(token) || leaving.current,
+      impersonating,
+      onUser: (u) => {
         // вход под чужой учеткой уже закрыт, а в соседней вкладке вошли заново: старый токен
         // админа этой вкладки не должен потом подменить новый сеанс
         if (!u.impersonator) forgetImpersonation()
@@ -345,21 +348,17 @@ export default function App() {
         )
         setDown(null)
         setAuthed(true)
-      })
-      .catch((err) => {
-        if (!isCurrentSession(token) || leaving.current) return
-        // 502 на обновлении панели или обрыв сети - не выход: открытая страница остается, а если ее
-        // еще нет, показываем причину и спрашиваем снова. Вход заканчивает только 401
-        if (!(err instanceof ApiError) || err.status !== 401) {
-          setDown({ text: err instanceof Error ? err.message : String(err) })
-          setAuthed((x) => x || null)
-          return
-        }
-        // вход под чужой учеткой истек или закрыт в другой вкладке - обратно к себе
-        if (impersonating()) return returnToSelf()
+      },
+      onDown: (text) => {
+        setDown({ text }) // каждый отказ - новое состояние: по нему ставится следующий запрос
+        setAuthed((x) => x || null)
+      },
+      onSelf: returnToSelf,
+      onOut: () => {
         setToken(null)
         setAuthed(false)
-      })
+      },
+    })
   }, [returnToSelf])
 
   // При выходе, входе или просмотре глазами другой учетки сбрасываем старый экран во всех вкладках.
@@ -408,7 +407,7 @@ export default function App() {
     else setAuthed(false)
   }, [loadMe, returnToSelf])
   useEffect(() => {
-    if (authed !== null || !down) return
+    if (accountView(authed, down) !== 'down') return
     const id = window.setTimeout(loadMe, 5000)
     return () => window.clearTimeout(id)
   }, [authed, down, loadMe])
@@ -419,6 +418,7 @@ export default function App() {
     if (impersonating() || leaving.current) return returnToSelf()
     setToken(null)
     clearClientLog()
+    setDown(null)
     setAuthed(false)
     setMenuOpen(false)
     setModal(null)
@@ -795,10 +795,11 @@ export default function App() {
         )}
       </div>
 
-      {authed === null && down ? (
+      {accountView(authed, down) === 'down' ? (
         <div className="al-note al-note-warn" role="alert">
-          <span>{down.text}. {t('Вход сохранен, панель спрашивается снова каждые 5 секунд.')}</span>
+          <span>{down?.text}. {t('Вход сохранен, панель спрашивается снова каждые 5 секунд.')}</span>
           <button className="ghost small" onClick={loadMe}>{t('Повторить запрос')}</button>
+          <button className="ghost small" onClick={logoutFromMenu}>{impersonating() ? t('Вернуться к себе') : t('Выйти')}</button>
         </div>
       ) : authed === null ? (
         <p className="muted">{t('загрузка…')}</p>
