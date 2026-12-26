@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import event, func, null, select, text
+from sqlalchemy import event, func, insert, null, select, text
 
 from app import collector, retention
 from app.api import servers
@@ -540,15 +540,15 @@ async def test_period_report_reads_metrics_once(client, auth_headers):
     now = datetime.now(timezone.utc).replace(microsecond=0)
     since, prev_since = now - timedelta(days=7), now - timedelta(days=14)
     # часы молчания (от конца периода назад): через границу периодов, через сутки до нее, целиком в прошлом
-    quiet = {"a": [(166, 170)], "b": [(150, 200)], "c": [(20, 22), (190, 191), (300, 340)], "d": [(330, 400)], **{f"e{i}": [] for i in range(8)}}
+    quiet = {"a": [(166, 170)], "b": [(150, 200)], "c": [(20, 22), (190, 191), (300, 340)], "d": [(330, 400)], **{f"e{i}": [] for i in range(4)}}
     async with _factory(client)() as s:
         for name, off in quiet.items():
             srv = Server(name=name, token_hash=name, last_seen=now, enabled=True)
             s.add(srv)
             await s.flush()
-            s.add_all(ServerMetric(server_id=srv.id, ts=now - timedelta(minutes=m), cpu_percent=1.0)
-                      for m in range(0, 24 * 60 * 17, 7)
-                      if not any(a * 60 < m < b * 60 for a, b in off))
+            await s.execute(insert(ServerMetric), [
+                {"server_id": srv.id, "ts": now - timedelta(minutes=m)} for m in range(0, 24 * 60 * 17, 3)
+                if not any(a * 60 < m < b * 60 for a, b in off)])
         await s.commit()
     with _Sql(client) as sql:
         r = await client.get("/api/report?days=7", headers=auth_headers)
