@@ -2089,7 +2089,7 @@ async def set_server_known(
 ) -> ServerOut:
     """Отметить проблему сервера известной: алерт по ней молчит, пока не станет хуже, а
     когда она уйдет сама, отметка закроется (app/known.py)."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     if kind == "offline":
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "Недоступность так не отмечается: для работ на сервере нужен снуз")
@@ -2112,7 +2112,7 @@ async def set_server_fixed(
     """Починили: алерт закрывается сейчас, счет по окну (перезапуски за сутки, OOM, 5xx) - с
     отметки. Беда по состоянию (диск полон, юнит лежит) еще видна - 409 с тем, что видно, отметки
     нет (app/fixed.py)."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     if kind not in fixed.KINDS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Этот алерт так не закрывается")
     now = datetime.now(timezone.utc)
@@ -2131,7 +2131,7 @@ async def set_server_fixed(
 async def finish_onboard(server_id: int, user: CurrentUser, session: SessionDep) -> ServerOut:
     """Закрыть подключение: что сейчас сломано, на следующем тике станет известной проблемой
     ("было при подключении"), дальше алерты как у всех (app/onboard.py)."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     now = datetime.now(timezone.utc)
     if server.onboard_done_at is None:
         server.onboard_done_at, server.onboard_by = now, user.username
@@ -2146,7 +2146,7 @@ async def drop_server_known(
     server_id: int, kind: str, user: CurrentUser, session: SessionDep
 ) -> ServerOut:
     """Снять отметку: если проблема осталась, алерт уйдет на ближайшем тике."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     cur = dict(server.known_issues or {})
     if cur.pop(kind, None) is not None:
         server.known_issues = cur or None
@@ -2265,7 +2265,7 @@ async def server_timeline(
 async def changes_ack(server_id: int, user: CurrentUser, session: SessionDep) -> ServerOut:
     """Изменения доступа на сервере сделали свои: строка "изменился доступ" уходит с главной.
     Лента остается как есть, новое изменение снова покажется и придет алертом."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     if user.role == "viewer":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Нужны права оператора")
     cur = dict(s.changes or {}) if isinstance(s.changes, dict) else {}
@@ -2282,7 +2282,7 @@ async def changes_ack(server_id: int, user: CurrentUser, session: SessionDep) ->
 async def webfiles_accept(server_id: int, body: dict, user: CurrentUser, session: SessionDep) -> ServerOut:
     """Улики в веб-корне - свои (app/webfiles.py): root - какой корень (пусто - все), key - php или
     пусто (edit - от старых версий панели). Признак уходит, следующая улика снова видна."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     if user.role == "viewer":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Нужны права оператора")
     root, key = str(body.get("root") or ""), str(body.get("key") or "")
@@ -2348,7 +2348,7 @@ async def update_server(
     server_id: int, body: ServerUpdate, user: CurrentUser, session: SessionDep
 ) -> ServerOut:
     fields = body.model_dump(exclude_unset=True)
-    server = await _get_or_404(server_id, session, user, lock="skip_kervax_updates" in fields)
+    server = await _get_or_404(server_id, session, user, lock=True)
     if fields.get("alert_mutes") is not None:
         # форма шлет список целиком: проверяются только добавленные ключи, лежащие - как есть
         fields["alert_mutes"] = mute_limits.check_added(server.alert_mutes, fields["alert_mutes"])
@@ -3335,7 +3335,7 @@ async def kube_expiry_ignore(
     """Срок кластера "не нужен, не следить" (старый секрет, который никто не использует) - или
     вернуть его. Отметка привязана к сроку и отпечатку из отчета: обновят секрет - снова следим.
     Сам секрет панель не трогает: она ничего не меняет в кластере."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     now = datetime.now(timezone.utc)
     k = kube_expiry.key({"kind": body.kind, "where": body.where})
     cur = dict(s.kube_expiry_ignored or {})
@@ -3365,7 +3365,7 @@ async def kube_node_ignore(
 ) -> ServerOut:
     """Нода кластера, на которой агент не нужен (чужая, временная), - или вернуть ее в
     подсказку "без агента". Нода остается в списке нод, просто не просит агента."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     names = set(s.kube_node_ignored or [])
     if body.ignored:
         if len(names) >= 1000:
@@ -3579,7 +3579,7 @@ async def custom_backup_ignore(
 ) -> ServerOut:
     """Не отслеживать найденный на ноде бэкап («это не бэкап», «старый скрипт») — или
     вернуть. Задание остаётся видимым в списке, но не алертит и не закрывает покрытие."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     ids = set(s.custom_backup_ignored or [])
     if body.ignored:
         ids.add(body.id)
@@ -3602,7 +3602,7 @@ async def backup_audit_mute(
 ) -> ServerOut:
     """Приглушить/вернуть ОДНУ находку покрытия («этот RabbitMQ бэкапить не нужно»),
     не глуша остальные. Находка остаётся видимой в свёрнутом списке."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     mutes = set(s.backup_audit_mutes or [])
     if body.muted:
         mutes.add(body.key)
@@ -3680,7 +3680,7 @@ async def backup_repo_mute(
 ) -> ServerOut:
     """Заглушить/включить репозиторий бэкап-сервера (разовые/неактуальные) — не считать
     проблемой и не алертить на устаревание."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     mutes = set(s.backup_repo_mutes or [])
     if body.muted:
         mutes.add(body.repo)

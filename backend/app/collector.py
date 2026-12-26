@@ -11224,13 +11224,18 @@ async def _evaluate_servers_serial(
                                        grp=(qs.group_name or "")[:255], recovery=True,
                                        text=f"{qs.name}: {settings_store.SERVER_ALERT_KINDS.get(qk, (qk,))[0]} - "
                                             f"закрыто без отбоя, {why}"[:4000]))
+            # Все, кого тик правит, - под замком сразу и по возрастанию id, как везде: отметку, которую человек
+            # ставит в эту же секунду, запись всей колонки затерла бы
+            touched = {x[0] for part in (known_upd, known_add, mute_lift, mute_swap, fixed_upd, kexp_upd) for x in part}
+            held = {sid: await session.get(Server, sid, with_for_update=True)
+                    for sid in sorted(touched | changed_ids | onboard_closed.keys())}
             for sid in sorted(changed_ids):
-                row = await session.get(Server, sid, with_for_update=True)
+                row = held[sid]
                 if row is not None:
                     row.alert_state = state_fit(row, listen_watch.merge_tick(
                         before_by_id[sid], row.alert_state or {}, cur_by_id[sid]))
             for sid, kk, at, new_k, what in known_upd:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 cur = dict((row.known_issues if row is not None else None) or {})
                 if not isinstance(cur.get(kk), dict) or cur[kk].get("at") != at:
                     continue  # отметку успели поменять руками - их версия главнее
@@ -11241,7 +11246,7 @@ async def _evaluate_servers_serial(
                     cur[kk] = new_k
                 row.known_issues = cur or None
             for sid, kk, ent in known_add:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is None:
                     continue
                 cur = dict(row.known_issues or {})
@@ -11249,23 +11254,23 @@ async def _evaluate_servers_serial(
                     cur[kk] = ent
                     row.known_issues = cur
             for sid, made in onboard_closed.items():
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is not None and row.onboard_done_at is None:
                     row.onboard_done_at, row.onboard_by = now, "авто"
                     session.add(AuditLog(username="авто", action="onboard_done", target=row.name[:255],
                                          detail=", ".join(made)))
             for sid, mk, txt in mute_lift:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is not None and mk in (row.alert_mutes or []):
                     # сняли руками раньше нас - в журнал писать нечего
                     row.alert_mutes = [m for m in row.alert_mutes if m != mk]
                     session.add(AuditLog(username="авто", action="mute_lifted", target=row.name[:255], detail=txt))
             for sid, old, new in mute_swap:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is not None and old in (row.alert_mutes or []):
                     row.alert_mutes = list(dict.fromkeys(new if m == old else m for m in row.alert_mutes))
             for sid, fk, at, new_f in fixed_upd:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 cur = dict((row.alert_fixed if row is not None else None) or {})
                 if not isinstance(cur.get(fk), dict) or cur[fk].get("at") != at:
                     continue  # отметку успели поставить заново - их версия главнее
@@ -11275,7 +11280,7 @@ async def _evaluate_servers_serial(
                     cur[fk] = new_f
                 row.alert_fixed = cur or None
             for sid, kk, at, new_e in kexp_upd:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 cur = dict((row.kube_expiry_ignored if row is not None else None) or {})
                 if not isinstance(cur.get(kk), dict) or str(cur[kk].get("at") or "") != at:
                     continue  # отметку успели поменять руками - их версия главнее
