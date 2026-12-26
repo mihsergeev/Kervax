@@ -53,9 +53,10 @@ push() {  # status, message
     curl -fsS --max-time 15 -G "$PUSH" --data-urlencode "status=$1" --data-urlencode "msg=$2" >/dev/null 2>&1 || true
 }
 
+# Every step on its own: the disk with the log of cron may be the full one, and echo fails then
 fail() {
     trap - EXIT
-    echo "$(date '+%F %T') FAIL: $*" >&2
+    echo "$(date '+%F %T') FAIL: $*" >&2 || true
     # and to syslog: the output of a cron line may go nowhere, and without a push monitor
     # nothing else would tell that the dumps stopped
     logger -t kervax-panel-pgdump -p user.err "FAIL: $*" 2>/dev/null || true
@@ -94,7 +95,7 @@ size=$(stat -c %s "$file")
 
 # the newest $KEEP dumps stay
 ls -1t "$OUT"/kervax-*.dump 2>/dev/null | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do rm -f -- "$old"; done \
-    || echo "could not remove old dumps from $OUT, the new one is kept" >&2
+    || echo "could not remove old dumps from $OUT, the new one is kept" >&2 || true
 
 if [ -n "$RESTIC_ENV" ]; then
     command -v restic >/dev/null || fail "restic is not installed"
@@ -103,9 +104,9 @@ if [ -n "$RESTIC_ENV" ]; then
     restic backup --quiet --host "$(hostname)" --tag kervax-panel "$file" "$OUT/dotenv" \
         || fail "restic backup failed"
     restic forget --quiet --host "$(hostname)" --tag kervax-panel --keep-daily 14 --keep-weekly 8 \
-        || echo "restic forget failed, the copy itself is saved" >&2
+        || echo "restic forget failed, the copy itself is saved" >&2 || true
 fi
 
 printf 'ok %s %s %s\n' "$NOW" "$file" "$size" > "$OUT/last.status"
 push up "$(basename "$file") $((size / 1024 / 1024)) MB"
-echo "$(date '+%F %T') ok: $file ($size bytes)"
+echo "$(date '+%F %T') ok: $file ($size bytes)" || true    # a full log does not make the dump a failed one

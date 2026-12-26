@@ -48,6 +48,8 @@ if a[0] == 'inspect':
         sys.exit(0)
     service = a[-1].removeprefix('kervax-').removesuffix('-1')
     print('fixture-'+service+':latest' if 'Config.Image' in a[2] else 'sha256:old-'+service)
+elif a[:2] == ['image', 'inspect'] and (s/'gone').exists() and a[-1] in (s/'gone').read_text().split():
+    print('Error response from daemon: No such image: '+a[-1], file=sys.stderr); sys.exit(1)
 elif a[:2] == ['image', 'inspect']:
     if a[-1] == 'postgres:fixture' and mode in ('db-pull-fail', 'db-pulled'): sys.exit(0)
     print('sha256:older-image')
@@ -623,6 +625,40 @@ def test_rollback_after_a_deploy_that_went_back_by_itself_needs_the_flag(deploym
     assert result.returncode == 1 and 'has a snapshot to go back to' in result.stderr, result.stdout + result.stderr
     result = roll_back(deployment, tmp_path)
     assert result.returncode == 1 and 'No earlier run has a snapshot to go lower' in result.stderr, result.stdout + result.stderr
+    assert 'the panel is on 1.8.80' in result.stderr     # what runs since the rollback by hand, not what the failed run left
+
+
+@pytest.mark.parametrize('flag', ['--rollback', '--rollback-further'])
+@pytest.mark.parametrize('gone', ['sha256:old-frontend', 'sha256:old-backend sha256:old-frontend'])
+def test_rollback_to_a_version_whose_image_is_gone_changes_nothing(deployment, tmp_path, flag, gone):
+    # the next successful deploy removes the images of two versions back; docker tag found that out halfway
+    panel, _, state, *_ = deployment
+    good = next_run(deployment, '20260101-000000-good')
+    assert execute(good)[1] == 'ok'
+    (state / 'gone').write_text(gone)
+    before, tags, ups = tree(panel), (state / 'tags').read_text(), (state / 'up-count').read_text()
+    result = roll_back(deployment, tmp_path, flag=flag)
+    assert result.returncode == 1, result.stdout + result.stderr
+    names = ' '.join(image.removeprefix('sha256:old-') for image in gone.split())
+    assert f'the images of 1.8.80 ({names}) are no longer on the panel' in result.stderr
+    assert 'ops/deploy.sh panel-a v1.8.80' in result.stderr and 'the panel is on 1.8.81' in result.stderr
+    assert (tree(panel), (state / 'tags').read_text(), (state / 'up-count').read_text()) == (before, tags, ups)
+    # the runner itself, started by hand, refuses before the first tag too
+    result, status, _ = execute(good, kind='rollback')
+    assert status == 'failed' and 'is no longer on this host' in result.stdout, result.stdout + result.stderr
+    assert (state / 'tags').read_text() == tags and (state / 'up-count').read_text() == ups
+    assert (panel / 'app.txt').read_text() == 'new application'
+
+
+def test_rollback_after_a_deploy_that_went_back_does_not_offer_a_version_whose_image_is_gone(deployment, tmp_path):
+    panel, _, state, *_ = deployment
+    assert execute(next_run(deployment, '20260101-000000-good'))[1] == 'ok'
+    (state / 'up-count').unlink()
+    assert execute(next_run(deployment, '20260102-000000-bad', prev='1.8.81'), 'first-up-fail')[1] == 'rolled-back'
+    (state / 'gone').write_text('sha256:old-backend')
+    result = roll_back(deployment, tmp_path)
+    assert result.returncode == 1 and 'the images of 1.8.80 (backend) are no longer on the panel' in result.stderr, result.stderr
+    assert '--rollback-further' not in result.stderr and 'v1.8.80' in result.stderr
 
 
 def tree(panel):

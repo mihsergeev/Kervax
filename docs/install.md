@@ -634,7 +634,9 @@ A panel built from source needs `sudo docker compose up -d --build` instead of t
 A panel that you deploy over ssh from your own clone with `ops/deploy.sh <host>` goes back with
 `ops/deploy.sh <host> --rollback`: to the version that ran before the last deploy that changed it. A
 deploy that fails on the new version goes back by itself. `--rollback` changes nothing then and tells
-which version runs now; `--rollback-further` goes one version lower.
+which version runs now; `--rollback-further` goes one version lower. The panel keeps the images of one
+version back only: when those of the wanted version are gone, both flags change nothing and say so. Deploy
+that version as usual then, `ops/deploy.sh <host> vX.Y.Z`, as long as the database schema is still the same.
 
 The `docker compose pull` is not optional without `KERVAX_VERSION`: `up -d` on its own starts the
 `latest` image already on disk, and the panel stays on the old version without saying a word.
