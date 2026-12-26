@@ -179,28 +179,40 @@ def _overlap_servers(flat: list[tuple]) -> list[int]:
     return out
 
 
-async def _offline_gaps(session, servers, since, until, now, tail: bool = True) -> tuple[dict[int, list], list]:
-    """Простои серверов по пропускам в минутных метриках: {id: [(начало, конец)]} и общие
+async def _metric_gaps(session, servers, since, until) -> list[tuple]:
+    """Пропуски в минутных метриках за [since - сутки, until) длиннее самого малого порога: [(сервер, последняя
+    точка до, первая после)]. Это проход по метрикам всего парка, поэтому он один на оба периода отчета."""
+    if not servers:
+        return []
+    dialect = session.bind.dialect.name
+    # тип явно: в SQLite lag() иначе отдает строку
+    prev = func.lag(ServerMetric.ts, type_=ServerMetric.ts.type).over(
+        partition_by=ServerMetric.server_id, order_by=ServerMetric.ts)
+    sub = (select(ServerMetric.server_id.label("sid"), ServerMetric.ts.label("ts"), prev.label("prev"))
+           .where(ServerMetric.server_id.in_([s.id for s in servers]), ServerMetric.ts >= since - timedelta(days=1),
+                  ServerMetric.ts < until)
+           .subquery())
+    rows = (await session.execute(
+        select(sub.c.sid, sub.c.prev, sub.c.ts).where(
+            sub.c.prev.is_not(None), _gap_seconds(dialect, sub.c.ts, sub.c.prev) > min(_silent_after(s) for s in servers))
+    )).all()
+    return [(sid, _aware(a), _aware(b)) for sid, a, b in rows]
+
+
+def _silent_after(s: Server) -> float:
+    return max(s.offline_after_seconds or 120, 30) + offline_extra(s)
+
+
+def _offline_gaps(rows, servers, since, until, now, tail: bool = True) -> tuple[dict[int, list], list]:
+    """Простои серверов за период по пропускам _metric_gaps: {id: [(начало, конец)]} и общие
     простои панели. Порог - как у алерта "недоступен": offline_after плюс выдержка."""
     by_id = {s.id: s for s in servers}
-    thr = {s.id: max(s.offline_after_seconds or 120, 30) + offline_extra(s) for s in servers}
+    thr = {s.id: _silent_after(s) for s in servers}
     gaps: dict[int, list] = {s.id: [] for s in servers}
     if servers:
-        dialect = session.bind.dialect.name
-        # тип явно: в SQLite lag() иначе отдает строку
-        prev = func.lag(ServerMetric.ts, type_=ServerMetric.ts.type).over(
-            partition_by=ServerMetric.server_id, order_by=ServerMetric.ts)
-        sub = (select(ServerMetric.server_id.label("sid"), ServerMetric.ts.label("ts"), prev.label("prev"))
-               .where(ServerMetric.server_id.in_(list(by_id)), ServerMetric.ts >= since - timedelta(days=1),
-                      ServerMetric.ts < until)
-               .subquery())
-        rows = (await session.execute(
-            select(sub.c.sid, sub.c.prev, sub.c.ts).where(
-                sub.c.prev.is_not(None), _gap_seconds(dialect, sub.c.ts, sub.c.prev) > min(thr.values()))
-        )).all()
         for sid, a, b in rows:
-            a, b = _aware(a), _aware(b)
-            if (b - a).total_seconds() > thr[sid] and b > since:
+            # точка раньше суток до начала - из соседнего периода: этот ее не видел
+            if a >= since - timedelta(days=1) and since < b < until and (b - a).total_seconds() > thr[sid]:
                 gaps[sid].append((max(a, since), min(b, until)))
         # молчит прямо сейчас: хвост от последнего отчета до конца периода (только для текущего)
         for s in servers if tail else []:
@@ -230,8 +242,9 @@ async def _offline_gaps(session, servers, since, until, now, tail: bool = True) 
 async def _servers(session, user, since, until, prev_since, now, buckets) -> dict:
     servers = list(await session.scalars(
         scope_query(user, select(Server).where(Server.enabled.is_(True)), Server, "servers")))
-    gaps, panel = await _offline_gaps(session, servers, since, until, now)
-    p_gaps, _p_panel = await _offline_gaps(session, servers, prev_since, since, now, tail=False)
+    rows = await _metric_gaps(session, servers, prev_since, until)
+    gaps, panel = _offline_gaps(rows, servers, since, until, now)
+    p_gaps, _p_panel = _offline_gaps(rows, servers, prev_since, since, now, tail=False)
     # алерты по серверу за период: сколько и каких видов (только доставленные)
     names = [s.name for s in servers]
     alerts: dict[str, dict[str, int]] = {}

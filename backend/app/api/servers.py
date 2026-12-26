@@ -2716,8 +2716,11 @@ def _by_name(acc: dict | None) -> list:
 async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours: float) -> list[ServerMetricOut]:
     """То же, что _bin_metrics, но бакеты считает PostgreSQL, и в Python приходят готовые точки
     (до ~300), а не строки окна. За 30-90 дней это 43-130 тыс. строк с JSON-столбцами, их разбор
-    занимал секунды event loop, общего с приемом отчетов. SQL ниже собран только из констант."""
-    from sqlalchemy import JSON, BigInteger, text
+    занимал секунды event loop, общего с приемом отчетов. SQL ниже собран только из констант.
+
+    Окно читается из таблицы один раз (w), а все расчеты идут по прочитанному: строки одного сервера лежат
+    вперемешку с остальными, и каждый проход по месяцу - это десятки тысяч чтений с диска."""
+    from sqlalchemy import text
 
     step = _metric_step(hours)
     b = f"floor(extract(epoch FROM ts) / {step})::bigint"
@@ -2740,25 +2743,21 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     await session.execute(text("SET LOCAL jit = off"))
     # None у Python - и SQL NULL, и JSON null
     have = [f"count(*) FILTER (WHERE json_typeof({c}) <> 'null')" for c, _k, _v in _METRIC_PARTS]
-    rows = (await session.execute(text(
-        f"SELECT {b} AS b, {', '.join(f'avg({c})' for c in _METRIC_AVG)}, sum(coalesce(oom_kill, 0)), "
-        f"{', '.join(have)} FROM server_metrics WHERE {w} GROUP BY 1 ORDER BY 1"), p)).all()
-    if not rows:
-        return []
+    # у всех частей одни столбцы: что это, бакет, имя, сырой json, сколько строк, числа
+    parts = [f"SELECT '' AS src, b, NULL::text AS name, NULL::text AS raw, count(*) AS n, "
+             f"ARRAY[{', '.join(f'avg({c})' for c in _METRIC_AVG)}, sum(coalesce(oom_kill, 0)), "
+             f"{', '.join(have)}]::float8[] AS agg FROM w GROUP BY b"]
 
     # по ядрам: среднее i-го ядра по строкам с непустым списком, ядер - как в самом коротком;
     # не число среди них (Python на нем падал) - ядер у точки нет
-    cores: dict[int, list] = {}
-    for bk, _i, v, n_all, n_num in (await session.execute(text(
-        f"WITH r AS MATERIALIZED (SELECT {b} AS b, cpu_cores_pct AS a FROM server_metrics "
-        f"WHERE {w} AND json_typeof(cpu_cores_pct) = 'array'), "
-        "n AS (SELECT b, min(json_array_length(a)) AS n FROM r WHERE json_array_length(a) > 0 GROUP BY b) "
-        f"SELECT r.b, e.i, avg({val('e.v')}), count(*), count({val('e.v')}) "
-        "FROM r JOIN n ON n.b = r.b, json_array_elements(r.a) WITH ORDINALITY AS e(v, i) "
-        "WHERE e.i <= n.n GROUP BY r.b, e.i ORDER BY r.b, e.i"), p)).all():
-        cores.setdefault(bk, []).append(round(v, 1) if n_num == n_all and v is not None else None)
+    parts.append(
+        f"SELECT 'cores', r.b, e.i::text, NULL, count(*), ARRAY[avg({val('e.v')}), count({val('e.v')})]::float8[] "
+        "FROM w r JOIN (SELECT b, min(json_array_length(cpu_cores_pct)) AS n FROM w "
+        "WHERE CASE WHEN json_typeof(cpu_cores_pct) = 'array' THEN json_array_length(cpu_cores_pct) ELSE 0 END > 0 "
+        f"GROUP BY b) n ON n.b = r.b, json_array_elements({arr('r.cpu_cores_pct')}) WITH ORDINALITY AS e(v, i) "
+        "WHERE e.i <= n.n GROUP BY r.b, e.i")
 
-    # Списки по имени - одним запросом: столбец, бакет, имя сырым JSON и по каждому значению сумма
+    # Списки по имени: столбец, бакет, имя сырым JSON и по каждому значению сумма
     # и число. Не объект в списке дает пустую строку и пропускается. Имя раскодирует Python
     # (json.loads), он же сводит имена и отбрасывает пустые, как прежний расчет.
     # \u0000 PostgreSQL не переводит в text и падает на любом разборе полей объекта (json_to_record,
@@ -2767,20 +2766,16 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     width = max(len(v) for _c, _k, v, _n in _METRIC_NAMED)
     lists = [(c, k, v) for c, k, v, _n in _METRIC_NAMED] + list(_METRIC_PARTS)
     nul = "strpos(j.e::text, '\\u0000') > 0"
-    parts = []
     for col, key, vals in lists:
         aggs = []
         for v in vals:
             x = f'x."{v}"'
             aggs.append(f"sum({val(x)}), count({val(x)})")
-        aggs += ["NULL::float8, NULL::bigint"] * (width - len(vals))
         cols = ", ".join(f'"{f}" json' for f in (key, *vals))
-        # OFFSET 0: подзапрос не разворачивается, бакет считается на строку, а не на элемент
         parts.append(
-            f"SELECT '{col}' AS src, m.b, x.\"{key}\"::text AS name, CASE WHEN {nul} THEN j.e::text END AS raw, "
-            f"count(*), {', '.join(aggs)} "
-            f"FROM (SELECT {b} AS b, {col} AS c FROM server_metrics WHERE {w} OFFSET 0) m, "
-            f"json_array_elements({arr('m.c')}) AS j(e), "
+            f"SELECT '{col}', w.b, x.\"{key}\"::text, CASE WHEN {nul} THEN j.e::text END, "
+            f"count(*), ARRAY[{', '.join(aggs)}]::float8[] "
+            f"FROM w, json_array_elements({arr('w.' + col)}) AS j(e), "
             f"json_to_record(CASE WHEN json_typeof(j.e) = 'object' AND NOT {nul} THEN j.e ELSE '{{}}'::json END) "
             f"AS x({cols}) "
             f"WHERE x.\"{key}\" IS NOT NULL OR (json_typeof(j.e) = 'object' AND {nul}) GROUP BY 2, 3, 4")
@@ -2789,8 +2784,30 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     def num(x) -> float | None:  # как val(): число, true/false - 1/0, прочее мимо
         return float(x) if isinstance(x, (int, float)) else None
 
+    # заполнение по разделам: последний непустой снимок бакета
+    parts.append(
+        "SELECT 'disks', b, NULL, disks::text, 1, NULL FROM (SELECT DISTINCT ON (b) b, disks FROM w "
+        "WHERE CASE WHEN json_typeof(disks) = 'array' THEN json_array_length(disks) ELSE 0 END > 0 "
+        "ORDER BY b, ts DESC, id DESC) d")
+    cols = ", ".join((*_METRIC_AVG, "oom_kill", "cpu_cores_pct", "disks", *spec))
+    got = (await session.execute(text(
+        f"WITH w AS MATERIALIZED (SELECT {b} AS b, id, ts, {cols} FROM server_metrics WHERE {w}) "
+        + " UNION ALL ".join(parts)), p)).all()
+
+    rows: list = []
+    cores: dict[int, list] = {}
+    disks: dict[int, list] = {}
     items: dict[tuple[str, int], dict] = {}
-    for src, bk, name_js, raw, dup, *agg in (await session.execute(text(" UNION ALL ".join(parts)), p)).all():
+    for src, bk, name_js, raw, dup, agg in got:
+        if src == "":
+            rows.append((bk, *agg))
+            continue
+        if src == "cores":
+            cores.setdefault(bk, []).append((int(name_js), agg[0] if agg[1] == dup else None))
+            continue
+        if src == "disks":
+            disks[bk] = json.loads(raw)
+            continue
         try:
             if raw is None:
                 name = json.loads(name_js)
@@ -2810,16 +2827,9 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
             if slot is not None and x is not None:
                 slot[i] += x
 
-    # заполнение по разделам: последний непустой снимок бакета
-    disks = dict((await session.execute(text(
-        f"SELECT DISTINCT ON (1) {b} AS b, disks FROM server_metrics WHERE {w} "
-        "AND CASE WHEN json_typeof(disks) = 'array' THEN json_array_length(disks) ELSE 0 END > 0 "
-        "ORDER BY 1, ts DESC, id DESC"
-    ).columns(b=BigInteger, disks=JSON), p)).all())
-
     out: list[ServerMetricOut] = []
     n_avg = len(_METRIC_AVG)
-    for bk, *vals in rows:
+    for bk, *vals in sorted(rows, key=lambda x: x[0]):
         rec: dict = {c: None if v is None else round(v, 1) for c, v in zip(_METRIC_AVG, vals)}
         rec["oom_kill"] = vals[n_avg] or None
         for col, key, names, nd in _METRIC_NAMED:
@@ -2829,7 +2839,7 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
         for (col, key, names), cnt in zip(_METRIC_PARTS, vals[n_avg + 1:]):
             rec[col] = [{key: name, **{v: round(s[2 * i] / cnt, 1) for i, v in enumerate(names)}}
                         for name, s in _by_name(items.get((col, bk)))] if cnt else None
-        cc = cores.get(bk)
+        cc = [None if v is None else round(v, 1) for _i, v in sorted(cores.get(bk, ()), key=lambda x: x[0])]
         rec["cpu_cores_pct"] = cc if cc and None not in cc else None
         out.append(ServerMetricOut(ts=datetime.fromtimestamp(bk * step, timezone.utc), disks=disks.get(bk), **rec))
     return out
