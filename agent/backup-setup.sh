@@ -3062,14 +3062,16 @@ slot_files() {  # $1 slot
   done < <(kv_list "$dir" "${1%%@*}")
   ! dump_script_ours "$DUMPS_D/$1.sh" || return 0
   for m in "$DUMPS_D"/*.meta; do
-    x="$(sed -n 's/^dir=//p' "$m" 2>/dev/null | head -n 1)"
+    [ -f "$m" ] || continue
+    x="$(sed -n 's/^dir=//p' "$m" 2>/dev/null | head -n 1 || true)"
     case "$x" in "$dir"/?*) skip+=(! -path "$x/*") ;; esac
   done
   while read -r ts sz x; do
-    # this runs every minute: only the newest are looked into
+    # this runs every minute: only the newest are looked into. No name with a line break gets here: its
+    # second line would be taken for numbers
     n=$((n + 1)); [ "$n" -gt 20 ] || ! kv_blank "$x" || continue
     ts="${ts%%.*}"; SF_N=$((SF_N + 1)); SF_SIZE=$((SF_SIZE + sz)); [ "$ts" -le "$SF_TS" ] || SF_TS="$ts"
-  done < <(find "$dir" -type f -name '*.gz' ! -path '*/.partial*' ${skip[@]+"${skip[@]}"} -printf '%T@ %s %p\n' 2>/dev/null | sort -rn)
+  done < <(find "$dir" -type f -name '*.gz' ! -path '*/.partial*' ! -path $'*\n*' ${skip[@]+"${skip[@]}"} -printf '%T@ %s %p\n' 2>/dev/null | sort -rn)
   return 0
 }
 
@@ -5231,7 +5233,7 @@ cmd_verify() {
       # is only read to its end, and a layout unknown here is not judged
       eng="${e%%@*}"; ours=1; dump_script_ours "$f" || ours=""
       if [ -z "$ours" ]; then
-        d=$(find "$dir" -maxdepth 1 -type f -name '*.gz' ! -newermt "@$sts" -printf '%T@ %p\n' 2>/dev/null \
+        d=$(find "$dir" -maxdepth 1 -type f -name '*.gz' ! -path $'*\n*' ! -newermt "@$sts" -printf '%T@ %p\n' 2>/dev/null \
             | sort -rn | head -n 1 | cut -d' ' -f2- || true)
         if [ -n "$d" ] && ! kv_blank "$d" && { [ -z "$newest" ] || [ "$d" -nt "$newest" ]; }; then
           newest="$d"; case "$d" in *.sql.gz) ;; *) eng="" ;; esac
