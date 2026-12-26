@@ -552,3 +552,37 @@ func TestChildGroup(t *testing.T) {
 		syscall.Kill(n, syscall.SIGKILL)
 	}
 }
+
+// Диск завис вместе со своим датчиком: отчет не ждет его дольше diskTempWait, остальные диски с температурой,
+// и второй раз к зависшему не ходим
+func TestDiskTempHung(t *testing.T) {
+	hold := make(chan struct{})
+	asked := make(chan string, 16)
+	old := diskTempRead
+	t.Cleanup(func() { close(hold); diskTempRead, diskTempParts = old, map[string]*part[*float64]{} })
+	diskTempParts = map[string]*part[*float64]{}
+	diskTempRead = func(dev string) *float64 {
+		asked <- dev
+		if dev == "sda" {
+			<-hold
+		}
+		return fptr(41)
+	}
+	for i := 0; i < 3; i++ {
+		devs := []devRate{{Dev: "sda"}, {Dev: "sdb"}}
+		st := time.Now()
+		diskTemps(devs, st.Add(100*time.Millisecond))
+		if time.Since(st) > time.Second || devs[0].Temp != nil || devs[1].Temp == nil || *devs[1].Temp != 41 {
+			t.Fatalf("отчет %d: %s %+v", i, time.Since(st), devs)
+		}
+	}
+	n := 0
+	for len(asked) > 0 {
+		if <-asked == "sda" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("зависший диск спросили %d раз", n)
+	}
+}

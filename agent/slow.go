@@ -198,6 +198,33 @@ func keepKubeSections(ki *kubeInfo, now time.Time) {
 	ki.ingressHosts, ki.RouteHosts = rt.hosts, rt.by
 }
 
+// Температура дисков. drivetemp и nvme за каждым чтением идут к самому диску: пока тот завис или ядро его
+// сбрасывает, чтение не возвращается минутами, и сервер выглядел бы пропавшим как раз тогда, когда у него
+// умирает диск. Поэтому каждый диск спрашиваем в своей горутине, вместе не дольше diskTempWait.
+const diskTempWait = 2 * time.Second
+
+var (
+	diskTempParts = map[string]*part[*float64]{} // как и остальные: трогает только collect
+	diskTempRead  = readDiskTemp                 // подменяется в тестах
+)
+
+func diskTemps(devs []devRate, until time.Time) {
+	wait := make([]func(time.Time) (*float64, partState), len(devs))
+	for i, d := range devs {
+		p, dev := diskTempParts[d.Dev], d.Dev
+		if p == nil {
+			p = &part[*float64]{}
+			diskTempParts[dev] = p
+		}
+		wait[i] = p.start(func() *float64 { return diskTempRead(dev) })
+	}
+	for i := range devs {
+		if t, st := wait[i](until); st != partGone {
+			devs[i].Temp = t
+		}
+	}
+}
+
 type tcpPeers struct {
 	top   []tcpPeer
 	total uint64

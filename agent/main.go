@@ -5259,9 +5259,10 @@ func collect(prev sample, until time.Time) (report, sample) {
 					await = float64(dt) / float64(di)
 				}
 			}
-			diskDevs = append(diskDevs, devRate{name, round1(util), round1(await), readDiskTemp(name)})
+			diskDevs = append(diskDevs, devRate{name, round1(util), round1(await), nil})
 		}
 		sort.Slice(diskDevs, func(i, j int) bool { return diskDevs[i].Dev < diskDevs[j].Dev })
+		diskTemps(diskDevs, time.Now().Add(diskTempWait))
 	}
 	// топ процессов: CPU% по дельте тиков, RSS — мгновенный
 	topCPU, topMem := topProcs(prev, cur)
