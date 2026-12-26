@@ -220,7 +220,9 @@ if command -v docker >/dev/null 2>&1; then
     say "Docker is already installed: $(docker --version)"
 else
     say "Installing Docker"
-    curl -fsSL https://get.docker.com | sh >/dev/null || die "could not install Docker"
+    # the status of the pipe is that of sh: an empty script (get.docker.com out of reach) is a success
+    curl -fsSL https://get.docker.com | sh >/dev/null && command -v docker >/dev/null 2>&1 ||
+        die "could not install Docker: is get.docker.com reachable? Install Docker yourself and run this again"
     echo "  $(docker --version)"
 fi
 docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (the compose plugin)"

@@ -631,6 +631,19 @@ def test_quickstart_stops_when_the_environment_names_another_panel(name, key, va
     assert r.returncode == 0 and " up -d" in log, r.stdout + r.stderr
 
 
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_says_that_docker_was_not_installed(name, tmp_path):
+    # curl | sh: пустой скрипт недоступного get.docker.com - успех для sh, и дальше шла чужая причина (compose)
+    s = (ROOT / "ops" / name).read_text(encoding="utf-8")
+    block = s[s.index("if command -v docker >/dev/null 2>&1; then"):s.index("docker compose version >/dev/null")]
+    b = tmp_path / "bin"
+    b.mkdir()
+    _stub(b, "curl", "exit 7\n")
+    os.symlink(shutil.which("sh"), b / "sh")
+    r = subprocess.run([shutil.which("sh"), "-c", 'say() { :; }\ndie() { echo "$*" >&2; exit 1; }\nset -eu\n' + block],
+                       env={"PATH": b.as_posix()}, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert r.returncode == 1 and "get.docker.com" in r.stderr, r.stdout + r.stderr
 
 
 @posix

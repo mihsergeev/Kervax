@@ -220,7 +220,9 @@ if command -v docker >/dev/null 2>&1; then
     say "Docker уже есть: $(docker --version)"
 else
     say "Ставлю Docker"
-    curl -fsSL https://get.docker.com | sh >/dev/null || die "не удалось поставить Docker"
+    # статус конвейера - это статус sh: пустой скрипт (get.docker.com недоступен) - успех
+    curl -fsSL https://get.docker.com | sh >/dev/null && command -v docker >/dev/null 2>&1 ||
+        die "не удалось поставить Docker: доступен ли get.docker.com? Поставьте Docker сами и запустите скрипт снова"
     echo "  $(docker --version)"
 fi
 docker compose version >/dev/null 2>&1 || die "нужен Docker Compose v2 (плагин compose)"
