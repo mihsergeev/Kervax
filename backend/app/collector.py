@@ -5946,7 +5946,7 @@ def _closed_tail(key: str, st: dict) -> list[tuple[str, object]]:
     for suf, empty in (("_sig", []), ("_told", []), ("_told_lvl", None)):
         if st.get(key + suf):
             out.append((key + suf, empty))
-    for suf in ("_calm", "_hush", "_who"):
+    for suf in ("_calm", "_hush", "_who", "_wait"):
         if st.get(key + suf):
             out.append((key + suf, None))
     if st.get(key + "_ver") is not None:  # версия helper'а при открытии своего бэкапа, бывает ""
@@ -8411,9 +8411,12 @@ def _server_conditions(s: Server, now: datetime,
     # Проверка восстановления: итог недельной проверки держится до следующей, выдержка не нужна
     if online and backup_verify.block(rep) is not None:
         bv = backup_verify.problems(rep, now)
+        why = "" if bv or not state.get("backup_restore") else backup_verify.verdict(
+            rep, state.get("backup_restore_who") or [], _parse_iso(str(state.get("backup_restore_wait") or "")), now)
         # бед не видно, но и не проверено ничего (дампы новее бэкапа, пусто) - открытый алерт ждет
-        if bv or not state.get("backup_restore") or backup_verify.proven(rep):
-            out["backup_restore"] = (bv[0][0] if bv else 0, {"detail": "; ".join(t for _l, t in bv[:3]), "items": bv})
+        if why is not None:
+            out["backup_restore"] = (bv[0][0] if bv else 0, {"detail": "; ".join(t for _l, t in bv[:3]), "items": bv,
+                                                             "_unknown": why})
     # Ноды кластера: NotReady или под давлением дольше выдержки (перезагрузка ноды - минуты)
     if online and (rep.get("kube") or {}).get("access") and "nodes" not in rep["kube"]:
         # список нод не пришел (у кластера нода есть всегда): не "все ноды готовы"
@@ -9405,6 +9408,14 @@ async def _evaluate_servers_serial(
             hv = custom_backups.helper_version(s)
             if hv and custom_backups.before_rule(hv):
                 apply(s.id, "backup_custom_ver", hv)
+        # О чьих дампах открыт алерт проверки восстановления и с какого времени о них ничего не известно
+        # (backup_verify.verdict)
+        if talking and report_fresh and int(st.get("backup_restore", 0)) and backup_verify.block(s.last_report or {}):
+            who = sorted({*(st.get("backup_restore_who") or []), *backup_verify.broken(s.last_report or {})})
+            if who != (st.get("backup_restore_who") or []):
+                apply(s.id, "backup_restore_who", who)
+            if ("backup_restore" in conds) == bool(st.get("backup_restore_wait")):
+                apply(s.id, "backup_restore_wait", None if "backup_restore" in conds else now.isoformat())
         if quiet_srv:
             # Сервер в снузе или в окне обслуживания. Стало легче - уровень молча вниз; объявленное
             # ушло совсем - отбой (снуз ставят, чтобы не слышать повторов, а не чтобы не узнать, что

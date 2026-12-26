@@ -64,6 +64,49 @@ def proven(rep: dict) -> bool:
     return not files.get("bad") and False not in oks and (True in oks if oks else bool(files.get("ok")))
 
 
+def _unread(d: dict) -> bool:
+    """Прочитать дамп проверка не сможет и через неделю: файлы лежат отдельными каталогами или на дамп не похожи"""
+    why = str(d.get("why") or "")
+    return d.get("ok") is None and d.get("code") == NOT_CHECKED and (
+        "directories of their own" in why or "not start like a dump" in why)
+
+
+def broken(rep: dict) -> list[str]:
+    """Движки, чей дамп не прочитался"""
+    return sorted({str(d.get("engine") or "?") for d in (block(rep) or {}).get("dumps") or []
+                   if isinstance(d, dict) and d.get("ok") is False and not _outside(d)})
+
+
+WAIT = timedelta(days=15)  # две недельные проверки подряд ничего не сказали о дампе из алерта
+
+
+def verdict(rep: dict, was: list[str], since: datetime | None, now: datetime) -> str | None:
+    """Бед в проверке не видно, а алерт открыт: "" - починили, None - ждем, текст - закрыть без отбоя.
+    was - движки, о дампах которых был алерт, пусто - неизвестно; since - с какого времени ждем.
+
+    Дамп не проверен (ok null) - это не "снова читается". Не хватило времени или дампы новее бэкапа - скажет
+    следующая проверка. А не умеет helper такие дампы читать или дамп убрали - ждать нечего."""
+    dumps = {str(d.get("engine") or "?"): d for d in (block(rep) or {}).get("dumps") or [] if isinstance(d, dict)}
+    left = [e for e in was if dumps.get(e, {}).get("ok") is not True]
+    if proven(rep) and not left:
+        return ""
+    if not was:
+        left = [e for e, d in dumps.items() if d.get("ok") is not True]
+    # дамп выпал из проверки, но на сервере настроен: не снимался (это отдельный алерт) или на паузе
+    bk = (rep or {}).get("backup")
+    kept = {f"{d.get('engine')}@{d['container']}" if d.get("container") else str(d.get("engine"))
+            for d in bk.get("dumps") or [] if isinstance(d, dict)} if isinstance(bk, dict) else set(left)
+    if any(d.get("ok") is False for d in dumps.values()) or not left:
+        return None
+    if all(_unread(dumps[e]) if e in dumps else e not in kept for e in left):
+        gone = [e for e in left if e not in dumps]
+        return (f"дамп {', '.join(gone[:3])} больше не снимается" if gone
+                else f"дамп {', '.join(left[:3])} проверка прочитать не умеет, цел ли он, неизвестно")
+    if since is not None and now - since > WAIT:
+        return f"проверка больше {WAIT.days} дней не может прочитать дамп {', '.join(left[:3])}, цел ли он, неизвестно"
+    return None
+
+
 def problems(rep: dict, now: datetime) -> list[tuple[int, str]]:
     """(уровень, текст): 2 - бэкап не восстанавливается, 1 - проверка не прошла или давно не шла."""
     b = block(rep)
