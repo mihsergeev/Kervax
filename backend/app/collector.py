@@ -1584,8 +1584,9 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                 pidx = await parents_mod.resolve_for(parents_mod.Index(psrv), lite)
                 # не только молчащий, но и опоздавший с отчетом: сайт упал в ту же минуту, что
                 # замолчал его сервер, - ждем, пока не станет ясно, лежит ли сервер. Лежит - сайт
-                # строкой в его "не на связи", а не отдельным сообщением раньше него
-                silent = parents_mod.late_ids(psrv, now, panel_just_started(now))
+                # строкой в его "не на связи", а не отдельным сообщением раньше него. И сразу после старта
+                # панели: живой сервер отчитается за секунды, а о сайтах лежащего уже сказали до перезапуска
+                silent = parents_mod.late_ids(psrv, now)
                 # родитель только что включился или вернулся на связь: его сайты еще поднимаются,
                 # ждем конца прогрева (app/boot_warmup.py). Не поднялся - алерт придет после
                 warm = await boot_warmup.warming_ids(session, psrv, now)
