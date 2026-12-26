@@ -2904,6 +2904,32 @@ def _mark_failed(server: Server, failed: list[str], now: datetime) -> None:
         server.last_report = uncollected.note(rep, now.timestamp())
 
 
+# Знаков на все списки одной точки графика. Интерфейсы, разделы и диски узла Kubernetes на сотни подов или
+# ZFS на тысячу датасетов - до 100 тысяч; обычный сервер - меньше тысячи
+_POINT_MAX = 192 * 1024
+
+
+def _point_list(items, room: list[int]) -> list | None:
+    """Записи по порядку, пока помещаются в room[0] знаков; не поместилось - на графике этой записи нет."""
+    out = []
+    for x in items:
+        room[0] -= len(json.dumps(x)) + 2
+        if room[0] < 0:
+            break
+        out.append(x)
+    return out or None
+
+
+def _short(v, n: int = 300):
+    return v[:n] if isinstance(v, str) else v if isinstance(v, (int, float)) else None
+
+
+# Блок web-rate helper обновляет раз в минуту. Чаще приходит после перепроверки по кнопке: ее минуты
+# прибавляются к прошлой записи, а не пишутся строками
+_WEB_ERR_EVERY = timedelta(seconds=30)
+_WEB_ERR_LOGS = 20
+
+
 async def _store_web_errors(session, server: Server, body, now: datetime) -> None:
     """Минуты с ошибками 5xx - в историю, по логу на строку. Блок хелпер обновляет раз в
     минуту, а агент шлёт его с каждым отчётом: повтор отсекаем по ts блока на ноде."""
@@ -2916,21 +2942,26 @@ async def _store_web_errors(session, server: Server, body, now: datetime) -> Non
            if isinstance(x, dict) and report_data.count(x.get("e5")) > 0]
     if not bad or not src:
         return
-    dup = await session.scalar(
-        select(WebErrorSample.id).where(
-            WebErrorSample.server_id == server.id, WebErrorSample.src_ts == src
-        ).limit(1)
-    )
+    W = WebErrorSample
+    dup = await session.scalar(select(W.id).where(W.server_id == server.id, W.src_ts == src).limit(1))
     if dup is not None:
+        return
+    # недавние записи; опоздавший повтор старого блока в них уже учтен
+    recent = {(r.log, r.label): r for r in await session.scalars(
+        select(W).where(W.server_id == server.id, W.ts > now - _WEB_ERR_EVERY).order_by(W.id))}
+    if any(r.src_ts > src for r in recent.values()):
         return
     kube = getattr(body, "kube", None) or {}
     namespaces = {str(p["ns"]) for p in podnames.inventory({"kube": kube}) if p.get("ns")}
     workloads = kube.get("workloads")
     if isinstance(workloads, list):
         namespaces.update(str(p["ns"]) for p in workloads if isinstance(p, dict) and p.get("ns"))
-    for x in bad[:20]:
-        codes = x.get("c5") if isinstance(x.get("c5"), dict) else None
-        paths = [p for p in (x.get("p5") if isinstance(x.get("p5"), list) else []) if isinstance(p, dict)][:8] or None
+    left = _WEB_ERR_LOGS - len(recent)
+    for x in bad[:_WEB_ERR_LOGS]:
+        codes = {k: report_data.count(n) for k, n in list(x["c5"].items())[:30] if len(k) <= 16} \
+            if isinstance(x.get("c5"), dict) else None
+        paths = [{k: _short(v) for k, v in list(p.items())[:8] if len(k) <= 16}
+                 for p in (x.get("p5") if isinstance(x.get("p5"), list) else []) if isinstance(p, dict)][:8] or None
         lines = [str(v)[:500] for v in (x.get("l5") if isinstance(x.get("l5"), list) else [])
                  if isinstance(v, str)][:5] or None
         # "-" - строки, из которых домен не достался: в сводке "по доменам" это не домен
@@ -2938,13 +2969,27 @@ async def _store_web_errors(session, server: Server, body, now: datetime) -> Non
                  for h in (x.get("hosts") if isinstance(x.get("hosts"), list) else [])
                  if isinstance(h, dict) and h.get("h") and h.get("h") != "-" and report_data.count(h.get("e5")) > 0
                  ][:10] or None
-        session.add(WebErrorSample(
-            server_id=server.id, ts=now, src_ts=src,
-            log=str(x.get("log") or "")[:512], label=web_log_label(x)[:255],
-            e5=report_data.count(x.get("e5")), rpm=report_data.count(x.get("rpm")),
-            codes=codes, paths=paths, lines=lines, hosts=hosts,
-            ups=_web_ups(x, codes, lines, namespaces),
-        ))
+        log, e5 = str(x.get("log") or "")[:512], report_data.count(x.get("e5"))
+        ups, rpm = _web_ups(x, codes, lines, namespaces), report_data.count(x.get("rpm"))
+        label = web_log_label(x)[:255]
+        if was := recent.get((log, label)):
+            was.src_ts, was.e5 = src, min((was.e5 or 0) + e5, report_data.I32)
+            was.rpm = min((was.rpm or 0) + rpm, report_data.I32)
+            was.codes = _add(was.codes, codes)
+            was.paths, was.lines, was.hosts, was.ups = paths or was.paths, lines or was.lines, hosts or was.hosts, ups or was.ups
+        elif left > 0:
+            left -= 1
+            session.add(W(server_id=server.id, ts=now, src_ts=src, log=log, label=label, e5=e5, rpm=rpm,
+                          codes=codes, paths=paths, lines=lines, hosts=hosts, ups=ups))
+
+
+def _add(a: dict | None, b: dict | None) -> dict | None:
+    """Сумма счетчиков по кодам."""
+    out = dict(a or {})
+    for k, n in (b or {}).items():
+        if k in out or len(out) < 30:
+            out[k] = min(report_data.count(out.get(k)) + n, report_data.I32)
+    return out or None
 
 
 def _web_ups(x: dict, codes, lines, namespaces: set[str]) -> list[dict] | None:
@@ -4736,6 +4781,13 @@ async def agent_report(
     if write_metric:
         server.metric_written_at = now
         web_top, web_codes = web_breakdown(body.extras, now, body.clock_unix)
+        # списки точки графика, вместе не больше _POINT_MAX: у имен своя длина, а точка пишется раз в минуту
+        room = [_POINT_MAX]
+        pt_ifaces = _point_list(({k: v for k, v in i.items() if k not in _IFACE_TOTALS}
+                                 for i in body.net_ifaces if isinstance(i, dict)), room)
+        pt_disks, pt_devs = _point_list(disks_pct, room), _point_list(body.disk_devs, room)
+        pt_gpu = _point_list(gpu_mod.metric_gpu(body.extras, now, body.clock_unix) or (), room)
+        pt_llm = _point_list(gpu_mod.metric_llm(body.llm) or (), room)
         session.add(
             ServerMetric(
                 server_id=server.id,
@@ -4753,7 +4805,7 @@ async def agent_report(
                 cpu_system=round(body.cpu_system, 1),
                 cpu_iowait=round(body.cpu_iowait, 1),
                 cpu_irq=round(body.cpu_irq, 1),
-                cpu_cores_pct=body.cpu_cores_pct or None,
+                cpu_cores_pct=body.cpu_cores_pct[:4096] or None,
                 cpu_freq=round(body.cpu_freq) if body.cpu_freq else None,
                 cpu_temp=round(body.cpu_temp, 1) if body.cpu_temp is not None else None,
                 cpu_throttle=body.cpu_throttle,
@@ -4765,10 +4817,9 @@ async def agent_report(
                 mem_slab=round(body.mem_slab),
                 mem_dirty=round(body.mem_dirty),
                 mem_writeback=round(body.mem_writeback),
-                disks=disks_pct or None,
-                net_ifaces=[{k: v for k, v in i.items() if k not in _IFACE_TOTALS}
-                            for i in body.net_ifaces if isinstance(i, dict)] or None,
-                disk_devs=body.disk_devs or None,
+                disks=pt_disks,
+                net_ifaces=pt_ifaces,
+                disk_devs=pt_devs,
                 conntrack_count=round(body.conntrack_count),
                 conntrack_max=round(body.conntrack_max),
                 sock_used=round(body.sock_used),
@@ -4779,8 +4830,8 @@ async def agent_report(
                 web_5xx=web_5xx_total(body.extras, now, body.clock_unix),
                 web_top=web_top,
                 web_codes=web_codes,
-                gpu=gpu_mod.metric_gpu(body.extras, now, body.clock_unix),
-                llm=gpu_mod.metric_llm(body.llm),
+                gpu=pt_gpu,
+                llm=pt_llm,
                 ts=now,
             )
         )

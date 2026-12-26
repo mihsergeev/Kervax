@@ -2,14 +2,15 @@
 читается как "удалено" или "починилось" (report_shape.shorten). Файл *_pg.py: в CI идет и на PostgreSQL."""
 import copy
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from app import collector, listen_watch, report_shape, timeline, unobserved
+from app import autoban, collector, listen_watch, oom, report_shape, row_limit, timeline, unobserved
 from app.config import Settings
-from app.models import Server, ServerEvent, TimelineState
+from app.models import AutobanBan, OomKill, Server, ServerEvent, ServerMetric, TimelineState, WebErrorSample
 from app.report_data import INGEST_KEY, LOST_KEY
 from tests.test_api_access import _report, _server
 
@@ -173,6 +174,75 @@ def test_state_of_one_server_has_a_ceiling():
     state = {"cpu": 1, "restarts": {f"pod:{i}": {"rc": 1, "ev": ["x" * 50]} for i in range(150_000)}, "docker": {"web": {"rc": 1}}}
     out = collector.state_fit(srv, state)
     assert out == {"cpu": 1, "docker": {"web": {"rc": 1}}} and collector.state_fit(srv, out) is out
+
+
+async def test_one_report_writes_few_events(node, monkeypatch):
+    names = [f"c{i}" for i in range(2000)]
+    await node.tick(_docker(names))
+    await node.tick(_docker(names, image="example/app:2"))
+    ev = await node.events()
+    assert len(ev) == 501 and [k for k, _ in ev].count("image") == 500 and ev[-1] == ("more", "")
+    monkeypatch.setattr(row_limit, "EVENTS", 501)
+    await node.tick(_docker(names, image="example/app:3"))
+    assert len(await node.events()) == 501
+
+
+async def test_graph_point_is_bounded(node):
+    rep = {"net_ifaces": [{"if": f"{i:0200d}", "rx": 1.5, "tx": 2.5} for i in range(2000)],
+           "disks": [{"mount": "/" + "m" * 900 + str(i), "used": 1, "total": 2} for i in range(2000)],
+           "disk_devs": [{"dev": f"sd{i}", "util": 1, "x": "y" * 2000} for i in range(1000)]}
+    await _send(node.client, node.ah, {**_report(), **rep})
+    async with node.factory() as s:
+        m = await s.scalar(select(ServerMetric))
+    size = sum(len(json.dumps(v or [])) for v in (m.net_ifaces, m.disks, m.disk_devs))
+    assert size <= 200 * 1024 and m.net_ifaces[0]["if"] == "0" * 200
+
+
+def _web(ts, logs):
+    return {"extras": {"web-rate": {"v": 1, "ts": ts, "rpm": 100, "logs": logs}}, "clock_unix": ts}
+
+
+async def test_web_errors_more_often_than_a_minute_are_added_up(node):
+    """Перепроверка по кнопке приносит блок раньше минуты: ошибки прибавились, строк не прибавилось."""
+    t = int(time.time()) - 5
+
+    def log(n, codes):
+        return {"log": "/var/log/nginx/a.log", "name": "", "sites": ["a.example.com"], "rpm": 50, "e5": n, "c5": codes,
+                "p5": [{"p": "/x" * 5000, "n": n, "y": {"z": [1] * 100}}]}
+    for i, (n, codes) in enumerate([(3, {"502": 3}), (4, {"502": 1, "504": 3}), (5, {f"c{k}": 1 for k in range(5000)})]):
+        await _send(node.client, node.ah, {**_report(), **_web(t + i, [log(n, codes)])})
+        await _send(node.client, node.ah, {**_report(), **_web(t + i, [log(n, codes)])})  # тот же блок с другим отчетом
+    await _send(node.client, node.ah, {**_report(), **_web(t, [log(3, {"502": 3})])})  # опоздавший повтор
+    async with node.factory() as s:
+        rows = list(await s.scalars(select(WebErrorSample)))
+    assert len(rows) == 1 and rows[0].e5 == 12 and rows[0].codes["502"] == 4 and rows[0].codes["504"] == 3
+    assert len(json.dumps(rows[0].codes)) < 1000 and len(json.dumps(rows[0].paths)) < 1000
+    # через минуту - новая строка, как и раньше
+    async with node.factory() as s:
+        (await s.get(WebErrorSample, rows[0].id)).ts = datetime.now(timezone.utc) - timedelta(minutes=1)
+        await s.commit()
+    await _send(node.client, node.ah, {**_report(), **_web(t + 4, [log(2, {"502": 2})])})
+    async with node.factory() as s:
+        assert sorted(await s.scalars(select(WebErrorSample.e5))) == [2, 12]
+
+
+async def test_history_rows_of_one_server_are_bounded(node, monkeypatch):
+    monkeypatch.setattr(row_limit, "KILLS", 5)
+    monkeypatch.setattr(row_limit, "BANS", 7)
+    now = datetime.now(timezone.utc)
+    async with node.factory() as s:
+        srv = await s.get(Server, node.sid)
+        for n in range(3):
+            t = now.timestamp() - 100 + n
+            oom._STORED.clear()
+            await oom.store(s, srv, {oom.EXTRA_KEY: {"ts": t, "kills": [{"ts": t - k, "pid": n * 100 + k, "name": "x"}
+                                                                       for k in range(10)]}}, now)
+            await autoban.store(s, srv, {"autoban": {"v": 1, "ts": t, "mode": "on", "bans": [
+                {"ip": f"198.51.100.{20 * n + k}", "since": t - 5, "until": t + 900, "n": 1, "hits": 3}
+                for k in range(20)]}}, now)
+            await s.commit()
+        assert await s.scalar(select(func.count()).select_from(OomKill)) == 5
+        assert await s.scalar(select(func.count()).select_from(AutobanBan)) == 7
 
 
 def test_listeners_beyond_the_limit_are_not_a_full_list():

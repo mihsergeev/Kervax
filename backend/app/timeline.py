@@ -26,7 +26,7 @@ from itertools import islice
 from sqlalchemy import delete, or_, select, update
 
 from app import changes as srv_changes
-from app import heartbeat, os_support, report_data, unobserved
+from app import heartbeat, os_support, report_data, row_limit, unobserved
 from app.models import Server, ServerEvent, ServerPackages, TimelineState
 
 log = logging.getLogger("kervax.timeline")
@@ -344,6 +344,19 @@ def _dt(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
+# Столько событий одного отчета пишем по отдельности, остальные - строкой "и еще N" на вид. Выкладка на хосте с
+# сотнями контейнеров помещается целиком
+_EVENTS_MAX = 500
+
+
+def _few(events: list[dict]) -> list[dict]:
+    rest: dict[str, list[dict]] = {}
+    for e in events[_EVENTS_MAX:]:
+        rest.setdefault(_BEFORE_LABEL.get(e["kind"], "другое"), []).append(e)
+    return events[:_EVENTS_MAX] + [_ev(es[-1]["ts"], es[0]["cat"], "more", "", f"{label}: и еще {len(es)}, "
+                                       "по отдельности не записаны") for label, es in rest.items()]
+
+
 async def _store(session, sid: int, events: list[dict]) -> None:
     for e in events:
         if e["kind"] == "crash":
@@ -399,6 +412,8 @@ async def track(session_factory, now: datetime) -> int:
                 cur = snapshot(row, rep)
                 pend = dict((st or {}).get("pend") or {})
                 events, snap = diff(prev, cur, pend)
+                if events:
+                    events = _few(events)[:await row_limit.room(s, ServerEvent, row.id, row_limit.EVENTS)]
                 new_state = {"snap": snap, "pend": pend}
                 # Состояние и события - вместе: записав только состояние, события этого отчета
                 # потеряли бы навсегда. Упало - следующий тик сравнит с прежним снимком

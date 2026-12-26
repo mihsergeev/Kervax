@@ -35,7 +35,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from zoneinfo import ZoneInfo
 
-from app import alert_mode, alerts, geoip, report_data, settings_store, tg_fmt
+from app import alert_mode, alerts, geoip, report_data, row_limit, settings_store, tg_fmt
 from app.models import AppSetting, AutobanBan, BackupCommand, Location, Server
 from app.report_data import count
 
@@ -304,9 +304,13 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
     rows = list(await session.scalars(select(AutobanBan).where(
         AutobanBan.server_id == srv.id, AutobanBan.ended_at.is_(None))))
     have = {(r.ip, int(r.since.timestamp())): r for r in rows}
+    left = await row_limit.room(session, AutobanBan, srv.id, row_limit.BANS) if cur.keys() - have.keys() else 0
     for key, x in cur.items():
         r = have.get(key)
         if r is None:
+            if left <= 0:
+                continue
+            left -= 1
             session.add(AutobanBan(
                 server_id=srv.id, ip=str(x["ip"])[:64], since=_ts(x.get("since")), until=_ts(x.get("until")) or now,
                 n=count(_num(x.get("n"), 1)), hits=count(x.get("hits")), paths=_paths(x), more=count(x.get("more")),
