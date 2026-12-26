@@ -499,16 +499,22 @@ async def set_alert_config(
     })
 
 
-async def _locked_json(session: AsyncSession, key: str) -> dict:
+async def _locked_json(session: AsyncSession, key: str, broken_ok: bool = False) -> dict:
     """Сохраненное значение под замком до commit: читаем, меняем часть и пишем обратно, а соседний
     запрос ждет и видит уже записанное. Строки еще нет - вставка on_conflict: второй ждет первого
-    на ней, иначе из двух первых записей одна падала на ключе (500)."""
+    на ней, иначе из двух первых записей одна падала на ключе (500). broken_ok - испорченный JSON
+    читается как "не задано": так его видит и окно (get_routes, get_escalation)."""
     insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
     await session.execute(insert(AppSetting).values(key=key, value="")
                           .on_conflict_do_nothing(index_elements=["key"]))
     row = await session.scalar(select(AppSetting).where(AppSetting.key == key)
                                .with_for_update().execution_options(populate_existing=True))
-    data = json.loads(row.value) if row.value else {}
+    try:
+        data = json.loads(row.value) if row.value else {}
+    except ValueError:
+        if not broken_ok:
+            raise
+        data = {}
     return data if isinstance(data, dict) else {}
 
 
@@ -540,6 +546,23 @@ def _esc_clean(data: dict) -> dict:
     }
 
 
+def _merged(mine: dict, was: dict, now: dict) -> dict:
+    """Правка из окна поверх записанного сейчас: измененное в окне (mine против was) - из него,
+    остальное - как записано. Списки сливаются по строкам: добавленное и убранное в другом месте
+    сохраняется."""
+    out = {}
+    for k in {**now, **mine}:
+        m, b, n = mine.get(k), was.get(k), now.get(k)
+        if isinstance(m, list) and isinstance(n, list):
+            b = b if isinstance(b, list) else []
+            v = [x for x in n if x in m or x not in b] + [x for x in m if x not in b and x not in n]
+        else:
+            v = n if m == b else m
+        if v is not None:
+            out[k] = v
+    return out
+
+
 def _names(v) -> list[str]:
     out: list[str] = []
     for x in v if isinstance(v, list) else []:
@@ -558,6 +581,13 @@ def _main_by(v) -> dict[str, bool]:
         if kind in ("srv", "site") and g and len(out) < 200:
             out[f"{kind}:{g}"] = bool(on)
     return out
+
+
+MAX_ROUTES = 20
+
+
+class TooManyRoutes(Exception):
+    """Чатов групп вместе с добавленными в другом месте больше предела; текст - отказ для окна"""
 
 
 def _routes_clean(data: dict) -> dict:
@@ -580,7 +610,7 @@ def _routes_clean(data: dict) -> dict:
     main = "rest" if data.get("main") == "rest" else "all"
     # совпадающее с main не храним: переключатель main тогда меняет все такие группы разом
     by = {k: v for k, v in _main_by(data.get("main_by")).items() if v != (main == "all")}
-    return {"main": main, "main_by": by, "chats": chats[:20]}
+    return {"main": main, "main_by": by, "chats": chats[:MAX_ROUTES]}
 
 
 async def get_routes(session: AsyncSession) -> dict:
@@ -594,6 +624,44 @@ async def get_routes(session: AsyncSession) -> dict:
 
 async def set_routes(session: AsyncSession, data: dict) -> None:
     await _set_raw(session, ROUTES_KEY, json.dumps(_routes_clean(data), ensure_ascii=False))
+
+
+def _by_chat(chats: list[dict]) -> dict[tuple[str, int], dict]:
+    """Чаты по их id. Один и тот же чат может стоять в списке дважды: тогда по порядку."""
+    out: dict[tuple[str, int], dict] = {}
+    for c in chats:
+        n = 0
+        while (c["chat"], n) in out:
+            n += 1
+        out[c["chat"], n] = c
+    return out
+
+
+def merge_routes(mine: dict, was: dict, now: dict) -> dict:
+    """Чаты групп, которые правили и в этом окне, и в другом месте. was - что окно видело при
+    открытии. Убранный чат, где бы его ни убрали, не возвращается."""
+    mine, was, now = _routes_clean(mine), _routes_clean(was), _routes_clean(now)
+    main = now["main"] if mine["main"] == was["main"] else mine["main"]
+
+    # Группа без своей записи следует main, поэтому сравнивается то, что действует: иначе после смены
+    # main в другом месте включенная здесь копия группы молча выключалась
+    def on(cfg: dict, g: str) -> bool:
+        return cfg["main_by"].get(g, cfg["main"] == "all")
+    by = {g: on(now if on(mine, g) == on(was, g) else mine, g)
+          for g in {**now["main_by"], **was["main_by"], **mine["main_by"]}}
+    m, b, n = (_by_chat(x["chats"]) for x in (mine, was, now))
+    chats = [c if k not in m else _merged(m[k], b.get(k) or {"name": ""}, c)
+             for k, c in n.items() if k in m or k not in b]
+    chats += [c for k, c in m.items() if k not in n and k not in b]
+    return {"main": main, "main_by": {g: v for g, v in by.items() if v != (main == "all")}, "chats": chats}
+
+
+async def update_routes(session: AsyncSession, mine: dict, was: dict) -> None:
+    """Записать правку маршрутов поверх нынешних. TooManyRoutes - чатов вместе стало слишком много."""
+    routes = merge_routes(mine, was, await _locked_json(session, ROUTES_KEY, broken_ok=True))
+    if len(routes["chats"]) > MAX_ROUTES:
+        raise TooManyRoutes(f"Чатов по группам не больше {MAX_ROUTES}, часть уже добавили в другом месте")
+    await set_routes(session, routes)
 
 
 async def get_routes_state(session: AsyncSession) -> dict:
@@ -675,6 +743,12 @@ async def get_escalation(session: AsyncSession) -> dict:
 
 async def set_escalation(session: AsyncSession, data: dict) -> None:
     await _set_raw(session, ESC_KEY, json.dumps(_esc_clean(data), ensure_ascii=False))
+
+
+async def update_escalation(session: AsyncSession, mine: dict, was: dict) -> None:
+    """Записать правку эскалации поверх нынешней: поля, которых в окне не меняли, остаются."""
+    now = _esc_clean(await _locked_json(session, ESC_KEY, broken_ok=True))
+    await set_escalation(session, _merged(_esc_clean(mine), _esc_clean(was), now))
 
 
 async def get_tg_poll(session: AsyncSession) -> dict:

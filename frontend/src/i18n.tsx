@@ -124,6 +124,10 @@ const EN: Record<string, string> = {
   'Не удалось обновить данные о серверах': 'Could not refresh server data',
   'Данные на {time}': 'Data as of {time}',
   'Повторить запрос': 'Retry',
+  'На этом устройстве выход выполнен, но панель не ответила, и вход на сервере не отозван. Чтобы отозвать его, войдите и выйдите еще раз.':
+    'You are logged out on this device, but the panel did not answer and the session was not revoked on the server. To revoke it, log in and log out again.',
+  'Вход сохранен, панель спрашивается снова каждые 5 секунд.':
+    'You are still signed in, the panel is asked again every 5 seconds.',
   'Все разделы': 'All sections',
   'Открыть раздел': 'Open section',
   'Показать еще {n}': 'Show {n} more',
@@ -2154,9 +2158,9 @@ const EN: Record<string, string> = {
   'Восстановление': 'Restore',
   'проверено {d}: файлов совпало {n}{dumps}': 'checked {d}: {n} files matched{dumps}',
   ', дампы читаются: {e}': ', dumps readable: {e}',
-  ', не успели проверить целиком: {e}': ', no time to check in full: {e}',
-  'дампы не успели проверить целиком: {e}': 'no time to check the dumps in full: {e}',
-  'проверено не целиком: {n}': 'checked partly: {n}',
+  ', целостность не проверена: {e}': ', integrity not verified: {e}',
+  'целостность дампов не проверена: {e}': 'dump integrity not verified: {e}',
+  'дампы проверены не все: {n}': 'not all dumps verified: {n}',
   'Бэкап: проверка восстановления': 'Backup: restore check',
   // не переживет перезагрузку, доступы
   '{name}: после перезагрузки не запустятся {list}: работают, но не включены':
@@ -5271,6 +5275,9 @@ const EN: Record<string, string> = {
     'Fill in Telegram (token and Chat ID) or a Webhook.',
   'Тест': 'Test',
   'Сохранено.': 'Saved.',
+  'Сохранено, кроме чата группы «{name}»: его за это время убрали в другом месте.':
+    'Saved, except for the group chat “{name}”: it was removed elsewhere in the meantime.',
+  'Чат {chat} убрали в другом месте, проверять нечего.': 'Chat {chat} was removed elsewhere, there is nothing to test.',
   'Тестовое уведомление отправлено.': 'Test notification sent.',
   'Не отправлено — проверьте настройки.': 'Not sent — check settings.',
   'Аптайм за 24ч': 'Uptime, 24h',
@@ -8435,6 +8442,200 @@ const EN: Record<string, string> = {
     'Wrong password or 2FA code',
   'Недоступно по API-токену':
     'Not available with an API token',
+  // отказы API (HTTPException в backend/app/api), проверяет backend/tests/test_problem_text_front.py
+  'Проверку внутреннего адреса (localhost, частные сети, имя без точки) задает только администратор':
+    'Only an administrator can set a check of an internal address (localhost, private networks, a name without a dot)',
+  'Раздел недоступен для этой учетной записи': 'This section is not available to this account',
+  'Объект не найден': 'Object not found',
+  'Проверка только что завершилась; повторите через 5 секунд':
+    'The check has just finished, try again in 5 seconds',
+  'Слишком много проверок, повторите через минуту': 'Too many checks, try again in a minute',
+  'слишком много полей': 'too many fields',
+  'слишком большой результат': 'the result is too large',
+  'Слишком много повторов доставки, повторите через минуту': 'Too many delivery retries, try again in a minute',
+  'Сначала укажите токен бота': 'Enter the bot token first',
+  'Учётка не найдена': 'Account not found',
+  'Подождите секунду и попробуйте снова': 'Wait a second and try again',
+  'Недействительный или отсутствующий токен': 'The token is missing or not valid',
+  '2FA уже включена — сначала отключите её': '2FA is already on. Turn it off first',
+  '2FA уже включена': '2FA is already on',
+  'Сначала запросите настройку (setup)': 'Start the 2FA setup first',
+  'Обновите страницу: нужен текущий пароль': 'Reload the page: the current password is required',
+  '2FA не включена': '2FA is not on',
+  'Бот не настроен: укажите свой токен или попросите админа заполнить общий':
+    'The bot is not set up: enter your own token or ask an administrator to set the shared one',
+  'Сначала получите код': 'Get a code first',
+  'Код устарел, получите новый': 'The code has expired, get a new one',
+  'Бот не настроен': 'The bot is not set up',
+  'Код еще не дошел до бота - отправьте его и нажмите еще раз через пару секунд':
+    'The code has not reached the bot yet. Send it and press the button again in a couple of seconds',
+  'Сообщение с кодом не найдено — отправьте его боту и попробуйте снова':
+    'No message with the code was found. Send it to the bot and try again',
+  'Не удалось опросить бота': 'Could not read messages from the bot',
+  'Чат привязывается кодом: получите код и отправьте его боту':
+    'A chat is linked with a code: get a code and send it to the bot',
+  'Это не похоже на токен бота (123456:ABC...)': 'This does not look like a bot token (123456:ABC...)',
+  'Telegram не привязан': 'Telegram is not linked',
+  'Не удалось отправить проверочное сообщение': 'Could not send the test message',
+  'Пустой файл': 'The file is empty',
+  'Файл повреждён': 'The file is damaged',
+  'Нужен файл PNG, JPEG, WebP, GIF или SVG': 'A PNG, JPEG, WebP, GIF or SVG file is required',
+  'В SVG есть скрипты или внешние ссылки — сохраните логотип без них или загрузите PNG':
+    'The SVG contains scripts or external links. Save the logo without them or upload a PNG',
+  'Логотип не задан': 'No logo is set',
+  'Выберите файл логотипа': 'Choose a logo file',
+  'Монитор не найден': 'Monitor not found',
+  'Выберите сервер, от которого зависит монитор': 'Choose the server this monitor depends on',
+  'Такого сервера нет': 'There is no such server',
+  'Токен агента не дает доступ к этой группе сайтов. Перевыпустите его с нужными правами':
+    'The agent token does not give access to this site group. Reissue it with the right permissions',
+  'Выберите монитор и укажите каждый ID один раз': 'Choose a monitor and list each ID once',
+  'Связи мониторов изменились. Обновите список и повторите выбор':
+    'The links between monitors have changed. Refresh the list and choose again',
+  'Группа недоступна для этой учётной записи': 'This group is not available to this account',
+  'Это проверяется только у сайтов': 'This is checked for sites only',
+  'Проверка изнутри сервера - только методом GET или HEAD':
+    'A check from inside the server can use only GET or HEAD',
+  'Проверку изнутри сервера на порт, кроме 80 и 443, задает только администратор':
+    'Only an administrator can set a check from inside the server on a port other than 80 and 443',
+  'Проверка не найдена': 'Check not found',
+  'Монитор сейчас работает': 'The monitor is up now',
+  'Это не push-монитор': 'This is not a push monitor',
+  'Для DNS-монитора нужно имя домена, например example.com':
+    'A DNS monitor needs a domain name, for example example.com',
+  'DNS-сервер - это IP-адрес, например 1.1.1.1': 'A DNS server is an IP address, for example 1.1.1.1',
+  'Принимать нечего: ответа DNS еще не было': 'Nothing to accept: there has been no DNS answer yet',
+  'Принимать нечего': 'Nothing to accept',
+  'Неверный адрес для проверки': 'The address to check is not valid',
+  'Настройки проверки уже изменились. Обновите монитор и повторите правку':
+    'The check settings have already changed. Refresh the monitor and make the change again',
+  'Сервер проверки не найден': 'The server that runs the check was not found',
+  'Локация не найдена': 'Location not found',
+  'Недопустимое правило блокировки': 'The ban rule is not valid',
+  'Повторяющееся окно - не длиннее суток': 'A repeating window can last up to 24 hours',
+  'Окно - не длиннее месяца': 'A window can last up to a month',
+  'Выберите дни недели': 'Choose the days of the week',
+  'День недели - от 0 (пн) до 6 (вс)': 'A day of the week is a number from 0 (Mon) to 6 (Sun)',
+  'Выберите хотя бы один сервер или монитор': 'Choose at least one server or monitor',
+  'Среди выбранных есть недоступные вам серверы или мониторы':
+    'Some of the chosen servers or monitors are not available to you',
+  'Окно не найдено': 'Window not found',
+  'В окне есть серверы или мониторы чужих групп':
+    'The window includes servers or monitors from groups you have no access to',
+  'Адрес - IP или имя хоста, без http:// и порта':
+    'The address is an IP or a host name, without http:// and a port',
+  'localhost и адреса метаданных облака проверять нельзя':
+    'localhost and cloud metadata addresses cannot be checked',
+  'Такая связь уже есть': 'This link already exists',
+  'Связь можно завести только на внешний адрес сервера панели из своих групп, который видела панель. Связь с другим адресом может создать администратор':
+    'A link can only be added to an external address of a panel server from your groups that the panel has seen. An administrator can add a link to another address',
+  'Связь сервера с самим собой не нужна': 'A server does not need a link to itself',
+  'Связь не найдена': 'Link not found',
+  'Слишком много сообщений за час, попробуйте позже': 'Too many messages in an hour, try again later',
+  'Не удалось сохранить сообщение': 'Could not save the message',
+  'Неверный токен агента': 'The agent token is not valid',
+  'Сервер не найден': 'Server not found',
+  'Это имя уже занято, выберите другое.': 'This name is already taken, choose another one.',
+  'На панели нет подписанного релиза агента': 'The panel has no signed agent release',
+  'Нет такой части': 'There is no such part',
+  'Недоступность так не отмечается: для работ на сервере нужен снуз':
+    'An outage cannot be marked this way: use a snooze for work on the server',
+  'Этой проблемы сейчас нет': 'This problem is not present now',
+  'Агент на ноде старше 2.26 и не сообщает, какие порты слушает':
+    'The agent on the node is older than 2.26 and does not report which ports are open',
+  'Проверка только что была, подождите минуту': 'A check has just run, wait a minute',
+  'Нужны права оператора': 'Operator rights are required',
+  'Выбор служб доступен только для Windows': 'Choosing services is available for Windows only',
+  'Авто-очистку диска включает только админ': 'Only an administrator can turn on automatic disk cleanup',
+  'Сервер не может стоять сам за собой': 'A server cannot be behind itself',
+  'Перевыпустить токен подключенного агента может только администратор':
+    'Only an administrator can reissue the token of a connected agent',
+  'Для перевыпуска токена недостаточно прав на проверки сайтов агента':
+    'You do not have enough rights on the site checks of this agent to reissue its token',
+  'не адрес': 'not an address',
+  'Команда не найдена': 'Command not found',
+  'Такого срока в отчете нет': 'The report has no such expiry date',
+  'Слишком много отметок': 'Too many marks',
+  'Слишком много скрытых нод': 'Too many hidden nodes',
+  'Недостаточно прав': 'Not enough rights',
+  'такого раздела на ноде нет': 'the node has no such partition',
+  'Требуются права администратора': 'Administrator rights are required',
+  'не указано действие или режим': 'no action or mode given',
+  'не указан контейнер': 'no container given',
+  'не указан юнит или действие': 'no unit or action given',
+  'не указан юнит': 'no unit given',
+  'этот режим - только у disk_fix и unit_fix': 'only disk_fix and unit_fix have this mode',
+  'не указан движок дампа': 'no dump engine given',
+  'дампы MongoDB из Kubernetes пока не поддерживаются; настройте отдельный бэкап кластера':
+    'MongoDB dumps from Kubernetes are not supported yet; set up a separate cluster backup',
+  'контейнер Qdrant не найден среди запущенных': 'the Qdrant container is not among the running ones',
+  'выбранный сервер не является бэкап-сервером': 'the chosen server is not a backup server',
+  'не удалось определить IP клиента/сервера': 'could not determine the IP of the client or the server',
+  'для режима include укажите пути': 'the include mode needs paths',
+  'на ноде нет helper\'а бэкап-сервера — сначала выполните backupserver-setup.sh':
+    'the node has no backup server helper. Run backupserver-setup.sh first',
+  'на ноде нет helper\'а бэкап-сервера': 'the node has no backup server helper',
+  'Сервер бэкапов не найден': 'Backup server not found',
+  'Задача не найдена': 'Job not found',
+  'не удалось получить данные (клиент недоступен и на бэкап-сервере не нашлось; helper < 1.44?)':
+    'could not get the data (the client is unreachable and the backup server does not have it; helper < 1.44?)',
+  'Для получения пароля с бэкап-сервера нужны права администратора без ограничений по группам':
+    'Getting the password from the backup server needs administrator rights with no group limits',
+  'Такой логин уже есть': 'This login already exists',
+  'Нельзя снять роль с последнего администратора': 'The last administrator must keep the role',
+  'Нельзя удалить свою учётку': 'You cannot delete your own account',
+  'Под своей учеткой вы и так': 'You are already using your own account',
+  'Под другим администратором войти нельзя: у него те же права, что у вас':
+    'You cannot sign in as another administrator: they have the same rights as you',
+  'Вход не найден': 'Sign-in not found',
+  'слишком много записей за раз': 'too many records at once',
+  // стандартные тексты правил алертов (settings_store.py), показывает ruleText.ts
+  'недоступен, агент не шлёт метрики': 'unreachable, the agent sends no metrics',
+  'диск {value}% ≥ {threshold}%{cause}': 'disk {value}% ≥ {threshold}%{cause}',
+  'устойчивый тепловой троттлинг CPU ({streak} интервала подряд)': 'sustained CPU thermal throttling ({streak} intervals in a row)',
+  'CPU ограничен по частоте: {value} из {max} МГц при загрузке {cpu}% уже {minutes} мин. Похоже на ограничение питания или BMC: проверьте блоки питания и журнал IPMI':
+    'CPU frequency is capped: {value} of {max} MHz at {cpu}% load for {minutes} min. It looks like a power or BMC limit: check the power supplies and the IPMI log',
+  'таблица conntrack заполнена на {value}% ≥ {threshold}%': 'the conntrack table is {value}% full ≥ {threshold}%',
+  '{engine}: занято {used} из {limit} подключений ({value}% ≥ {threshold}%)': '{engine}: {used} of {limit} connections in use ({value}% ≥ {threshold}%)',
+  'диск {value}°C ≥ {threshold}°C': 'disk {value}°C ≥ {threshold}°C',
+  'inode на {mount}: занято {value}% ≥ {threshold}%{cause}': 'inodes on {mount}: {value}% in use ≥ {threshold}%{cause}',
+  '{unit} перезапускается в цикле: {count} за {window} мин{why}': '{unit} restarts in a loop: {count} in {window} min{why}',
+  'CronJob не отрабатывает: {jobs}': 'CronJob does not complete: {jobs}',
+  'перезагружен (аптайм сброшен)': 'rebooted (uptime was reset)',
+  'контейнер {container} не работает: {why}': 'container {container} is not working: {why}',
+  'контейнер {container} постоянно перезапускается ({restarts} рестарта за {window} мин)':
+    'container {container} keeps restarting ({restarts} restarts in {window} min)',
+  'на сервере не настроен бэкап{why} (галочка «не требуется» снимает алерт)':
+    'backup is not set up on the server{why} (the “not needed” checkbox clears the alert)',
+  'последний бэкап завершился с ошибкой{why}': 'the last backup ended with an error{why}',
+  'бэкап не обновлялся {days} дн. (последний успех устарел)': 'no new backup for {days} d (the last successful one is outdated)',
+  'репозитории требуют внимания: {repos}': 'repositories need attention: {repos}',
+  'сюда пишет бэкап нода без агента в панели: {repos}. Её сломанный бэкап панель заметит только по ритму, ежедневный через 30 часов, а агент на ноде сказал бы сразу':
+    'a server without an agent in the panel backs up here: {repos}. The panel will notice its broken backup only by the schedule, a daily one after 30 hours, while an agent on the server would tell at once',
+  'чистка репозиториев не работает: {repos}': 'repository cleanup does not work: {repos}',
+  'DNS тормозит или не отвечает: {details}': 'DNS is slow or does not answer: {details}',
+  'restic check нашел ошибки в репозиториях: {repos}. Вывод проверки в логе prune-скрипта на бэкап-сервере (/app/rest-server/system/logs)':
+    'restic check found errors in repositories: {repos}. The output of the check is in the log of the prune script on the backup server (/app/rest-server/system/logs)',
+  'висячий лок держится больше суток, чистка и проверка не идут: {repos}':
+    'a stale lock has been held for over a day, cleanup and check do not run: {repos}',
+  'дамп не обновляется: {engines} ({reason})': 'the dump is not updated: {engines} ({reason})',
+  'дамп не снят из-за нехватки места (свободно {free}%): {engines} — расчистите раздел':
+    'the dump was not taken for lack of space ({free}% free): {engines} — free up the partition',
+  'дамп-CronJob не отрабатывает (приостановлен / прогон упал / давно нет успешного дампа): {jobs}':
+    'the dump CronJob does not complete (suspended / a run failed / no successful dump for long): {jobs}',
+  'старые снапшоты не вычищаются: {repos}': 'old snapshots are not cleaned up: {repos}',
+  'очередь {queue} ({source}): {value} сообщений ≥ {threshold}': 'queue {queue} ({source}): {value} messages ≥ {threshold}',
+  '{value}% запросов за 15 минут закончились ошибкой 5xx ({errs} из {total}){where}':
+    '{value}% of requests in 15 minutes ended with a 5xx error ({errs} of {total}){where}',
+  'не поднимаются поды: {pods}': 'pods do not start: {pods}',
+  'часы разошлись на {value} с временем панели — ломает TOTP/TLS/корреляцию логов, синхронизируйте время':
+    'the clock differs from the panel by {value} — this breaks TOTP, TLS and log correlation, sync the clock',
+  'доставка встала: {reason}\n↳ {what} {where}{more}\n↳ {message}{hint}': 'delivery is stuck: {reason}\n↳ {what} {where}{more}\n↳ {message}{hint}',
+  'репозиторий чартов недоступен, развернутое работает, не придут только новые версии чартов\n{what} {where}{more}\n{message}{hint}':
+    'the chart repository is unavailable, what is deployed keeps working, only new chart versions will not arrive\n{what} {where}{more}\n{message}{hint}',
+  'новое без покрытия мониторингом:\n{list}\n↳ поставить: {cmd}': 'new and not monitored yet:\n{list}\n↳ install: {cmd}',
+  'скрипты Kervax на серверах отстали:\n{list}\n↳ обновить: {cmd}': 'Kervax scripts on the servers are behind:\n{list}\n↳ update: {cmd}',
+  'в панель идут левые запросы {who}: {what}\n↳ {hint}': 'the panel receives bogus requests {who}: {what}\n↳ {hint}',
 }
 
 type Ctx = {

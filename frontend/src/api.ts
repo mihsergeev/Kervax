@@ -308,7 +308,7 @@ export function invalidDetail(detail: unknown): { text: string; fields: string[]
 }
 
 // отказ бэкенд пишет по-русски: английской панели - перевод из словаря или по фразам, если есть
-function errText(s: string): string {
+export function errText(s: string): string {
   if (currentLang() !== 'en') return s
   const t = tr(s)
   return t !== s ? t : trBackend(s)
@@ -413,8 +413,8 @@ export type UserOut = {
   imp_expires?: string | null
 }
 
-export function me(): Promise<UserOut> {
-  return api<UserOut>('/api/auth/me')
+export function me(signal?: AbortSignal): Promise<UserOut> {
+  return api<UserOut>('/api/auth/me', { signal })
 }
 
 export function revokeSession(): Promise<void> {
@@ -1463,6 +1463,9 @@ export function putAlerts(body: Partial<{
   tz: string
   escalation: Escalation
   routes: AlertRoutes
+  // что окно видело при открытии: с ним backend сливает правку с записанным сейчас
+  escalation_was: Escalation
+  routes_was: AlertRoutes
 }>): Promise<AlertConfig> {
   return api<AlertConfig>('/api/alerts', { method: 'PUT', body: JSON.stringify(body) })
 }

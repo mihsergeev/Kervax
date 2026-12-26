@@ -36,6 +36,29 @@ def test_server_form_sends_only_what_changed(result):
         "filled": []}
 
 
+def test_alerts_form_does_not_drop_chats_added_elsewhere(result):
+    """Чаты групп и эскалация - словари: окно шлет и то, что видело при открытии, слияние - в settings_store"""
+    a = result["alerts"]
+    assert a["none"] == {} and a["other"] == {"tz": "Asia/Almaty"}
+    assert a["routes"] == ["routes", "routes_was"] and a["was"] is True
+    assert a["shown"] == ["-1", "-2", "-3"]
+    assert (a["late"], a["lateBase"]) == (2, ["-1", "-2"])
+    assert (a["gone"], a["notGone"]) == (["-1"], 0)
+    assert a["stays"] == [True, True, False]
+
+
+def test_removed_chat_gets_no_test_message(result):
+    """И без правок в форме: проверка сначала смотрит на записанное сейчас"""
+    assert result["chats"] == {"sent": ["-2"], "stays": [False, True]}
+    text = src("AlertsModal.tsx")
+    assert "checkChat(chat, dirtyF ? persist : reread, testAlertRoute)" in text and text.count("testAlertRoute") == 2
+
+
+def test_queue_threshold_is_put_over_the_stored_ones(result):
+    """Порог одной очереди писался словарем из последнего опроса и стирал порог, заданный в другой вкладке"""
+    assert result["queues"] == {"Redis//mail": 7, "Redis//orders": 5, "Redis//push": 0}
+
+
 def test_cleared_number_is_not_silently_kept():
     """Стертый порог не уходил, а окно закрывалось как после записи: прежнее значение оставалось молча"""
     edit = components("ServerEdit.tsx")["ServerEditModal"]

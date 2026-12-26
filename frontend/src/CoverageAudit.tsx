@@ -3,6 +3,7 @@ import { backupCommand, backupCommandStatus, updateServer, type BackupAudit, typ
 import { CommandProgress, nextPhase, type CmdProgressState } from './CommandProgress'
 import { isAbort, useUnmountSignal, waitCommand } from './poll'
 import { dumpFailText, helperText } from './helperText'
+import { toastError } from './toast'
 import { useAuth } from './auth'
 import { useI18n } from './i18n'
 import { EngineIcon } from './engineIcon'
@@ -176,8 +177,9 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
     try {
       await updateServer(s.id, { db_dumps_ok: next })
       onChanged()
-    } catch {
+    } catch (e) {
       setDumpsWish(null)  // не сохранилось — возвращаем как было
+      toastError(e)
     } finally {
       setBusy(false)
     }

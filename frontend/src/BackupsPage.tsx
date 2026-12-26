@@ -1289,7 +1289,7 @@ function BackupModal({
           d: v.ts ? new Date(v.ts).toLocaleDateString(uiLocale()) : '?',
           n: v.files_ok,
           dumps: (v.dumps_ok.length ? t(', дампы читаются: {e}', { e: v.dumps_ok.join(', ') }) : '')
-            + (v.dumps_unchecked?.length ? t(', не успели проверить целиком: {e}', { e: v.dumps_unchecked.join(', ') }) : ''),
+            + (v.dumps_unchecked?.length ? t(', целостность не проверена: {e}', { e: v.dumps_unchecked.join(', ') }) : ''),
         })
       : t('проверки еще не было'),
     manage: b.manageable
@@ -4073,7 +4073,7 @@ function verifyHit(s: Server, t: (k: string, p?: Record<string, string | number>
   const v = s.backup_verify
   if (!v) return t('восстановление не проверялось')
   if (v.level < 1)
-    return v.dumps_unchecked?.length ? t('дампы не успели проверить целиком: {e}', { e: v.dumps_unchecked.join(', ') }) : null
+    return v.dumps_unchecked?.length ? t('целостность дампов не проверена: {e}', { e: v.dumps_unchecked.join(', ') }) : null
   if (v.problems.length) return v.problems.join('; ')
   return v.level >= 2 ? t('восстановление не прошло') : t('восстановление с замечаниями')
 }
@@ -4256,7 +4256,7 @@ export function BackupsPage({
   const verNote = subOf(
     verBadN > 0 && t('не прошло: {n}', { n: verBadN }),
     verWarnN > 0 && t('с замечаниями: {n}', { n: verWarnN }),
-    verPartN > 0 && t('проверено не целиком: {n}', { n: verPartN }),
+    verPartN > 0 && t('дампы проверены не все: {n}', { n: verPartN }),
   )
   const q = query.trim().toLowerCase()
   // Поиск обязан действовать на ВСЮ страницу. Раньше он сужал только клиентов, а

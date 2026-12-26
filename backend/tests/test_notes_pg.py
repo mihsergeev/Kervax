@@ -182,6 +182,8 @@ async def test_note_conflict_is_not_a_panel_error(client, auth_headers):
     несохраненный черновик из тела запроса - в журнал. Проба ревью r201."""
     from app import panel_errors as pe
 
+    # тот же отказ из соседнего теста меньше 5 с назад - и строка не пишется, растет только счетчик
+    pe.reset()
     url = await _target(client, auth_headers, "servers")
     r = await client.put(url, json={"text": "colleague"}, headers=auth_headers)
     assert r.status_code == 200

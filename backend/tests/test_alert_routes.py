@@ -233,6 +233,84 @@ async def test_api_routes_roundtrip(client, auth_headers, tg):
     assert r.json()["sent"] is False and "HTTP 400" in r.json()["errors"][0]
 
 
+def _chat(chat, groups, name="", **kw):
+    return {"name": name or chat, "chat": chat, "server_groups": groups, "site_groups": [], **kw}
+
+
+async def _saved(client, auth_headers, was, *chats):
+    """Окно, открытое при маршрутах was, сохраняет чаты chats. Ответ - {чат: группы} из настроек"""
+    mine = {**was, "chats": list(chats)}
+    r = await client.put("/api/alerts", json={"routes": mine, "routes_was": was}, headers=auth_headers)
+    assert r.status_code == 200, r.text
+    got = (await client.get("/api/alerts", headers=auth_headers)).json()["routes"]["chats"]
+    return {c["chat"]: c["server_groups"] for c in got}
+
+
+@pytest.mark.parametrize(("elsewhere", "here", "want"), [
+    # добавили в другом месте
+    ([_chat("-1", ["a"]), _chat("-2", ["b"]), _chat("-3", ["c"])], [_chat("-1", ["a", "x"]), _chat("-2", ["b"])],
+     {"-1": ["a", "x"], "-2": ["b"], "-3": ["c"]}),
+    # удалили в другом месте: не возвращается, даже если здесь его правили
+    ([_chat("-1", ["a"])], [_chat("-1", ["a", "x"]), _chat("-2", ["b"])], {"-1": ["a", "x"]}),
+    ([_chat("-1", ["a"])], [_chat("-1", ["a"]), _chat("-2", ["b", "x"])], {"-1": ["a"]}),
+    # удалили здесь
+    ([_chat("-1", ["a"]), _chat("-2", ["b"]), _chat("-3", ["c"])], [_chat("-1", ["a"])], {"-1": ["a"], "-3": ["c"]}),
+    # один и тот же чат: группы сливаются, убранная здесь или там не возвращается
+    ([_chat("-1", ["a", "c"]), _chat("-2", ["b"])], [_chat("-1", ["a", "x"]), _chat("-2", ["b"])],
+     {"-1": ["a", "c", "x"], "-2": ["b"]}),
+    ([_chat("-1", ["c"]), _chat("-2", ["b"])], [_chat("-1", ["a", "x"]), _chat("-2", [])],
+     {"-1": ["c", "x"], "-2": []}),
+])
+async def test_routes_edited_in_two_windows(client, auth_headers, tg, elsewhere, here, want):
+    """Сохранение окна алертов стирало чаты групп, которые добавили, пока окно было открыто"""
+    was = {"main": "all", "main_by": {}, "chats": [_chat("-1", ["a"]), _chat("-2", ["b"])]}
+    for chats in (was["chats"], elsewhere):
+        r = await client.put("/api/alerts", json={"routes": {**was, "chats": chats}}, headers=auth_headers)
+        assert r.status_code == 200, r.text
+    assert await _saved(client, auth_headers, was, *here) == want
+
+
+@pytest.mark.parametrize(("was", "elsewhere", "here", "want"), [
+    # здесь группе вернули копию в основной чат, а общий выбор в другом месте сменили: копия остается
+    (("all", {"srv:a": False}), ("rest", {}), ("all", {}), ("rest", {"srv:a": True})),
+    (("rest", {"srv:a": True}), ("rest", {}), ("all", {}), ("all", {"srv:a": False})),
+    # сменили только общий выбор: группа без своего идет за ним
+    (("all", {}), ("rest", {}), ("all", {}), ("rest", {})),
+    # свой выбор у разных групп складывается
+    (("all", {}), ("all", {"srv:a": False}), ("all", {"site:b": False}), ("all", {"srv:a": False, "site:b": False})),
+    (("all", {"srv:a": False}), ("all", {"srv:a": False}), ("rest", {}), ("rest", {})),
+])
+def test_copy_to_main_is_merged_by_what_is_in_force(was, elsewhere, here, want):
+    def cfg(x):
+        return {"main": x[0], "main_by": x[1], "chats": []}
+
+    assert settings_store.merge_routes(cfg(here), cfg(was), cfg(elsewhere)) == cfg(want)
+
+
+async def test_two_windows_over_the_limit_keep_what_is_saved(client, auth_headers, tg):
+    """Чатов вместе больше предела - отказ: молча отрезался бы последний. Остальное окно не записано"""
+    was = {"main": "all", "main_by": {}, "chats": []}
+    full = [_chat(f"-{i}", ["a"]) for i in range(1, 21)]
+    await client.put("/api/alerts", json={"routes": {**was, "chats": full}}, headers=auth_headers)
+    r = await client.put("/api/alerts", json={"routes": {**was, "chats": [_chat("-99", ["b"])]}, "routes_was": was,
+                                             "tz": "Asia/Almaty"}, headers=auth_headers)
+    assert r.status_code == 400 and "не больше 20" in r.json()["detail"]
+    got = (await client.get("/api/alerts", headers=auth_headers)).json()
+    assert [c["chat"] for c in got["routes"]["chats"]] == [c["chat"] for c in full] and got["tz"] != "Asia/Almaty"
+
+
+async def test_escalation_edited_in_two_windows(client, auth_headers, tg):
+    was = (await client.get("/api/alerts", headers=auth_headers)).json()["escalation"]
+    ints = [k for k, v in was.items() if type(v) is int][:2]
+    assert len(ints) == 2, was
+    there, here = {**was, ints[0]: was[ints[0]] + 1}, {**was, ints[1]: was[ints[1]] + 1}
+    await client.put("/api/alerts", json={"escalation": there}, headers=auth_headers)
+    r = await client.put("/api/alerts", json={"escalation": here, "escalation_was": was}, headers=auth_headers)
+    assert r.status_code == 200, r.text
+    got = (await client.get("/api/alerts", headers=auth_headers)).json()["escalation"]
+    assert (got[ints[0]], got[ints[1]]) == (there[ints[0]], here[ints[1]])
+
+
 async def test_dispatch_reads_routes_from_settings(client, tg):
     """Коллектор берет конфиг из get_alert_config: чаты по группам должны в нем быть."""
     f = _factory(client)

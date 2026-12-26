@@ -170,8 +170,10 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
   const { t } = useI18n()
   const { isViewer } = useAuth()
   const [items, setItems] = useState<MaintWindow[] | null>(null)
-  const [servers, setServers] = useState<Srv[]>([])
-  const [checks, setChecks] = useState<Chk[]>([])
+  const [servers, setServers] = useState<Srv[] | null>(null)
+  const [checks, setChecks] = useState<Chk[] | null>(null)
+  // список для выбора не загрузился: пустой выглядел бы как "серверов нет"
+  const [optErr, setOptErr] = useState<string | null>(null)
   const [sec, setSec] = useState('over')
   const [draft, setDraft] = useState<(Edited<MaintIn> & { id: number }) | null>(null)
   const [nForm, setNForm] = useState<MaintIn>(() => emptyForm())
@@ -190,6 +192,33 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
     },
     [onUnauthorized, t],
   )
+  const loadOpts = useCallback(() => {
+    setOptErr(null)
+    const failOpt = (e: unknown) => {
+      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      setOptErr(e instanceof Error ? e.message : t('Ошибка'))
+    }
+    // 403 - раздела у учетки нет, выбирать не из чего: это не сбой
+    const none = (set: (v: []) => void) => (e: unknown) => (e instanceof ApiError && e.status === 403 ? set([]) : failOpt(e))
+    listServers()
+      .then((ss) =>
+        setServers(
+          ss
+            .map((s) => ({ id: s.id, name: s.name, online: s.online, enabled: s.enabled }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        ),
+      )
+      .catch(none(setServers))
+    checksOverview()
+      .then((o) =>
+        setChecks(
+          o.checks
+            .map((c) => ({ id: c.id, name: c.name, status: c.last_status, enabled: c.enabled }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        ),
+      )
+      .catch(none(setChecks))
+  }, [onUnauthorized, t])
   const load = useCallback(() => listMaint().then(setItems).catch(fail), [fail])
   useEffect(() => {
     load()
@@ -201,26 +230,9 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
         // нетронутая форма нового окна - с полным часом уже по поясу алертов
         if (z) setNForm((f) => (f === nForm0.current ? emptyForm(z) : f))
       })
-      .catch(() => {})
-    listServers()
-      .then((ss) =>
-        setServers(
-          ss
-            .map((s) => ({ id: s.id, name: s.name, online: s.online, enabled: s.enabled }))
-            .sort((a, b) => a.name.localeCompare(b.name)),
-        ),
-      )
-      .catch(() => {})
-    checksOverview()
-      .then((o) =>
-        setChecks(
-          o.checks
-            .map((c) => ({ id: c.id, name: c.name, status: c.last_status, enabled: c.enabled }))
-            .sort((a, b) => a.name.localeCompare(b.name)),
-        ),
-      )
-      .catch(() => {})
-  }, [load])
+      .catch(fail) // без пояса времена окна - по часам браузера, молчать об этом нельзя
+    loadOpts()
+  }, [fail, load, loadOpts])
 
   const sorted = [...(items ?? [])].sort(byWhen)
   const curW = sec.startsWith('w') ? sorted.find((w) => `w${w.id}` === sec) : undefined
@@ -305,8 +317,8 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
     })
   }
 
-  const srvOf = (id: number) => servers.find((s) => s.id === id)
-  const chkOf = (id: number) => checks.find((c) => c.id === id)
+  const srvOf = (id: number) => servers?.find((s) => s.id === id)
+  const chkOf = (id: number) => checks?.find((c) => c.id === id)
   // что из окна сейчас не в норме: то же, что сверит панель после окна
   const badNow = (w: MaintIn) => [
     ...w.server_ids
@@ -562,7 +574,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                     {!isViewer && (
                       <>
                         <div className="srv-nav-grp rt-cap">{t('Настройки окна')}</div>
-                        <MaintFields form={form} setForm={setForm} servers={servers} checks={checks} full tz={tz} badTz={badTz} />
+                        <MaintFields form={form} setForm={setForm} servers={servers} checks={checks} optErr={optErr} onRetry={loadOpts} full tz={tz} badTz={badTz} />
                         <div className="srv-nav-grp rt-cap">{t('Удаление')}</div>
                         <div className="ans-acts">
                           <button className="ghost danger-btn" disabled={busy} onClick={() => remove(curW)}>
@@ -579,7 +591,7 @@ export function MaintModal({ onClose, onUnauthorized, onOpen }: Props) {
                     <p className="muted small al-lead">
                       {t('Что делаем, когда и что затронет. Сверка после окна включена, ее и заметку можно поменять в разделе окна после создания.')}
                     </p>
-                    <MaintFields form={nForm} setForm={setNForm} servers={servers} checks={checks} tz={tz} badTz={badTz} />
+                    <MaintFields form={nForm} setForm={setNForm} servers={servers} checks={checks} optErr={optErr} onRetry={loadOpts} tz={tz} badTz={badTz} />
                     <div className="ans-acts">
                       <button
                         onClick={create}
@@ -635,14 +647,18 @@ function MaintFields({
   setForm,
   servers,
   checks,
+  optErr,
+  onRetry,
   full,
   tz,
   badTz,
 }: {
   form: MaintIn
   setForm: (f: MaintIn) => void
-  servers: Srv[]
-  checks: Chk[]
+  servers: Srv[] | null
+  checks: Chk[] | null
+  optErr: string | null
+  onRetry: () => void
   full?: boolean
   tz?: string
   badTz?: string
@@ -738,8 +754,8 @@ function MaintFields({
         <div className="muted small">{t('Повторы - в то же время и той же длины, что и первое окно, по часовому поясу алертов.')}</div>
       )}
       <div className="maint-pick-row">
-        <Picker title={t('Серверы')} opts={servers} value={form.server_ids} onChange={(v) => set({ server_ids: v })} />
-        <Picker title={t('Мониторы')} opts={checks} value={form.check_ids} onChange={(v) => set({ check_ids: v })} />
+        <Picker title={t('Серверы')} opts={servers} err={optErr} onRetry={onRetry} value={form.server_ids} onChange={(v) => set({ server_ids: v })} />
+        <Picker title={t('Мониторы')} opts={checks} err={optErr} onRetry={onRetry} value={form.check_ids} onChange={(v) => set({ check_ids: v })} />
       </div>
       {full && (
         <>
@@ -761,18 +777,22 @@ function MaintFields({
 function Picker({
   title,
   opts,
+  err,
+  onRetry,
   value,
   onChange,
 }: {
   title: string
-  opts: { id: number; name: string }[]
+  opts: { id: number; name: string }[] | null // null - еще не загрузился
+  err: string | null
+  onRetry: () => void
   value: number[]
   onChange: (v: number[]) => void
 }) {
   const { t } = useI18n()
   const [q, setQ] = useState('')
   const sel = new Set(value)
-  const shown = opts
+  const shown = (opts ?? [])
     .filter((o) => !q || o.name.toLowerCase().includes(q.toLowerCase()))
     .sort((a, b) => Number(sel.has(b.id)) - Number(sel.has(a.id)))
   return (
@@ -782,6 +802,11 @@ function Picker({
         <span className="muted small">{t('выбрано: {n}', { n: value.length })}</span>
       </div>
       <input value={q} placeholder={t('поиск')} onChange={(e) => setQ(e.target.value)} />
+      {!opts && (err ? (
+        <p className="form-error small" role="alert">
+          {err} <button type="button" className="ghost small" onClick={onRetry}>{t('Повторить запрос')}</button>
+        </p>
+      ) : <p className="muted small">{t('загрузка…')}</p>)}
       <div className="maint-pick-list">
         {shown.map((o) => (
           <label key={o.id} className="check-inline">

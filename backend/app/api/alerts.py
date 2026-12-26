@@ -256,12 +256,20 @@ async def put_alerts(
         except Exception:  # noqa: BLE001
             raise HTTPException(status.HTTP_400_BAD_REQUEST,
                                 f"Неизвестный часовой пояс: {body.tz}. Пример: Europe/Moscow")
+    # маршруты первыми: их отказ не должен оставить записанной половину окна
+    if body.routes is not None and body.routes_was is not None:
+        try:
+            await settings_store.update_routes(session, body.routes.model_dump(), body.routes_was.model_dump())
+        except settings_store.TooManyRoutes as e:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    elif body.routes is not None:
+        await settings_store.set_routes(session, body.routes.model_dump())
     if sent:
         await settings_store.update_alert_config(session, sent)
-    if body.escalation is not None:
+    if body.escalation is not None and body.escalation_was is not None:
+        await settings_store.update_escalation(session, body.escalation.model_dump(), body.escalation_was.model_dump())
+    elif body.escalation is not None:
         await settings_store.set_escalation(session, body.escalation.model_dump())
-    if body.routes is not None:
-        await settings_store.set_routes(session, body.routes.model_dump())
     if "muted" in body.model_fields_set:
         await settings_store.set_muted(session, body.muted)
     await audit.record(session, user.username, "alerts_config", "")

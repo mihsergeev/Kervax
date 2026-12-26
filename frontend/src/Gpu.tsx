@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { serverMetrics, type GpuSum, type LlmSvc, type Server, type ServerMetric } from './api'
 import { OvRows, type OvRow } from './cardLayout'
-import { uiLocale, useI18n } from './i18n'
+import { currentLang, uiLocale, useI18n } from './i18n'
+import { backendFor } from './backendText'
 import { fmtInt } from './units'
 
 // GPU NVIDIA (helper gpu-setup, app/gpu.py) и LLM-сервисы (агент 2.36). В карточке сервера раздел
@@ -361,12 +362,12 @@ function LlmBlock({ x, hist, t }: { x: LlmSvc; hist: ServerMetric[]; t: TFn }) {
       {x.no_metrics && (
         <div className="muted small">{t('Метрики выключены: SGLang надо запускать с --enable-metrics, тогда здесь будут очередь, KV-кэш и задержки.')}</div>
       )}
-      {bad && <div className="t-down small">{t('/metrics не отвечает: {e}', { e: x.err || t('ошибка') })}</div>}
+      {bad && <div className="t-down small">{t('/metrics не отвечает: {e}', { e: backendFor(currentLang(), x.err || '') || t('ошибка') })}</div>}
       {x.locked && (
         <div className="muted small">
           {x.engine === 'litellm'
-            ? t('/metrics закрыт ключом ({e}). Чтобы панель видела запросы и ошибки, в конфиге LiteLLM: require_auth_for_metrics_endpoint: false.', { e: x.err })
-            : t('/metrics закрыт ключом ({e}): без ключа панель метрики не читает.', { e: x.err })}
+            ? t('/metrics закрыт ключом ({e}). Чтобы панель видела запросы и ошибки, в конфиге LiteLLM: require_auth_for_metrics_endpoint: false.', { e: backendFor(currentLang(), x.err) })
+            : t('/metrics закрыт ключом ({e}): без ключа панель метрики не читает.', { e: backendFor(currentLang(), x.err) })}
         </div>
       )}
       {x.ok && (

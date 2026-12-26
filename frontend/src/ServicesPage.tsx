@@ -28,6 +28,8 @@ import {
 } from './api'
 import { LlmSection } from './Gpu'
 import { uiLocale, useI18n } from './i18n'
+import { inTurn } from './inTurn'
+import { saveQueueOver } from './queueOver'
 import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { blurField, useEscape, useEscapeHold } from './useEscape'
@@ -42,6 +44,7 @@ import { AdoptSitesModal } from './AdoptSitesModal'
 import { adoptable } from './domainDiscovery'
 import { EngineIcon, hasEngineIcon } from './engineIcon'
 import { QdrantInfo } from './QdrantInfo'
+import { placeText } from './backendText'
 import { CRON_MUTE, FPM_MUTE, LOGERR_MUTE, QFAIL_MUTE, QSTUCK_MUTE, WORKER_MUTE } from './mutes'
 import { OsIcon } from './osIcon'
 import { CountryFlag } from './CountryFlag'
@@ -905,11 +908,11 @@ function buildByServer(
       seen.add(kind)
       // Vector metadata belongs to storage, not the queue section. Older reports
       // can still contain discovery-only Qdrant entries without metadata.
-      items.push({ kind, where: svc.source || '', ...(kind === 'Qdrant' ? { qdrant: svc.qdrant } : { svc }) })
+      items.push({ kind, where: placeText(svc.source || ''), ...(kind === 'Qdrant' ? { qdrant: svc.qdrant } : { svc }) })
     }
     // очереди от helper'а queues-setup: в Redis (Celery, Sidekiq, RQ, BullMQ, Laravel, Yii) и в таблицах
     // баз (Yii, Laravel, Symfony, Delayed Job, Solid Queue, GoodJob, Que, Oban, River, pg-boss, Hangfire)
-    for (const svc of s.queue_brokers ?? []) items.push({ kind: svc.label || svc.kind, where: svc.where || '', svc })
+    for (const svc of s.queue_brokers ?? []) items.push({ kind: svc.label || svc.kind, where: placeText(svc.where || ''), svc })
     // Аудит покрытия — единственное место, где перечислены СУБД ноды (в services[]
     // их нет), поэтому для ОБНАРУЖЕНИЯ он нужен. Но берём из него только «что и где»:
     // сам текст находки — совет про бэкап, и ему место в разделе «Бэкапы».
@@ -934,11 +937,11 @@ function buildByServer(
       })
     }
     // LLM-сервисы (агент 2.36): свой раздел, по строке на сервис
-    for (const x of s.llm ?? []) items.push({ kind: x.engine_name, where: x.where, llm: true })
+    for (const x of s.llm ?? []) items.push({ kind: x.engine_name, where: placeText(x.where), llm: true })
     // демоны воркеров (helper workers-setup): supervisor и pm2, свой раздел
-    for (const d of s.workers ?? []) items.push({ kind: d.label, where: d.where, workers: true })
+    for (const d of s.workers ?? []) items.push({ kind: d.label, where: placeText(d.where), workers: true })
     // GitLab (helper gitlab-setup): свой раздел, по строке на инстанс
-    for (const x of s.gitlab?.instances ?? []) items.push({ kind: 'GitLab', where: `${x.label} (${x.version || x.state})`, gitlab: true })
+    for (const x of s.gitlab?.instances ?? []) items.push({ kind: 'GitLab', where: `${placeText(x.label)} (${x.version || x.state})`, gitlab: true })
     // кроны (helper cron-setup): cron есть почти на каждой ноде, в список нод он ее не добавляет,
     // но окно сервисов по ссылке из алерта открывается и у ноды без других сервисов
     const hasCron = (s.cron?.jobs ?? []).length > 0 || (s.log_errors?.sources ?? []).length > 0 || (s.fpm?.pools ?? []).length > 0
@@ -1056,11 +1059,11 @@ function FailedJobs({ server, svc, f, busy, picking, onPick, mute, fmt }: {
 }
 
 // вторая модалка поверх карточки
-function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
+function QueueList({ server, svc, busy, saveOver, onChanged, onlyProblems }: {
   server: Server
   svc: ServiceInfo
   busy: boolean
-  save: (body: Parameters<typeof updateServer>[1]) => void
+  saveOver: (key: string, depth: number) => void
   onChanged: () => void
   onlyProblems: boolean
 }) {
@@ -1117,10 +1120,8 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
     })
     // пусто и 0 — одно и то же: выключить алерты по этой очереди
     const val = raw === '' ? 0 : Math.max(0, Math.round(Number(raw) || 0))
-    const next = { ...over }
     if (val === thrOf(key)) return // ничего не изменилось — не дёргаем сервер
-    next[key] = val
-    save({ queue_alert_over: next })
+    saveOver(key, val)
   }
   const ql = q.trim().toLowerCase()
   const all = svc.queues ?? []
@@ -1151,7 +1152,7 @@ function QueueList({ server, svc, busy, save, onChanged, onlyProblems }: {
           {!failOnly && <span className="net-n">{svc.total ?? all.length}</span>}
         </div>
       </div>
-      {(svc.where || svc.source) && <div className="net-sub mono">{svc.where || svc.source}</div>}
+      {(svc.where || svc.source) && <div className="net-sub mono">{placeText(svc.where || svc.source || '')}</div>}
       {!failOnly && (
         <div className="small muted">
           {subOf(
@@ -1358,7 +1359,7 @@ function WorkerList({ server, d, onChanged, onlyProblems }: {
           <span className="net-n">{d.progs.length}</span>
         </div>
       </div>
-      <div className="net-sub mono">{d.where}</div>
+      <div className="net-sub mono">{placeText(d.where)}</div>
       <div className="small muted">
         {subOf(
           t('работают: {n}', { n: okN }),
@@ -1500,7 +1501,7 @@ function CronList({ server, where, kind, jobs, onChanged, filter }: {
           <span className="net-n">{jobs.length}</span>
         </div>
       </div>
-      <div className="net-sub mono">{where}</div>
+      <div className="net-sub mono">{placeText(where)}</div>
       {(runN > 0 || badN > 0) && (
         <div className="small muted">
           {subOf(runN > 0 && t('идут сейчас: {n}', { n: runN }), badN > 0 && t('в беде: {n}', { n: badN }))}
@@ -1640,7 +1641,7 @@ function LogErrList({ server, sources, onChanged, onlySpikes }: {
             <div key={x.key} className={`loc-res docker-row ${tone}${x.mute ? ' q-muted' : ''}`}>
               <span className={`lk-dot${x.mute ? '' : DOT[tone]}`} />
               <div className="docker-c-main">
-                <div className="docker-c-name mono">{x.label}</div>
+                <div className="docker-c-name mono">{placeText(x.label)}</div>
                 <div className="docker-c-img muted small">
                   {subOf(
                     t('за час: {n}', { n: rpmText(x.h1) }) + (x.lines1 > 0 ? ' ' + t('из {m} строк', { m: rpmText(x.lines1) }) : ''),
@@ -1772,7 +1773,7 @@ function FpmList({ server, pools, onChanged, onlyProblems }: {
             <div key={x.key} className={`loc-res docker-row ${tone}${x.mute ? ' q-muted' : ''}`}>
               <span className={`lk-dot${x.mute ? '' : DOT[tone]}`} />
               <div className="docker-c-main">
-                <div className="docker-c-name mono">{x.label}</div>
+                <div className="docker-c-name mono">{placeText(x.label)}</div>
                 {!x.kern && <div className="docker-c-img muted small">
                   {subOf(
                     x.listen,
@@ -1903,10 +1904,10 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
     if (Math.max(0, Math.round(Number(draft) || 0)) !== depth) return blurField()
     onClose()
   })
-  const save = (body: Parameters<typeof updateServer>[1]) => {
+  const write = (send: () => Promise<unknown>) => {
     setBusy(true)
     setSaveErr(null)
-    updateServer(s.id, body)
+    send()
       .then(onChanged)
       .catch((e) => {
         setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
@@ -1914,6 +1915,8 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
       })
       .finally(() => setBusy(false))
   }
+  const save = (body: Parameters<typeof updateServer>[1]) => write(() => inTurn(s.id, () => updateServer(s.id, body)))
+  const saveOver = (key: string, depth: number) => write(() => saveQueueOver(s.id, key, depth))
   const web = srv.items.filter((it) => it.web)
   const siteList = [...new Set(web.flatMap((it) => it.sites ?? []))]
   const missing = missingSites(siteList, sites)
@@ -1950,7 +1953,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
   const cWhere = [...new Set(cJobs.map((j) => j.where))]
   const cRank = (w: string) => Math.min(9, ...cJobs.filter((j) => j.where === w).map((j) => (j.mute ? 9 : j.level ? 3 - j.level : j.n > 0 ? 5 : 9)))
   const cGroups = cWhere.map((w, i) => ({ w, i, r: cRank(w) })).sort((a, b) => a.r - b.r || a.i - b.i).map(({ w }) => w)
-  const cNoMta = (cron?.daemons ?? []).filter((d) => !d.mta && d.jobs > 0 && d.kind !== 'supercronic').map((d) => d.where)
+  const cNoMta = (cron?.daemons ?? []).filter((d) => !d.mta && d.jobs > 0 && d.kind !== 'supercronic').map((d) => placeText(d.where))
   // ошибки в логах: всплески наверху, фильтр "со всплеском"
   const lErr = s.log_errors
   const lSrc = lErr?.sources ?? []
@@ -2032,7 +2035,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
       rate ? t('{n} запросов/мин', { n: rpmText(rate.rpm) }) : false,
     ),
     sites: sites.hosts ? t('всего {n}, все на мониторинге', { n: siteList.length }) : t('всего {n}', { n: siteList.length }),
-    certs: nextCert ? t('ближайший: {l} через {n} дн', { l: nextCert.label, n: nextCert.days }) : '',
+    certs: nextCert ? t('ближайший: {l} через {n} дн', { l: placeText(nextCert.label), n: nextCert.days }) : '',
     files: webfilesBad(s) ? '' : t('веб-корней: {n}, признаков взлома нет', { n: (s.webfiles?.roots ?? []).length }),
     db: subOf(
       [...new Set(dbItems.map((it) => it.kind))].join(', '),
@@ -2309,7 +2312,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                     <div key={c.where + c.file} className={`loc-res docker-row ${tone}`}>
                       <span className={`lk-dot${DOT[tone]}`} />
                       <div className="docker-c-main">
-                        <div className="docker-c-name mono">{c.label}</div>
+                        <div className="docker-c-name mono">{placeText(c.label)}</div>
                         <div className="docker-c-img mono muted small">
                           {c.file}{c.where && c.where !== 'host' ? ` · ${c.where}` : ''}
                         </div>
@@ -2366,7 +2369,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                 </div>
                 {(s.workers_skipped ?? []).length > 0 && (
                   <div className="muted small">
-                    {t('Не видны программы этих демонов: {list}.', { list: (s.workers_skipped ?? []).map((x) => `${x.where} - ${t(x.why)}`).join('; ') })}
+                    {t('Не видны программы этих демонов: {list}.', { list: (s.workers_skipped ?? []).map((x) => `${placeText(x.where)} - ${t(x.why)}`).join('; ') })}
                   </div>
                 )}
                 {wProbN > 0 && wDaemons.length > 1 && (
@@ -2390,7 +2393,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                   {t('Пулы PHP-FPM: сколько воркеров занято и сколько запросов ждет, упоры в pm.max_children, медленные и убитые по таймауту запросы и падения воркеров из лога FPM, падения php по журналу ядра. Алерт, когда пул не справляется подолгу: запросы ждали воркера от 15 минут из часа, пул упирался в предел от 60 раз за час, по таймауту убито от 20 запросов за час или воркеры упали от 3 раз за час.')}
                 </div>
                 {fpm.skipped.length > 0 && (
-                  <div className="muted small">{t('Конфиг не найден: {w}', { w: fpm.skipped.map((x) => x.where).join(', ') })}</div>
+                  <div className="muted small">{t('Конфиг не найден: {w}', { w: fpm.skipped.map((x) => placeText(x.where)).join(', ') })}</div>
                 )}
                 {fProbN > 0 && (
                   <div className="win-switch q-filter">
@@ -2492,17 +2495,17 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                 </div>
                 {(s.queue_skipped ?? []).length > 0 && (
                   <div className="muted small">
-                    {t('Очереди в этих Redis не видны: helper не нашел пароль ({list}). Он берет REDIS_PASSWORD или --requirepass из настроек контейнера либо requirepass из redis.conf.', { list: (s.queue_skipped ?? []).join(', ') })}
+                    {t('Очереди в этих Redis не видны: helper не нашел пароль ({list}). Он берет REDIS_PASSWORD или --requirepass из настроек контейнера либо requirepass из redis.conf.', { list: (s.queue_skipped ?? []).map(placeText).join(', ') })}
                   </div>
                 )}
                 {dbNoAuth.length > 0 && (
                   <div className="muted small">
-                    {t('Таблицы очередей в этих базах не проверены: helper не смог войти ({list}). PostgreSQL он открывает через сокет под пользователем сервера или по POSTGRES_PASSWORD из настроек контейнера, MySQL - через debian.cnf или по MYSQL_ROOT_PASSWORD.', { list: dbNoAuth.map((x) => x.where).join('; ') })}
+                    {t('Таблицы очередей в этих базах не проверены: helper не смог войти ({list}). PostgreSQL он открывает через сокет под пользователем сервера или по POSTGRES_PASSWORD из настроек контейнера, MySQL - через debian.cnf или по MYSQL_ROOT_PASSWORD.', { list: dbNoAuth.map((x) => placeText(x.where)).join('; ') })}
                   </div>
                 )}
                 {dbBig.length > 0 && (
                   <div className="muted small">
-                    {t('Не считаются каждую минуту: в таблице очередей больше миллиона строк, выполненные задачи из нее не удаляются ({list}).', { list: dbBig.map((x) => t('{w}: {n} строк', { w: x.where, n: rpmText(x.rows ?? 0) })).join('; ') })}
+                    {t('Не считаются каждую минуту: в таблице очередей больше миллиона строк, выполненные задачи из нее не удаляются ({list}).', { list: dbBig.map((x) => t('{w}: {n} строк', { w: placeText(x.where), n: rpmText(x.rows ?? 0) })).join('; ') })}
                   </div>
                 )}
                 {qProbN > 0 && (rabbit.length > 1 || qAll.length > 8) && (
@@ -2516,7 +2519,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
                   </div>
                 )}
                 {brokers.map((it) => (
-                  <QueueList key={(it.svc?.source ?? '') + (it.svc?.kind ?? '')} server={s} svc={it.svc!} busy={busy} save={save}
+                  <QueueList key={(it.svc?.source ?? '') + (it.svc?.kind ?? '')} server={s} svc={it.svc!} busy={busy} saveOver={saveOver}
                     onChanged={onChanged} onlyProblems={qOnly} />
                 ))}
               </div>
@@ -2554,7 +2557,7 @@ function svcHit(f: SFilter, r: SrvServices, ctx: SitesCtx, t: TFn): string | nul
     const s = r.server
     const miss = missingSites([...new Set(r.items.flatMap((it) => it.sites ?? []))], ctx)
     const cfg = (s.web_config ?? []).filter((c) => !c.ok).map((c) => c.where || c.server)
-    const certs = (s.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS).map((c) => c.label)
+    const certs = (s.web_certs ?? []).filter((c) => c.days <= EXPIRY_SHOW_DAYS).map((c) => placeText(c.label))
     return subOf(
       t('сайтов: {n}', { n: r.items.filter(SVC_OF.web).reduce((n, it) => n + (it.sites?.length ?? 0), 0) }),
       ctx.hosts != null && miss > 0 && t('без монитора: {n}', { n: miss }),
@@ -2853,7 +2856,7 @@ export function ServicesPage({ onUnauthorized, openServerId, openSec, openServic
   const [dbOff, webOff] = [noFresh(dbItems), noFresh(webItems)]
   const webNote = subOf(
     cfgBad.length > 0 && t('конфиг с ошибкой: {list}', { list: names(cfgBad) }),
-    certs.length > 0 && t('сертификаты истекают: {list}', { list: names(certs.map((c) => c.label)) }),
+    certs.length > 0 && t('сертификаты истекают: {list}', { list: names(certs.map((c) => placeText(c.label))) }),
   )
   const probIss = tileIssues(probs, (_sec, id, _srv, sec) => {
     if (id == null) return
