@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -395,6 +396,161 @@ func TestProxyPathCut(t *testing.T) {
 		rs := nginxRoutes(conf, nil)
 		if r, ok := matchProxyRoute(rs, "a.test", "/api/health"); !ok || r.addr+r.uri(u) != "127.0.0.1:9001"+want {
 			t.Errorf("proxy_pass с %q: %v %+v %s", to, ok, r, r.uri(u))
+		}
+	}
+}
+
+// Адрес у бэкенда: точный location главнее префикса и чужих путей не берет, а путь, который мог
+// забрать regexp, по префиксу не правим
+func TestNginxLocationKinds(t *testing.T) {
+	const b = " { proxy_pass http://127.0.0.1:"
+	for conf, urls := range map[string]map[string]string{
+		"location = /" + b + "9001/landing; } location /" + b + "9002; }": {
+			"/": "9001/landing", "": "9001/landing", "?x=1": "9001/landing?x=1", "/foo": "9002/foo"},
+		"location = /api" + b + "9001/index; } location /api" + b + "9002/v2; }": {
+			"/api": "9001/index", "/api/x": "9002/v2/x", "/apix": "9002/v2x"},
+		"location = /api" + b + "9001; }": {"/api": "9001/api", "/api/x": ""},
+		"location /" + b + "9001/app/; }": {"": "9001/app/", "/": "9001/app/", "/q?x=1": "9001/app/q?x=1"},
+		"location /a/" + b + "9001/; } location ~ \\.php$" + b + "9002; }": {
+			"/a/x": "9001/x", "/a/x.php": "9001/a/x.php"},
+		"location /a/" + b + "9001/; } location ~* \\.PHP$" + b + "9002; }":   {"/a/x.php": "9001/a/x.php"},
+		"location /a/" + b + "9001/; } location ~ ^/(?!b)" + b + "9002; }":    {"/a/x": "9001/a/x"}, // не разобрать
+		"location ^~ /a/" + b + "9001/; } location ~ \\.php$" + b + "9002; }": {"/a/x.php": "9001/x.php"},
+		"location = /a.php" + b + "9001/i; } location ~ \\.php$" + b + "9002; }": {
+			"/a.php": "9001/i"},
+		"location ^~ /a/ { proxy_pass http://127.0.0.1:9001/; location ~ \\.php$" + b + "9002; } }": {
+			"/a/x": "9001/x", "/a/x.php": "9001/a/x.php"},
+	} {
+		f := filepath.Join(t.TempDir(), "nginx.conf")
+		if err := os.WriteFile(f, []byte("server { server_name a.test; "+conf+" }"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rs := nginxRoutes(f, nil)
+		for in, want := range urls {
+			u, _ := url.Parse("http://a.test" + in)
+			got := ""
+			if r, ok := matchProxyRoute(rs, "a.test", orRoot(u.EscapedPath())); ok {
+				got = strings.TrimPrefix(r.addr, "127.0.0.1:") + r.uri(u)
+			}
+			if got != want {
+				t.Errorf("%s\n %q -> %q, нужно %q", conf, in, got, want)
+			}
+		}
+	}
+}
+
+func TestCaddyStripPrefix(t *testing.T) {
+	const up = "reverse_proxy 127.0.0.1:9001\n"
+	labels := func(uri string) []proxyRoute {
+		return caddyLabelRoutes([]proxyCtr{{name: "app-1", nets: map[string]string{"web": "172.18.0.3"}, labels: map[string]string{"caddy": "a.test",
+			"caddy.handle": "/api/*", "caddy.handle.uri": uri, "caddy.handle.reverse_proxy": "{{upstreams 9001}}"}}})
+	}
+	for name, c := range map[string]struct {
+		rs   []proxyRoute
+		want string
+	}{
+		"handle":            {caddyfileRoutes("a.test {\n handle /api/* {\n uri strip_prefix /api\n "+up+" }\n}\n", nil, true), "/v1/x"},
+		"после прокси":      {caddyfileRoutes("a.test {\n handle /api/* {\n "+up+" uri strip_prefix /api\n }\n}\n", nil, true), "/v1/x"},
+		"весь сайт":         {caddyfileRoutes("a.test {\n uri strip_prefix /api\n "+up+"}\n", nil, true), "/v1/x"},
+		"с путем":           {caddyfileRoutes("a.test {\n uri /api/* strip_prefix api\n "+up+"}\n", nil, true), "/v1/x"},
+		"именованный":       {caddyfileRoutes("a.test {\n uri @x strip_prefix /api\n "+up+"}\n", nil, true), "/api/v1/x"},
+		"не срез":           {caddyfileRoutes("a.test {\n uri replace /api /b\n "+up+"}\n", nil, true), "/api/v1/x"},
+		"метки":             {labels("strip_prefix /api"), "/v1/x"},
+		"метки без среза":   {labels("replace /api /b"), "/api/v1/x"},
+		"соседний блок цел": {caddyfileRoutes("a.test {\n handle /b/* {\n uri strip_prefix /api\n }\n "+up+"}\n", nil, true), "/api/v1/x"},
+	} {
+		u, _ := url.Parse("http://a.test/api/v1/x")
+		if r, ok := matchProxyRoute(c.rs, "a.test", u.EscapedPath()); !ok || r.uri(u) != c.want {
+			t.Errorf("%s: %v %s, нужно %s", name, ok, r.uri(u), c.want)
+		}
+	}
+}
+
+// Мимо прокси бэкенд спрашивают о том пути, который дошел бы до него через прокси, и после редиректа тоже
+func TestProbeSiteProxyPath(t *testing.T) {
+	port := freePort(t)
+	withProbePort(t, port)
+	var asked []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.RequestURI)
+		switch r.URL.Path {
+		case "/":
+			http.Redirect(w, r, "/api/login?next=1", http.StatusFound)
+		case "/abs":
+			http.Redirect(w, r, "http://"+r.Host+"/api/login", http.StatusFound)
+		case "/dir/rel":
+			w.Header().Set("Location", "../login")
+			w.WriteHeader(http.StatusFound)
+		case "/login":
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+	old, at, cache := proxyRoutesLoad, proxyRoutesAt, proxyRoutesCache
+	defer func() { proxyRoutesLoad, proxyRoutesAt, proxyRoutesCache = old, at, cache }()
+	proxyRoutesCache = nil
+	proxyRoutesLoad = func() []proxyRoute {
+		return caddyfileRoutes("a.test {\n handle_path /api/* {\n reverse_proxy "+strings.TrimPrefix(backend.URL, "http://")+"\n }\n}\n", nil, true)
+	}
+	for in, want := range map[string]string{
+		"/api/login?x=1": "[/login?x=1]", "/api/": "[/ /login?next=1]", "/api/abs": "[/abs /login]", "/api/dir/rel": "[/dir/rel /login]",
+	} {
+		asked = nil
+		r, ok := probeSiteProxy(siteProbe{URL: "http://a.test:" + port + in, TimeoutMs: 5000}, "127.0.0.1")
+		if !ok || r.Code != http.StatusOK || fmt.Sprint(asked) != want {
+			t.Errorf("%s: %v %+v, у бэкенда спросили %v, нужно %s", in, ok, r, asked, want)
+		}
+	}
+}
+
+// Сайтов много и все молчат: разом проверяются sitePar, остальные ждут очереди
+func TestSiteProbesLimit(t *testing.T) {
+	port := freePort(t)
+	withProbePort(t, port)
+	l, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, asked := make(chan struct{}), make(chan struct{}, 64)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		asked <- struct{}{}
+		<-hold
+	}))
+	srv.Listener.Close()
+	srv.Listener = l
+	srv.Start()
+	defer srv.Close()
+	const n = 3 * sitePar
+	var list []siteProbe
+	known := map[int]bool{}
+	for i := 0; i < n; i++ {
+		list = append(list, siteProbe{ID: 9100 + i, URL: fmt.Sprintf("http://s%d.test:%s/", i, port), TimeoutMs: 20000, Interval: 60})
+		known[9100+i] = true
+	}
+	runSiteProbes(list)
+	for i := 0; i < sitePar; i++ {
+		<-asked
+	}
+	time.Sleep(500 * time.Millisecond)
+	if len(asked) > 0 {
+		t.Errorf("разом проверяются %d, предел %d", sitePar+len(asked), sitePar)
+	}
+	close(hold)
+	for st := time.Now(); ; time.Sleep(50 * time.Millisecond) {
+		siteMu.Lock()
+		done := 0
+		for id := range known {
+			if _, ok := siteLast[id]; ok {
+				done++
+			}
+		}
+		siteMu.Unlock()
+		if done == n {
+			return
+		}
+		if time.Since(st) > 15*time.Second {
+			t.Fatalf("проверено %d из %d", done, n)
 		}
 	}
 }

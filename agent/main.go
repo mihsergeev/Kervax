@@ -2379,12 +2379,26 @@ type proxyRoute struct {
 	// прокси меняет начало пути: cut срезает (handle_path, uri strip_prefix), на его место ставит to
 	// (proxy_pass с путем)
 	cut, to string
+	exact   bool             // nginx "location = путь": только этот путь, и он главнее префиксов
+	rx      []*regexp.Regexp // regexp-локации nginx, которые заберут запрос раньше этой; nil - не разобрали
+}
+
+func orRoot(path string) string { // http://a.test - это запрос пути /
+	if path == "" {
+		return "/"
+	}
+	return path
+}
+
+// taken - путь мог уйти в regexp-локацию: что там сделают с путем, не знаем
+func (r proxyRoute) taken(path string) bool {
+	return slices.ContainsFunc(r.rx, func(x *regexp.Regexp) bool { return x == nil || x.MatchString(path) })
 }
 
 // uri - с каким путем и параметрами прокси спросит бэкенд
 func (r proxyRoute) uri(u *url.URL) string {
-	rest, ok := strings.CutPrefix(u.EscapedPath(), r.cut)
-	if r.cut == "" || !ok {
+	rest, ok := strings.CutPrefix(orRoot(u.EscapedPath()), r.cut)
+	if r.cut == "" || !ok || r.exact && rest != "" || r.taken(orRoot(u.Path)) {
 		return u.RequestURI()
 	}
 	rest = r.to + rest
@@ -2400,6 +2414,17 @@ func (r proxyRoute) uri(u *url.URL) string {
 // caddyCut - что срежет handle_path с этим матчером: "/api/*" -> "/api"
 func caddyCut(m string) string {
 	return strings.TrimSuffix(strings.TrimSuffix(m, "*"), "/")
+}
+
+// caddyStrip - что срежет директива "uri [путь] strip_prefix X" (args - ее слова после uri)
+func caddyStrip(args []string) string {
+	if len(args) == 3 && (args[0] == "*" || strings.HasPrefix(args[0], "/")) {
+		args = args[1:]
+	}
+	if len(args) != 2 || args[0] != "strip_prefix" || strings.Contains(args[1], "{") {
+		return "" // именованный матчер, другая правка пути или переменная
+	}
+	return "/" + strings.Trim(args[1], "/")
 }
 
 var (
@@ -2422,7 +2447,7 @@ func proxyRoutes() []proxyRoute {
 	return proxyRoutesCache
 }
 
-// matchProxyRoute - маршрут для хоста и пути: точное имя главнее маски, дальше самый длинный
+// matchProxyRoute - маршрут для хоста и пути: точное имя главнее маски, дальше точный путь, самый длинный
 // префикс пути, при равенстве - первый найденный (метки раньше Caddyfile и nginx)
 func matchProxyRoute(routes []proxyRoute, host, path string) (proxyRoute, bool) {
 	host = strings.ToLower(host)
@@ -2438,10 +2463,14 @@ func matchProxyRoute(routes []proxyRoute, host, path string) (proxyRoute, bool) 
 				hs = 1
 			}
 		}
-		if hs < 0 || !strings.HasPrefix(path, r.path) {
+		if hs < 0 || !strings.HasPrefix(path, r.path) || r.exact && path != r.path {
 			continue
 		}
-		if score := hs<<16 + len(r.path); score > bestScore {
+		score := hs<<17 + len(r.path)
+		if r.exact {
+			score += 1 << 16
+		}
+		if score > bestScore {
 			best, bestScore = r, score
 		}
 	}
@@ -2679,6 +2708,7 @@ func caddyLabelRoutes(cs []proxyCtr) []proxyRoute {
 						if blk == "handle_path" {
 							cut = caddyCut(m)
 						}
+						cut += caddyStrip(strings.Fields(c.labels[bk+".uri"]))
 						cand = append(cand, rp{bk + ".reverse_proxy", caddyPath(m), cut})
 					}
 				}
@@ -2916,6 +2946,11 @@ func caddyfileRoutes(text string, cs []proxyCtr, onHost bool) []proxyRoute {
 	var walk func(nodes []confNode, hosts []string, path, cut string)
 	walk = func(nodes []confNode, hosts []string, path, cut string) {
 		for _, n := range nodes {
+			if len(n.args) > 0 && n.args[0] == "uri" { // caddy выполняет uri раньше reverse_proxy, где бы она ни стояла
+				cut += caddyStrip(n.args[1:])
+			}
+		}
+		for _, n := range nodes {
 			if len(n.args) == 0 {
 				continue
 			}
@@ -3000,6 +3035,28 @@ func nginxConf(path string, depth int) []string {
 	return out
 }
 
+// nginxRx - выражения regexp-локаций блока: "~ ^/api/", "~* \.php$"
+func nginxRx(nodes []confNode) []*regexp.Regexp {
+	var out []*regexp.Regexp
+	for _, n := range nodes {
+		if len(n.args) < 2 || n.args[0] != "location" || !strings.HasPrefix(n.args[1], "~") {
+			continue
+		}
+		s := strings.Join(n.args[1:], "")
+		if e, ok := strings.CutPrefix(s, "~*"); ok {
+			s = "(?i)" + e
+		} else {
+			s = s[1:]
+		}
+		x, err := regexp.Compile(s)
+		if err != nil {
+			x = nil // выражение PCRE, которого Go не понимает
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
 // nginxRoutes - server_name и location с proxy_pass из конфига nginx на самом сервере
 func nginxRoutes(conf string, cs []proxyCtr) []proxyRoute {
 	toks := nginxConf(conf, 0)
@@ -3053,9 +3110,9 @@ func nginxRoutes(conf string, cs []proxyCtr) []proxyRoute {
 			if len(loc.args) < 2 || loc.args[0] != "location" {
 				continue
 			}
-			path := loc.args[1]
+			path, mod := loc.args[1], ""
 			if (path == "=" || path == "^~") && len(loc.args) > 2 {
-				path = loc.args[2]
+				path, mod = loc.args[2], path
 			}
 			if !strings.HasPrefix(path, "/") {
 				continue // regex-локации не разбираем
@@ -3083,8 +3140,12 @@ func nginxRoutes(conf string, cs []proxyCtr) []proxyRoute {
 					continue
 				}
 				if r, ok := upstreamAddr("nginx", scheme+"://"+rest, cs, nil, "", false); ok {
-					r.hosts, r.path, r.cut, r.to = hosts, path, cut, to
-					if r.path == "/" {
+					r.hosts, r.path, r.cut, r.to, r.exact = hosts, path, cut, to, mod == "="
+					r.rx = nginxRx(loc.children)
+					if mod == "" { // = и ^~ regexp-локации сервера не смотрят
+						r.rx = append(r.rx, nginxRx(s.children)...)
+					}
+					if r.path == "/" && !r.exact {
 						r.path = ""
 					}
 					out = append(out, r)
@@ -3103,11 +3164,7 @@ func probeSiteProxy(p siteProbe, front string) (siteProbeResult, bool) {
 	if err != nil || u.Hostname() == "" {
 		return siteProbeResult{}, false
 	}
-	path := u.EscapedPath()
-	if path == "" {
-		path = "/"
-	}
-	rt, ok := matchProxyRoute(proxyRoutes(), u.Hostname(), path)
+	rt, ok := matchProxyRoute(proxyRoutes(), u.Hostname(), orRoot(u.EscapedPath()))
 	if !ok {
 		return siteProbeResult{}, false
 	}
@@ -3119,6 +3176,7 @@ func probeSiteProxy(p siteProbe, front string) (siteProbeResult, bool) {
 		return res, true
 	}
 	req.Host = u.Host // бэкенд видит тот же Host, что пришел бы через прокси
+	check, seen := probeRedirect(p, u, req.URL), u
 	client := &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
@@ -3128,7 +3186,21 @@ func probeSiteProxy(p siteProbe, front string) (siteProbeResult, bool) {
 			DisableKeepAlives: true,
 			Proxy:             nil,
 		},
-		CheckRedirect: probeRedirect(p, u, req.URL),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if err := check(req, via); err != nil {
+				return err
+			}
+			// Location читает посетитель: его путь снова пройдет через прокси, и тот снова срежет начало
+			loc, err := seen.Parse(req.Response.Header.Get("Location"))
+			if err != nil || !sameProbeHostname(loc.Hostname(), u.Hostname()) {
+				return nil
+			}
+			seen = loc
+			if to, err := url.ParseRequestURI(rt.uri(loc)); err == nil {
+				req.URL.Path, req.URL.RawPath, req.URL.RawQuery = to.Path, to.RawPath, to.RawQuery
+			}
+			return nil
+		},
 	}
 	start := time.Now()
 	resp, err := client.Do(req)
