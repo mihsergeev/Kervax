@@ -214,7 +214,7 @@ MAX_CONTAINERS = 3000
 _MAX_ITEMS = 10_000
 _MAX_EXTRAS = 4000  # блоки helper'ов: агент берет до 256 КБ на файл, списки самих helper'ов - до 2000
 _MAX_LIST = {("docker", "containers"): MAX_CONTAINERS, ("kube", "pods"): 5000, ("listen",): 1000,
-             ("disks",): 2000, ("net_ifaces",): 2000, ("disk_devs",): 1000}
+             ("disks",): 2000, ("net_ifaces",): 5000, ("disk_devs",): 1000}
 # Длиннее в отчете не бывает и строка: журналы и вывод команд агент присылает не в нем
 _MAX_STR = 64 * 1024
 # Имена, по которым панель ведет состояние (контейнер, под, юнит, интерфейс): у Docker, Kubernetes и systemd

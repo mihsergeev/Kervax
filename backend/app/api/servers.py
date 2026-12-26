@@ -2994,7 +2994,9 @@ async def _store_web_errors(session, server: Server, body, now: datetime) -> Non
             was.src_ts, was.e5 = src, min((was.e5 or 0) + e5, report_data.I32)
             was.rpm = min((was.rpm or 0) + rpm, report_data.I32)
             was.codes = _add(was.codes, codes)
-            was.paths, was.lines, was.hosts, was.ups = paths or was.paths, lines or was.lines, hosts or was.hosts, ups or was.ups
+            was.paths, was.hosts = _add_named(was.paths, paths, "p", 8), _add_named(was.hosts, hosts, "h", 10)
+            was.ups = _add_named(was.ups, ups, "uk", web_upstream.UP_MAX)
+            was.lines = [*(was.lines or []), *(lines or [])][-10:] or None
         elif left > 0:
             left -= 1
             session.add(W(server_id=server.id, ts=now, src_ts=src, log=log, label=label, e5=e5, rpm=rpm,
@@ -3008,6 +3010,16 @@ def _add(a: dict | None, b: dict | None) -> dict | None:
         if k in out or len(out) < 30:
             out[k] = min(report_data.count(out.get(k)) + n, report_data.I32)
     return out or None
+
+
+def _add_named(a: list | None, b: list | None, by: str, size: int) -> list | None:
+    """Два списка [{имя, n}] в один: у одинаковых имен (поля by, по букве на поле) числа складываются."""
+    out: dict[tuple, dict] = {}
+    for it in (*(a or []), *(b or [])):
+        k = tuple(str(it.get(f)) for f in by)
+        n = report_data.count(out[k].get("n")) if k in out else 0
+        out[k] = {**out.get(k, {}), **it, "n": min(n + report_data.count(it.get("n")), report_data.I32)}
+    return sorted(out.values(), key=lambda it: -it["n"])[:size] or None
 
 
 def _web_ups(x: dict, codes, lines, namespaces: set[str]) -> list[dict] | None:

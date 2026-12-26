@@ -209,7 +209,8 @@ async def test_web_errors_more_often_than_a_minute_are_added_up(node):
 
     def log(n, codes):
         return {"log": "/var/log/nginx/a.log", "name": "", "sites": ["a.example.com"], "rpm": 50, "e5": n, "c5": codes,
-                "p5": [{"p": "/x" * 5000, "n": n, "y": {"z": [1] * 100}}]}
+                "p5": [{"p": "/x" * 5000, "n": n, "y": {"z": [1] * 100}}], "l5": [f"line {n}"],
+                "hosts": [{"h": "a.example.com" if n == 3 else "b.example.com", "e5": n}]}
     for i, (n, codes) in enumerate([(3, {"502": 3}), (4, {"502": 1, "504": 3}), (5, {f"c{k}": 1 for k in range(5000)})]):
         await _send(node.client, node.ah, {**_report(), **_web(t + i, [log(n, codes)])})
         await _send(node.client, node.ah, {**_report(), **_web(t + i, [log(n, codes)])})  # тот же блок с другим отчетом
@@ -218,6 +219,10 @@ async def test_web_errors_more_often_than_a_minute_are_added_up(node):
         rows = list(await s.scalars(select(WebErrorSample)))
     assert len(rows) == 1 and rows[0].e5 == 12 and rows[0].codes["502"] == 4 and rows[0].codes["504"] == 3
     assert len(json.dumps(rows[0].codes)) < 1000 and len(json.dumps(rows[0].paths)) < 1000
+    # пути, домены и строки - из всех трех блоков, а не только из последнего
+    assert [(p["p"][:4], p["n"]) for p in rows[0].paths] == [("/x/x", 12)]
+    assert rows[0].hosts == [{"h": "b.example.com", "n": 9}, {"h": "a.example.com", "n": 3}]
+    assert rows[0].lines == ["line 3", "line 4", "line 5"]
     # через минуту - новая строка, как и раньше
     async with node.factory() as s:
         (await s.get(WebErrorSample, rows[0].id)).ts = datetime.now(timezone.utc) - timedelta(minutes=1)
