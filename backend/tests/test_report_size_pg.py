@@ -290,3 +290,42 @@ def test_counting_values_stops_at_the_limit():
 
 def test_listeners_beyond_the_limit_are_not_a_full_list():
     assert report_shape._MAX_LIST[("listen",)] >= listen_watch.TRUNCATED
+EVIL = {"slashes": b"\\", "quote after slash": b'\\"', "pairs": b'\\\\"', "mixed": b'\\\\\\"a', "open strings": b'"a\\",', "empty strings": b'""',
+        "strings": b'"",', "quotes in a string": b'\\"\\\\', "commas in a string": b"a, b", "nested": b"[", "objects": b'{"a":',
+        "control": b"\n\x00"}
+
+
+@pytest.mark.parametrize("path", ["docker-result", "report"])
+def test_counting_values_is_linear_on_any_body(path):
+    """Тело полного допустимого размера: незакрытая строка, черта в самом конце, пары черт вперемешку с кавычками."""
+    size = gzip_request._MAX_RAW.get(f"/api/agent/{path}", gzip_request._MAX_DECOMPRESSED)
+    for name, piece in EVIL.items():
+        for tail in (b"", b"\\", b'"', b'\\"', b'"}'):
+            # запятых в строке больше предела: тогда тело разбирается подробно
+            body = b'{"output": "' + b"," * 25_000 + piece * (size // len(piece)) + tail
+            t0 = time.process_time()
+            gzip_request._too_many(f"/api/agent/{path}", body)
+            assert time.process_time() - t0 < 2, (name, tail)
+
+
+def test_values_are_counted_outside_strings():
+    def few(text: str, n: int = 0) -> bool:
+        body = json.dumps({"output": text, "items": [1] * n}).encode()
+        return not gzip_request._too_many("/api/agent/docker-result", body)
+
+    for text in ("a,b[{" * 30_000, '\\"' * 30_000 + ",", '\\' * 30_001 + "," * 30_000, '","' * 30_000):
+        assert few(text) and few(text, 1000) and not few(text, 30_000), text[:10]
+    assert gzip_request._too_many("/api/agent/docker-result", b"[" * 30_000)
+    assert gzip_request._too_many("/api/agent/report", b'{"a":' * 500_000)
+
+
+@pytest.mark.parametrize("packed", [True, False])
+async def test_open_string_is_answered_quickly(client, auth_headers, packed):
+    _, ah = await _server(client, auth_headers, "node-a")
+    raw = b'{"output": "' + b'\\",' * 2_000_000
+    head = {"Content-Type": "application/json", **ah, **({"Content-Encoding": "gzip"} if packed else {})}
+    t0 = time.process_time()
+    r = await client.post("/api/agent/docker-result", content=gzip.compress(raw, 1) if packed else raw, headers=head)
+    assert r.status_code in (400, 413, 422) and time.process_time() - t0 < 5
+
+

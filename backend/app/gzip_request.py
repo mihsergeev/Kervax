@@ -19,7 +19,6 @@
 
 import re
 import zlib
-from itertools import islice
 
 from sqlalchemy import select
 from starlette.datastructures import Headers, MutableHeaders
@@ -34,7 +33,7 @@ from app.body_limit import TOO_LARGE, capped
 _MAX_DECOMPRESSED = 8 * 1024 * 1024
 # Сжатое тело больше этого не ждем вовсе: агент жмет в 5-6 раз, нормальный отчет - десятки КБ
 _MAX_COMPRESSED = 2 * 1024 * 1024
-# Значений в отчете (считаем запятые): у того же кластера на 5000 подов их около 106 тысяч
+# Значений в отчете (считаем запятые и открытые скобки): у того же кластера на 5000 подов их около 106 тысяч
 _MAX_VALUES = 400_000
 _PREFIX = "/api/agent/"
 _REPORT = _PREFIX + "report"
@@ -44,7 +43,7 @@ _LIKE_REPORT = {_REPORT, _PREFIX + "alert-recheck-result"}
 # проверки сайтов - до 50 по десятку. Запятые здесь считаем вне строк: вывод docker и kubectl - одна строка
 # на мегабайты, и запятых в ней сколько угодно
 _MAX_FEW = 20_000
-_TOKEN = re.compile(rb'"(?:[^"\\]++|\\.)*+"|,', re.S)
+_STRING = re.compile(rb'"[^"]*+"?')
 # Несжатое тело с верным токеном - столько же, сколько распакованное. Результат docker/kube (логи
 # контейнера, до 22 млн знаков) агент шлет несжатым: предел как у nginx фронта
 _MAX_RAW = {_PREFIX + "docker-result": 25 * 1024 * 1024, _PREFIX + "kube-result": 25 * 1024 * 1024}
@@ -95,11 +94,20 @@ def _gunzip(raw: bytes) -> bytes | None:
 def _too_many(path: str, body: bytes) -> str:
     """Почему тело не разбирать: значений больше, чем бывает на этой ручке. Пусто - можно."""
     limit = _MAX_VALUES if path in _LIKE_REPORT else _MAX_FEW
-    n = body.count(b",")
+    n = _values(body)
     if n > limit and path not in _LIKE_REPORT:
-        # дальше предела не считаем: само тело - те же мегабайты
-        n = sum(m[0] == b"," for m in islice(_TOKEN.finditer(body), 4 * limit))
-    return f"в нем {n if path in _LIKE_REPORT else 'больше ' + str(limit)} значений при пределе {limit}" if n > limit else ""
+        # Строки убираем в два приема, оба за один проход: сначала пары \\ и потом \" (так граница строки остается
+        # одной кавычкой, сколько бы черт перед ней ни стояло), затем то, что между кавычками
+        body = body.replace(b"\\\\", b"").replace(b'\\"', b"")
+        strings = body.count(b'"') // 2
+        # строк больше, чем значений и ключей к ним: разбирать по одной незачем
+        n = strings if strings > 4 * limit else _values(_STRING.sub(b"", body))
+    return f"в нем {n} значений при пределе {limit}" if n > limit else ""
+
+
+def _values(body: bytes) -> int:
+    """Сколько значений в JSON: запятые и вложения. Без скобок вложенные друг в друга пустышки не считались бы."""
+    return body.count(b",") + body.count(b"[") + body.count(b"{")
 
 
 class GzipRequestMiddleware:
