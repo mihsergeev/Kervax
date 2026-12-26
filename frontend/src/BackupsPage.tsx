@@ -3919,6 +3919,7 @@ function BackupSetupModal({ server: s, backupServers, onClose, onDone }: {
     'provision-repo': t('репозиторий на бэкап-сервере'),
     'existing-repo': t('репозиторий уже был — подключились к нему, история сохранена'),
     'provision-client': t('бэкап на клиенте'),
+    'old-login': t('прежний пароль возвращен на бэкап-сервер'),
     'first-backup': t('первый бэкап'),
   }
 

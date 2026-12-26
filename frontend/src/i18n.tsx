@@ -1683,6 +1683,7 @@ const EN: Record<string, string> = {
   'сертификат': 'certificate',
   'репозиторий на бэкап-сервере': 'repository on backup server',
   'бэкап на клиенте': 'backup on client',
+  'прежний пароль возвращен на бэкап-сервер': 'previous password restored on the backup server',
   'первый бэкап': 'first backup',
   'выполняется…': 'running…',
   'бэкап настроен': 'backup configured',

@@ -3908,6 +3908,31 @@ async def _orchestrate_enable_tls(session_factory, job_id: int, params: dict) ->
             pass
 
 
+async def _return_old_login(session_factory, params: dict, repopass: str, step) -> str:
+    """Клиент не настроился, а сервер бэкапов уже ждет новый пароль: прежний бэкап клиента получал бы
+    401, пока настройка не пройдет. Старый пароль лежит только у самого клиента, берем его оттуда и
+    возвращаем на сервер бэкапов. Хвост к сообщению задачи, "" - возвращать нечего."""
+    lost = ". Сервер бэкапов уже ждет новый пароль: повторите настройку, иначе бэкапы клиента не пойдут"
+    cid = await _bcmd_create(session_factory, params["client_id"], "get_creds", {})
+    ok, out = await _bcmd_wait(session_factory, cid, 40)
+    if not ok:
+        # бэкап на клиенте панель не настраивала - терять нечего
+        return "" if "env not found" in (out or "") else lost
+    try:
+        url = re.search(r"^repo_url=(.*)$", base64.b64decode(out).decode(), re.M).group(1).strip()
+    except (ValueError, AttributeError):
+        return lost
+    m = re.fullmatch(r"rest:https?://([^:/@]+):([^:/@]+)@(\[[^]]+\]|[^:/@]+):\d+/([^/]+)/?", url)
+    if m is None or m[1] != params["name"] or m[4] != params["name"] or m[3] != params["server_ip"]:
+        return ""  # прежний бэкап идет в другой репозиторий, его пароль не менялся
+    if m[2] == params["hpass"]:
+        return ""  # новый пароль клиент уже записал
+    ok, _ = await step("old-login", params["bs_id"], "provision_client",
+                       {"name": params["name"], "hpass": m[2], "repopass": repopass,
+                        "client_ip": params["client_ip"], **params["retention"]}, 150)
+    return ". Прежний бэкап клиента продолжает работать" if ok else lost
+
+
 async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None:
     """Фоновая оркестрация: короткие сессии на каждую операцию, обновляет job.steps/status.
     Провижининг долгий (caddy pull, restic install) → фронт поллит статус."""
@@ -3960,7 +3985,7 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
             if srv is not None:
                 srv.backup_repo = {"name": name, "bs": params["bs_id"]}
                 await s.commit()
-        ok, _ = await step("provision-client", params["client_id"], "provision",
+        ok, out = await step("provision-client", params["client_id"], "provision",
                            {"repo_url": repo_url, "repopass": repopass, "mode": params["mode"],
                             "schedule": params["schedule"], "paths": params["paths"], "delay": "1h",
                             # версию restic НЕ диктуем: её знает helper (RESTIC_TARGET_VER).
@@ -3968,7 +3993,9 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
                             # restic, и панель тут же предлагала «обновить до 0.19.1».
                             "cacert_b64": cacert_b64}, 200)
         if not ok:
-            return await save("error", "не удалось настроить бэкап на клиенте")
+            # опоздавший агент еще может записать новый пароль, поэтому после таймаута не возвращаем
+            tail = "" if "таймаут" in (out or "") else await _return_old_login(session_factory, params, repopass, step)
+            return await save("error", "не удалось настроить бэкап на клиенте" + tail)
         await step("first-backup", params["client_id"], "run_now", {}, 60)
         await save("done", "бэкап настроен")
     except BaseException as e:  # noqa: BLE001 — ловим и CancelledError, чтобы не терять задачу молча
