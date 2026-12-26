@@ -641,7 +641,7 @@ def test_helper_turns_cleanup_off_and_keeps_it_off():
     assert 'prune-on)         shift; with_storage prune_locked cmd_prune_switch on "$@" ;;' in src
     regen = src[src.index("cmd_regen_prune() {"):]
     regen = regen[:regen.index("\n}\n")]
-    assert 'write_prune_script "$name" "$kl" "$kd" "$kw" "$km" keep' in regen
+    assert 'write_prune_script "$name" "$kl" "$kd" "$kw" "$km" "$state" "$why"' in regen and "state=keep" in regen
     # новая выдача - чистка включена, повторная у существующего репозитория - как было
     prov = src[src.index("cmd_provision_client() {"):]
     assert 'pstate=keep' in prov[:prov.index("\n}\n")]

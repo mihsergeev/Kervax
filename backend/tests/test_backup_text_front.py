@@ -173,8 +173,14 @@ def backend_texts() -> list[str]:
     template = settings_store.SERVER_ALERT_KINDS["backup_dump"][1]
     out += reasons + [template.format(engines="pg@db-main, mysql", reason=r) for r in reasons]
     # скрипт чистки на сервере бэкапов испорчен полным диском
-    broken = {"repos": {"repo-a": {"cleaner": "script", "prune_broken": 1}}}
-    out += [why for _kind, why in collector.prune_problems({"repos": [{"name": "repo-a"}]}, broken, now).values()]
+    broken = {"repos": {f"repo-{n}": {"cleaner": "script", "prune_broken": n} for n in (1, 2, 3)}}
+    out += [why for _kind, why in collector.prune_problems({"repos": [{"name": n} for n in broken["repos"]]}, broken, now).values()]
+    # настройка клиента не прошла: что стало с его прежним паролем (servers._orchestrate_setup)
+    out += ["не удалось настроить бэкап на клиенте" + tail for tail in (
+        ". Прежний пароль клиента возвращен, но его бэкап идет на 192.0.2.99, такого адреса у сервера бэкапов сейчас "
+        "нет: если адрес сменился, повторите настройку",
+        ". Клиент не ответил вовремя, а сервер бэкапов уже ждет новый пароль: если бэкап клиента теперь не проходит, "
+        "повторите настройку")]
     # свой бэкап ноды: cron, таймер systemd и задания из метрик
     for kind in ("cron", "systemd", "metrics"):
         v = custom_backups.CustomBackupOut.model_construct(kind=kind, name="pg-dump", schedule="")

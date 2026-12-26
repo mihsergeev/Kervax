@@ -105,7 +105,10 @@ def test_pg_names_with_spaces_quotes_newlines_and_non_ascii_are_dumped_whole(ins
     runs = list((scratch / "backup/pg/db-a").iterdir())
     assert len(runs) == 1
     assert not runs[0].name.startswith(".")
-    assert len(list(runs[0].glob("*.sql.gz"))) == len(names) + 1
+    # every database, the roles and the list of which file is whose (there are no properties here)
+    assert len(list(runs[0].glob("*.sql.gz"))) == len(names) + 2
+    listed = gzip.decompress((runs[0] / "create+databases.sql.gz").read_bytes()).decode()
+    assert " is the database app data\n" in listed
     for name in names:
         assert gzip.decompress(dump_file(runs[0], name).read_bytes()) == (
             "-- database fixture " + repr(name) + "\n-- PostgreSQL database dump complete\n"
