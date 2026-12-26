@@ -235,7 +235,22 @@ AGENT_USER=kervax
 # 0.63: the dumps of a script that was edited by hand or put there by the owner are counted under any
 #       name again. 0.62 looked only for the names it gives itself, so the panel said that a dump
 #       taken every night was not updated, and the weekly restore check found nothing to read.
-KERVAX_SETUP_VERSION=0.63  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
+# 0.64: a file is put in place only when all of it is on the disk. A disk that filled up during an update
+#       left empty dump scripts, an empty run-dumps.sh or an empty env: everything went on ending with 0,
+#       and nothing was dumped. A dump script cut short is written anew from the copy next to it, with its
+#       mode, owner and number of dumps; without a whole copy, or when it is not known how many dumps are
+#       to be kept, it is reported (legacy: broken) and nothing is removed.
+#       Setting the backup up changes the env, the certificate and the script together or not at all.
+#       Grafana scripts of 0.23-0.60 are recognized with a real path of the database in them and get the
+#       fixes too. A script of the owner behind a link is "foreign", "unsafe" only when others can write
+#       to it or to the way there.
+#       Redis in a container: the copy redis-cli writes into /tmp there lies on the disk of docker, and
+#       that one is watched too; a copy that would not fit is not begun.
+#       PostgreSQL: two databases whose names differ only in characters a file name cannot have no longer
+#       end the dump; which file is whose is in create+databases.sql.gz. Dumps dated in the future (the
+#       clock was wrong) no longer take the place of the real ones. Setting the backup up with a list of
+#       paths puts the directories of the enabled dumps on it.
+KERVAX_SETUP_VERSION=0.64  # MAJOR.MINOR; compared component-wise (0.13 > 0.2!)
 KERVAX_SETUP_ALWAYS=1  # safe on any node: installs only its own helper and spool and does not
                        # touch the backup configuration until the panel sends a command
 install -d -m 0755 "$HELPER_DIR" "$STATE_DIR" /var/lib/kervax/versions
@@ -247,12 +262,18 @@ install -d -o root -g "$AGENT_USER" -m 0730 "$REQ_DIR"
 # root writes the answer to and turn that write (and the chmod after it) onto any file. Root
 # removes old answers itself (res_cleanup); the agent's attempt to delete one simply fails.
 install -d -o root -g "$AGENT_USER" -m 0750 "$RES_DIR"
+# On a full disk "cat >" leaves an empty file where a good one was, and an empty cron file or drop-in
+# stops the helper without a word. So a file gets its name only when all of it is on the disk.
+put() {  # $1 file, 0644, the text comes on stdin
+  local tmp="${1%/*}/.${1##*/}.new"
+  { cat > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$1"; } || { rm -f "$tmp"; return 1; }
+}
 # under ProtectSystem=strict the agent may write only to its own bin directory, so the spool is
 # allowed explicitly; otherwise /var/lib/kervax is read-only and the spool does not work.
 # A drop-in plus an agent restart.
 if systemctl cat kervax-agent >/dev/null 2>&1; then
   install -d -m 0755 /etc/systemd/system/kervax-agent.service.d
-  cat > /etc/systemd/system/kervax-agent.service.d/kervax-spool.conf <<'DROPIN'
+  put /etc/systemd/system/kervax-agent.service.d/kervax-spool.conf <<'DROPIN'
 [Service]
 ReadWritePaths=/var/lib/kervax
 DROPIN
@@ -317,6 +338,15 @@ locked() {
   [ "$rc" != 76 ] || rc=2
   return "$rc"
 }
+# Puts a text in the place of a file, or leaves the file as it was. A text cut short by a full disk is
+# often still a valid script that does nothing and ends with 0, so what was written is compared.
+put_file() {  # $1 file, $2 mode, $3 owner:group, $4 the text, $5 its time (optional)
+  local tmp
+  tmp="$(mktemp "${1%/*}/.kervax-new.XXXXXX")" || return 1
+  if printf '%s\n' "$4" > "$tmp" && [ "$(cat "$tmp")" = "$4" ] && chown "$3" "$tmp" && chmod "$2" "$tmp" \
+     && { [ -z "${5:-}" ] || touch -d "@$5" "$tmp"; } && mv -fT "$tmp" "$1"; then return 0; fi
+  rm -f "${tmp:?}"; return 1
+}
 find_script() { for f in "${SCRIPT_CANDS[@]}"; do [ -f "$f" ] && { echo "$f"; return; }; done; }
 find_timer()  { for t in "${TIMER_CANDS[@]}"; do
   [ -e "/etc/systemd/system/$t" ] && { echo "$t"; return; }
@@ -331,7 +361,8 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # No quoting means the same to both, so a value goes in only when it holds nothing either of
 # them would interpret: no quotes, $, `, \, ;, spaces or ~. The panel generates letters and
 # digits; the wider set covers passwords of older layouts.
-secret_ok() { [[ "$1" =~ ^[A-Za-z0-9+/=_.,:@%-]{8,256}$ ]]; }
+# the length apart: musl allows no repeat above 255, and in Alpine every password was refused
+secret_ok() { [ "${#1}" -le 256 ] && [[ "$1" =~ ^[A-Za-z0-9+/=_.,:@%-]{8,}$ ]]; }
 REPO_URL_RE='^rest:https?://([A-Za-z0-9._-]+:[A-Za-z0-9._%+=-]+@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._-]+)*/?$'
 repo_url_ok() { [ "${#1}" -le 512 ] && [[ "$1" =~ $REPO_URL_RE ]]; }
 # the host of rest:http(s)://[user:pass@]host[:port]/repo, without brackets for IPv6
@@ -616,11 +647,24 @@ dump_root_of() {  # $1 directory, $2 engine, $3 container
   if [ "$cur" = "$old" ]; then printf '%s' "$d"; else printf '%s' "$d/kervax-dumps"; fi
 }
 
+# The directories the enabled dumps lie under, as dump-setup adds them to the backup list
+dump_roots() {
+  local s d
+  for s in "$DUMPS_D"/*.sh; do
+    [ -x "$s" ] || continue
+    s="${s##*/}"; s="${s%.sh}"
+    case "$s" in *[!A-Za-z0-9@._-]*) continue ;; esac
+    d="$(slot_val "$s" dir)"; d="${d%"/${s/@//}"}"
+    [ -d "$d" ] && valid_path "$d" && [ "$d" != / ] && printf '%s\n' "$d"
+  done | sort -u
+}
 # run-dumps.sh runs every enabled dump. It is attached to the backup service as
 # ExecStartPre=- (note the minus): a failed dump must NOT cancel the file backup.
 write_run_dumps() {
+  local text
   install -d -m 0755 "$DUMPS_D"
-  cat > "$RUN_DUMPS.new" <<'RD_EOF'
+  # swapped in with mv, not rewritten in place: a dump run in progress keeps reading the old file
+  text="$(cat <<'RD_EOF'
 #!/usr/bin/env bash
 # Kervax: run the enabled database dumps before the file backup. A failure of one engine is not
 # fatal - the others, and the backup itself, must still run.
@@ -631,8 +675,7 @@ for d in /lib65/kervax/dumps.d/*.sh; do
 done
 exit 0
 RD_EOF
-  # swapped in with mv, not rewritten in place: a dump run in progress keeps reading the old file
-  chmod 0755 "$RUN_DUMPS.new"; chown root:root "$RUN_DUMPS.new"; mv -f "$RUN_DUMPS.new" "$RUN_DUMPS"
+)" && put_file "$RUN_DUMPS" 0755 root:root "$text" || return 1
   # WHAT TRIGGERS IT. If a file backup exists, we hook onto it (the dump runs right before
   # restic so it picks up a fresh one). If there is no backup, the dumps are still needed: a
   # local copy on the node itself that can be restored from. In that case we bring up
@@ -644,11 +687,8 @@ RD_EOF
     # prefixes: "+" means run WITH FULL PRIVILEGES (the backup service runs unprivileged while
     # the dump scripts are root:0700 - without "+" the loop silently found nothing and exited
     # with 0); "-" means a failed dump does NOT cancel the file backup.
-    cat > "$dir/kervax-dumps.conf" <<EOF
-[Service]
-ExecStartPre=-+$RUN_DUMPS
-EOF
-    chmod 0644 "$dir/kervax-dumps.conf"
+    put_file "$dir/kervax-dumps.conf" 0644 root:root "[Service]
+ExecStartPre=-+$RUN_DUMPS" || return 1
     # our own timer is no longer needed: the dumps ride along with the backup, otherwise they would run twice
     systemctl disable --now kervax-dumps.timer >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/kervax-dumps.timer /etc/systemd/system/kervax-dumps.service
@@ -656,24 +696,19 @@ EOF
     # a drop-in left from a backup service that no longer exists: if the service came back, the
     # dumps would run twice - from it and from our timer
     rm -f "/etc/systemd/system/$PROV_SERVICE.d/kervax-dumps.conf"
-    cat > /etc/systemd/system/kervax-dumps.service <<EOF
-[Unit]
+    put_file /etc/systemd/system/kervax-dumps.service 0644 root:root "[Unit]
 Description=Kervax: local database dumps (this node has no file backup)
 [Service]
 Type=oneshot
-ExecStart=$RUN_DUMPS
-EOF
-    cat > /etc/systemd/system/kervax-dumps.timer <<EOF
-[Unit]
+ExecStart=$RUN_DUMPS" || return 1
+    put_file /etc/systemd/system/kervax-dumps.timer 0644 root:root "[Unit]
 Description=Kervax: daily local database dumps
 [Timer]
 OnCalendar=*-*-* ${DUMP_HOUR}:00
 RandomizedDelaySec=15min
 Persistent=true
 [Install]
-WantedBy=timers.target
-EOF
-    chmod 0644 /etc/systemd/system/kervax-dumps.service /etc/systemd/system/kervax-dumps.timer
+WantedBy=timers.target" || return 1
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable --now kervax-dumps.timer >/dev/null 2>&1 || true
   fi
@@ -690,14 +725,18 @@ dumps_trigger_maybe() {
   ls "$DUMPS_D"/*.sh >/dev/null 2>&1 || return 0
   local want=timer ok=false
   systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 && want=backup
+  # up to 0.63 a full disk could leave the drop-in or run-dumps.sh empty: everything ended with 0, and
+  # no dump was taken
   if [ "$want" = backup ]; then
-    [ -f "/etc/systemd/system/$PROV_SERVICE.d/kervax-dumps.conf" ] \
+    grep -qsF "$RUN_DUMPS" "/etc/systemd/system/$PROV_SERVICE.d/kervax-dumps.conf" \
       && ! systemctl is-enabled kervax-dumps.timer >/dev/null 2>&1 && ok=true
   else
-    systemctl is-enabled kervax-dumps.timer >/dev/null 2>&1 && ok=true
+    systemctl is-enabled kervax-dumps.timer >/dev/null 2>&1 \
+      && grep -qsF "$RUN_DUMPS" /etc/systemd/system/kervax-dumps.service && ok=true
   fi
+  grep -qsx 'exit 0' "$RUN_DUMPS" || ok=false
   "$ok" && return 0
-  with_lock 10 write_run_dumps || return 0
+  with_lock 10 write_run_dumps 2>/dev/null || return 0
   logger -t kervax-backup "enabled dumps had nothing to run them - attached to the $([ "$want" = backup ] && echo "backup service $PROV_SERVICE" || echo "own kervax-dumps.timer")" 2>/dev/null || true
 }
 
@@ -1777,18 +1816,23 @@ BLOCK
 # their last line "exit $RC". A script without exactly one such line, or already patched, is left
 # alone; the result is checked with bash -n before it replaces the original, and the original stays
 # next to it as .kervax-pre-<name>.bak.
+# A patched copy takes the place of the runner only whole: longer than the runner was and with the same
+# last line. Cut by a full disk it could still parse, with the mark in it, and end before the backup.
+runner_swap() {  # $1 the runner, $2 suffix of the copy kept
+  if bash -n "$1.tmp" 2>/dev/null && [ "$(tail -n 1 "$1.tmp")" = "$(tail -n 1 "$1")" ] \
+     && [ "$(wc -l < "$1.tmp")" -gt "$(wc -l < "$1")" ] && cp -a "$1" "$1.kervax-pre-$2.bak" \
+     && chmod --reference="$1" "$1.tmp" && chown --reference="$1" "$1.tmp" && mv -f "$1.tmp" "$1"; then return 0; fi
+  rm -f "$1.tmp"
+}
 runner_tail_maybe() {  # $1 marker, $2 the function with the block, $3 name of the copy
   local f; f="$(find_script)" || return 0
   [ -n "$f" ] && [ -f "$f" ] || return 0
   grep -qF "$1" "$f" && return 0
   [ "$(grep -c '^exit \$RC$' "$f")" = 1 ] || return 0
-  "$2" > "$f.blk"
+  "$2" > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" '/^exit \$RC$/ { while ((getline l < bf) > 0) print l; close(bf) } { print }' "$f" > "$f.tmp"
   rm -f "$f.blk"
-  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$1" "$f.tmp"; then
-    cp -a "$f" "$f.kervax-pre-$3.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
-  else
+  if grep -qF "$1" "$f.tmp"; then runner_swap "$f" "$3"; else
     rm -f "$f.tmp"
   fi
 }
@@ -1865,13 +1909,10 @@ unlock_guard_maybe() {
   [ -n "$f" ] && [ -f "$f" ] || return 0
   grep -qF "$UNLOCK_MARK" "$f" && return 0
   [ "$(grep -cxF "$UNLOCK_OLD" "$f")" = 1 ] || return 0
-  unlock_block > "$f.blk"
+  unlock_block > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" -v old="$UNLOCK_OLD" '$0 == old { while ((getline l < bf) > 0) print l; close(bf); next } { print }' "$f" > "$f.tmp"
   rm -f "$f.blk"
-  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$UNLOCK_MARK" "$f.tmp"; then
-    cp -a "$f" "$f.kervax-pre-unlock.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
-  else
+  if grep -qF "$UNLOCK_MARK" "$f.tmp"; then runner_swap "$f" unlock; else
     rm -f "$f.tmp"
   fi
 }
@@ -1897,7 +1938,7 @@ retry_lock_maybe() {
   [ -n "$f" ] && [ -f "$f" ] || return 0
   grep -qF "$RETRY_MARK" "$f" && return 0
   [ "$(grep -cF 'eval "$BACKUP_CMD"' "$f")" = 1 ] || return 0
-  retry_lock_block > "$f.blk"
+  retry_lock_block > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" -v new="$RETRY_EVAL" '
     BEGIN { old = "eval \"$BACKUP_CMD\"" }
     (i = index($0, old)) && !done {
@@ -1908,10 +1949,7 @@ retry_lock_maybe() {
     }
     { print }' "$f" > "$f.tmp"
   rm -f "$f.blk"
-  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$RETRY_MARK" "$f.tmp" && grep -qF "$RETRY_EVAL" "$f.tmp"; then
-    cp -a "$f" "$f.kervax-pre-retry.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
-  else
+  if grep -qF "$RETRY_MARK" "$f.tmp" && grep -qF "$RETRY_EVAL" "$f.tmp"; then runner_swap "$f" retry; else
     rm -f "$f.tmp"
   fi
 }
@@ -1955,7 +1993,7 @@ net_retry_maybe() {
   grep -qF "$NET_RETRY_MARK" "$f" && return 0
   grep -qE 'BK_TRIES=|попытка' "$f" && return 0
   [ "$(grep -cF "$RETRY_EVAL" "$f")" = 1 ] || return 0
-  net_retry_block > "$f.blk"
+  net_retry_block > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" -v ev="$RETRY_EVAL" '
     function flush_block(ind,   l) { while ((getline l < bf) > 0) print ind l; close(bf) }
     function trim(s) { sub(/^[ \t;]+/, "", s); sub(/[ \t;]+$/, "", s); return s }
@@ -1981,10 +2019,8 @@ net_retry_maybe() {
     END { if (wait_rc) print held; if (!done || bad) exit 1 }' "$f" > "$f.tmp"
   local rc=$?
   rm -f "$f.blk"
-  if [ "$rc" = 0 ] && bash -n "$f.tmp" 2>/dev/null && grep -qF "$NET_RETRY_MARK" "$f.tmp" \
-     && [ "$(grep -cF "$RETRY_EVAL" "$f.tmp")" = 1 ]; then
-    cp -a "$f" "$f.kervax-pre-netretry.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
+  if [ "$rc" = 0 ] && grep -qF "$NET_RETRY_MARK" "$f.tmp" && [ "$(grep -cF "$RETRY_EVAL" "$f.tmp")" = 1 ]; then
+    runner_swap "$f" netretry
   else
     rm -f "$f.tmp"
   fi
@@ -2005,8 +2041,10 @@ runner_update_maybe() {
 # A slot's own finished dumps, newest first, by name. Only names the helper itself gives out count:
 # the directories of container slots next to the runs of a host PostgreSQL, and anything put there
 # by hand, are never listed, so they are neither rotated nor taken for a dump of this slot.
+# A dump dated later than tomorrow was taken while the clock was wrong: it goes last, or it would be the
+# newest one for years and take the place of the real ones.
 kv_list() {  # $1 directory, $2 engine
-  local x b re
+  local x b re lim; lim="$(date -d "@$(( $(date +%s) + 86400 ))" +%Y%m%d-%H%M%S)"
   case "$2" in
     pg) re='^([0-9]{8}-[0-9]{6})$' ;;
     mysql) re='^mysqldump-all-([0-9]{8}-[0-9]{6})\.sql\.gz$' ;;
@@ -2028,8 +2066,9 @@ kv_list() {  # $1 directory, $2 engine
       # a container may be called like a run: its slot says whose directory this is
       ! grep -qsxF "dir=$x" "$DUMPS_D"/pg@*.meta || continue
     else [ -f "$x" ] || continue; fi
-    printf '%s %s\n' "${BASH_REMATCH[1]}" "$b"
-  done | sort -r | cut -d' ' -f2-
+    if [[ "${BASH_REMATCH[1]}" > "$lim" ]]; then printf '0 %s %s\n' "${BASH_REMATCH[1]}" "$b"
+    else printf '1 %s %s\n' "${BASH_REMATCH[1]}" "$b"; fi
+  done | sort -r | cut -d' ' -f3-
 }
 # A database as a connection string: psql and pg_dump take a name with "=" in it (or postgresql://) for
 # one, and a database called "host=..." would send them, with the password, to a server of its owner
@@ -2177,7 +2216,7 @@ pg_props_all() {
 pg_one() { local db="$1"; shift; DEX pg_dump ${PGU:+-U "$PGU"} "$@" "$(pg_conn "$db")" < /dev/null; }
 BODY
 }
-pg_dump_body() { pg_way_body; cat <<'BODY'
+pg_dump_body() { pg_way_body && cat <<'BODY'
 RUN="$FINAL/.partial-$TS"
 mkdir -p "$RUN" || kv_fail "cannot create the temporary directory"
 pg_globals | $GZ > "$RUN/globals.sql.gz" || kv_fail "globals"
@@ -2186,7 +2225,14 @@ db_count=0
 PGV=$(DEX pg_dump --version | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p'); [ -n "$PGV" ] || PGV=99
 while IFS= read -r -d '' db; do
   safe=$(printf "%s" "$db" | tr -c "A-Za-z0-9._-" "_")
-  [ -n "$safe" ] && [ ! -e "$RUN/$safe.sql.gz" ] || kv_fail "database dump filenames collide"
+  # Two databases must not meet in one file: a name that had to be changed ("a b" and "a_b", any two
+  # Cyrillic names of the same length) gets the sum of the real one, as does a taken one ("globals").
+  # Which file is whose is written into create+databases.sql.gz
+  if [ "$safe" != "$db" ] || [ -e "$RUN/$safe.sql.gz" ]; then
+    safe="$safe-$(printf "%s" "$db" | cksum | cut -d" " -f1)"
+    while [ -e "$RUN/$safe.sql.gz" ]; do safe="${safe}_"; done
+    case "$db" in *[[:cntrl:]]*) printf -- '-- %s.sql.gz is the database %q\n' "$safe" "$db" ;; *) printf -- '-- %s.sql.gz is the database %s\n' "$safe" "$db" ;; esac >> "$RUN/.names"
+  fi
   pg_one "$db" | $GZ > "$RUN/$safe.sql.gz" || kv_fail "database $db"
   # the last line pg_dump writes: without it the connection was cut
   gzip -dc "$RUN/$safe.sql.gz" 2>/dev/null | tail -n 12 | grep -a "^-- PostgreSQL database dump complete" >/dev/null || kv_fail "the dump of $db is cut off"
@@ -2195,12 +2241,14 @@ while IFS= read -r -d '' db; do
 done < "$RUN/.databases"
 [ "$db_count" -gt 0 ] || kv_fail "no databases"
 if [ "$PGV" -lt 11 ]; then pg_props_all 2>/dev/null > "$RUN/.props" && [ -s "$RUN/.props" ] || KV_WARN="$KV_WARN dbprops"; fi
-if [ -s "$RUN/.props" ]; then
+if [ -s "$RUN/.props" ] || [ -s "$RUN/.names" ]; then
   { printf '%s\n' "-- Restore: 1. globals.sql.gz  2. this file  3. every <database>.sql.gz with psql -d <database>" \
       "-- (1 and 2 with psql -d postgres; \"already exists\" about postgres and its role is normal)"
-    cat "$RUN/.props"; } | $GZ > "$RUN/create+databases.sql.gz" || kv_fail "database properties"
+    [ -s "$RUN/.props" ] || printf '%s\n' "-- Nothing here creates the databases, how they were made could not be read: createdb them before step 3"
+    [ ! -s "$RUN/.names" ] || cat "$RUN/.names"
+    [ ! -s "$RUN/.props" ] || cat "$RUN/.props"; } | $GZ > "$RUN/create+databases.sql.gz" || kv_fail "database properties"
 fi
-rm -f "${RUN:?}/.databases" "${RUN:?}/.props"
+rm -f "${RUN:?}/.databases" "${RUN:?}/.props" "${RUN:?}/.names"
 for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || kv_fail "$(basename "$gz") is corrupt"; done
 ! kv_hollow "$RUN" || kv_fail "nothing but the roles in the dump"
 kv_watch_stop || exit 1
@@ -2231,6 +2279,25 @@ fi
 my_dump --single-transaction --quick --comments ${MYX[@]+"${MYX[@]}"} | $GZ > "$F" || kv_fail "mysqldump"
 BODY
 }
+# redis-cli writes its copy into /tmp of the container first, uncompressed, and that is the disk of
+# docker: filled up, it takes every container of the node down with it. The free space there is looked at
+# from the host, and so is the size, so it takes no rights in Redis and none of its commands.
+redis_dump_via() { cat <<'BODY'
+KV_PID=$(docker inspect -f '{{.State.Pid}}' "$CONT" 2>/dev/null)
+[ "${KV_PID:-0}" -gt 0 ] && KV_VIA="/proc/$KV_PID/root/tmp"
+redis_room() {  # fails when the copy surely does not fit; a size nobody knows is left to kv_watch
+  local a="" t="" size="" x
+  [ "$MINFREE" -gt 0 ] && [ -n "$KV_VIA" ] || return 0
+  x=$(kv_list "$FINAL" redis | head -n 1)
+  # gzip keeps the size modulo 4 GiB, the dump is never smaller than its archive
+  if [ -n "$x" ]; then size=$( { gzip -l "$FINAL/$x" | awk 'NR==2{print $2}'; stat -c %s "$FINAL/$x"; } 2>/dev/null | sort -n | tail -n 1)
+  else size=$(stat -L -c %s "${KV_VIA%/tmp}/data/dump.rdb" 2>/dev/null); fi
+  case "$size" in ''|*[!0-9]*) return 0 ;; esac
+  read -r a t < <(df -kP "$KV_VIA" 2>/dev/null | awk 'NR==2{print $4, $2}')
+  [ "${t:-0}" -eq 0 ] || [ $(( a - size / 1024 )) -ge $(( t * 2 / 100 )) ]
+}
+BODY
+}
 redis_dump_body() { cat <<'BODY'
 F="$OUT/redis-$TS.rdb"
 # --rdb performs a full sync into a file (streaming to stdout is not supported everywhere). From a
@@ -2240,6 +2307,7 @@ F="$OUT/redis-$TS.rdb"
 if [ -n "$KT" ]; then
   KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; for d in /data /bitnami/redis/data /var/lib/redis /tmp; do if [ -d "$d" ] && [ -w "$d" ]; then f="$d/.kervax-dump.rdb"; redis-cli --rdb "$f" >/dev/null 2>&1 && cat "$f"; rc=$?; rm -f "${f:?}"; exit $rc; fi; done; exit 1' > "$F" || kv_fail "redis-cli --rdb"
 elif [ -n "$CONT" ]; then
+  redis_room || { KV_WHY=space; kv_fail "the copy in /tmp of the container would fill the disk of docker"; }
   # also when the dump is stopped halfway
   kv_cleanup() { docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1; }
   rc=0; { docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.rdb > "$F"; } || rc=$?
@@ -2363,14 +2431,18 @@ neo4j_recover_maybe() {
 # ---- the common parts of a dump script ----
 dump_script_head() { cat <<'HEAD'
 umask 077
-KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2
+KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2; KV_VIA=""
 kv_cleanup() { :; }
-kv_low() {  # less than KV_LOW% of the filesystem of the dumps is free
-  local a="" t=""
+kv_low() {  # less than KV_LOW% is free on the filesystem of the dumps, or on the one a copy is written to first
+  local a t d
   [ "$KV_LOW" -gt 0 ] || return 1
-  # not <<<: bash before 5.1 keeps that in a file in /tmp, and /tmp may be what is full
-  read -r a t < <(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')
-  [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ]
+  for d in "$FINAL" ${KV_VIA:+"$KV_VIA"}; do
+    a="" t=""
+    # not <<<: bash before 5.1 keeps that in a file in /tmp, and /tmp may be what is full
+    read -r a t < <(df -kP "$d" 2>/dev/null | awk 'NR==2{print $4, $2}')
+    [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ] && return 0
+  done
+  return 1
 }
 # "<ts>\t<why>" for the panel. A container that is down stays one event: its first time is kept
 kv_exit() {
@@ -2542,24 +2614,26 @@ TAIL
 # The marker names the generator, the last line holds the checksum of the rest: a script somebody
 # edited is told from a generated one, and is never overwritten. Raise the number with any change of the
 # text of a script: an update of the helper rebuilds only those with another one.
-DUMP_GEN=1
+DUMP_GEN=2
 DUMP_GEN_MARK="# kervax-dump-script: $DUMP_GEN"
+# A part that could not be printed fails the whole: bash before 5.1 keeps a here-document in /tmp, and
+# with /tmp full the script would come out without that part.
 dump_script() {  # engine slot out keep container workload minfree [mysql client] [its options file]
   local engine="$1" slot="$2"
   printf '#!/usr/bin/env bash\n# generated by kervax - dump of %s before the file backup\n%s\nset -uo pipefail\n' "$engine" "$DUMP_GEN_MARK"
   dump_gz_header
   printf 'DUMPS_D=%q\nENGINE=%q\nSLOT=%q\nOUT=%q\nKEEP=%s\nCONT=%q\nKT=%q\nMINFREE=%s\nSKIPF=%q\nERRF=%q\n' \
     "$DUMPS_D" "$engine" "$slot" "$3" "$4" "$5" "$6" "$7" "$DUMPS_D/$slot.skip" "$DUMPS_D/$slot.error"
-  dump_script_head
-  dump_path_guard
+  dump_script_head && dump_path_guard || return 1
   case "$engine" in
     grafana|neo4j|k8s) ;;  # read from the volume, dumped while stopped, no container at all
-    *) [ -z "$5" ] || dump_script_running ;;
+    *) [ -z "$5" ] || dump_script_running || return 1 ;;
   esac
-  case "$DUMP_MEM_ENGINES" in *" $engine "*) [ -z "$5" ] || dump_mem_guard "$slot" ;; esac
+  case "$DUMP_MEM_ENGINES" in *" $engine "*) [ -z "$5" ] || dump_mem_guard "$slot" || return 1 ;; esac
   printf 'TS=$(date +%%Y%%m%%d-%%H%%M%%S)\nFINAL="$OUT"\n'
   declare -f kv_list kv_blank kv_hollow kv_rotate
-  dump_script_space
+  [ "$engine" != redis ] || [ -z "$5" ] || redis_dump_via || return 1
+  dump_script_space || return 1
   # a pod is found anew on every run (its name changes with every restart and rollout)
   # (Grafana in a pod is read from its volume on this node, Qdrant goes through its API)
   if [ -n "$6" ] && [ "$engine" != qdrant ] && [ "$engine" != grafana ] && [ "$engine" != k8s ]; then
@@ -2583,21 +2657,39 @@ dump_script() {  # engine slot out keep container workload minfree [mysql client
     neo4j) declare -f neo4j_up ;;
     ch) declare -f ch_files ch_schema ;;
   esac
-  "${engine}_dump_body"
+  "${engine}_dump_body" || return 1
   [ "$engine" = pg ] || dump_script_tail
 }
 # writes the script of a slot in one move; the checksum is its last line. Mode, owner and time are set
 # before it gets its name: a paused slot is not runnable for a moment, a killed run pauses nothing
 dump_script_write() {  # $1 file, $2 "<mode> <uid>:<gid> <mtime>" to keep or "", then the arguments of dump_script
-  local f="$1" st tmp; read -r -a st <<<"${2:-0700 0:0}"; shift 2
-  tmp="$(mktemp "$DUMPS_D/.dump-new.XXXXXX")" || return 1
-  dump_script "$@" > "$tmp" && printf '# kervax-dump-sum: %s\n' "$(cksum < "$tmp" | cut -d' ' -f1)" >> "$tmp"
-  if bash -n "$tmp" 2>/dev/null && chown "${st[1]}" "$tmp" && chmod "${st[0]}" "$tmp" \
-     && { [ -z "${st[2]:-}" ] || touch -d "@${st[2]}" "$tmp"; } && mv -fT "$tmp" "$f"; then return 0; fi
-  rm -f "${tmp:?}"; return 1
+  local f="$1" mode owner mtime text; IFS=' ' read -r mode owner mtime < <(printf '%s\n' "${2:-0700 0:0}"); shift 2
+  text="$(dump_script "$@")" || return 1
+  text="$text"$'\n'"# kervax-dump-sum: $(printf '%s\n' "$text" | cksum | cut -d' ' -f1)"
+  printf '%s\n' "$text" | bash -n 2>/dev/null || return 1
+  put_file "$f" "$mode" "$owner" "$text" "$mtime"
 }
 dump_script_intact() {  # a script with a checksum nobody edited
   [ "$(tail -n 1 "$1")" = "# kervax-dump-sum: $(sed '$d' "$1" | cksum | cut -d' ' -f1)" ]
+}
+# A generated script that ends before the line that publishes the dump, or an empty file: up to 0.63 a
+# full disk could leave one. It runs, ends with 0 and dumps nothing, so it is nobody's edit.
+dump_script_cut() {
+  [ ! -L "$1" ] || return 1
+  [ -s "$1" ] || return 0
+  grep -q '^# kervax-dump-script: [0-9]' "$1" && ! grep -qE '^(kv_done "|# kervax-dump-sum: )' "$1"
+}
+# A script of the owner behind a link: every step of the way there, and the program itself, belong to
+# root and only root may write to them
+dump_link_safe() {  # $1 link
+  local p="$1" t n=0
+  while [ -L "$p" ]; do
+    n=$((n + 1)); [ "$n" -le 40 ] && [ "$(stat -c %u "$p")" = 0 ] && t="$(readlink -- "$p")" || return 1
+    case "$t" in /*) ;; *) t="$(dirname "$p")/$t" ;; esac
+    dump_path_safe "$(dirname "$t")" || return 1
+    p="$t"
+  done
+  t="$(stat -c '%u %a' "$p" 2>/dev/null)" && [ "${t%% *}" = 0 ] && (( (8#${t##* } & 8#022) == 0 ))
 }
 # Whether the names of the dumps are those of kv_list. A script edited by hand or put there by the owner
 # (a link too) names its dumps as it likes
@@ -2640,56 +2732,56 @@ slot_val() {  # $1 slot, $2 dir|keep|minfree
 # functions without spaces and ";", which every bash prints its own way. A value of an unusual form
 # stays in, so a script with one is not known, like one with a line added, changed or removed.
 DUMP_OLD_SUMS="
-8865623 30789130 44191617 51440198 65836304 97441348 99245470 122701523 123360218 124408618 137245765
-197095544 202678439 208207514 213601746 218579201 240598601 241523592 242903068 244703349 246827941
-261210801 273401453 284064089 312188116 332238680 335140384 339349091 349392671 349919561 362647289
-378397798 389040453 396959243 420097296 423185092 424482589 425488151 432515633 443765729 449811212
-452360070 454366170 455078311 513792870 514426763 533200792 558946922 560967972 572375012 587159144
-597114021 605209213 629651448 635257137 636453986 679611561 681199297 693961310 699564753 702111997
-705509979 712692682 723578342 729913239 730109284 730334331 730496093 732906531 735342189 741977478
-745675691 753415859 755719014 788389385 796712540 818873053 835338000 838410719 839863881 854851490
-855654560 862687158 863882197 908062194 909158089 941825425 952215559 997675382 1006243750 1010822321
-1011908831 1037077880 1047611705 1067291219 1071543627 1081867001 1086506462 1092493962 1100915094
-1113718710 1118752602 1122731343 1123308742 1123641734 1131618365 1134629276 1135167638 1139988534
-1141468828 1178474603 1189635417 1190668273 1191597178 1198819170 1231476158 1253005472 1263451371
-1268319503 1269939744 1324219539 1326460689 1331751590 1338097537 1357610106 1359601193 1370050475
-1370203242 1385092306 1395216788 1407972363 1408128692 1421370147 1424758457 1443668228 1447896982
-1451592545 1458150962 1459947477 1464164077 1477753689 1486919087 1490168518 1494917513 1495975960
-1503407764 1508264486 1522426138 1523566128 1530515631 1546367341 1553620317 1557104952 1557212840
-1558151360 1582400351 1605158426 1612646663 1613306318 1614486380 1631147887 1631279969 1637348240
-1663465030 1664362786 1671144484 1672975088 1684836314 1686604986 1695928693 1700042685 1717101280
-1718226366 1729830547 1732878933 1759665757 1761728697 1767763396 1789868650 1790257617 1803865382
-1826173484 1831514463 1848931120 1854546735 1876944438 1877940029 1878833243 1881094050 1884216679
-1888575062 1893011224 1903442885 1906639313 1934608694 1978355387 1997628038 2029931699 2031957029
-2031973732 2033324038 2043148625 2044379318 2047415925 2059799225 2060124322 2062599194 2063118762
-2079646002 2096972412 2108717294 2118250636 2123160715 2132873197 2134060887 2142956068 2145341063
-2151792944 2179442349 2180210907 2186315311 2193192555 2241128414 2260707769 2260936251 2263803282
-2263950435 2281429558 2286949550 2292688133 2312395676 2313868132 2327644315 2340801955 2349349090
-2350753784 2359759967 2359929970 2363914037 2364838732 2387598492 2394640050 2411597024 2442256304
-2442877156 2450955724 2485862960 2497799109 2510493298 2516541490 2517817048 2546535719 2550363902
-2559313264 2568520437 2568910317 2573729107 2580078810 2584882637 2606634037 2606934546 2613272273
-2614808647 2625969306 2637738955 2655159830 2670546517 2674521068 2675409854 2679307369 2685799719
-2688415296 2692783276 2702916236 2708740657 2712981035 2713334420 2723704164 2750438117 2762368839
-2763051742 2764722581 2786859069 2786932619 2786977685 2789603889 2796524833 2807281914 2808966750
-2815860942 2861482854 2872309430 2872834307 2898227067 2907520965 2913021079 2917080396 2935596463
-2959333181 2963208483 2974839084 2978166479 2979068580 2979797634 2991294089 2996786323 2997208013
-3000900947 3001135885 3005059920 3006029777 3013249251 3016624814 3017752260 3019729151 3030802314
-3032587972 3033599877 3052044360 3054542246 3058169762 3089073015 3119730651 3128025624 3130339012
+8865623 30789130 44191617 51440198 65836304 97441348 98869415 99245470 122701523 123360218 124408618
+137245765 197095544 202678439 208207514 213601746 218579201 240598601 241523592 242903068 244703349
+246827941 261210801 284064089 312188116 335140384 339349091 349392671 349919561 362647289 378397798
+389040453 396959243 420097296 423185092 425488151 432515633 443765729 449811212 452360070 454366170
+455078311 509884090 514426763 533200792 560967972 572375012 583129031 587159144 597114021 605209213
+635257137 636453986 679611561 681199297 699564753 702111997 705509979 712692682 723578342 729913239
+730109284 730334331 730496093 732906531 735342189 741977478 747640102 755719014 796712540 835338000
+839863881 854851490 855654560 862687158 863882197 908062194 909158089 919394337 941825425 952215559
+981954793 993004628 997675382 1006243750 1010822321 1011908831 1024702351 1037077880 1047611705
+1053209526 1067291219 1071543627 1081867001 1086506462 1100915094 1113718710 1118752602 1122731343
+1123308742 1123641734 1131618365 1134629276 1135167638 1139988534 1141468828 1178474603 1189635417
+1190668273 1191597178 1198819170 1231476158 1253005472 1268319503 1269939744 1324219539 1326460689
+1331751590 1338097537 1357610106 1359601193 1370050475 1370203242 1383835163 1385092306 1395216788
+1407972363 1408128692 1421370147 1424758457 1443668228 1447896982 1451592545 1459947477 1464164077
+1477753689 1486919087 1490168518 1494917513 1495975960 1503407764 1508264486 1522426138 1530515631
+1546367341 1553620317 1557104952 1557212840 1558151360 1578646239 1582400351 1605158426 1612646663
+1613306318 1614486380 1631147887 1631279969 1637348240 1663465030 1664362786 1671144484 1672975088
+1684836314 1686604986 1695928693 1700042685 1717101280 1718226366 1729830547 1732878933 1759665757
+1761728697 1767763396 1788717278 1789868650 1790257617 1803865382 1826173484 1831514463 1848931120
+1854546735 1876944438 1877940029 1878833243 1881094050 1884216679 1888575062 1893011224 1903442885
+1906639313 1934608694 1948441890 1977293688 1978355387 1997628038 2029931699 2031957029 2031973732
+2033324038 2043148625 2044379318 2047415925 2059799225 2060124322 2062599194 2063118762 2079646002
+2084617834 2096972412 2108717294 2113906480 2118250636 2123160715 2132873197 2134060887 2142956068
+2145341063 2151792944 2179442349 2180210907 2186315311 2193192555 2202563518 2241128414 2260707769
+2260936251 2263803282 2263950435 2281429558 2286949550 2292688133 2312395676 2313868132 2327644315
+2340801955 2349349090 2350753784 2359759967 2359929970 2363914037 2364838732 2387598492 2394640050
+2411597024 2442256304 2442877156 2450955724 2485862960 2497799109 2510493298 2516541490 2517817048
+2546535719 2550363902 2559313264 2568520437 2568910317 2573729107 2580078810 2584882637 2606634037
+2606934546 2613272273 2614808647 2625969306 2637738955 2655159830 2670546517 2674521068 2679307369
+2685799719 2688415296 2692783276 2702916236 2708740657 2712981035 2713334420 2723704164 2750438117
+2763051742 2764722581 2786859069 2786932619 2789603889 2796524833 2807281914 2808966750 2815860942
+2834507147 2861482854 2868354897 2872309430 2872834307 2898227067 2907520965 2913021079 2917080396
+2935596463 2959333181 2963208483 2974839084 2978166479 2979068580 2979797634 2991294089 2996786323
+2997208013 3000900947 3001135885 3005059920 3006029777 3013249251 3016624814 3017752260 3019729151
+3030802314 3033599877 3052044360 3054542246 3058169762 3089073015 3119730651 3128025624 3130339012
 3131046766 3131249933 3134131527 3142456221 3144539356 3146523054 3150813382 3158740638 3176075559
 3176779611 3182338565 3190318725 3191861714 3192864676 3207186685 3212575316 3213398753 3241075731
-3243903708 3261920538 3262859959 3274185835 3274210689 3275484300 3276014410 3276165945 3285799160
-3293133298 3312350619 3312763594 3316368729 3326309353 3328549447 3333092206 3334026396 3342834899
-3351682568 3382471910 3388347905 3400788383 3409094586 3410440148 3412790113 3437022081 3479484351
+3243903708 3261920538 3274185835 3274210689 3275484300 3276014410 3276165945 3285799160 3293133298
+3312350619 3312763594 3316368729 3326309353 3328549447 3333092206 3334026396 3342834899 3351682568
+3382471910 3388347905 3400788383 3409094586 3409100477 3410440148 3412790113 3437022081 3479484351
 3483801528 3496790734 3502382886 3506510058 3510447261 3523747399 3533192448 3540511537 3545989807
-3552460963 3554782272 3581626655 3582780439 3607294408 3620332401 3626496336 3644837687 3650264703
-3661741932 3675678287 3690121442 3693923625 3725432485 3729114400 3733589460 3733998031 3734705585
-3738075977 3739833343 3741392678 3756153332 3765403610 3770448853 3784649851 3792479062 3798107267
-3809331614 3809986815 3811323185 3812049020 3820086391 3838835111 3846893351 3869576447 3882322196
-3883042555 3888934323 3899123477 3908767004 3936223795 3937517508 3940675271 3970183069 3970390353
-3974687680 3976755794 3982187943 3995713689 3996093189 3998329050 3999780149 4022288275 4030054614
-4037959016 4041607256 4093622271 4114144457 4131899747 4137161298 4141079648 4146952770 4157549484
-4173114875 4189408614 4198585096 4200582798 4202088335 4214857236 4239178457 4243583952 4258319590
-4265836686 4266043773 4274339344 4277586991 4282050246 4292392677
+3548929990 3552460963 3554782272 3581626655 3582780439 3607294408 3620332401 3626496336 3650264703
+3661741932 3675678287 3690121442 3725432485 3729114400 3733589460 3733998031 3734705585 3738075977
+3739833343 3741392678 3756153332 3765403610 3770448853 3784649851 3792479062 3797656535 3798107267
+3809331614 3809986815 3811323185 3812049020 3817430501 3820086391 3838835111 3846893351 3869576447
+3874163913 3882322196 3883042555 3888934323 3899123477 3908767004 3936223795 3937517508 3940675271
+3970183069 3970390353 3972205321 3974687680 3982187943 3995713689 3996093189 3998329050 4022288275
+4030054614 4037959016 4041607256 4093622271 4114144457 4131899747 4137161298 4141079648 4146952770
+4157549484 4173114875 4189408614 4198585096 4200582798 4202088335 4214857236 4239178457 4243583952
+4258319590 4265836686 4266043773 4274339344 4277586991 4282050246 4292392677
 "
 dump_script_norm() {  # $1 script, $2 slot
   LC_ALL=C awk -v slot="$2" -v dir="$DUMPS_D" '
@@ -2707,18 +2799,21 @@ dump_script_norm() {  # $1 script, $2 slot
     /^[A-Za-z_][A-Za-z0-9_]* \(\) *$/ { infn = 1; fn = $1 "{"; next }
     { v = substr($0, index($0, "=") + 1) }
     /^OUT=/ && v ~ /^[\/][A-Za-z0-9._\/@+-]*$/ { print "OUT=/"; next }
+    /^DB=/ && v ~ /^[\/][A-Za-z0-9._\/@+-]*\/grafana[.]db$/ { print "DB=/"; next }
     /^(KEEP|MINFREE)=/ && v ~ /^[0-9]+$/ { print name() "0"; next }
     /^(CONT|KT)=/ && target != "" && v == target { print name() "@"; next }
     /^else MYBIN=[A-Za-z0-9._\/-]+; MYDEF=(\047[A-Za-z0-9._\/-]*\047|[A-Za-z0-9._\/-]+)$/ { print "else MYBIN=@"; next }
     { $0 = swap($0, dir "/", "@DIR@/") }
     target != "" { $0 = swap($0, slot, "@SLOT@") }
-    target != "" && /^if ! DB="[$][(]grafana_db_path / { $0 = swap($0, target, "@") }
+    target != "" && $0 == "if ! DB=\"$(grafana_db_path " target ")\"; then" { print "if ! DB=\"$(grafana_db_path @)\"; then"; next }
     { print }
     END { if (infn) print "unfinished " fn }' "$1"
 }
 dump_script_known() {  # $1 script, $2 slot
   local s; s="$(dump_script_norm "$1" "$2" | cksum)" || return 1
-  grep -qwF "${s%% *}" <<<"$DUMP_OLD_SUMS"
+  # not <<<: bash before 5.1 keeps that in a file in /tmp, and with /tmp full it was "edited", for good
+  case " ${DUMP_OLD_SUMS//$'\n'/ } " in *" ${s%% *} "*) return 0 ;; esac
+  return 1
 }
 # Keeps the script about to be replaced as .sh.kervax-prev, whole or not at all. A copy edited by hand is
 # not pushed out by one the helper wrote: that one can be made again, the edits cannot
@@ -2730,36 +2825,56 @@ dump_prev_save() {  # $1 script, $2 slot
   if cp -p "$1" "$tmp" && chmod 0600 "$tmp" && mv -fT "$tmp" "$p"; then return 0; fi
   rm -f "${tmp:?}"; return 1
 }
+# the settings the dump was last set with, "dir keep minfree", when .meta is whole
+dump_meta_read() {  # $1 slot
+  [[ "$(tr '\n' ' ' < "$DUMPS_D/$1.meta" 2>/dev/null)" =~ ^dir=(/[A-Za-z0-9._/-]*)\ keep=([0-9]+)\ minfree=([0-9]+)\ $ ]] || return 1
+  printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+}
+# one that could not be written goes: the old one would name settings the dump does not have any more
+dump_meta_write() { put_file "$DUMPS_D/$1.meta" 0644 0:0 "$(printf 'dir=%s\nkeep=%s\nminfree=%s' "$2" "$3" "$4")" || rm -f "${DUMPS_D:?}/$1.meta"; }
 # Every fix of the generator has to reach the scripts that are already there: up to 0.61 only some
 # exact old bodies were patched, and the rest stayed as they were made, counting the empty dumps of
 # a stopped container as good. A script of an older helper that nobody edited is written anew with
 # its own settings; the previous one stays next to it as .sh.kervax-prev. Any doubt about that, and it
 # is left exactly as it is and named to the panel and in the output (<slot>.legacy): written anew with
 # a setting read wrong, it would dump another database and rotate the good dumps away.
+# A script cut short by a full disk is written anew with the settings of the last whole copy. Without
+# one it is only named: which database, and how many of its dumps to keep, is nothing to guess.
 # Under the lock (see with_lock): two refreshes at once took the mode of the new script from the copy
 # the other one had closed already, and the slot was paused with nobody having paused it.
 dumps_regen_maybe() { [ ! -d "$DUMPS_D" ] || with_lock 10 dumps_regen; }
 dumps_regen() {
-  local f slot e c kt target why st out keep mf bin def key
-  find "$DUMPS_D" -maxdepth 1 -type f -name '.dump-new.*' -mmin +10 -delete 2>/dev/null || true  # of a killed run
+  local f slot e c kt target why st out keep mf bin def key src m
+  find "$DUMPS_D" -maxdepth 1 -type f \( -name '.dump-new.*' -o -name '.kervax-new.*' \) -mmin +10 -delete 2>/dev/null || true  # of a killed run
   for f in "$DUMPS_D"/*.sh; do
     [ -f "$f" ] || [ -L "$f" ] || continue
     slot="${f##*/}"; slot="${slot%.sh}"; e="${slot%%@*}"; c=""; kt=""; why=""
     case "$slot" in *[!A-Za-z0-9@._-]*) continue ;; esac
     key="$DUMP_GEN $(stat -c '%Y %s %a %u' "$f" 2>/dev/null)"
-    if [ ! -L "$f" ] && grep -qxF "$DUMP_GEN_MARK" "$f"; then
+    src="$f"; ! dump_script_cut "$f" || src="$f.kervax-prev"
+    if [ ! -L "$f" ] && [ "$src" = "$f" ] && grep -qxF "$DUMP_GEN_MARK" "$f"; then
       dump_script_intact "$f" || why=edited
+    elif [ -L "$f" ]; then
+      # judged every time: what is behind the link changes without the link
+      if [ ! -e "$f" ]; then why=broken; elif dump_link_safe "$f"; then why=foreign; else why=unsafe; fi
     elif [ "$(sed -n 2p "$DUMPS_D/$slot.legacy" 2>/dev/null)" = "$key" ] \
       && [ "$(sed -n 1p "$DUMPS_D/$slot.legacy")" != failed ]; then continue  # judged already
     else
       st="$(stat -c '%a %u:%g %Y' "$f")" || continue
-      if [ -L "$f" ] || [[ "$st" != *" 0:"* ]] || (( (8#${st%% *} & 8#022) != 0 )); then why=unsafe
-      elif ! sed -n 2p "$f" | grep -qE "^# generated by kervax (-|—) (dump of|дамп) $e "; then why=foreign
-      elif ! dump_script_intact "$f" && ! dump_script_known "$f" "$slot"; then why=edited
-      elif ! out="$(script_val "$f" OUT)" || ! keep="$(script_val "$f" KEEP)" || ! mf="$(script_val "$f" MINFREE)" \
-        || ! c="$(script_opt "$f" CONT)" || ! kt="$(script_opt "$f" KT)" \
-        || ! bin="$(script_opt "$f" MYBIN)" || ! def="$(script_opt "$f" MYDEF)"; then why=edited
+      if [[ "$st" != *" 0:"* ]] || (( (8#${st%% *} & 8#022) != 0 )); then why=unsafe
+      elif [ ! -f "$src" ]; then why=broken
+      elif ! sed -n 2p "$src" | grep -qE "^# generated by kervax (-|—) (dump of|дамп) $e "; then why=foreign
+      elif ! dump_script_intact "$src" && ! dump_script_known "$src" "$slot"; then why=edited
+      elif ! out="$(script_val "$src" OUT)" || ! keep="$(script_val "$src" KEEP)" || ! mf="$(script_val "$src" MINFREE)" \
+        || ! c="$(script_opt "$src" CONT)" || ! kt="$(script_opt "$src" KT)" \
+        || ! bin="$(script_opt "$src" MYBIN)" || ! def="$(script_opt "$src" MYDEF)"; then why=edited
       else
+        # cut while the dump was being set again, not by an update (that one keeps the time): the
+        # settings asked for then are in .meta. With .meta cut too nobody knows how many dumps to keep:
+        # the number of the older copy could be smaller, and the next run would remove the rest
+        if [ "$src" != "$f" ] && [ "$(stat -c %Y "$src")" != "${st##* }" ]; then
+          if m="$(dump_meta_read "$slot")"; then read -r out keep mf < <(printf '%s\n' "$m"); else why=broken; fi
+        fi
         [[ "$out" == /* && "$keep" =~ ^[0-9]+$ && "$mf" =~ ^[0-9]+$ ]] || why=edited
         # what is dumped, and where to, must be what the slot is named after
         target=""; case "$slot" in *@*) target="${slot#*@}" ;; esac
@@ -2769,16 +2884,17 @@ dumps_regen() {
       fi
       # a Grafana dump without a target took the first database it found; with several of them
       # nobody knows which one is meant
-      if [ -z "$why" ] && [ "$slot" = grafana ] && ! grep -q '^grafana_db_path ()' "$f" \
+      if [ -z "$why" ] && [ "$slot" = grafana ] && ! grep -q '^grafana_db_path ()' "$src" \
          && grafana_db_path "" 2>&1 >/dev/null | grep '^several ' >/dev/null; then why=target; fi
       if [ -z "$why" ]; then
-        [ -n "$bin" ] || bin="$(sed -n 's/^else MYBIN=\([A-Za-z0-9._/-]*\); MYDEF=.*$/\1/p' "$f" | head -n 1)"
-        [ -n "$def" ] || def="$(sed -n "s/^else MYBIN=[^;]*; MYDEF='\{0,1\}\([A-Za-z0-9._/-]*\)'\{0,1\}\$/\1/p" "$f" | head -n 1)"
+        [ -n "$bin" ] || bin="$(sed -n 's/^else MYBIN=\([A-Za-z0-9._/-]*\); MYDEF=.*$/\1/p' "$src" | head -n 1)"
+        [ -n "$def" ] || def="$(sed -n "s/^else MYBIN=[^;]*; MYDEF='\{0,1\}\([A-Za-z0-9._/-]*\)'\{0,1\}\$/\1/p" "$src" | head -n 1)"
         # a paused slot (not executable) stays paused, "enabled since" stays as it was
-        dump_prev_save "$f" "$slot" && dump_script_write "$f" "$st" "$e" "$slot" "$out" "$keep" "$c" "$kt" "$mf" "$bin" "$def" || why=failed
+        { [ "$src" != "$f" ] || dump_prev_save "$f" "$slot"; } && dump_script_write "$f" "$st" "$e" "$slot" "$out" "$keep" "$c" "$kt" "$mf" "$bin" "$def" || why=failed
       fi
+      case "$why" in ""|unsafe|failed) ;; *) [ "$src" = "$f" ] || why=broken ;; esac
       if [ -z "$why" ]; then
-        [ -f "$DUMPS_D/$slot.meta" ] || { printf 'dir=%s\nkeep=%s\nminfree=%s\n' "$out" "$keep" "$mf" > "$DUMPS_D/$slot.meta"; chmod 0644 "$DUMPS_D/$slot.meta"; }
+        [ -s "$DUMPS_D/$slot.meta" ] || dump_meta_write "$slot" "$out" "$keep" "$mf"
         logger -t kervax-backup "the dump script of $slot was rebuilt by the updated helper" 2>/dev/null || true
       fi
     fi
@@ -2836,6 +2952,10 @@ cmd_dump_setup() {
   # enabled again without them, a dump keeps the settings it has
   local keep="${KV_DUMP_KEEP:-}" minfree="${KV_DUMP_MINFREE:-}" was="" slot="$engine${container:+@$container}"
   [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(dump_keep_was "$DUMPS_D/$slot.sh")" || was=""
+  # a script cut short by a full disk does not say it, .meta does
+  if [ -z "$was" ] && [ -f "$DUMPS_D/$slot.sh" ] && dump_script_cut "$DUMPS_D/$slot.sh" && was="$(dump_meta_read "$slot")"; then
+    read -r _ was _ < <(printf '%s\n' "$was")
+  fi
   keep="${keep:-${was:-$DUMP_KEEP}}"
   [ -n "$minfree" ] || [ ! -f "$DUMPS_D/$slot.sh" ] || minfree="$(slot_val "$slot" minfree)"
   minfree="${minfree:-10}"
@@ -2920,9 +3040,9 @@ cmd_dump_setup() {
 }
 # the part of cmd_dump_setup that writes, under the lock; works with its variables, sets note and added
 dump_setup_apply() {
-  write_run_dumps
+  write_run_dumps || { echo "$RUN_DUMPS and what starts it could not be written (is the disk full?), nothing was enabled" >&2; return 2; }
   local f="$DUMPS_D/$slot.sh"
-  if [ -f "$f" ] && ! dump_script_intact "$f"; then
+  if [ -f "$f" ] && ! dump_script_intact "$f" && ! dump_script_cut "$f"; then
     dump_prev_save "$f" "$slot" || return 2
     dump_script_known "$f" "$slot" || note=" WARNING: the script of this dump had been changed by hand, it is kept as $f.kervax-prev"
   fi
@@ -2933,8 +3053,7 @@ dump_setup_apply() {
   rm -f "${DUMPS_D:?}/${slot:?}.legacy"
   # slot metadata: get-config reads it from here rather than parsing the generated script.
   # dir is configurable, so it can no longer be derived from a fixed DUMP_DIR_BASE.
-  printf 'dir=%s\nkeep=%s\nminfree=%s\n' "$out" "$keep" "$minfree" > "$DUMPS_D/$slot.meta"
-  chmod 0644 "$DUMPS_D/$slot.meta"
+  dump_meta_write "$slot" "$out" "$keep" "$minfree"
   # A dump is useless if restic does not pick it up. In include mode the dump directory has to
   # be listed explicitly, otherwise the dumps would silently pile up locally and go nowhere.
   local script; script="$(find_script || true)"
@@ -2955,8 +3074,8 @@ dump_setup_apply() {
         local newinc esc
         newinc="${inc:+$inc }\"$dir_base\""
         esc="$(printf '%s' "$newinc" | sed 's/[|&\\]/\\&/g')"   # sed metacharacters only
-        sed -i "s|^INCLUDES_STR=\".*\"|INCLUDES_STR=\"$esc\"|" "$script"
-        added=" ($dir_base was added to the backup list)"
+        if sed -i "s|^INCLUDES_STR=\".*\"|INCLUDES_STR=\"$esc\"|" "$script"; then added=" ($dir_base was added to the backup list)"
+        else added=" WARNING: $dir_base could not be added to the backup list in $script - the dumps will not reach the backup"; fi
       fi
     elif [ "$cur_mode" != exclude ] && grep -q INCLUDE_MODE "$script"; then
       # a list read as empty would be replaced with the dump directory alone
@@ -3152,7 +3271,7 @@ cmd_get_config() {
     case "$error_ts" in ''|*[!0-9]*) error_ts=0 ;; esac
     case "$error_why" in memory|frozen|nodb|stopped|gone|busy|space) ;; *) error_why="" ;; esac
     # warn: what the last dump had to leave out (routines events dbprops), or space: it was taken with
-    # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed)
+    # less than the threshold left free; legacy: why the script of this slot was not brought up to date (edited, unsafe, foreign, target, failed, broken)
     warn="$(head -c 64 "$DUMPS_D/$slot.warn" 2>/dev/null | head -n 1 | tr -cd 'a-z ' || true)"
     legacy="$(head -c 32 "$DUMPS_D/$slot.legacy" 2>/dev/null | head -n 1 | tr -cd 'a-z' || true)"
     dumps_json="${dumps_json:+$dumps_json,}{\"engine\":\"$(json_escape "$de")\",\"container\":\"$(json_escape "$dcont")\",\"files\":$SF_N,\"size_bytes\":$SF_SIZE,\"last_ts\":$SF_TS,\"keep\":$dkeep,\"min_free_pct\":$dminfree,\"dir\":\"$(json_escape "$(slot_val "$slot" dir)")\",\"skipped\":$skipped,\"skip_ts\":$skip_ts,\"skip_free_pct\":$skip_free,\"enabled_ts\":${enabled_ts:-0},\"error_ts\":$error_ts,\"error_why\":\"$error_why\",\"warn\":\"$warn\",\"legacy\":\"$legacy\"}"
@@ -3176,7 +3295,12 @@ https_switch() {
   # the switch: env (the RESTIC_REPOSITORY line plus RESTIC_CACERT), the certificate, the runner.
   # The previous runner and certificate are kept until the check below passes
   umask 077
-  cp -p "$PROV_ENV" "$PROV_ENV.http-bak"
+  # the way back is there before anything is changed: an empty copy would take the password with it
+  if ! cp -p "$PROV_ENV" "$PROV_ENV.http-bak" || ! cmp -s "$PROV_ENV" "$PROV_ENV.http-bak" \
+     || ! cp -p "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak" || ! cmp -s "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak"; then
+    umask 022; rm -f "$PROV_ENV.http-bak" "$PROV_SCRIPT.kervax-pre-https.bak" "$ca"
+    echo "could not keep a copy of the env and the runner (is the disk full?), nothing was changed" >&2; return 2
+  fi
   NEW_URL="$new" awk '/^RESTIC_REPOSITORY=/ { print "RESTIC_REPOSITORY=" ENVIRON["NEW_URL"]; next } { print }' \
     "$PROV_ENV" > "$PROV_ENV.tmp" && chown root:root "$PROV_ENV.tmp" && chmod 0600 "$PROV_ENV.tmp" \
     && mv -f "$PROV_ENV.tmp" "$PROV_ENV" && env_cacert_set \
@@ -3184,11 +3308,11 @@ https_switch() {
   umask 022
   [ -f "$PROV_CACERT" ] && { prev_ca="$PROV_CACERT.pre-https"; cp -p "$PROV_CACERT" "$prev_ca"; }
   mv -f "$ca" "$PROV_CACERT"
-  cp -p "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak"
   # the panel's runner keeps restic in RESTIC= and gets --cacert there too; a runner without that
   # line (the ansible one, restic in BACKUP_CMD) is left as is - RESTIC_CACERT in the env covers it
   local line; line="$(printf 'RESTIC=%q' "$RESTIC_BIN --cacert $PROV_CACERT")"
-  if LINE="$line" awk '/^RESTIC=/ { print ENVIRON["LINE"]; next } { print }' "$PROV_SCRIPT" > "$PROV_SCRIPT.tmp"; then
+  if LINE="$line" awk '/^RESTIC=/ { print ENVIRON["LINE"]; next } { print }' "$PROV_SCRIPT" > "$PROV_SCRIPT.tmp" \
+     && [ "$(wc -l < "$PROV_SCRIPT.tmp")" = "$(wc -l < "$PROV_SCRIPT")" ]; then
     chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
     mv -f "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
   else
@@ -3260,9 +3384,8 @@ cmd_to_https() {
 # ansible one with the restic path in BACKUP_CMD. 0.40 edited only RESTIC= and left such runners
 # without the certificate: the switch said OK and the night run failed on x509.
 env_cacert_set() {
-  local tmp="$PROV_ENV.tmp"
-  ( umask 077; { grep -v '^RESTIC_CACERT=' "$PROV_ENV"; echo "RESTIC_CACERT=$PROV_CACERT"; } > "$tmp" ) \
-    && chown root:root "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$PROV_ENV" || { rm -f "$tmp"; return 1; }
+  local text
+  text="$(grep -v '^RESTIC_CACERT=' "$PROV_ENV")" && put_file "$PROV_ENV" 0600 root:root "$text"$'\n'"RESTIC_CACERT=$PROV_CACERT"
 }
 
 # one property of a unit, the value only. Not the value-only flag of `systemctl show`: systemd
@@ -3618,7 +3741,7 @@ cmd_set_schedule() {
   local timer; timer="$(find_timer)" || { echo "timer not found" >&2; return 2; }
   local file="/etc/systemd/system/$timer"; [ -f "$file" ] || { echo "timer file not found" >&2; return 2; }
   cp -a "$file" "$file.kervax.bak"
-  sed -i "s|^OnCalendar=.*|OnCalendar=*-*-* ${hhmm}:00|" "$file"
+  sed -i "s|^OnCalendar=.*|OnCalendar=*-*-* ${hhmm}:00|" "$file" || { echo "could not write $file, the schedule stays as it was" >&2; return 2; }
   systemctl daemon-reload
   echo OK
 }
@@ -3725,7 +3848,7 @@ cmd_restic_update() {
 }
 
 write_runner() {
-  local mode="$1"; shift
+  local mode="$1" cut=""; shift
   local paths=("$@") p exc="" inc=""
   # ONLY the list of the active mode is filled in: both used to be written, and get-config
   # handed the panel paths in includes and excludes at once (it did not affect the backup - the
@@ -3738,7 +3861,7 @@ write_runner() {
       exc="${exc:+$exc }--exclude=$p"
     fi
   done
-  local restic="$RESTIC_BIN"; [ -f "$PROV_CACERT" ] && restic="$RESTIC_BIN --cacert $PROV_CACERT"
+  local restic="$RESTIC_BIN"; [ -z "${no_ca:-}" ] && [ -f "$PROV_CACERT" ] && restic="$RESTIC_BIN --cacert $PROV_CACERT"
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'RESTIC=%q\n' "$restic"
@@ -3750,7 +3873,7 @@ write_runner() {
     printf 'INCLUDE_MODE="%s"\n' "$mode"
     printf 'EXCLUDES_STR="%s"\n' "$exc"
     printf 'INCLUDES_STR="%s"\n' "$inc"
-    cat <<'RUNNER_BODY'
+    cat <<'RUNNER_BODY' || cut=1
 mkdir -p "$(dirname "$LOCKFILE")" "$METRICS_DIR"
 prev_val(){ local n="$1" d="$2" v=""; [ -f "$METRICS_FILE" ] && v="$(awk -v m="$n" 'index($0,m"{")==1{print $NF}' "$METRICS_FILE"|tail -n1)"; [ -n "$v" ]&&echo "$v"||echo "$d"; }
 write_metrics(){ local s="$1" sk="$2" du="$3" ts tmp; ts="$(date +%s)"; tmp="${METRICS_FILE}.$$.tmp"
@@ -3765,8 +3888,8 @@ if ! flock -n 9; then
 fi
 source "$ENV_FILE"
 RUNNER_BODY
-    unlock_block
-    cat <<'RUNNER_BODY'
+    unlock_block || cut=1
+    cat <<'RUNNER_BODY' || cut=1
 if [ "$INCLUDE_MODE" = include ]; then
   [ -n "$INCLUDES_STR" ] || { echo "include mode without paths" >&2; exit 2; }
   BACKUP_CMD="$RESTIC backup ${INCLUDES_STR}"
@@ -3781,20 +3904,46 @@ case "$(${BACKUP_CMD%% *} --help 2>/dev/null)" in *--retry-lock*) KV_RETRY_LOCK=
 ts_start=$(date +%s); set +e
 RUNNER_BODY
     # the duration covers all the attempts
-    net_retry_block
-    cat <<'RUNNER_BODY'
+    net_retry_block || cut=1
+    cat <<'RUNNER_BODY' || cut=1
 set -e; dur=$(( $(date +%s) - ts_start ))
 if [ $RC -eq 0 ] || [ $RC -eq 3 ]; then write_metrics 1 0 "$dur"; else write_metrics 0 0 "$dur"; fi
 RUNNER_BODY
-    vanished_ok_block
-    lost_paths_block
+    vanished_ok_block || cut=1
+    lost_paths_block || cut=1
     echo 'exit $RC'
-  } > "$PROV_SCRIPT.tmp" || return 2
+  } > "$PROV_SCRIPT.tmp" && [ -z "$cut" ] && bash -n "$PROV_SCRIPT.tmp" && [ "$(tail -n 1 "$PROV_SCRIPT.tmp")" = 'exit $RC' ] || {
+    rm -f "$PROV_SCRIPT.tmp"; echo "could not write $PROV_SCRIPT (is the disk full?)" >&2; return 2; }
   chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
   # in one move: a backup that runs now goes on reading the old one
   mv -fT "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
 }
 
+# The env, the certificate and the script of the backup work only together: https without the certificate,
+# or http with the script asking for one that is gone, is a backup that fails every night. So they change
+# together: when one of them does not fit on the disk, the others go back and the backup goes on as before.
+# Under the lock; works with the variables of cmd_provision.
+provision_files() {
+  local e="$PROV_ENV.before" c="$RESTIC_BIN_DIR/.backup-ca.before" no_ca="" f
+  [ -n "$ca" ] || no_ca=1
+  rm -f "$e" "$c"
+  for f in "$PROV_ENV $e" "$PROV_CACERT $c"; do
+    # a second name of the same file takes no room
+    [ ! -f "${f% *}" ] || ln "${f% *}" "${f#* }" 2>/dev/null || { cp -p "${f% *}" "${f#* }" && cmp -s "${f% *}" "${f#* }"; } \
+      || { rm -f "$e" "$c"; echo "could not keep a copy of ${f% *} (is the disk full?), nothing was changed" >&2; return 2; }
+  done
+  if { [ -z "$ca" ] || mv -fT "$ca" "$PROV_CACERT"; } \
+     && { put_file "$PROV_ENV" 0600 root:root "RESTIC_PASSWORD=$repopass"$'\n'"RESTIC_REPOSITORY=$repo_url" \
+          || { echo "could not write $PROV_ENV (is the disk full?), it stays as it was" >&2; false; }; } \
+     && write_runner "$mode" "${paths[@]}"; then
+    [ -n "$ca" ] || rm -f "$PROV_CACERT"
+    rm -f "$e" "$c"; return 0
+  fi
+  # one that was not changed yet is still the same file under two names
+  if [ ! -f "$e" ]; then rm -f "$PROV_ENV"; elif [ ! "$e" -ef "$PROV_ENV" ]; then mv -fT "$e" "$PROV_ENV"; fi
+  if [ ! -f "$c" ]; then rm -f "$PROV_CACERT"; elif [ ! "$c" -ef "$PROV_CACERT" ]; then mv -fT "$c" "$PROV_CACERT"; fi
+  rm -f "$e" "$c"; return 2
+}
 cmd_provision() {
   # provision <repo_url> <repopass> <mode> <schedule> <delay> <restic_ver> <cacert_b64|-> <path...>
   local repo_url="$1" repopass="$2" mode="$3" sched="$4" delay="$5" ver="$6" cacert_b64="$7"; shift 7
@@ -3822,28 +3971,29 @@ cmd_provision() {
   # the directory and the binary stay root's: bx231 only runs restic, root runs it too
   backup_perms_maybe
   # 3) cacert (for a self-signed backup server), if supplied
+  local ca=""
   if [ "$cacert_b64" != "-" ] && [ -n "$cacert_b64" ]; then
-    local ca; ca="$(mktemp "$RESTIC_BIN_DIR/.backup-ca.XXXXXX")" || { echo "mktemp failed" >&2; return 2; }
-    if printf '%s' "$cacert_b64" | base64 -d > "$ca" 2>/dev/null && grep -q 'BEGIN CERTIFICATE' "$ca"; then
-      chmod 0644 "$ca"; mv -fT "$ca" "$PROV_CACERT"
-    else
-      rm -f "$ca"; echo "bad cacert" >&2; return 2
+    ca="$(mktemp "$RESTIC_BIN_DIR/.backup-ca.XXXXXX")" || { echo "mktemp failed" >&2; return 2; }
+    if ! printf '%s' "$cacert_b64" | base64 -d > "$ca" 2>/dev/null || ! grep -q 'END CERTIFICATE' "$ca"; then
+      rm -f "$ca"; echo "bad cacert (or the disk is full), nothing was changed" >&2; return 2
     fi
-  else
-    rm -f "$PROV_CACERT" 2>/dev/null || true
+    chmod 0644 "$ca"
   fi
-  # 4) the env file (0600 root)
-  umask 077
-  { printf 'RESTIC_PASSWORD=%s\n' "$repopass"; printf 'RESTIC_REPOSITORY=%s\n' "$repo_url"; } > "$PROV_ENV"
-  chown root:root "$PROV_ENV"; chmod 0600 "$PROV_ENV"; umask 022
-  # 5) the metrics directory: the backup user writes its own file there (root:bx231 1775, see
+  # 4) the metrics directory: the backup user writes its own file there (root:bx231 1775, see
   # backup_perms_maybe); 0.42 and older gave bx231 the whole directory
   metrics_dir_prepare 1 || true
-  # 6) the backup script
-  locked write_runner "$mode" "${paths[@]}" || return 2
-  # 7) service + timer
-  cat > "/etc/systemd/system/$PROV_SERVICE" <<UNIT
-[Unit]
+  # 5) the env file, the certificate and the backup script. The dumps that are on already must reach the
+  # backup: the list of the panel is made for the files of the node and knows nothing of a directory of dumps
+  local d added=""
+  if [ "$mode" = include ]; then
+    while IFS= read -r d; do
+      for p in "${paths[@]}"; do ! path_under "$d" "${p%/}" || continue 2; done
+      paths+=("$d"); added="$added $d"
+    done < <(dump_roots)
+  fi
+  locked provision_files || { rm -f "$ca"; return 2; }
+  # 6) service + timer
+  put_file "/etc/systemd/system/$PROV_SERVICE" 0644 root:root "[Unit]
 Description=Kervax restic backup
 Wants=network-online.target
 After=network-online.target
@@ -3858,10 +4008,7 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 TimeoutStartSec=infinity
 [Install]
-WantedBy=multi-user.target
-UNIT
-  cat > "/etc/systemd/system/$PROV_TIMER" <<UNIT
-[Unit]
+WantedBy=multi-user.target" && put_file "/etc/systemd/system/$PROV_TIMER" 0644 root:root "[Unit]
 Description=Kervax restic backup timer
 [Timer]
 OnCalendar=*-*-* ${sched}:00
@@ -3869,12 +4016,11 @@ AccuracySec=1m
 RandomizedDelaySec=$delay
 Persistent=true
 [Install]
-WantedBy=timers.target
-UNIT
+WantedBy=timers.target" || { echo "could not write the units of the backup (is the disk full?)" >&2; return 2; }
   systemctl daemon-reload
   systemctl enable --now "$PROV_TIMER" >/dev/null 2>&1 || { echo "could not enable the timer" >&2; return 2; }
   refresh_config
-  echo "OK provisioned ($mode, $sched)"
+  echo "OK provisioned ($mode, $sched)${added:+, added for the database dumps:$added}"
 }
 
 # cmd_deprovision takes off the client exactly what cmd_provision puts there (the panel's "remove
@@ -5389,20 +5535,19 @@ chmod 0755 "$HELPER.new" && mv -f "$HELPER.new" "$HELPER"
 chmod 0755 "$HELPER"; chown root:root "$HELPER"
 
 # a cron entry every minute: the config file for the panel (the first run is at the end)
-cat > "$CRON" <<CRON_EOF
+put "$CRON" <<CRON_EOF
 * * * * * root $HELPER refresh >/dev/null 2>&1
 CRON_EOF
-chmod 0644 "$CRON"
 
 # path unit: as soon as the agent drops a request into the spool, root executes it immediately
-cat > /etc/systemd/system/kervax-backup-req.service <<UNIT_EOF
+put /etc/systemd/system/kervax-backup-req.service <<UNIT_EOF
 [Unit]
 Description=Kervax backup request processor
 [Service]
 Type=oneshot
 ExecStart=$HELPER process-spool
 UNIT_EOF
-cat > /etc/systemd/system/kervax-backup-req.path <<UNIT_EOF
+put /etc/systemd/system/kervax-backup-req.path <<UNIT_EOF
 [Unit]
 Description=Kervax backup request spool watch
 [Path]

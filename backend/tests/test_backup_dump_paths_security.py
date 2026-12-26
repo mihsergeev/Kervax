@@ -80,10 +80,10 @@ def installed():
         shutil.rmtree(scratch)
 
 
-def setup_dump(helper, directory, container="db-a", engine="redis"):
+def setup_dump(helper, directory, container="db-a", engine="redis", **settings):
     return subprocess.run(
         ["bash", str(helper), "dump-setup", engine, container],
-        env={**os.environ, "KV_DUMP_DIR": str(directory), "KV_DUMP_MINFREE": "0"},
+        env={**os.environ, "KV_DUMP_DIR": str(directory), "KV_DUMP_MINFREE": "0", **settings},
         capture_output=True, text=True, timeout=30,
     )
 

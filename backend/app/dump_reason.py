@@ -34,7 +34,15 @@ LEGACY = {
     "foreign": "скрипт дампа создан не helper'ом и не обновлен",
     "target": "на ноде несколько баз Grafana, непонятно, чью базу снимать",
     "failed": "пересобрать скрипт дампа не удалось",
+    "broken": "скрипт дампа пустой или обрезан, дамп не снимается: включите его заново",
 }
+# Дампы, которые базу целиком не восстановят. Это не поломка: дамп снят, как задуман, но "дамп есть"
+# без этих слов читается как "данные в безопасности"
+PARTIAL = {
+    "ch": "только схема, данные таблиц бэкапьте отдельно",
+    "rabbitmq": "только определения (очереди, пользователи, политики), без сообщений",
+}
+_OWN_SCRIPT = ("edited", "foreign", "unsafe")
 
 
 def warn_lines(d: dict) -> list[str]:
@@ -45,6 +53,12 @@ def warn_lines(d: dict) -> list[str]:
 def legacy_line(d: dict) -> str:
     w = str(d.get("legacy") or "").strip()
     return (LEGACY.get(w) or f"скрипт дампа не обновлен: {w}") if w else ""
+
+
+def partial_line(code: str, d: dict) -> str:
+    """Чего в дампе этого движка не бывает, хвостом к строке про дамп. Про свой скрипт владельца
+    панель не знает, что он снимает, и молчит."""
+    return f": {PARTIAL[code]}" if code in PARTIAL and str(d.get("legacy") or "") not in _OWN_SCRIPT else ""
 
 
 def remarks(d: dict) -> list[str]:

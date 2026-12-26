@@ -5,6 +5,7 @@ A nightly dump of a stopped container used to "succeed" with an empty archive, a
 removed the good dumps one by one. Everything here runs the real installer and the real generated
 scripts in a private root-owned tree; the databases are stubs, names are synthetic.
 """
+import base64
 import contextlib
 import gzip
 import io
@@ -45,6 +46,8 @@ if args[0] == "inspect":
         print(state)
     elif ".Config.Env" in " ".join(args):
         print("POSTGRES_USER=owner")
+    elif ".State.Pid" in " ".join(args):
+        print(os.environ.get("FX_PID", "0"))
     sys.exit(0)
 assert args.pop(0) == "exec", sys.argv
 user = ""
@@ -1667,3 +1670,384 @@ def test_restore_check_finds_dumps_behind_a_link(installed, listed, slot_dir, ok
     got = verify(scratch, helper, f'INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "{names[listed]}""\n')["pg"]
     assert (got["ok"], got["code"]) == ((True, "") if ok else (False, "not_in_backup")), got
     assert ok or "is a link" in got["why"]
+
+
+# ---------------------------------------------------------------- a full disk
+
+def no_room(helper, *args, env):
+    """The helper on a disk with no room left: every write to a file fails, a new file stays empty"""
+    return subprocess.run(["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec bash "$@"', "_", str(helper), *args],
+                          env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_an_update_on_a_full_disk_leaves_every_script_as_it_was(installed):
+    """0.63 moved an empty file into the place of the script: it ran, ended with 0 and dumped nothing"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch, KV_DUMP_DIR=str(scratch / "backup"), KV_DUMP_MINFREE="0", KV_DUMP_KEEP="5")
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    assert setup_dump(helper, scratch / "backup", container="kv-new", engine="pg").returncode == 0
+    lib = scratch / "lib65"
+    files = [script, lib / "dumps.d/pg@kv-new.sh", lib / "dumps.d/pg@kv-new.meta", lib / "run-dumps.sh",
+             scratch / "etc/systemd/system/kervax-dumps.service"]
+    before = {f: (f.read_text(), f.stat().st_mode) for f in files}
+    assert all(text for text, _ in before.values())
+    assert no_room(helper, "refresh", env=env).returncode == 0
+    result = no_room(helper, "dump-setup", "pg", "kv-new", env=env)
+    assert result.returncode != 0 and "OK" not in result.stdout, result.stdout
+    assert {f: (f.read_text(), f.stat().st_mode) for f in files} == before
+    assert not [p.name for p in lib.rglob(".*new*")]
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text() and "KEEP=5\n" in script.read_text()
+
+
+@pytest.mark.parametrize("left", [0, 4096])
+@pytest.mark.parametrize("mode", [0o700, 0o600])
+def test_a_script_cut_short_is_made_anew_from_the_copy_beside_it(installed, left, mode):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", out)
+    script.chmod(mode)
+    os.utime(script, (1_700_000_000, 1_700_000_000))
+    refresh(helper, env)
+    prev = script.with_name(script.name + ".kervax-prev")
+    whole, copy = script.read_text(), prev.read_text()
+    assert whole != copy
+    script.write_text(whole[:left])
+    os.utime(script, (1_700_000_000, 1_700_000_000))
+    refresh(helper, env)
+    assert script.read_text() == whole and prev.read_text() == copy
+    assert stat.S_IMODE(script.stat().st_mode) == mode and int(script.stat().st_mtime) == 1_700_000_000
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == ""
+
+    # cut while the dump was being set again: the settings asked for then
+    script.write_text("")
+    script.with_name("pg@kv-cont.meta").write_text(f"dir={out}\nkeep=9\nminfree=20\n")
+    refresh(helper, env)
+    assert script.read_text() == whole.replace("KEEP=5\n", "KEEP=9\n").replace("MINFREE=10\n", "MINFREE=20\n").replace(
+        whole.splitlines()[-1], script.read_text().splitlines()[-1])
+
+
+@pytest.mark.parametrize("meta", ["", "dir=/srv/x\nkee", None])
+def test_a_number_of_dumps_nobody_knows_is_not_taken_from_an_older_copy(installed, meta):
+    """2 dumps were kept, then 20 were asked for, and a full disk emptied the script and .meta: written anew
+    from the older copy, the script left 2 of the 20"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", out, keep=2)
+    os.utime(script, (1_700_000_000, 1_700_000_000))
+    refresh(helper, env)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg", KV_DUMP_KEEP="20").returncode == 0
+    for i in range(1, 21):
+        pg_run_dir(out, f"202611{i:02d}-000000")
+    script.write_text("")
+    file = script.with_name("pg@kv-cont.meta")
+    file.unlink() if meta is None else file.write_text(meta)
+    refresh(helper, env)
+    assert script.read_text() == "" and slots(helper, env)["pg@kv-cont"]["legacy"] == "broken"
+    run(script, env)
+    assert len(list(out.iterdir())) == 20
+    # the form sends a number in any case: it is not taken for the owner's
+    result = setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg", KV_DUMP_KEEP="2", KV_DUMP_FORM="1")
+    assert result.returncode == 2 and "holds 20 dumps" in result.stderr
+
+
+def test_a_broken_dump_is_enabled_again_with_the_number_it_had(installed):
+    """the panel advises to enable it again, and the helper refused: the number of dumps to keep was not
+    known, though .meta next to it says it"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+
+    def setup(keep):
+        return setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg", KV_DUMP_KEEP=keep, KV_DUMP_FORM="1")
+
+    assert setup("5").returncode == 0
+    script = scratch / "lib65/dumps.d/pg@kv-cont.sh"
+    for i in range(1, 6):
+        pg_run_dir(out, f"202611{i:02d}-000000")
+    script.write_text("")
+    refresh(helper, env)
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == "broken"
+    result = setup("5")
+    assert result.returncode == 0, result.stderr
+    assert "KEEP=5\n" in script.read_text() and slots(helper, env)["pg@kv-cont"]["legacy"] == ""
+    # fewer than it had is said, as for any other dump
+    script.write_text("")
+    result = setup("3")
+    assert result.returncode == 0 and "it kept 5 dumps, now it is 3" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("copy", ["none", "cut", "edited"])
+def test_a_script_cut_short_without_a_whole_copy_is_reported(installed, copy):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", scratch / "backup/pg/kv-cont")
+    text = script.read_text()
+    prev = script.with_name(script.name + ".kervax-prev")
+    if copy != "none":
+        prev.write_text(text[:4096] if copy == "cut" else text.replace("KEEP=5\n", "KEEP=5\nKEEP=30\n"))
+    script.write_text("")
+    for _ in range(2):
+        refresh(helper, env)
+    assert script.read_text() == ""
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == "broken"
+    out = subprocess.run(["bash", str(helper), "dump-legacy"], env=env, capture_output=True, text=True).stdout
+    assert out == "pg@kv-cont broken\n"
+    # an edited script that still publishes its dump is nobody's accident
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    script.write_text("".join(script.read_text().splitlines(keepends=True)[:-1]))
+    refresh(helper, env)
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == "edited"
+
+
+@pytest.mark.parametrize("case,word", [
+    ("safe", "foreign"), ("over another link", "foreign"), ("program others write to", "unsafe"),
+    ("directory others write to", "unsafe"), ("program of another user", "unsafe"), ("nothing there", "broken")])
+def test_a_script_of_the_owner_behind_a_link_is_judged_by_what_is_there(installed, case, word):
+    scratch, helper = installed
+    env = environ(scratch)
+    script = own_script(scratch, helper, "link")
+    own = scratch / "own"
+    own.mkdir(mode=0o755)
+    program = own / "dump.py"
+    program.write_text("#!/usr/bin/env python3\n")
+    program.chmod(0o755)
+    script.unlink()
+    script.symlink_to(program)
+    refresh(helper, env)
+    assert slots(helper, env)["pg@own"]["legacy"] == "foreign"
+    if case == "over another link":
+        (scratch / "way").symlink_to(own)
+        script.unlink()
+        script.symlink_to(scratch / "way/dump.py")
+    elif case == "program others write to":
+        program.chmod(0o775)
+    elif case == "directory others write to":
+        own.chmod(0o1777)
+    elif case == "program of another user":
+        os.chown(program, 65534, 65534)
+    elif case == "nothing there":
+        program.unlink()
+    target = os.readlink(script)
+    refresh(helper, env)
+    assert script.is_symlink() and os.readlink(script) == target
+    legacy = (scratch / "lib65/dumps.d/pg@own.legacy").read_text().splitlines()[0]
+    assert legacy == word
+
+
+@pytest.mark.parametrize("path", ["/var/lib/docker/volumes/app_grafana-data/_data/grafana.db", "/srv/app/data/grafana.db",
+                                  "/var/lib/grafana/grafana.db"])
+def test_old_grafana_scripts_are_known_with_a_real_path_of_the_database(installed, path):
+    """The sums were made with a path no node has, so all of them were taken for edited ones"""
+    scratch, helper = installed
+    env = environ(scratch)
+    script = old_script(scratch, "grafana@v58.sh", "grafana@kv-cont", scratch / "backup/grafana/kv-cont")
+    text = re.sub(r"^DB=.*$", f"DB={path}", script.read_text(), count=1, flags=re.M)
+    assert text != script.read_text() or path in text
+    script.write_text(text)
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text() and "KEEP=5\n" in script.read_text()
+    # with a line of the owner in it, it stays his
+    script.write_text(text + "curl -fsS https://monitor.example/ping\n")
+    refresh(helper, env)
+    assert script.read_text().endswith("/ping\n") and slots(helper, env)["grafana@kv-cont"]["legacy"] == "edited"
+
+
+@pytest.mark.parametrize("name", ["kv-cont", "grafana", "my-grafana", "db", "d", "OUT", "if", "path"])
+def test_an_old_grafana_script_is_known_whatever_the_container_is_called(installed, name):
+    """0.61 wrote the name of the container into a line that has other words in it: with a container called
+    grafana, which most of them are, the script passed for an edited one and got no fixes"""
+    scratch, helper = installed
+    env = environ(scratch)
+    slot = f"grafana@{name}"
+    script = old_script(scratch, "grafana@v61.sh", slot, scratch / f"backup/grafana/{name}")
+    text = script.read_text()
+    assert 'if ! DB="$(grafana_db_path kv-cont)"; then\n' in text
+    script.write_text(text.replace("kv-cont", name))
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text() and "KEEP=5\n" in script.read_text()
+    # another container in that line is an edit
+    script.write_text(text.replace("grafana_db_path kv-cont", "grafana_db_path other").replace("kv-cont", name))
+    refresh(helper, env)
+    assert slots(helper, env)[slot]["legacy"] == "edited"
+
+
+@pytest.mark.parametrize("last_mb,free_kb,slow,why", [
+    (40, 30_000, 0, "space"),   # the last one was bigger than what is left: not even begun
+    (40, 100_000, 0, None),
+    (0, 30_000, 0, None),       # nobody knows the size: taken as before
+    (0, 5_000, 1, "space"),     # and stopped when the disk runs out
+])
+def test_redis_does_not_fill_the_disk_of_docker(installed, last_mb, free_kb, slow, why):
+    """redis-cli writes an unpacked copy into /tmp of the container, and only the disk of the dumps was watched"""
+    scratch, helper = installed
+    tool(scratch, "docker", DOCKER)
+    tool(scratch, "df", f"""#!/bin/sh
+case "$*" in
+  *"/proc/"*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\noverlay 1000000 0 {free_kb} 0%% /\n' ;;
+  *) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000000 0 900000 0%% /\n' ;;
+esac
+""")
+    tool(scratch, "redis-cli", f"""#!/bin/sh
+echo "$*" >> {scratch}/redis.log
+printf 'REDIS0011 synthetic' > "$2"
+[ {slow} = 0 ] || sleep 20
+""")
+    env = environ(scratch, FX_PID=str(os.getpid()))
+    result = subprocess.run(["bash", str(helper), "dump-setup", "redis", "kv-cont"], capture_output=True, text=True,
+                            env={**env, "KV_DUMP_DIR": str(scratch / "backup"), "KV_DUMP_KEEP": "2"})
+    assert result.returncode == 0, result.stderr
+    out = scratch / "backup/redis/kv-cont"
+    old = out / "redis-20260101-000000.rdb.gz"
+    if last_mb:
+        old.write_bytes(gzip.compress(b"REDIS0011" + b"\0" * (last_mb << 20)))
+    result = run(scratch / "lib65/dumps.d/redis@kv-cont.sh", env)
+    state = scratch / "lib65/dumps.d/redis@kv-cont.error"
+    assert (result.returncode != 0, state.exists()) == (bool(why), bool(why)), result.stderr
+    if why:
+        assert state.read_text().split("\t")[1].strip() == why
+        assert (scratch / "redis.log").exists() == bool(slow)
+    assert len(list(out.glob("*.gz"))) == bool(last_mb) + (not why)
+
+
+# ---------------------------------------------------------------- names and dates
+
+@pytest.mark.parametrize("props", [True, False])
+def test_databases_whose_names_meet_in_one_file_name(installed, props):
+    """Two Cyrillic names of the same length, or a database called globals, ended every dump of the server"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    names = ["appdb", "a_b", "a b", "globals", "\u0441\u043a\u043b\u0430\u0434", "\u043a\u0430\u0441\u0441\u0430", "x\ny"]
+    listed = "".join("".join(f"\\{b:03o}" for b in n.encode()) + "\\000" for n in names)
+    tool(scratch, "psql", f"#!/bin/sh\ncase \"$*\" in *'select 1'*) echo 1 ;; *) printf '{listed}' ;; esac\n")
+    if not props:  # pg_dump -C says nothing: which file is whose must be there all the same
+        real = scratch / "bin/pg_dump"
+        real.rename(real.with_name("pg_dump.real"))
+        tool(scratch, "pg_dump", f'#!/bin/sh\ncase " $* " in *" -C "*) exit 1 ;; esac\nexec {real}.real "$@"\n')
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    out = scratch / "backup/pg/kv-cont"
+    for day in (1, 2, 3):  # with the names of 0.63
+        pg_run_dir(out, f"2026010{day}-000000")
+    result = run(scratch / "lib65/dumps.d/pg@kv-cont.sh", env)
+    assert result.returncode == 0, result.stderr
+    runs = sorted(p.name for p in out.iterdir())
+    assert len(runs) == 2 and runs[0] == "20260103-000000"  # the old ones go by KEEP as before
+    files = {p.name for p in (out / runs[1]).iterdir()} - {"globals.sql.gz", "create+databases.sql.gz"}
+    assert len(files) == len(names) and {"appdb.sql.gz", "a_b.sql.gz"} <= files
+    head = gzip.decompress((out / runs[1] / "create+databases.sql.gz").read_bytes()).decode()
+    told = dict(re.findall(r"^-- (\S+\.sql\.gz) is the database (.*)$", head, flags=re.M))
+    assert set(told) == files - {"appdb.sql.gz", "a_b.sql.gz"}
+    assert set(told.values()) == {"a b", "globals", names[4], names[5], "$'x\\ny'"}
+    assert ("CREATE DATABASE" in head) is props and ("createdb them" in head) is not props
+    assert b"-- roles" in gzip.decompress((out / runs[1] / "globals.sql.gz").read_bytes())
+
+
+def test_dumps_of_a_clock_that_ran_ahead_do_not_take_the_place_of_real_ones(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    out = scratch / "backup/pg/kv-cont"
+    for name in ("20260101-000000", "20260102-000000", "20990101-000000", "20990102-000000"):
+        pg_run_dir(out, name)
+    assert run(scratch / "lib65/dumps.d/pg@kv-cont.sh", env).returncode == 0
+    left = sorted(p.name for p in out.iterdir())
+    assert len(left) == 2 and left[0] == "20260102-000000" and not left[1].startswith("2099")
+
+
+# ---------------------------------------------------------------- setting the backup up
+
+def provision(scratch, helper, mode, *paths, full=False, url="rest:http://node-a:fake-http-word@203.0.113.9:64100/node-a",
+              cert="-", fail=""):
+    """cmd_provision of the real helper without the user, restic and the unit manager"""
+    code = helper.read_text(encoding="utf-8")
+    lib = scratch / "provision.sh"
+    lib.write_text(code[:code.rindex('case "${1:-}" in\n')] + """
+ensure_restic() { :; }
+backup_perms_maybe() { :; }
+metrics_dir_prepare() { :; }
+[ -z "${FX_FAIL:-}" ] || eval "$FX_FAIL() { return 2; }"
+[ -z "${FX_FULL:-}" ] || { trap '' XFSZ; ulimit -f 0; }
+cmd_provision "$@"
+""", encoding="utf-8")
+    (scratch / "restic").mkdir(exist_ok=True)
+    return subprocess.run(["bash", str(lib), url, "fake-repo-word",
+                           mode, "03:30", "1h", "-", cert, *map(str, paths)], capture_output=True, text=True, timeout=60,
+                          env=environ(scratch, FX_FULL="1" if full else "", FX_FAIL=fail))
+
+
+@pytest.mark.parametrize("mode,paths,added", [("include", ["/etc"], True), ("include", ["/etc", "@"], False),
+                                              ("exclude", ["/var/cache"], False)])
+def test_setting_the_backup_up_takes_the_enabled_dumps_along(installed, mode, paths, added):
+    scratch, helper = installed
+    pg_tools(scratch)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    result = provision(scratch, helper, mode, *[str(scratch) if p == "@" else p for p in paths])
+    assert result.returncode == 0, result.stderr
+    runner = (scratch / "etc/backup.sh").read_text()
+    assert (f'"{scratch}/backup"' in re.search(r"^INCLUDES_STR=.*$", runner, re.M).group()) is added
+    assert ("added for the database dumps" in result.stdout) is added
+
+
+def test_setting_the_backup_up_on_a_full_disk_keeps_the_old_one(installed):
+    """The env was opened for writing first: with it went the only copy of the repository password on the node"""
+    scratch, helper = installed
+    assert provision(scratch, helper, "include", "/etc").returncode == 0
+    files = [scratch / "etc/backup.env", scratch / "etc/backup.sh"]
+    before = [f.read_text() for f in files]
+    assert "fake-repo-word" in before[0]
+    result = provision(scratch, helper, "include", "/etc", "/home", full=True)
+    assert result.returncode != 0 and "OK" not in result.stdout
+    assert [f.read_text() for f in files] == before
+
+
+HTTPS, HTTP = (f"rest:{p}://node-a:fake-http-word@203.0.113.9:{n}/node-a" for p, n in (("https", 64101), ("http", 64100)))
+
+
+def cert(word):
+    return base64.b64encode(f"-----BEGIN CERTIFICATE-----\n{word}\n-----END CERTIFICATE-----\n".encode()).decode()
+
+
+@pytest.mark.parametrize("before,after", [((HTTPS, cert("one")), (HTTP, "-")), ((HTTP, "-"), (HTTPS, cert("one"))),
+                                          ((HTTPS, cert("one")), (HTTPS, cert("two")))])
+@pytest.mark.parametrize("fails", ["disk", "write_runner", "put_file"])
+def test_the_certificate_changes_together_with_the_address(installed, before, after, fails):
+    """The certificate was removed or replaced before the env was written: on a full disk the node was left
+    with https and no certificate for it, and the backup that had worked failed every night"""
+    scratch, helper = installed
+    ca, env, runner = scratch / "restic/backup-ca.pem", scratch / "etc/backup.env", scratch / "etc/backup.sh"
+
+    def state():
+        return [f.read_text() if f.exists() else None for f in (ca, env, runner)]
+
+    def rest():
+        return sorted(p.name for d in ("restic", "etc") for p in (scratch / d).iterdir())
+
+    result = provision(scratch, helper, "include", "/etc", url=before[0], cert=before[1])
+    assert result.returncode == 0, result.stderr
+    was, names = state(), rest()
+    assert (was[0] is not None) is before[0].startswith("rest:https") and ("--cacert" in was[2]) is (was[0] is not None)
+    result = provision(scratch, helper, "include", "/etc", url=after[0], cert=after[1], full=fails == "disk",
+                       fail="" if fails == "disk" else fails)
+    assert result.returncode != 0 and "OK" not in result.stdout and "mv: " not in result.stderr
+    assert state() == was and rest() == names
+    # and with room on the disk all three change
+    assert provision(scratch, helper, "include", "/etc", url=after[0], cert=after[1]).returncode == 0
+    now = state()
+    assert now[0] == (None if after[1] == "-" else base64.b64decode(after[1]).decode())
+    assert after[0] in now[1] and ("--cacert" in now[2]) is (now[0] is not None)
+
+
+def test_a_first_setup_that_did_not_fit_leaves_nothing_behind(installed):
+    scratch, helper = installed
+    result = provision(scratch, helper, "include", "/etc", url=HTTPS, cert=cert("one"), fail="write_runner")
+    assert result.returncode != 0
+    assert not (scratch / "etc/backup.env").exists() and not list((scratch / "restic").iterdir())

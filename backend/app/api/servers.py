@@ -1676,6 +1676,7 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
             # его сервису. Без бэкапа helper ставит свой суточный таймер, и копия остаётся на
             # самой ноде (k8s-c). configured — агент нашёл таймер бэкапа.
             noted = partial(BackupAudit, remarks=dump_reason.remarks(dump) if dump else [])
+            only = dump_reason.partial_line(code, dump) if dump else ""
             own_timer = not bk.get("configured")
             # На такой ноде сломанный дамп виден только по часам — тот же признак, что у
             # алерта backup_dump. Отсчёт от последнего отчёта ноды: у замолчавшей ноды файлы
@@ -1706,9 +1707,9 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                     kind="db_ok", subject=eng, gap=False, instance=inst,
                     detail=(f"{where_txt} — дамп снимается раз в сутки по своему таймеру, "
                             "копия только на этой ноде" if own_timer
-                            else f"{where_txt} — дамп снимает панель перед каждым бэкапом"),
+                            else f"{where_txt} — дамп снимает панель перед каждым бэкапом") + only,
                     note=("дамп раз в сутки по своему таймеру, копия только на ноде" if own_timer
-                          else "дамп перед каждым бэкапом"),
+                          else "дамп перед каждым бэкапом") + only,
                     dump_engine=code, can_dump=True, container=inst, pods=inst_pods[:4],
                 ))
                 continue
@@ -1732,9 +1733,9 @@ def _backup_coverage(server: Server, now: datetime | None = None) -> list[Backup
                         kind="db_ok", subject=eng, gap=False, instance=inst,
                         detail=(f"{where_txt} — дамп включён, первый снимется ночью по своему таймеру"
                                 if own_timer
-                                else f"{where_txt} — дамп включён, первый снимется в ближайший бэкап"),
+                                else f"{where_txt} — дамп включён, первый снимется в ближайший бэкап") + only,
                         note=("первый дамп снимется ночью по своему таймеру" if own_timer
-                              else "первый дамп снимется в ближайший бэкап"),
+                              else "первый дамп снимется в ближайший бэкап") + only,
                         dump_engine=code, can_dump=True, container=inst, pods=inst_pods[:4],
                     ))
                 continue
@@ -3907,6 +3908,40 @@ async def _orchestrate_enable_tls(session_factory, job_id: int, params: dict) ->
             pass
 
 
+async def _return_old_login(session_factory, params: dict, repopass: str, step) -> str:
+    """Клиент не настроился, а сервер бэкапов уже ждет новый пароль: прежний бэкап клиента получал бы
+    401, пока настройка не пройдет. Старый пароль лежит только у самого клиента, берем его оттуда и
+    возвращаем на сервер бэкапов. Хвост к сообщению задачи, "" - возвращать нечего."""
+    if params["create_only"]:
+        return ""  # репозиторий новый, прежнего пароля у него не было
+    lost = ". Сервер бэкапов уже ждет новый пароль: повторите настройку, иначе бэкапы клиента не пойдут"
+    cid = await _bcmd_create(session_factory, params["client_id"], "get_creds", {})
+    ok, out = await _bcmd_wait(session_factory, cid, 40)
+    if not ok:
+        # бэкап на клиенте панель не настраивала - терять нечего
+        return "" if "env not found" in (out or "") else lost
+    try:
+        url = re.search(r"^repo_url=(.*)$", base64.b64decode(out).decode(), re.M).group(1).strip()
+    except (ValueError, AttributeError):
+        return lost
+    m = re.fullmatch(r"rest:https?://([^:/@]+):([^:/@]+)@(\[[^]]+\]|[^:/@]+):\d+/([^/]+)/?", url)
+    if m is None or m[1] != params["name"] or m[4] != params["name"]:
+        return ""  # прежний бэкап идет в другой репозиторий, его пароль не менялся
+    if m[2] == params["hpass"]:
+        return ""  # новый пароль клиент уже записал
+    ok, _ = await step("old-login", params["bs_id"], "provision_client",
+                       {"name": params["name"], "hpass": m[2], "repopass": repopass,
+                        "client_ip": params["client_ip"], **params["retention"]}, 150)
+    if not ok:
+        return lost
+    if m[3].lower() not in params["bs_addrs"]:
+        # у сервера бэкапов сменился адрес (или это другой сервер): пароль на месте, а дойдет ли бэкап,
+        # отсюда не видно
+        return (f". Прежний пароль клиента возвращен, но его бэкап идет на {m[3]}, такого адреса у сервера "
+                "бэкапов сейчас нет: если адрес сменился, повторите настройку")
+    return ". Прежний бэкап клиента продолжает работать"
+
+
 async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None:
     """Фоновая оркестрация: короткие сессии на каждую операцию, обновляет job.steps/status.
     Провижининг долгий (caddy pull, restic install) → фронт поллит статус."""
@@ -3959,7 +3994,7 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
             if srv is not None:
                 srv.backup_repo = {"name": name, "bs": params["bs_id"]}
                 await s.commit()
-        ok, _ = await step("provision-client", params["client_id"], "provision",
+        ok, out = await step("provision-client", params["client_id"], "provision",
                            {"repo_url": repo_url, "repopass": repopass, "mode": params["mode"],
                             "schedule": params["schedule"], "paths": params["paths"], "delay": "1h",
                             # версию restic НЕ диктуем: её знает helper (RESTIC_TARGET_VER).
@@ -3967,7 +4002,14 @@ async def _orchestrate_setup(session_factory, job_id: int, params: dict) -> None
                             # restic, и панель тут же предлагала «обновить до 0.19.1».
                             "cacert_b64": cacert_b64}, 200)
         if not ok:
-            return await save("error", "не удалось настроить бэкап на клиенте")
+            # опоздавший агент еще может записать новый пароль, поэтому после таймаута не возвращаем
+            if "таймаут" in (out or ""):
+                tail = "" if create_only else (
+                    ". Клиент не ответил вовремя, а сервер бэкапов уже ждет новый пароль: если бэкап клиента "
+                    "теперь не проходит, повторите настройку")
+            else:
+                tail = await _return_old_login(session_factory, params, repopass, step)
+            return await save("error", "не удалось настроить бэкап на клиенте" + tail)
         await step("first-backup", params["client_id"], "run_now", {}, 60)
         await save("done", "бэкап настроен")
     except BaseException as e:  # noqa: BLE001 — ловим и CancelledError, чтобы не терять задачу молча
@@ -4057,7 +4099,7 @@ async def backup_setup(
         "client_id": client.id, "bs_id": bs.id, "bs_hostname": bs.hostname or "",
         "http_port": int(bs_rep.get("port") or 64100),
         "tls_port": int(bs_rep.get("tls_port") or 64101),
-        "name": name, "client_ip": client_ip, "server_ip": server_ip,
+        "name": name, "client_ip": client_ip, "server_ip": server_ip, "bs_addrs": backup_target.addrs(bs),
         "hpass": _gen_secret(), "repopass": _gen_secret(), "create_only": create_only,
         "mode": body.mode, "schedule": body.schedule, "paths": paths, "tls": body.tls,
         "retention": {"keep_last": body.keep_last, "keep_daily": body.keep_daily,

@@ -23,6 +23,7 @@ from app.collector import (
     archived_repo,
     bsrv_extra,
     old_groups,
+    prune_broken,
     prune_off,
     prune_problems,
     renamed_to,
@@ -175,8 +176,9 @@ def script_fix(repo: str, r: dict, ver: tuple[int, ...] = ()) -> list[dict]:
     ]
 
 
-def prune_fix(repo: str, kind: str) -> list[dict]:
-    """Чистка репозитория не работает: не открывает его, падает, пропущена или не запускается."""
+def prune_fix(repo: str, kind: str, r: dict | None = None, ver: tuple[int, ...] = ()) -> list[dict]:
+    """Чистка репозитория не работает: не открывает его, падает, пропущена, не запускается или ее
+    испортил полный диск. r и ver нужны только для шага "что удалит первая чистка"."""
     if not _NAME.match(repo):
         return []
     log = f"{LOG_DIR}/restic-prune-{repo}.log"
@@ -189,6 +191,15 @@ def prune_fix(repo: str, kind: str) -> list[dict]:
         return [{"id": "prune_log", "cmd": f"sudo tail -n 40 {log}"}, run]
     if kind == "skipped":
         return [{"id": "prune_policy", "cmd": f"sudo grep -n '^KEEP=' {script}\nsudoedit {script}"}, run]
+    if kind == "broken":
+        # целая копия рядом есть - regen-prune возьмет политику из нее, нет - ее вписывает владелец
+        return [{"id": "prune_regen", "cmd": f"{HELPER} regen-prune"},
+                {"id": "prune_keep", "cmd": f"sudoedit {script}\n{HELPER} regen-prune"}, run]
+    if kind in ("unsure", "cron_cut"):
+        # helper сам не включает: сверить политику, посмотреть, что удалит чистка, и решить
+        return [{"id": f"prune_{kind}", "cmd": f"cat /etc/cron.d/kervax-prune-{repo}\nsudo grep -n '^KEEP=' {script}"},
+                *off_fix(repo, r or {}, ver)[:2],
+                {"id": "prune_leave", "alt": True, "cmd": f"{HELPER} prune-off {repo}"}]
     if kind == "idle":
         return [{"id": "prune_cron", "cmd": f"cat /etc/cron.d/kervax-prune-{repo}\n"
                                             f"sudo grep -h 'restic-prune-{repo}' /var/log/syslog /var/log/cron 2>/dev/null | tail -n 3"},
@@ -308,7 +319,7 @@ def view(s, now: datetime) -> dict | None:
     # чистку выключили (helper 0.34): решение, а не поломка, в ротацию и алерты не идет. Бэкапы туда
     # идут (live) - репозиторий растет без чистки, это отдельный пункт с шагами включить; архив или
     # бэкапов давно нет - просто строка "выключена", чистить там нечего
-    for name in sorted(n for n in obs if prune_off(ext, n)):
+    for name in sorted(n for n in obs if prune_off(ext, n) and not prune_broken(ext, n)):
         if not _NAME.match(name):
             continue
         o = obs[name]
@@ -324,5 +335,5 @@ def view(s, now: datetime) -> dict | None:
             out["hand"].append({"repo": name, "fix": hand_fix(name)})
     # те же репозитории, что bsrv_prune и алерт backup_prune
     for name, (kind, why) in sorted(prune_problems(bs, ext, now, set(s.backup_repo_mutes or []), arch).items()):
-        out["prune"].append({"repo": name, "kind": kind, "why": why, "fix": prune_fix(name, kind)})
+        out["prune"].append({"repo": name, "kind": kind, "why": why, "fix": prune_fix(name, kind, stats.get(name), ver)})
     return out

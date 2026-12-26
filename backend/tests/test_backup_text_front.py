@@ -91,6 +91,12 @@ def _servers() -> list[Server]:
                         {"engine": "pg", "container": "pg-wait", "files": 0, "enabled_ts": NOW - 60},
                         {"engine": "pg", "container": "pg-old", "files": 2, "last_ts": NOW - 5 * 86400}]})
     local.last_seen = None
+    # дампы без данных: схема ClickHouse и определения RabbitMQ
+    partial = [_docker([_running("ch-dumped", "clickhouse/clickhouse-server:26"), _running("mq-dumped", "rabbitmq:4")],
+                       bk={"present": True, "manageable": True, "configured": conf, "last_backup_ts": NOW - 600, "dumps": [
+                           {"engine": "ch", "container": "ch-dumped", "files": 1, "last_ts": NOW - 3600},
+                           {"engine": "rabbitmq", "container": "mq-dumped", "files": 0, "enabled_ts": NOW - 60}]})
+               for conf in (True, False)]
 
     # нативная база: место запуска PostgreSQL не подтверждено, процесс на хосте
     native = _docker([], db_engines=["PostgreSQL", "Redis", "Qdrant"],
@@ -128,7 +134,7 @@ def _servers() -> list[Server]:
     down.last_report["kube"]["cronjobs"] = [
         {"ns": "db", "name": "mariadb-backup", "image": "mariadb:11", "schedule": "0 3 * * *"}]
     return [plain, fresh, old_helper_docker, with_backup, local, native, kube, old_helper, no_access, no_forward,
-            not_ready, down, custom_server()]
+            not_ready, down, custom_server(), *partial]
 
 
 def backend_texts() -> list[str]:
@@ -166,6 +172,15 @@ def backend_texts() -> list[str]:
                collector._DUMP_REASON_LOCAL]
     template = settings_store.SERVER_ALERT_KINDS["backup_dump"][1]
     out += reasons + [template.format(engines="pg@db-main, mysql", reason=r) for r in reasons]
+    # скрипт чистки на сервере бэкапов испорчен полным диском
+    broken = {"repos": {f"repo-{n}": {"cleaner": "script", "prune_broken": n} for n in (1, 2, 3)}}
+    out += [why for _kind, why in collector.prune_problems({"repos": [{"name": n} for n in broken["repos"]]}, broken, now).values()]
+    # настройка клиента не прошла: что стало с его прежним паролем (servers._orchestrate_setup)
+    out += ["не удалось настроить бэкап на клиенте" + tail for tail in (
+        ". Прежний пароль клиента возвращен, но его бэкап идет на 192.0.2.99, такого адреса у сервера бэкапов сейчас "
+        "нет: если адрес сменился, повторите настройку",
+        ". Клиент не ответил вовремя, а сервер бэкапов уже ждет новый пароль: если бэкап клиента теперь не проходит, "
+        "повторите настройку")]
     # свой бэкап ноды: cron, таймер systemd и задания из метрик
     for kind in ("cron", "systemd", "metrics"):
         v = custom_backups.CustomBackupOut.model_construct(kind=kind, name="pg-dump", schedule="")
@@ -210,7 +225,8 @@ def test_texts_cover_every_branch():
                  "полный снапшот Qdrant",
                  "смонтированная ФС с данными", "данные контейнера «app»", "том kubernetes «data-a» (10Gi)",
                  "тома вне ноды (csi × 2, nfs × 1)", "реплики/MirrorMaker", "grafana.db / API дашбордов",
-                 "дамп снят без процедур", "изменен руками", "каталог дампов не входит",
+                 "дамп снят без процедур", "изменен руками", "перед каждым бэкапом: только схема",
+                 "ближайший бэкап: только определения", "пустой или обрезан", "каталог дампов не входит",
                  "каталог данных (persistent volume)", "дамп не обновляется: pg@db-main"):
         assert part in texts, part
 
@@ -228,6 +244,9 @@ def test_backup_texts_spot_check(translated):
     assert translated[why["space"]] == ("the dump was not taken: the disk is almost out of space, "
                                         "the earlier dumps are intact")
     assert translated["свой бэкап: pg-dump (таймер)"] == "own backup: pg-dump (timer)"
+    assert translated["скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются"] == (
+        "the cleanup script was damaged when the disk ran out of space: snapshots are not removed")
+    assert all(not re.search("[а-яё]", translated[why], re.I) for _kind, why in collector._PRUNE_BROKEN.values())
 
 
 def test_dump_downtime_has_english():

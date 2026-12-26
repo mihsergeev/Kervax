@@ -24,6 +24,9 @@ const fmtWhen = (ts: number, t: (s: string, p?: Record<string, string | number>)
     : t('{n} д назад', { n: Math.round(h / 24) })
 }
 
+// скрипт дампа писал или правил владелец (app/dump_reason.py _OWN_SCRIPT)
+const ownScript = (d?: DumpStat) => ['edited', 'foreign', 'unsafe'].includes(d?.legacy || '')
+
 // Блок «Покрытие» вынесен из BackupsPage в отдельный файл: он показывается И в модалке
 // бэкапа, И на детали сервера. Раньше жил только в модалке клиента — у ноды без бэкапа
 // (или у бэкап-сервера) находки показать было негде, и пункт с главной вёл в никуда.
@@ -376,6 +379,13 @@ export function CoverageAudit({ server: s, canManage, onChanged, onSchedule, bar
         )}
         {x.dump_engine === 'mongo' && (d || cfgFor === cfgKey) && (
           <div className="cov-full small muted">{t('MongoDB: replica set снимается с oplog, восстановление с --oplogReplay. Для standalone приостановите запись на время дампа. Шардированные кластеры не поддерживаются.')}</div>
+        )}
+        {/* в своем скрипте владельца может сниматься и больше, про него не говорим */}
+        {x.dump_engine === 'ch' && (d || cfgFor === cfgKey) && !ownScript(d) && (
+          <div className="cov-full small muted">{t('ClickHouse: снимается только схема (базы, таблицы, представления). Данные таблиц бэкапьте отдельно.')}</div>
+        )}
+        {x.dump_engine === 'rabbitmq' && (d || cfgFor === cfgKey) && !ownScript(d) && (
+          <div className="cov-full small muted">{t('RabbitMQ: снимаются только определения (очереди, пользователи, политики). Сообщений в дампе нет.')}</div>
         )}
         {side !== 'paused' && d?.skipped && (
           <div className="cov-full form-error small">
