@@ -1,0 +1,54 @@
+# Written by the Kervax quickstart: a repeated run rewrites this file to update caddy.
+# A file with any line of your own is left alone (the run warns about it instead).
+services:
+  caddy:
+    image: local/kervax-caddy-docker-proxy:2.11.9
+    pull_policy: build
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM caddy:2.11.9-builder-alpine@sha256:9b3b78b3c3217d80a9c3b1ed0bef225f88a08b13b6ab49d2acb9c25236ce2d8b AS xcaddy
+        FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
+        COPY --from=xcaddy /usr/bin/xcaddy /usr/bin/xcaddy
+        RUN GOTOOLCHAIN=local xcaddy build v2.11.9 --output /out/caddy \
+              --with github.com/lucaslorentz/caddy-docker-proxy/v2@v2.13.1 \
+              --replace golang.org/x/net=golang.org/x/net@v0.65.0 \
+              --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0
+        FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        RUN apk upgrade --no-cache
+        COPY --from=build /out/caddy /usr/bin/caddy
+        CMD ["caddy", "docker-proxy"]
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      CADDY_INGRESS_NETWORKS: caddy
+      DOCKER_HOST: tcp://docker-api:2375
+    volumes:
+      - ./data:/data
+    networks: [caddy, docker-api]
+    depends_on: [docker-api]
+  docker-api:
+    image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
+    restart: unless-stopped
+    user: "65534:988"
+    read_only: true
+    mem_limit: 64M
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    command:
+      - -loglevel=warn
+      - -listenip=0.0.0.0
+      - -allowfrom=caddy
+      - -shutdowngracetime=5
+      - -watchdoginterval=600
+      - -stoponwatchdog
+      - -allowHEAD=/_ping
+      - -allowGET=/(v[0-9]+\.[0-9]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)
+networks:
+  caddy:
+    external: true
+  docker-api:
+    internal: true

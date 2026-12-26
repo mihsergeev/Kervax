@@ -883,63 +883,50 @@ def test_quickstart_rerun_updates_its_own_caddy(name, tmp_path):
     assert (c / "compose.yml").read_text() == new and not (c / "compose.yml.new").exists()
 
 
-# Строки шаблона, которые писали прошлые выпуски quickstart (сборка caddy из исходников):
-# 19.11.2026 (Go 1.27.4) и 17.12.2026 (Go 1.27.5). Их файл - тоже свой: повторный запуск
-# его обновляет, а не оставляет с предупреждением о чужом caddy.
-PREV_CADDY_LINES = {
-    "2026-11": [
-        ("caddy:2.11.9-builder-alpine@", "caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy"),
-        ("golang:", "golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build"),
-        ("--replace golang.org/x/net=", "--replace golang.org/x/net=golang.org/x/net@v0.62.0"),
-        ("--replace github.com/klauspost/compress=", None),
-        ("wollomatic/socket-proxy:", "wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848"),
-    ],
-    "2026-12": [
-        ("caddy:2.11.9-builder-alpine@", "caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS xcaddy"),
-        ("--replace golang.org/x/net=", "--replace golang.org/x/net=golang.org/x/net@v0.64.0 \\"),
-        ("--replace github.com/klauspost/compress=", "--replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2"),
-        ("wollomatic/socket-proxy:", "wollomatic/socket-proxy:1.13.2@sha256:ff95d6ff6c27853005ef85eb8f4ab5923dc3d2f1e055f98fb6aeeaceec3fe848"),
-    ],
-    # 1.8.220
-    "2026-12-23": [
-        ("--replace github.com/klauspost/compress=", "--replace github.com/klauspost/compress=github.com/klauspost/compress@v1.21.0"),
-    ],
-}
+# Файлы caddy, какими их записали выпуски: fixtures/caddy/<первый выпуск с этим текстом>-<начало sha256>.yml, последний -
+# нынешний шаблон. Готовые файлы, а не замена строк в шаблоне: так не видно строку, которую сменили и забыли
+CADDY_FILES = sorted((ROOT / "backend/tests/fixtures/caddy").glob("*.yml"), key=lambda p: tuple(map(int, p.name.split("-")[0].split("."))))
 
 
-# строк этих выпуск 1.8.221 еще не писал: номер недели, ротация логов, чистка кэша Go
-NEW_CADDY_LINES = ("      args:", "        DEPS_EPOCH:", "      labels:", "        kervax.deps-epoch:", "        ARG DEPS_EPOCH",
-                   "    logging: {driver", "              go clean -cache")
-
-
-def _prev_caddy(name: str, when: str) -> str:
-    out = []
-    for line in _caddy_template(name).replace("__PORTS__", '["0.0.0.0:80:80", "0.0.0.0:443:443"]') \
-            .replace("__DGID__", "988").splitlines():
-        if line.startswith(NEW_CADDY_LINES):
-            continue
-        for key, old in PREV_CADDY_LINES[when]:
-            if key in line:
-                line = None if old is None else line[:line.index(key)] + old
-                break
-        if line is not None:
-            out.append(line)
-    return "\n".join(out) + "\n"
+def test_every_caddy_file_of_quickstart_is_kept_as_it_was_written():
+    """Сменилась строка шаблона - рядом с прежними файлами появляется новый, прежние остаются: по ним видно, что caddy
+    установленных панелей скрипт все еще считает своим."""
+    for f in CADDY_FILES:
+        assert f.stem.split("-")[1] == hashlib.sha256(f.read_bytes()).hexdigest()[:8], f"{f.name}: файл выпуска не правят, а добавляют новый"
+    assert len(CADDY_FILES) >= 11
+    now = _caddy_template("quickstart.sh").replace("__PORTS__", '["80:80", "443:443"]').replace("__DGID__", "988")
+    assert CADDY_FILES[-1].read_text(encoding="utf-8") == now, (
+        "шаблон caddy изменился: добавьте его файлом fixtures/caddy/<выпуск>-<sha256>.yml, а прежние строки - в OLD функции caddy_ours")
 
 
 @posix
 @pytest.mark.parametrize("name", QUICKSTARTS)
-@pytest.mark.parametrize("when", sorted(PREV_CADDY_LINES))
-def test_quickstart_rerun_updates_caddy_of_a_previous_release(name, when, tmp_path):
-    prev = _prev_caddy(name, when)
-    assert prev != _caddy_template(name)
-    c = _caddy_dir(tmp_path, prev)
-    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()}
-    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+def test_quickstart_knows_the_caddy_file_of_every_release(name, tmp_path):
+    """Было: у шаблона сменился digest golang, а прежней строки в OLD нет - caddy выпусков 1.8.211-1.8.224 стал чужим."""
+    s = (ROOT / "ops" / name).read_text(encoding="utf-8")
+    ours = s[s.index("caddy_template() {"):s.index("\n}\n", s.index("caddy_ours() {")) + 3]
+    c = _caddy_dir(tmp_path, "")
+    lost = []
+    for f in CADDY_FILES:
+        for ports in ('["80:80", "443:443"]', '["0.0.0.0:80:80", "0.0.0.0:443:443"]'):
+            (c / "compose.yml").write_text(f.read_text(encoding="utf-8").replace('["80:80", "443:443"]', ports).replace(":988", ":104"))
+            r = subprocess.run(["sh", "-c", ours + "caddy_ours"], env={**os.environ, "CADDY_DIR": c.as_posix()}, timeout=60)
+            lost += [f.name] if r.returncode else []
+    assert not lost
+
+
+@posix
+@pytest.mark.parametrize("running", [True, False], ids=["running", "stopped"])
+@pytest.mark.parametrize("prev", [p for p in CADDY_FILES[:-1] if p.name.startswith("1.8.")], ids=lambda p: p.stem)
+def test_quickstart_rerun_updates_caddy_of_a_previous_release(prev, running, tmp_path):
+    c = _caddy_dir(tmp_path, prev.read_text(encoding="utf-8"))
+    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix()} | ({} if running else {"NO_CADDY": "1"})
+    r, d, log = _quickstart("quickstart.sh", tmp_path, [], env_extra=extra)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "WARNING: caddy-docker-proxy" not in r.stdout and "ВНИМАНИЕ: caddy-docker-proxy" not in r.stdout
+    assert "WARNING: caddy-docker-proxy" not in r.stdout
     assert _caddy_rebuilt(c, log)
-    assert (c / "compose.yml").read_text() != prev and "__" not in (c / "compose.yml").read_text()
+    now = (c / "compose.yml").read_text(encoding="utf-8")
+    assert "__" not in now and all(line in now for line in _caddy_template("quickstart.sh").splitlines() if "__" not in line)
 
 
 @posix

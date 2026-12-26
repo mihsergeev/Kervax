@@ -1,0 +1,34 @@
+services:
+  caddy:
+    image: lucaslorentz/caddy-docker-proxy:2.10-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      CADDY_INGRESS_NETWORKS: caddy
+      DOCKER_HOST: tcp://docker-api:2375
+    volumes:
+      - ./data:/data
+    networks: [caddy, docker-api]
+    depends_on: [docker-api]
+  docker-api:
+    image: wollomatic/socket-proxy:1
+    restart: unless-stopped
+    user: "65534:988"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    command:
+      - -loglevel=warn
+      - -listenip=0.0.0.0
+      - -allowfrom=caddy
+      - -shutdowngracetime=5
+      - -allowHEAD=^/_ping$$
+      - -allowGET=^/(v[0-9.]+/)?(_ping|version|info|events|containers/json|networks(/[a-zA-Z0-9_.-]+)?)$$
+networks:
+  caddy:
+    external: true
+  docker-api:
+    internal: true
