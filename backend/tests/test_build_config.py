@@ -151,6 +151,36 @@ def test_backend_tests_in_ci_do_not_skip_for_a_missing_tool():
     assert re.search(r"for i in 1 2 3; do sudo apt-get update[^\n]*&& break; sleep \d+; done", runs)
 
 
+def test_ci_runs_every_part_of_the_suite():
+    """Части - из матрицы, их число - в проверке, что вместе они дают весь набор: одно без другого не меняется."""
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["backend"]
+    parts = [p for p in job["strategy"]["matrix"]["part"] if p != "checks"]
+    assert parts == [f"{i}/{len(parts)}" for i in range(1, len(parts) + 1)]
+    tests = next(step for step in job["steps"] if step.get("name") == "Tests")
+    assert tests["env"]["KERVAX_TEST_PART"] == "${{ matrix.part }}"
+    check = next(step for step in job["steps"] if step.get("name") == "Every test is in one part")
+    assert check["run"] == f"python tests/parts.py --check {len(parts)}"
+
+
+def test_parts_take_every_file_once_and_are_close_in_time():
+    from tests import parts
+
+    names = [f"test_{i}.py" for i in range(40)] + ["test_new.py"]
+    seconds = {f"test_{i}.py": 1 + i * i % 90 for i in range(40)}
+    out = parts.split(names, seconds, 3)
+    assert sorted(n for p in out for n in p) == sorted(names)  # и новый файл без времени
+    assert out == parts.split(names[::-1], seconds, 3)  # процессы xdist делят одинаково
+    load = [sum(seconds.get(n, 0) for n in p) for p in out]
+    assert max(load) - min(load) <= max(seconds.values())
+    # настоящие файлы и записанное время
+    real = [parts.files_of(f"{i}/3") for i in (1, 2, 3)]
+    here = sorted(p.name for p in (ROOT / "backend/tests").glob("test_*.py"))
+    assert sorted(n for p in real for n in p) == here
+    for wrong in ("0/3", "4/3", "3", "a/b", "1/3 "):
+        with pytest.raises(ValueError):
+            parts.files_of(wrong)
+
+
 def test_required_tools_cover_every_tool_the_tests_look_for():
     """Список conftest.REQUIRED_TOOLS собран руками: новая утилита в which(...) теста без строки в нем
     снова ушла бы в тихий skip. Имена берутся из кода тестов: which("x"), кортежи утилит рядом с which

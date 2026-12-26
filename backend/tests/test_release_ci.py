@@ -49,10 +49,10 @@ class API:
 
 def test_exact_commit_reuses_all_successful_main_jobs():
     receipt = gate.verify(API(), REPO, SHA, NOW)
-    assert receipt['sha'] == SHA and receipt['run_id'] == 100 and receipt['jobs'] == len(gate.REQUIRED) == 8
+    assert receipt['sha'] == SHA and receipt['run_id'] == 100 and receipt['jobs'] == len(gate.REQUIRED) == 14
 
 
-@pytest.mark.parametrize('backend', ['backend (3.12)', 'backend (3.15)'])
+@pytest.mark.parametrize('backend', ['backend (3.12, checks)', 'backend (3.15, checks)'])
 @pytest.mark.parametrize('state', ['missing', 'skipped'])
 def test_host_source_security_checks_cannot_be_omitted(backend, state):
     api = API()
@@ -171,7 +171,7 @@ def test_workflow_keeps_full_ci_and_release_image_scans_without_a_second_suite()
 
 
 def test_every_job_of_the_workflow_is_registered_under_the_name_github_gives_it():
-    """Имя job в матрице GitHub собирает сам. Новый шаг проверки без строки в REQUIRED - падение."""
+    """Имя job в матрице GitHub собирает сам. Шаги, которые в этом job пропускает условие, требовать нельзя."""
     jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))['jobs']
     names = {}
     for key, job in jobs.items():
@@ -179,7 +179,9 @@ def test_every_job_of_the_workflow_is_registered_under_the_name_github_gives_it(
         rows = matrix.get('include') or [dict(zip(matrix, row)) for row in product(*matrix.values())]
         for row in rows:
             names[f"{key} ({', '.join(row.values())})" if row else key] = [
-                step['name'] for step in job['steps'] if 'name' in step]
+                step['name'] for step in job['steps'] if 'name' in step and (
+                    'if' not in step or 'matrix.part' not in step['if']
+                    or (row['part'] == 'checks') == (step['if'] == "matrix.part == 'checks'"))]
     assert set(names) == set(gate.REQUIRED)
     # подготовка (установка, сборка фронта для тестов) видна по следующим шагам; остальные шаги - проверки
     setup = {'Install', 'Install frontend', 'Install test tools'}

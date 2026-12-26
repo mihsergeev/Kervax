@@ -177,6 +177,16 @@ def _awk_is_mawk() -> bool:
     return (r.stdout + r.stderr).lstrip().startswith("mawk")
 
 
+def pytest_ignore_collect(collection_path, config):
+    """KERVAX_TEST_PART=2/3: только файлы этой части полного набора (tests/parts.py)."""
+    part = os.environ.get("KERVAX_TEST_PART")
+    if part and collection_path.name.startswith("test_") and collection_path.suffix == ".py":
+        from tests.parts import files_of
+
+        return True if collection_path.name not in files_of(part) else None
+    return None
+
+
 def pytest_sessionstart(session):
     if os.environ.get("KERVAX_REQUIRE_TOOLS") != "1":
         return
