@@ -1156,8 +1156,24 @@ const PARTS: Rule[] = [
 
 const CYR = /[а-яё]/i
 
+// Почти тысяча правил на строку, а в ответе на 300 серверов тысячи строк, и почти все одинаковые:
+// без памяти английская панель занимала вкладку больше чем на секунду на каждый опрос. Предел - чтобы
+// вкладка, открытая неделями, не копила строки с меняющимися числами
+export const SEEN_MAX = 5000
+const seen = new Map<string, string>()
+export const seenSize = () => seen.size
+
 export function trBackend(s: string): string {
   if (!CYR.test(s)) return s
+  const known = seen.get(s)
+  if (known !== undefined) return known
+  const out = translate(s)
+  if (seen.size >= SEEN_MAX) seen.clear()
+  seen.set(s, out)
+  return out
+}
+
+function translate(s: string): string {
   // хвост после "↳" - строка лога приложения, ее не трогаем и по ней не судим
   const cut = s.indexOf('↳')
   const head = cut >= 0 ? s.slice(0, cut) : s
