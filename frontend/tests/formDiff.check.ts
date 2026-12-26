@@ -3,6 +3,7 @@
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
+import { saveQueueOver } from '../src/queueOver'
 import { afterSave, alertPatch, chatStays, goneRoutes, type AlertForm } from '../src/alertForm'
 import { ApiError, checkToForm, checksOverview, noAnswer, type AllowEntry, type CheckForm, type Server } from '../src/api'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
@@ -406,9 +407,21 @@ const turn = async () => {
   return { tab: [before, during, guards], out, one: log.filter((x) => !x.startsWith('x')).join(' '), other: log.indexOf('x.') < log.indexOf('a.') }
 }
 
-Promise.all([clip(), overview(), turn()]).then(([clipboard, ov, turns]) =>
+// порог очереди: на сервере уже есть порог из другой вкладки, а две быстрые правки не теряют друг друга
+const queueOver = async () => {
+  let stored: Record<string, number> = { 'Redis//mail': 7 }
+  const wait = () => new Promise((r) => setTimeout(r, 5))
+  const api = {
+    get: async () => { const now = { ...stored }; await wait(); return { queue_alert_over: now } },
+    put: async (_id: number, body: { queue_alert_over: Record<string, number> }) => { await wait(); stored = body.queue_alert_over },
+  }
+  await Promise.all([saveQueueOver(3, 'Redis//orders', 5, api), saveQueueOver(3, 'Redis//push', 0, api)])
+  return stored
+}
+
+Promise.all([clip(), overview(), turn(), queueOver()]).then(([clipboard, ov, turns, queues]) =>
   console.log(JSON.stringify({
-    server, monitor, alerts, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
+    queues, server, monitor, alerts, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

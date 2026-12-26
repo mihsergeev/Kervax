@@ -3,7 +3,6 @@ import { activateHomeRow } from './homeKeyboard'
 import { createPortal } from 'react-dom'
 import {
   ApiError,
-  getServer,
   knownHosts,
   listServers,
   snoozeServerAlert,
@@ -30,6 +29,7 @@ import {
 import { LlmSection } from './Gpu'
 import { uiLocale, useI18n } from './i18n'
 import { inTurn } from './inTurn'
+import { saveQueueOver } from './queueOver'
 import { readPref, savePref } from './localPref'
 import { usePoll } from './poll'
 import { blurField, useEscape, useEscapeHold } from './useEscape'
@@ -1907,7 +1907,7 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
   const write = (send: () => Promise<unknown>) => {
     setBusy(true)
     setSaveErr(null)
-    inTurn(s.id, send)
+    send()
       .then(onChanged)
       .catch((e) => {
         setSaveErr(e instanceof Error ? e.message : t('Ошибка'))
@@ -1915,13 +1915,8 @@ function ServerServicesModal({ srv, onClose, onChanged, initialSec, initialServi
       })
       .finally(() => setBusy(false))
   }
-  const save = (body: Parameters<typeof updateServer>[1]) => write(() => updateServer(s.id, body))
-  // Порог одной очереди. Записывается словарь всех порогов, поэтому он берется с сервера прямо перед
-  // записью: в последнем опросе может не быть порога, который только что задали в другом месте
-  const saveOver = (key: string, depth: number) => write(async () => {
-    const now = (await getServer(s.id)).queue_alert_over ?? {}
-    return updateServer(s.id, { queue_alert_over: { ...now, [key]: depth } })
-  })
+  const save = (body: Parameters<typeof updateServer>[1]) => write(() => inTurn(s.id, () => updateServer(s.id, body)))
+  const saveOver = (key: string, depth: number) => write(() => saveQueueOver(s.id, key, depth))
   const web = srv.items.filter((it) => it.web)
   const siteList = [...new Set(web.flatMap((it) => it.sites ?? []))]
   const missing = missingSites(siteList, sites)

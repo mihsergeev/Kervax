@@ -47,10 +47,9 @@ def test_alerts_form_does_not_drop_chats_added_elsewhere(result):
     assert a["stays"] == [True, True, False]
 
 
-def test_queue_threshold_is_put_over_the_stored_ones():
+def test_queue_threshold_is_put_over_the_stored_ones(result):
     """Порог одной очереди писался словарем из последнего опроса и стирал порог, заданный в другой вкладке"""
-    text = src("ServicesPage.tsx")
-    assert "(await getServer(s.id)).queue_alert_over" in text and "inTurn(s.id, send)" in text
+    assert result["queues"] == {"Redis//mail": 7, "Redis//orders": 5, "Redis//push": 0}
 
 
 def test_cleared_number_is_not_silently_kept():
