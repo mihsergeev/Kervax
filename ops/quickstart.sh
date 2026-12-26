@@ -57,6 +57,11 @@ NO_DUMP=0
 REPO=https://github.com/mihsergeev/Kervax.git
 CADDY_DIR="${KERVAX_CADDY_DIR:-/srv/caddy}"
 
+# compose takes a variable of the shell over the same line of .env, and this script goes by .env alone: KERVAX_VERSION
+# left there would start other images than the ones written into .env. The other two are compared with .env below
+ENV_LIST=${COMPOSE_FILE:-}; ENV_PROJECT=${COMPOSE_PROJECT_NAME:-}
+unset KERVAX_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain) DOMAIN="$2"; shift 2 ;;
@@ -153,6 +158,11 @@ esac
 # A panel published without caddy (behind a proxy of your own, or straight on a port) has no compose.caddy.yml
 # in COMPOSE_FILE. This script would add it: caddy takes 80/443 and the port of the panel closes.
 OLD_LIST=$(env_get COMPOSE_FILE)
+if [ -f "$DIR/.env" ] && [ -n "$ENV_LIST" ] && [ "$ENV_LIST" != "$OLD_LIST" ]; then
+    die "COMPOSE_FILE=$ENV_LIST is set in the environment, and $DIR/.env has ${OLD_LIST:-no such line}. This script goes by .env:
+  files named only in the environment (another place of the database, say) would be left out. Nothing was changed.
+  If the panel runs with them: write COMPOSE_FILE=$ENV_LIST into $DIR/.env. If not: unset COMPOSE_FILE. Then run this again"
+fi
 case "$OLD_LIST" in
     *[!A-Za-z0-9._/:@+=,-]*) die "COMPOSE_FILE in $DIR/.env has characters this script cannot pass on: $OLD_LIST
   Use plain file names separated by colons. Nothing was changed" ;;
@@ -229,6 +239,12 @@ esac
 # data stayed in the first directory. Checked before anything is changed.
 name=$(env_get COMPOSE_PROJECT_NAME)
 [ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
+if [ -f "$DIR/.env" ] && [ -n "$ENV_PROJECT" ] && [ "$ENV_PROJECT" != "$name" ]; then
+    die "COMPOSE_PROJECT_NAME=$ENV_PROJECT is set in the environment, and by $DIR/.env the project is '$name'. This script goes by
+  .env and would start the panel under that name, next to the containers of the other one. Nothing was changed.
+  If the panel runs as '$ENV_PROJECT': add the line COMPOSE_PROJECT_NAME=$ENV_PROJECT to $DIR/.env.
+  If not: unset COMPOSE_PROJECT_NAME. Then run this again"
+fi
 other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
     --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | grep . | sort -u || true)
 here=$(readlink -f "$DIR" || echo "$DIR")

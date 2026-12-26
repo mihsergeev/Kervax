@@ -57,6 +57,11 @@ NO_DUMP=0
 REPO=https://github.com/mihsergeev/Kervax.git
 CADDY_DIR="${KERVAX_CADDY_DIR:-/srv/caddy}"
 
+# compose ставит переменную оболочки выше такой же строки .env, а скрипт смотрит только в .env: забытая KERVAX_VERSION
+# запустила бы не те образы, что записаны в .env. Две другие сверяются с .env ниже
+ENV_LIST=${COMPOSE_FILE:-}; ENV_PROJECT=${COMPOSE_PROJECT_NAME:-}
+unset KERVAX_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain) DOMAIN="$2"; shift 2 ;;
@@ -153,6 +158,11 @@ esac
 # У панели без caddy (за своим прокси или прямо на порту) в COMPOSE_FILE нет compose.caddy.yml. Этот скрипт
 # добавил бы его: caddy занимает 80/443, а порт панели закрывается.
 OLD_LIST=$(env_get COMPOSE_FILE)
+if [ -f "$DIR/.env" ] && [ -n "$ENV_LIST" ] && [ "$ENV_LIST" != "$OLD_LIST" ]; then
+    die "в окружении задано COMPOSE_FILE=$ENV_LIST, а в $DIR/.env - ${OLD_LIST:-такой строки нет}. Скрипт смотрит в .env:
+  файлы, названные только в окружении (например, другое место базы), в запуск не попали бы. Ничего не изменено.
+  Если панель работает с ними: впишите COMPOSE_FILE=$ENV_LIST в $DIR/.env. Если нет: unset COMPOSE_FILE. И запустите снова"
+fi
 case "$OLD_LIST" in
     *[!A-Za-z0-9._/:@+=,-]*) die "в COMPOSE_FILE в $DIR/.env есть символы, которые скрипт не может передать дальше: $OLD_LIST
   Оставьте простые имена файлов через двоеточие. Ничего не изменено" ;;
@@ -229,6 +239,12 @@ esac
 # первом каталоге. Проверяется до любых изменений.
 name=$(env_get COMPOSE_PROJECT_NAME)
 [ -n "$name" ] || name=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
+if [ -f "$DIR/.env" ] && [ -n "$ENV_PROJECT" ] && [ "$ENV_PROJECT" != "$name" ]; then
+    die "в окружении задано COMPOSE_PROJECT_NAME=$ENV_PROJECT, а по $DIR/.env проект называется '$name'. Скрипт смотрит в
+  .env и запустил бы панель под этим именем рядом с контейнерами другого. Ничего не изменено.
+  Если панель работает как '$ENV_PROJECT': добавьте в $DIR/.env строку COMPOSE_PROJECT_NAME=$ENV_PROJECT.
+  Если нет: unset COMPOSE_PROJECT_NAME. И запустите снова"
+fi
 other=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
     --format '{{.Label "com.docker.compose.project.working_dir"}}' </dev/null | grep . | sort -u || true)
 here=$(readlink -f "$DIR" || echo "$DIR")

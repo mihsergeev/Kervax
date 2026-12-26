@@ -411,7 +411,8 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '    *) [ -z "$DB_IMG_LOCAL" ] || echo sha256:fixture ;; esac ;;\n'
                            # хеш определения db в файлах ($DB_HASH), pull, который падает при $PULL_FAIL
                            # метки панели, какими их видит compose: переменная окружения важнее .env
-                           '  compose) case "$*" in *" config --format json"*)\n'
+                           '  compose) echo "${KERVAX_VERSION-}${COMPOSE_PROJECT_NAME-}" >> "$LOG.env"\n'
+                           '    case "$*" in *" config --format json"*)\n'
                            '      ips=${KERVAX_ALLOW_IPS-$(sed -n "s/^KERVAX_ALLOW_IPS=//p" .env)}\n'
                            '      dom=$(sed -n "s/^KERVAX_DOMAIN=//p" .env)\n'
                            '      printf \'        "caddy": "%s",\\n        "caddy.handle_1.@denied.not.remote_ip": "::1/128  %s",\\n\' \\\n'
@@ -452,7 +453,7 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                         '  "-C rev-parse") echo abc1234 ;;\n'
                         'esac\nexit 0\n')
     (tmp_path / "tags").write_text("".join(f"{i:040x}\trefs/tags/{t}\n" for i, t in enumerate(tags)))
-    for f in (log, tmp_path / "log.dbup"):
+    for f in (log, tmp_path / "log.dbup", tmp_path / "log.reg", tmp_path / "log.env"):
         if f.exists():
             f.unlink()
     d = tmp_path / "opt" / "kervax"
@@ -571,6 +572,35 @@ def test_quickstart_skips_a_release_without_images(name, missing, tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "v1.10.0" in r.stdout and "git clone -q --branch v1.9.9 " in log
     assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.9.9"]
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+def test_quickstart_does_not_pass_the_shells_version_to_compose(name, tmp_path):
+    # compose берет переменную оболочки вместо строки .env: файлы нового выпуска, а образы старого
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"KERVAX_VERSION": "1.8.150", "COMPOSE_PROJECT_NAME": "other"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert set((tmp_path / "log.env").read_text().split()) == set()
+    assert _env_lines(d, "KERVAX_VERSION") == ["KERVAX_VERSION=1.10.0"]
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("key,value", [("COMPOSE_PROJECT_NAME", "mypanel"),
+                                       ("COMPOSE_FILE", "compose.yml:compose.ghcr.yml:compose.caddy.yml:my-database.yml")])
+def test_quickstart_stops_when_the_environment_names_another_panel(name, key, value, tmp_path):
+    # проект или набор файлов только в окружении: по одному .env поднялась бы вторая панель или база на другом месте
+    r, d, _ = _quickstart(name, tmp_path, [])
+    assert r.returncode == 0, r.stdout + r.stderr
+    env = (d / ".env").read_bytes()
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={key: value})
+    assert r.returncode == 1 and f"{key}={value}" in r.stderr and f"unset {key}" in r.stderr, r.stdout + r.stderr
+    assert " up -d" not in log and "checkout" not in log and (d / ".env").read_bytes() == env
+    # то же значение в .env - спора нет
+    lines = [x for x in env.decode().splitlines() if not x.startswith(key + "=")]
+    (d / ".env").write_text("\n".join([*lines, f"{key}={value}"]) + "\n")
+    r, d, log = _quickstart(name, tmp_path, [], env_extra={key: value})
+    assert r.returncode == 0 and " up -d" in log, r.stdout + r.stderr
+
+
 
 
 @posix
