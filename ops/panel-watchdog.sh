@@ -62,7 +62,7 @@ val() { printf '%s\n' "$hb" | grep -m1 "^$1=" | cut -d= -f2-; }
 num() { case "$1" in ''|*[!0-9]*) echo 0;; *) [ "${#1}" -gt 18 ] && echo 0 || echo $(( 10#$1 ));; esac; }
 
 send() {
-  local msg="$1" token chat api hook
+  local msg="$1" token chat api hook tried=0 sent=0
   token=$(val tg_token); chat=$(val tg_chat); api=$(val tg_api); hook=$(val webhook)
   # The heartbeat is written by the container, while this curl runs as root: values go only as
   # the address and data. A non-http(s) address ("-K file", file://) is dropped; addresses,
@@ -77,12 +77,15 @@ send() {
   case "$token" in -*|*[[:space:][:cntrl:]\"\\]*) token="";; esac
   case "$chat" in -|-*[!0-9]*|*[[:space:][:cntrl:]]*) chat="";; esac
   if [ -n "$token" ] && [ -n "$chat" ]; then
-    printf 'url = "%s"\n' "$api/bot$token/sendMessage" | curl -q -g -s --max-time 15 --proto =http,https -K - \
+    tried=1
+    printf 'url = "%s"\n' "$api/bot$token/sendMessage" | curl -q -g -s -f --max-time 15 --proto =http,https -K - \
       --data-urlencode "chat_id=$chat" --data-urlencode "text=$msg" \
-      --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
+      --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1 && sent=1
   fi
-  [ -n "$hook" ] && printf 'url = "%s"\n' "$hook" | curl -q -g -s --max-time 15 --proto =http,https -K - \
-    -H 'Content-Type: application/json' --data "$(json_text "$msg")" >/dev/null 2>&1
+  [ -z "$hook" ] || tried=1
+  [ -n "$hook" ] && printf 'url = "%s"\n' "$hook" | curl -q -g -s -f --max-time 15 --proto =http,https -K - \
+    -H 'Content-Type: application/json' --data "$(json_text "$msg")" >/dev/null 2>&1 && sent=1
+  [ "$tried" = 0 ] || [ "$sent" = 1 ]    # no channel at all is not a failure to repeat
 }
 
 # {"text": <msg>} for the webhook. The panel name comes from the heartbeat and may carry control
@@ -138,14 +141,13 @@ strikes=$(num "$(sed -n 2p "$STATE" 2>/dev/null)")
 if [ -n "$problem" ]; then
   strikes=$(( 10#$strikes + 1 ))
   if [ "$alerted" != "problem" ] && [ "$strikes" -ge "$STRIKES" ]; then
-    send "$tag: $problem"
-    alerted=problem
+    # nothing took it (the network is down together with the panel): the next run sends it again
+    send "$tag: $problem" && alerted=problem
   fi
 else
   strikes=0
   if [ "$alerted" = "problem" ]; then
-    send "✅ Kervax watchdog [$panel]: the panel is back to normal."
-    alerted=ok
+    send "✅ Kervax watchdog [$panel]: the panel is back to normal." && alerted=ok
   fi
 fi
 printf '%s\n%s\n' "$alerted" "$strikes" > "$STATE"

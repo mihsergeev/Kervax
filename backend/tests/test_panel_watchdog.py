@@ -55,6 +55,42 @@ def test_watchdog_short_alarm_persistent_debounce_and_recovery(tmp_path, problem
     assert 'back to normal' in capture.read_text(encoding='utf-8')
 
 
+def test_watchdog_sends_again_what_no_channel_took(tmp_path):
+    """One attempt used to be all: with the network down at that moment the alarm was never sent."""
+    bash = shutil.which('bash')
+    if not bash:
+        pytest.skip('Bash is required')
+    bindir = tmp_path/'bin'
+    bindir.mkdir()
+    curl = bindir/'curl'
+    # without -f curl calls a refusal of the server (HTTP 401, 502) a success
+    curl.write_text('#!/bin/sh\n[ ! -e "$DOWN" ] || { case " $* " in *" -f "*) exit 22 ;; *) exit 0 ;; esac; }\n'
+                    'for a in "$@"; do case "$a" in text=*) printf "%s\\n" "${a#text=}" >> "$CAPTURE";; esac; done\n',
+                    encoding='utf-8', newline='\n')
+    curl.chmod(0o755)
+    capture, down, heartbeat = (tmp_path/n for n in ('sent.txt', 'down', 'heartbeat'))
+    env = {**os.environ, 'PATH': str(bindir)+os.pathsep+os.environ['PATH'], 'CAPTURE': capture.as_posix(),
+           'DOWN': down.as_posix(), 'KERVAX_HEARTBEAT': heartbeat.as_posix(),
+           'KERVAX_WD_STATE': (tmp_path/'state').as_posix(), 'KERVAX_WD_STRIKES': '2'}
+
+    def run(age):
+        heartbeat.write_text(f'ts={int(time.time())-age}\nalerts_ok=1\ntg_token=fixture\ntg_chat=1\n', encoding='utf-8')
+        subprocess.run([bash, str(Path(__file__).parents[2]/'ops/panel-watchdog.sh')], env=env, check=True, timeout=20)
+        return capture.read_text(encoding='utf-8').splitlines() if capture.exists() else []
+
+    down.touch()
+    for _ in range(3):
+        assert run(5000) == []
+    down.unlink()
+    assert len(run(5000)) == 1
+    assert len(run(5000)) == 1
+    down.touch()
+    assert len(run(0)) == 1
+    down.unlink()
+    sent = run(0)
+    assert len(sent) == 2 and 'back to normal' in sent[1]
+
+
 # argv of a curl call, then the lines of its config from stdin (-K -) as cfg:<line>
 CURL_STUB = ('#!/bin/sh\nprintf "%s\\n" "$@" >> "$ARGS"\n'
              'k=""; for a in "$@"; do [ "$k" = -K ] && [ "$a" = - ] && sed "s/^/cfg:/" >> "$ARGS"; k=$a; done\n'
