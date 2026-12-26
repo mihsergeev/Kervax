@@ -2241,6 +2241,25 @@ fi
 my_dump --single-transaction --quick --comments ${MYX[@]+"${MYX[@]}"} | $GZ > "$F" || kv_fail "mysqldump"
 BODY
 }
+# redis-cli writes its copy into /tmp of the container first, uncompressed, and that is the disk of
+# docker: filled up, it takes every container of the node down with it. The free space there is looked at
+# from the host, and so is the size, so it takes no rights in Redis and none of its commands.
+redis_dump_via() { cat <<'BODY'
+KV_PID=$(docker inspect -f '{{.State.Pid}}' "$CONT" 2>/dev/null)
+[ "${KV_PID:-0}" -gt 0 ] && KV_VIA="/proc/$KV_PID/root/tmp"
+redis_room() {  # fails when the copy surely does not fit; a size nobody knows is left to kv_watch
+  local a="" t="" size="" x
+  [ "$MINFREE" -gt 0 ] && [ -n "$KV_VIA" ] || return 0
+  x=$(kv_list "$FINAL" redis | head -n 1)
+  # gzip keeps the size modulo 4 GiB, the dump is never smaller than its archive
+  if [ -n "$x" ]; then size=$( { gzip -l "$FINAL/$x" | awk 'NR==2{print $2}'; stat -c %s "$FINAL/$x"; } 2>/dev/null | sort -n | tail -n 1)
+  else size=$(stat -L -c %s "${KV_VIA%/tmp}/data/dump.rdb" 2>/dev/null); fi
+  case "$size" in ''|*[!0-9]*) return 0 ;; esac
+  read -r a t < <(df -kP "$KV_VIA" 2>/dev/null | awk 'NR==2{print $4, $2}')
+  [ "${t:-0}" -eq 0 ] || [ $(( a - size / 1024 )) -ge $(( t * 2 / 100 )) ]
+}
+BODY
+}
 redis_dump_body() { cat <<'BODY'
 F="$OUT/redis-$TS.rdb"
 # --rdb performs a full sync into a file (streaming to stdout is not supported everywhere). From a
@@ -2250,6 +2269,7 @@ F="$OUT/redis-$TS.rdb"
 if [ -n "$KT" ]; then
   KEX sh -c 'p="${REDISCLI_AUTH:-${REDIS_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; for d in /data /bitnami/redis/data /var/lib/redis /tmp; do if [ -d "$d" ] && [ -w "$d" ]; then f="$d/.kervax-dump.rdb"; redis-cli --rdb "$f" >/dev/null 2>&1 && cat "$f"; rc=$?; rm -f "${f:?}"; exit $rc; fi; done; exit 1' > "$F" || kv_fail "redis-cli --rdb"
 elif [ -n "$CONT" ]; then
+  redis_room || { KV_WHY=space; kv_fail "the copy in /tmp of the container would fill the disk of docker"; }
   # also when the dump is stopped halfway
   kv_cleanup() { docker exec "$CONT" rm -f /tmp/kervax.rdb >/dev/null 2>&1; }
   rc=0; { docker exec "$CONT" redis-cli --rdb /tmp/kervax.rdb >/dev/null 2>&1 && docker exec "$CONT" cat /tmp/kervax.rdb > "$F"; } || rc=$?
@@ -2373,14 +2393,18 @@ neo4j_recover_maybe() {
 # ---- the common parts of a dump script ----
 dump_script_head() { cat <<'HEAD'
 umask 077
-KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2
+KV_WHY=""; KV_WARN=""; FINAL=""; WARNF="${ERRF%.error}.warn"; KV_WATCH=""; KV_FULL=""; KV_LOW=2; KV_VIA=""
 kv_cleanup() { :; }
-kv_low() {  # less than KV_LOW% of the filesystem of the dumps is free
-  local a="" t=""
+kv_low() {  # less than KV_LOW% is free on the filesystem of the dumps, or on the one a copy is written to first
+  local a t d
   [ "$KV_LOW" -gt 0 ] || return 1
-  # not <<<: bash before 5.1 keeps that in a file in /tmp, and /tmp may be what is full
-  read -r a t < <(df -kP "$FINAL" 2>/dev/null | awk 'NR==2{print $4, $2}')
-  [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ]
+  for d in "$FINAL" ${KV_VIA:+"$KV_VIA"}; do
+    a="" t=""
+    # not <<<: bash before 5.1 keeps that in a file in /tmp, and /tmp may be what is full
+    read -r a t < <(df -kP "$d" 2>/dev/null | awk 'NR==2{print $4, $2}')
+    [ "${t:-0}" -gt 0 ] && [ "$a" -lt $(( t * KV_LOW / 100 )) ] && return 0
+  done
+  return 1
 }
 # "<ts>\t<why>" for the panel. A container that is down stays one event: its first time is kept
 kv_exit() {
@@ -2570,6 +2594,7 @@ dump_script() {  # engine slot out keep container workload minfree [mysql client
   case "$DUMP_MEM_ENGINES" in *" $engine "*) [ -z "$5" ] || dump_mem_guard "$slot" || return 1 ;; esac
   printf 'TS=$(date +%%Y%%m%%d-%%H%%M%%S)\nFINAL="$OUT"\n'
   declare -f kv_list kv_blank kv_hollow kv_rotate
+  [ "$engine" != redis ] || [ -z "$5" ] || redis_dump_via || return 1
   dump_script_space || return 1
   # a pod is found anew on every run (its name changes with every restart and rollout)
   # (Grafana in a pod is read from its volume on this node, Qdrant goes through its API)

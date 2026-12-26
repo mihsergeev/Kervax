@@ -45,6 +45,8 @@ if args[0] == "inspect":
         print(state)
     elif ".Config.Env" in " ".join(args):
         print("POSTGRES_USER=owner")
+    elif ".State.Pid" in " ".join(args):
+        print(os.environ.get("FX_PID", "0"))
     sys.exit(0)
 assert args.pop(0) == "exec", sys.argv
 user = ""
@@ -1802,6 +1804,44 @@ def test_old_grafana_scripts_are_known_with_a_real_path_of_the_database(installe
     script.write_text(text + "curl -fsS https://monitor.example/ping\n")
     refresh(helper, env)
     assert script.read_text().endswith("/ping\n") and slots(helper, env)["grafana@kv-cont"]["legacy"] == "edited"
+
+
+@pytest.mark.parametrize("last_mb,free_kb,slow,why", [
+    (40, 30_000, 0, "space"),   # the last one was bigger than what is left: not even begun
+    (40, 100_000, 0, None),
+    (0, 30_000, 0, None),       # nobody knows the size: taken as before
+    (0, 5_000, 1, "space"),     # and stopped when the disk runs out
+])
+def test_redis_does_not_fill_the_disk_of_docker(installed, last_mb, free_kb, slow, why):
+    """redis-cli writes an unpacked copy into /tmp of the container, and only the disk of the dumps was watched"""
+    scratch, helper = installed
+    tool(scratch, "docker", DOCKER)
+    tool(scratch, "df", f"""#!/bin/sh
+case "$*" in
+  *"/proc/"*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\noverlay 1000000 0 {free_kb} 0%% /\n' ;;
+  *) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000000 0 900000 0%% /\n' ;;
+esac
+""")
+    tool(scratch, "redis-cli", f"""#!/bin/sh
+echo "$*" >> {scratch}/redis.log
+printf 'REDIS0011 synthetic' > "$2"
+[ {slow} = 0 ] || sleep 20
+""")
+    env = environ(scratch, FX_PID=str(os.getpid()))
+    result = subprocess.run(["bash", str(helper), "dump-setup", "redis", "kv-cont"], capture_output=True, text=True,
+                            env={**env, "KV_DUMP_DIR": str(scratch / "backup"), "KV_DUMP_KEEP": "2"})
+    assert result.returncode == 0, result.stderr
+    out = scratch / "backup/redis/kv-cont"
+    old = out / "redis-20260101-000000.rdb.gz"
+    if last_mb:
+        old.write_bytes(gzip.compress(b"REDIS0011" + b"\0" * (last_mb << 20)))
+    result = run(scratch / "lib65/dumps.d/redis@kv-cont.sh", env)
+    state = scratch / "lib65/dumps.d/redis@kv-cont.error"
+    assert (result.returncode != 0, state.exists()) == (bool(why), bool(why)), result.stderr
+    if why:
+        assert state.read_text().split("\t")[1].strip() == why
+        assert (scratch / "redis.log").exists() == bool(slow)
+    assert len(list(out.glob("*.gz"))) == bool(last_mb) + (not why)
 
 
 # ---------------------------------------------------------------- setting the backup up
