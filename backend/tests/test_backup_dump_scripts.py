@@ -1751,6 +1751,41 @@ def test_a_script_cut_short_without_a_whole_copy_is_reported(installed, copy):
     assert slots(helper, env)["pg@kv-cont"]["legacy"] == "edited"
 
 
+@pytest.mark.parametrize("case,word", [
+    ("safe", "foreign"), ("over another link", "foreign"), ("program others write to", "unsafe"),
+    ("directory others write to", "unsafe"), ("program of another user", "unsafe"), ("nothing there", "broken")])
+def test_a_script_of_the_owner_behind_a_link_is_judged_by_what_is_there(installed, case, word):
+    scratch, helper = installed
+    env = environ(scratch)
+    script = own_script(scratch, helper, "link")
+    own = scratch / "own"
+    own.mkdir(mode=0o755)
+    program = own / "dump.py"
+    program.write_text("#!/usr/bin/env python3\n")
+    program.chmod(0o755)
+    script.unlink()
+    script.symlink_to(program)
+    refresh(helper, env)
+    assert slots(helper, env)["pg@own"]["legacy"] == "foreign"
+    if case == "over another link":
+        (scratch / "way").symlink_to(own)
+        script.unlink()
+        script.symlink_to(scratch / "way/dump.py")
+    elif case == "program others write to":
+        program.chmod(0o775)
+    elif case == "directory others write to":
+        own.chmod(0o1777)
+    elif case == "program of another user":
+        os.chown(program, 65534, 65534)
+    elif case == "nothing there":
+        program.unlink()
+    target = os.readlink(script)
+    refresh(helper, env)
+    assert script.is_symlink() and os.readlink(script) == target
+    legacy = (scratch / "lib65/dumps.d/pg@own.legacy").read_text().splitlines()[0]
+    assert legacy == word
+
+
 # ---------------------------------------------------------------- setting the backup up
 
 def provision(scratch, helper, mode, *paths, full=False):
