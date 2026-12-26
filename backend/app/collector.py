@@ -9414,8 +9414,10 @@ async def _evaluate_servers_serial(
             who = sorted({*(st.get("backup_restore_who") or []), *backup_verify.broken(s.last_report or {})})
             if who != (st.get("backup_restore_who") or []):
                 apply(s.id, "backup_restore_who", who)
-            if ("backup_restore" in conds) == bool(st.get("backup_restore_wait")):
-                apply(s.id, "backup_restore_wait", None if "backup_restore" in conds else now.isoformat())
+            # закрытие по сроку тоже ждет _SETTLE_S: отсчет не сбрасываем, пока оно не случилось
+            waits = "backup_restore" not in conds or bool(conds["backup_restore"][1].get("_unknown"))
+            if waits != bool(st.get("backup_restore_wait")):
+                apply(s.id, "backup_restore_wait", now.isoformat() if waits else None)
         if quiet_srv:
             # Сервер в снузе или в окне обслуживания. Стало легче - уровень молча вниз; объявленное
             # ушло совсем - отбой (снуз ставят, чтобы не слышать повторов, а не чтобы не узнать, что

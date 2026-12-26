@@ -92,10 +92,13 @@ def verdict(rep: dict, was: list[str], since: datetime | None, now: datetime) ->
         return ""
     if not was:
         left = [e for e, d in dumps.items() if d.get("ok") is not True]
-    # дамп выпал из проверки, но на сервере настроен: не снимался (это отдельный алерт) или на паузе
+    # дамп выпал из проверки, но на сервере настроен: не снимался (это отдельный алерт) или на паузе. Конфиг
+    # бэкапа не прочитан - что настроено, неизвестно. Прочитан, а дампов нет - агент списка не пришлет вовсе
     bk = (rep or {}).get("backup")
+    taken = bk.get("dumps") if isinstance(bk, dict) else None
+    known = isinstance(taken, list) or taken is None and isinstance(bk, dict) and bk.get("manageable") is True
     kept = {f"{d.get('engine')}@{d['container']}" if d.get("container") else str(d.get("engine"))
-            for d in bk.get("dumps") or [] if isinstance(d, dict)} if isinstance(bk, dict) else set(left)
+            for d in taken or [] if isinstance(d, dict)} if known and bk.get("manageable") is not False else set(left)
     if any(d.get("ok") is False for d in dumps.values()) or not left:
         return None
     if all(_unread(dumps[e]) if e in dumps else e not in kept for e in left):

@@ -360,6 +360,11 @@ def test_alert_about_a_dump_that_is_no_longer_taken_or_never_judged():
     rep = {**_rep(dumps=[_dump("mysql", True)]), "backup": {"dumps": [{"engine": "mysql"}]}}
     assert backup_verify.verdict(rep, ["pg@a"], None, NOW) == "дамп pg@a больше не снимается"
     assert backup_verify.verdict({**rep, "backup": None}, ["pg@a"], None, NOW) is None  # о бэкапе сейчас не известно
+    # конфиг бэкапа пропал или битый: что настроено, неизвестно. Прочитан без дампов - их больше нет
+    for lost in ({"present": True, "manageable": False}, {"present": True, "manageable": False, "dumps": []},
+                 {"present": True}, {"manageable": True, "dumps": "?"}):
+        assert backup_verify.verdict({**rep, "backup": lost}, ["pg@a"], None, NOW) is None, lost
+    assert "не снимается" in backup_verify.verdict({**rep, "backup": {"manageable": True}}, ["pg@a"], None, NOW)
     late = _rep(dumps=[_dump("pg@a", None, *LATE)])
     assert "больше 15 дней" in backup_verify.verdict(late, ["pg@a"], NOW - timedelta(days=16), NOW)
     # алерт открыт панелью, которая не помнила, о каких он дампах
@@ -368,6 +373,7 @@ def test_alert_about_a_dump_that_is_no_longer_taken_or_never_judged():
     assert backup_verify.verdict(_rep(dumps=[_dump("pg@a", None, *LAYOUT), _dump("mysql", True)]), [], None, NOW) == ""
 
 
+@pytest.mark.calm  # закрытие тоже ждет _SETTLE_S
 @pytest.mark.parametrize("end,said,why", [
     ("read", 1, ""), ("layout", 0, "прочитать не умеет"), ("removed", 0, "больше не снимается"), ("late", 0, "15 дней")])
 async def test_broken_dump_alert_ends_honestly(tmp_path, monkeypatch, end, said, why):
@@ -378,8 +384,8 @@ async def test_broken_dump_alert_ends_honestly(tmp_path, monkeypatch, end, said,
 
     async def run(dumps, hours, taken=("pg", "mysql")):
         start = len(sent)
-        for _ in range(hours * 2):
-            now[0] += timedelta(minutes=30)
+        for _ in range(hours * 12):
+            now[0] += timedelta(minutes=5)
             rep = _rep(ts=int(now[0].timestamp()) - 3600, dumps=dumps)
             rep["backup"] = {"present": False, "dumps": [
                 {"engine": e, "files": 3, "last_ts": int(now[0].timestamp()) - 3600} for e in taken]}
@@ -388,11 +394,12 @@ async def test_broken_dump_alert_ends_honestly(tmp_path, monkeypatch, end, said,
 
     try:
         assert len(await run([_dump("pg", False), _dump("mysql", True)], 3)) == 1
-        assert await run([_dump("pg", None, *LATE), _dump("mysql", True)], 48) == []
+        assert await run([_dump("pg", None, *LATE), _dump("mysql", True)], 3) == []
+        now[0] += timedelta(days=15 if end == "late" else 2)
         async with factory() as s:
             assert (await s.get(Server, 1)).alert_state["backup_restore_who"] == ["pg"]
         out = await run([_dump("pg", True) if end == "read" else _dump("pg", None, *(LATE if end == "late" else LAYOUT)),
-                         _dump("mysql", True)][end == "removed":], 24 * 15 if end == "late" else 3,
+                         _dump("mysql", True)][end == "removed":], 3,
                         ("mysql",) if end == "removed" else ("pg", "mysql"))
         assert len(out) == said and all("✅" in x for x in out), out
         async with factory() as s:
@@ -400,6 +407,33 @@ async def test_broken_dump_alert_ends_honestly(tmp_path, monkeypatch, end, said,
             closed = [e.text for e in await s.scalars(select(AlertEvent)) if "без отбоя" in e.text]
         assert not any(st.get(k) for k in ("backup_restore", "backup_restore_who", "backup_restore_wait")), st
         assert len(closed) == (not said) and (said or why in closed[0]), closed
-        assert len(await run([_dump("pg", False), _dump("mysql", True)], 12)) == 1
+        assert len(await run([_dump("pg", False), _dump("mysql", True)], 4)) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("step", [1, 5])
+async def test_dump_never_read_again_closes_on_a_frequent_tick(tmp_path, monkeypatch, step):
+    """Срок ожидания дампа вышел: алерт закрывается через _SETTLE_S, хотя между тиками меньше выдержки."""
+    engine, factory, cfg, _sent = await _env(tmp_path, monkeypatch)
+    now = datetime.now(timezone.utc) + timedelta(days=1)
+
+    async def run(minutes, *dumps):
+        nonlocal now
+        for _ in range(minutes // step):
+            now += timedelta(minutes=step)
+            await _tick(factory, cfg, now, _rep(ts=int(now.timestamp()) - 3600, dumps=[*dumps, _dump("mysql", True)]))
+        async with factory() as s:
+            return dict((await s.get(Server, 1)).alert_state)
+
+    try:
+        assert (await run(30, _dump("pg", False)))["backup_restore"] == 2
+        waits = (await run(30, _dump("pg", None, *LATE)))["backup_restore_wait"]
+        now += timedelta(days=15) - timedelta(minutes=40)
+        st = await run(20, _dump("pg", None, *LATE))
+        assert st["backup_restore"] == 2 and st["backup_restore_wait"] == waits
+        st = await run(20, _dump("pg", None, *LATE))
+        assert not any(st.get(k) for k in ("backup_restore", "backup_restore_who", "backup_restore_wait")), st
     finally:
         await engine.dispose()
