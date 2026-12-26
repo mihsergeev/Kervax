@@ -65,6 +65,14 @@ def pg_runner(installed, names):
     return scratch, scratch / "lib65/dumps.d/pg@db-a.sh", env
 
 
+def dump_file(run, name):
+    """The dump of a database: a name that had to be changed for the file has a checksum of the real one"""
+    safe = re.sub(rb"[^A-Za-z0-9._-]", b"_", name.encode()).decode()
+    if safe != name:
+        safe += "-" + subprocess.run(["cksum"], input=name.encode(), capture_output=True).stdout.split()[0].decode()
+    return run / f"{safe}.sql.gz"
+
+
 @pytest.mark.parametrize("failure", ["globals", "list", "alpha"])
 def test_failed_pg_stage_never_publishes_or_rotates_previous_dump(installed, failure):
     scratch, runner, env = pg_runner(installed, ["alpha", "omega"])
@@ -99,19 +107,21 @@ def test_pg_names_with_spaces_quotes_newlines_and_non_ascii_are_dumped_whole(ins
     assert not runs[0].name.startswith(".")
     assert len(list(runs[0].glob("*.sql.gz"))) == len(names) + 1
     for name in names:
-        filename = re.sub(rb"[^A-Za-z0-9._-]", b"_", name.encode()).decode()
-        assert gzip.decompress((runs[0] / f"{filename}.sql.gz").read_bytes()) == (
+        assert gzip.decompress(dump_file(runs[0], name).read_bytes()) == (
             "-- database fixture " + repr(name) + "\n-- PostgreSQL database dump complete\n"
         ).encode()
 
 
 def test_colliding_pg_filenames_do_not_silently_overwrite_a_database(installed):
-    scratch, runner, env = pg_runner(installed, ["app data", "app_data"])
+    names = ["app data", "app_data", "app=data"]
+    scratch, runner, env = pg_runner(installed, names)
 
     result = subprocess.run(
         ["bash", str(runner)], env=env, capture_output=True, text=True, timeout=30,
     )
 
-    assert result.returncode != 0, result.stdout + result.stderr
-    assert "filenames collide" in result.stderr
-    assert not list((scratch / "backup/pg/db-a").iterdir())
+    assert result.returncode == 0, result.stdout + result.stderr
+    run, = (scratch / "backup/pg/db-a").iterdir()
+    assert dump_file(run, "app_data") == run / "app_data.sql.gz"
+    for name in names:
+        assert gzip.decompress(dump_file(run, name).read_bytes()).startswith(f"-- database fixture {name!r}\n".encode())

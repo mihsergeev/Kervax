@@ -2196,7 +2196,14 @@ db_count=0
 PGV=$(DEX pg_dump --version | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p'); [ -n "$PGV" ] || PGV=99
 while IFS= read -r -d '' db; do
   safe=$(printf "%s" "$db" | tr -c "A-Za-z0-9._-" "_")
-  [ -n "$safe" ] && [ ! -e "$RUN/$safe.sql.gz" ] || kv_fail "database dump filenames collide"
+  # Two databases must not meet in one file: a name that had to be changed ("a b" and "a_b", any two
+  # Cyrillic names of the same length) gets the sum of the real one, as does a taken one ("globals").
+  # Which file is whose is written into create+databases.sql.gz
+  if [ "$safe" != "$db" ] || [ -e "$RUN/$safe.sql.gz" ]; then
+    safe="$safe-$(printf "%s" "$db" | cksum | cut -d" " -f1)"
+    while [ -e "$RUN/$safe.sql.gz" ]; do safe="${safe}_"; done
+    case "$db" in *[[:cntrl:]]*) printf -- '-- %s.sql.gz is the database %q\n' "$safe" "$db" ;; *) printf -- '-- %s.sql.gz is the database %s\n' "$safe" "$db" ;; esac >> "$RUN/.names"
+  fi
   pg_one "$db" | $GZ > "$RUN/$safe.sql.gz" || kv_fail "database $db"
   # the last line pg_dump writes: without it the connection was cut
   gzip -dc "$RUN/$safe.sql.gz" 2>/dev/null | tail -n 12 | grep -a "^-- PostgreSQL database dump complete" >/dev/null || kv_fail "the dump of $db is cut off"
@@ -2208,9 +2215,10 @@ if [ "$PGV" -lt 11 ]; then pg_props_all 2>/dev/null > "$RUN/.props" && [ -s "$RU
 if [ -s "$RUN/.props" ]; then
   { printf '%s\n' "-- Restore: 1. globals.sql.gz  2. this file  3. every <database>.sql.gz with psql -d <database>" \
       "-- (1 and 2 with psql -d postgres; \"already exists\" about postgres and its role is normal)"
+    [ ! -s "$RUN/.names" ] || cat "$RUN/.names"
     cat "$RUN/.props"; } | $GZ > "$RUN/create+databases.sql.gz" || kv_fail "database properties"
 fi
-rm -f "${RUN:?}/.databases" "${RUN:?}/.props"
+rm -f "${RUN:?}/.databases" "${RUN:?}/.props" "${RUN:?}/.names"
 for gz in "$RUN"/*.gz; do gzip -t "$gz" 2>/dev/null || kv_fail "$(basename "$gz") is corrupt"; done
 ! kv_hollow "$RUN" || kv_fail "nothing but the roles in the dump"
 kv_watch_stop || exit 1

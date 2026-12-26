@@ -1844,6 +1844,33 @@ printf 'REDIS0011 synthetic' > "$2"
     assert len(list(out.glob("*.gz"))) == bool(last_mb) + (not why)
 
 
+# ---------------------------------------------------------------- names and dates
+
+def test_databases_whose_names_meet_in_one_file_name(installed):
+    """Two Cyrillic names of the same length, or a database called globals, ended every dump of the server"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    names = ["appdb", "a_b", "a b", "globals", "\u0441\u043a\u043b\u0430\u0434", "\u043a\u0430\u0441\u0441\u0430", "x\ny"]
+    listed = "".join("".join(f"\\{b:03o}" for b in n.encode()) + "\\000" for n in names)
+    tool(scratch, "psql", f"#!/bin/sh\ncase \"$*\" in *'select 1'*) echo 1 ;; *) printf '{listed}' ;; esac\n")
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    out = scratch / "backup/pg/kv-cont"
+    for day in (1, 2, 3):  # with the names of 0.63
+        pg_run_dir(out, f"2026010{day}-000000")
+    result = run(scratch / "lib65/dumps.d/pg@kv-cont.sh", env)
+    assert result.returncode == 0, result.stderr
+    runs = sorted(p.name for p in out.iterdir())
+    assert len(runs) == 2 and runs[0] == "20260103-000000"  # the old ones go by KEEP as before
+    files = {p.name for p in (out / runs[1]).iterdir()} - {"globals.sql.gz", "create+databases.sql.gz"}
+    assert len(files) == len(names) and {"appdb.sql.gz", "a_b.sql.gz"} <= files
+    head = gzip.decompress((out / runs[1] / "create+databases.sql.gz").read_bytes()).decode()
+    told = dict(re.findall(r"^-- (\S+\.sql\.gz) is the database (.*)$", head, flags=re.M))
+    assert set(told) == files - {"appdb.sql.gz", "a_b.sql.gz"}
+    assert set(told.values()) == {"a b", "globals", names[4], names[5], "$'x\\ny'"}
+    assert b"-- roles" in gzip.decompress((out / runs[1] / "globals.sql.gz").read_bytes())
+
+
 # ---------------------------------------------------------------- setting the backup up
 
 def provision(scratch, helper, mode, *paths, full=False):
