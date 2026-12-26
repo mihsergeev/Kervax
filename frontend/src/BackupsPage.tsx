@@ -1877,7 +1877,8 @@ function RepoTiles({ server: s, r, ctx, growth }: { server: Server; r: RepoStat;
   if (off) {
     clean = {
       value: t('выключена'),
-      sub: t('выключили вручную'),
+      sub: (x?.prune_broken ?? 0) > 1 ? t('ждет решения') : t('выключили вручную'),
+      tone: (x?.prune_broken ?? 0) > 1 ? 'bad' : undefined,
       title: [x?.prune_off_why, t('Включить: вкладка "Чистка", или на сервере бэкапов kervax-backupserver-helper prune-on {name}', { name: r.name })].filter(Boolean).join('\n'),
     }
   } else if (ts > 0) {

@@ -3642,6 +3642,22 @@ def prune_off(extra: dict | None, name: str) -> bool:
     return isinstance(o, dict) and int(o.get("prune_off") or 0) == 1
 
 
+def prune_broken(extra: dict | None, name: str) -> int:
+    """Чистку испортил полный диск (helper 0.49): 1 - обрезан скрипт, 2 - ждет подтверждения, прежняя
+    политика точно не известна, 3 - обрезан файл cron.d. При 2 и 3 helper отдает и prune_off=1: чистка не
+    идет, но выключал ее не владелец."""
+    v = (((extra or {}).get("repos") or {}).get(name) or {}).get("prune_broken")
+    return v if v in (1, 2, 3) else 0
+
+
+# словами одинаковы в карточке и в алерте backup_prune
+_PRUNE_BROKEN = {
+    1: ("broken", "скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются"),
+    2: ("unsure", "чистка ждет подтверждения: место на диске кончалось, и прежняя политика хранения точно не известна"),
+    3: ("cron_cut", "чистка ждет решения: место на диске кончалось, файл cron испорчен, и не видно, была ли она включена"),
+}
+
+
 def bsrv_restic_old(rep: dict) -> str:
     """Версия restic сервера бэкапов, если она старше целевой, иначе "".
 
@@ -3742,7 +3758,7 @@ def rotation_overflow(
     observed = (extra or {}).get("repos") or {}
     for r in bsrv.get("repos") or []:
         name = r.get("name") or ""
-        if archived_repo(archive, name) or prune_off(extra, name):
+        if archived_repo(archive, name) or prune_off(extra, name) or prune_broken(extra, name):
             continue
         snaps, _oldest = _live_view(r, extra, archive, now.timestamp())
         limit = rotation_policy_max(r)
@@ -3791,7 +3807,8 @@ def rotation_stale_repos(
     out: list[str] = []
     observed = (extra or {}).get("repos") or {}
     for r in bsrv.get("repos") or []:
-        if archived_repo(archive, r.get("name") or "") or prune_off(extra, r.get("name") or ""):
+        if archived_repo(archive, r.get("name") or "") or prune_off(extra, r.get("name") or "") \
+                or prune_broken(extra, r.get("name") or ""):
             continue
         snaps, oldest = _live_view(r, extra, archive, now.timestamp())
         limit = rotation_max_age_days(r)
@@ -3866,14 +3883,16 @@ def prune_problems(
 ) -> dict[str, tuple[str, str]]:
     """Репозитории, у которых не работает чистка: имя -> (вид, причина словами). Виды: access -
     не открывает репозиторий, failed - команды упали, skipped - пропущена (пустая политика),
-    broken - скрипт испорчен полным диском (helper 0.49), idle - не запускается. Без заглушенных
-    и архива."""
+    broken, unsure, cron_cut - испортил полный диск (_PRUNE_BROKEN), idle - не запускается. Без
+    заглушенных и архива."""
     out: dict[str, tuple[str, str]] = {}
     nowts = now.timestamp()
     obs = (extra or {}).get("repos") or {}
     for r in bs.get("repos") or []:
         name = r.get("name") or ""
-        if not name or name in (muted or set()) or archived_repo(archive, name) or prune_off(extra, name):
+        broken = prune_broken(extra, name)
+        if not name or name in (muted or set()) or archived_repo(archive, name) \
+                or (broken < 2 and prune_off(extra, name)):
             continue
         o = obs.get(name) if isinstance(obs.get(name), dict) else {}
         ts = int(r.get("rotation_ts") or 0)
@@ -3881,9 +3900,9 @@ def prune_problems(
         removed = int(r.get("rotation_removed") if r.get("rotation_removed") is not None else -1)
         err = str(o.get("prune_err") or "")
         fresh = ts > 0 and nowts - ts < _PRUNE_FRESH
-        if o.get("prune_broken") == 1:
+        if broken:
             # пустой скрипт выходит с 0 и метрик не пишет: итог последнего прогона остался от целого
-            out[name] = ("broken", "скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются")
+            out[name] = _PRUNE_BROKEN[broken]
         elif fresh and err.startswith("SAFETY:"):
             out[name] = ("skipped", "чистка пропущена: политика хранения пустая, все keep-* = 0")
         elif fresh and ok == 0 and removed < 0:

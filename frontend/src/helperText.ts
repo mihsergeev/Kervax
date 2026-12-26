@@ -264,6 +264,12 @@ export function helperText(raw: string | null | undefined, t: T): string {
   }
   m = s.match(/^NOT regenerated, the new script could not be written:(.*) \(the previous one stays\)$/)
   if (m) return t('Не удалось записать новый скрипт, остался прежний: {names}.', { names: m[1].trim() })
+  m = s.match(/^(\S+): the prune script had been cut short by a full disk, written anew with the retention of (\S+): /)
+  if (m) return t('{name}: скрипт чистки был испорчен полным диском и собран заново с политикой из копии {copy}.', { name: m[1], copy: m[2] })
+  m = s.match(/^NOT cleaned until you confirm it, a full disk had cut the prune script or its cron file:(.*) \(look at/)
+  if (m) return t('Чистка ждет вашего решения: {names}. Место на диске кончалось, и политика хранения или включена ли чистка точно не известны (вкладка "Чистка").', { names: m[1].trim() })
+  m = s.match(/^NOT regenerated, cut short by a full disk with no whole copy left, nothing is cleaned:(.*) \(put the line/)
+  if (m) return t('Скрипт испорчен, целой копии нет, чистка не идет: {names}.', { names: m[1].trim() })
   m = s.match(/^NOT regenerated, the retention in them was changed by hand and would be lost:(.*) \(restic-prune-/)
   if (m) return t('Не пересобраны, срок хранения в них изменен руками: {names}.', { names: m[1].trim() })
   return s

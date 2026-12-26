@@ -240,6 +240,7 @@ def test_backup_texts_spot_check(translated):
     assert translated["свой бэкап: pg-dump (таймер)"] == "own backup: pg-dump (timer)"
     assert translated["скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются"] == (
         "the cleanup script was damaged when the disk ran out of space: snapshots are not removed")
+    assert all(not re.search("[а-яё]", translated[why], re.I) for _kind, why in collector._PRUNE_BROKEN.values())
 
 
 def test_dump_downtime_has_english():

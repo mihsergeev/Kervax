@@ -2538,6 +2538,7 @@ export type BackupServerRepoExtra = {
   prune_off?: number // 1 - чистку выключили: строка cron.d закомментирована (helper 0.34)
   prune_off_ts?: number // с какого времени (mtime cron.d)
   prune_off_why?: string // почему, из шапки # kervax-prune-off
+  prune_broken?: number // испортил полный диск (helper 0.49): 1 - скрипт, 2 - политика не подтверждена, 3 - файл cron
   prune_hand_off?: number // 1 - чистка идет, а в crontab root ее строка закомментирована руками
 }
 // группа снапшотов так, как её видит forget: хост и теги (prune-скрипт, раз в сутки)

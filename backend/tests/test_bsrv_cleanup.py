@@ -365,9 +365,30 @@ def test_steps_of_a_damaged_prune_script_have_words():
     """Шаг без текста в BsrvCleanup.tsx карточка показывает его id, без ключа в словаре - по-русски"""
     front = Path(__file__).resolve().parents[2] / "frontend" / "src"
     tsx, i18n = ((front / f).read_text(encoding="utf-8") for f in ("BsrvCleanup.tsx", "i18n.tsx"))
-    for step in _ids(bsrv_cleanup.prune_fix("repo-b", "broken")):
+    for step in [i for kind in ("broken", "unsure", "cron_cut") for i in _ids(bsrv_cleanup.prune_fix("repo-b", kind))]:
         text = re.search(rf"case '{step}': return t\('(.+)'\)\n", tsx)
         assert text and f"  '{text[1]}':\n" in i18n, step
+
+
+@pytest.mark.parametrize("code,kind,word", [(2, "unsure", "политика хранения точно не известна"),
+                                            (3, "cron_cut", "файл cron испорчен")])
+def test_a_cleanup_that_waits_for_the_owner_is_a_problem_not_his_decision(code, kind, word):
+    """Helper отдает prune_off=1 (чистка не идет), но выключил ее не владелец: в списке выключенных ее нет,
+    вторым пунктом (ротация) тоже"""
+    now = datetime.now(timezone.utc)
+    s = _broken(now, prune_broken=code, prune_off=1, prune_off_why="the cron.d file was cut short")
+    v = bsrv_cleanup.view(s, now)
+    pr = {x["repo"]: x for x in v["prune"]}
+    assert pr["repo-b"]["kind"] == kind and word in pr["repo-b"]["why"]
+    assert "repo-b" not in [x["repo"] for x in v["off"]]
+    fix = pr["repo-b"]["fix"]
+    assert _ids(fix) == [f"prune_{kind}", "prune_preview", "off_on", "prune_leave"]
+    assert fix[2]["cmd"].endswith("helper prune-on repo-b") and fix[3]["cmd"].endswith("helper prune-off repo-b")
+    ext = collector.bsrv_extra(s.last_report)
+    bs = s.last_report["backup_server"]
+    assert "repo-b" not in collector.prune_problems(bs, ext, now, set(), {"repo-b": {}})
+    assert "repo-b" not in collector.prune_problems(bs, ext, now, {"repo-b"})
+    assert not [x for x in collector.rotation_stale_repos(bs, now, ext) if "repo-b" in str(x)]
 
 
 async def test_damaged_prune_scripts_are_one_alert(client, auth_headers, monkeypatch):

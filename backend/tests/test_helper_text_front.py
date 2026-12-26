@@ -71,6 +71,12 @@ PHRASES = [
      {"$n": "4", "${off:+, cleanup left off:$off}": ", cleanup left off: web-1"}, ("пересобраны: 4.", "выключенной: web-1.")),
     (SERVER, "NOT regenerated, the new script could not be written:$failed (the previous one stays)", {"$failed": " db-1 db-2"},
      ("остался прежний: db-1 db-2.",)),
+    (SERVER, "NOT cleaned until you confirm it, a full disk had cut the prune script or its cron file:$ask (look at KEEP= in ",
+     {"$ask": " db-1 db-2"}, ("ждет вашего решения: db-1 db-2",)),
+    (SERVER, "NOT regenerated, cut short by a full disk with no whole copy left, nothing is cleaned:$lost (put the line ",
+     {"$lost": " db-4"}, ("целой копии нет", "db-4")),
+    (SERVER, "$name: the prune script had been cut short by a full disk, written anew with the retention of $from: last $kl, ",
+     {"$name": "db-5", "$from": "restic-prune-db-5.sh.bak-20260101-000000", "$kl": "3"}, ("db-5:", "bak-20260101-000000")),
     (SERVER, "NOT regenerated, the retention in them was changed by hand and would be lost:$left (restic-prune-<name>.sh in "
              "$PRUNE_DIR stays as it is)", {"$left": " db-3", "$PRUNE_DIR": "/opt/prune"}, ("изменен руками: db-3.",)),
 ]

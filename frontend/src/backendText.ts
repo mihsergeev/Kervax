@@ -780,6 +780,10 @@ const PHRASES: Rule[] = [
   // чистка бэкап-сервера (collector.prune_problems, rotation_stale_repos, rotation_overflow)
   [/скрипт чистки испорчен, когда на диске кончалось место: снапшоты не удаляются/g,
     'the cleanup script was damaged when the disk ran out of space: snapshots are not removed'],
+  [/чистка ждет подтверждения: место на диске кончалось, и прежняя политика хранения точно не известна/g,
+    'the cleanup waits to be confirmed: the disk ran out of space, and the earlier retention is not known for certain'],
+  [/чистка ждет решения: место на диске кончалось, файл cron испорчен, и не видно, была ли она включена/g,
+    'the cleanup waits for a decision: the disk ran out of space, its cron file is damaged and does not show whether it was on'],
   [/сервер переименовали из (\S+): (\d+) (?:снапшот|снапшота|снапшотов) под старым именем, по (\S+)/g,
     'the server was renamed from $1: $2 snapshots under the old name, up to $3'],
   [/группа (\S+) больше не бэкапится: (\d+) (?:снапшот|снапшота|снапшотов), по (\S+)/g,

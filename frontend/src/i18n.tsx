@@ -7574,6 +7574,19 @@ const EN: Record<string, string> = {
     'The disk ran out of space, and the cleanup script is damaged. Free some space and build it anew: the retention is taken from the last whole copy, the other repositories keep theirs.',
   'Если ответ называет репозиторий в "no whole copy left", прежняя политика неизвестна. Впишите в скрипт одну строку со своими числами, например KEEP=(--keep-last 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6), и соберите еще раз.':
     'If the answer names the repository under "no whole copy left", the earlier retention is not known. Put one line with your own numbers into the script, for example KEEP=(--keep-last 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6), and build it once more.',
+  'Место на диске кончалось, и скрипт чистки пришлось собрать заново. Политика в нем - из старой копии или из последней настройки, ее могли поменять после этого, поэтому чистка сама не включается. Сверьте числа в строке KEEP=, при расхождении впишите свои.':
+    'The disk ran out of space, and the cleanup script had to be built anew. Its retention is from an old copy or from the last setup and may have been changed since, so the cleanup does not turn itself on. Check the numbers in the KEEP= line and put your own if they differ.',
+  'Место на диске кончалось, и файл cron этой чистки испорчен: была ли она включена, не видно, поэтому сама она не включается. Политика - в строке KEEP=.':
+    'The disk ran out of space, and the cron file of this cleanup is damaged: it does not show whether the cleanup was on, so it does not turn itself on. The retention is in the KEEP= line.',
+  'Если чистка не нужна: выключить ее, это запомнится как ваше решение, и пункт уйдет.':
+    'If the cleanup is not needed: turn it off, it is remembered as your decision, and the item goes away.',
+  'ждет решения': 'waits for you',
+  'Чистка ждет вашего решения: {names}. Место на диске кончалось, и политика хранения или включена ли чистка точно не известны (вкладка "Чистка").':
+    'The cleanup waits for you: {names}. The disk ran out of space, and the retention, or whether the cleanup was on, is not known for certain (the "Cleanup" tab).',
+  'Скрипт испорчен, целой копии нет, чистка не идет: {names}.':
+    'The script is damaged with no whole copy left, nothing is cleaned: {names}.',
+  '{name}: скрипт чистки был испорчен полным диском и собран заново с политикой из копии {copy}.':
+    '{name}: the cleanup script was damaged by a full disk and is built anew with the retention of the copy {copy}.',
   'Есть ли запись в cron и запускал ли ее cron.':
     'Whether cron has the entry and whether cron ran it.',
   'Запустить чистку и посмотреть итог: в строке done должно быть success=1. Чистка удаляет снапшоты сверх политики, это необратимо.':
