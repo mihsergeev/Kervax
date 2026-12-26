@@ -616,7 +616,7 @@ def _docker_alerts(server: Server) -> dict[str, str]:
 async def _get_or_404(
     server_id: int, session: SessionDep, user: User | None = None, *, lock: bool = False
 ) -> Server:
-    server = await session.get(Server, server_id, with_for_update=lock)
+    server = await session.get(Server, server_id, with_for_update=lock, populate_existing=lock)
     if server is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
     # Нода вне групп учётки — отвечаем «не найден», а не «запрещено»: так по ответу

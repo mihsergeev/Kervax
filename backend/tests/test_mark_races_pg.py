@@ -9,7 +9,7 @@ import pytest
 
 from app import changes, collector, webfiles
 from app.config import Settings
-from app.models import Server
+from app.models import Check, Server
 from tests.test_api_access import _report, _server
 
 pytestmark = pytest.mark.skipif(not os.getenv("KERVAX_TEST_PG"), reason="PostgreSQL concurrency test")
@@ -77,6 +77,55 @@ async def test_ten_marks_at_once_are_all_kept(client, auth_headers):
                                              json={"key": f"k{i}", "muted": True}) for i in range(10)))
     assert {r.status_code for r in got} == {200}
     assert len(await _column(client._transport.app.state.session_factory, sid, "backup_audit_mutes")) == 10  # noqa: SLF001
+
+
+def _signs(doms: list[str], sids=()) -> dict:
+    return {"base": {"domains": {}}, "last": {"title": "t", "domains": {}}, "pend": {}, "signs": {
+        "dom": {"list": {d: {"src": "s"} for d in doms}},
+        **({"php": {"files": [{"sid": i, "root": "a", "file": "x.php"} for i in sids]}} if sids else {})}}
+
+
+async def _site(factory, state: dict) -> int:
+    async with factory() as s:
+        c = Check(name="site", type="http", target="https://a.example.com", tamper_state=state)
+        s.add(c)
+        await s.commit()
+        return c.id
+
+
+def _accept(client, headers, cid: int, dom: str):
+    return client.post(f"/api/checks/{cid}/tamper-accept", headers=headers, json={"key": "dom", "arg": dom})
+
+
+@pytest.mark.parametrize("n", [2, 5])
+async def test_signs_accepted_at_once_are_all_kept(client, auth_headers, n):
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+    doms = [f"d{i}.example.com" for i in range(n)]
+    cid = await _site(factory, _signs(doms))
+    got = await asyncio.gather(*(_accept(client, auth_headers, cid, d) for d in doms))
+    assert {r.status_code for r in got} == {200}
+    async with factory() as s:
+        st = (await s.get(Check, cid)).tamper_state
+    assert set(st["base"]["domains"]) == set(doms) and "dom" not in st["signs"]
+
+
+async def test_sign_accepted_during_a_probe_keeps_what_the_probe_found(client, auth_headers):
+    """Проверка пишет находки, в эту секунду нажали кнопку. Файлы на новом сервере - отказ: его замок уже не взять."""
+    sid, _ = await _server(client, auth_headers, "node-a")
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+    for found, status in (({**_signs(["d0.example.com"]), "fresh": 1}, 200), (_signs(["d0.example.com"], [sid]), 409)):
+        cid = await _site(factory, _signs(["d0.example.com"]))
+        async with factory() as s:
+            (await s.get(Check, cid, with_for_update=True)).tamper_state = found
+            await s.flush()
+            task = asyncio.create_task(_accept(client, auth_headers, cid, "d0.example.com"))
+            await asyncio.wait([task], timeout=0.7)
+            await s.commit()
+        r = await asyncio.wait_for(task, 20)
+        assert r.status_code == status, r.text
+        async with factory() as s:
+            st = (await s.get(Check, cid)).tamper_state
+        assert st == found if status == 409 else st["fresh"] == 1 and "d0.example.com" in st["base"]["domains"]
 
 
 async def test_background_keeps_a_mark_set_meanwhile(client, auth_headers, monkeypatch):
