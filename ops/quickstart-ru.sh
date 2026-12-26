@@ -639,9 +639,16 @@ else
     else
         caddy_build="--build"
     fi
-    caddy_up() { (cd "$CADDY_DIR" && docker compose up -d --no-build </dev/null >/dev/null && rm -f compose.yml.prev); }
+    # проект compose того caddy, что уже есть, запущенного или остановленного: поднятый когда-то с COMPOSE_PROJECT_NAME
+    # в окружении, он не 'caddy', и простой up создал бы рядом вторую пару контейнеров на тех же портах
+    caddy_project=$(for all in '' -a; do
+        docker ps $all --filter "label=com.docker.compose.project.working_dir=$CADDY_DIR" \
+            --filter label=com.docker.compose.service=caddy --format '{{.Label "com.docker.compose.project"}}'
+    done 2>/dev/null | head -n 1)
+    caddy_compose() { (cd "$CADDY_DIR" && docker compose ${caddy_project:+-p "$caddy_project"} "$@" </dev/null >/dev/null); }
+    caddy_up() { caddy_compose up -d --no-build && rm -f "$CADDY_DIR/compose.yml.prev"; }
     # сборка из нового файла до того, как он встанет на место прежнего: оборванный здесь запуск соберет снова
-    caddy_make() { [ -z "$caddy_build" ] || (cd "$CADDY_DIR" && docker compose -f compose.yml.new build </dev/null >/dev/null); }
+    caddy_make() { [ -z "$caddy_build" ] || caddy_compose -f compose.yml.new build; }
     if [ -n "$caddy_line" ] && [ -z "$caddy_build" ]; then
         say "caddy-docker-proxy в $CADDY_DIR уже свежий"
         # оборванный после сборки запуск оставил контейнер на прежнем образе; иначе ничего не меняется
@@ -652,7 +659,7 @@ else
         if ! { caddy_make && mv -f "$CADDY_DIR/compose.yml.new" "$CADDY_DIR/compose.yml" && caddy_up; }; then
             rm -f "$CADDY_DIR/compose.yml.new"
             mv -f "$CADDY_DIR/compose.yml.prev" "$CADDY_DIR/compose.yml"
-            (cd "$CADDY_DIR" && docker compose up -d </dev/null >/dev/null 2>&1) || true
+            caddy_compose up -d 2>/dev/null || true
             say "ВНИМАНИЕ: caddy обновить не удалось, остается прежний"
             echo "  Его файл возвращен в $CADDY_DIR/compose.yml. Панель ставится все равно;"
             echo "  чтобы обновить caddy, запустите этот скрипт еще раз позже."

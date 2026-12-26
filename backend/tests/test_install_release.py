@@ -383,7 +383,10 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '    *) echo "192.0.2.1 " ;; esac ;; esac ;;\n'
                            # запущенный caddy и каталог compose, из которого он поднят ($CADDY_WD)
                            # каталоги, из которых подняты контейнеры проекта ($PROJECT_DIRS)
-                           '  ps) case "$*" in *service=scheduler*) [ -z "$OLD_SCHEDULER" ] || echo old-scheduler; exit 0 ;;\n'
+                           # проект compose этого caddy ($CADDY_PROJECT); остановленный ($NO_CADDY) виден только с -a
+                           '  ps) case "$*" in *service=caddy*) case "$NO_CADDY$2" in 1--filter) exit 0 ;; esac\n'
+                           '        [ -z "$CADDY_PROJECT" ] || echo "$CADDY_PROJECT"; exit 0 ;; esac\n'
+                           '    case "$*" in *service=scheduler*) [ -z "$OLD_SCHEDULER" ] || echo old-scheduler; exit 0 ;;\n'
                            '      "ps -a "*compose.project=*) printf "%s" "$PROJECT_DIRS"; exit 0 ;; esac\n'
                            # docker ps называет образ caddy голым id, как после пересборки с тем же именем
                            '    [ -z "$PORT_CT" ] || case "$*" in *.Ports*) echo "$PORT_CT 0.0.0.0:80->80/tcp"; exit 0 ;; esac\n'
@@ -927,6 +930,22 @@ def test_quickstart_rerun_updates_caddy_of_a_previous_release(prev, running, tmp
     assert _caddy_rebuilt(c, log)
     now = (c / "compose.yml").read_text(encoding="utf-8")
     assert "__" not in now and all(line in now for line in _caddy_template("quickstart.sh").splitlines() if "__" not in line)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("state", ["running", "stopped", "up fails"])
+def test_quickstart_keeps_caddy_in_its_compose_project(name, state, tmp_path):
+    """Было: COMPOSE_PROJECT_NAME первой установки действовало и на caddy. Скрипт переменную теперь снимает, и up в проекте
+    'caddy' создал бы вторую пару контейнеров на занятых портах."""
+    c = _caddy_dir(tmp_path, OLD_CADDY)
+    extra = {"KERVAX_CADDY_DIR": c.as_posix(), "CADDY_WD": c.as_posix(), "CADDY_PROJECT": "mypanel"}
+    extra |= {"stopped": {"NO_CADDY": "1"}, "up fails": {"UP_FAIL": c.as_posix()}}.get(state, {})
+    r, d, log = _quickstart(name, tmp_path, [], env_extra=extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = [line for line in log.splitlines() if line.startswith("docker compose") and line.endswith(f"@{c.as_posix()}")]
+    assert len(calls) == (3 if state == "up fails" else 2), calls
+    assert all(line.startswith("docker compose -p mypanel ") for line in calls), calls
 
 
 @posix
