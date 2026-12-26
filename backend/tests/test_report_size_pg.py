@@ -177,15 +177,23 @@ def test_state_of_one_server_has_a_ceiling():
     assert out == {"cpu": 1, "docker": {"web": {"rc": 1}}} and collector.state_fit(srv, out) is out
 
 
+async def _ids(node, model) -> list[int]:
+    async with node.factory() as s:
+        return list(await s.scalars(select(model.id).where(model.server_id == node.sid).order_by(model.id)))
+
+
 async def test_one_report_writes_few_events(node, monkeypatch):
     names = [f"c{i}" for i in range(2000)]
     await node.tick(_docker(names))
     await node.tick(_docker(names, image="example/app:2"))
     ev = await node.events()
     assert len(ev) == 501 and [k for k, _ in ev].count("image") == 500 and ev[-1] == ("more", "")
+    # место кончилось: уходят старые, новые записаны
     monkeypatch.setattr(row_limit, "EVENTS", 501)
+    last = (await _ids(node, ServerEvent))[-1]
     await node.tick(_docker(names, image="example/app:3"))
-    assert len(await node.events()) == 501
+    ids = await _ids(node, ServerEvent)
+    assert len(ids) == 501 and ids[0] > last
 
 
 async def test_graph_point_is_bounded(node):
@@ -232,14 +240,6 @@ async def test_web_errors_more_often_than_a_minute_are_added_up(node):
         assert sorted(await s.scalars(select(WebErrorSample.e5))) == [2, 12]
 
 
-async def test_history_rows_of_one_server_are_bounded(node, monkeypatch):
-    monkeypatch.setattr(row_limit, "KILLS", 5)
-    monkeypatch.setattr(row_limit, "BANS", 7)
-    now = datetime.now(timezone.utc)
-    async with node.factory() as s:
-        srv = await s.get(Server, node.sid)
-        for n in range(3):
-            t = now.timestamp() - 100 + n
 async def test_disks_and_cards_stay_on_the_graph_of_a_node_with_thousands_of_interfaces(node):
     rep = {"net_ifaces": [{"if": f"cali{i:011x}", "rx": 1234567.891 + i, "tx": 234567.123 + i, "errs": 0, "drops": 0}
                           for i in range(5000)],
@@ -254,6 +254,14 @@ async def test_disks_and_cards_stay_on_the_graph_of_a_node_with_thousands_of_int
     assert m.net_ifaces[0]["if"] == "cali" + "0" * 11 and len(m.net_ifaces) > 1000
 
 
+async def test_history_rows_of_one_server_are_bounded(node, monkeypatch):
+    monkeypatch.setattr(row_limit, "KILLS", 5)
+    monkeypatch.setattr(row_limit, "BANS", 7)
+    now = datetime.now(timezone.utc)
+    async with node.factory() as s:
+        srv = await s.get(Server, node.sid)
+        for n in range(3):
+            t = now.timestamp() - 100 + n
             oom._STORED.clear()
             await oom.store(s, srv, {oom.EXTRA_KEY: {"ts": t, "kills": [{"ts": t - k, "pid": n * 100 + k, "name": "x"}
                                                                        for k in range(10)]}}, now)
@@ -261,8 +269,29 @@ async def test_disks_and_cards_stay_on_the_graph_of_a_node_with_thousands_of_int
                 {"ip": f"198.51.100.{20 * n + k}", "since": t - 5, "until": t + 900, "n": 1, "hits": 3}
                 for k in range(20)]}}, now)
             await s.commit()
-        assert await s.scalar(select(func.count()).select_from(OomKill)) == 5
-        assert await s.scalar(select(func.count()).select_from(AutobanBan)) == 7
+        pids = [x["pid"] for x in await s.scalars(select(OomKill.data).order_by(OomKill.id))]
+        assert len(pids) == 5 and all(p >= 200 for p in pids)  # последние из записанных
+        # баны прошлых отчетов закончились и ушли, действующие 20 остались, хотя их больше предела
+        bans = list(await s.scalars(select(AutobanBan)))
+        assert {b.ip for b in bans} == {f"198.51.100.{40 + k}" for k in range(20)}
+        assert all(b.ended_at is None for b in bans)
+
+
+async def test_only_rows_of_this_server_go_and_not_all_at_once(node, monkeypatch):
+    now = datetime.now(timezone.utc)
+    other, _ = await _server(node.client, node.admin, "node-b")
+    async with node.factory() as s:
+        s.add_all(ServerEvent(server_id=i, ts=now, cat="deploy", kind="new", obj=str(n), text="x", n=1)
+                  for n in range(60) for i in (node.sid, other))
+        await s.flush()
+        monkeypatch.setattr(row_limit, "_BATCH", 20)
+        assert await row_limit.trim(s, ServerEvent, node.sid, 10, 0) == 0
+        assert [await row_limit.trim(s, ServerEvent, node.sid, 10, 5) for _ in range(3)] == [25, 25, 0]
+        await s.commit()
+    async with node.factory() as s:
+        left = list(await s.scalars(select(ServerEvent.obj).where(ServerEvent.server_id == node.sid).order_by(ServerEvent.id)))
+        assert left == [str(n) for n in range(50, 60)]
+        assert await s.scalar(select(func.count()).select_from(ServerEvent).where(ServerEvent.server_id == other)) == 60
 
 
 SMALL = {"going-down": {"kind": "reboot"}, "site-probe-result": {"site_probes": []}, "docker-result": {"id": 1, "ok": True},
@@ -302,8 +331,6 @@ def test_counting_values_stops_at_the_limit():
     assert time.process_time() - t0 < 3
 
 
-def test_listeners_beyond_the_limit_are_not_a_full_list():
-    assert report_shape._MAX_LIST[("listen",)] >= listen_watch.TRUNCATED
 EVIL = {"slashes": b"\\", "quote after slash": b'\\"', "pairs": b'\\\\"', "mixed": b'\\\\\\"a', "open strings": b'"a\\",', "empty strings": b'""',
         "strings": b'"",', "quotes in a string": b'\\"\\\\', "commas in a string": b"a, b", "nested": b"[", "objects": b'{"a":',
         "control": b"\n\x00"}
@@ -343,3 +370,5 @@ async def test_open_string_is_answered_quickly(client, auth_headers, packed):
     assert r.status_code in (400, 413, 422) and time.process_time() - t0 < 5
 
 
+def test_listeners_beyond_the_limit_are_not_a_full_list():
+    assert report_shape._MAX_LIST[("listen",)] >= listen_watch.TRUNCATED

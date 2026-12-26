@@ -304,13 +304,9 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
     rows = list(await session.scalars(select(AutobanBan).where(
         AutobanBan.server_id == srv.id, AutobanBan.ended_at.is_(None))))
     have = {(r.ip, int(r.since.timestamp())): r for r in rows}
-    left = await row_limit.room(session, AutobanBan, srv.id, row_limit.BANS) if cur.keys() - have.keys() else 0
     for key, x in cur.items():
         r = have.get(key)
         if r is None:
-            if left <= 0:
-                continue
-            left -= 1
             session.add(AutobanBan(
                 server_id=srv.id, ip=str(x["ip"])[:64], since=_ts(x.get("since")), until=_ts(x.get("until")) or now,
                 n=count(_num(x.get("n"), 1)), hits=count(x.get("hits")), paths=_paths(x), more=count(x.get("more")),
@@ -325,6 +321,9 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
         until = r.until if r.until.tzinfo else r.until.replace(tzinfo=timezone.utc)
         r.ended_at = now
         r.end = "expired" if until <= now + timedelta(seconds=120) else (r.end or "gone")
+    # действующие баны (из блока не пропали) остаются, сколько бы их ни было
+    await row_limit.trim(session, AutobanBan, srv.id, row_limit.BANS, len(cur.keys() - have.keys()),
+                         keep=AutobanBan.ended_at.is_(None))
     # блок разобран: его повторы пропускаем. Упавший разбор повторится со следующим отчетом,
     # и пункт "часть отчета не принята" не пропадает до починки блока
     _last_ts[srv.id] = ts

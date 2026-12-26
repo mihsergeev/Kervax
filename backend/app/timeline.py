@@ -413,7 +413,7 @@ async def track(session_factory, now: datetime) -> int:
                 pend = dict((st or {}).get("pend") or {})
                 events, snap = diff(prev, cur, pend)
                 if events:
-                    events = _few(events)[:await row_limit.room(s, ServerEvent, row.id, row_limit.EVENTS)]
+                    events = _few(events)
                 new_state = {"snap": snap, "pend": pend}
                 # Состояние и события - вместе: записав только состояние, события этого отчета
                 # потеряли бы навсегда. Упало - следующий тик сравнит с прежним снимком
@@ -425,6 +425,7 @@ async def track(session_factory, now: datetime) -> int:
                                         .values(state=new_state))
                     if events:
                         await _store(s, row.id, events)
+                        await row_limit.trim(s, ServerEvent, row.id, row_limit.EVENTS, len(events))
                 total += len(events)
         if _last_prune is None or now - _last_prune > timedelta(hours=1):
             _last_prune = now

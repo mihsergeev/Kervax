@@ -191,10 +191,9 @@ async def store(session: AsyncSession, server: Server, extras: dict | None, now:
         OomKill.server_id == server.id, OomKill.ts >= since))).scalars())
     names = names_of(rep if rep is not None else server.last_report or {})
     n = 0
-    left = await row_limit.room(session, OomKill, server.id, row_limit.KILLS) if seen - have else 0
     for r in recs:
         key = rec_key(r)
-        if key in have or n >= left:
+        if key in have:
             continue
         have.add(key)
         data = {k: v for k, v in r.items() if k not in ("kind", "ts")}
@@ -204,6 +203,7 @@ async def store(session: AsyncSession, server: Server, extras: dict | None, now:
         session.add(OomKill(server_id=server.id, ts=datetime.fromtimestamp(r["ts"], timezone.utc),
                             key=key, kind=r["kind"], data=data))
         n += 1
+    await row_limit.trim(session, OomKill, server.id, row_limit.KILLS, n)
     _STORED[server.id] = seen
     return n
 
