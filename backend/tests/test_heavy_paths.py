@@ -553,10 +553,18 @@ async def test_period_report_reads_metrics_once(client, auth_headers):
     with _Sql(client) as sql:
         r = await client.get("/api/report?days=7", headers=auth_headers)
     assert r.status_code == 200, r.text
-    assert sum("lag(" in x for x in sql.stmts) == 1
+    # каждые сутки читаются один раз: два периода и сутки до них
+    assert sum("lag(" in x for x in sql.stmts) == 15
     async with _factory(client)() as s:
         srvs = list(await s.scalars(select(Server)))
         both = await report._metric_gaps(s, srvs, prev_since, now)
+        # то же, что подряд по всем точкам, в том числе через границу суток и через молчавшие целиком сутки
+        want = []
+        for srv in srvs:
+            ts = [report._aware(t) for t in await s.scalars(select(ServerMetric.ts).where(
+                ServerMetric.server_id == srv.id, ServerMetric.ts >= prev_since - timedelta(days=1), ServerMetric.ts < now).order_by(ServerMetric.ts))]
+            want += [(srv.id, a, b) for a, b in zip(ts, ts[1:]) if (b - a).total_seconds() > report._silent_after(srv)]
+        assert sorted(both) == sorted(want) and len(want) >= 5
         for lo, hi in ((since, now), (prev_since, since)):
             one = report._offline_gaps(await report._metric_gaps(s, srvs, lo, hi), srvs, lo, hi, now, tail=False)
             got = report._offline_gaps(both, srvs, lo, hi, now, tail=False)

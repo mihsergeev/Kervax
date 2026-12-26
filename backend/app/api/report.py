@@ -181,22 +181,35 @@ def _overlap_servers(flat: list[tuple]) -> list[int]:
 
 async def _metric_gaps(session, servers, since, until) -> list[tuple]:
     """Пропуски в минутных метриках за [since - сутки, until) длиннее самого малого порога: [(сервер, последняя
-    точка до, первая после)]. Это проход по метрикам всего парка, поэтому он один на оба периода отчета."""
+    точка до, первая после)]. Это проход по метрикам всего парка, поэтому он один на оба периода отчета и идет по
+    суткам: строки серверов лежат вперемешку, и за месяц сразу база читала бы одни страницы для каждого заново."""
     if not servers:
         return []
-    dialect = session.bind.dialect.name
+    dialect, low = session.bind.dialect.name, min(_silent_after(s) for s in servers)
     # тип явно: в SQLite lag() иначе отдает строку
-    prev = func.lag(ServerMetric.ts, type_=ServerMetric.ts.type).over(
-        partition_by=ServerMetric.server_id, order_by=ServerMetric.ts)
-    sub = (select(ServerMetric.server_id.label("sid"), ServerMetric.ts.label("ts"), prev.label("prev"))
-           .where(ServerMetric.server_id.in_([s.id for s in servers]), ServerMetric.ts >= since - timedelta(days=1),
-                  ServerMetric.ts < until)
-           .subquery())
-    rows = (await session.execute(
-        select(sub.c.sid, sub.c.prev, sub.c.ts).where(
-            sub.c.prev.is_not(None), _gap_seconds(dialect, sub.c.ts, sub.c.prev) > min(_silent_after(s) for s in servers))
-    )).all()
-    return [(sid, _aware(a), _aware(b)) for sid, a, b in rows]
+    prev, after = (fn(ServerMetric.ts, type_=ServerMetric.ts.type).over(
+        partition_by=ServerMetric.server_id, order_by=ServerMetric.ts) for fn in (func.lag, func.lead))
+    out: list[tuple] = []
+    last: dict[int, datetime] = {}  # последняя точка сервера в прошлых сутках
+    at = since - timedelta(days=1)
+    while at < until:
+        to = min(at + timedelta(days=1), until)
+        sub = (select(ServerMetric.server_id.label("sid"), ServerMetric.ts.label("ts"), prev.label("prev"),
+                      after.label("after"))
+               .where(ServerMetric.server_id.in_([s.id for s in servers]), ServerMetric.ts >= at, ServerMetric.ts < to)
+               .subquery())
+        rows = (await session.execute(
+            select(sub.c.sid, sub.c.prev, sub.c.ts, sub.c.after).where(or_(
+                sub.c.prev.is_(None), sub.c.after.is_(None), _gap_seconds(dialect, sub.c.ts, sub.c.prev) > low))
+            .order_by(sub.c.sid, sub.c.ts))).all()
+        for sid, a, b, nxt in rows:
+            a, b = _aware(a) if a is not None else last.get(sid), _aware(b)
+            if a is not None and (b - a).total_seconds() > low:
+                out.append((sid, a, b))
+            if nxt is None:
+                last[sid] = b
+        at = to
+    return out
 
 
 def _silent_after(s: Server) -> float:
