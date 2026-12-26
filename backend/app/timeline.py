@@ -113,17 +113,20 @@ def snapshot(row, rep: dict) -> dict:
             if unobserved.lost(x) & {"state", "status", "image", "restarts"}:
                 odd.append(str(x["name"]))
                 continue
-            c[str(x["name"])] = {"i": str(x.get("image") or ""), "u": uptime(x.get("status")),
-                                 "r": _i(x.get("restarts")) or 0, "s": str(x.get("state") or "")}
+            c[str(x["name"])] = {"i": str(x.get("image") or "")[:300], "u": uptime(x.get("status")),
+                                 "r": _i(x.get("restarts")) or 0, "s": str(x.get("state") or "")[:40]}
     p = None
     if isinstance(rep.get("listen"), list):
         procs = rep.get("procs") if isinstance(rep.get("procs"), dict) else {}
+        # список сокетов обрезан: чего в нем нет, могло и не закрыться
+        if "listen" in (rep.get("lost") or ()):
+            odd.append("/")
         p = {}
         for x in rep["listen"]:
             port = _i(x.get("port")) if isinstance(x, dict) else None
             if port is None or port <= 0 or port >= _EPHEMERAL:
                 continue
-            key, proc = f"{port}/{x.get('p') or 'tcp'}", str(procs.get(str(port)) or "")
+            key, proc = f"{port}/{x.get('p') or 'tcp'}", str(procs.get(str(port)) or "")[:120]
             if _service(key, proc):
                 p[key] = proc
     upd = rep.get("os_upd") if isinstance(rep.get("os_upd"), dict) else {}
@@ -186,12 +189,19 @@ _OS_UPD = ("k", "kn", "upd", "upd_ts", "rb_ts", "rb_pkgs", "ua", "pkh")
 
 def diff(prev: dict | None, cur: dict, pend: dict) -> tuple[list[dict], dict]:
     """События между снимками и новый подтвержденный снимок. Первый снимок - точка отсчета."""
-    odd = cur.pop("odd", None)
-    if odd and isinstance(cur.get("c"), dict):
+    odd = cur.pop("odd", None) or []
+    if "/" in odd and isinstance(cur.get("p"), dict):
+        was = (prev or {}).get("p")
+        cur["p"] = {**was, **cur["p"]} if isinstance(was, dict) else None  # портов меньше _EPHEMERAL, расти некуда
+    if set(odd) - {"/"} and isinstance(cur.get("c"), dict):
         was = (prev or {}).get("c")
         if isinstance(was, dict):
-            keep = was if "" in odd else odd
-            cur["c"] = {**cur["c"], **{k: was[k] for k in keep if k in was and k not in cur["c"]}}
+            keep = [k for k in (was if "" in odd else odd) if k in was and k not in cur["c"]]
+            left = max(unobserved.HELD_MAX - len(cur["c"]), 0)
+            if len(keep) > left:  # держим не всех: кого забыли, тот не "удален"
+                gone = set(keep[left:])
+                prev = {**prev, "c": {k: v for k, v in was.items() if k not in gone}}
+            cur["c"] = {**cur["c"], **{k: was[k] for k in keep[:left]}}
         else:
             cur["c"] = None  # точка отсчета - только целый список
     if not prev:

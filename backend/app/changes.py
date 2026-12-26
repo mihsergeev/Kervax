@@ -33,6 +33,9 @@ HOME_HOURS = 24
 
 def snapshot(rep: dict) -> dict | None:
     ch = ((rep or {}).get("extras") or {}).get("changes")
+    # список обрезан приемом: чего в нем нет, могло и не пропасть
+    if any(str(p).startswith("extras.changes.") for p in (rep or {}).get(report_data.INGEST_KEY) or ()):
+        return None
     if not isinstance(ch, dict) or ch.get("v") != 1 or not ch.get("ts"):
         return None
     return ch

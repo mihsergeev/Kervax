@@ -151,7 +151,7 @@ def _walk(obj: dict, node: dict, path: str, bad: list[str], rec: dict | None = N
         if f not in obj:
             continue
         v = obj[f]
-        new = _fit(v, kind)
+        new = _GONE if type(v) is str and f in _NAME and len(v) > _NAME[f] else _fit(v, kind)
         if new is v:
             continue
         if new is _GONE:
@@ -205,6 +205,58 @@ def mark(rep: dict, paths: list[tuple]) -> list[str]:
     return list(names)
 
 
+# Пределы длины. Размер тела их не заменяет: в 8 МБ помещается список на сотни тысяч записей, а каждая
+# запись - это состояние в базе и разбор на каждом тике, и одна нода занимала панель целиком. Числа с
+# запасом к настоящим серверам: контейнеров на одном docker-хосте - сотни (сеть bridge вмещает 1023),
+# подов агент читает до 5000, слушающих сокетов шлет до 150; разделов бывает много при ZFS (датасет -
+# раздел), интерфейсов - на узле Kubernetes или гипервизоре (по одному на под или ВМ)
+MAX_CONTAINERS = 3000
+_MAX_ITEMS = 10_000
+_MAX_EXTRAS = 4000  # блоки helper'ов: агент берет до 256 КБ на файл, списки самих helper'ов - до 2000
+_MAX_LIST = {("docker", "containers"): MAX_CONTAINERS, ("kube", "pods"): 5000, ("listen",): 1000,
+             ("disks",): 2000, ("net_ifaces",): 2000, ("disk_devs",): 1000}
+# Длиннее в отчете не бывает и строка: журналы и вывод команд агент присылает не в нем
+_MAX_STR = 64 * 1024
+# Имена, по которым панель ведет состояние (контейнер, под, юнит, интерфейс): у Docker, Kubernetes и systemd
+# они не длиннее 255. Длиннее - не имя, поле выбрасывается, как число на его месте
+_NAME = dict.fromkeys(("name", "id", "ns", "unit", "if", "dev", "vhost", "node", "claim"), 255) | {"mount": 4096}
+
+
+def shorten(rep) -> list[tuple]:
+    """Обрезает на месте списки, объекты и строки длиннее предела; возвращает пути обрезанного для mark:
+    конец списка пропал так же, как выброшенная запись, и вывода "удалено" по нему никто не делает."""
+    cut: list[tuple] = []
+    todo: list[tuple] = [((), rep)]
+    while todo:
+        path, node = todo.pop()
+        if type(node) is list:
+            top = _MAX_LIST.get(path) or (_MAX_EXTRAS if path[:1] == ("extras",) else _MAX_ITEMS)
+            if len(node) > top:
+                del node[top:]
+                cut.append(path)
+            pairs = enumerate(node)
+        else:
+            top = _MAX_EXTRAS if path[:1] == ("extras",) else _MAX_ITEMS
+            if len(node) > top:
+                for k in list(node)[top:]:
+                    del node[k]
+                if path:
+                    cut.append(path)
+            pairs = node.items()
+        long = None
+        for k, v in pairs:
+            t = type(v)
+            if t is dict or t is list:
+                if v:
+                    todo.append(((*path, k), v))
+            elif t is str and len(v) > _MAX_STR:
+                long = [*(long or ()), k]
+        for k in long or ():
+            node[k] = node[k][:_MAX_STR]
+            cut.append((*path, k))
+    return cut
+
+
 def storable(data, drop=frozenset(), zero=frozenset()) -> tuple[object, list[str]]:
     """Отчет, который примет PostgreSQL (report_data.nul_free, finite), и имена того, что обнулено."""
     hit: list = []
@@ -217,6 +269,8 @@ def storable(data, drop=frozenset(), zero=frozenset()) -> tuple[object, list[str
         lost = [(k,) for k, v in data.items() if k in drop and isinstance(v, (int, float))
                 and not isinstance(v, bool) and abs(v) > report_data.I64]
         data = {k: v for k, v in data.items() if (k,) not in lost} if lost else data
+        # до остальных проверок: обрезанное им обходить незачем
+        lost += shorten(data)
     out = report_data.finite(report_data.nul_free(data, hit), drop, zero, hit)
     if hit:
         lost += report_data.nulled(data, out)

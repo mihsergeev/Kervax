@@ -127,7 +127,9 @@ def _last_of(p: dict | None) -> dict | None:
     last = (p or {}).get("last")
     if not isinstance(last, dict):
         return None
-    return {k: last[k] for k in _LAST_KEYS if last.get(k) not in (None, "")} or None
+    # длиннее 600 не бывает и текст (secret_masks), а событий с причиной копится до _KEEP на под
+    return {k: last[k][:600] if isinstance(last[k], str) else last[k] for k in _LAST_KEYS
+            if last.get(k) not in (None, "")} or None
 
 
 def update(state: dict | None, rep: dict, now: datetime) -> dict:
@@ -145,7 +147,7 @@ def update(state: dict | None, rep: dict, now: datetime) -> dict:
              if isinstance(c, dict) and c.get("name") and compose_cmd.uninspected(dk, c)}
     has_pods = podnames.inventory_known((rep or {}).get("kube") or {}) and "kube_restarts" not in lost
     for k, v in old.items():
-        if k not in new and ((k.startswith("docker:") and (not has_docker or k in blind)) or (k.startswith("pod:") and not has_pods)):
+        if k not in new and len(new) < unobserved.HELD_MAX and ((k.startswith("docker:") and (not has_docker or k in blind)) or (k.startswith("pod:") and not has_pods)):
             new[k] = v
     # давление на ноде в те минуты, когда перезапускались поды: им пачка подтверждается как
     # подвисание ноды (bursts), а не общая беда одного приложения или плановый выход

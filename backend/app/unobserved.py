@@ -319,6 +319,11 @@ def nameless(rep: dict, path: str, *names: str) -> bool:
     return any(".".join(parts[:n]) in bad for n in range(1, len(parts) + 1)) or any(f"{path}.{x}" in bad for x in names)
 
 
+# Больше стольких записей (контейнеры, поды) прежнее состояние не держит: нода, у которой имена в каждом
+# отчете новые, а список неполный, иначе растила бы его без конца
+HELD_MAX = 10_000
+
+
 def carry(old: object, new: dict, limit: int = 2000) -> dict:
     """Счетчики по записям (new) вместе с прежними (old) у тех, которых в этот раз не видно."""
     for k, v in old.items() if isinstance(old, dict) else ():

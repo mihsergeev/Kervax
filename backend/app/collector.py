@@ -6380,6 +6380,16 @@ def alert_since(s: Server) -> dict[str, str]:
     return out
 
 
+def docker_state_slim(state: dict) -> dict:
+    """Состояние контейнеров (alert_state["docker"]) без пустых полей. Счетчик перезапусков остается и нулевой:
+    от него считается следующий перезапуск, а без записи первый падавший под снузом был бы "новым"."""
+    out = {}
+    for name, cs in state.items():
+        if isinstance(cs, dict) and (cs := {k: v for k, v in cs.items() if v or k == "rc" and v is not None}):
+            out[name] = cs
+    return out
+
+
 def docker_since(s: Server) -> dict[str, str]:
     """С какого момента лежит каждый упавший контейнер (alert_state["docker"][имя]["down_since"])."""
     out = {}
@@ -8686,6 +8696,24 @@ async def evaluate_servers(session_factory, settings: Settings, now: datetime) -
     await alert_delivery.deferred_drain(session_factory, deferred)
 
 
+_STATE_MAX = 8 * 1024 * 1024
+
+
+def state_fit(s: Server, state: dict) -> dict:
+    """Состояние алертов сервера не тяжелее _STATE_MAX: его читает каждый тик и каждый показ списка. У настоящих
+    серверов это десятки КБ, у узла, который видит кластер на тысячи подов, - единицы МБ. Больше - самые тяжелые
+    счетчики начинаются заново, открытые алерты помнит лента."""
+    sizes = {k: len(json.dumps(v)) for k, v in state.items() if isinstance(v, (dict, list)) and v}
+    total = sum(sizes.values())
+    for k in sorted(sizes, key=sizes.get, reverse=True):
+        if total <= _STATE_MAX:
+            break
+        log.warning("сервер %s: состояние алертов больше %s МБ, раздел %s начат заново", s.name, _STATE_MAX >> 20, k)
+        state = {x: v for x, v in state.items() if x != k}
+        total -= sizes[k]
+    return state
+
+
 async def _evaluate_servers_serial(
     session_factory: async_sessionmaker[AsyncSession], settings: Settings, now: datetime
 ) -> None:
@@ -10421,9 +10449,12 @@ async def _evaluate_servers_serial(
                             inst_closed.append((s, "docker_down", name, "поднялся под заглушкой"))
                         cs["alerted_down"] = False
                 dstate[name] = cs
+            dstate = docker_state_slim(dstate)
             # контейнеры, пропавшие из списка (удалены/пересозданы) — чистим состояние
             nameless = unobserved.nameless(s.last_report or {}, "docker.containers", "name")
-            for gone in [n for n in dstate if n not in seen_names and not nameless]:
+            missing = [n for n in dstate if n not in seen_names]
+            # список неполный: остальных держим, но не без конца - имена в нем могут быть каждый раз новые
+            for gone in missing[max(unobserved.HELD_MAX - len(seen_names), 0):] if nameless else missing:
                 dstate.pop(gone, None)
             for kind, judged_n in judged_c.items():
                 gone_instances((kind,), judged_n, "контейнера больше нет",
@@ -11196,7 +11227,8 @@ async def _evaluate_servers_serial(
             for sid in sorted(changed_ids):
                 row = await session.get(Server, sid, with_for_update=True)
                 if row is not None:
-                    row.alert_state = listen_watch.merge_tick(before_by_id[sid], row.alert_state or {}, cur_by_id[sid])
+                    row.alert_state = state_fit(row, listen_watch.merge_tick(
+                        before_by_id[sid], row.alert_state or {}, cur_by_id[sid]))
             for sid, kk, at, new_k, what in known_upd:
                 row = await session.get(Server, sid)
                 cur = dict((row.known_issues if row is not None else None) or {})

@@ -1,0 +1,179 @@
+"""Очень большой отчет одной ноды не занимает панель: длина списков ограничена, а обрезанный конец списка не
+читается как "удалено" или "починилось" (report_shape.shorten). Файл *_pg.py: в CI идет и на PostgreSQL."""
+import copy
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select
+
+from app import collector, listen_watch, report_shape, timeline, unobserved
+from app.config import Settings
+from app.models import Server, ServerEvent, TimelineState
+from app.report_data import INGEST_KEY, LOST_KEY
+from tests.test_api_access import _report, _server
+
+
+def _c(name, state="running", **kw):
+    return {"id": name, "name": name, "image": "example/app:1", "state": state, "status": "Up 2 hours", "policy": "always",
+            "restarts": 0, "exit": 0, "err": "", "compose": {}, **kw}
+
+
+def _docker(names, **kw):
+    return {"docker": {"present": True, "access": True, "version": "29.1", "containers_complete": True,
+                       "containers": [_c(n, **kw) for n in names]}}
+
+
+async def _send(client, ah, rep):
+    r = await client.post("/api/agent/report", json=rep, headers=ah)
+    assert r.status_code == 200, r.text[:300]
+
+
+class _Node:
+    """Сервер, его отчеты и тики сборщика с часами теста."""
+
+    def __init__(self, client, monkeypatch, sid, ah):
+        self.client, self.sid, self.ah, self.sent = client, sid, ah, []
+        self.factory = client._transport.app.state.session_factory  # noqa: SLF001
+        self.now = datetime.now(timezone.utc) - timedelta(hours=2)
+
+        async def fake_send(cfg, text, parse_mode=None):
+            self.sent.append(str(text))
+            return []
+
+        monkeypatch.setattr("app.alerts.send_alert", fake_send)
+
+    async def tick(self, rep, minutes=1):
+        """Отчет прошел прием, время записи - по часам теста; затем хронология и алерты."""
+        self.now += timedelta(minutes=minutes)
+        up = 10**6 + int(self.now.timestamp()) % 10**6
+        await _send(self.client, self.ah, {**_report(), **rep, "uptime_seconds": up, "clock_unix": 0})
+        async with self.factory() as s:
+            srv = await s.get(Server, self.sid)
+            srv.last_seen, srv.created_at = self.now, self.now - timedelta(days=30)
+            srv.onboard_done_at, srv.alert_sustain_seconds = srv.created_at, 0
+            srv.last_report = {**srv.last_report, "clock_unix": int(self.now.timestamp())}
+            await s.commit()
+        timeline._last_track = None
+        await timeline.track(self.factory, self.now)
+        await collector.evaluate_servers(self.factory, Settings(alert_webhook="http://hook"), self.now)
+        return await self.state()
+
+    async def state(self):
+        async with self.factory() as s:
+            return (await s.get(Server, self.sid)).alert_state or {}
+
+    async def events(self):
+        async with self.factory() as s:
+            return [(e.kind, e.obj) for e in await s.scalars(select(ServerEvent).where(ServerEvent.server_id == self.sid)
+                                                             .order_by(ServerEvent.id))]
+
+
+@pytest.fixture
+async def node(client, auth_headers, monkeypatch):
+    sid, ah = await _server(client, auth_headers, "node-big")
+    n = _Node(client, monkeypatch, sid, ah)
+    n.admin = auth_headers
+    return n
+
+
+def test_real_sizes_pass_untouched():
+    rep = {**_docker([f"app-{i}" for i in range(1000)]), "kube": {"pods": [{"name": f"p{i}"} for i in range(5000)]},
+           "listen": [{"p": "tcp", "ip": "::", "port": i} for i in range(150)],
+           "disks": [{"mount": f"/tank/{i}", "used": 1, "total": 2} for i in range(1500)],
+           "net_ifaces": [{"if": f"cali{i}"} for i in range(1000)],
+           "web_services": [{"kind": "nginx", "sites": [f"s{i}.example.com" for i in range(9000)]}],
+           "extras": {"units": {"units": [{"unit": f"u{i}.service"} for i in range(3000)]}}}
+    was = copy.deepcopy(rep)
+    assert report_shape.shorten(rep) == [] and rep == was
+
+
+def test_long_lists_are_cut_and_named():
+    rep = {**_docker([f"c{i}" for i in range(20_000)]), "listen": [{"port": i} for i in range(5000)],
+           "disks": [{"mount": f"/{i}"} for i in range(9000)], "strange": {str(i): i for i in range(30_000)},
+           "extras": {"units": {"units": [{"unit": "u"}] * 50_000}, "x": "a" * 200_000}}
+    rep["docker"]["containers"][5]["ports"] = [{}] * 50_000
+    out, lost = report_shape.storable(rep)
+    assert len(out["docker"]["containers"]) == report_shape.MAX_CONTAINERS and len(out["listen"]) == 1000
+    assert len(out["disks"]) == 2000 and len(out["strange"]) == 10_000 and len(out["extras"]["units"]["units"]) == 4000
+    assert len(out["extras"]["x"]) == 64 * 1024
+    assert set(lost) == {"docker.containers", "docker.containers.ports", "listen", "disks", "strange",
+                         "extras.units.units", "extras.x"}
+    assert out["docker"]["containers"][5][LOST_KEY] == ["ports"] and LOST_KEY not in out["docker"]["containers"][4]
+
+
+def test_a_name_too_long_to_be_one_is_dropped():
+    rep = _docker(["web", "db"])
+    rep["docker"]["containers"][1]["name"] = "x" * 300
+    assert report_shape.clean(rep) == ["docker.containers.name"]
+    assert "name" not in rep["docker"]["containers"][1] and rep["docker"]["containers"][0]["name"] == "web"
+
+
+async def test_huge_report_leaves_a_small_state(node):
+    """Имена в каждом отчете новые, список каждый раз обрезан: прежние записи держим, но не без конца."""
+    await node.tick(_docker(["web"]))
+    for n in range(6):
+        st = await node.tick(_docker([f"r{n}-{i}" for i in range(9000)], restarts=n))
+    async with node.factory() as s:
+        srv = await s.get(Server, node.sid)
+        tl = (await s.get(TimelineState, node.sid)).state
+        assert len(srv.last_report["docker"]["containers"]) == report_shape.MAX_CONTAINERS
+        assert "docker.containers" in srv.last_report[INGEST_KEY]
+        card = (await node.client.get(f"/api/servers/{node.sid}", headers=node.admin)).json()["problems"]
+    assert any(p["mute"].startswith("report_data:ingest") and "docker.containers" in p["text"] for p in card)
+    limit = unobserved.HELD_MAX + report_shape.MAX_CONTAINERS
+    assert len(st["docker"]) <= limit and len(st["restarts"]) <= limit and len(tl["snap"]["c"]) <= limit
+    assert len(json.dumps(st)) < 4 * 2**20 and len(json.dumps(tl)) < 4 * 2**20
+    # нода снова прислала обычный отчет - лишнее ушло само
+    await node.tick(_docker(["web"]))
+    st = await node.tick(_docker(["web"]))
+    assert set(st["docker"]) == {"web"} and len(json.dumps(st)) < 10_000
+
+
+async def test_cut_list_is_not_a_removal(node):
+    """Упавший контейнер, порт и обычный контейнер оказались за обрезом: ни отбоя, ни "удален", ни "закрыт"."""
+    ports = {"listen": [{"p": "tcp", "ip": "0.0.0.0", "port": p} for p in (80, 5432)]}
+    base = _docker(["web", "db"])
+    await node.tick({**base, **ports})
+    base["docker"]["containers"][1].update(state="exited", exit=128, restarts=2, err="port is already allocated")
+    await node.tick({**base, **ports})
+    st = await node.tick({**base, **ports})
+    assert st["docker"]["db"]["alerted_down"] and len([t for t in node.sent if "db" in t]) == 1
+    sent, seen = len(node.sent), await node.events()
+    # тот же сервер, но впереди тысячи чужих записей, и web, db и порты в отчет не попали
+    many = _docker([f"m{i}" for i in range(4000)])
+    many["docker"]["containers"] += base["docker"]["containers"]
+    many["listen"] = [{"p": "tcp", "ip": "0.0.0.0", "port": 2000 + i} for i in range(1200)] + ports["listen"]
+    for _ in range(25):
+        st = await node.tick(many)
+    assert st["docker"]["db"]["alerted_down"] and st["docker"]["db"]["down_since"] and "web" in st["docker"]
+    assert st["restarts"]["docker:db"] and len(node.sent) == sent, node.sent[sent:]
+    fresh = (await node.events())[len(seen):]
+    assert not [e for e in fresh if e[0] in ("gone", "close", "stop", "start", "restart")], fresh[:5]
+    # полный отчет вернулся, контейнер поднялся: один обычный отбой
+    base["docker"]["containers"][1].update(state="running", exit=0, err="")
+    for _ in range(3):
+        st = await node.tick({**base, **ports})
+    assert not st["docker"]["db"].get("alerted_down") and len([t for t in node.sent[sent:] if "db" in t]) == 1
+
+
+async def test_restart_counting_survives_the_slim_state(node):
+    """Нулевой счетчик в состоянии остается: первый же перезапуск считается, выдержка и отметка алерта на месте."""
+    st = await node.tick(_docker(["web"]))
+    assert st["docker"] == {"web": {"rc": 0}}
+    for n in range(1, 4):
+        rep = _docker(["web"], restarts=n)
+        st = await node.tick(rep)
+        assert len(st["docker"]["web"]["loops"]) == n
+    assert st["docker"]["web"]["loop"] and st["docker"]["web"]["alerted_loop"]
+
+
+def test_state_of_one_server_has_a_ceiling():
+    srv = Server(name="n")
+    state = {"cpu": 1, "restarts": {f"pod:{i}": {"rc": 1, "ev": ["x" * 50]} for i in range(150_000)}, "docker": {"web": {"rc": 1}}}
+    out = collector.state_fit(srv, state)
+    assert out == {"cpu": 1, "docker": {"web": {"rc": 1}}} and collector.state_fit(srv, out) is out
+
+
+def test_listeners_beyond_the_limit_are_not_a_full_list():
+    assert report_shape._MAX_LIST[("listen",)] >= listen_watch.TRUNCATED

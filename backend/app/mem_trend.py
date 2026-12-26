@@ -260,7 +260,7 @@ def update(state: dict | None, rep: dict, now: datetime, tz: str | None = None) 
             new[k]["u"] = uid
     keep_from = (_local_day(now, tz) - timedelta(days=1)).isoformat()
     for k, v in old.items():
-        if k not in new and isinstance(v, dict) and (not inventory_complete(rep, k.partition(":")[0])
+        if k not in new and len(new) < unobserved.HELD_MAX and isinstance(v, dict) and (not inventory_complete(rep, k.partition(":")[0])
                 or k in current or str(v.get("d") or "") >= keep_from):
             new[k] = v
     return unobserved.carry(old, new) if "mem_leak" in unobserved.kinds(rep) else new
