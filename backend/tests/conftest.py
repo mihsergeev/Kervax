@@ -57,8 +57,11 @@ async def client(tmp_path, monkeypatch, _empty_sqlite) -> AsyncIterator[httpx.As
 
     from app.bootstrap import ensure_admin
     from app.db import Base
+    from app import panel_errors
     from app.main import create_app
 
+    # база новая, а повтор той же ошибки журнал 5 секунд не пишет - по памяти процесса, то есть и чужого теста
+    panel_errors.reset()
     app = create_app()
     if pg:
         async with app.state.engine.begin() as conn:
