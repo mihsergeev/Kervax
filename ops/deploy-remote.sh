@@ -31,7 +31,9 @@
 # Result: run.status in the run directory (ok, rolled-back, failed, snapshot-failed, build-failed,
 # busy), the log
 # is run.log. A rollback by hand (`ops/deploy.sh <host> --rollback`) uses the directory of the
-# last run, with its own rollback.log and rollback.status.
+# last run that changed the panel, with its own rollback.log and rollback.status. A run that changed
+# nothing or put everything back does not count: its :prev tags return to the images they were on, and
+# a run that failed while unpacking and restored the sources leaves the file `undone`.
 set -u
 
 RD=$(cd "$(dirname "$0")" && pwd)       # the run directory: <panel>/.deploy/<run>
@@ -52,7 +54,23 @@ T0=$(date -u +%s)  # date -u: отдельно от date +%s в отсчете �
 step() { printf '\n→ %s  [+%ss]\n' "$*" "$(( $(date -u +%s) - T0 ))"; }
 note() { printf '  %s\n' "$*"; }
 
+# The :prev tags as this run found them. The containers did not change or came back, so what :prev kept
+# before is still the way back of the last deploy: without the tag `docker image prune` would take it.
+return_prev() {
+    while read -r name id; do
+        [ -z "$id" ] || docker tag "$id" "$name:prev" || note "could not return $name:prev to $id"
+    done < "$RD/prev-tags"
+}
+
 finish() {
+    if [ "$MODE" = run ] && [ -f "$RD/prev-tags" ]; then
+        # `failed` after the start of the containers: which release runs is not known, :prev stays
+        case "$1" in
+            ok) ;;
+            failed) [ -f "$RD/run-up.log" ] || return_prev ;;
+            *) return_prev ;;
+        esac
+    fi
     # status is written last and atomically: follow treats its appearance as "the run is over"
     printf '%s\n' "$1" > "$STATUS.tmp" && mv "$STATUS.tmp" "$STATUS"
     note "result: $1 in $(( $(date -u +%s) - T0 )) s"
@@ -205,7 +223,7 @@ restore_images() {
 
 unpack_failed() {
     note "could not publish the sources - restoring the previous delivery"
-    restore_sources || note "could not restore the previous sources"
+    if restore_sources; then : > "$RD/undone"; else note "could not restore the previous sources"; fi
     finish failed 1
 }
 
@@ -355,6 +373,7 @@ migration > "$RD/mig-before" || { note "cannot read the migration - nothing was 
 note "migration: $(cat "$RD/mig-before")"
 : > "$RD/images" || finish snapshot-failed 1
 : > "$RD/old-prev" || finish snapshot-failed 1
+: > "$RD/prev-tags" || finish snapshot-failed 1
 mkdir -p "$RD/logs" || finish snapshot-failed 1
 for svc in $SERVICES; do
     ref=$(image_ref "$svc")
@@ -370,6 +389,7 @@ for svc in $SERVICES; do
     [ -n "$cur" ] || finish snapshot-failed 1
     echo "$svc $ref $cur" >> "$RD/images" || finish snapshot-failed 1
     [ -n "$old" ] && [ "$old" != "$cur" ] && echo "$old" >> "$RD/old-prev"
+    [ -z "$old" ] || echo "$name $old" >> "$RD/prev-tags" || finish snapshot-failed 1
     docker tag "$cur" "$name:prev" || finish snapshot-failed 1
     note "$svc: $name:prev"
     # the log of the container about to be recreated, with timestamps - otherwise it is gone

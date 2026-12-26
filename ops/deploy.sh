@@ -160,6 +160,24 @@ if [ "$ATTACH" = "1" ] || [ "$ROLLBACK" = "1" ]; then
     RD=$(ssh "$HOST" "readlink '$DIR/.deploy/current'" 2>/dev/null) || true
     [ -n "$RD" ] || die "$HOST: no deploy runs found in $DIR/.deploy"
     if [ "$ROLLBACK" = "1" ]; then
+        # The way back is in the last run that changed the panel. A run that was refused at the start or put
+        # everything back itself is passed over: it has no snapshot, or only one of what runs now
+        LAST=$RD
+        RD=$(ssh "$HOST" "sudo sh -s -- '$DIR/.deploy'" <<'EOF'
+for rd in $(ls -1dr "$1"/*/ 2>/dev/null); do
+    rd=${rd%/}
+    [ ! -L "$rd" ] || continue    # current
+    [ -s "$rd/mig-before" ] && [ -s "$rd/images" ] && [ ! -e "$rd/undone" ] || continue
+    case "$(cat "$rd/run.status" 2>/dev/null)" in build-failed|snapshot-failed|rolled-back|busy) continue ;; esac
+    tar tf "$rd/prev-src.tar" > /dev/null 2>&1 || continue
+    printf '%s\n' "$rd"
+    break
+done
+EOF
+        ) || true
+        [ -n "$RD" ] || die "$HOST: no run in $DIR/.deploy has a snapshot to go back to"
+        [ "$(basename "$RD")" = "$(basename "$LAST")" ] ||
+            echo "  the last run $(basename "$LAST") left the panel as it was, the way back is in an earlier one"
         say "Rolling $HOST back from the run $(basename "$RD")"
         ssh "$HOST" "sudo sh '$RD/run.sh' start rollback" || die "could not start the rollback"
         follow rollback || die "rollback failed - see above"

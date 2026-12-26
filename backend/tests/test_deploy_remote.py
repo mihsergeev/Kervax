@@ -15,7 +15,9 @@ import tarfile
 import pytest
 
 
+DEPLOY = Path(__file__).resolve().parents[2] / "ops/deploy.sh"
 SCRIPT = Path(__file__).resolve().parents[2] / "ops/deploy-remote.sh"
+TIMEOUT = 300  # a panel that does not answer is polled 60 times, each through a new process: 50 s on a slow machine
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux POSIX deploy runner")
 
 
@@ -53,6 +55,9 @@ elif a[0] == 'ps':
     if mode.startswith('caddy-'): print('caddy-id')
 elif a[0] == 'tag':
     if mode == 'tag-fail' and a[-1].endswith(':prev'): sys.exit(23)
+    tags = json.loads((s/'tags').read_text()) if (s/'tags').exists() else {}
+    tags[a[2]] = a[1]
+    (s/'tags').write_text(json.dumps(tags))
 elif a[0] == 'compose':
     if 'config' in a and '--hash' in a:
         new = mode.startswith('db-') and pathlib.Path('app.txt').read_text() == 'new application'
@@ -218,7 +223,7 @@ def execute(deployment, mode='', kind='run', **extra):
     panel, run, state, env, *_ = deployment
     result = subprocess.run(['sh', str(run / 'run.sh'), kind],
                             env={**env, 'DEPLOY_FIXTURE_MODE': mode, **extra},
-                            text=True, capture_output=True, timeout=60)
+                            text=True, capture_output=True, timeout=TIMEOUT)
     status = (run / f'{kind}.status').read_text().strip()
     log = state / 'calls'
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -354,7 +359,7 @@ def test_success_and_repeat_keep_private_settings_and_report_stderr_progress(dep
     shutil.copytree(run, second)
     (second / 'params').write_text((second / 'params').read_text().replace("PREV_VERSION='1.8.80'", "PREV_VERSION='1.8.81'"))
     repeat = subprocess.run(['sh', str(second / 'run.sh'), 'run'],
-                            env=deployment[3], text=True, capture_output=True, timeout=60)
+                            env=deployment[3], text=True, capture_output=True, timeout=TIMEOUT)
     assert repeat.returncode == 0, repeat.stdout+repeat.stderr
     assert (second / 'run.status').read_text().strip() == 'ok'
     assert_protected(deployment)
@@ -514,3 +519,93 @@ def test_labels_caddy_would_refuse_stop_the_deploy_before_any_change(deployment,
     assert not any(c[0] == 'tag' or 'build' in c or 'up' in c for c in calls)
     for name, value in {**old, **protected}.items():
         assert (panel / name).read_text() == value
+
+
+# --- deploy.sh --rollback: which run it goes back from, and what :prev points to ---
+
+SSH = """#!/bin/sh
+# options, the host and the command: the panel is this very machine
+while [ $# -gt 1 ]; do shift; done
+exec sh -c "$1"
+"""
+
+
+def next_run(deployment, name, prev='1.8.80'):
+    """One more delivery of the same release into its own run directory; the symlink `current` follows the runs."""
+    panel, run, *rest = deployment
+    new = panel / '.deploy' / name
+    new.mkdir()
+    for part in ('run.sh', 'params', 'src.tar', 'manifest.txt', 'stale.txt'): shutil.copyfile(run / part, new / part)
+    (new / 'params').write_text((run / 'params').read_text().replace("PREV_VERSION='1.8.80'", f"PREV_VERSION='{prev}'"))
+    return (panel, new, *rest)
+
+
+def prev_tags(state):
+    tags = json.loads((state / 'tags').read_text()) if (state / 'tags').exists() else {}
+    return {name: image for name, image in tags.items() if name.endswith(':prev')}
+
+
+def roll_back(deployment, tmp_path, mode=''):
+    panel, _, _, env, *_ = deployment
+    bin_dir = tmp_path / 'bin'
+    for name, body in {'ssh': SSH, 'sudo': '#!/bin/sh\nexec "$@"\n',
+                       # the unit of systemd in the foreground: the test looks at the result, not at the process
+                       'systemd-run': '#!/bin/sh\nfor a; do case "$a" in --property=StandardOutput=append:*) log=${a#*append:} ;; esac; done\n'
+                                      'while case "$1" in -*) true ;; *) false ;; esac; do shift; done\n"$@" >> "$log" 2>&1 < /dev/null\nexit 0\n'}.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    return subprocess.run(['sh', str(DEPLOY), 'panel-a', '--rollback', '--dir', str(panel)],
+                          env={**env, 'DEPLOY_FIXTURE_MODE': mode}, text=True, capture_output=True, timeout=TIMEOUT)
+
+
+def refuse(deployment):
+    panel, *_ = deployment
+    text = (panel / '.env').read_text()
+    (panel / '.env').write_text(text.replace('KERVAX_JWT_SECRET', 'NOT_THE_SECRET'))
+    result, status, _ = execute(deployment)
+    (panel / '.env').write_text(text)
+    return result, status
+
+
+@pytest.mark.parametrize('failure,expected', [('refused', 'failed'), ('snapshot-tar-fail', 'snapshot-failed'),
+                                              ('unpack-fail', 'failed'), ('build-fail', 'build-failed'),
+                                              ('first-up-fail', 'rolled-back')])
+def test_rollback_goes_back_from_the_last_run_that_changed_the_panel(deployment, tmp_path, failure, expected):
+    panel, _, state, *_ = deployment
+    good = next_run(deployment, '20260101-000000-good')
+    result, status, _ = execute(good)
+    assert status == 'ok', result.stdout + result.stderr
+    # the release before the good one is what :prev holds on to
+    (state / 'tags').write_text(json.dumps({'fixture-backend:prev': 'sha256:older-image', 'fixture-frontend:prev': 'sha256:older-image'}))
+    (state / 'up-count').unlink()
+    bad = next_run(deployment, '20260102-000000-bad', prev='1.8.81')
+    result, status = refuse(bad) if failure == 'refused' else execute(bad, failure)[:2]
+    assert status == expected, result.stdout + result.stderr
+    assert os.readlink(panel / '.deploy/current') == str(bad[1])     # --attach shows the last run, whatever it did
+    # the containers are those of the good run, and so is the way back from it
+    assert prev_tags(state) == {'fixture-backend:prev': 'sha256:older-image', 'fixture-frontend:prev': 'sha256:older-image'}
+
+    result = roll_back(deployment, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '20260101-000000-good' in result.stdout and 'the panel is back on 1.8.80' in result.stdout
+    assert (good[1] / 'rollback.status').read_text().strip() == 'rolled-back'
+    assert not (bad[1] / 'rollback.status').exists()
+    assert_old_sources(deployment)
+
+
+def test_rollback_takes_a_run_whose_own_rollback_did_not_work(deployment, tmp_path):
+    # the panel is on neither release: the snapshot of this very run is the way back, not that of the run before it
+    execute(next_run(deployment, '20260101-000000-good'))
+    broken = next_run(deployment, '20260102-000000-broken', prev='1.8.81')
+    result, status, _ = execute(broken, 'up-fail')
+    assert status == 'failed', result.stdout + result.stderr
+    result = roll_back(deployment, tmp_path)
+    assert 'back from the run 20260102-000000-broken' in result.stdout, result.stdout + result.stderr
+
+
+def test_rollback_without_a_snapshot_says_so_and_touches_nothing(deployment, tmp_path):
+    result, status = refuse(next_run(deployment, '20260101-000000-first'))
+    assert status == 'failed'
+    result = roll_back(deployment, tmp_path)
+    assert result.returncode == 1 and 'has a snapshot to go back to' in result.stderr, result.stdout + result.stderr
+    assert_old_sources(deployment)
