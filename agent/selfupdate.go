@@ -347,6 +347,44 @@ func trialBinary(self string, art artifact) []byte {
 	return b
 }
 
+// noRoomPause - место само не освободится, а каждая попытка - это весь бинарь по каналу ноды
+const noRoomPause = time.Hour
+
+// diskFree - сколько байт в каталоге доступно этому процессу; false - узнать не вышло. Подменяется в тестах
+var diskFree = func(dir string) (int64, bool) {
+	var st syscall.Statfs_t
+	if syscall.Statfs(dir, &st) != nil {
+		return 0, false
+	}
+	n := st.Bavail
+	if os.Geteuid() == 0 {
+		n = st.Bfree // root пишет и в резерв файловой системы
+	}
+	return int64(n) * int64(st.Bsize), true
+}
+
+// updateRoom - хватит ли места на обновление, до загрузки: новый бинарь (need байт), копия текущего и
+// запас. Недокачанное (part) к записи пробы уже удалено, его место свободно
+func updateRoom(self string, need int64, part string) error {
+	dir := filepath.Dir(self)
+	free, ok := diskFree(dir)
+	if !ok {
+		return nil
+	}
+	need += 1 << 20
+	if fi, err := os.Stat("/proc/self/exe"); err == nil {
+		need += fi.Size()
+	}
+	if fi, err := os.Stat(part); err == nil {
+		free += fi.Size()
+	}
+	if free < need {
+		return fmt.Errorf("в %s мало места для обновления: свободно %d МБ, нужно %d МБ, повтор через %s",
+			dir, free>>20, need>>20+1, fmtPause(noRoomPause))
+	}
+	return nil
+}
+
 // startTrial - бинарь newVer уже проверен по подписанному манифесту: ставим рядом, сохраняем
 // текущий как .prev, сливаем команды и перезапускаемся в новый. При успехе не возвращается.
 func startTrial(self, newVer string, bin []byte) error {

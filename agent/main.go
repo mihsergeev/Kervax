@@ -3285,6 +3285,13 @@ func selfUpdate(panelURL, want string) error {
 	}
 	self = stagedPath(self) // процесс снятой пробы работает из пробного файла
 	bin := trialBinary(self, art)
+	need := int64(art.Size)
+	if bin != nil {
+		need = 0 // пробный бинарь уже на диске
+	}
+	if err := updateRoom(self, need, partPath(m.Version, art.Size)); err != nil {
+		return retryLater(err, noRoomPause)
+	}
 	if bin == nil {
 		if bin, err = downloadBinary(base, m.Version, art); err != nil {
 			return err
@@ -3307,7 +3314,11 @@ func selfUpdate(panelURL, want string) error {
 	if pp := partPath(m.Version, art.Size); pp != "" {
 		os.Remove(pp)
 	}
-	return startTrial(self, m.Version, bin)
+	err = startTrial(self, m.Version, bin)
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return retryLater(err, noRoomPause) // место кончилось уже во время записи
+	}
+	return err
 }
 
 // --- сбор метрик из /proc и statfs ---
