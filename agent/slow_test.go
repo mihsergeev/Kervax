@@ -604,3 +604,26 @@ func TestPartOldRun(t *testing.T) {
 		t.Error("следующий отчет:", v, st)
 	}
 }
+
+// Возраст данных считается с начала сбора: сбор шел 14 минут, еще через две его данные устарели
+func TestPartAge(t *testing.T) {
+	var p part[int]
+	hold := make(chan struct{})
+	w := p.start(func() int { <-hold; return 1 })
+	p.mu.Lock()
+	p.run.since = time.Now().Add(-staleKeep + time.Minute)
+	p.mu.Unlock()
+	close(hold)
+	if v, st := w(time.Now().Add(5 * time.Second)); v != 1 || st != partFresh {
+		t.Fatal(v, st)
+	}
+	if age := time.Since(p.at); age < staleKeep-2*time.Minute {
+		t.Errorf("возраст данных %s, а собирать начали %s назад", age, staleKeep-time.Minute)
+	}
+	p.at = p.at.Add(-2 * time.Minute)
+	never := make(chan struct{})
+	defer close(never)
+	if _, st := p.start(func() int { <-never; return 2 })(time.Now()); st != partGone {
+		t.Error("устаревшее отдано как прежнее:", st)
+	}
+}

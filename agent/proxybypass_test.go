@@ -409,8 +409,9 @@ func TestNginxLocationKinds(t *testing.T) {
 			"/": "9001/landing", "": "9001/landing", "?x=1": "9001/landing?x=1", "/foo": "9002/foo"},
 		"location = /api" + b + "9001/index; } location /api" + b + "9002/v2; }": {
 			"/api": "9001/index", "/api/x": "9002/v2/x", "/apix": "9002/v2x"},
-		"location = /api" + b + "9001; }": {"/api": "9001/api", "/api/x": ""},
-		"location /" + b + "9001/app/; }": {"": "9001/app/", "/": "9001/app/", "/q?x=1": "9001/app/q?x=1"},
+		"location /api" + b + "9002/v2; } location = /api" + b + "9001/index; }": {"/api": "9001/index", "/api/x": "9002/v2/x"},
+		"location = /api" + b + "9001; }":                                        {"/api": "9001/api", "/api/x": ""},
+		"location /" + b + "9001/app/; }":                                        {"": "9001/app/", "/": "9001/app/", "/q?x=1": "9001/app/q?x=1"},
 		"location /a/" + b + "9001/; } location ~ \\.php$" + b + "9002; }": {
 			"/a/x": "9001/x", "/a/x.php": "9001/a/x.php"},
 		"location /a/" + b + "9001/; } location ~* \\.PHP$" + b + "9002; }":   {"/a/x.php": "9001/a/x.php"},
