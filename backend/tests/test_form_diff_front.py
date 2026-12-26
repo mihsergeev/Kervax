@@ -47,6 +47,13 @@ def test_alerts_form_does_not_drop_chats_added_elsewhere(result):
     assert a["stays"] == [True, True, False]
 
 
+def test_removed_chat_gets_no_test_message(result):
+    """И без правок в форме: проверка сначала смотрит на записанное сейчас"""
+    assert result["chats"] == {"sent": ["-2"], "stays": [False, True]}
+    text = src("AlertsModal.tsx")
+    assert "checkChat(chat, dirtyF ? persist : reread, testAlertRoute)" in text and text.count("testAlertRoute") == 2
+
+
 def test_queue_threshold_is_put_over_the_stored_ones(result):
     """Порог одной очереди писался словарем из последнего опроса и стирал порог, заданный в другой вкладке"""
     assert result["queues"] == {"Redis//mail": 7, "Redis//orders": 5, "Redis//push": 0}

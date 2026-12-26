@@ -18,7 +18,7 @@ import {
   type ServerAlertRules as Rules,
 } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
-import { afterSave, alertPatch, chatStays, goneRoutes, type AlertForm } from './alertForm'
+import { afterSave, alertPatch, checkChat, goneRoutes, type AlertForm } from './alertForm'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
 import { uiLocale, useI18n } from './i18n'
 import { backendFor } from './backendText'
@@ -205,21 +205,23 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     }
   }
 
+  // правок нет - перечитываем: открытое окно не знает, что чат уже убрали в другом месте
+  async function reread(): Promise<{ c: AlertConfig; gone: string }> {
+    const c = await getAlerts()
+    loaded(c, f ?? undefined)
+    return { c, gone: '' }
+  }
+
   // проверка чата по группам: сначала сохраняем каналы, чтобы чат и его группы уже были
   // null - проверять нечего: чат за это время убрали в другом месте, и из формы он уже ушел
   async function testRoute(chat: string): Promise<string | null> {
     setErr(null)
     setMsg(null)
     try {
-      if (dirtyF) {
-        const { c, gone } = await persist()
-        if (gone) setErr(gone)
-        if (!chatStays(chat, c.routes)) {
-          if (!gone) setErr(t('Чат {chat} убрали в другом месте, проверять нечего.', { chat }))
-          return null
-        }
-      }
-      const r = await testAlertRoute(chat)
+      const got = await checkChat(chat, dirtyF ? persist : reread, testAlertRoute)
+      if (got.gone || !got.stays) setErr(got.gone || t('Чат {chat} убрали в другом месте, проверять нечего.', { chat }))
+      if (!got.stays) return null
+      const r = got.res
       return r.sent ? '' : sendErrors(r.errors) || t('Не отправлено — проверьте настройки.')
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized()

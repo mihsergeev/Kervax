@@ -4,7 +4,7 @@
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
 import { saveQueueOver } from '../src/queueOver'
-import { afterSave, alertPatch, chatStays, goneRoutes, type AlertForm } from '../src/alertForm'
+import { afterSave, alertPatch, chatStays, checkChat, goneRoutes, type AlertForm } from '../src/alertForm'
 import { ApiError, checkToForm, checksOverview, noAnswer, type AllowEntry, type CheckForm, type Server } from '../src/api'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
@@ -419,9 +419,18 @@ const queueOver = async () => {
   return stored
 }
 
-Promise.all([clip(), overview(), turn(), queueOver()]).then(([clipboard, ov, turns, queues]) =>
+// "Проверить" у чата: оставшемуся сообщение ушло, убранному в другом месте - нет
+const chatTest = async () => {
+  const sent: string[] = []
+  const fresh = async () => ({ c: withChats(chatOf('-2', ['b'])), gone: '' })
+  const send = async (c: string) => { sent.push(c); return { sent: true } }
+  const got = [await checkChat('-1', fresh, send), await checkChat('-2', fresh, send)]
+  return { sent, stays: got.map((x) => x.stays) }
+}
+
+Promise.all([clip(), overview(), turn(), queueOver(), chatTest()]).then(([clipboard, ov, turns, queues, chats]) =>
   console.log(JSON.stringify({
-    queues, server, monitor, alerts, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
+    chats, queues, server, monitor, alerts, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),
