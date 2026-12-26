@@ -32,7 +32,7 @@ OWN = frozenset({"flux_down", "flux_stale", "disk_forecast"})
 # репозиторий ждут настоящих данных сколько угодно
 KEEP = frozenset({"disk_health", "fs_readonly", "disk", "inode", "backup_failed", "backup_custom", "backup_check", "backup_repo"})
 # вид без условия, пока молчит его helper: открытый алерт просто стоит, срок молчания ведем и ему
-HELPER = frozenset({"units", "disk_health"})
+HELPER = frozenset({"units", "disk_health", "gpu"})
 # Docker есть, а контейнеров агент не прочитал. Счетчик памяти (mem_leak) полноту списка смотрит сам
 _DOCKER_SILENT = frozenset({"docker_down", "docker_loop", "docker_restarts", "docker_sock", "docker_risk"})
 
