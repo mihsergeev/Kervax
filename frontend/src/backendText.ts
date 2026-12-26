@@ -1726,12 +1726,24 @@ const FIELDS = new Set(['text', 'detail', 'what', 'hint', 'note', 'bsrv_rotation
 // Словари, где текст - значение под именем объекта: причины CronJob {ns/имя: почему}
 const MAPS = new Set(['kube_cron_issues'])
 
+// Введенное человеком не переводим: из ответа оно попадает в форму и записывается обратно, а слова в нем
+// бывают те же ("удален nginx" в заметке окна). Заметки - везде, кроме строк отчета и находок аудита
+// бэкапа: их пишет бэкенд. Тексты - правила алертов, известные проблемы, действия людей в хронологии и
+// в журнале, сообщения о проблеме. Новое поле с вводом человека проверяет backend/tests/test_typed_text_front.py
+type Obj = Record<string, unknown>
+const TYPED: Record<string, (o: Obj) => boolean> = {
+  note: (o) => !('what' in o || 'subject' in o),
+  text: (o) => 'scope_type' in o || ('by' in o && 'at' in o) || o.cat === 'panel',
+  detail: (o) => 'action' in o && 'username' in o,
+  message: (o) => o.kind === 'report',
+}
+
 export function trBody<T>(x: T, field = ''): T {
   if (typeof x === 'string') return (FIELDS.has(field) ? trBackend(x) : x) as T
   if (Array.isArray(x)) return x.map((v) => trBody(v, field)) as T
   if (x && typeof x === 'object') {
-    const o = x as Record<string, unknown>
-    for (const k of Object.keys(o)) o[k] = MAPS.has(field) && typeof o[k] === 'string' ? trBackend(o[k] as string) : trBody(o[k], k)
+    const o = x as Obj
+    for (const k of Object.keys(o)) if (!TYPED[k]?.(o)) o[k] = MAPS.has(field) && typeof o[k] === 'string' ? trBackend(o[k] as string) : trBody(o[k], k)
   }
   return x
 }
