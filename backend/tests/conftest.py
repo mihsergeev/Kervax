@@ -14,6 +14,11 @@ from app import config
 _real_gensalt = bcrypt.gensalt
 bcrypt.gensalt = lambda rounds=4, prefix=b"2b": _real_gensalt(4, prefix)
 
+# pytest -n: у каждого процесса своя база <имя>_gw<N>, иначе они пересоздавали бы схему друг другу
+if os.environ.get("KERVAX_TEST_PG") and os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ["KERVAX_TEST_PG"] += "_" + os.environ["PYTEST_XDIST_WORKER"]
+
+
 @pytest.fixture
 def usual_password_cost(monkeypatch):
     monkeypatch.setattr(bcrypt, "gensalt", _real_gensalt)
@@ -38,7 +43,7 @@ def _empty_sqlite(tmp_path_factory):
 async def client(tmp_path, monkeypatch, _empty_sqlite) -> AsyncIterator[httpx.AsyncClient]:
     # KERVAX_TEST_PG=postgresql+asyncpg://... - те же тесты на PostgreSQL (CI, job migrations):
     # SQLite не ловит aware datetime, JSON-операции и сдвиг sequence после вставки с явным id.
-    # База одна, и перед каждым тестом схема создается заново
+    # База одна на процесс, и перед каждым тестом схема создается заново
     pg = os.environ.get("KERVAX_TEST_PG", "")
     db_path = (tmp_path / "test.db").as_posix()
     monkeypatch.setenv("KERVAX_DB_URL", pg or f"sqlite+aiosqlite:///{db_path}")
