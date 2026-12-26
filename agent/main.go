@@ -7481,6 +7481,7 @@ func collectKube() *kubeInfo {
 // отчета важнее, а лог kube-api берет у ноды пода, и если она умерла, запрос висит до таймаута.
 type kubeLater struct {
 	jobs []func(cl *http.Client)
+	seen map[string]kubeLastMem // разобранные раньше завершения, которые встретил этот сбор
 }
 
 const (
@@ -8608,7 +8609,7 @@ func kubePods(cl *http.Client, kc *kubeConf, later *kubeLater) ([]kubePod, bool)
 	if kubeGet(cl, kc, "/api/v1/pods", &d) != nil {
 		return nil, false
 	}
-	defer kubeLastRotate()
+	defer kubeLastRotate(later)
 	lookups := 0 // событий и логов прошлого запуска за один отчет - не больше kubeLastLookups
 	mem := podMem("/sys/fs/cgroup")
 	cpu := podCPU("/sys/fs/cgroup")
@@ -8749,12 +8750,12 @@ type kubeTerm struct {
 // полсотни подов, не должен надолго занять агента. Остальные - в следующих отчетах
 const kubeLastLookups = 6
 
-// Уже разобранные завершения: ключ uid/контейнер/finishedAt -> что нашли. kubeLastNew собирается
-// текущим отчетом и в конце его становится kubeLastSeen, поэтому ушедшие поды забываются.
+// Уже разобранные завершения: ключ uid/контейнер/finishedAt -> что нашли. kubeLater.seen
+// собирается текущим сбором и в конце его становится kubeLastSeen, поэтому ушедшие поды забываются. У
+// каждого сбора он свой: отчет и повторная проверка алерта читают кластер одновременно.
 var (
 	kubeLastMu   sync.Mutex
 	kubeLastSeen = map[string]kubeLastMem{}
-	kubeLastNew  = map[string]kubeLastMem{}
 )
 
 // kubeLastMem - что нашли по завершению; retry - kube-api или нода не ответили, спросить не раньше
@@ -8777,7 +8778,10 @@ func kubeLastExtra(kc *kubeConf, kp *kubePod, now time.Time, lookups *int, later
 	kubeLastMu.Lock()
 	got, ok := kubeLastSeen[key]
 	if ok {
-		kubeLastNew[key] = got
+		if later.seen == nil {
+			later.seen = map[string]kubeLastMem{}
+		}
+		later.seen[key] = got
 	}
 	kubeLastMu.Unlock()
 	l.Probe, l.PMsg, l.Log = got.Probe, got.PMsg, got.Log
@@ -8814,9 +8818,11 @@ func kubeLastExtra(kc *kubeConf, kp *kubePod, now time.Time, lookups *int, later
 }
 
 // kubeLastRotate - конец разбора подов: завершения подов, которых больше нет, забываем
-func kubeLastRotate() {
+func kubeLastRotate(later *kubeLater) {
 	kubeLastMu.Lock()
-	kubeLastSeen, kubeLastNew = kubeLastNew, map[string]kubeLastMem{}
+	if kubeLastSeen = later.seen; kubeLastSeen == nil {
+		kubeLastSeen = map[string]kubeLastMem{}
+	}
 	kubeLastMu.Unlock()
 }
 
