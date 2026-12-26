@@ -40,7 +40,7 @@ def _ts(b: dict) -> datetime | None:
 
 
 _NOT_COVERED = re.compile(r"^the dump directory (.+) is not in the backup$")
-NOT_CHECKED = "not_checked"  # не хватило времени прочесть дамп целиком: цел ли он, неизвестно
+NOT_CHECKED = "not_checked"  # не хватило времени, незнакомая раскладка или начало файла: цел ли дамп, неизвестно
 _QUIET = frozenset({"newer", "not_yet", NOT_CHECKED})  # дампы новее бэкапа, еще не снимались: судить рано
 
 
