@@ -5985,6 +5985,54 @@ def unannounced(st: dict, kind: str, name: str | None) -> dict:
     return out
 
 
+def partly_unannounced(st: dict, kind: str, names: set[str], level: int, said: int) -> dict:
+    """То же, когда о виде сказано, а не дошло только, что сломалось еще и names или что уровень вырос с said до
+    level."""
+    out = dict(st)
+    key = alert_mode._STATE.get(kind) or {"backup_unmonitored": "bsrv_clients"}.get(kind, kind)  # noqa: SLF001
+    rec = st.get(key)
+    if isinstance(rec, dict):  # names_step
+        out[key] = {f: [n for n in v if n not in names] if isinstance(v, list)
+                    else {n: t for n, t in v.items() if n not in names} if isinstance(v, dict) else v
+                    for f, v in rec.items()}
+    elif isinstance(rec, list):
+        out[key] = [n for n in rec if n not in names]
+    else:
+        for suf in ("_sig", "_told"):
+            if names & set(st.get(key + suf) or []):
+                out[key + suf] = [n for n in st[key + suf] if n not in names]
+                out[f"{key}_said"] = None  # иначе вернувшееся сошло бы за ту же историю (_SIG_STORY)
+        if level > said:
+            for k in (key, f"{key}_told_lvl"):
+                if int(st.get(k) or 0) > said:
+                    out[k] = said
+    return out
+
+
+async def site_unannounced(session: AsyncSession, row: Check, notice: dict, names: set[str], partly: bool) -> bool:
+    """То же для монитора. False - состояние не менялось."""
+    kind = str(notice.get("stream") or "").rpartition(":")[2]
+    if kind == "down" and not partly:
+        inc = await session.get(CheckIncident, notice.get("incident_id") or 0)
+        if inc is None or inc.ended_at is not None:
+            return False
+        inc.notified = inc.notice_queued = False
+        row.flap_state = None
+        return True
+    field = _SITE_SAID.get({"tamper": "tamper", "locpart": "locpart"}.get(kind, kind)) if not partly or kind in (
+        "tamper", "locpart") else None
+    if field is None or not getattr(row, field):
+        return False
+    if partly:
+        ids = {n.removeprefix("location:") for n in names}
+        setattr(row, field, [x for x in getattr(row, field) if str(x) not in ids])
+        return True
+    setattr(row, field, False if field == "flaky_notified" else None)
+    if kind == "flaky" and site_flap.level(row.flap_state) == "flaky":
+        row.flap_state = None
+    return True
+
+
 _OWN_GONE_WHY = "задания больше нет среди своих бэкапов ноды"
 
 

@@ -2,13 +2,14 @@
 общий сбой приема, мигающий сосед по списку. Молчаливое закрытие и "уже сказано" - только о том, что
 человек действительно получил."""
 
+import asyncio
 from datetime import timedelta
 
 import httpx
 import pytest
 from sqlalchemy import delete, select
 
-from app import alert_delivery, alerts, collector, settings_store, tg_bot
+from app import alert_delivery, alerts, checks as checks_exec, collector, settings_store, tg_bot
 from app.config import Settings
 from app.models import (
     AlertEvent, AuditLog, Check, Location, LocationResult, MaintenanceWindow, NotificationDelivery, NotificationEvent, Server,
@@ -496,6 +497,178 @@ def _failed_units(n, units: set[str]) -> None:
         r["extras"]["units"]["units"] = [{"unit": u, "type": "simple", "result": "exit-code", "status": 1,
                                           "since": ts - 1200, "log": []} for u in sorted(units)]
     n.extra = put
+
+
+async def test_growth_unheard_during_the_outage_is_told_after_the_mute(n, tg):
+    """О диске 90% сказали, канал лег, стало 97%, вид заглушили и вернули: о 97% скажут, а освободят - отбой."""
+    n.disk = 90
+    assert len(await n.run(30)) == 1
+    tg.down = True
+    n.disk = 97
+    await n.run(30)
+    await n.run(3, alert_mutes=["disk"])
+    tg.down = False
+    assert await n.run(60) == []
+    out = await n.run(60, alert_mutes=[]) + await n.run(180)
+    assert len(out) == 1 and "97%" in out[0], out
+    n.disk = 40
+    out = await n.run(90)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+
+
+async def test_second_unit_unheard_during_the_outage_is_told_after_the_mute(n, tg):
+    """О юните A сказали, канал лег, упал B, вид заглушили и вернули: о B скажут, об A - не второй раз."""
+    units = {"a.service"}
+    _failed_units(n, units)
+    assert len(await n.run(30)) == 1
+    tg.down = True
+    units.add("b.service")
+    await n.run(30)
+    await n.run(3, alert_mutes=["units"])
+    tg.down = False
+    assert await n.run(60) == []
+    out = await n.run(60, alert_mutes=[]) + await n.run(180)
+    assert len(out) == 1 and "Упал b.service" in out[0], out
+    units.clear()
+    out = await n.run(90)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+
+
+async def test_second_unit_repaired_under_the_mute_leaves_the_recovery_of_the_first(n, tg):
+    units = {"a.service"}
+    _failed_units(n, units)
+    assert len(await n.run(30)) == 1
+    tg.down = True
+    units.add("b.service")
+    await n.run(30)
+    await n.run(3, alert_mutes=["units"])
+    tg.down = False
+    units.discard("b.service")
+    assert await n.run(60) + await n.run(60, alert_mutes=[]) == []
+    units.clear()
+    out = await n.run(90)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+
+
+async def test_unit_muted_alone_during_the_outage_is_told_after_its_mute(n, tg):
+    """Канал лежал, упали A и B, заглушили только A. Канал ожил: ушло о B. Заглушку A сняли - скажут и о нем."""
+    units = {"a.service"}
+    await n.run(6)
+    tg.down = True
+    _failed_units(n, units)
+    await n.run(30)
+    units.add("b.service")
+    await n.run(30)
+    await n.run(3, alert_mutes=["unit:a.service"])
+    tg.down = False
+    out = await n.run(60)
+    assert len(out) == 1 and "b.service" in out[0], out
+    out = await n.run(60, alert_mutes=[]) + await n.run(180)
+    assert len(out) == 1 and "Упал a.service" in out[0], out
+
+
+async def test_new_backup_client_unheard_during_the_outage_is_told_after_the_mute(n, tg):
+    """У "нового клиента без агента" отбоя не бывает: не сказали сразу - не сказали бы никогда."""
+    from tests.test_alert_streams import _bsrv
+    put, names = _bsrv({"lock": set(), "check": set()}), ["a"]
+
+    def extra(r, ts):
+        put(r, ts)
+        block = r["backup_server"]
+        known = {x["name"] for x in block["repos"]}
+        block["repos"] += [{**block["repos"][0], "name": x} for x in names if x not in known]
+    n.extra = extra
+    await n.run(6)
+    tg.down = True
+    names.append("fresh-client")
+    await n.run(30)
+    await n.run(3, alert_mutes=["backup_unmonitored"])
+    tg.down = False
+    assert await n.run(60) == []
+    out = await n.run(60, alert_mutes=[]) + await n.run(120)
+    assert len(out) == 1 and "fresh-client" in out[0], out
+
+
+@pytest.mark.parametrize("again", ["down", "flaky"])
+async def test_site_muted_while_telegram_was_down_is_told_after_the_mute(n, tg, again):
+    """Сайт лег при лежащем Telegram, вид заглушили и вернули: о нем скажут, а поднимется - отбой."""
+    async with n.factory() as s:
+        s.add(Check(id=1, name="site-a", type="http", target="https://site-a.example", enabled=True))
+        await s.commit()
+
+    async def site(minutes: int, up=lambda _i: False, **fields) -> list[str]:
+        start = len(n.sent)
+        for i in range(minutes):
+            n.at += timedelta(minutes=1)
+            pending: list = []
+            async with n.factory() as s:
+                c = await s.get(Check, 1)
+                for k, v in fields.items():
+                    setattr(c, k, v)
+                await collector.record_outcome(
+                    s, c, checks_exec.CheckOutcome("up" if up(i) else "down", message="timeout"), n.at, pending)
+                await s.commit()
+            await collector._send_site_batch(n.factory, n.cfg, pending, n.at)
+            async with n.factory() as s:
+                cfg = await settings_store.get_alert_config(s, n.cfg)
+            await alert_delivery.drain(n.factory, cfg, n.at)
+        return n.sent[start:]
+
+    bad = (lambda _i: False) if again == "down" else (lambda i: i % 3 > 0)
+    assert await site(40, lambda _i: True) == []
+    tg.down = True
+    await site(30, bad)
+    await site(2, bad, alert_mutes=[again])
+    tg.down = False
+    assert await site(60, bad) == []
+    out = await site(120, bad, alert_mutes=[])
+    assert len(out) == 1 and not out[0].startswith("✅"), out
+    out = await site(90, lambda _i: True)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+
+
+async def test_mute_while_the_other_channel_is_sending(n, monkeypatch):
+    """Вебхук еще ждет ответа на тревогу, а Telegram ее отменил: вид заглушили. Вебхук тревогу получил, значит
+    получит и отбой."""
+    n.cfg = Settings(alert_webhook="http://hook", alert_telegram_token="fixture-bot-token", alert_telegram_chat="-100",
+                     alert_flood_threshold=0)
+    got: dict[str, list[str]] = {"hook": [], "tg": []}
+    gate, entered = asyncio.Event(), asyncio.Event()
+    slow, tg_down = False, True
+
+    async def send(cfg, text, *_a, **_kw):
+        if cfg.get("webhook"):
+            if slow:
+                entered.set()
+                await gate.wait()
+            got["hook"].append(text)
+            return []
+        if tg_down:
+            raise httpx.ConnectError("example")
+        got["tg"].append(text)
+        res = alerts.SendErrors()
+        res.receipts.append({"chat": "-100", "id": len(got["tg"]) + 5})
+        return res
+    monkeypatch.setattr(alerts, "send_alert", send)
+    await n.run(6)
+    slow, n.unit = True, True
+    task = asyncio.create_task(n.run(12))
+    await asyncio.wait_for(entered.wait(), 20)
+    async with n.factory() as s:
+        (await s.get(Server, 1)).alert_mutes = ["units"]
+        await s.commit()
+    async with n.factory() as s:
+        cfg = await settings_store.get_alert_config(s, n.cfg)
+    tg_down = False
+    await alert_delivery.drain(n.factory, cfg, n.at + timedelta(seconds=45))
+    assert (await n.state())["units"], "решено раньше, чем вебхук ответил"
+    slow = False
+    gate.set()
+    await task
+    await n.run(30)
+    n.unit = False
+    await n.run(90)
+    assert len(got["hook"]) == 2 and got["hook"][1].startswith("✅") and got["tg"] == [], got
 
 
 @pytest.mark.parametrize("how,back", [("replaced", False), ("added", False), ("token", True), ("unknown", True)])
