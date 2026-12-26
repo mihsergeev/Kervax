@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.224] - 2026-12-26
+
+Fixes a false alert that 1.8.223 brought. After updating the panel, update backup-setup to 0.63 on the nodes: the panel update alone does not change the scripts there.
+
+- backup-setup 0.63: the dumps of a script you edited by hand, or put in place yourself, are counted under any file name again. Version 0.62 looked only for the names it gives itself, so the panel reported "the dump is not updated" for a dump that was taken every night. The dumps themselves were not affected.
+- Empty archives and archives with the roles only still do not count as a fresh dump, and neither do the dumps of another slot in a directory below.
+- The weekly restore check reads such dumps too. One that is not a text dump of `pg_dump` or `mysqldump` is only read to its end. When every dump is a directory of its own, or the file is a text that does not start like a dump, the check says "not checked" instead of guessing.
+- A file name that is not valid UTF-8 in the result of the restore check no longer makes the panel refuse the whole report of the node.
+
+Nothing changes for the dump scripts made by the helper. The agent stays at 2.83.
+
 ## [1.8.223] - 2026-12-25
 
 After updating the panel, update the agents to 2.83 and the helpers listed at the end. The panel update alone does not change scripts on the nodes.
