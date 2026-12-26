@@ -132,6 +132,10 @@ MASKED = [
     (f'curl -b "a=1; sid={S}" https://x.example.test; date', "curl -b *** https://x.example.test; date"),
     (f"sh -c \"curl --cookie='a=1; sid={S}' https://x.example.test; date\"",
      'sh -c "curl --cookie=*** https://x.example.test; date"'),
+    (f'curl -d "a\\"b;c" --cookie sid={S} -s x.example.test', 'curl -d "a\\"b;c" --cookie *** -s x.example.test'),
+    # остаток cookie от прежней маски: она кончала команду на ; внутри кавычек
+    (f'curl -b ***; a=1; sid={S}" https://x.example.test', "curl -b *** https://x.example.test"),
+    (f"curl --cookie=***; sid={S}' https://x.example.test", "curl --cookie=*** https://x.example.test"),
     (f"minio: privateKey: {S} rejected", "minio: privateKey: *** rejected"),
     (f"curl -b 'sid={S}' https://x.example.test", "curl -b *** https://x.example.test"),
     # след маски старых helper'ов: она брала в значение одно слово ("Bearer", начало строки в кавычках)
@@ -289,6 +293,7 @@ KEPT = [
     "auth: /etc/app/htpasswd",
     "invalid cookie: name is empty",
     "tls: privateKey: loaded from disk",
+    'curl -b ***; X=2 /srv/job.sh "a b"',
     "failed to parse cookie: unexpected end of input at line 3",
     "user: bob logged in from 192.0.2.7",
     "chown user:group /srv/app",

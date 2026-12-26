@@ -86,21 +86,27 @@ _HOOKS = (re.compile(r"""(hooks\.slack\.com/(?:services|workflows|triggers)/)[^ 
 _COOKIE = re.compile(r"""([^a-z0-9_-](?:set-)?cookie *: *)[^ "'=;]+=[^"']*""", re.I)
 # в заголовке команды (curl -H "Cookie: X") секрет и без "="
 _COOKIE_HEAD = re.compile(r"""( (?:-H|--header)(?: +|=)?\\?["']?(?:set-)?cookie *: *)[^ "'][^"']*""", re.I)
+# что прежняя маска оставляла от -b "a=1; sid=X": она кончала команду на ; внутри кавычек
+_COOKIE_LEFT = re.compile(r"""( (?:-b|--cookie)(?: +|=)\*\*\*)(?:; *[^ ;="']+=[^ ;"']*)*; *[^ ;="']+=[^ ;"']+;? *["']""")
 # user:пароль@tcp(db:3306)/app - адрес базы у драйвера MySQL для Go, схемы :// у него нет
 _DSN_NET = re.compile(r"@(?:tcp|udp|unix)[46]?\(", re.I)
 _BEARER = re.compile(r"((?:bearer|basic) +)([a-z0-9._~+/-]+=*)", re.I)
-# команда curl до ; | & - знаки внутри кавычек (-b "a=1; b=2", "https://x/?a=1&b=2") ее не кончают
-_MC = r"""(?:"[^"]*"|'[^']*'|[^;|&"'])*(?:["'][^;|&]*)?"""
+# команда curl до ; | & - знаки внутри кавычек (-b "a=1; b=2", -d "a\"b;c") ее не кончают. Кавычка с \ внутри и
+# без пары - до конца строки: иначе каждый следующий curl искал бы ей пару заново
+_MC = r"""(?:"[^"\\]*"|"[^"\\]*(?:\\.[^"\\]*)+(?:"|\\?$)|'[^']*'|[^;|&"'])*(?:["'][^;|&]*)?"""
+_CURL = (
+    # -u user:pass curl и wget
+    (r"(?:curl|wget)", r"""( (?:-u|-U|--user|--proxy-user)(?: +|=)?["']?[^ :"']*:)[^ "']+""", None),
+    # -b cookie у curl (без "=" - файл с cookie)
+    (r"curl", r"( (?:-b|--cookie)(?: +|=))" + _MVD, r" (?:-b|--cookie)(?: +|=)[^=]*$"),
+)
 # (программа, флаг с паролем: группа 1 остается, исключение) - флаги с регистром как написаны
 _SEGMENTS = tuple((re.compile(_MB + p + " " + (_MC if "curl" in p else "[^;|&]*"), re.I), re.compile(r), re.compile(x) if x else None) for p, r, x in (
     # -p<пароль> клиентов MySQL (-P и -port - порт)
     (r"(?:mysql[a-z_-]*|mariadb[a-z_-]*|mydumper|myloader)", r"( -p)" + _MV, r" -port"),
     # -a <пароль> redis-cli, valkey-cli, keydb-cli
     (r"(?:redis|valkey|keydb)-cli", r"( -a +)" + _MVD, None),
-    # -u user:pass curl и wget
-    (r"(?:curl|wget)", r"""( (?:-u|-U|--user|--proxy-user)(?: +|=)?["']?[^ :"']*:)[^ "']+""", None),
-    # -b cookie у curl (без "=" - файл с cookie)
-    (r"curl", r"( (?:-b|--cookie)(?: +|=))" + _MVD, r" (?:-b|--cookie)(?: +|=)[^=]*$"),
+    *_CURL,
     (r"(?:mongo[a-z]*|(?:docker|podman|nerdctl|buildah) +login)", r"( -p +)" + _MVD, None),
     (r"(?:zip|unzip|zipcloak)", r"( -P +)" + _MVD, None),
     (r"7z[ar]?", r"( -p)" + _MV, None),
@@ -401,6 +407,7 @@ def _mask(text: Any, pod: bool = False) -> Any:
     for rx in _HOOKS:
         s = rx.sub(r"\1***", s)
     s = _COOKIE_HEAD.sub(r"\1***", _COOKIE.sub(r"\1***", s))
+    s = _COOKIE_LEFT.sub(r"\1", s)
     s = _BEARER.sub(_bearer, s)
     for rx in _TOKENS:
         s = rx.sub(r"\1***", s)
@@ -450,6 +457,12 @@ _KEY_DIGEST_ALL = re.compile(r"""(authorization)["']? *[:=] *["']?(?:\*\*\*|dige
                              re.I)
 
 
+# то же в ключе без кавычек (миграция 0158): где кончалась команда curl, по нему не узнать, поэтому -u и -b
+# ищем до конца строки, а слова имя=значение после -b *** - остаток cookie
+_KEY_CURL = tuple((re.compile("(?:^|" + _MB + ")" + p + " .*", re.I), re.compile(r), re.compile(x) if x else None)
+                  for p, r, x in _CURL)
+_KEY_COOKIE = re.compile(r"( (?:-b|--cookie)[ =]\*\*\*)(?: [^ ;=|&-][^ ;=|&]*=[^ ;]*;?)+")
+
 _KEY_PASSES = 8
 
 
@@ -464,7 +477,10 @@ def cron_key_form(text: str) -> str:
     Используется миграцией 0159 - не переименовывать, не удалять и не менять."""
     s = str(text)
     for _ in range(_KEY_PASSES):
-        t = _KEY_DIGEST.sub(r"\1***", same_mask(mask_secrets(s)))
+        t = same_mask(mask_secrets(s))
+        for prog, rx, keep in _KEY_CURL:
+            t = prog.sub(lambda seg, rx=rx, keep=keep: _segment(seg, rx, keep), t)
+        t = _KEY_DIGEST.sub(r"\1***", _KEY_COOKIE.sub(r"\1", same_mask(t)))
         t = same_mask(_KEY_DIGEST_ALL.sub(r"\1=*** response=***", t))
         if t == s:
             break

@@ -140,7 +140,7 @@ function e(s,   _jp, _jn, _ji) { gsub(/[[:cntrl:]]/, "", s); _jn = split(s, _jp,
 function mrep(c, mln,   r) { r = ""; while (mln-- > 0) r = r c; return r }
 function minit(   q, w) { MI = 1; q = "\"[^\"]*\"?|\047[^\047]*\047?"
   MV = "(" q "|[^ \"\047]+)"; MVD = "(" q "|[^ \"\047-][^ \"\047]*)"; MB = "[ /\"\047=(;|&]"
-  MCS = "(\"[^\"]*\"|\047[^\047]*\047|[^;|&\"\047])*([\"\047][^;|&]*)?"
+  MCS = "(\"[^\"\\\\]*\"|\"[^\"\\\\]*([\\\\].[^\"\\\\]*)+(\"|[\\\\]?$)|\047[^\047]*\047|[^;|&\"\047])*([\"\047][^;|&]*)?"
   NT = 0; w = "[a-z0-9]"
   TR[++NT] = "[^a-z0-9_]gh[pousr]_" mrep(w, 20) w "*"; TK[NT] = "^[^a-z0-9_]gh[pousr]_"
   TR[++NT] = "[^a-z0-9_]github_pat_" mrep("[a-z0-9_]", 20) "[a-z0-9_]*"; TK[NT] = "^[^a-z0-9_]github_pat_"
@@ -316,6 +316,7 @@ function mask(s,   i, mln) { if (!MI) minit()
   s = msub(s, "discord(app)?[.]com/api/webhooks/[^ \"\047?#]+", "^discord(app)?[.]com/api/webhooks/", "", 1, "")
   s = msub(s, "[^a-z0-9_-](set-)?cookie *: *[^ \"\047=;]+=[^\"\047]*", "^[^a-z0-9_-](set-)?cookie *: *", "", 1, "")
   s = msub(s, " (-h|--header)( +|=)?[\\\\]?[\"\047]?(set-)?cookie *: *[^ \"\047][^\"\047]*", "^ (-h|--header)( +|=)?[\\\\]?[\"\047]?(set-)?cookie *: *", "", 1, "")
+  s = msub(s, " (-b|--cookie)( +|=)[*][*][*](; *[^ ;=\"\047]+=[^ ;\"\047]*)*; *[^ ;=\"\047]+=[^ ;\"\047]+;? *[\"\047]", "^ (-b|--cookie)( +|=)", "", 0, "")
   s = mbear(s)
   for (i = 1; i <= NT; i++) s = msub(s, TR[i], TK[i], "", 1, "")
   s = msub(s, MAK, "^(AKIA|ASIA)", "", 0, "")

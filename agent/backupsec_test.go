@@ -401,6 +401,7 @@ func TestScrubLogMoreForms(t *testing.T) {
 		`run curl -H "Cookie: S3cret" https://x.example.test`:  `run curl -H "Cookie: ***" https://x.example.test`,
 		`run curl -b sid=S3cret https://x.example.test`:        `run curl -b *** https://x.example.test`,
 		`run curl --cookie="a=S3cret; b=2" -s x.example.test`:  `run curl --cookie=*** -s x.example.test`,
+		`run curl -d "a\"b;c" --cookie sid=S3cret -s x`:        `run curl -d "a\"b;c" --cookie *** -s x`,
 		`run curl -b /tmp/jar.txt https://x.example.test`:      "",
 		`Cookie: session=S3cret; theme=dark`:                   `Cookie: ***`,
 		`minio: privateKey: S3cret rejected`:                   `minio: privateKey: *** rejected`,
@@ -429,7 +430,7 @@ func TestScrubLogMoreForms(t *testing.T) {
 
 // Злая строка в 64 КБ не должна занять агент: журнал узла пишет кто угодно
 func TestScrubLogLongLine(t *testing.T) {
-	for _, unit := range []string{"a:", "@tcp(", "a:b@tcp(", "cookie: a", "cookie:a=", "curl ", "secretkey", "password=>", `\`, "://a:"} {
+	for _, unit := range []string{"a:", "@tcp(", "a:b@tcp(", "cookie: a", "cookie:a=", "curl ", `curl \";`, `curl "\";`, "secretkey", "password=>", `\`, "://a:"} {
 		s := strings.Repeat(unit, 64<<10/len(unit))
 		st := time.Now()
 		scrubSecrets(s + "@tcp(")

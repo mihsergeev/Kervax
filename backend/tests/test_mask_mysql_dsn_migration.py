@@ -13,6 +13,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from app import cron_watch
+from app.secret_masks import mask_secrets
 
 S = "s3cr3t-example"
 RAW = f"dial app:{S}@tcp(db:3306)/shop: i/o timeout, secretKey: {S}"
@@ -84,6 +85,46 @@ def test_migration_on_sqlite():
 def test_mute_written_before_the_update_still_holds():
     """Маску уже знает панель, а ключ заглушки записан со старой: задача та же."""
     assert cron_watch.resolve(["root|" + CMD], ["root|" + CMD_CLEAN]) == {"root|" + CMD: "root|" + CMD_CLEAN}
+
+
+# ключи кронов как их записала панель 1.8.224 (команда кончалась на ; и & внутри кавычек) и миграция 0158 (без кавычек)
+CURL = [
+    (f'curl -b "a=1; sid={S}" https://x.example.test/cron', [
+        f'curl -b ***; sid={S}" https://x.example.test/cron', f"curl -b *** sid={S} https://x.example.test/cron"]),
+    (f"curl -fs --cookie='a=1; b=2; sid={S}' https://x.example.test/cron", [
+        f"curl -fs --cookie=***; b=2; sid={S}' https://x.example.test/cron",
+        f"curl -fs --cookie=*** b=2; sid={S} https://x.example.test/cron"]),
+    (f'curl "https://x.example.test/?a=1&b=2" -u bob:{S}', [
+        f'curl "https://x.example.test/?a=1&b=2" -u bob:{S}', f"curl https://x.example.test/?a=1&b=2 -u bob:{S}"]),
+]
+
+
+@pytest.mark.parametrize("gone", [False, True])
+@pytest.mark.parametrize("raw,olds", CURL)
+def test_old_curl_key_loses_the_secret_and_keeps_the_mute(raw, olds, gone):
+    """gone - в последнем отчете задачи нет: ключ не с чем сличить, но секрет уходит и из него, а когда
+    задача вернется, заглушка ее держит."""
+    live = "root|" + mask_secrets(raw)
+    assert S not in live
+    for old in olds:
+        key = "cron:root|" + old
+        jobs = [] if gone else [{"where": "root", "cmd": old if '"' in old or "'" in old else mask_secrets(raw)}]
+        with sa.create_engine("sqlite://").begin() as conn:
+            for q in DDL:
+                conn.execute(sa.text(q))
+            conn.execute(sa.insert(SRV), [{
+                "id": 1, "alert_mutes": [key], "alert_snoozes": {key: "2099-01-01T00:00:00+00:00"}, "known_issues": None,
+                "last_report": {"extras": {"cron": {"v": 1, "jobs": jobs}}},
+                "alert_state": {"cron_stuck_sig": [key.removeprefix("cron:")]}}])
+            _run(conn)
+            rows = _rows(conn)
+            assert S not in json.dumps(rows), rows
+            stored = rows[0][2][0].removeprefix("cron:")
+            assert cron_watch.resolve([stored], [live]) == {stored: live}, old
+            assert list(rows[0][3]) == ["cron:" + stored] and rows[0][4]["cron_stuck_sig"] == [stored]
+            _run(conn)
+            assert _rows(conn) == rows
+        assert cron_watch.resolve([key.removeprefix("cron:")], [live])  # и до миграции
 
 
 @pytest.mark.pg

@@ -8364,7 +8364,7 @@ var (
 	// -b cookie у curl; без "=" это имя файла
 	secretCurlB = regexp.MustCompile(`([ \t](?:-b|--cookie)(?:[ \t]+|=))(?:"[^"\n]*=[^"\n]*"?|'[^'\n]*=[^'\n]*'?|[^\s"'=-][^\s"'=]*=[^\s"']*)`)
 	// -u логин:пароль у curl и wget, в пределах одной команды; ; | & в кавычках ее не кончают
-	secretCurl  = regexp.MustCompile(`(?i)(?:^|[\s/"'=(;|&])(?:curl|wget)[ \t](?:"[^"\n]*"|'[^'\n]*'|[^;|&\n"'])*(?:["'][^;|&\n]*)?`)
+	secretCurl  = regexp.MustCompile(`(?i)(?:^|[\s/"'=(;|&])(?:curl|wget)[ \t](?:"[^"\\\n]*"|"[^"\\\n]*(?:\\[^\n][^"\\\n]*)+(?:"|\\?(?m:$))|'[^'\n]*'|[^;|&\n"'])*(?:["'][^;|&\n]*)?`)
 	secretCurlU = regexp.MustCompile(`([ \t](?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)?["']?[^\s:"']*:)[^\s"']+`)
 	// root:пароль@tcp(db:3306)/shop - адрес базы у драйвера MySQL для Go, схемы :// у него нет
 	secretDSN = regexp.MustCompile(`(?i)@(?:tcp|udp|unix)[46]?\(`)
