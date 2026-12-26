@@ -18,6 +18,7 @@ import {
   type ServerAlertRules as Rules,
 } from './api'
 import { CardNav, type SecDef, type SecInfo } from './cardLayout'
+import { afterSave, alertPatch, goneRoutes, type AlertForm } from './alertForm'
 import { AlertRulesList, ScopedNote, scopedKinds, unscopeRules } from './ServerAlertRules'
 import { uiLocale, useI18n } from './i18n'
 import { backendFor } from './backendText'
@@ -37,21 +38,7 @@ type Props = {
 // Настройки алертов как карточка сервера: меню разделов слева, на экране один раздел, а
 // "Сохранить" всегда внизу окна и сохраняет все сразу - и каналы, и правила серверов и сайтов
 
-// то, что правится в окне и уходит в PUT /alerts
-type Form = {
-  telegram_token: string
-  telegram_chat: string
-  telegram_api: string
-  webhook: string
-  flood_threshold: number
-  muted: boolean
-  tg_buttons: boolean
-  tz: string
-  escalation: Escalation
-  routes: AlertRoutes
-}
-
-const formOf = (c: AlertConfig): Form => ({
+const formOf = (c: AlertConfig): AlertForm => ({
   telegram_token: c.telegram_token,
   telegram_chat: c.telegram_chat,
   telegram_api: c.telegram_api,
@@ -88,7 +75,7 @@ const LEAD: Record<string, string> = {
 
 const key = (x: unknown) => JSON.stringify(x)
 
-type Saved = { f: Form | null; srv: Rules['rules'] | null; site: Rules['rules'] | null }
+type Saved = { srv: Rules['rules'] | null; site: Rules['rules'] | null }
 
 export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryCount, onDeliveryCount }: Props) {
   const titleId = useId()
@@ -97,12 +84,12 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
   const sendErrors = (errors: string[]) => errors.map((e) => backendFor(lang, e)).join('; ')
   // последний конфиг с сервера: то, что не правится (опрос бота, группы, сбои чатов)
   const [cfg, setCfg] = useState<AlertConfig | null>(null)
-  const [f, setF] = useState<Form | null>(null)
   const [srv, setSrv] = useState<Rules | null>(null)
   const [site, setSite] = useState<Rules | null>(null)
   // как было на открытии или после последней записи: уходит только то, что от этого отличается.
   // Иначе вместе со своей правкой вернулись бы старые значения того, что поменяли в другом месте
-  const [saved, setSaved] = useState<Saved>({ f: null, srv: null, site: null })
+  const [{ f, base }, setForm] = useState<{ f: AlertForm | null; base: AlertForm | null }>({ f: null, base: null })
+  const [saved, setSaved] = useState<Saved>({ srv: null, site: null })
   const [sec, setSec] = useState(initialSection || 'where')
   const initialSectionRef = useRef(initialSection)
   const [deliveryBad, setDeliveryBad] = useState(0)
@@ -124,11 +111,10 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
   )
 
   // sent - форма, которая ушла: набранное, пока шел запрос, остается в полях и остается несохраненным
-  const loaded = useCallback((c: AlertConfig, sent?: Form) => {
+  const loaded = useCallback((c: AlertConfig, sent?: AlertForm) => {
     const now = formOf(c)
     setCfg(c)
-    setF((x) => (x && sent ? rebase(x, sent, now) : now))
-    setSaved((s) => ({ ...s, f: now }))
+    setForm((x) => (x.f && sent ? afterSave(x.f, sent, now) : { f: now, base: now }))
   }, [])
 
   useEffect(() => {
@@ -159,8 +145,8 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     setSec(id)
     mainRef.current?.scrollTo(0, 0)
   }
-  const set = (p: Partial<Form>) => {
-    setF((x) => (x ? { ...x, ...p } : x))
+  const set = (p: Partial<AlertForm>) => {
+    setForm((x) => (x.f ? { ...x, f: { ...x.f, ...p } } : x))
     setMsg(null)
   }
   const editSrv = (r: Rules) => {
@@ -172,15 +158,15 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     setMsg(null)
   }
 
-  const dirtyF = f !== null && !same(f, saved.f)
+  const dirtyF = f !== null && !same(f, base)
   const dirtySrv = srv !== null && !same(srv.rules, saved.srv)
   const dirtySite = site !== null && !same(site.rules, saved.site)
   const dirty = dirtyF || dirtySrv || dirtySite
 
   // Сохраняет каналы и возвращает актуальный конфиг
   async function persist(): Promise<AlertConfig> {
-    if (!f || !saved.f) throw new Error(t('загрузка…'))
-    const c = await putAlerts(changedFields(f, saved.f))
+    if (!f || !base) throw new Error(t('загрузка…'))
+    const c = await putAlerts(alertPatch(f, base))
     loaded(c, f)
     return c
   }
@@ -229,8 +215,11 @@ export function AlertsModal({ onClose, onUnauthorized, initialSection, deliveryC
     setErr(null)
     setMsg(null)
     try {
-      await saveAll()
-      setMsg(t('Сохранено.'))
+      const c = await saveAll()
+      const gone = f && base ? goneRoutes(f.routes, base.routes, c.routes) : []
+      if (gone.length)
+        setErr(t('Сохранено, кроме чата группы «{name}»: его за это время убрали в другом месте.', { name: gone.map((x) => x.name || x.chat).join(', ') }))
+      else setMsg(t('Сохранено.'))
     } catch (e) {
       fail(e)
     } finally {
@@ -504,7 +493,7 @@ function RouteMap({
   paused,
   onToggle,
 }: {
-  f: Form
+  f: AlertForm
   groups: AlertConfig['route_groups']
   paused: boolean
   onToggle: (keys: string[], on: boolean) => void
@@ -638,7 +627,7 @@ function DupPauseBar({ cfg, onSet }: { cfg: AlertConfig; onSet: (op: '2h' | 'mor
   )
 }
 
-function MainChat({ f, set }: { f: Form; set: (p: Partial<Form>) => void }) {
+function MainChat({ f, set }: { f: AlertForm; set: (p: Partial<AlertForm>) => void }) {
   const { t } = useI18n()
   const routes = f.routes
   return (

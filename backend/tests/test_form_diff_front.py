@@ -36,6 +36,16 @@ def test_server_form_sends_only_what_changed(result):
         "filled": []}
 
 
+def test_alerts_form_does_not_drop_chats_added_elsewhere(result):
+    """Чаты групп и эскалация - словари: окно шлет и то, что видело при открытии, слияние - в settings_store"""
+    a = result["alerts"]
+    assert a["none"] == {} and a["other"] == {"tz": "Asia/Almaty"}
+    assert a["routes"] == ["routes", "routes_was"] and a["was"] is True
+    assert a["shown"] == ["-1", "-2", "-3"]
+    assert (a["late"], a["lateBase"]) == (2, ["-1", "-2"])
+    assert (a["gone"], a["notGone"]) == (["-1"], 0)
+
+
 def test_cleared_number_is_not_silently_kept():
     """Стертый порог не уходил, а окно закрывалось как после записи: прежнее значение оставалось молча"""
     edit = components("ServerEdit.tsx")["ServerEditModal"]

@@ -5271,6 +5271,8 @@ const EN: Record<string, string> = {
     'Fill in Telegram (token and Chat ID) or a Webhook.',
   'Тест': 'Test',
   'Сохранено.': 'Saved.',
+  'Сохранено, кроме чата группы «{name}»: его за это время убрали в другом месте.':
+    'Saved, except for the group chat “{name}”: it was removed elsewhere in the meantime.',
   'Тестовое уведомление отправлено.': 'Test notification sent.',
   'Не отправлено — проверьте настройки.': 'Not sent — check settings.',
   'Аптайм за 24ч': 'Uptime, 24h',

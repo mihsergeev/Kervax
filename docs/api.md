@@ -101,6 +101,10 @@ whole, the value `***` means "keep as is": for a monitor's `auth_user`, `auth_pa
 `http_headers`, its address as the mask returned it, the bot token and webhook in
 `PUT /api/alerts`, and a masked location address. An empty value still clears the field.
 
+`routes` and `escalation` in `PUT /api/alerts` replace the stored value. To keep what someone else
+has changed since you read the settings, send the values you read as `routes_was` and
+`escalation_was`: only your changes are then applied to what is stored now.
+
 When a token changes a monitor's address, inside-the-server check, parent server or locations, or
 turns off certificate checks (`ignore_tls`), the monitor's password and headers are cleared unless
 the same request sets them: otherwise they could be led to an address of the token holder's choice.

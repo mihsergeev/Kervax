@@ -3,6 +3,7 @@
 // данными идет за ними, пока его не трогали. И счет запущенного: молчащая нода в него не входит, а
 // копирование без буфера обмена не говорит "скопировано". Гоняет backend/tests/test_form_diff_front.py
 import { accessPatch, type AccessDraft } from '../src/accessPatch'
+import { afterSave, alertPatch, goneRoutes, type AlertForm } from '../src/alertForm'
 import { ApiError, checkToForm, checksOverview, noAnswer, type AllowEntry, type CheckForm, type Server } from '../src/api'
 import { DEFAULT_EXCLUDES, PATHS, pathLines, pathsQuestion, type BackupPaths } from '../src/backupPaths'
 import { checkPatch } from '../src/checkPatch'
@@ -40,6 +41,30 @@ const server = {
   // стертое число: окно называет поле и раздел и не сохраняет; пустой порт ретранслятора - по умолчанию
   empty: emptyNumbers({ ...srv, cpu_alert_percent: NaN, web_5xx_alert_percent: NaN, relay_port: NaN }),
   filled: emptyNumbers({ ...srv, cpu_alert_percent: 0 }),
+}
+
+// окно алертов: чаты групп и эскалация - словари, с правкой уходит и то, что окно видело при открытии
+const chatOf = (chat: string, groups: string[], name = chat) => ({ name, chat, server_groups: groups, site_groups: [] as string[] })
+const alertBase = {
+  telegram_chat: '1', muted: false, tz: 'UTC', escalation: { after_min: 15 },
+  routes: { main: 'all', main_by: {}, chats: [chatOf('-1', ['a']), chatOf('-2', ['b'])] },
+} as unknown as AlertForm
+const withChats = (...chats: ReturnType<typeof chatOf>[]) => ({ ...alertBase, routes: { ...alertBase.routes, chats } }) as AlertForm
+const edited = withChats(chatOf('-1', ['a', 'x']), chatOf('-2', ['b']))
+const written = withChats(chatOf('-1', ['a', 'x']), chatOf('-2', ['b']), chatOf('-3', ['c']))
+const whileSaving = withChats(chatOf('-1', ['a', 'x', 'y']), chatOf('-2', ['b']))
+const alerts = {
+  none: alertPatch({ ...alertBase }, alertBase),
+  other: alertPatch({ ...alertBase, tz: 'Asia/Almaty' }, alertBase),
+  routes: Object.keys(alertPatch(edited, alertBase)),
+  was: alertPatch(edited, alertBase).routes_was === alertBase.routes,
+  // после записи форма берет записанное, чужой чат виден
+  shown: afterSave(edited, edited, written).f.routes.chats.map((c) => c.chat),
+  // правка во время записи: форма своя, база прежняя, иначе чужой -3 выглядел бы убранным здесь
+  late: afterSave(whileSaving, edited, written).f.routes.chats.length,
+  lateBase: afterSave(whileSaving, edited, written).base.routes.chats.map((c) => c.chat),
+  gone: goneRoutes(edited.routes, alertBase.routes, withChats(chatOf('-2', ['b'])).routes).map((c) => c.chat),
+  notGone: goneRoutes(edited.routes, alertBase.routes, withChats(chatOf('-1', ['a', 'x'])).routes).length,
 }
 
 const mon = {
@@ -381,7 +406,7 @@ const turn = async () => {
 
 Promise.all([clip(), overview(), turn()]).then(([clipboard, ov, turns]) =>
   console.log(JSON.stringify({
-    server, monitor, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
+    server, monitor, alerts, lists, live, counts, span, clipboard, backup, services, resaved, order, db, marks, over, ov, turns, silentErr, kept, guard, maint, access,
     // набранное, пока шла запись, остается, остальное - из ответа
     rebase: rebase({ chat: '-2', flood: 6 }, { chat: '-1', flood: 6 }, { chat: '-1', flood: 20 }),
   })),

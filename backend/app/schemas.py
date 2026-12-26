@@ -1084,6 +1084,10 @@ class AlertConfigIn(BaseModel):
     tz: str = Field(default="", max_length=64)
     escalation: "EscalationIn | None" = None
     routes: "RoutesIn | None" = None
+    # что окно видело при открытии: с ним правка ложится поверх записанного сейчас, без него
+    # escalation и routes заменяются целиком
+    escalation_was: "EscalationIn | None" = None
+    routes_was: "RoutesIn | None" = None
 
 
 class RouteIn(BaseModel):

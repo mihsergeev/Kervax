@@ -1463,6 +1463,9 @@ export function putAlerts(body: Partial<{
   tz: string
   escalation: Escalation
   routes: AlertRoutes
+  // что окно видело при открытии: с ним backend сливает правку с записанным сейчас
+  escalation_was: Escalation
+  routes_was: AlertRoutes
 }>): Promise<AlertConfig> {
   return api<AlertConfig>('/api/alerts', { method: 'PUT', body: JSON.stringify(body) })
 }
