@@ -641,12 +641,19 @@ def merge_routes(mine: dict, was: dict, now: dict) -> dict:
     """Чаты групп, которые правили и в этом окне, и в другом месте. was - что окно видело при
     открытии. Убранный чат, где бы его ни убрали, не возвращается."""
     mine, was, now = _routes_clean(mine), _routes_clean(was), _routes_clean(now)
+    main = now["main"] if mine["main"] == was["main"] else mine["main"]
+
+    # Группа без своей записи следует main, поэтому сравнивается то, что действует: иначе после смены
+    # main в другом месте включенная здесь копия группы молча выключалась
+    def on(cfg: dict, g: str) -> bool:
+        return cfg["main_by"].get(g, cfg["main"] == "all")
+    by = {g: on(now if on(mine, g) == on(was, g) else mine, g)
+          for g in {**now["main_by"], **was["main_by"], **mine["main_by"]}}
     m, b, n = (_by_chat(x["chats"]) for x in (mine, was, now))
     chats = [c if k not in m else _merged(m[k], b.get(k) or {"name": ""}, c)
              for k, c in n.items() if k in m or k not in b]
     chats += [c for k, c in m.items() if k not in n and k not in b]
-    return {"main": now["main"] if mine["main"] == was["main"] else mine["main"],
-            "main_by": _merged(mine["main_by"], was["main_by"], now["main_by"]), "chats": chats}
+    return {"main": main, "main_by": {g: v for g, v in by.items() if v != (main == "all")}, "chats": chats}
 
 
 async def update_routes(session: AsyncSession, mine: dict, was: dict) -> None:

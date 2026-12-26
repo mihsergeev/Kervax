@@ -270,6 +270,23 @@ async def test_routes_edited_in_two_windows(client, auth_headers, tg, elsewhere,
     assert await _saved(client, auth_headers, was, *here) == want
 
 
+@pytest.mark.parametrize(("was", "elsewhere", "here", "want"), [
+    # здесь группе вернули копию в основной чат, а общий выбор в другом месте сменили: копия остается
+    (("all", {"srv:a": False}), ("rest", {}), ("all", {}), ("rest", {"srv:a": True})),
+    (("rest", {"srv:a": True}), ("rest", {}), ("all", {}), ("all", {"srv:a": False})),
+    # сменили только общий выбор: группа без своего идет за ним
+    (("all", {}), ("rest", {}), ("all", {}), ("rest", {})),
+    # свой выбор у разных групп складывается
+    (("all", {}), ("all", {"srv:a": False}), ("all", {"site:b": False}), ("all", {"srv:a": False, "site:b": False})),
+    (("all", {"srv:a": False}), ("all", {"srv:a": False}), ("rest", {}), ("rest", {})),
+])
+def test_copy_to_main_is_merged_by_what_is_in_force(was, elsewhere, here, want):
+    def cfg(x):
+        return {"main": x[0], "main_by": x[1], "chats": []}
+
+    assert settings_store.merge_routes(cfg(here), cfg(was), cfg(elsewhere)) == cfg(want)
+
+
 async def test_two_windows_over_the_limit_keep_what_is_saved(client, auth_headers, tg):
     """Чатов вместе больше предела - отказ: молча отрезался бы последний. Остальное окно не записано"""
     was = {"main": "all", "main_by": {}, "chats": []}
