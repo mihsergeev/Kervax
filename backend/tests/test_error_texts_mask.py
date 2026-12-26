@@ -1,5 +1,6 @@
 """Тексты ошибок с ноды: докер, поды, Flux и helper'ы - через маску на приеме, в перепроверке и в уже сохраненном
 (миграция 0164). Учетке без права на логи видно, чем упал контейнер, но не команду, которую цитирует докер."""
+import asyncio
 import functools
 import importlib.util
 import json
@@ -12,8 +13,8 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
-from app import collector, report_shape, unobserved
-from app.models import Server
+from app import alert_what, alerts, collector, report_shape, unobserved
+from app.models import AlertEvent, Server, TimelineState
 from app.report_data import INGEST_KEY
 from app.secret_masks import clean_helper_report, mask_message, mask_pod_text, may_hide
 from tests.test_api_access import _report, _server
@@ -128,6 +129,59 @@ DDL = ("CREATE TABLE servers (id integer PRIMARY KEY, last_report json, alert_st
        "CREATE TABLE notification_events (id integer PRIMARY KEY, payload json)",
        "CREATE TABLE notification_deliveries (id integer PRIMARY KEY, target json)",
        "CREATE TABLE alert_events (id integer PRIMARY KEY, kind varchar(40), section varchar(20), text text)",
+CMD = "/srv/run.sh --mode internal-cmd"
+
+
+async def test_viewer_without_logs_never_reads_the_quoted_command(client, auth_headers):
+    """Команда из ошибки запуска не видна ни на одной ручке: карточка, история, отчет, хронология, поиск."""
+    from datetime import datetime, timezone
+
+    sid, ah = await _server(client, auth_headers, "node-a")
+    vid, vh = await _viewer(client, auth_headers)
+    rep = _rep()
+    err = rep["docker"]["containers"][0]["err"] = f'exec: "{CMD}": no such file'
+    assert (await client.post("/api/agent/report", json=_report(**rep), headers=ah)).status_code == 200
+    now = datetime.now(timezone.utc)
+    pod = f"поды не работают: a/p (RunContainerError: {err})"
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        for kind, text in (("docker_down", f"🔴 node-a — не работает контейнер web: докер не смог его запустить: {err}"),
+                           ("docker_down@tg", f"web: {err}"), ("kube_pod", pod), ("kube_restarts", pod)):
+            s.add(AlertEvent(kind=kind, target="node-a", section="servers", grp="", recovery=False, text=text, ts=now))
+        srv = await s.get(Server, sid)
+        srv.alert_state = {**(srv.alert_state or {}), "mute_live": {
+            k: {"on": now.isoformat(), "at": now.isoformat(), "w": err} for k in ("", "docker_down", "docker_down:web")}}
+        srv.alert_mutes = ["docker_down", "docker_down:web"]
+        await s.commit()
+    urls = [u.replace("{server_id}", str(sid)) for u, ops in client._transport.app.openapi()["paths"].items() if "get" in ops]  # noqa: SLF001
+    urls = sorted(u for u in urls if "{" not in u) + ["/api/alert-history?days=30", f"/api/servers/{sid}/timeline?days=30",
+                                                      "/api/report?days=30"]
+    shown = {}
+    for name, h in (("admin", auth_headers), ("viewer", vh)):
+        shown[name] = {u for u in urls if "internal-cmd" in (await client.get(u, headers=h)).text}
+    assert not shown["viewer"], shown["viewer"]
+    assert {"/api/alert-history?days=30", f"/api/servers/{sid}/timeline?days=30", f"/api/servers/{sid}"} <= shown["admin"]
+
+    async def found(h, q):
+        return len((await client.get("/api/alert-history", params={"q": q}, headers=h)).json()["events"])
+
+    assert await found(auth_headers, "internal-cmd") == 4 and await found(vh, "internal-cmd") == 0
+    # причина видна и ей
+    text = (await client.get("/api/alert-history?days=30", headers=vh)).text
+    assert "no such file" in text and "не работает контейнер web" in text
+    await client.patch(f"/api/users/{vid}", json={"can_read_logs": True}, headers=auth_headers)
+    assert await found(vh, "internal-cmd") == 4
+
+
+def test_private_chat_without_logs_gets_no_quoted_command():
+    text = f'<b>web</b> <a href="https://panel.example.com/x">node</a>\nexec: &quot;{CMD} &lt;x&gt;&quot;: no such file'
+    raw = f'web: exec: "{CMD}": no such file'
+    out = alerts.without_log_text(alerts.Msg(text, "servers", "", "docker_down", full=text, line=raw))
+    assert "internal-cmd" not in out + out.full + out.line and "no such file" in out
+    assert '<a href="https://panel.example.com/x">node</a>' in out
+    same = alerts.Msg(text, "servers", "", "cpu", full=text)
+    assert alerts.without_log_text(same) is same
+
+
        "CREATE TABLE tg_alerts (id integer PRIMARY KEY, kind varchar(40), ref varchar(64), text text)")
 
 

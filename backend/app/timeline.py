@@ -542,7 +542,7 @@ def _alert_line(text: str, name: str) -> str:
 async def view(session, srv, user, since: datetime, until: datetime, tz: str) -> dict:
     """Хронология сервера за [since, until]: свои события, доступ и кроны, алерты, действия в
     панели (только админу - как и сам журнал), окна обслуживания, заметка. Новые сверху."""
-    from app import maint
+    from app import alert_what, alerts, maint
     from app.models import AlertEvent, AuditLog, MaintenanceWindow
 
     out: list[dict] = []
@@ -565,7 +565,8 @@ async def view(session, srv, user, since: datetime, until: datetime, tz: str) ->
                                  AlertEvent.ts >= since, AlertEvent.ts <= until)
         .order_by(AlertEvent.ts.desc()).limit(_VIEW_MAX)
     ):
-        out.append({"ts": _iso(a.ts), "cat": "alert", "kind": a.kind, "text": _alert_line(a.text, srv.name),
+        text = alert_what.for_viewer(a.text, a.kind) if alerts.logs_closed(user) else a.text
+        out.append({"ts": _iso(a.ts), "cat": "alert", "kind": a.kind, "text": _alert_line(text, srv.name),
                     "recovery": bool(a.recovery)})
     if getattr(user, "role", "") == "admin":
         for a in await session.scalars(

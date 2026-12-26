@@ -93,16 +93,19 @@ def logs_closed(user) -> bool:
 
 
 def without_log_text(m: str) -> str:
-    """Алерт без строк "↳" видов, где это текст с ноды (alert_what.LOG_LINE_KINDS), - в тексте,
-    полном тексте и строке пачки: для личного чата учетки, которой логи закрыты (logs_closed).
+    """Алерт без строк "↳" видов, где это текст с ноды (alert_what.LOG_LINE_KINDS), и без цитат докера
+    (QUOTE_KINDS) - в тексте, полном тексте и строке пачки: для личного чата учетки, которой логи закрыты (logs_closed).
     У пачки разных видов строки "↳" убираются целиком, если в ней есть такой вид. Общие чаты и
     маршруты - настройка админа, им текст как есть. Нечего убирать - тот же объект."""
     from app import alert_what
     kinds = [getattr(p, "kind", "") for p in getattr(m, "parts", None) or []] + [getattr(m, "kind", "")]
-    if not any(alert_what.log_lines_of(k) for k in kinds):
-        return m
-    text, full, line = (alert_what.without_log_lines(x) for x in (str(m), getattr(m, "full", ""), getattr(m, "line", "")))
-    if (text, full, line) == (str(m), getattr(m, "full", ""), getattr(m, "line", "")):
+    was = str(m), getattr(m, "full", ""), getattr(m, "line", "")
+    text, full, line = was
+    if any(alert_what.log_lines_of(k) for k in kinds):
+        text, full, line = (alert_what.without_log_lines(x) for x in (text, full, line))
+    if any(alert_what.quotes_of(k) for k in kinds):
+        text, full, line = (alert_what.without_quotes(x, markup=True) for x in (text, full, line))
+    if (text, full, line) == was:
         return m
     out = Msg(text, getattr(m, "section", ""), getattr(m, "group", ""), getattr(m, "kind", ""),
               getattr(m, "target", ""), getattr(m, "recovery", False), getattr(m, "ref", ""), full, line,

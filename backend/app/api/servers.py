@@ -332,9 +332,6 @@ def _agent_advice(server: Server) -> tuple[list[str], str | None]:
 _LOG_KEYS = frozenset({"cmdline", "log", "pmsg", "msg", "crash_last", "slow_last", "tout_last", "lines"})
 
 
-_QUOTED = re.compile(r'''"(?:\\.|[^"\\])*(?:"|$)|`[^`]*(?:`|$)|(?<!\w)'[^']*(?:'|$)''')
-
-
 def _strip_logs(v, depth: int = 0):
     if depth > 12:
         return v
@@ -356,7 +353,7 @@ def _strip_logs(v, depth: int = 0):
             out["kern"] = {k: x for k, x in out["kern"].items() if k != "last"}
         if isinstance(out.get("containers"), list):
             # ошибка запуска контейнера от докера: причина остается, а команда и пути, которые он в ней цитирует, - нет
-            out["containers"] = [{**c, "err": _QUOTED.sub('"..."', c["err"])}
+            out["containers"] = [{**c, "err": alert_what.without_quotes(c["err"])}
                                  if isinstance(c, dict) and isinstance(c.get("err"), str) else c
                                  for c in out["containers"]]
         if isinstance(out.get("failed"), dict):
@@ -366,9 +363,9 @@ def _strip_logs(v, depth: int = 0):
             # ошибка запуска программы у helper'а воркеров (workers, spawnerr)
             out["progs"] = [{k: x for k, x in p.items() if k != "desc"} if isinstance(p, dict) else p
                             for p in out["progs"]]
-        if isinstance(out.get("text"), str) and out.get("kind") in alert_what.LOG_LINE_KINDS:
+        if isinstance(out.get("text"), str) and isinstance(out.get("kind"), str):
             # беда в "Что сломано": строка "↳" у ошибок в логах, упавших задач и воркеров - текст с ноды
-            out["text"] = alert_what.without_log_lines(out["text"])
+            out["text"] = alert_what.for_viewer(out["text"], out["kind"])
         return out
     if isinstance(v, list):
         return [_strip_logs(x, depth + 1) for x in v]
@@ -386,9 +383,9 @@ def _without_logs(o: ServerOut) -> ServerOut:
             setattr(o, name, _strip_logs(val))
     if isinstance(o.mute_live, dict):
         # что сейчас есть под заглушкой: тексты бед, у заглушки всего сервера ("") - всех
-        o.mute_live = {k: {**e, "w": alert_what.without_log_lines(e["w"])}
-                       if isinstance(e, dict) and isinstance(e.get("w"), str) and (k == mute_watch.SERVER or alert_what.log_lines_of(k))
-                       else e for k, e in o.mute_live.items()}
+        o.mute_live = {k: {**e, "w": alert_what.without_quotes(alert_what.without_log_lines(e["w"])) if k == mute_watch.SERVER
+                           else alert_what.for_viewer(e["w"], k)}
+                       if isinstance(e, dict) and isinstance(e.get("w"), str) else e for k, e in o.mute_live.items()}
     return o
 
 
