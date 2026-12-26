@@ -181,9 +181,10 @@ async def test_repaired_thing_breaks_again_under_a_held_snooze(n, what, word):
     assert "" not in ((await n.state()).get("mute_over") or {})
 
 
+@pytest.mark.calm
 async def test_flapping_unit_under_a_held_snooze(n):
-    """Юнит мигает быстрее, чем считается починенным, - снуз держится. Мигает медленно - снуз снят, а дальше
-    сообщений не больше, чем без всякого снуза."""
+    """Юнит мигает быстрее, чем закрывается его алерт, или раз в час, и после отбоя это молчащий повтор: снуз
+    держится, а сообщений не больше, чем без всякого снуза."""
     await _hold(n)
     for _ in range(20):
         n.unit = not n.unit
@@ -198,8 +199,9 @@ async def test_flapping_unit_under_a_held_snooze(n):
         return [x for x in out if "юнит" in x or "app-worker" in x]
 
     held = await slow()
-    assert "" not in ((await n.state()).get("mute_over") or {})
+    assert "" in (await n.state())["mute_over"]
     n.unit = False
+    await n.tick(snooze_until=None)
     n.at += timedelta(days=2)
     await n.run(60)
     plain = await slow()
