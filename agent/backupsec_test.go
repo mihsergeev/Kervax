@@ -434,3 +434,11 @@ func TestScrubLogLongLine(t *testing.T) {
 		}
 	}
 }
+
+func TestScrubLogCurlPassword(t *testing.T) {
+	in := `curl -fsS -u admin:S3cret https://x.example.test:8443`
+	want := `curl -fsS -u admin:*** https://x.example.test:8443`
+	if got := scrubLog(in); got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
