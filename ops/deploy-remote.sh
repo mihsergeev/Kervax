@@ -208,18 +208,26 @@ restore_sources() {
     note "sources are back at the previous delivery"
 }
 
+# All or nothing: with one image gone the tags of the other services stay on what runs now
 restore_images() {
-    ok=1
-    for svc in $SERVICES; do
-        row=$(grep "^$svc " "$RD/images" 2>/dev/null)
-        ref=$(printf '%s\n' "$row" | cut -d' ' -f2)
-        saved=$(printf '%s\n' "$row" | cut -d' ' -f3)
-        [ -n "$ref" ] || { note "$svc: no previous image recorded"; ok=0; continue; }
-        # New snapshots pin immutable ids; older run directories used only :prev tags.
-        [ -n "$saved" ] || saved="$(image_name "$ref"):prev"
-        docker tag "$saved" "$ref" || ok=0
+    for pass in check tag; do
+        ok=1
+        for svc in $SERVICES; do
+            row=$(grep "^$svc " "$RD/images" 2>/dev/null)
+            ref=$(printf '%s\n' "$row" | cut -d' ' -f2)
+            saved=$(printf '%s\n' "$row" | cut -d' ' -f3)
+            [ -n "$ref" ] || { note "$svc: no previous image recorded"; ok=0; continue; }
+            # New snapshots pin immutable ids; older run directories used only :prev tags.
+            [ -n "$saved" ] || saved="$(image_name "$ref"):prev"
+            if [ "$pass" = tag ]; then
+                docker tag "$saved" "$ref" || ok=0
+            elif ! docker image inspect "$saved" > /dev/null; then
+                note "$svc: the image of $PREV_VERSION is no longer on this host, the containers stay as they are"
+                ok=0
+            fi
+        done
+        [ "$ok" = 1 ] || return 1
     done
-    [ "$ok" = 1 ]
 }
 
 unpack_failed() {

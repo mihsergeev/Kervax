@@ -181,19 +181,37 @@ for rd in $(ls -1dr "$1"/*/ 2>/dev/null); do
     [ -z "$back" ] && [ "$2" = 0 ] || [ "$(cat "$rd/rollback.status" 2>/dev/null)" != rolled-back ] || continue
     tar tf "$rd/prev-src.tar" > /dev/null 2>&1 || continue
     printf 'run %s\nto %s\n' "$rd" "$(version "$rd")"
+    # a successful deploy removes the images it no longer needs, those of two versions back too
+    gone=""
+    while read -r svc ref id; do
+        [ -n "$ref" ] || continue
+        [ -n "$id" ] || id="$(printf '%s' "$ref" | sed 's/:[^:/]*$//'):prev"
+        case "$(docker image inspect -f '{{.Id}}' "$id" 2>&1 >/dev/null </dev/null)" in *"o such image"*) gone="$gone $svc" ;; esac
+    done < "$rd/images"
+    [ -z "$gone" ] || printf 'gone%s\n' "$gone"
     break
 done
-[ -z "$back" ] || printf 'back %s\nnow %s\n' "$back" "$(version "$back")"
+[ -z "$back" ] || printf 'back %s\n' "$back"
+# what answers, not what the last run left: somebody may have gone back or deployed by hand since
+printf 'now %s\n' "$(docker exec kervax-backend-1 python -c 'import urllib.request;print(urllib.request.urlopen("http://localhost:8000/api/health").read().decode())' \
+    2>/dev/null </dev/null | sed -n 's/.*"version": *"\([0-9.]*\)".*/\1/p')"
 EOF
         ) || true
         pick() { printf '%s\n' "$PICK" | sed -n "s/^$1 //p"; }
-        RD=$(pick run); BACK=$(pick back)
+        RD=$(pick run); BACK=$(pick back); GONE=$(pick gone); TO=$(pick to); NOW=$(pick now)
+        [ -n "$NOW" ] && NOW="the panel is on $NOW" || NOW="the panel does not answer which version it is on"
+        GONE_WHY="the images of $TO ($GONE) are no longer on the panel, a deploy keeps those of one version back.
+  To put it back deploy it as usual: ops/deploy.sh $HOST v$TO"
         if [ -n "$BACK" ] && [ "$FURTHER" = 0 ]; then
-            die "$HOST: the deploy $(basename "$BACK") failed and has already gone back by itself, the panel is on $(pick now). Nothing was changed.
-  $([ -n "$RD" ] && echo "One version lower is $(pick to), from before the run $(basename "$RD"): ops/deploy.sh $HOST --rollback-further" ||
-    echo "No earlier run has a snapshot to go lower")"
+            if [ -z "$RD" ]; then LOWER="No earlier run has a snapshot to go lower"
+            elif [ -n "$GONE" ]; then LOWER="One version lower is $TO, but $GONE_WHY"
+            else LOWER="One version lower is $TO, from before the run $(basename "$RD"): ops/deploy.sh $HOST --rollback-further"; fi
+            die "$HOST: the deploy $(basename "$BACK") failed and has already gone back by itself, $NOW. Nothing was changed.
+  $LOWER"
         fi
-        [ -n "$RD" ] || die "$HOST: no run in $DIR/.deploy has a snapshot to go back to"
+        [ -n "$RD" ] || die "$HOST: no run in $DIR/.deploy has a snapshot to go back to, $NOW. Nothing was changed"
+        [ -z "$GONE" ] || die "$HOST: $GONE_WHY
+  Nothing was changed, $NOW"
         [ "$(basename "$RD")" = "$(basename "$LAST")" ] ||
             echo "  the last run $(basename "$LAST") left the panel as it was, the way back is in an earlier one"
         say "Rolling $HOST back from the run $(basename "$RD")"
