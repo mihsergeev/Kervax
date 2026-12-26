@@ -8426,6 +8426,9 @@ _INST_STATE = {"docker_down": ("docker", "alerted_down"), "docker_loop": ("docke
 _INST_GONE = "inst_gone"
 _LOST_WHY = "источник молчит"
 _INST_GONE_S = 3600
+# открытые алерты бэкап-сервера о репозиториях: вид -> где состояние
+_BSRV_STATE = {"backup_repo": "backup_repos", "backup_lock": "backup_locks", "backup_check": "backup_checks",
+               "backup_prune": "backup_prunes", "backup_rotation": "rotation_stale"}
 _INST_LOST_S = unobserved.LOST
 # В алерте этих видов только новые имена: репозиторий, который починили и который сломался снова, пока
 # открыт алерт по другому, - новость, хотя лента его помнит
@@ -10705,6 +10708,23 @@ async def _evaluate_servers_serial(
                 apply(s.id, "rotation_unseen", None)
                 quiet_closed.append((s, "backup_rotation", _LOST_WHY))
                 apply(s.id, "rotation_stale", 0)
+        # Роль бэкап-сервера сняли: судить об объявленных репозиториях больше не по чему, они висели бы открытыми,
+        # а вернувшийся через месяц сервер дал бы отбой о чужой починке или промолчал о той же беде. Закрываем
+        # молча, вернут роль - судим заново. Молчит Docker - rest-server мог и остаться: срок как у молчащего источника
+        role_gone = online_now and report_fresh and not bsrv_rot.get("present") and not bsrv_blind
+        told = [(kind, key) for kind, key in _BSRV_STATE.items() for v in (st.get(key),)
+                if (v.get("repos") if isinstance(v, dict) else v)] if role_gone else []
+        gone_at = _parse_iso(str(st.get("bsrv_gone_at") or ""))
+        if told and gone_at is None:
+            apply(s.id, "bsrv_gone_at", now.isoformat())
+        elif told and (now - gone_at).total_seconds() >= (
+                _INST_LOST_S if unobserved.docker_silent(s.last_report or {}) else _INST_GONE_S):
+            quiet_closed.extend((s, kind, "сервер больше не бэкап-сервер") for kind, _key in told)
+            for key in (*_BSRV_STATE.values(), "rotation_unseen", "rotation_over", "prune_fail", "bsrv_gone_at"):
+                if st.get(key):
+                    apply(s.id, key, 0 if key == "rotation_stale" else None)
+        elif not told and gone_at is not None and (role_gone or bsrv_obs):
+            apply(s.id, "bsrv_gone_at", None)
         if bsrv_obs and bsrv_repos:
             if len(bsrv_repos) != st.get("bsrv_repos_n"):
                 apply(s.id, "bsrv_repos_n", len(bsrv_repos))

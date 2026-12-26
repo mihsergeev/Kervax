@@ -129,6 +129,56 @@ async def test_repo_breaks_again_while_another_is_broken(n, what):
     assert len(got) == 1, (got, await n.state())
 
 
+@pytest.mark.parametrize("how", ["false", "absent"])
+@pytest.mark.parametrize("back", ["same", "mended"])
+async def test_backup_server_role_removed_and_returned(n, how, back):
+    """Роль бэкап-сервера сняли при открытых алертах: они закрываются без отбоя, строкой в истории. Вернули -
+    судим заново: что сломано, о том говорим, что цело, о том молчим."""
+    box, on = {"lock": {"a"}, "check": {"b"}}, {"role": True}
+    put = _bsrv(box)
+
+    def report(r, ts):
+        put(r, ts)
+        if not on["role"]:
+            r["extras"].pop("backup-server")
+            r["backup_server"] = {"present": False}
+            if how == "absent":
+                del r["backup_server"]
+    n.extra = report
+    assert len(await n.run(30)) == 2
+    on["role"] = False
+    assert await n.run(30) == []
+    assert (await n.state())["backup_locks"]["repos"] == ["a"]  # пересоздают контейнер: алерт ждет
+    assert await n.run(60) == []
+    st = await n.state()
+    assert not any(st.get(k) for k in ("backup_locks", "backup_checks", "bsrv_gone_at")), st
+    async with n.factory() as s:
+        text = [e.text for e in await s.scalars(select(AlertEvent)) if "без отбоя" in e.text]
+    assert len(text) == 2 and all("больше не бэкап-сервер" in x for x in text), text
+    on["role"] = True
+    if back == "mended":
+        box["lock"] = box["check"] = set()
+    got = await n.run(60)
+    assert len(got) == (0 if back == "mended" else 2) and not any(x.startswith("✅") for x in got), got
+
+
+async def test_backup_server_away_for_a_minute_keeps_its_alert(n):
+    """rest-server пересоздали: алерт тот же, повтора нет, починили - отбой."""
+    box, on = {"lock": {"a"}, "check": set()}, {"role": True}
+    put = _bsrv(box)
+    n.extra = lambda r, ts: put(r, ts) if on["role"] else r.update(backup_server={"present": False})
+    assert len(await n.run(30)) == 1
+    for _ in range(3):  # пропадает раз за разом, но каждый раз ненадолго
+        on["role"] = False
+        assert await n.run(40) == []
+        on["role"] = True
+        assert await n.run(10) == []
+    assert not (await n.state()).get("bsrv_gone_at")
+    box["lock"] = set()
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
 @pytest.mark.parametrize("how", ["archive", "mute"])
 async def test_repo_breaks_after_archive_and_back(n, how):
     stale = {"on": False}
