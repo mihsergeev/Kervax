@@ -15,8 +15,10 @@ cat > "$T/bin/htpasswd" <<'FAKE'
 #!/usr/bin/env bash
 # htpasswd -iB -C 10 <file> <name>: rewrites the file in place, as the real one does
 f="$4" n="$5"; read -r p
-new="$(awk -F: -v n="$n" -v l="$n:hash-of-$p" '$1 == n { print l; ok = 1; next } { print } END { if (!ok) print l }' "$f")"
-printf '%s\n' "$new" > "$f"
+# (a new name goes right to its end, also when the last line has no newline)
+l="$n:hash-of-$p"
+if grep -q "^$n:" "$f"; then new="$(awk -F: -v n="$n" -v l="$l" '$1 == n { print l; next } { print }' "$f")"; printf '%s\n' "$new" > "$f"
+else printf '%s\n' "$l" >> "$f"; fi
 FAKE
 cat > "$T/bin/curl" <<FAKE
 #!/usr/bin/env bash
@@ -116,3 +118,7 @@ check "no half files are left" '[ -z "$(find "$T" -name ".kervax-new*")" ]'
 
 [ "$fail" = 0 ] && echo PASS
 exit "$fail"
+# a file edited by hand, its last line without a newline: the new login must not be glued to it
+printf 'gate:hash-of-gate' >> "$D/.htpasswd"
+out="$(prov repo-m fake-http-repo-m)"
+check "a new client after a line without a newline: $out" 'grep -qx "gate:hash-of-gate" "$D/.htpasswd" && grep -qx "repo-m:hash-of-fake-http-repo-m" "$D/.htpasswd"'

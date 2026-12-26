@@ -2154,7 +2154,8 @@ cmd_update_image() {
 
 # htpasswd rewrites its file in place, and a disk that fills up meanwhile takes the logins of all the clients
 # with it. So it works on a copy, and the result is written over the file without emptying it first (not
-# with mv: a container may have this very file mounted). The hashes only, as in the file itself.
+# with mv: a container may have this very file mounted). The hashes only, as in the file itself. A last
+# line without its newline (a file edited by hand) gets one, or htpasswd would add the new login to it.
 htpasswd_put() {
   dd if="$1" of="$HTPASSWD" conv=notrunc bs=1M 2>/dev/null \
     && truncate -s "$(stat -c %s "$1")" "$HTPASSWD" && cmp -s "$1" "$HTPASSWD"
