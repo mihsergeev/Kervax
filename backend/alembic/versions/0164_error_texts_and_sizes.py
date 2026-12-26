@@ -47,10 +47,10 @@ def _state(state: dict) -> dict:
     return state_fit(None, state)
 
 
-def _timeline(state: dict) -> dict | None:
+def _timeline(state: dict) -> dict:
     snap = state.get("snap")
     if isinstance(snap, dict) and any(isinstance(snap.get(k), dict) and len(snap[k]) > HELD_MAX for k in ("c", "p")):
-        return None  # точка отсчета заново: что в таком снимке настоящее, уже не узнать
+        return {}  # точка отсчета заново: что в таком снимке настоящее, уже не узнать
     return state
 
 
@@ -88,7 +88,7 @@ def _json(bind, table: str, column: str, fix, check=None, key: str = "id", batch
                 old = json.loads(text)
                 new = fix(json.loads(text)) if isinstance(old, dict) else old
                 if new != old:
-                    out.append((rid, None if new is None else json.dumps(finite(new), allow_nan=False)))
+                    out.append((rid, json.dumps(finite(new), allow_nan=False)))
             except Exception as exc:  # noqa: BLE001 - одна кривая строка не должна останавливать обновление
                 log.warning("%s.%s, строка %s: не разобрать (%s), осталась как была", table, column, rid, type(exc).__name__)
         if len(rows) < batch:

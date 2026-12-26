@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from app import alerts, collector, timeline
 from app.config import Settings
 from app.db import Base, create_engine_and_factory
-from app.models import AlertEvent, AuditLog, Check, MaintenanceWindow, Server, ServerEvent
+from app.models import AlertEvent, AuditLog, Check, MaintenanceWindow, Server, ServerEvent, TimelineState
 
 
 def test_uptime_parse():
@@ -198,6 +198,28 @@ async def test_track_writes_events(tmp_path):
     assert got == [("restart", "shop-web-1", 1), ("crash", "shop-web-1", 3), ("open", "8080/tcp", 1)], got
     assert rows[1].text == "shop-web-1: падал и перезапускался, раз: 3"
     assert "java" in rows[2].text
+    await engine.dispose()
+
+
+async def test_empty_saved_state_starts_over(tmp_path):
+    """Снимок сервера в базе пустой: лента начинается с нового отчета и у него, и у соседей не стоит."""
+    from sqlalchemy import null, select
+
+    engine, factory = await _panel(tmp_path)
+    now = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+    for empty in (null(), {}):
+        async with factory() as s:
+            for i in (1, 2):
+                await s.merge(Server(id=i, name=f"web-{i}", token_hash=f"t{i}", enabled=True, last_seen=now, last_report=_report(),
+                                     agent_version="2.27"))
+                await s.merge(TimelineState(server_id=i, state=empty if i == 1 else {"snap": {}, "pend": {}}))
+            await s.commit()
+        timeline._last_track = None
+        assert await timeline.track(factory, now) == 0
+        async with factory() as s:
+            states = list(await s.scalars(select(TimelineState.state).order_by(TimelineState.server_id)))
+        assert [set(x["snap"]["c"]) for x in states] == [{"shop-web-1"}] * 2
+    assert await _tick(factory, 1, now + timedelta(minutes=1), _report(up="Up 2 minutes")) == 1
     await engine.dispose()
 
 

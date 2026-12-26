@@ -418,7 +418,7 @@ async def track(session_factory, now: datetime) -> int:
                 # Состояние и события - вместе: записав только состояние, события этого отчета
                 # потеряли бы навсегда. Упало - следующий тик сравнит с прежним снимком
                 async with s.begin_nested():
-                    if st is None:
+                    if row.id not in states:
                         s.add(TimelineState(server_id=row.id, state=new_state))
                     else:
                         await s.execute(update(TimelineState).where(TimelineState.server_id == row.id)

@@ -197,7 +197,7 @@ def _check(conn) -> None:
     assert len(rep["docker"]["containers"]) == report_shape.MAX_CONTAINERS and rep[INGEST_KEY] == ["docker.containers"]
     assert state["cpu"] == 1 and len(state["docker"]) == unobserved.HELD_MAX
     assert len(json.dumps(state)) <= collector._STATE_MAX
-    assert now["timeline_state", 2, "state"] is None
+    assert now["timeline_state", 2, "state"] == {}
     _run(conn)
     _run(conn, "downgrade")
     assert _dump(conn) == now
