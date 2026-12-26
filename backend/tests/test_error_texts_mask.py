@@ -74,6 +74,33 @@ def test_usual_errors_stay_as_they_are():
     assert [c["err"] for c in rep["docker"]["containers"]] == texts
 
 
+def test_answers_and_field_checks_are_not_values():
+    """После двоеточия - не секрет, а что с ним не так. Значение, которое назвала проверка поля, закрыто."""
+    for t in ("failed to fetch oauth token: 401 Unauthorized", "oauth token: 403 Forbidden, retry in 5s",
+              "auth token: 500 Internal Server Error: denied", "spec.password: Required value",
+              "Secret db is invalid: spec.password: Required value: must be set", "spec.token: Forbidden: field is immutable",
+              "spec.password: Too long: may not be more than 5 bytes"):
+        assert mask_pod_text(t) == t
+    for t in (f'spec.password: Invalid value: "{S}": bad', f"spec.password: Invalid value: {S} two: bad", f"token: Duplicate value: '{S}'",
+              f'spec.password: Invalid value: "a\\"{S}": bad', f'spec.secret: Invalid value: {{"a": "x: {S}"}}: bad',
+              f"token: Not found: {S}", f'spec.password: Invalid value: "{S}', f"token: 401 {S}", f"password: {S} 401 Unauthorized",
+              f"token: 401 Unauthorized{S}", f"token: 401 Unauthorized.{S}", f"token: 401 Unauthorized password: {S}"):
+        out = mask_pod_text(t)
+        assert S not in out and "***" in out and mask_pod_text(out) == out, (t, out)
+    assert mask_pod_text(f'spec.password: Invalid value: "{S}": bad') == 'spec.password: Invalid value: "***": bad'
+
+
+def test_masks_are_quick_on_any_text():
+    for piece in ("password: Invalid value: ", "password: Invalid value: {", 'token: Invalid value: "\\"', "token: 401 Unauthorized ",
+                  "cookie: ", "a:b@tcp(", "password: ", '\\"', '"\\"', "`'", "<a", "&quot;"):
+        t0 = time.process_time()
+        mask_message(piece * 2000, markup=True)
+        for tail in ("", "\\"):
+            alert_what.without_quotes('"' + piece * 50_000 + tail)
+            alert_what.without_quotes(piece * 50_000 + tail, markup=True)
+        assert time.process_time() - t0 < 3, piece
+
+
 def test_error_texts_have_a_budget():
     """Тысячи злых строк не занимают прием; ошибка при этом не пропадает - упавший остается упавшим."""
     rep = {"docker": {"containers": [{"name": str(i), "err": f"-p={i} " * 100, "state": "exited", "policy": "always"}

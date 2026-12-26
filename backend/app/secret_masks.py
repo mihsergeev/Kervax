@@ -249,10 +249,30 @@ def _tail(line: str, a: str, k: str, sep: str) -> tuple[str, int] | None:
     return a[:n - len(w)] + "***", n
 
 
-def _kv_all(s: str) -> str:
+# После двоеточия стоит не значение, а что с ним не так: ответ сервера ("oauth token: 401 Unauthorized") или
+# проверка поля в Kubernetes ("spec.password: Required value"). Только готовые фразы целиком: похожее - скрываем
+_SAID = re.compile(
+    r"(?:(?:4[0-9][0-9]|5[0-9][0-9]) (?:Bad Request|Unauthorized|Payment Required|Forbidden|Not Found|Method Not Allowed"
+    r"|Not Acceptable|Proxy Authentication Required|Request Timeout|Conflict|Gone|Precondition Failed|Too Many Requests"
+    r"|Unprocessable (?:Entity|Content)|Internal Server Error|Not Implemented|Bad Gateway|Service Unavailable"
+    r"|Gateway Timeout)|Required value|Internal error)(?=[,.;:)\]}\"']*(?: |$))|(?:Forbidden|Too long|Too many): ")
+# а эти фразы называют и само значение: оно закрывается, фраза остается
+_SAID_VALUE = re.compile(
+    r"""((?:Invalid|Duplicate|Unsupported) value: |Not found: )("(?:\\.|[^"\\])*+(?:"|\\?\Z)|'[^']*+'?|[{\[].*[}\]]|(?:(?!: ).)++)""", re.S)
+
+
+def _kv_all(s: str, pod: bool = False) -> str:
     out, pos = [], 0
     while m := _KV.search(s, pos):
         k, val = _kv_key(m), m.group(4)
+        if pod and k is not None and m.group(2) == ": " and _SAID.match(s, m.start(4)):
+            out.append(s[pos:m.start(4)])
+            pos = m.start(4)
+            continue
+        if pod and k is not None and m.group(2) == ": " and (v := _SAID_VALUE.match(s, m.start(4))):
+            out.append(s[pos:v.start(2)] + ('"***"' if v.group(2).startswith('"') else "***"))
+            pos = v.end()
+            continue
         # "using password: NO" у MySQL - пароля не было; ***... - уже скрыт
         bare = re.sub(r"""[\\"')}]""", "", val.lower())
         if k is None or (val != "***" and (_KV_EMPTY.match(bare) or bare.startswith("***"))):
@@ -413,7 +433,7 @@ def _mask(text: Any, pod: bool = False, limit: int = _MAX_TEXT) -> Any:
     s = _FLAG.sub(lambda m: _flag(m, pod), s)
     if pod:
         s = s.replace("\0 ", "")
-    s = _quote_tail(_kv_all(_digest(s)))
+    s = _quote_tail(_kv_all(_digest(s), pod))
     return s.strip(" ")
 
 
