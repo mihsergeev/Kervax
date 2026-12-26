@@ -10724,7 +10724,10 @@ func send(url, token string, r report) (config, error) {
 	r.ClockUnix = time.Now().Unix()
 	r.Draining = tasks.isDraining()
 	r.Trial, r.TrialFrom = trialState()
-	raw, _ := json.Marshal(r)
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return config{}, fmt.Errorf("отчет не собрать: %w", err)
+	}
 	// Тело сжимаем: DPI рубит соединение по счётчику отданных байт (~16-24 КБ,
 	// см. panelTransport). Отчёт в 13 КБ ужимается примерно до 2 КБ, самый жирный
 	// в парке (96 КБ) — до ~15 КБ, то есть запас остаётся даже там. Панель понимает
@@ -13365,7 +13368,7 @@ func promParse(body []byte, prefixes ...string) promSet {
 			continue
 		}
 		v, err := strconv.ParseFloat(f[0], 64)
-		if err != nil || v != v {
+		if err != nil || math.IsNaN(v) || math.Abs(v) > 1e18 { // Inf не ложится в JSON, и пропал бы весь отчет
 			continue
 		}
 		out[name] = append(out[name], promSeries{labels, v})

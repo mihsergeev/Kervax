@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -381,5 +382,22 @@ func TestCollectLLMLiteLLMPath(t *testing.T) {
 	out := collectLLM(proc, nil, nil, time.Unix(1_800_000_000, 0))
 	if len(out) != 1 || out[0].Engine != "litellm" || !out[0].OK || !reflect.DeepEqual(paths, []string{"/metrics/"}) {
 		t.Fatalf("%+v %v", out, paths)
+	}
+}
+
+// Бесконечность в /metrics чужого процесса не должна оставлять панель без отчетов ноды
+func TestLLMInfinity(t *testing.T) {
+	for _, body := range []string{"vllm:num_requests_running +Inf\n",
+		"vllm:num_requests_running{a=\"1\"} 1e308\nvllm:num_requests_running{a=\"2\"} 1e308\n"} {
+		inf := &llmInfo{Engine: "vllm"}
+		llmCompute(inf, []byte(body), nil, time.Now())
+		if _, err := json.Marshal(report{LLM: []llmInfo{*inf}}); err != nil {
+			t.Error(body, err)
+		}
+	}
+	bad := 1.0
+	bad /= 0.0 * bad
+	if _, err := send("http://127.0.0.1:1", "t", report{CPUPercent: bad}); err == nil || !strings.Contains(err.Error(), "не собрать") {
+		t.Error("пустой отчет ушел бы без объяснения:", err)
 	}
 }
