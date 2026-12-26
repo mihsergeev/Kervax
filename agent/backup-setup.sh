@@ -2804,7 +2804,7 @@ dump_script_norm() {  # $1 script, $2 slot
     /^else MYBIN=[A-Za-z0-9._\/-]+; MYDEF=(\047[A-Za-z0-9._\/-]*\047|[A-Za-z0-9._\/-]+)$/ { print "else MYBIN=@"; next }
     { $0 = swap($0, dir "/", "@DIR@/") }
     target != "" { $0 = swap($0, slot, "@SLOT@") }
-    target != "" && /^if ! DB="[$][(]grafana_db_path / { $0 = swap($0, target, "@") }
+    target != "" && $0 == "if ! DB=\"$(grafana_db_path " target ")\"; then" { print "if ! DB=\"$(grafana_db_path @)\"; then"; next }
     { print }
     END { if (infn) print "unfinished " fn }' "$1"
 }

@@ -1860,6 +1860,25 @@ def test_old_grafana_scripts_are_known_with_a_real_path_of_the_database(installe
 
 
 @pytest.mark.parametrize("last_mb,free_kb,slow,why", [
+@pytest.mark.parametrize("name", ["kv-cont", "grafana", "my-grafana", "db", "d", "OUT", "if", "path"])
+def test_an_old_grafana_script_is_known_whatever_the_container_is_called(installed, name):
+    """0.61 wrote the name of the container into a line that has other words in it: with a container called
+    grafana, which most of them are, the script passed for an edited one and got no fixes"""
+    scratch, helper = installed
+    env = environ(scratch)
+    slot = f"grafana@{name}"
+    script = old_script(scratch, "grafana@v61.sh", slot, scratch / f"backup/grafana/{name}")
+    text = script.read_text()
+    assert 'if ! DB="$(grafana_db_path kv-cont)"; then\n' in text
+    script.write_text(text.replace("kv-cont", name))
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text() and "KEEP=5\n" in script.read_text()
+    # another container in that line is an edit
+    script.write_text(text.replace("grafana_db_path kv-cont", "grafana_db_path other").replace("kv-cont", name))
+    refresh(helper, env)
+    assert slots(helper, env)[slot]["legacy"] == "edited"
+
+
     (40, 30_000, 0, "space"),   # the last one was bigger than what is left: not even begun
     (40, 100_000, 0, None),
     (0, 30_000, 0, None),       # nobody knows the size: taken as before
