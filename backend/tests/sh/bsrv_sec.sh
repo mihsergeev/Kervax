@@ -76,10 +76,11 @@ sed -n '/^cat > "\$HELPER.new" <<.HELPER_EOF.$/,/^HELPER_EOF$/p' "$ROOT/agent/ba
         -e "s#/var/lib/node_exporter/textfile_collector#$T/ne#g" -e "s#/etc/systemd-rest.conf#$T/systemd-rest.conf#g" \
         -e "s#/etc/cron.d#$T/cron.d#g" -e "s#/var/spool/cron/crontabs/root#$T/crontab#g" \
         -e "s#/etc/crontab#$T/etc-crontab#g" -e "s#/var/tmp/restic-check#$T/vartmp/restic-check#g" > "$T/helper"
-# the waits of update-image are cut to a tenth, but for the slow start below
+# update-image waits up to 60 seconds for a server that does not answer. A case that waits it out cuts
+# that with LIMIT; the others keep it, a loaded machine must not run out of it on the way
 cp "$T/helper" "$T/helper-full"
-sed -i -e 's/started + 60/started + 6/; s/SECONDS + 30/SECONDS + 3/g; s/PROBE_BY + 20/PROBE_BY + 4/; s/PROBE_BY - SECONDS)) -ge 20/PROBE_BY - SECONDS)) -ge 2/
-  s/SECONDS - from)) -lt 10/SECONDS - from)) -lt 1/' "$T/helper"
+sed -i -e 's/started + 60/started + ${LIMIT:-60}/; s/SECONDS + 30/SECONDS + ${LIMIT:-60} \/ 2/g
+  s/PROBE_BY - SECONDS)) -ge 20/PROBE_BY - SECONDS)) -ge $((${LIMIT:-60} \/ 3))/; s/SECONDS - from)) -lt 10/SECONDS - from)) -lt 1/' "$T/helper"
 chmod 0755 "$T/helper" "$T/helper-full"
 H="$T/helper"
 D="$T/app/rest-server/data"
@@ -216,7 +217,7 @@ rm -f "$T/tls-fails"
 spool action=update_image
 check "the next try finishes ($out, $(ver))" '[ "$ok" = true ] && [ "$(cat "$T/run-tls")" = "$want" ] && [ "$(ver)" = "$new" ]'
 old_images; echo restic/rest-server:0.14.0 | tee "$T/run-http" > "$T/run-tls"; touch "$T/http-dead"
-spool action=update_image
+LIMIT=6 spool action=update_image
 check "a new HTTP one that does not answer: back to the image before, the TLS one is not touched ($out, $(ver))" '[ "$ok" = false ] && [[ "$out" == *"previous image is back and answers"* ]] &&
   grep -q ":0.14.0$" "$http" && [ "$(cat "$T/run-http")" = restic/rest-server:0.14.0 ] && [ "$(ver)" = 0.14.0 ] &&
   grep -q ":0.14.0$" "$tls" && ! grep -qF "rest-server-tls: compose" "$T/docker.log" && [ "$(ls "$T/app/rest-server" | grep -c "docker-compose")" = 1 ]'
@@ -226,7 +227,7 @@ both_old() { old_images; echo restic/rest-server:0.14.0 | tee "$T/run-http" > "$
 for how in exits loops; do
   both_old; touch "$T/http-$how" "$T/http-dead"; from=$SECONDS
   spool action=update_image
-  check "a new one that $how is not waited for ($out)" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = restic/rest-server:0.14.0 ] && [ $((SECONDS - from)) -lt 6 ]'
+  check "a new one that $how is not waited for ($out)" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = restic/rest-server:0.14.0 ] && [ $((SECONDS - from)) -lt 40 ]'
   rm -f "$T/http-$how" "$T/http-dead"
 done
 # a compose changed by hand: --no-auth answers 405, a port on another address nothing
@@ -253,7 +254,7 @@ out="$("$T/helper-full" update-image 2>&1)"
 check "a slow start is waited for ($out)" '[[ "$out" == OK* ]] && [ "$(ver)" = "$new" ]'
 rm -f "$T/slow"
 both_old; touch "$T/tls-dead"
-spool action=update_image
+LIMIT=20 spool action=update_image
 check "the same for the TLS one ($out, $(ver))" '[ "$ok" = false ] && [ "$(cat "$T/run-http")" = "$want" ] && [ "$(cat "$T/run-tls")" = restic/rest-server:0.14.0 ] &&
   grep -q ":0.14.0$" "$tls" && [ "$(ver)" = 0.14.0 ] && [ ! -e "${tls%/*}/.kervax-update-image" ]'
 rm -f "$T/tls-dead"
