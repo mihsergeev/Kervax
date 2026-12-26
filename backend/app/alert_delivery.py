@@ -294,16 +294,21 @@ async def _episode_fires(session, row) -> tuple[list, bool]:
 
 
 async def _cancelled_here(session, row) -> bool:
-    """Отбой получателю, которому тревогу отменили (заглушили, пока его канал лежал), хотя до других она
-    дошла: "восстановилось" о том, чего он не слышал."""
+    """Отбой получателю, до которого тревога не доходила, хотя до других дошла: "восстановилось" о том, чего он
+    не слышал. Ее отменили (заглушили, пока его канал лежал), или чат добавили уже после нее. Тот же чат через
+    другого бота - не новый. О доставке тревоги сведений нет - отбой уходит."""
     if not row.get("stream_key"):
         return False
     fires, _said = await _episode_fires(session, row)
     jobs = list(await session.scalars(select(NotificationDelivery).where(
-        NotificationDelivery.event_id.in_([event.id for event in fires]),
-        NotificationDelivery.recipient_key == row["recipient_key"])))
-    return bool(jobs) and all(job.status == "superseded" and not job.uncertain_count
-                              and not (job.target or {}).get("superseded_by") for job in jobs)
+        NotificationDelivery.event_id.in_([event.id for event in fires]))))
+    chat = (row.get("target") or {}).get("chat")
+    own = [job for job in jobs if job.recipient_key == row["recipient_key"]] or [
+        job for job in jobs if chat and (job.target or {}).get("chat") == chat]
+    if not own:
+        return bool(jobs)
+    return all(job.status == "superseded" and not job.uncertain_count
+               and not (job.target or {}).get("superseded_by") for job in own)
 
 
 async def _unsaid_recovery(session, row, message, source) -> bool:

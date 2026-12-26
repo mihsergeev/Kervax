@@ -6,12 +6,12 @@ from datetime import timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app import alert_delivery, alerts, collector, settings_store, tg_bot
 from app.config import Settings
 from app.models import (
-    AlertEvent, AuditLog, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server,
+    AlertEvent, AuditLog, Check, Location, LocationResult, MaintenanceWindow, NotificationDelivery, NotificationEvent, Server,
     TgAlert,
 )
 from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
@@ -496,6 +496,51 @@ def _failed_units(n, units: set[str]) -> None:
         r["extras"]["units"]["units"] = [{"unit": u, "type": "simple", "result": "exit-code", "status": 1,
                                           "since": ts - 1200, "log": []} for u in sorted(units)]
     n.extra = put
+
+
+@pytest.mark.parametrize("how,back", [("replaced", False), ("added", False), ("token", True), ("unknown", True)])
+async def test_recovery_goes_only_where_the_alarm_was(n, monkeypatch, how, back):
+    """Чат завели или заменили между тревогой и отбоем: "восстановилось" о том, чего в нем не было, не приходит. Новый
+    токен бота в том же чате - не новый чат. О доставке тревоги записей нет - отбой уходит."""
+    def cfg(chat, token="fixture-bot-token"):
+        return Settings(alert_telegram_token=token, alert_telegram_chat=chat, alert_flood_threshold=0)
+    got: dict[str, list[str]] = {}
+
+    async def send(cfg, text, *_a, **_kw):
+        chat = cfg["telegram_chat"]
+        got.setdefault(chat, []).append(text)
+        res = alerts.SendErrors()
+        res.receipts.append({"chat": chat, "id": 100 + len(got[chat])})
+        return res
+    monkeypatch.setattr(alerts, "send_alert", send)
+    n.cfg = cfg("-100")
+    async with n.factory() as s:
+        (await s.get(Server, 1)).group_name = "g"
+        await s.commit()
+    await n.run(6)
+    n.unit = True
+    await n.run(30)
+    assert [len(x) for x in got.values()] == [1]
+    if how == "replaced":
+        n.cfg = cfg("-300")
+    elif how == "added":
+        async with n.factory() as s:
+            await settings_store.set_routes(s, {"main": "all", "chats": [
+                {"name": "g", "chat": "-300", "server_groups": ["g"], "check_groups": []}]})
+            await s.commit()
+    elif how == "token":
+        n.cfg = cfg("-100", "fixture-other-token")
+    else:
+        async with n.factory() as s:
+            await s.execute(delete(NotificationDelivery))
+            await s.commit()
+        n.cfg = cfg("-300")
+    n.unit = False
+    await n.run(90)
+    where = "-100" if how == "token" else "-300"
+    assert (len([x for x in got.get(where, []) if x.startswith("✅")]) == 1) is back, got
+    if how == "added":
+        assert len(got["-100"]) == 2, got  # прежнему чату отбой пришел
 
 
 @pytest.mark.parametrize("what", ["container", "queue", "mount"])
