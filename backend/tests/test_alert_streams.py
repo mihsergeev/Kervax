@@ -548,3 +548,33 @@ async def test_unread_docker_does_not_close_the_alert(n):
     assert await n.run(120) == []
     n.extra = None
     assert await n.run(30) == []
+
+
+@pytest.mark.parametrize("how", ["no_access", "no_block"])
+async def test_docker_removed_leaves_no_broken_container(n, how):
+    """Docker с сервера удалили, пока контейнер лежал: через трое суток нет ни алерта, ни "лежит" в карточке.
+    Docker вернули, контейнер снова упал - новая беда."""
+    from app.api.servers import _docker_alerts
+
+    async def card() -> dict:
+        async with n.factory() as s:
+            return _docker_alerts(await s.get(Server, 1))
+
+    await n.run(3)
+    n.docker = "exited"
+    assert len(await n.run(9)) == 1
+    n.extra = lambda r, ts: r.pop("docker") if how == "no_block" else r.update(docker={"present": False, "access": False})
+    out = []
+    for _ in range(2 * 24):
+        out += await n.tick(60)
+    assert await card() == {"app": "down"}  # Docker мог просто не отвечать
+    for _ in range(26):
+        out += await n.tick(60)
+    assert not any("app" in x for x in out), out
+    st = await n.state()
+    assert await card() == {} and not st.get("docker") and not st.get("docker_lost"), st
+    n.extra, n.docker = None, "running"
+    await n.run(30)
+    n.docker = "exited"
+    got = [x for x in await n.run(9) if "app" in x]
+    assert len(got) == 1 and "Не работает контейнер" in got[0], got

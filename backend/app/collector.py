@@ -9141,6 +9141,8 @@ async def _evaluate_servers_serial(
                 apply(s.id, unobserved.SINCE, None)
             if any(str(v).startswith("?") for v in (st.get(_INST_GONE) or {}).values()):
                 apply(s.id, _INST_GONE, {k: v for k, v in st[_INST_GONE].items() if not str(v).startswith("?")} or None)
+            if st.get("docker_lost"):
+                apply(s.id, "docker_lost", None)
         offline_level[s.id] = conds.get("offline", (0, {}))[0]
         if flap_calm:
             apply(s.id, "flap_muted", 0)
@@ -10440,8 +10442,19 @@ async def _evaluate_servers_serial(
                                lambda n: n not in seen_names and dk.get("containers_complete") is not False and not nameless)
             if dstate != (st.get("docker") or {}):
                 apply(s.id, "docker", dstate)
+            if st.get("docker_lost"):
+                apply(s.id, "docker_lost", None)
         elif online_now:  # доступа к Docker нет или список не прочитан
             gone_instances(("docker_down", "docker_loop"), set(), "", lambda _n: False)
+            # Вместе с алертами кончается и "лежит" у контейнеров в карточке (api/servers._docker_alerts):
+            # Docker удалили, и снять это было бы некому. Ждет отправки алерт - ждет и состояние
+            lost_at = _parse_iso(str(st.get("docker_lost") or ""))
+            waits = any(k.startswith(("docker_down:", "docker_loop:")) for k in st.get(_INST_GONE) or {})
+            if lost_at is None and st.get("docker"):
+                apply(s.id, "docker_lost", now.isoformat())
+            elif lost_at is not None and (now - lost_at).total_seconds() >= _INST_LOST_S and not waits:
+                apply(s.id, "docker", {})
+                apply(s.id, "docker_lost", None)
 
         # Юниты systemd в цикле перезапусков (helper units-setup 0.2). Состояние - на каждый юнит
         # в alert_state["unit_loops"]: приросты счетчика за окно и отметка, что алерт ушел. Блок
