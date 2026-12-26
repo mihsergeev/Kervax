@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { accountView, loadAccount } from './accountLoad'
+import { accountView, loadAccount, signOut } from './accountLoad'
 import { forgetImpersonation, getAlertDeliveries, getPanelErrorCount, getToken, impersonating, keepImpersonationAlive, me, revokeSession, setReadOnly, setToken, stopImpersonation, type Role } from './api'
 import { isCurrentSession, TOKEN_KEY } from './sessionToken'
 import { AuthProvider } from './auth'
@@ -95,6 +95,7 @@ export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   // учетку прочитать не вышло не из-за входа (панель перезапускается, нет сети)
   const [down, setDown] = useState<{ text: string } | null>(null)
+  const [notRevoked, setNotRevoked] = useState(false) // вышли, а панель не ответила: об этом говорит форма входа
   const [role, setRole] = useState<Role>('admin')
   // разделы, разрешённые учётке; пустой список = все (см. backend/app/deps.py)
   const [sections, setSections] = useState<string[]>([])
@@ -347,6 +348,7 @@ export default function App() {
             : null,
         )
         setDown(null)
+        setNotRevoked(false)
         setAuthed(true)
       },
       onDown: (text) => {
@@ -428,13 +430,14 @@ export default function App() {
     const token = getToken()
     if (!isCurrentSession(token)) return
     if (impersonating() || leaving.current) return returnToSelf()
-    try {
-      // Сначала отзываем JWT на панели, пока он еще доступен запросу.
-      await revokeSession()
-    } catch {
-      // При потере связи все равно закрываем локальный вход.
-    }
-    if (isCurrentSession(token)) logout()
+    await signOut({
+      revoke: revokeSession,
+      stale: () => !isCurrentSession(token),
+      onOut: (revoked) => {
+        logout()
+        setNotRevoked(!revoked)
+      },
+    })
   }, [logout, returnToSelf])
 
   useEffect(() => {
@@ -888,7 +891,7 @@ export default function App() {
         </ErrorBoundary>
         </>
       ) : (
-        <LoginPage onLogin={loadMe} branding={branding} />
+        <LoginPage onLogin={loadMe} branding={branding} notRevoked={notRevoked} />
       )}
 
       {/* окно, упавшее при отрисовке, не роняет всю страницу; другое окно снимает поломку. Упало само

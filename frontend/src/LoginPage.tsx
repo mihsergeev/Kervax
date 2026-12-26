@@ -7,9 +7,10 @@ import { useI18n } from './i18n'
 type Props = {
   onLogin: () => void
   branding: Branding | null | undefined
+  notRevoked: boolean // вышли, пока панель не отвечала
 }
 
-export function LoginPage({ onLogin, branding }: Props) {
+export function LoginPage({ onLogin, branding, notRevoked }: Props) {
   const { t } = useI18n()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -68,6 +69,11 @@ export function LoginPage({ onLogin, branding }: Props) {
           <BrandLogo where="login" branding={branding} />
         </div>
         <h2>{t('Вход в панель')}</h2>
+        {notRevoked && (
+          <p className="al-note al-note-warn" role="status">
+            {t('На этом устройстве выход выполнен, но панель не ответила, и вход на сервере не отозван. Чтобы отозвать его, войдите и выйдите еще раз.')}
+          </p>
+        )}
         <label>
           {t('Логин')}
           <input

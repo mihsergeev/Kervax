@@ -50,6 +50,11 @@ def test_late_answer_after_sign_out_changes_nothing(result):
     assert result["late"] == [[], []]
 
 
+def test_sign_out_says_when_the_panel_did_not_revoke_it(result):
+    """Выход без ответа панели закрывает вход только здесь: форма входа об этом говорит"""
+    assert result["out"] == {"ok": [True], "e401": [True], "e502": [False], "net": [False], "timeout": [False], "stale": []}
+
+
 def test_waiting_page_asks_again_and_lets_sign_out():
     app = src("App.tsx")
     wait = app[app.index("accountView(authed, down) === 'down' ? ("):]

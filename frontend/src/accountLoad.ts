@@ -25,6 +25,18 @@ export async function loadAccount(h: AccountHooks): Promise<void> {
   if (!h.stale()) h.onUser(u)
 }
 
+// Выход: сначала панель отзывает вход, потом его забывает это устройство. Панель не ответила (502, обрыв) -
+// здесь выходим все равно, но на сервере вход остался: revoked=false. 401 - он и так уже не действует
+export async function signOut(h: { revoke: () => Promise<unknown>; stale: () => boolean; onOut: (revoked: boolean) => void }): Promise<void> {
+  let revoked = true
+  try {
+    await h.revoke()
+  } catch (e) {
+    revoked = (e as { status?: unknown } | null)?.status === 401
+  }
+  if (!h.stale()) h.onOut(revoked)
+}
+
 // authed: null - еще не знаем, true - открыта страница, false - форма входа
 export type AccountView = 'page' | 'login' | 'down' | 'loading'
 export function accountView(authed: boolean | null, down: { text: string } | null): AccountView {

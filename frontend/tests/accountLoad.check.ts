@@ -1,5 +1,5 @@
 // Отказ /me: что видно на экране и что со входом. Гоняет backend/tests/test_account_load_front.py
-import { accountView, loadAccount } from '../src/accountLoad'
+import { accountView, loadAccount, signOut } from '../src/accountLoad'
 import { ApiError, type UserOut } from '../src/api'
 
 const user = { username: 'admin' } as UserOut
@@ -38,7 +38,16 @@ const late = async (fail: boolean) => {
   return calls
 }
 
+// выход: чем ответил /logout и сказано ли, что вход на сервере остался
+const out = async (answer: Error | null, stale = false) => {
+  const calls: boolean[] = []
+  await signOut({ revoke: async () => { if (answer) throw answer }, stale: () => stale, onOut: (revoked) => calls.push(revoked) })
+  return calls
+}
+
 console.log(JSON.stringify({
+  out: { ok: await out(null), e401: await out(err(401)), e502: await out(err(502)), net: await out(new ApiError('Нет связи с панелью', 0)),
+    timeout: await out(new DOMException('timed out', 'TimeoutError')), stale: await out(err(502), true) },
   e401: await run([err(401)]), e403: await run([err(403)]), e502: await run([err(502)]),
   net: await run([new ApiError('Нет связи с панелью', 0)]), timeout: await run([new DOMException('timed out', 'TimeoutError')]),
   back: await run([err(502), err(502), user]), then401: await run([err(502), err(401)]),

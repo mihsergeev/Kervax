@@ -124,6 +124,8 @@ const EN: Record<string, string> = {
   'Не удалось обновить данные о серверах': 'Could not refresh server data',
   'Данные на {time}': 'Data as of {time}',
   'Повторить запрос': 'Retry',
+  'На этом устройстве выход выполнен, но панель не ответила, и вход на сервере не отозван. Чтобы отозвать его, войдите и выйдите еще раз.':
+    'You are logged out on this device, but the panel did not answer and the session was not revoked on the server. To revoke it, log in and log out again.',
   'Вход сохранен, панель спрашивается снова каждые 5 секунд.':
     'You are still signed in, the panel is asked again every 5 seconds.',
   'Все разделы': 'All sections',
