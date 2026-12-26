@@ -10,7 +10,10 @@ from sqlalchemy import select
 
 from app import alert_delivery, alerts, collector, settings_store, tg_bot
 from app.config import Settings
-from app.models import AlertEvent, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server, TgAlert
+from app.models import (
+    AlertEvent, AuditLog, Check, Location, LocationResult, MaintenanceWindow, NotificationEvent, Server,
+    TgAlert,
+)
 from test_alert_mode import T0, Node, node  # noqa: F401 - фикстура
 
 pytestmark = pytest.mark.pg
@@ -122,6 +125,59 @@ async def test_repaired_and_broken_again_under_a_held_snooze(n):
     n.unit = True
     out = await n.run(360)
     assert sum("app-worker.service" in x for x in out) == 1 and not any("90%" in x for x in out), out
+
+
+def _trouble(n, what: str, on: bool) -> None:
+    if what == "raid":
+        n.raid = 1 if on else 2
+    elif what == "container":
+        n.docker = "exited" if on else "running"
+    elif what == "queue":
+        n.queue = 500 if on else 0
+    else:
+        n.unit = on
+
+
+async def _why_lifted(n) -> list[str]:
+    async with n.factory() as s:
+        return [a.detail for a in await s.scalars(select(AuditLog))]
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("what,word", [("container", "app"), ("queue", "jobs"), ("loop", "app-loop"), ("deleted", "app")])
+async def test_repaired_thing_breaks_again_under_a_held_snooze(n, what, word):
+    """Контейнер, очередь и цикл юнита - алерты на каждую вещь. Починили под удержанным снузом - отбой, сломалось
+    снова - алерт. Контейнер удалили и завели заново - закрыто строкой в истории."""
+    n.disk = 90
+
+    async def go(on: bool, minutes: int) -> list[str]:
+        out = []
+        n.extra = (lambda r, _ts: r["docker"].update(containers=[], containers_complete=True)) \
+            if what == "deleted" and not on else None
+        if what != "loop":
+            _trouble(n, "queue" if what == "queue" else "container", on)
+        for _ in range(minutes // 3):
+            n.spins += what == "loop" and on
+            out += await n.tick(3)
+        return out
+
+    n.spins = 1
+    assert len(await go(True, 60)) == 2
+    until = n.at + timedelta(hours=24)
+    await n.tick(1, snooze_until=until)
+    n.at, n.spins = until - timedelta(minutes=16), n.spins + (200 if what == "loop" else 0)
+    assert await go(True, 30) == [] and "" in (await n.state())["mute_over"]
+    out = await go(False, 90)
+    if what == "deleted":
+        async with n.factory() as s:
+            closed = [e.text for e in await s.scalars(select(AlertEvent)) if "без отбоя" in e.text]
+        assert out == [] and len(closed) == 1 and "контейнера больше нет" in closed[0], (out, closed)
+    else:
+        assert len(out) == 1 and out[0].startswith("✅") and word in out[0], out
+    assert "" in (await n.state())["mute_over"]
+    out = await go(True, 90)
+    assert len(out) == 1 and word in out[0] and not out[0].startswith("✅"), (out, await _why_lifted(n))
+    assert "" not in ((await n.state()).get("mute_over") or {})
 
 
 async def test_flapping_unit_under_a_held_snooze(n):
@@ -433,6 +489,13 @@ async def test_mute_when_only_one_of_two_chats_got_the_alarm(n, monkeypatch):
     await n.run(90)
     assert len(got["-100"]) == 2 and got["-100"][1].startswith("✅"), got
     assert not any(x.startswith("✅") for x in got["-200"]), got
+
+
+def _failed_units(n, units: set[str]) -> None:
+    def put(r, ts):
+        r["extras"]["units"]["units"] = [{"unit": u, "type": "simple", "result": "exit-code", "status": 1,
+                                          "since": ts - 1200, "log": []} for u in sorted(units)]
+    n.extra = put
 
 
 @pytest.mark.parametrize("what", ["container", "queue", "mount"])
