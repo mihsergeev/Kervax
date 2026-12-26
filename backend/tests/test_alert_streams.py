@@ -129,6 +129,29 @@ async def test_repo_breaks_again_while_another_is_broken(n, what):
     assert len(got) == 1, (got, await n.state())
 
 
+async def test_skipped_cleanup_is_not_a_working_one(n):
+    """Пустая политика хранения: прогон "успешен", о пропуске говорит только блок helper'а, а он пропал.
+    Отбой - когда чистка и правда заработала."""
+    box = {"ext": True, "err": "SAFETY: every keep-* is 0 -> forget/prune SKIPPED"}
+
+    def put(r, ts):
+        r["backup_server"] = {"present": True, "repos": [{
+            "name": "a", "valid": True, "last_activity": ts - 3600, "snapshots": 5, "rotation_ts": ts - ts % 86400,
+            "rotation_ok": 1, "rotation_removed": 0}]}
+        r["setup_versions"] = {"backupserver-setup": "0.63"}
+        if box["ext"]:
+            r["extras"]["backup-server"] = {"v": 1, "ts": ts, "helper": "0.63",
+                                            "repos": {"a": {"cleaner": "script", "prune_err": box["err"]}}}
+    n.extra = put
+    assert len(await n.run(30)) == 1
+    box["ext"] = False
+    n.at += timedelta(hours=20)
+    assert await n.run(60) == []
+    box.update(ext=True, err="")
+    out = await n.run(60)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+
+
 @pytest.mark.parametrize("how", ["false", "absent"])
 @pytest.mark.parametrize("back", ["same", "mended"])
 async def test_backup_server_role_removed_and_returned(n, how, back):

@@ -10764,7 +10764,8 @@ async def _evaluate_servers_serial(
         elif told and (now - gone_at).total_seconds() >= (
                 _INST_LOST_S if unobserved.docker_silent(s.last_report or {}) else _INST_GONE_S):
             quiet_closed.extend((s, kind, "сервер больше не бэкап-сервер") for kind, _key in told)
-            for key in (*_BSRV_STATE.values(), "rotation_unseen", "rotation_over", "prune_fail", "bsrv_gone_at"):
+            for key in (*_BSRV_STATE.values(), "rotation_unseen", "rotation_over", "prune_fail", "prune_skip",
+                        "bsrv_gone_at"):
                 if st.get(key):
                     apply(s.id, key, 0 if key == "rotation_stale" else None)
         elif not told and gone_at is not None and (role_gone or bsrv_obs):
@@ -10913,8 +10914,15 @@ async def _evaluate_servers_serial(
                          if k != "failed" or now.timestamp() - fails[n] >= _PRUNE_FAIL_HOLD}
             names = sorted(shown_now)
             was = st.get("backup_prunes")
+            # Пропущенная чистка (пустая политика) для самого прогона успешна (rotation_ok 1), о пропуске говорит
+            # только блок helper'а. Блока нет - помним, кто ее пропускал: такой прогон не "снова чистится"
+            skipped = {n for n, (k, _r) in cur.items() if k == "skipped"}
+            if bsrv_wait:
+                skipped |= set(st.get("prune_skip") or []) - set(bsrv_extra(s.last_report or {}).get("repos") or {})
+            if sorted(skipped) != (st.get("prune_skip") or []):
+                apply(s.id, "prune_skip", sorted(skipped) or None)
             fine = names_mended(was, {r.get("name"): r.get("rotation_ts") or 0 for r in bsrv.get("repos") or []
-                                      if r.get("rotation_ok") == 1})
+                                      if r.get("rotation_ok") == 1 and r.get("name") not in skipped})
             names, wait = names_held(was, names, now, fine=fine) if bsrv_wait else (names, None)
             fresh, keep = names_step(st.get("backup_prunes"), names, now, wait=wait)
             if fresh and pr and pr["enabled"] and _rule_scope_ok(pr, s):
