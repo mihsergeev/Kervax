@@ -1786,6 +1786,24 @@ def test_a_script_of_the_owner_behind_a_link_is_judged_by_what_is_there(installe
     assert legacy == word
 
 
+@pytest.mark.parametrize("path", ["/var/lib/docker/volumes/app_grafana-data/_data/grafana.db", "/srv/app/data/grafana.db",
+                                  "/var/lib/grafana/grafana.db"])
+def test_old_grafana_scripts_are_known_with_a_real_path_of_the_database(installed, path):
+    """The sums were made with a path no node has, so all of them were taken for edited ones"""
+    scratch, helper = installed
+    env = environ(scratch)
+    script = old_script(scratch, "grafana@v58.sh", "grafana@kv-cont", scratch / "backup/grafana/kv-cont")
+    text = re.sub(r"^DB=.*$", f"DB={path}", script.read_text(), count=1, flags=re.M)
+    assert text != script.read_text() or path in text
+    script.write_text(text)
+    refresh(helper, env)
+    assert "# kervax-dump-script: " in script.read_text() and "KEEP=5\n" in script.read_text()
+    # with a line of the owner in it, it stays his
+    script.write_text(text + "curl -fsS https://monitor.example/ping\n")
+    refresh(helper, env)
+    assert script.read_text().endswith("/ping\n") and slots(helper, env)["grafana@kv-cont"]["legacy"] == "edited"
+
+
 # ---------------------------------------------------------------- setting the backup up
 
 def provision(scratch, helper, mode, *paths, full=False):

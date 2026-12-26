@@ -46,6 +46,8 @@ refresh() {  # helper, its functions, file with the "<slot> <sum>" to go through
     mv "$W/rest" "$W/left"
   done
 }
+# up to 0.60 the path of the database stood in the script of Grafana, and dump_script_norm knows a real one
+mkdir -p /var/lib/grafana; : > /var/lib/grafana/grafana.db
 last=""
 for lib in "$L"/*.lib; do
   : > "$W/new"; rm -f "$W/script"; what=$(cat "${lib%.lib}.refresh")
