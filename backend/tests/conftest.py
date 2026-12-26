@@ -45,7 +45,7 @@ async def client(tmp_path, monkeypatch) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture(autouse=True)
-def _panel_started_long_ago():
+def _panel_started_long_ago(monkeypatch):
     """Сдвигает «панель только что поднялась» в прошлое.
 
     collector фиксирует _PANEL_STARTED в момент ИМПОРТА, а первые минуты после
@@ -57,10 +57,8 @@ def _panel_started_long_ago():
 
     from app import collector
 
-    original = collector._PANEL_STARTED
-    collector._PANEL_STARTED = original - timedelta(hours=1)
-    yield
-    collector._PANEL_STARTED = original
+    # тем же monkeypatch, что и в тестах: иначе он вернул бы уже сдвинутое время, и сдвиг копился бы от теста к тесту
+    monkeypatch.setattr(collector, "_PANEL_STARTED", collector._PANEL_STARTED - timedelta(hours=1))
 
 
 @pytest.fixture(autouse=True)
