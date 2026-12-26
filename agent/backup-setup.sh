@@ -3939,8 +3939,9 @@ provision_files() {
     [ -n "$ca" ] || rm -f "$PROV_CACERT"
     rm -f "$e" "$c"; return 0
   fi
-  if [ -f "$e" ]; then mv -fT "$e" "$PROV_ENV"; else rm -f "$PROV_ENV"; fi
-  if [ -f "$c" ]; then mv -fT "$c" "$PROV_CACERT"; else rm -f "$PROV_CACERT"; fi
+  # one that was not changed yet is still the same file under two names
+  if [ ! -f "$e" ]; then rm -f "$PROV_ENV"; elif [ ! "$e" -ef "$PROV_ENV" ]; then mv -fT "$e" "$PROV_ENV"; fi
+  if [ ! -f "$c" ]; then rm -f "$PROV_CACERT"; elif [ ! "$c" -ef "$PROV_CACERT" ]; then mv -fT "$c" "$PROV_CACERT"; fi
   rm -f "$e" "$c"; return 2
 }
 cmd_provision() {

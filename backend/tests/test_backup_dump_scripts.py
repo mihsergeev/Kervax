@@ -2037,7 +2037,7 @@ def test_the_certificate_changes_together_with_the_address(installed, before, af
     assert (was[0] is not None) is before[0].startswith("rest:https") and ("--cacert" in was[2]) is (was[0] is not None)
     result = provision(scratch, helper, "include", "/etc", url=after[0], cert=after[1], full=fails == "disk",
                        fail="" if fails == "disk" else fails)
-    assert result.returncode != 0 and "OK" not in result.stdout
+    assert result.returncode != 0 and "OK" not in result.stdout and "mv: " not in result.stderr
     assert state() == was and rest() == names
     # and with room on the disk all three change
     assert provision(scratch, helper, "include", "/etc", url=after[0], cert=after[1]).returncode == 0
