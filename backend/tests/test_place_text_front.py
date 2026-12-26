@@ -77,12 +77,12 @@ def _collect() -> tuple[dict[str, str], dict[str, str]]:
     return places, why
 
 
-def _translate(tmp_path, places: list[str], why: list[str]) -> dict:
+def _translate(tmp_path, places: list[str], why: list[str], mutes: tuple = ()) -> dict:
     node = shutil.which("node")
     if not node or not CLI.exists():
         pytest.skip("нет node или node_modules фронта (npm ci в frontend)")
     src, out = tmp_path / "texts.json", tmp_path / "check.mjs"
-    src.write_text(json.dumps({"places": places, "why": why}, ensure_ascii=False), encoding="utf-8")
+    src.write_text(json.dumps({"places": places, "why": why, "mutes": list(mutes)}, ensure_ascii=False), encoding="utf-8")
     subprocess.run([node, str(CLI), "tests/placeText.check.ts", "--format", "esm", "--platform", "node",
                     "--banner", "globalThis.localStorage={getItem(){return 'en'},setItem(){},removeItem(){}};",
                     "-o", str(out)], cwd=FRONT, check=True, capture_output=True)
@@ -119,3 +119,14 @@ def test_places_read_naturally(tmp_path):
         "kubernetes": "kubernetes",
     }
     assert dict(zip(want, _translate(tmp_path, list(want), [])["places"])) == want
+
+
+def test_mute_labels_show_the_place_in_english(tmp_path):
+    """Место в подписи заглушки: ключ с ним остается прежним, переводится только показ"""
+    want = {
+        "gitlab:контейнер gitlab": "GitLab: container gitlab",
+        "gitlab:git.example.test": "GitLab: git.example.test",
+        "fpm:на хосте|www": "PHP-FPM pool: www (on the host)",
+        "cron:контейнер web|artisan": "cron: artisan (container web)",
+    }
+    assert dict(zip(want, _translate(tmp_path, [], [], tuple(want))["mutes"])) == want

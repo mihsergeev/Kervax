@@ -3,6 +3,8 @@
 import { readFileSync } from 'node:fs'
 import { enText } from '../src/i18n'
 import { placeText, trBackend } from '../src/backendText'
+import { muteKindLabel } from '../src/mutes'
 
-const { places, why } = JSON.parse(readFileSync(process.argv[2], 'utf8')) as Record<string, string[]>
-console.log(JSON.stringify({ places: places.map(placeText), why: why.map((s) => (enText(s) !== s ? enText(s) : trBackend(s))) }))
+const { places, why, mutes = [] } = JSON.parse(readFileSync(process.argv[2], 'utf8')) as Record<string, string[]>
+console.log(JSON.stringify({ places: places.map(placeText), why: why.map((s) => (enText(s) !== s ? enText(s) : trBackend(s))),
+  mutes: mutes.map((k) => muteKindLabel(k, enText)) }))

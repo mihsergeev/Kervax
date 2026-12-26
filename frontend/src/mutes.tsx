@@ -257,7 +257,7 @@ export function muteKindLabel(k: string, t: TFn): string | null {
     const [w, p] = k.slice(FPM_MUTE.length).split('|')
     return `${t('пул PHP-FPM')}: ${p ?? ''} (${placeText(w)})`
   }
-  if (k.startsWith(GITLAB_MUTE)) return `GitLab: ${k.slice(GITLAB_MUTE.length)}`
+  if (k.startsWith(GITLAB_MUTE)) return `GitLab: ${placeText(k.slice(GITLAB_MUTE.length))}`
   if (k.startsWith(TORRENT_MUTE) || k.startsWith(VPNHEAVY_MUTE)) {
     const tor = k.startsWith(TORRENT_MUTE)
     const [w, c] = k.slice((tor ? TORRENT_MUTE : VPNHEAVY_MUTE).length).split('|')
