@@ -2015,8 +2015,10 @@ runner_update_maybe() {
 # A slot's own finished dumps, newest first, by name. Only names the helper itself gives out count:
 # the directories of container slots next to the runs of a host PostgreSQL, and anything put there
 # by hand, are never listed, so they are neither rotated nor taken for a dump of this slot.
+# A dump dated later than tomorrow was taken while the clock was wrong: it goes last, or it would be the
+# newest one for years and take the place of the real ones.
 kv_list() {  # $1 directory, $2 engine
-  local x b re
+  local x b re lim; lim="$(date -d "@$(( $(date +%s) + 86400 ))" +%Y%m%d-%H%M%S)"
   case "$2" in
     pg) re='^([0-9]{8}-[0-9]{6})$' ;;
     mysql) re='^mysqldump-all-([0-9]{8}-[0-9]{6})\.sql\.gz$' ;;
@@ -2038,8 +2040,9 @@ kv_list() {  # $1 directory, $2 engine
       # a container may be called like a run: its slot says whose directory this is
       ! grep -qsxF "dir=$x" "$DUMPS_D"/pg@*.meta || continue
     else [ -f "$x" ] || continue; fi
-    printf '%s %s\n' "${BASH_REMATCH[1]}" "$b"
-  done | sort -r | cut -d' ' -f2-
+    if [[ "${BASH_REMATCH[1]}" > "$lim" ]]; then printf '0 %s %s\n' "${BASH_REMATCH[1]}" "$b"
+    else printf '1 %s %s\n' "${BASH_REMATCH[1]}" "$b"; fi
+  done | sort -r | cut -d' ' -f3-
 }
 # A database as a connection string: psql and pg_dump take a name with "=" in it (or postgresql://) for
 # one, and a database called "host=..." would send them, with the password, to a server of its owner

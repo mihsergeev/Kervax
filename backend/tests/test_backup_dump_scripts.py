@@ -1871,6 +1871,19 @@ def test_databases_whose_names_meet_in_one_file_name(installed):
     assert b"-- roles" in gzip.decompress((out / runs[1] / "globals.sql.gz").read_bytes())
 
 
+def test_dumps_of_a_clock_that_ran_ahead_do_not_take_the_place_of_real_ones(installed):
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg").returncode == 0
+    out = scratch / "backup/pg/kv-cont"
+    for name in ("20260101-000000", "20260102-000000", "20990101-000000", "20990102-000000"):
+        pg_run_dir(out, name)
+    assert run(scratch / "lib65/dumps.d/pg@kv-cont.sh", env).returncode == 0
+    left = sorted(p.name for p in out.iterdir())
+    assert len(left) == 2 and left[0] == "20260102-000000" and not left[1].startswith("2099")
+
+
 # ---------------------------------------------------------------- setting the backup up
 
 def provision(scratch, helper, mode, *paths, full=False):
