@@ -259,6 +259,10 @@ const EN: Record<string, string> = {
   'Включить бэкап': 'Enable backup',
   'MongoDB: replica set снимается с oplog, восстановление с --oplogReplay. Для standalone приостановите запись на время дампа. Шардированные кластеры не поддерживаются.':
     'MongoDB: replica sets include the oplog; restore with --oplogReplay. Pause writes during a standalone dump. Sharded clusters are not supported.',
+  'ClickHouse: снимается только схема (базы, таблицы, представления). Данные таблиц бэкапьте отдельно.':
+    'ClickHouse: only the schema is dumped (databases, tables, views). Back up the table data separately.',
+  'RabbitMQ: снимаются только определения (очереди, пользователи, политики). Сообщений в дампе нет.':
+    'RabbitMQ: only the definitions are dumped (queues, users, policies). There are no messages in the dump.',
   'запросил свежую проверку исправления': 'requested fresh recovery verification',
   'Свежая перепроверка исправлений': 'Fresh recovery verification',
   'свежая перепроверка исправлений': 'fresh recovery verification',
