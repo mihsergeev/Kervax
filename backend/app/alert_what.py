@@ -126,7 +126,7 @@ def _generic(item: str, extra: list[str]) -> list[tuple[str, str]]:
         what, why = _paren(head)
         if not why and len(what) > 40 and ", " in what:
             # "репозиторий чартов недоступен, развернутое работает, ..." - суть до запятой
-            what, why = what.split(", ", 1)
+            what, why = _part(what, ", ")
             why = extra[0] if extra else why
         return [(what, why or (extra[0] if extra else ""))]
     # "дамп-CronJob не отрабатывает (приостановлен / прогон упал): ns/name (почему)"

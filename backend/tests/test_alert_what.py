@@ -92,3 +92,12 @@ def test_colon_inside_parens_and_monitor_tail():
 def test_key_ignores_numbers_but_not_names():
     assert key("диск выше 85%") == key("диск выше 90%")
     assert key("у контейнеров ключи от хоста: agent-1-1") != key("у контейнеров ключи от хоста: agent-2-1")
+
+
+def test_long_line_is_not_cut_inside_brackets():
+    t = "🔴👷 app-a — воркер mail (Supervisor, контейнер app-a-worker-1) не запускается, supervisor перестал его поднимать"
+    assert items("workers", t) == [("воркер mail (Supervisor, контейнер app-a-worker-1) не запускается",
+                                    "supervisor перестал его поднимать")]
+    # запятая только в скобках: резать нечего
+    t = "🔴👷 app-a — воркер mail (Supervisor, контейнер app-1) завершился с кодом 1 и не перезапускается"
+    assert items("workers", t) == [("воркер mail (Supervisor, контейнер app-1) завершился с кодом 1 и не перезапускается", "")]
