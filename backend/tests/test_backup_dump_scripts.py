@@ -1730,6 +1730,59 @@ def test_a_script_cut_short_is_made_anew_from_the_copy_beside_it(installed, left
 
 
 @pytest.mark.parametrize("copy", ["none", "cut", "edited"])
+@pytest.mark.parametrize("meta", ["", "dir=/srv/x\nkee", None])
+def test_a_number_of_dumps_nobody_knows_is_not_taken_from_an_older_copy(installed, meta):
+    """2 dumps were kept, then 20 were asked for, and a full disk emptied the script and .meta: written anew
+    from the older copy, the script left 2 of the 20"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+    script = old_script(scratch, "pg@v47.sh", "pg@kv-cont", out, keep=2)
+    os.utime(script, (1_700_000_000, 1_700_000_000))
+    refresh(helper, env)
+    assert setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg", KV_DUMP_KEEP="20").returncode == 0
+    for i in range(1, 21):
+        pg_run_dir(out, f"202611{i:02d}-000000")
+    script.write_text("")
+    file = script.with_name("pg@kv-cont.meta")
+    file.unlink() if meta is None else file.write_text(meta)
+    refresh(helper, env)
+    assert script.read_text() == "" and slots(helper, env)["pg@kv-cont"]["legacy"] == "broken"
+    run(script, env)
+    assert len(list(out.iterdir())) == 20
+    # the form sends a number in any case: it is not taken for the owner's
+    result = setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg", KV_DUMP_KEEP="2", KV_DUMP_FORM="1")
+    assert result.returncode == 2 and "holds 20 dumps" in result.stderr
+
+
+def test_a_broken_dump_is_enabled_again_with_the_number_it_had(installed):
+    """the panel advises to enable it again, and the helper refused: the number of dumps to keep was not
+    known, though .meta next to it says it"""
+    scratch, helper = installed
+    pg_tools(scratch)
+    env = environ(scratch)
+    out = scratch / "backup/pg/kv-cont"
+
+    def setup(keep):
+        return setup_dump(helper, scratch / "backup", container="kv-cont", engine="pg", KV_DUMP_KEEP=keep, KV_DUMP_FORM="1")
+
+    assert setup("5").returncode == 0
+    script = scratch / "lib65/dumps.d/pg@kv-cont.sh"
+    for i in range(1, 6):
+        pg_run_dir(out, f"202611{i:02d}-000000")
+    script.write_text("")
+    refresh(helper, env)
+    assert slots(helper, env)["pg@kv-cont"]["legacy"] == "broken"
+    result = setup("5")
+    assert result.returncode == 0, result.stderr
+    assert "KEEP=5\n" in script.read_text() and slots(helper, env)["pg@kv-cont"]["legacy"] == ""
+    # fewer than it had is said, as for any other dump
+    script.write_text("")
+    result = setup("3")
+    assert result.returncode == 0 and "it kept 5 dumps, now it is 3" in result.stdout, result.stdout + result.stderr
+
+
 def test_a_script_cut_short_without_a_whole_copy_is_reported(installed, copy):
     scratch, helper = installed
     pg_tools(scratch)

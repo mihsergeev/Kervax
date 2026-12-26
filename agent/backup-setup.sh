@@ -238,7 +238,9 @@ AGENT_USER=kervax
 # 0.64: a file is put in place only when all of it is on the disk. A disk that filled up during an update
 #       left empty dump scripts, an empty run-dumps.sh or an empty env: everything went on ending with 0,
 #       and nothing was dumped. A dump script cut short is written anew from the copy next to it, with its
-#       mode, owner and number of dumps; without a whole copy it is reported (legacy: broken).
+#       mode, owner and number of dumps; without a whole copy, or when it is not known how many dumps are
+#       to be kept, it is reported (legacy: broken) and nothing is removed.
+#       Setting the backup up changes the env, the certificate and the script together or not at all.
 #       Grafana scripts of 0.23-0.60 are recognized with a real path of the database in them and get the
 #       fixes too. A script of the owner behind a link is "foreign", "unsafe" only when others can write
 #       to it or to the way there.
@@ -2822,7 +2824,13 @@ dump_prev_save() {  # $1 script, $2 slot
   if cp -p "$1" "$tmp" && chmod 0600 "$tmp" && mv -fT "$tmp" "$p"; then return 0; fi
   rm -f "${tmp:?}"; return 1
 }
-dump_meta_write() { put_file "$DUMPS_D/$1.meta" 0644 0:0 "$(printf 'dir=%s\nkeep=%s\nminfree=%s' "$2" "$3" "$4")" || true; }
+# the settings the dump was last set with, "dir keep minfree", when .meta is whole
+dump_meta_read() {  # $1 slot
+  [[ "$(tr '\n' ' ' < "$DUMPS_D/$1.meta" 2>/dev/null)" =~ ^dir=(/[A-Za-z0-9._/-]*)\ keep=([0-9]+)\ minfree=([0-9]+)\ $ ]] || return 1
+  printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+}
+# one that could not be written goes: the old one would name settings the dump does not have any more
+dump_meta_write() { put_file "$DUMPS_D/$1.meta" 0644 0:0 "$(printf 'dir=%s\nkeep=%s\nminfree=%s' "$2" "$3" "$4")" || rm -f "${DUMPS_D:?}/$1.meta"; }
 # Every fix of the generator has to reach the scripts that are already there: up to 0.61 only some
 # exact old bodies were patched, and the rest stayed as they were made, counting the empty dumps of
 # a stopped container as good. A script of an older helper that nobody edited is written anew with
@@ -2861,11 +2869,10 @@ dumps_regen() {
         || ! bin="$(script_opt "$src" MYBIN)" || ! def="$(script_opt "$src" MYDEF)"; then why=edited
       else
         # cut while the dump was being set again, not by an update (that one keeps the time): the
-        # settings asked for then are in .meta
-        m="$DUMPS_D/$slot.meta"
-        if [ "$src" != "$f" ] && [ "$(stat -c %Y "$src")" != "${st##* }" ] \
-           && [[ "$(tr '\n' ' ' < "$m" 2>/dev/null)" =~ ^dir=(/[A-Za-z0-9._/-]*)\ keep=([0-9]+)\ minfree=([0-9]+)\ $ ]]; then
-          out="${BASH_REMATCH[1]}"; keep="${BASH_REMATCH[2]}"; mf="${BASH_REMATCH[3]}"
+        # settings asked for then are in .meta. With .meta cut too nobody knows how many dumps to keep:
+        # the number of the older copy could be smaller, and the next run would remove the rest
+        if [ "$src" != "$f" ] && [ "$(stat -c %Y "$src")" != "${st##* }" ]; then
+          if m="$(dump_meta_read "$slot")"; then read -r out keep mf < <(printf '%s\n' "$m"); else why=broken; fi
         fi
         [[ "$out" == /* && "$keep" =~ ^[0-9]+$ && "$mf" =~ ^[0-9]+$ ]] || why=edited
         # what is dumped, and where to, must be what the slot is named after
@@ -2945,6 +2952,10 @@ cmd_dump_setup() {
   local keep="${KV_DUMP_KEEP:-}" minfree="${KV_DUMP_MINFREE:-}" was="" slot="$engine${container:+@$container}"
   [ ! -f "$DUMPS_D/$slot.sh" ] || was="$(dump_keep_was "$DUMPS_D/$slot.sh")" || was=""
   keep="${keep:-${was:-$DUMP_KEEP}}"
+  # a script cut short by a full disk does not say it, .meta does
+  if [ -z "$was" ] && [ -f "$DUMPS_D/$slot.sh" ] && dump_script_cut "$DUMPS_D/$slot.sh" && was="$(dump_meta_read "$slot")"; then
+    read -r _ was _ < <(printf '%s\n' "$was")
+  fi
   [ -n "$minfree" ] || [ ! -f "$DUMPS_D/$slot.sh" ] || minfree="$(slot_val "$slot" minfree)"
   minfree="${minfree:-10}"
   case "$dir_base" in
