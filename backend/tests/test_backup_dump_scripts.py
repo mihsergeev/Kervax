@@ -1667,3 +1667,42 @@ def test_restore_check_finds_dumps_behind_a_link(installed, listed, slot_dir, ok
     got = verify(scratch, helper, f'INCLUDE_MODE="include"\nINCLUDES_STR=""/etc" "{names[listed]}""\n')["pg"]
     assert (got["ok"], got["code"]) == ((True, "") if ok else (False, "not_in_backup")), got
     assert ok or "is a link" in got["why"]
+
+
+# ---------------------------------------------------------------- a full disk
+
+def no_room(helper, *args, env):
+    """The helper on a disk with no room left: every write to a file fails, a new file stays empty"""
+    return subprocess.run(["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec bash "$@"', "_", str(helper), *args],
+                          env=env, capture_output=True, text=True, timeout=120)
+
+
+# ---------------------------------------------------------------- setting the backup up
+
+def provision(scratch, helper, mode, *paths, full=False):
+    """cmd_provision of the real helper without the user, restic and the unit manager"""
+    code = helper.read_text(encoding="utf-8")
+    lib = scratch / "provision.sh"
+    lib.write_text(code[:code.rindex('case "${1:-}" in\n')] + """
+ensure_restic() { :; }
+backup_perms_maybe() { :; }
+metrics_dir_prepare() { :; }
+[ -z "${FX_FULL:-}" ] || { trap '' XFSZ; ulimit -f 0; }
+cmd_provision "$@"
+""", encoding="utf-8")
+    (scratch / "restic").mkdir(exist_ok=True)
+    return subprocess.run(["bash", str(lib), "rest:http://node-a:fake-http-word@203.0.113.9:64100/node-a", "fake-repo-word",
+                           mode, "03:30", "1h", "-", "-", *map(str, paths)], capture_output=True, text=True, timeout=60,
+                          env=environ(scratch, FX_FULL="1" if full else ""))
+
+
+def test_setting_the_backup_up_on_a_full_disk_keeps_the_old_one(installed):
+    """The env was opened for writing first: with it went the only copy of the repository password on the node"""
+    scratch, helper = installed
+    assert provision(scratch, helper, "include", "/etc").returncode == 0
+    files = [scratch / "etc/backup.env", scratch / "etc/backup.sh"]
+    before = [f.read_text() for f in files]
+    assert "fake-repo-word" in before[0]
+    result = provision(scratch, helper, "include", "/etc", "/home", full=True)
+    assert result.returncode != 0 and "OK" not in result.stdout
+    assert [f.read_text() for f in files] == before

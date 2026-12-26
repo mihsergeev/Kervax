@@ -247,12 +247,18 @@ install -d -o root -g "$AGENT_USER" -m 0730 "$REQ_DIR"
 # root writes the answer to and turn that write (and the chmod after it) onto any file. Root
 # removes old answers itself (res_cleanup); the agent's attempt to delete one simply fails.
 install -d -o root -g "$AGENT_USER" -m 0750 "$RES_DIR"
+# On a full disk "cat >" leaves an empty file where a good one was, and an empty cron file or drop-in
+# stops the helper without a word. So a file gets its name only when all of it is on the disk.
+put() {  # $1 file, 0644, the text comes on stdin
+  local tmp="${1%/*}/.${1##*/}.new"
+  { cat > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$1"; } || { rm -f "$tmp"; return 1; }
+}
 # under ProtectSystem=strict the agent may write only to its own bin directory, so the spool is
 # allowed explicitly; otherwise /var/lib/kervax is read-only and the spool does not work.
 # A drop-in plus an agent restart.
 if systemctl cat kervax-agent >/dev/null 2>&1; then
   install -d -m 0755 /etc/systemd/system/kervax-agent.service.d
-  cat > /etc/systemd/system/kervax-agent.service.d/kervax-spool.conf <<'DROPIN'
+  put /etc/systemd/system/kervax-agent.service.d/kervax-spool.conf <<'DROPIN'
 [Service]
 ReadWritePaths=/var/lib/kervax
 DROPIN
@@ -316,6 +322,15 @@ locked() {
   [ "$rc" != 75 ] || { echo "another run of the helper is changing the same files for more than a minute, nothing was changed - try again" >&2; rc=2; }
   [ "$rc" != 76 ] || rc=2
   return "$rc"
+}
+# Puts a text in the place of a file, or leaves the file as it was. A text cut short by a full disk is
+# often still a valid script that does nothing and ends with 0, so what was written is compared.
+put_file() {  # $1 file, $2 mode, $3 owner:group, $4 the text, $5 its time (optional)
+  local tmp
+  tmp="$(mktemp "${1%/*}/.kervax-new.XXXXXX")" || return 1
+  if printf '%s\n' "$4" > "$tmp" && [ "$(cat "$tmp")" = "$4" ] && chown "$3" "$tmp" && chmod "$2" "$tmp" \
+     && { [ -z "${5:-}" ] || touch -d "@$5" "$tmp"; } && mv -fT "$tmp" "$1"; then return 0; fi
+  rm -f "${tmp:?}"; return 1
 }
 find_script() { for f in "${SCRIPT_CANDS[@]}"; do [ -f "$f" ] && { echo "$f"; return; }; done; }
 find_timer()  { for t in "${TIMER_CANDS[@]}"; do
@@ -620,8 +635,10 @@ dump_root_of() {  # $1 directory, $2 engine, $3 container
 # run-dumps.sh runs every enabled dump. It is attached to the backup service as
 # ExecStartPre=- (note the minus): a failed dump must NOT cancel the file backup.
 write_run_dumps() {
+  local text
   install -d -m 0755 "$DUMPS_D"
-  cat > "$RUN_DUMPS.new" <<'RD_EOF'
+  # swapped in with mv, not rewritten in place: a dump run in progress keeps reading the old file
+  text="$(cat <<'RD_EOF'
 #!/usr/bin/env bash
 # Kervax: run the enabled database dumps before the file backup. A failure of one engine is not
 # fatal - the others, and the backup itself, must still run.
@@ -632,8 +649,7 @@ for d in /lib65/kervax/dumps.d/*.sh; do
 done
 exit 0
 RD_EOF
-  # swapped in with mv, not rewritten in place: a dump run in progress keeps reading the old file
-  chmod 0755 "$RUN_DUMPS.new"; chown root:root "$RUN_DUMPS.new"; mv -f "$RUN_DUMPS.new" "$RUN_DUMPS"
+)" && put_file "$RUN_DUMPS" 0755 root:root "$text" || return 1
   # WHAT TRIGGERS IT. If a file backup exists, we hook onto it (the dump runs right before
   # restic so it picks up a fresh one). If there is no backup, the dumps are still needed: a
   # local copy on the node itself that can be restored from. In that case we bring up
@@ -645,11 +661,8 @@ RD_EOF
     # prefixes: "+" means run WITH FULL PRIVILEGES (the backup service runs unprivileged while
     # the dump scripts are root:0700 - without "+" the loop silently found nothing and exited
     # with 0); "-" means a failed dump does NOT cancel the file backup.
-    cat > "$dir/kervax-dumps.conf" <<EOF
-[Service]
-ExecStartPre=-+$RUN_DUMPS
-EOF
-    chmod 0644 "$dir/kervax-dumps.conf"
+    put_file "$dir/kervax-dumps.conf" 0644 root:root "[Service]
+ExecStartPre=-+$RUN_DUMPS" || return 1
     # our own timer is no longer needed: the dumps ride along with the backup, otherwise they would run twice
     systemctl disable --now kervax-dumps.timer >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/kervax-dumps.timer /etc/systemd/system/kervax-dumps.service
@@ -657,24 +670,19 @@ EOF
     # a drop-in left from a backup service that no longer exists: if the service came back, the
     # dumps would run twice - from it and from our timer
     rm -f "/etc/systemd/system/$PROV_SERVICE.d/kervax-dumps.conf"
-    cat > /etc/systemd/system/kervax-dumps.service <<EOF
-[Unit]
+    put_file /etc/systemd/system/kervax-dumps.service 0644 root:root "[Unit]
 Description=Kervax: local database dumps (this node has no file backup)
 [Service]
 Type=oneshot
-ExecStart=$RUN_DUMPS
-EOF
-    cat > /etc/systemd/system/kervax-dumps.timer <<EOF
-[Unit]
+ExecStart=$RUN_DUMPS" || return 1
+    put_file /etc/systemd/system/kervax-dumps.timer 0644 root:root "[Unit]
 Description=Kervax: daily local database dumps
 [Timer]
 OnCalendar=*-*-* ${DUMP_HOUR}:00
 RandomizedDelaySec=15min
 Persistent=true
 [Install]
-WantedBy=timers.target
-EOF
-    chmod 0644 /etc/systemd/system/kervax-dumps.service /etc/systemd/system/kervax-dumps.timer
+WantedBy=timers.target" || return 1
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable --now kervax-dumps.timer >/dev/null 2>&1 || true
   fi
@@ -691,14 +699,18 @@ dumps_trigger_maybe() {
   ls "$DUMPS_D"/*.sh >/dev/null 2>&1 || return 0
   local want=timer ok=false
   systemctl cat "$PROV_SERVICE" >/dev/null 2>&1 && want=backup
+  # up to 0.63 a full disk could leave the drop-in or run-dumps.sh empty: everything ended with 0, and
+  # no dump was taken
   if [ "$want" = backup ]; then
-    [ -f "/etc/systemd/system/$PROV_SERVICE.d/kervax-dumps.conf" ] \
+    grep -qsF "$RUN_DUMPS" "/etc/systemd/system/$PROV_SERVICE.d/kervax-dumps.conf" \
       && ! systemctl is-enabled kervax-dumps.timer >/dev/null 2>&1 && ok=true
   else
-    systemctl is-enabled kervax-dumps.timer >/dev/null 2>&1 && ok=true
+    systemctl is-enabled kervax-dumps.timer >/dev/null 2>&1 \
+      && grep -qsF "$RUN_DUMPS" /etc/systemd/system/kervax-dumps.service && ok=true
   fi
+  grep -qsx 'exit 0' "$RUN_DUMPS" || ok=false
   "$ok" && return 0
-  with_lock 10 write_run_dumps || return 0
+  with_lock 10 write_run_dumps 2>/dev/null || return 0
   logger -t kervax-backup "enabled dumps had nothing to run them - attached to the $([ "$want" = backup ] && echo "backup service $PROV_SERVICE" || echo "own kervax-dumps.timer")" 2>/dev/null || true
 }
 
@@ -1778,18 +1790,23 @@ BLOCK
 # their last line "exit $RC". A script without exactly one such line, or already patched, is left
 # alone; the result is checked with bash -n before it replaces the original, and the original stays
 # next to it as .kervax-pre-<name>.bak.
+# A patched copy takes the place of the runner only whole: longer than the runner was and with the same
+# last line. Cut by a full disk it could still parse, with the mark in it, and end before the backup.
+runner_swap() {  # $1 the runner, $2 suffix of the copy kept
+  if bash -n "$1.tmp" 2>/dev/null && [ "$(tail -n 1 "$1.tmp")" = "$(tail -n 1 "$1")" ] \
+     && [ "$(wc -l < "$1.tmp")" -gt "$(wc -l < "$1")" ] && cp -a "$1" "$1.kervax-pre-$2.bak" \
+     && chmod --reference="$1" "$1.tmp" && chown --reference="$1" "$1.tmp" && mv -f "$1.tmp" "$1"; then return 0; fi
+  rm -f "$1.tmp"
+}
 runner_tail_maybe() {  # $1 marker, $2 the function with the block, $3 name of the copy
   local f; f="$(find_script)" || return 0
   [ -n "$f" ] && [ -f "$f" ] || return 0
   grep -qF "$1" "$f" && return 0
   [ "$(grep -c '^exit \$RC$' "$f")" = 1 ] || return 0
-  "$2" > "$f.blk"
+  "$2" > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" '/^exit \$RC$/ { while ((getline l < bf) > 0) print l; close(bf) } { print }' "$f" > "$f.tmp"
   rm -f "$f.blk"
-  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$1" "$f.tmp"; then
-    cp -a "$f" "$f.kervax-pre-$3.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
-  else
+  if grep -qF "$1" "$f.tmp"; then runner_swap "$f" "$3"; else
     rm -f "$f.tmp"
   fi
 }
@@ -1866,13 +1883,10 @@ unlock_guard_maybe() {
   [ -n "$f" ] && [ -f "$f" ] || return 0
   grep -qF "$UNLOCK_MARK" "$f" && return 0
   [ "$(grep -cxF "$UNLOCK_OLD" "$f")" = 1 ] || return 0
-  unlock_block > "$f.blk"
+  unlock_block > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" -v old="$UNLOCK_OLD" '$0 == old { while ((getline l < bf) > 0) print l; close(bf); next } { print }' "$f" > "$f.tmp"
   rm -f "$f.blk"
-  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$UNLOCK_MARK" "$f.tmp"; then
-    cp -a "$f" "$f.kervax-pre-unlock.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
-  else
+  if grep -qF "$UNLOCK_MARK" "$f.tmp"; then runner_swap "$f" unlock; else
     rm -f "$f.tmp"
   fi
 }
@@ -1898,7 +1912,7 @@ retry_lock_maybe() {
   [ -n "$f" ] && [ -f "$f" ] || return 0
   grep -qF "$RETRY_MARK" "$f" && return 0
   [ "$(grep -cF 'eval "$BACKUP_CMD"' "$f")" = 1 ] || return 0
-  retry_lock_block > "$f.blk"
+  retry_lock_block > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" -v new="$RETRY_EVAL" '
     BEGIN { old = "eval \"$BACKUP_CMD\"" }
     (i = index($0, old)) && !done {
@@ -1909,10 +1923,7 @@ retry_lock_maybe() {
     }
     { print }' "$f" > "$f.tmp"
   rm -f "$f.blk"
-  if bash -n "$f.tmp" 2>/dev/null && grep -qF "$RETRY_MARK" "$f.tmp" && grep -qF "$RETRY_EVAL" "$f.tmp"; then
-    cp -a "$f" "$f.kervax-pre-retry.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
-  else
+  if grep -qF "$RETRY_MARK" "$f.tmp" && grep -qF "$RETRY_EVAL" "$f.tmp"; then runner_swap "$f" retry; else
     rm -f "$f.tmp"
   fi
 }
@@ -1956,7 +1967,7 @@ net_retry_maybe() {
   grep -qF "$NET_RETRY_MARK" "$f" && return 0
   grep -qE 'BK_TRIES=|попытка' "$f" && return 0
   [ "$(grep -cF "$RETRY_EVAL" "$f")" = 1 ] || return 0
-  net_retry_block > "$f.blk"
+  net_retry_block > "$f.blk" || { rm -f "$f.blk"; return 0; }
   awk -v bf="$f.blk" -v ev="$RETRY_EVAL" '
     function flush_block(ind,   l) { while ((getline l < bf) > 0) print ind l; close(bf) }
     function trim(s) { sub(/^[ \t;]+/, "", s); sub(/[ \t;]+$/, "", s); return s }
@@ -1982,10 +1993,8 @@ net_retry_maybe() {
     END { if (wait_rc) print held; if (!done || bad) exit 1 }' "$f" > "$f.tmp"
   local rc=$?
   rm -f "$f.blk"
-  if [ "$rc" = 0 ] && bash -n "$f.tmp" 2>/dev/null && grep -qF "$NET_RETRY_MARK" "$f.tmp" \
-     && [ "$(grep -cF "$RETRY_EVAL" "$f.tmp")" = 1 ]; then
-    cp -a "$f" "$f.kervax-pre-netretry.bak"
-    chmod --reference="$f" "$f.tmp"; chown --reference="$f" "$f.tmp"; mv -f "$f.tmp" "$f"
+  if [ "$rc" = 0 ] && grep -qF "$NET_RETRY_MARK" "$f.tmp" && [ "$(grep -cF "$RETRY_EVAL" "$f.tmp")" = 1 ]; then
+    runner_swap "$f" netretry
   else
     rm -f "$f.tmp"
   fi
@@ -2921,7 +2930,7 @@ cmd_dump_setup() {
 }
 # the part of cmd_dump_setup that writes, under the lock; works with its variables, sets note and added
 dump_setup_apply() {
-  write_run_dumps
+  write_run_dumps || { echo "$RUN_DUMPS and what starts it could not be written (is the disk full?), nothing was enabled" >&2; return 2; }
   local f="$DUMPS_D/$slot.sh"
   if [ -f "$f" ] && ! dump_script_intact "$f"; then
     dump_prev_save "$f" "$slot" || return 2
@@ -2956,8 +2965,8 @@ dump_setup_apply() {
         local newinc esc
         newinc="${inc:+$inc }\"$dir_base\""
         esc="$(printf '%s' "$newinc" | sed 's/[|&\\]/\\&/g')"   # sed metacharacters only
-        sed -i "s|^INCLUDES_STR=\".*\"|INCLUDES_STR=\"$esc\"|" "$script"
-        added=" ($dir_base was added to the backup list)"
+        if sed -i "s|^INCLUDES_STR=\".*\"|INCLUDES_STR=\"$esc\"|" "$script"; then added=" ($dir_base was added to the backup list)"
+        else added=" WARNING: $dir_base could not be added to the backup list in $script - the dumps will not reach the backup"; fi
       fi
     elif [ "$cur_mode" != exclude ] && grep -q INCLUDE_MODE "$script"; then
       # a list read as empty would be replaced with the dump directory alone
@@ -3177,7 +3186,12 @@ https_switch() {
   # the switch: env (the RESTIC_REPOSITORY line plus RESTIC_CACERT), the certificate, the runner.
   # The previous runner and certificate are kept until the check below passes
   umask 077
-  cp -p "$PROV_ENV" "$PROV_ENV.http-bak"
+  # the way back is there before anything is changed: an empty copy would take the password with it
+  if ! cp -p "$PROV_ENV" "$PROV_ENV.http-bak" || ! cmp -s "$PROV_ENV" "$PROV_ENV.http-bak" \
+     || ! cp -p "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak" || ! cmp -s "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak"; then
+    umask 022; rm -f "$PROV_ENV.http-bak" "$PROV_SCRIPT.kervax-pre-https.bak" "$ca"
+    echo "could not keep a copy of the env and the runner (is the disk full?), nothing was changed" >&2; return 2
+  fi
   NEW_URL="$new" awk '/^RESTIC_REPOSITORY=/ { print "RESTIC_REPOSITORY=" ENVIRON["NEW_URL"]; next } { print }' \
     "$PROV_ENV" > "$PROV_ENV.tmp" && chown root:root "$PROV_ENV.tmp" && chmod 0600 "$PROV_ENV.tmp" \
     && mv -f "$PROV_ENV.tmp" "$PROV_ENV" && env_cacert_set \
@@ -3185,11 +3199,11 @@ https_switch() {
   umask 022
   [ -f "$PROV_CACERT" ] && { prev_ca="$PROV_CACERT.pre-https"; cp -p "$PROV_CACERT" "$prev_ca"; }
   mv -f "$ca" "$PROV_CACERT"
-  cp -p "$PROV_SCRIPT" "$PROV_SCRIPT.kervax-pre-https.bak"
   # the panel's runner keeps restic in RESTIC= and gets --cacert there too; a runner without that
   # line (the ansible one, restic in BACKUP_CMD) is left as is - RESTIC_CACERT in the env covers it
   local line; line="$(printf 'RESTIC=%q' "$RESTIC_BIN --cacert $PROV_CACERT")"
-  if LINE="$line" awk '/^RESTIC=/ { print ENVIRON["LINE"]; next } { print }' "$PROV_SCRIPT" > "$PROV_SCRIPT.tmp"; then
+  if LINE="$line" awk '/^RESTIC=/ { print ENVIRON["LINE"]; next } { print }' "$PROV_SCRIPT" > "$PROV_SCRIPT.tmp" \
+     && [ "$(wc -l < "$PROV_SCRIPT.tmp")" = "$(wc -l < "$PROV_SCRIPT")" ]; then
     chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
     mv -f "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
   else
@@ -3261,9 +3275,8 @@ cmd_to_https() {
 # ansible one with the restic path in BACKUP_CMD. 0.40 edited only RESTIC= and left such runners
 # without the certificate: the switch said OK and the night run failed on x509.
 env_cacert_set() {
-  local tmp="$PROV_ENV.tmp"
-  ( umask 077; { grep -v '^RESTIC_CACERT=' "$PROV_ENV"; echo "RESTIC_CACERT=$PROV_CACERT"; } > "$tmp" ) \
-    && chown root:root "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$PROV_ENV" || { rm -f "$tmp"; return 1; }
+  local text
+  text="$(grep -v '^RESTIC_CACERT=' "$PROV_ENV")" && put_file "$PROV_ENV" 0600 root:root "$text"$'\n'"RESTIC_CACERT=$PROV_CACERT"
 }
 
 # one property of a unit, the value only. Not the value-only flag of `systemctl show`: systemd
@@ -3619,7 +3632,7 @@ cmd_set_schedule() {
   local timer; timer="$(find_timer)" || { echo "timer not found" >&2; return 2; }
   local file="/etc/systemd/system/$timer"; [ -f "$file" ] || { echo "timer file not found" >&2; return 2; }
   cp -a "$file" "$file.kervax.bak"
-  sed -i "s|^OnCalendar=.*|OnCalendar=*-*-* ${hhmm}:00|" "$file"
+  sed -i "s|^OnCalendar=.*|OnCalendar=*-*-* ${hhmm}:00|" "$file" || { echo "could not write $file, the schedule stays as it was" >&2; return 2; }
   systemctl daemon-reload
   echo OK
 }
@@ -3751,7 +3764,7 @@ write_runner() {
     printf 'INCLUDE_MODE="%s"\n' "$mode"
     printf 'EXCLUDES_STR="%s"\n' "$exc"
     printf 'INCLUDES_STR="%s"\n' "$inc"
-    cat <<'RUNNER_BODY'
+    cat <<'RUNNER_BODY' || return 2
 mkdir -p "$(dirname "$LOCKFILE")" "$METRICS_DIR"
 prev_val(){ local n="$1" d="$2" v=""; [ -f "$METRICS_FILE" ] && v="$(awk -v m="$n" 'index($0,m"{")==1{print $NF}' "$METRICS_FILE"|tail -n1)"; [ -n "$v" ]&&echo "$v"||echo "$d"; }
 write_metrics(){ local s="$1" sk="$2" du="$3" ts tmp; ts="$(date +%s)"; tmp="${METRICS_FILE}.$$.tmp"
@@ -3767,7 +3780,7 @@ fi
 source "$ENV_FILE"
 RUNNER_BODY
     unlock_block
-    cat <<'RUNNER_BODY'
+    cat <<'RUNNER_BODY' || return 2
 if [ "$INCLUDE_MODE" = include ]; then
   [ -n "$INCLUDES_STR" ] || { echo "include mode without paths" >&2; exit 2; }
   BACKUP_CMD="$RESTIC backup ${INCLUDES_STR}"
@@ -3783,14 +3796,15 @@ ts_start=$(date +%s); set +e
 RUNNER_BODY
     # the duration covers all the attempts
     net_retry_block
-    cat <<'RUNNER_BODY'
+    cat <<'RUNNER_BODY' || return 2
 set -e; dur=$(( $(date +%s) - ts_start ))
 if [ $RC -eq 0 ] || [ $RC -eq 3 ]; then write_metrics 1 0 "$dur"; else write_metrics 0 0 "$dur"; fi
 RUNNER_BODY
     vanished_ok_block
     lost_paths_block
     echo 'exit $RC'
-  } > "$PROV_SCRIPT.tmp" || return 2
+  } > "$PROV_SCRIPT.tmp" && bash -n "$PROV_SCRIPT.tmp" && [ "$(tail -n 1 "$PROV_SCRIPT.tmp")" = 'exit $RC' ] || {
+    rm -f "$PROV_SCRIPT.tmp"; echo "could not write $PROV_SCRIPT (is the disk full?)" >&2; return 2; }
   chmod 0700 "$PROV_SCRIPT.tmp"; chown "$PROV_USER:$PROV_USER" "$PROV_SCRIPT.tmp" 2>/dev/null || true
   # in one move: a backup that runs now goes on reading the old one
   mv -fT "$PROV_SCRIPT.tmp" "$PROV_SCRIPT"
@@ -3834,17 +3848,15 @@ cmd_provision() {
     rm -f "$PROV_CACERT" 2>/dev/null || true
   fi
   # 4) the env file (0600 root)
-  umask 077
-  { printf 'RESTIC_PASSWORD=%s\n' "$repopass"; printf 'RESTIC_REPOSITORY=%s\n' "$repo_url"; } > "$PROV_ENV"
-  chown root:root "$PROV_ENV"; chmod 0600 "$PROV_ENV"; umask 022
+  put_file "$PROV_ENV" 0600 root:root "RESTIC_PASSWORD=$repopass"$'\n'"RESTIC_REPOSITORY=$repo_url" \
+    || { echo "could not write $PROV_ENV (is the disk full?), it stays as it was" >&2; return 2; }
   # 5) the metrics directory: the backup user writes its own file there (root:bx231 1775, see
   # backup_perms_maybe); 0.42 and older gave bx231 the whole directory
   metrics_dir_prepare 1 || true
   # 6) the backup script
   locked write_runner "$mode" "${paths[@]}" || return 2
   # 7) service + timer
-  cat > "/etc/systemd/system/$PROV_SERVICE" <<UNIT
-[Unit]
+  put_file "/etc/systemd/system/$PROV_SERVICE" 0644 root:root "[Unit]
 Description=Kervax restic backup
 Wants=network-online.target
 After=network-online.target
@@ -3859,10 +3871,7 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 TimeoutStartSec=infinity
 [Install]
-WantedBy=multi-user.target
-UNIT
-  cat > "/etc/systemd/system/$PROV_TIMER" <<UNIT
-[Unit]
+WantedBy=multi-user.target" && put_file "/etc/systemd/system/$PROV_TIMER" 0644 root:root "[Unit]
 Description=Kervax restic backup timer
 [Timer]
 OnCalendar=*-*-* ${sched}:00
@@ -3870,8 +3879,7 @@ AccuracySec=1m
 RandomizedDelaySec=$delay
 Persistent=true
 [Install]
-WantedBy=timers.target
-UNIT
+WantedBy=timers.target" || { echo "could not write the units of the backup (is the disk full?)" >&2; return 2; }
   systemctl daemon-reload
   systemctl enable --now "$PROV_TIMER" >/dev/null 2>&1 || { echo "could not enable the timer" >&2; return 2; }
   refresh_config
@@ -5390,20 +5398,19 @@ chmod 0755 "$HELPER.new" && mv -f "$HELPER.new" "$HELPER"
 chmod 0755 "$HELPER"; chown root:root "$HELPER"
 
 # a cron entry every minute: the config file for the panel (the first run is at the end)
-cat > "$CRON" <<CRON_EOF
+put "$CRON" <<CRON_EOF
 * * * * * root $HELPER refresh >/dev/null 2>&1
 CRON_EOF
-chmod 0644 "$CRON"
 
 # path unit: as soon as the agent drops a request into the spool, root executes it immediately
-cat > /etc/systemd/system/kervax-backup-req.service <<UNIT_EOF
+put /etc/systemd/system/kervax-backup-req.service <<UNIT_EOF
 [Unit]
 Description=Kervax backup request processor
 [Service]
 Type=oneshot
 ExecStart=$HELPER process-spool
 UNIT_EOF
-cat > /etc/systemd/system/kervax-backup-req.path <<UNIT_EOF
+put /etc/systemd/system/kervax-backup-req.path <<UNIT_EOF
 [Unit]
 Description=Kervax backup request spool watch
 [Path]
