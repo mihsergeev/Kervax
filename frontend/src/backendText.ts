@@ -532,6 +532,11 @@ const PHRASES: Rule[] = [
   [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)диски/g, 'disks'],
   [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)LLM-сервисы/g, 'LLM services'],
   [/(?<=агент (?:давно|уже \d+ ч) не может собрать: [^-]*)очереди и базы/g, 'queues and databases'],
+  // helper перестал обновлять свой файл (uncollected.stopped)
+  [/^не видны упавшие юниты systemd: скрипт /g, 'failed systemd units are not visible: the script '],
+  [/^не видны поломки дисков и RAID: скрипт /g, 'disk and RAID failures are not visible: the script '],
+  [/ не обновляет данные (\d+) дн, проверьте на сервере systemctl status /g, ' has not updated its data for $1 d, check on the server: systemctl status '],
+  [/ не обновляет данные (\d+) ч, проверьте на сервере systemctl status /g, ' has not updated its data for $1 h, check on the server: systemctl status '],
   [/агент давно не может собрать: (.+?) - показано прежнее/g, 'the agent has not been able to collect for a while: $1 - showing earlier data'],
   [/агент уже (\d+) ч не может собрать: (.+?) - показано прежнее, алерты по этим данным ждут/g,
     'the agent has not been able to collect for $1 h: $2 - showing earlier data, alerts on it are on hold'],
