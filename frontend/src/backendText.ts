@@ -298,6 +298,42 @@ const PROBLEMS: Rule[] = [
   [/^воркер (\S+) \((.+?)\) завершился с кодом (\d+) и не перезапускается/g, 'worker $1 ($2) exited with code $3 and is not restarted'],
   [/^воркер (\S+) \((.+?)\) падает и поднимается: (\d+) перезапуск(?:а|ов)? за 15 минут/g, 'worker $1 ($2) keeps crashing: $3 restarts in 15 minutes'],
   [/ - так (\d+) копи[яий] из (\d+)/g, ' - so do $1 of $2 copies'],
+  // то же без имени воркера: строка программы в "Сервисах" (workers.view "why")
+  [/^не запускается, (supervisor|pm2) перестал его поднимать$/g, 'does not start, $1 gave up restarting it'],
+  [/^не может запуститься, supervisor пробует снова и снова$/g, 'cannot start, supervisor keeps retrying'],
+  [/^завершился с кодом (\d+) и не перезапускается$/g, 'exited with code $1 and is not restarted'],
+  [/^падает и поднимается: (\d+) перезапуск(?:а|ов)? за 15 минут$/g, 'keeps crashing: $1 restarts in 15 minutes'],
+  [/^крон на хосте(?= \(| наслаивается| висит)/g, 'cron job on the host'],
+  [/^крон контейнер (\S+)(?= \(| наслаивается| висит)/g, 'cron job in container $1'],
+  [/^крон под (\S+)(?= \(| наслаивается| висит)/g, 'cron job in pod $1'],
+  // лимит трафика тарифа (traffic.problem) и скорость передачи бэкапа (backup_transfer.problem)
+  [/^лимит исходящего трафика исчерпан: (.+?) из (.+?), период до /g, 'the outbound traffic limit is used up: $1 of $2, the period ends '],
+  [/^лимит трафика исчерпан: (.+?) из (.+?), период до /g, 'the traffic limit is used up: $1 of $2, the period ends '],
+  [/^израсходовано (\d+)% исходящего трафика: (.+?) из (.+?), период до /g, '$1% of the outbound traffic is used: $2 of $3, the period ends '],
+  [/^израсходовано (\d+)% трафика: (.+?) из (.+?), период до /g, '$1% of the traffic is used: $2 of $3, the period ends '],
+  [/^к концу периода выйдет около (.+?) исходящего трафика при лимите (.+?) \(сейчас (.+?), период до (\S+)\)/g,
+    'about $1 of outbound traffic by the end of the period with a limit of $2 (now $3, the period ends $4)'],
+  [/^к концу периода выйдет около (.+?) трафика при лимите (.+?) \(сейчас (.+?), период до (\S+)\)/g,
+    'about $1 of traffic by the end of the period with a limit of $2 (now $3, the period ends $4)'],
+  [/^Передача бэкапа зависла: почти нет записи и входящего трафика больше часа/g,
+    'The backup transfer is stuck: almost no writes or incoming traffic for over an hour'],
+  [/^Передача бэкапа замедлилась: (\S+) из (\S+) МиБ\/с/g, 'The backup transfer slowed down: $1 of $2 MiB/s'],
+  // дамп идет не как обычно (db_health._dump_note)
+  [/скорее всего, завис$/g, 'most likely stuck'],
+  [/обычно идет не больше (?=\d)/g, 'usually takes no more than '],
+  [/начался днем в (\S+), а обычно начинается в /g, 'started during the day at $1, usually starts at '],
+  [/ \(идет новый прогон\)$/g, ' (a new run is in progress)'],
+  [/^пропало то, что раньше бэкапилось: (.+?) \(не смонтирован диск\?\)$/g, 'gone, though it was backed up before: $1 (is a disk not mounted?)'],
+  // GitLab в этот раз не опрошен (gitlab.hold_unasked), LLM не отдает метрики (gpu.err_text)
+  [/\(контейнер у лимита памяти\)/g, '(the container is at its memory limit)'],
+  [/\(контейнер на паузе\)/g, '(the container is paused)'],
+  [/слушает только localhost внутри контейнера/g, 'listens only on localhost inside the container'],
+  [/не найден адрес контейнера/g, 'the container address was not found'],
+  // проверка прокси локации (checks.test_proxy)
+  [/^напрямую \(без прокси\)$/g, 'directly (no proxy)'],
+  [/^прокси работает(?= · HTTP )/g, 'the proxy works'],
+  // несколько выпусков одной программы (software.advice "what")
+  [/^([A-Za-z][\w .+-]*? \d[\w.]*(?:, \d[\w.]*)*) и (\d[\w.]*)$/g, '$1 and $2'],
   [/, съела (.+?) процессора/g, ', used $1 of CPU'],
   // почему монитор лежит: код ответа и пересказ сетевой ошибки, оригинал следом в скобках (checks.py
   // _HTTP_REASON, _ERROR_HINTS)

@@ -22,6 +22,7 @@ CYR = re.compile("[а-яё]", re.I)
 # (файл, функция): текст не для карточек панели
 SKIP = {
     ("client_ip.py", "check_config"),  # предупреждения в журнал бэкенда при старте
+    ("onboard.py", "known_entry"),  # вместо этого текста панель пишет свою фразу (knownText)
 }
 # Отказы вне app/api, которые доходят до окна
 REFUSING = ("deps.py", "mute_limits.py", "schemas.py", "settings_store.py", "backup.py")
@@ -36,11 +37,14 @@ FOR_AGENTS = {
 # Текст целиком из данных и поля "why": число на их месте фразы не дает, здесь примеры
 SHAPES = {
     ("cron_watch.py", "_all"): [
-        "крон на хосте (*/5 * * * *) наслаивается: идут 3 копии, самая старая 2 ч 5 мин, обычно до 4 мин\n↳ log",
-        "крон в контейнере app-1 (0 3 * * *) висит 3 ч, обычно меньше минуты, съела 50 мин процессора\n↳ log",
+        *(f"крон {where}{sched} {why}\n↳ log"
+          for where in ("на хосте", "контейнер app-1", "под shop/web-1") for sched in (" (0 3 * * *)", "")
+          for why in ("наслаивается: идут 3 копии, самая старая 2 ч 5 мин, обычно до 4 мин",
+                      "висит 3 ч, обычно меньше минуты, съела 50 мин процессора")),
     ],
     ("workers.py", "_all"): [
-        "воркер mail (host) не запускается, supervisor перестал его поднимать",
+        "воркер mail (Supervisor, контейнер app-1) не запускается, supervisor перестал его поднимать",
+        "воркер mail (PM2, на хосте) не запускается, pm2 перестал его поднимать",
         "воркер mail (host) не может запуститься, supervisor пробует снова и снова - так 2 копии из 5\n↳ log",
         "воркер mail (host) завершился с кодом 1 и не перезапускается",
         "воркер mail (host) падает и поднимается: 7 перезапусков за 15 минут",
@@ -48,13 +52,21 @@ SHAPES = {
     ("mem_limit.py", "problems"): [
         "под shop/web уперся в лимит памяти 512Mi: используется 99%, major faults 87/с"
         " - тормозит, но не падает; поднимите limit памяти пода",
+        "контейнер app-1 уперся в лимит памяти 512Mi: используется 99%, PSI full 4.8, refault 87/с"
+        " - тормозит, но не падает; поднимите лимит памяти контейнера (mem_limit)",
+        "юнит php8.3-fpm.service уперся в лимит памяти 2G: используется 99%, PSI some 12"
+        " - тормозит, но не падает; поднимите MemoryMax / MemoryHigh юнита",
     ],
     ("mem_trend.py", "problems"): [
         f"память {what} растет 5 суток подряд: 512 МБ -> 1.4 ГБ, +180 МБ в сутки"
         for what in ("контейнера app-1", "пода shop/web", "процесса php (пользователь www-data)")
     ],
     ("webfiles.py", "problems"): [
-        "похоже на взлом: php в загрузках в /var/www/shop: a.php, b.php, владелец www-data (веб-сервер)",
+        *(f"похоже на взлом: {head} в /var/www/shop{at}: a.php, b.php{owner}" for head, at, owner in (
+            ("php в загрузках", "", ", владелец www-data (веб-сервер)"), ("php похож на веб-шелл", " (web-1)", ""),
+            (".htaccess запускает php", "", ", владелец root"), ("лишний php в ядре WordPress", "", ""),
+            ("файл WordPress не как в выпуске", "", ""), ("файлы ядра WordPress не как в выпуске 6.8", "", ""),
+            ("файлы плагина shop не как в выпуске 1.2", "", ""), ("признаки взлома в файлах", "", ""))),
     ],
 }
 # сообщения мониторов (checks.py): поля last_message, ssl_message, domain_message
@@ -102,14 +114,25 @@ _CAP = 40
 class _Fn:
     """Варианты строки внутри одной функции"""
 
-    def __init__(self, funcs: dict, node):
-        self.funcs, self.names, self.col = funcs, {}, {}
+    def __init__(self, funcs: dict, node, consts: dict | None = None):
+        self.funcs, self.names, self.col, self.consts = funcs, {}, {}, consts or {}
         for x in ast.walk(node):  # сверху вниз: отступ узла - у самой внутренней инструкции
             if isinstance(x, ast.stmt):
                 self.col.update({y: x.col_offset for y in ast.walk(x)})
         for x in sorted((x for x in ast.walk(node) if isinstance(x, ast.Assign)), key=lambda x: x.lineno):
             if len(x.targets) == 1 and isinstance(x.targets[0], ast.Name):
                 self.names.setdefault(x.targets[0].id, []).append(x)
+
+    def _const(self, node) -> list | None:
+        """Константа модуля: сама строка или все значения словаря, из которого берут по ключу"""
+        name = node.func.value if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "get" \
+            else node.value if isinstance(node, ast.Subscript) else node
+        if not isinstance(name, ast.Name) or name.id in self.names or name.id not in self.consts:
+            return None
+        value = self.consts[name.id]
+        if isinstance(value, ast.Dict):
+            return [v for v in value.values if isinstance(v, (ast.Constant, ast.JoinedStr, ast.BinOp))]
+        return [value] if name is node else None
 
     def _values(self, name: ast.Name) -> list:
         """Присваивания до этого места: стоящее не глубже него отменяет прежние, ветки if - нет"""
@@ -123,6 +146,8 @@ class _Fn:
         if deep > 12:
             return _ANY
         go = lambda n: self.variants(n, deep + 1)  # noqa: E731
+        if (const := self._const(node)) is not None:
+            return self._ru([v for x in const for v in go(x)])
         if isinstance(node, ast.Constant):
             return [node.value] if isinstance(node.value, str) else _ANY
         if isinstance(node, ast.JoinedStr):
@@ -143,7 +168,7 @@ class _Fn:
                 return self._uniq([v for x in node.args[1:] for v in go(x)])
             if name in self.funcs:
                 fn = self.funcs[name]
-                inner = _Fn(self.funcs, fn)
+                inner = _Fn(self.funcs, fn, self.consts)
                 return self._ru([v for r in ast.walk(fn) if isinstance(r, ast.Return) and r.value
                                  for v in inner.variants(r.value, deep + 2)])
         return _ANY
@@ -182,21 +207,42 @@ def _texts_of(fn):
             keys = {k.value: v for k, v in zip(x.keys, x.values) if isinstance(k, ast.Constant)}
             if "text" in keys and ("level" in keys or "problems" in fn.name):
                 yield keys["text"]
+        # traffic.problem, workers.trouble: return уровень, текст
+        elif isinstance(x, ast.Return) and isinstance(x.value, ast.Tuple) and len(x.value.elts) >= 2 \
+                and isinstance(x.value.elts[0], ast.Constant) and x.value.elts[0].value in (1, 2, 3) \
+                and x.value.elts[0].value is not True:
+            yield from x.value.elts[1:]
+
+
+def module_of(path) -> tuple[dict, dict, dict]:
+    """(функции модуля, они же и взятые из других модулей app, константы)"""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    own = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    seen = {}
+    for n in tree.body:
+        if isinstance(n, ast.ImportFrom) and (n.module or "").startswith("app."):
+            src = APP / (n.module[4:].replace(".", "/") + ".py")
+            names = {a.name: a.asname or a.name for a in n.names}
+            for f in ast.parse(src.read_text(encoding="utf-8")).body if src.is_file() else []:
+                if isinstance(f, ast.FunctionDef) and f.name in names:
+                    seen[names[f.name]] = f
+    consts = {n.targets[0].id: n.value for n in tree.body
+              if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)}
+    return own, seen | own, consts
 
 
 def problem_texts() -> dict[str, str]:
     """{текст: где в коде}"""
     out: dict[str, str] = dict.fromkeys(WHOLE, "WHOLE")
     for p in sorted(APP.glob("*.py")):
-        tree = ast.parse(p.read_text(encoding="utf-8"))
-        funcs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-        for name, fn in funcs.items():
+        own, funcs, consts = module_of(p)
+        for name, fn in own.items():
             if (p.name, name) in SKIP:
                 continue
             if (p.name, name) in SHAPES:
                 out.update({text: f"{p.name} {name}" for text in SHAPES[p.name, name]})
                 continue
-            ctx = _Fn(funcs, fn)
+            ctx = _Fn(funcs, fn, consts)
             for expr in _texts_of(fn):
                 for text in ctx.variants(expr):
                     # "!контейнера" - имя по умолчанию, вместо него код пишет "!<адрес>"
