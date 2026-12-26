@@ -59,16 +59,20 @@ const PROBLEMS: Rule[] = [
   [/^упали Job: /g, 'Jobs failed: '],
   [/^не прошла проверка целостности: /g, 'integrity check failed: '],
   [/^ошибка чтения логов$/g, 'could not read the logs'],
+  // пометки ленты у добавленного и позже убранного (changes.annotate)
+  [/ \(позже удален\)/g, ' (removed later)'],
+  [/ \(позже убран\)/g, ' (removed from it later)'],
+  [/ \(позже удален или больше не может войти\)/g, ' (later removed or cannot sign in any more)'],
   // что изменилось в доступе к серверу (changes.diff), события через "; "
   [/(?<=^|: |; )новый пользователь (\S+) \(/g, 'new user $1 ('],
   [/(?<=^|: |; )пользователь (\S+) получил uid 0(?=;|$)/g, 'user $1 got uid 0'],
   [/(?<=^|: |; )пользователь (\S+) больше не может войти или удален(?=;|$)/g, 'user $1 can no longer sign in or was removed'],
-  [/(?<=^|: |; )(\S+) добавлен в группу (\S+?)(?=;|$)/g, '$1 added to group $2'],
+  [/(?<=^|: |; )(\S+) добавлен в группу (\S+?)(?=;|$| \()/g, '$1 added to group $2'],
   [/(?<=^|: |; )(\S+) убран из группы (\S+?)(?=;|$)/g, '$1 removed from group $2'],
   [/(?<=^|: |; )добавлен крон (?=\S)/g, 'cron added: '],
   [/(?<=^|: |; )изменен крон (?=\S)/g, 'cron changed: '],
   [/(?<=^|: |; )удален крон (?=\S)/g, 'cron removed: '],
-  [/(?<=^|: |; )добавлен (?=\S+(?:;|$))/g, 'added '],
+  [/(?<=^|: |; )добавлен (?=\S+(?:;|$| \())/g, 'added '],
   [/(?<=^|: |; )изменен (?=\S+(?:;|$))/g, 'changed '],
   [/(?<=^|: |; )удален (?=\S+(?:;|$))/g, 'removed '],
   [/(?<=^|: |; )включен (?=\S+(?:;|$))/g, 'enabled '],
@@ -1239,10 +1243,15 @@ const PHRASES: Rule[] = [
 // Строки "что шумело" (отчет и история алертов): backend/app/alert_what.py режет текст алерта на "что" и
 // "почему", и правила выше узнать фразу по куску не могут. Идут, только когда перевод не удался
 const FRAGMENTS: Rule[] = [
+  // пометки ленты, которые отчет отрезает вместе со скобками
+  [/^позже удален$/g, 'removed later'],
+  [/^позже убран$/g, 'removed from it later'],
+  [/^позже удален или больше не может войти$/g, 'later removed or cannot sign in any more'],
+  [/^ключ уже был на серверах парка$/g, 'the key was already on fleet servers'],
   // юниты, контейнеры, поды
   [/ перезапускается в цикле/g, ' restarts in a loop'],
   [/^(\d+) перезапуск(?:а|ов)? за (\d+) минут/g, '$1 restarts in $2 minutes'],
-  [/^(\d+) (?:рестарта )?за (\d+) мин$/g, '$1 restarts in $2 min'],
+  [/^(\d+) (?:рестарт(?:а|ов)? )?за (\d+) мин$/g, '$1 restarts in $2 min'],
   [/, последний раз$/g, ', the last time'],
   [/^нарушил протокол запуска/g, 'broke the start protocol'],
   [/^упал (?=\S+$)(?!Job$)/g, 'failed: '],
@@ -1667,6 +1676,20 @@ export function trBackend(s: string): string {
   return out
 }
 
+// "1 рестарт" по-русски - своя форма, а правила выше пишут множественное число
+const ONE: Rule[] = [
+  [/(?<![\w.,:/-])1 times (?=a day|in |per )/g, 'once '],
+  [/(?<![\w.,:/-])1 processes hang\b/g, '1 process hangs'],
+  [/(?<![\w.,:/-])1 processes\b/g, '1 process'],
+  [/(?<![\w.,:/-])1 queries wait\b/g, '1 query waits'],
+  [/(?<![\w.,:/-])1 queries\b/g, '1 query'],
+  [/(?<![\w.,:/-])1 copies\b/g, '1 copy'],
+  [/(?<![\w.,:/-])1 security updates are\b/g, '1 security update is'],
+  [/(?<![\w.,:/-])1 files from the snapshot do not\b/g, '1 file from the snapshot does not'],
+  [/(?<![\w.,:/-])1 ((?:failed|media|transfer|error|security|pending|reallocated|uncorrectable|CRC|more old) )?(restart|day|minute|request|error|drop|message|pod|part|login|line|update|sector|snapshot|connection|address|interval|group|hit)(?:e?s)\b(?! are\b)/g,
+    '1 $1$2'],
+]
+
 // замена строкой или функцией: у replace это разные объявления, вместе типы их не принимают
 const run = (text: string, ...sets: Rule[][]): string =>
   sets.flat().reduce((out, [re, to]) => out.replace(re, to as string), text)
@@ -1684,6 +1707,7 @@ function translate(s: string): string {
   // код ответа и ошибка соединения узнаются по скобке за ними ("... (HTTP 502)"), а отчет ее отрезает
   if (CYR.test(out)) out = run(`${src} (`, PROBLEMS, PHRASES, PARTS).slice(0, -2)
   if (CYR.test(out)) return s
+  out = run(out, ONE)
   return cut >= 0 ? out + s.slice(cut) : out
 }
 

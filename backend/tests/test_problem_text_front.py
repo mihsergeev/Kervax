@@ -14,7 +14,7 @@ import subprocess
 
 import pytest
 
-from app import checks, net_guard
+from app import changes, checks, net_guard
 from tests.test_backup_text_front import CLI, FRONT
 
 APP = FRONT.parent / "backend" / "app"
@@ -231,9 +231,20 @@ def module_of(path) -> tuple[dict, dict, dict]:
     return own, seen | own, consts
 
 
+def change_texts() -> list[str]:
+    """Лента "Изменения": события двух снимков и их пометки (позже удален, ключ уже был в парке)"""
+    full = {"keys": [{"u": "bob", "fp": "SHA256:x", "t": "ssh-ed25519", "c": "bob@example"}],
+            "users": [{"n": "bob", "uid": 1001, "sh": "/bin/bash"}], "cron": {"root": "a"}, "units": ["a.service"],
+            "sudo": {"groups": {"sudo": ["bob"]}, "files": {"/etc/sudoers.d/bob": "a"}}}
+    empty = {"sudo": {"groups": {"sudo": []}, "files": {}}}
+    came, gone = changes.diff(empty, full), changes.diff(full, empty)
+    known = [{**e, "known": True} for e in came if e["kind"] == "key"]
+    return [e["text"] for log in (came, gone, gone + came, known, gone + known) for e in changes.annotate(log)]
+
+
 def problem_texts() -> dict[str, str]:
     """{текст: где в коде}"""
-    out: dict[str, str] = dict.fromkeys(WHOLE, "WHOLE")
+    out: dict[str, str] = dict.fromkeys(WHOLE, "WHOLE") | dict.fromkeys(change_texts(), "changes.py")
     for p in sorted(APP.glob("*.py")):
         own, funcs, consts = module_of(p)
         for name, fn in own.items():
@@ -343,3 +354,20 @@ def test_every_problem_text_is_translated(tmp_path):
                          encoding="utf-8")
     left = [f"{texts[ru]}: {ru}" for ru, en in zip(texts, json.loads(run.stdout)) if CYR.search(en)]
     assert not left, "нет перевода в backendText.ts:\n" + "\n".join(left)
+
+
+def test_one_is_singular_and_notes_read_naturally(tmp_path):
+    want = {
+        "под не работает: shop/web-0 (CrashLoopBackOff, 1 рестарт)": "pod is not working: shop/web-0 (CrashLoopBackOff, 1 restart)",
+        "1 рестарт за 5 мин": "1 restart in 5 min",
+        "воркер mail (host) падает и поднимается: 1 перезапуск за 15 минут":
+            "worker mail (host) keeps crashing: 1 restart in 15 minutes",
+        "не установлено 1 обновление безопасности": "1 security update is not installed",
+        "11 раз за сутки": "11 times a day",
+        "1 раз за сутки": "once a day",
+        "добавлен /etc/sudoers.d/bob (позже удален)": "added /etc/sudoers.d/bob (removed later)",
+        "bob добавлен в группу sudo (позже убран)": "bob added to group sudo (removed from it later)",
+        "новый пользователь bob (uid 1001, /bin/bash) (позже удален или больше не может войти)":
+            "new user bob (uid 1001, /bin/bash) (later removed or cannot sign in any more)",
+    }
+    assert dict(zip(want, _refusals(tmp_path, dict.fromkeys(want, ""))["texts"])) == want
