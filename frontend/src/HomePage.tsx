@@ -32,6 +32,7 @@ import { KnownDialog } from './KnownDialog'
 import { FIX_KINDS } from './FixedDialog'
 import { LEAK_MUTE, LISTEN_MUTE, RESTARTS_MUTE, OOM_MUTE, collectMutes, isDecision, kindLabel, liftMute, muteDate, muteLiveText, muteQuiet, oomCulpritLabel, withLive, type MuteItem } from './mutes'
 import { uiLocale, useI18n } from './i18n'
+import { agentText } from './backendText'
 import { toastError } from './toast'
 import { registrableDomain } from './checkUtils'
 import { ExpirySnoozePick, ExpirySnoozeState, expEntry, expHidden, expiredDomainMuted, expSnoozeTip } from './ExpirySnooze'
@@ -404,7 +405,7 @@ function actionItems(servers: Server[], relProblem: string, t: T): ActItem[] {
   for (const [title, hosts] of advHosts) {
     if (!servers.some((s) => s.agent_update_error && title.endsWith(s.agent_update_error))) continue
     items.push({ key: `adv-${title}`, icon: '🩺', section: 'servers', fleet: true,
-      text: t('{what}: нод без настройки — {n}', { what: title, n: hosts.length }) })
+      text: t('{what}: нод без настройки — {n}', { what: agentText(title), n: hosts.length }) })
   }
   for (const s of servers) {
     if (!s.online) continue

@@ -83,6 +83,7 @@ import { OsIcon } from './osIcon'
 import linuxTux from './assets/linux-tux.svg'
 import { CountryFlag } from './CountryFlag'
 import { uiLocale, tr, currentLang, useI18n } from './i18n'
+import { agentText } from './backendText'
 import { copyText } from './clipboard'
 import { changedFields, same } from './formDiff'
 import { readPref, savePref } from './localPref'
@@ -6745,7 +6746,7 @@ function ServerFixBanner({
           </div>
           <ul className="agent-advice-list">
             {titles.map((x, i) => (
-              <li key={i}>{x}</li>
+              <li key={i}>{agentText(x)}</li>
             ))}
           </ul>
         </>

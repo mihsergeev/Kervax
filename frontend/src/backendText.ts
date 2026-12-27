@@ -490,7 +490,96 @@ const PROBLEMS: Rule[] = [
 ]
 
 // Длинные фразы раньше коротких: "открыто в интернет" входит в "служебное открыто в интернет"
+// Почему алерт закрыт без отбоя: причина целиком
+const CLOSED_WHY: Rule[] = [
+  [/^контейнера больше нет$/, 'the container is gone'],
+  [/^очереди больше нет$/, 'the queue is gone'],
+  [/^утих под заглушкой$/, 'it calmed down while muted'],
+  [/^поднялся под заглушкой$/, 'it came back while muted'],
+  [/^порог выключен$/, 'the threshold is off'],
+  [/^разобралась под заглушкой$/, 'the queue cleared while muted'],
+  [/^источник молчит$/, 'the source is silent'],
+  [/^для этой роли сервера действует другая проверка диска$/, 'another disk check applies to this server role'],
+  [/^сервер больше не бэкап-сервер$/, 'the server is no longer a backup server'],
+  [/^оставшиеся репозитории в архиве или заглушены$/, 'the remaining repositories are archived or muted'],
+  [/^все, о чем был алерт, заглушено$/, 'everything the alert was about is muted'],
+  [/^задания больше нет среди своих бэкапов ноды$/, 'the job is no longer among the own backups of the server'],
+  [/^датчик горячего диска так и не ответил: остыл ли он, неизвестно$/, 'the sensor of the hot disk never answered: whether it cooled down is unknown'],
+  [/^горячую карту больше не видно: остыла ли она, неизвестно$/, 'the hot card is no longer visible: whether it cooled down is unknown'],
+  [/^helper gpu-setup больше не установлен$/, 'the gpu-setup helper is no longer installed'],
+  [/^карты на драйвере NVIDIA на сервере больше нет$/, 'the server no longer has a card on the NVIDIA driver'],
+  [/^дамп (.+) больше не снимается$/, 'dump $1 is no longer taken'],
+  [/^дамп (.+) проверка прочитать не умеет, цел ли он, неизвестно$/, 'the check cannot read dump $1, whether it is intact is unknown'],
+  [/^проверка больше (\d+) дней не может прочитать дамп (.+), цел ли он, неизвестно$/, 'the check has not been able to read dump $2 for over $1 days, whether it is intact is unknown'],
+  [/^больше не считаем проблемой: /, 'no longer counted as a problem: '],
+  [/службы исключены из контроля$/, 'the services are excluded from monitoring'],
+  [/служебный юнит, его сбой виден в карточке сервера$/, 'a service unit, its failure is shown in the server card'],
+  [/растет, но памяти сервера хватит надолго$/, 'it grows, but the server has enough memory for a long time'],
+  [/износ по паспорту без ошибок - не поломка, он виден в карточке сервера$/, 'rated wear without errors is not a failure, it is shown in the server card'],
+  [/агент старой версии не говорит, каких данных не собрал$/, 'an old agent does not say which data it could not collect'],
+  [/на сервере разработки эти данные не будят$/, 'on a development server this data raises no alerts'],
+  [/источник так и молчит, открытых алертов по нему больше нет$/, 'the source is still silent, and no alerts about it are open'],
+  [/бэкап больше не требуется$/, 'a backup is no longer needed'],
+]
+
 const PHRASES: Rule[] = [
+  // история: алерт закрыт без сообщения (collector quiet_closed, inst_closed). Почему - в CLOSED_WHY
+  [/^(.+?): ([А-ЯЁA-Z].*?) - (?:(.+), )?закрыто без отбоя, (.+)$/, (_m: string, srv: string, title: string, what: string | undefined, why: string) =>
+    `${srv}: ${enText(title)} - ${what ? `${what}, ` : ''}closed without a recovery message, ${run(why, CLOSED_WHY)}`],
+  // агент: почему не обновился (agent/main.go selfUpdate, selfupdate.go) и чего не хватает его юниту
+  [/^обновление агента отклонено — /g, 'the agent update was rejected: '],
+  [/^докачивается (\d+)% \((\S+) из (\S+) МБ\)$/g, 'downloading, $1% ($2 of $3 MB)'],
+  [/^докачивается$/g, 'downloading'],
+  [/^Имя OOM-жертвы — чтение kernel log \(\/dev\/kmsg\)$/g, 'Name of the OOM victim: reading the kernel log (/dev/kmsg)'],
+  [/^Само-восстановление зависшего агента \(systemd watchdog\)$/g, 'Recovery of a hung agent (systemd watchdog)'],
+  [/(?<=: |^)текущая версия еще на пробе - обновимся, когда она продержится/g, 'the current version is still on trial, the update will follow once it holds up'],
+  [/(?<=: |^)манифест: /g, 'manifest: '],
+  [/(?<=: |^)подпись: /g, 'signature: '],
+  [/(?<=: |^)подпись не base64: /g, 'the signature is not base64: '],
+  [/(?<=: |^)некорректный вшитый пубключ/g, 'the built-in public key is invalid'],
+  [/(?<=: |^)ПОДПИСЬ МАНИФЕСТА НЕВЕРНА — отказ \(возможна подмена\)/g, 'THE MANIFEST SIGNATURE IS WRONG, rejected (possible tampering)'],
+  [/(?<=: |^)манифест не JSON: /g, 'the manifest is not JSON: '],
+  [/(?<=: |^)панель просит (\S+), а подписан (\S+) — отказ/g, 'the panel asks for $1, but $2 is signed, rejected'],
+  [/(?<=: |^)(\S+) не новее текущей (\S+) — отказ \(анти-откат\)/g, '$1 is not newer than the current $2, rejected (downgrade protection)'],
+  [/(?<=: |^)в манифесте нет артефакта для (\S+)/g, 'the manifest has no build for $1'],
+  [/(?<=: |^)sha256 бинаря не совпал с подписанным — отказ \(подмена\)/g, 'the sha256 of the binary does not match the signed one, rejected (tampering)'],
+  [/(?<=: |^)размер бинаря не совпал с подписанным — отказ/g, 'the size of the binary does not match the signed one, rejected'],
+  [/(?<=: |^)скачивание (сжатого )?бинаря: /g, (_m: string, gz?: string) => `download of the ${gz ? 'compressed ' : ''}binary: `],
+  [/(?<=: |^)нереальный размер артефакта: /g, 'impossible size of the build: '],
+  [/(?<=: |^)слишком много попыток, взято (\d+) из (\d+) байт/g, 'too many attempts, got $1 of $2 bytes'],
+  [/(?<=: |^)сжатого бинаря нет/g, 'there is no compressed binary'],
+  [/(?<=: |^)сжатый архив не подошел/g, 'the compressed archive did not fit'],
+  [/(?<=: |^)sha256 распакованного не совпал с подписанным/g, 'the sha256 of the unpacked binary does not match the signed one'],
+  [/(?<=: |^)распаковано (\d+) байт вместо (\d+)/g, 'unpacked $1 bytes instead of $2'],
+  [/(?<=: |^)в манифесте нет даты выпуска - отказ/g, 'the manifest has no release date, rejected'],
+  [/(?<=: |^)дата выпуска манифеста (\S+) в будущем - отказ/g, 'the manifest release date $1 is in the future, rejected'],
+  [/(?<=: |^)манифест (\S+) выпущен (\S+), старше (\d+) дней/g, 'manifest $1 was released $2, over $3 days ago'],
+  [/(?<=: |^)манифест (\S+) выпущен (.+?), в будущем по часам ноды \((.+?) UTC\) - отказ: часы ноды отстают\? Повторим позже/g,
+    'manifest $1 was released $2, in the future by the server clock ($3 UTC), rejected: is the server clock behind? Will retry later'],
+  [/ - отказ \(нужен свежий выпуск\)/g, ', rejected (a fresh release is needed)'],
+  [/ по времени, уже подтвержденному синхронизацией часов в эту загрузку \((.+?) UTC\), а часы ноды (.+?) UTC: их отвели назад больше чем на (\d+) ч\. Обновление пойдет после перезагрузки ноды/g,
+    ' by the time already confirmed by clock sync since this boot ($1 UTC), while the server clock says $2 UTC: it was set back by more than $3 h. The update will go on after the server reboots'],
+  [/ по отметке часов этой загрузки \((.+?) UTC\), а часы ноды (.+?) UTC не синхронизированы: на старте они были впереди или их отвели назад\. Повторим; отметка сбросится после синхронизации NTP/g,
+    ' by the clock mark of this boot ($1 UTC), while the server clock ($2 UTC) is not synced: it was ahead at the start or was set back. Will retry, the mark is cleared after NTP sync'],
+  [/ по часам ноды \((.+?) UTC\) - отказ: нужен свежий выпуск или верные часы ноды; часы еще не подтверждены синхронизацией, повтор через (\d+) (ч|мин)/g,
+    (_m: string, at: string, n: string, u: string) => ` by the server clock (${at} UTC), rejected: a fresh release or a correct server clock is needed; the clock is not confirmed by sync yet, retry in ${n} ${u === 'ч' ? 'h' : 'min'}`],
+  [/ по часам ноды \((.+?) UTC\) - отказ до новой цели или перезапуска агента: нужен свежий выпуск или верные часы ноды/g,
+    ' by the server clock ($1 UTC), rejected until a new target or an agent restart: a fresh release or a correct server clock is needed'],
+  [/(?<=: |^)в (\S+) мало места для обновления: свободно (\d+) МБ, нужно (\d+) МБ, обновимся, когда место появится/g,
+    'not enough space in $1 for the update: $2 MB free, $3 MB needed, the update will follow when there is space'],
+  [/(?<=: |^)запись (\S+): (.+) \(нужны права на каталог агента\)$/g, 'writing $1: $2 (access to the agent directory is needed)'],
+  [/(?<=: |^)копия текущего бинаря в (\S+): /g, 'copying the current binary to $1: '],
+  [/(?<=: |^)маркер пробы (\S+): /g, 'trial mark $1: '],
+  [/(?<=: |^)запуск (\S+): /g, 'starting $1: '],
+  [/(?<=: |^)версия (\S+) не продержалась пробу \(попытка (\d+) из (\d+)\), работаем на (\S+)/g, 'version $1 did not hold up its trial (attempt $2 of $3), running $4'],
+  [/ - больше ее не ставим$/g, ', it will not be installed again'],
+  [/(?<=: |^)штатный (\S+) помечен версией (\S+), но после перехода в него работает (\S+) - снова не перехожу; проверьте файл/g,
+    'the installed $1 is marked as version $2, but it runs $3 after the switch: not switching again, check the file'],
+  [/(?<=: |^)штатный (\S+) за время слива сменился \(был (.+?), стал (.+?)\) - не перехожу, повторим/g,
+    'the installed $1 changed while commands were finishing (was $2, now $3): not switching, will retry'],
+  [/(?<=: |^)переход в штатный (\S+): /g, 'switching to the installed $1: '],
+  [/без метки версии/g, 'without a version mark'],
+  [/(?<=: |^)не заменил (\S+): /g, 'could not replace $1: '],
   // хронология: в одном отчете событий больше, чем пишем по одному (app/timeline.py _few)
   [/^новый образ(?=: и еще \d+, по отдельности не записаны$)/g, 'new image'],
   [/^перезапущен или пересоздан(?=: и еще \d+, по отдельности не записаны$)/g, 'restarted or recreated'],
@@ -1789,6 +1878,9 @@ const PLACES: Rule[] = [
   [/, таблица (?=\S)/g, ', table '],
   [/ и еще (\d+)$/, ' and $1 more'],
 ]
+
+// Тексты агента, которые панель показывает в своей фразе: отказ обновления, чего не хватает юниту
+export const agentText = (s: string): string => (currentLang() === 'en' ? trBackend(s) : s)
 
 export function placeText(s: string): string {
   if (currentLang() !== 'en' || !CYR.test(s)) return s

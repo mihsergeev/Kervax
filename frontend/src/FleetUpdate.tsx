@@ -4,6 +4,7 @@ import {
   type FleetRollout, type Server,
 } from './api'
 import { useI18n } from './i18n'
+import { agentText } from './backendText'
 import { fmtSetupVersion, shortList } from './serverUtils'
 import { HELPER_UPDATE_CMD, HOST_RE } from './shell'
 import { toastError } from './toast'
@@ -201,7 +202,7 @@ function nodeState(s: Server, v: string, at: number, t: T): NodeState {
   if (s.agent_version === v && !s.agent_trial) return { s, st: 'done', why: '' }
   // ошибка раньше пробы: застрявшая проба (не смогла заменить штатный) иначе вечно "станет штатной"
   if (s.agent_update_error)
-    return { s, st: 'bad', why: t('агент отклонил обновление: {err}', { err: s.agent_update_error }) }
+    return { s, st: 'bad', why: t('агент отклонил обновление: {err}', { err: agentText(s.agent_update_error) }) }
   // проба еще не стала штатной: упадет - вернется прежняя версия, так что это не "готово"
   if (s.agent_version === v)
     return { s, st: 'note', why: s.agent_trial_from
@@ -210,7 +211,7 @@ function nodeState(s: Server, v: string, at: number, t: T): NodeState {
   if (!s.enabled) return { s, st: 'bad', why: t('сервер выключен в панели - обновление ему не ставится') }
   if (s.target_agent_version !== v) return { s, st: 'bad', why: t('раскатку на этой ноде отменили') }
   if (!s.online) return { s, st: 'note', why: t('не на связи - обновится сам, когда агент вернется') }
-  if (s.agent_update_note) return { s, st: 'note', why: s.agent_update_note }
+  if (s.agent_update_note) return { s, st: 'note', why: agentText(s.agent_update_note) }
   if (Date.now() - at > STUCK_MS)
     return { s, st: 'bad', why: t('за 15 минут не обновился - на ноде: journalctl -u kervax-agent -n 50; если агент очень старый и сам не обновляется, переустановите его командой из карточки') }
   return { s, st: 'wait', why: '' }
@@ -286,7 +287,7 @@ export function AgentUpdRow({ servers, avail, fleet, canUpd, canary, onOpen, onO
           <span className="muted small">({from}: {shortList(on.map((s) => s.name), t, 3)})</span>
           {/* медленный канал (РФ-ноды за DPI): цель уже стоит, идет докачка */}
           {notes.length > 0 && (
-            <span className="muted small upd-notes">{notes.map((s) => `${s.name}: ${s.agent_update_note}`).join(' · ')}</span>
+            <span className="muted small upd-notes">{notes.map((s) => `${s.name}: ${agentText(s.agent_update_note ?? '')}`).join(' · ')}</span>
           )}
         </span>
         <span className="upd-acts">
@@ -444,7 +445,7 @@ export function HelperUpdRow({ servers, fleet, canUpd, onOpen, onOpenNode }: {
     for (const s of servers) {
       if (!s.online || !pending.includes(hostOf(s))) continue
       for (const a of s.agent_advice || [])
-        if (!(s.agent_update_error && a.endsWith(s.agent_update_error)) && !what.includes(a)) what.push(a)
+        if (!(s.agent_update_error && a.endsWith(s.agent_update_error)) && !what.includes(agentText(a))) what.push(agentText(a))
     }
     return (
       <div className="home-attention-row upd-row">
