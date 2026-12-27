@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import sqlalchemy as sa
 
-from app import collector
+from app import alert_delivery, alerts, collector, notification_store as store
 from app.config import Settings
 from app.db import Base
 from app.models import AuditLog, NotificationEvent, NotificationStream, Server, TgAlert
@@ -86,11 +86,16 @@ async def test_open_alert_survives_the_update_without_the_secret(client, monkeyp
         for k in keys:
             s.add(AuditLog(username="авто", action="mute_lifted", target="node-a", detail=f"cron:{k}: заглушка снята: проблема ушла"))
         s.add(AuditLog(username="авто", action="mute_lifted", target="node-a", detail=f"весь сервер: заглушка снята: стало хуже (новое: cron_stuck {keys[0]})"))
-        # два старых ключа одной задачи и чужая лента, в которой скрывать нечего
+        # два старых ключа одной задачи удаленного сервера и чужая лента, в которой скрывать нечего
         dup = [f"{keys[0]}|level:1", f'{keys[0].replace("app:", chr(34) + "app:")}|level:1']
         now = T0 - timedelta(days=1)
-        s.add_all([NotificationStream(key="dup", phase="fire", members=dup, observed_at=now),
+        old = store.key("server:999:cron_stuck")
+        s.add_all([NotificationStream(key=old, phase="fire", members=dup, observed_at=now),
                    NotificationStream(key="plain", phase="fire", members=['на хосте|/srv/x "a  b" token=***|level:1', "b", "a"], observed_at=now)])
+        await s.flush()
+        s.add(NotificationEvent(stream_key=old, seq=1, episode=1, phase="fire", level=1, members=dup, occurred_at=now, updated_at=now, payload={
+            "message": {"text": "x", "section": "servers", "kind": "cron_stuck", "ref": "srv:999", "mutes": ["cron:" + keys[0]],
+                        "notice": {"stream": "server:999:cron_stuck", "members": dup}}}))
         await s.delete(await s.get(Server, ids["node-b"]))
         await s.commit()
     before = await _dump(factory)
@@ -106,8 +111,8 @@ async def test_open_alert_survives_the_update_without_the_secret(client, monkeyp
         streams = {x.key: x.members for x in await s.scalars(sa.select(NotificationStream))}
         sig = srv.alert_state["cron_stuck_sig"]
         assert len(sig) == len(CMDS) and sorted(f"{k}|level:1" for k in sig) in streams.values()
-        assert len(streams["dup"]) == 1 and streams["plain"] == ['на хосте|/srv/x "a  b" token=***|level:1', "b", "a"]
-        for ev in await s.scalars(sa.select(NotificationEvent).where(NotificationEvent.phase == "fire")):
+        assert len(streams[old]) == 1 and streams["plain"] == ['на хосте|/srv/x "a  b" token=***|level:1', "b", "a"]
+        for ev in await s.scalars(sa.select(NotificationEvent).where(NotificationEvent.phase == "fire", NotificationEvent.stream_key != old)):
             m = ev.payload["message"]
             assert ev.members == sorted(m["notice"]["members"]) and len(m["mutes"]) == len(CMDS)
         assert sorted((await s.scalar(sa.select(TgAlert))).undo["keys"]) == sorted("cron:" + k for k in sig)
@@ -121,3 +126,36 @@ async def test_open_alert_survives_the_update_without_the_secret(client, monkeyp
         got = await tick(T0 + timedelta(minutes=i), stuck=False)
     assert sorted((m.target, m.recovery) for m in got[2:]) == [("node-a", True), ("node-c", True)]
     assert not [t for t, v in (await _dump(factory)).items() if S in v]
+
+
+async def test_names_that_look_like_secrets_are_not_touched(client):
+    """Имя воркера или очереди - не команда: ключ остается прежним везде, и та же беда после обновления - не новая."""
+    app = client._transport.app  # noqa: SLF001
+    factory, engine = app.state.session_factory, app.state.engine
+    async with factory() as s:
+        s.add(Server(name="node-a", token_hash="a", last_report={}))
+        await s.commit()
+    worker = "Supervisor, в контейнере app|send-token:send-token_0"
+    cases = [(1, "workers", "worker:", [worker + "0", worker + "1"]), (1, "queue_stuck", "qstuck:", ["redis|/auth:token:refresh"]),
+             (999, "workers", "worker:", [worker + "0"])]  # и у удаленного сервера
+
+    def specs():
+        out = []
+        for sid, kind, prefix, names in cases:
+            m = alerts.Msg("беда", "servers", "", kind, "node-a", False, f"srv:{sid}", "беда", "беда", mutes=[prefix + n for n in names])
+            m.notice = {"stream": f"server:{sid}:{kind}", "phase": "fire", "observed_at": T0.isoformat(), "source_id": sid,
+                        "members": [n + "|level:2" for n in names], "level": 2}
+            packed = alert_delivery.pack(m)
+            out.append({**m.notice, "observed_at": T0, "payload": {"message": packed, "envelope": packed}, "recipients": [
+                {"key": "r", "transport": "t", "target": {"type": "webhook", "policy_message": packed}}]})
+        return out
+
+    first = await store.admit(factory, specs(), T0)
+    async with factory() as s:
+        s.add(TgAlert(ref="srv:1,999", kind="workers", text="беда", undo={"keys": specs()[0]["payload"]["message"]["mutes"]}))
+        s.add(AuditLog(username="авто", action="mute_lifted", target="node-a", detail="qstuck:redis|/jobs: заглушка снята: проблема ушла"))
+        await s.commit()
+    before = await _dump(factory)
+    await _step(factory, engine)
+    assert await _dump(factory) == before
+    assert await store.admit(factory, specs(), T0) == first

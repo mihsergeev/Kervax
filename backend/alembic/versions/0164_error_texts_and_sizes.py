@@ -64,15 +64,21 @@ def _timeline(state: dict) -> dict:
 _MEMBER = re.compile(r"(cron:)?(.*?)(\|level:-?[0-9]+)?", re.S)
 
 
+def _stream(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
 class _Keys:
-    """Ключи кронов вне строки сервера - через 0159, по задачам из отчета того же сервера."""
+    """Ключи кронов вне строки сервера - через 0159, по задачам из отчета того же сервера. Только кронов: у остальных
+    видов в ключе имя (воркер send-token:send-token_00), а не команда. Маска сделала бы из него чужой ключ."""
 
     def __init__(self, bind) -> None:
         self.bind, self.m, self.convs = bind, _load("0159_report_texts_cron_keys"), {}
         srv = sa.table("servers", sa.column("id"), sa.column("last_report"))
         self.rep = sa.select(sa.cast(srv.c.last_report, sa.Text))
         self.id = srv.c.id
-        self.streams = {hashlib.sha256(f"server:{i}:cron_stuck".encode()).hexdigest(): i for (i,) in bind.execute(sa.select(srv.c.id))}
+        # ленты кронов: {адрес: сервер}. Ленты удаленных серверов добавляет message - по их событиям
+        self.streams = {_stream(f"server:{i}:cron_stuck"): i for (i,) in bind.execute(sa.select(srv.c.id))}
 
     def _conv(self, sid: int):
         if sid not in self.convs:
@@ -83,17 +89,19 @@ class _Keys:
             self.convs[sid] = self.m._resolver(self.m._live(rep))
         return self.convs[sid]
 
-    def fix(self, keys: list, sids) -> list:
-        """Тот же список, если скрывать нечего. Сошедшиеся ключи - один."""
+    def fix(self, keys: list, sids, only: str = "") -> list:
+        """Тот же список, если скрывать нечего. Сошедшиеся ключи - один. only - чинить ключи с таким началом."""
         conv = self.m.several([lambda k, i=i: self._conv(i)(k) for i in sids])
         out = []
         for x in keys:
-            head, key, level = _MEMBER.fullmatch(x).groups("") if isinstance(x, str) else ("", None, "")
+            head, key, level = _MEMBER.fullmatch(x).groups("") if isinstance(x, str) and x.startswith(only) else ("", None, "")
             out.append(x if key is None else head + conv(key) + level)
         return keys if out == keys else sorted(set(out), key=str)
 
     def members(self, members: list, _text, stream: str) -> list:
-        return self.fix(members, [self.streams[stream]] if stream in self.streams else [])
+        if stream not in self.streams:
+            return members
+        return self.fix(members, [i for i in [self.streams[stream]] if i is not None])
 
     def message(self, m) -> None:
         if not isinstance(m, dict):
@@ -103,9 +111,13 @@ class _Keys:
                 if m.get(k):
                     m[k] = mask_message(m[k], markup=True)
         sids = [x for x in self.m._servers(m.get("ref")) if x is not None]
-        for box, k in ((m, "mutes"), (m.get("notice"), "members")):
-            if isinstance(box, dict) and isinstance(box.get(k), list):
-                box[k] = self.fix(box[k], sids)
+        if isinstance(m.get("mutes"), list):
+            m["mutes"] = self.fix(m["mutes"], sids, "cron:")
+        notice = m.get("notice")
+        if m.get("kind") == "cron_stuck" and isinstance(notice, dict):
+            self.streams.setdefault(_stream(str(notice.get("stream"))), None)
+            if isinstance(notice.get("members"), list):
+                notice["members"] = self.fix(notice["members"], sids)
 
     def payload(self, p: dict) -> dict:
         self.message(p.get("message"))
@@ -262,6 +274,7 @@ def upgrade() -> None:
                 # нельзя: планировщик закрывает ленты в любом порядке
                 if bind.dialect.name == "postgresql":
                     bind.execute(sa.text("LOCK TABLE notification_streams IN EXCLUSIVE MODE"))
+                # и заново: какие ленты - кронов удаленных серверов, стало известно из событий
                 c.last = None
             c.scan(bind)
             if c.table == "timeline_state" and c.todo and bind.dialect.name == "postgresql":
