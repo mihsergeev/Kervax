@@ -9683,6 +9683,8 @@ async def _evaluate_servers_serial(
                 recoveries.append(_server_alert_text(key, s.name, rec, srv_url(s, key),
                                                      recovery=True, group=s.group_name or ""))
                 rec_apply.extend((s.id, k, v) for k, v in _closed_tail(key, st))
+            if talking and report_fresh and mute_watch.SERVER in (st.get(mute_watch.OVER) or {}):
+                watch_held(s, st, mutes, blind, warm)
             return
         # Бессрочный мьют поломки диска держится, пока диск не заменят (app/disk_mute.py). Снят -
         # в этом же тике алерт идет как без мьюта: состояние с нуля, все, что осталось сломанным
@@ -10420,66 +10422,7 @@ async def _evaluate_servers_serial(
                 fire_apply.append((s.id, "access_change_at", astamp))
             else:
                 apply(s.id, "access_change_at", astamp)
-        # Упавшие разовые Job кластера - событие на каждый новый провал, после выдержки
-        # _KUBE_JOB_HOLD_S. Первое знакомство задает точку отсчета: упавшее за прошлую неделю
-        # не шлем пачкой после обновления
-        # (агент без failed_jobs в отчете: пустой список он не шлет, старше 2.26 не шлет вовсе).
-        # Список Job не прочитан (403, таймаут, jobs_complete=false) - не "упавших нет": иначе
-        # kube_jobs_seen опустел бы, и после сбоя упавшее за неделю пришло бы заново
-        k_rep = s.last_report or {}
-        if kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
-            jobs = [j for j in kube_failed_jobs(k_rep) if not unobserved.lost(j) & {"ns", "name", "ts"}]
-            keys = sorted(job_logs.job_key(j) for j in jobs)
-            seen = st.get("kube_jobs_seen")
-            pend: dict[str, str] = {}  # ждут выдержку: {ключ: начало}, в kube_jobs_seen их еще нет
-            if seen is None:
-                apply(s.id, "kube_jobs_seen", keys)
-            else:
-                # заглушенные поштучно (kube_job:<ns>/<имя>) и упавшие до отметки "починили"
-                # (app/fixed.py, их нет и на главной) учитываются молча
-                jm = item_mutes(s, now, "kube_job:")
-                j_after = fixed_mod.after_ts(s, "kube_job")
-                kj = rules.get("kube_job")
-                j_on = "kube_job" not in mutes and kj and kj["enabled"] and _rule_scope_ok(kj, s)
-                was = st.get("kube_jobs_pending") or {}
-                # Job, упавший на прогреве после включения (база еще не встала), - загрузка: кроны
-                # запустятся снова, а падающий и дальше даст свой алерт. Ждавший выдержку до
-                # прогрева, снуза вида или выключения правила ждет дальше: это время не засчитывается
-                hold = [j for j in jobs if job_logs.job_key(j) not in set(seen) and job_item(j) not in jm
-                        and (not j_after or _int(j.get("ts")) > j_after)
-                        and (job_logs.job_key(j) in was or (j_on and not warm))]
-                if hold:
-                    pend, ripe = kube_job_hold(was, [job_logs.job_key(j) for j in hold], st.get("kube_jobs_tick"),
-                                               now, bool(j_on) and talking and report_fresh)
-                    ripe_jobs = [j for j in hold if job_logs.job_key(j) in ripe]
-                    # хвост лога пода просит стадия "логи упавших Job" (с первой встречи: к концу
-                    # выдержки пода может уже не быть); пока агент не ответил (до job_logs._WAIT),
-                    # алерт ждет следующего тика, kube_jobs_seen не трогаем
-                    logs = job_logs.collect(s.id, k_rep, ripe_jobs, now.timestamp()) if ripe_jobs else None
-                    if logs is not None:
-                        fires.append(job_logs.attach(srv_fire(s, "kube_job", kj, {
-                            "detail": ("упал Job: " if len(ripe_jobs) == 1 else "упали Job: ")
-                            + failed_jobs_text(ripe_jobs, 5), "items": ripe_jobs,
-                            "_occurrence": "kube-jobs:" + json.dumps(sorted(ripe))}), logs))
-                        # еще ждущие в сообщение не вошли и в seen не идут: их алерт впереди
-                        rest = {k: v for k, v in pend.items() if k not in ripe}
-                        fire_apply.append((s.id, "kube_jobs_seen", [k for k in keys if k not in rest]))
-                        fire_apply.append((s.id, "kube_jobs_pending", rest or None))
-                        fire_apply.append((s.id, "kube_jobs_tick", now.isoformat() if rest else None))
-                # остальные новые (алерт не положен) - молча в seen, старые, ушедшие из списка, - из него
-                quiet = [k for k in keys if k not in pend]
-                if "kube_job" in blind:
-                    # чья-то запись не читается: не видеть ее - не значит, что Job удалили
-                    pend = {**{k: v for k, v in was.items() if k not in keys}, **pend}
-                    quiet = sorted({*quiet, *seen} - pend.keys())
-                if quiet != sorted(seen):
-                    apply(s.id, "kube_jobs_seen", quiet)
-            # пропавшие до конца выдержки (удален, пересоздан, снесли namespace) уходят молча
-            if (pend or None) != (st.get("kube_jobs_pending") or None):
-                apply(s.id, "kube_jobs_pending", pend or None)
-            j_tick = now.isoformat() if pend else None
-            if j_tick != st.get("kube_jobs_tick"):
-                apply(s.id, "kube_jobs_tick", j_tick)
+        kube_job_alerts(s, st, mutes, blind, warm, talking, report_fresh, {})
         # OOM: эпизод из журнала ядра (helper units-setup 0.5) - кого убили, кто съел память,
         # какие юниты упали; без helper'а - по росту счетчика ядра (oom_total копится в
         # ingest'е). Событие, отбоя нет; повторы за час - одним сообщением (app/oom.py)
@@ -10887,6 +10830,96 @@ async def _evaluate_servers_serial(
             if qsince != (st.get("queues_since") or {}):
                 apply(s.id, "queues_since", qsince or None)
 
+        backup_server_alerts(s, st, mutes, blind, online_now, report_fresh, {})
+
+    def watch_held(s: Server, st: dict, mutes: set[str], blind: set[str], warm: bool) -> None:
+        """Удержанный снуз сервера и то, что алертит по именам вне условий: репозитории бэкап-сервера, копии,
+        Job кластера. Те же проверки, что без снуза, со всеми выдержками и отбоями, но новая тревога не
+        уходит, а снимает снуз (следующим тиком, mute_watch.worse)."""
+        look: dict[str, tuple[set[str] | None, list[str], dict | None]] = {}
+        at, to = len(fires), len(fire_apply)
+        kube_job_alerts(s, st, mutes, blind, warm, True, True, look)
+        backup_server_alerts(s, st, mutes, blind, True, True, look)
+        came = {m.kind for m in fires[at:]}
+        del fires[at:], fire_apply[to:]
+        for kind in came:  # починенное забываем и рядом с тем, о чем не сказали: сломается снова - скажут
+            if (keep := look[kind][2]) and keep != st.get(key := _BSRV_STATE.get(kind, kind)):
+                apply(s.id, key, keep)
+        came = {k for k in came if not alert_mode.quiet(alert_mode.of(s), k, 3, {})}
+        over = st[mute_watch.OVER]
+        held = mute_watch.named(over[mute_watch.SERVER], look, came)
+        if held != over[mute_watch.SERVER]:
+            apply(s.id, mute_watch.OVER, {**over, mute_watch.SERVER: held})
+
+    def kube_job_alerts(s: Server, st: dict, mutes: set[str], blind: set[str], warm: bool, talking: bool,
+                        report_fresh: bool, look: dict) -> None:
+        """look, и ниже тоже, - для удержанного снуза (mute_watch.named): {вид: (что сломано, None - источник
+        прочитан не весь; о чем сейчас сказали бы; запись вида без этого)}."""
+        # Упавшие разовые Job кластера - событие на каждый новый провал, после выдержки
+        # _KUBE_JOB_HOLD_S. Первое знакомство задает точку отсчета: упавшее за прошлую неделю
+        # не шлем пачкой после обновления
+        # (агент без failed_jobs в отчете: пустой список он не шлет, старше 2.26 не шлет вовсе).
+        # Список Job не прочитан (403, таймаут, jobs_complete=false) - не "упавших нет": иначе
+        # kube_jobs_seen опустел бы, и после сбоя упавшее за неделю пришло бы заново
+        k_rep = s.last_report or {}
+        if kube_jobs_complete(k_rep) and _ver_tuple(k_rep.get("agent_version")) >= (2, 26):
+            jobs = [j for j in kube_failed_jobs(k_rep) if not unobserved.lost(j) & {"ns", "name", "ts"}]
+            keys = sorted(job_logs.job_key(j) for j in jobs)
+            seen = st.get("kube_jobs_seen")
+            pend: dict[str, str] = {}  # ждут выдержку: {ключ: начало}, в kube_jobs_seen их еще нет
+            if seen is None:
+                apply(s.id, "kube_jobs_seen", keys)
+            else:
+                look["kube_job"] = (None if "kube_job" in blind else set(), [], None)
+                # заглушенные поштучно (kube_job:<ns>/<имя>) и упавшие до отметки "починили"
+                # (app/fixed.py, их нет и на главной) учитываются молча
+                jm = item_mutes(s, now, "kube_job:")
+                j_after = fixed_mod.after_ts(s, "kube_job")
+                kj = rules.get("kube_job")
+                j_on = "kube_job" not in mutes and kj and kj["enabled"] and _rule_scope_ok(kj, s)
+                was = st.get("kube_jobs_pending") or {}
+                # Job, упавший на прогреве после включения (база еще не встала), - загрузка: кроны
+                # запустятся снова, а падающий и дальше даст свой алерт. Ждавший выдержку до
+                # прогрева, снуза вида или выключения правила ждет дальше: это время не засчитывается
+                hold = [j for j in jobs if job_logs.job_key(j) not in set(seen) and job_item(j) not in jm
+                        and (not j_after or _int(j.get("ts")) > j_after)
+                        and (job_logs.job_key(j) in was or (j_on and not warm))]
+                if hold:
+                    pend, ripe = kube_job_hold(was, [job_logs.job_key(j) for j in hold], st.get("kube_jobs_tick"),
+                                               now, bool(j_on) and talking and report_fresh)
+                    look["kube_job"] = (None if "kube_job" in blind else set(pend), ripe, None)
+                    ripe_jobs = [j for j in hold if job_logs.job_key(j) in ripe]
+                    # хвост лога пода просит стадия "логи упавших Job" (с первой встречи: к концу
+                    # выдержки пода может уже не быть); пока агент не ответил (до job_logs._WAIT),
+                    # алерт ждет следующего тика, kube_jobs_seen не трогаем
+                    logs = job_logs.collect(s.id, k_rep, ripe_jobs, now.timestamp()) if ripe_jobs else None
+                    if logs is not None:
+                        fires.append(job_logs.attach(srv_fire(s, "kube_job", kj, {
+                            "detail": ("упал Job: " if len(ripe_jobs) == 1 else "упали Job: ")
+                            + failed_jobs_text(ripe_jobs, 5), "items": ripe_jobs,
+                            "_occurrence": "kube-jobs:" + json.dumps(sorted(ripe))}), logs))
+                        # еще ждущие в сообщение не вошли и в seen не идут: их алерт впереди
+                        rest = {k: v for k, v in pend.items() if k not in ripe}
+                        fire_apply.append((s.id, "kube_jobs_seen", [k for k in keys if k not in rest]))
+                        fire_apply.append((s.id, "kube_jobs_pending", rest or None))
+                        fire_apply.append((s.id, "kube_jobs_tick", now.isoformat() if rest else None))
+                # остальные новые (алерт не положен) - молча в seen, старые, ушедшие из списка, - из него
+                quiet = [k for k in keys if k not in pend]
+                if "kube_job" in blind:
+                    # чья-то запись не читается: не видеть ее - не значит, что Job удалили
+                    pend = {**{k: v for k, v in was.items() if k not in keys}, **pend}
+                    quiet = sorted({*quiet, *seen} - pend.keys())
+                if quiet != sorted(seen):
+                    apply(s.id, "kube_jobs_seen", quiet)
+            # пропавшие до конца выдержки (удален, пересоздан, снесли namespace) уходят молча
+            if (pend or None) != (st.get("kube_jobs_pending") or None):
+                apply(s.id, "kube_jobs_pending", pend or None)
+            j_tick = now.isoformat() if pend else None
+            if j_tick != st.get("kube_jobs_tick"):
+                apply(s.id, "kube_jobs_tick", j_tick)
+
+    def backup_server_alerts(s: Server, st: dict, mutes: set[str], blind: set[str], online_now: bool,
+                             report_fresh: bool, look: dict) -> None:
         # Ротация: старейший снапшот пережил политику хранения. Отдельно от backup_repo —
         # там про свежесть и целостность, тут про то, что старое НЕ убирается.
         rot_r = rules.get("backup_rotation")
@@ -10993,6 +11026,8 @@ async def _evaluate_servers_serial(
             stale = merge_rotation([x for x in rotation_stale_repos(bsrv_rot, now, rot_ext, rot_arch) + over
                                     if x.split(" (")[0] not in set(s.backup_repo_mutes or [])])
             was_stale = bool(st.get("rotation_stale"))
+            look["backup_rotation"] = (None if bsrv_wait else {x.split(" (")[0] for x in stale} | set(seen_over),
+                                       [x.split(" (")[0] for x in stale], None)
             if st.get("rotation_unseen") and (stale or not bsrv_wait):
                 apply(s.id, "rotation_unseen", None)
             if stale and not was_stale:
@@ -11026,6 +11061,7 @@ async def _evaluate_servers_serial(
             lock_wait = bsrv_blind or not lock_seen
             names, wait = names_held(st.get("backup_locks"), names, now) if lock_wait else (names, None)
             fresh, keep = names_step(st.get("backup_locks"), names, now, wait=wait)
+            look["backup_lock"] = (None if lock_wait else set(names), fresh, keep)
             lock_ok = lr and lr["enabled"] and _rule_scope_ok(lr, s)
             if fresh and lock_ok:
                 items = [f"{n} ({d} дн)" for n, d in locks if n in fresh]
@@ -11051,6 +11087,7 @@ async def _evaluate_servers_serial(
             check_wait = bsrv_blind or bsrv_mute
             bad, wait = names_held(st.get("backup_checks"), bad, now, kind="backup_check") if check_wait else (sorted(bad), None)
             fresh, keep = names_step(st.get("backup_checks"), bad, now, wait=wait)
+            look["backup_check"] = (None if check_wait else set(bad), fresh, keep)
             if fresh and cr and cr["enabled"] and _rule_scope_ok(cr, s):
                 shown = ", ".join(fresh[:6]) + (f" и еще {len(fresh) - 6}" if len(fresh) > 6 else "")
                 fires.append(srv_fire(s, "backup_check", cr, {"repos": shown, "names": fresh}))
@@ -11074,6 +11111,7 @@ async def _evaluate_servers_serial(
             mp = bsrv_mirror.copy_problems(mirror_report, now)
             keys, wait = names_held(st.get("backup_mirror"), mp, now, "keys") if "backup_mirror" in blind else (sorted(mp), None)
             fresh, keep = names_step(st.get("backup_mirror"), keys, now, "keys", wait)
+            look["backup_mirror"] = (None if "backup_mirror" in blind else set(keys), fresh, keep)
             if fresh and mr and mr["enabled"] and _rule_scope_ok(mr, s):
                 txt = [t for _l, t in sorted((mp[k] for k in fresh), key=lambda x: -x[0])]
                 fires.append(srv_fire(s, "backup_mirror", mr, {
@@ -11116,6 +11154,7 @@ async def _evaluate_servers_serial(
                                       if r.get("rotation_ok") == 1 and r.get("name") not in skipped})
             names, wait = names_held(was, names, now, fine=fine) if bsrv_wait else (names, None)
             fresh, keep = names_step(st.get("backup_prunes"), names, now, wait=wait)
+            look["backup_prune"] = (None if bsrv_wait else set(cur), fresh, keep)
             if fresh and pr and pr["enabled"] and _rule_scope_ok(pr, s):
                 items = [f"{n} ({shown_now[n]})" for n in fresh]
                 shown = ", ".join(items[:6]) + (f" и еще {len(items) - 6}" if len(items) > 6 else "")
@@ -11146,6 +11185,7 @@ async def _evaluate_servers_serial(
                     apply(s.id, "bsrv_clients", cur_un)
             else:
                 new = [n for n in cur_un if n not in set(known)]
+                look["backup_unmonitored"] = (None if bsrv_blind else set(new), new, None)
                 # выпавшего из списка помним _NAME_AGAIN_S: мигающий клиент новым не считается
                 left = {n: float((st.get("bsrv_clients_gone") or {}).get(n) or now.timestamp())
                         for n in known if n not in set(cur_un)}
@@ -11172,6 +11212,7 @@ async def _evaluate_servers_serial(
             probs, wait = names_held(st.get("backup_repos"), probs, now, kind="backup_repo",
                                      fine=fine) if bsrv_wait else (sorted(probs), None)
             new_names, keep = names_step(st.get("backup_repos"), probs, now, wait=wait)
+            look["backup_repo"] = (None if bsrv_wait else set(probs), new_names, keep)
             repo_ok = rr and rr["enabled"] and _rule_scope_ok(rr, s)
             if new_names and repo_ok:
                 n = len(new_names)

@@ -15,7 +15,7 @@ mute_lifted.
 окончания. За LEAD до конца сборщик продлевает снуз шагами HOLD_STEP и помечает его в
 alert_state["mute_over"]: {ключ: {"at": исходный срок, "ext": до чего продлено, "lvl", "sig"}}
 (у снуза всего сервера - "kinds", "sigs" и "things": уровни и состав видов и то, у чего алерт на каждую
-вещь - контейнеры, юниты в цикле, очереди, OOM). На главной
+вещь - контейнеры, юниты в цикле, очереди, OOM, и "names" - репозитории, копии, Job). На главной
 строка "заглушка кончилась, а проблема есть" с кнопками продлить, насовсем, вернуть. Держится, пока не
 стало хуже (уровень выше или новое в sig - снимается, и алерт идет как обычно; новое - и то, о чем алерт уже
 закрыт и что сломалось снова), и снимается молча, когда проблемы нет GONE. Человек поменял срок или снял снуз - это его решение, пометка уходит. Короткие снузы
@@ -338,6 +338,22 @@ def _mended(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set
     return {**out, "off": off} if off else out
 
 
+def named(snap: dict, look: dict[str, tuple], came: set[str]) -> dict:
+    """Удержание снуза сервера и то, что алертит по именам вне условий (репозитории, Job): "names" - что из
+    этого сломано с начала удержания и не чинилось, "new" - о чем сказали бы без снуза, хотя в names его нет.
+    look - collector.watch_held, came - виды, тревога которых ушла бы. Вид, которого в names нет (удержание
+    начала прежняя версия, источник прочитан впервые), сначала запоминаем: он не новость."""
+    names, new = dict(snap.get("names") or {}), []
+    for k, (broken, fresh, *_) in look.items():
+        if k in names and k in came:
+            # у Job в имени еще и время провала, в журнале и у заглушки его нет
+            new += [f"{k}:{x.partition('@')[0] if k == 'kube_job' else x}" for x in fresh if x not in names[k]]
+        if broken is not None:
+            names[k] = sorted(broken & set(names[k]) if k in names else broken)
+    out = {f: v for f, v in snap.items() if f != "new"}
+    return {**out, "names": names, **({"new": sorted(new)} if new else {})}
+
+
 def forgotten(was: dict | None, now: dict | None) -> list[str]:
     """Вещи ("<вид>:<имя>"), которые удержание снуза сервера за этот тик забыло."""
     a, b = (((x or {}).get(SERVER) or {}) if isinstance(x, dict) else {} for x in (was, now))
@@ -360,7 +376,8 @@ def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]], sure: set[st
                     fresh := set(_sig(conds[k]) or []) - set(sigs or [])):
                 return f"новое: {k} " + ", ".join(sorted(fresh)[:3])
         had = {t for v in (snap.get("things") or {}).values() for t in v or []}
-        fresh = {t for t in sure if t not in had and t not in muted and t.partition(":")[0] not in muted}
+        fresh = {t for t in {*sure, *(snap.get("new") or [])}
+                 if t not in had and t not in muted and t.partition(":")[0] not in muted}
         return "новое: " + ", ".join(sorted(fresh)[:3]) if fresh else ""
     if item(key) or snap.get("pending"):
         return ""
