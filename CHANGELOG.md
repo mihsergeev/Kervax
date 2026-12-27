@@ -4,6 +4,120 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.225] - 2026-12-27
+
+Fixes in the agent, the helpers, the panel, alerts, backups and installation. After updating the panel, update the agents to 2.84 and the helpers listed at the end; the panel update alone does not change the scripts on the nodes. Update the panel before the helpers. With several hundred thousand saved events the first start can take a minute or more: migration 0164 hides secrets in the texts saved earlier.
+
+### Alerts
+
+- After an outage of report intake the panel no longer calls servers down while their agents are still coming back. A server that really went down meanwhile is reported once, a few minutes later.
+- While a server snooze is held by another problem, a repaired problem gets its recovery, containers, queues and restart loops included. If it breaks again, it is reported under the same rules as without a snooze. Trouble that comes and goes no longer ends the snooze while its alert is still open. New backup server and backup copy troubles and failed cluster jobs also end a held server snooze, even if the backup server or the cluster was not answering when the hold began.
+- A held snooze of failed repository checks or of backup copies ends when one more repository or copy breaks.
+- In the outages only mode a disk that is critical again after dropping below the critical line is reported under a held snooze just as without one.
+- Alerts no longer go silent after the clock of the panel is set back.
+- When a server stops being a backup server, its open repository alerts are closed without a recovery message. If the role returns, the repositories are judged afresh.
+- A container that was down when Docker was removed no longer stays "down" on the server card.
+- What is broken now shows when `units-setup` or `diskhealth-setup` has not updated its data for more than a day, and what to check on the server. No message is sent.
+- An alert muted before it could be delivered is no longer lost: if the problem outlives the mute, it is reported. This also covers a higher level, a second item of the same kind, a down site and a new backup client.
+- A chat that never got an alert no longer gets its recovery, including a chat added while the problem was open. If nobody who got the alert would get the recovery (the chat was replaced, the server moved to another group, the webhook address changed), it goes to the new place.
+- A down site behind a silent server is not reported again after a restart of the panel.
+- The restore check alert ends only when the dump it was about has been read again. If that dump can never be checked or is no longer taken, the alert is closed without a recovery message, with the reason in the history.
+- A backup cleanup skipped because of an empty retention policy is no longer reported as working while the helper is silent.
+- New warning: the GPU helper is installed and the server has an NVIDIA card, but no GPU data arrives. It closes when the helper is removed or the card is given to a virtual machine or another driver.
+- A GPU heat alert waits for the card that was hot. If that card cannot be read for an hour while the server is reporting, the alert closes without saying it has cooled, and the next overheating is reported.
+- An alert about a lost GPU closes after three days without GPU data, for example when the helper was removed. Before, it stayed open for good.
+- A disk temperature alert no longer closes as recovered when the sensor of the hot disk stops answering. It waits up to three days, not counting the time the server or the panel was down. Needs agent 2.84.
+
+### Panel and API
+
+- A very large report no longer blocks the panel. Lists in a report now have a limit far above real servers, and the server card says which parts were cut. A cut part is not treated as removed or recovered.
+- When many containers on one server fail at the same time, the panel stays responsive and alerts go out as usual.
+- One server can no longer fill the database: its events, bans and OOM records have a limit, and web error details that arrive within a minute are added up. At the limit the oldest rows are removed and new ones are still written; active bans are always kept.
+- Agent requests with too many values are rejected before they are read.
+- Server graphs and the period report for a month open several times faster.
+- Marks set by two people at the same time (known, fixed, muted) are all kept.
+- Passwords and tokens are now hidden in container start errors, pod and Flux messages and helper errors. The update also cleans the ones already saved. With several hundred thousand saved events it can take a minute or more.
+- A viewer without access to logs still sees why a container failed, but not the command quoted in the error: on the server card, in the alert history and its search, the report, the timeline and private Telegram messages.
+- Accepting several signs of tampering at the same time no longer loses some of them.
+- Graphs of a node with thousands of network interfaces keep disks, temperatures and GPUs.
+- Messages like "401 Unauthorized" and "Required value" stay readable next to words like token and password; a value quoted by a failed field check is hidden.
+- In the scale mode a long database update no longer stops the new scheduler from starting. If a table is busy, the update waits, says in the log which one, and starts over by itself. What the running scheduler writes meanwhile is kept.
+- The timeline line about events that were not recorded one by one is translated into English.
+
+### Interface
+
+- Saving the alert settings no longer erases group chats and escalation settings that someone else changed while the window was open. A chat removed in either place stays removed, and a group's own choice about copies to the main chat is kept.
+- The alert threshold of one queue no longer resets a threshold set in another tab.
+- A panel restart or a lost connection no longer shows the sign-in form. An open page stays, and a page that is loading says what is wrong, retries by itself and lets you sign out.
+- English panel: the remaining items of "What is broken", the API refusals and the alert names in the rules and history are translated.
+- English panel: pages with hundreds of servers no longer freeze for a second or more on every refresh.
+- Failed saves of a snoozed expiry date and of the "I back up these databases myself" checkbox are now reported. A maintenance window says when the list of servers or monitors did not load.
+- The home page no longer says there is nothing to fix while data is still loading.
+- The backup time field shows the whole time with a 12-hour clock, and long names and versions from a node no longer stretch the page.
+- When the weekly restore check could not verify a dump, the panel says so without blaming the lack of time.
+- The panel's security policy now allows forms to be sent only to the panel itself.
+- English panel: notes, alert rule texts and other text typed by people are shown and saved exactly as typed. Default alert texts are shown in English and stay unchanged in the settings until you edit them.
+- English panel: places on the Services page and in mutes, worker failures, the traffic limit, stuck backup transfers, certificate warnings and the lines of the noise report are translated.
+- English panel: "1 restart" instead of "1 restarts", and the same for other counts.
+- English panel: GPU overheating, silent temperature sensors, stopped helper scripts, the reasons an agent did not update and why an alert was closed without a recovery message are translated.
+- Testing a group chat that was removed elsewhere no longer sends anything, even when nothing was changed in the window: it says that the chat is gone. The test result stays with its chat when the list changes.
+- If the panel does not answer when you log out, the sign-in page says that the session was not revoked on the server and how to revoke it.
+- Damaged group chat or escalation settings no longer block saving the alert window.
+- The noise report no longer cuts a line in the middle of brackets.
+- API: `PUT /api/alerts` accepts `routes_was` and `escalation_was`, so that only your changes are applied to the stored settings.
+
+### Agent 2.84
+
+- A disk that hangs no longer stops the reports of the whole server: its temperature sensor is read separately, for no more than two seconds.
+- Free space is checked before an update is downloaded. When there is not enough, the agent says so in the panel and updates as soon as there is room, instead of downloading the file over and over.
+- Sites are checked from the node in parallel, up to eight at a time: one that does not answer no longer holds up the others.
+- When a site is checked past the proxy, the backend is asked for the path the proxy would send (handle_path and uri strip_prefix in Caddy, proxy_pass with a path in nginx, exact locations included), after a redirect too.
+- An infinite value in the metrics of an LLM server no longer stops the report.
+- Data that took hours to collect is no longer shown as fresh.
+- The reason why a pod failed is no longer lost when an alert is rechecked during a report.
+- The size of the panel reply the agent reads is limited.
+
+### Secrets in logs and commands
+
+- The password in a MySQL address of Go programs (user:password@tcp(db:3306)/app) and values after secretKey:, accessKey: and privateKey: are hidden by the agent, the panel and the helpers. The agent also hides a password given to curl or wget, cookies, and passwords in escaped JSON. Migration 0163 cleans what is already saved.
+- Messages such as "invalid cookie: name is empty" are no longer cut.
+- A cookie in a curl header is hidden even without a name, and a semicolon, a pipe, an ampersand or an escaped quote inside quotes no longer leaves the rest of a curl command visible. Migration 0163 also clears it from saved cron mutes, and the mutes keep working.
+
+### Backups
+
+- A full disk no longer leaves the backup helpers with empty files: the env, the scripts, the units and the cron entries are replaced only when the new file is whole.
+- Dump scripts and prune scripts that a full disk had cut short are brought back from the last whole copy with their settings. Paused dumps, a cleanup that is off and a retention set by hand stay as they are. Without a whole copy the panel says so.
+- The logins of the backup server survive a full disk, and a client whose setup failed keeps its old password and goes on with its backups.
+- Old Grafana dump scripts are recognized again, whatever the container is called, and get the fixes.
+- A Redis dump no longer fills the disk of docker: a copy that would not fit is not begun.
+- PostgreSQL databases whose names give the same file name are dumped side by side instead of failing the whole dump.
+- Dumps dated in the future no longer push out the real ones.
+- Setting a backup up with a list of paths keeps the directories of the enabled dumps in it.
+- ClickHouse and RabbitMQ dumps say plainly that they hold the schema or the definitions only, without the data.
+- Your own dump script behind a symbolic link is no longer reported as writable by others when only root can write to it.
+- Backup passwords are accepted in Alpine.
+- After a full disk a cleanup whose retention or on/off state is not known for certain waits for your confirmation instead of running with an older retention. The panel lists it with the steps to take.
+- A damaged cleanup script is shown at once, in the same alert as a cleanup that does not run.
+- A dump whose number of copies to keep is not known is reported and not rotated. Enabling it again from the panel works when its settings are still there.
+- Setting a backup up again on a full disk no longer leaves the server with https and no certificate, or with a script that asks for a removed one.
+- A PostgreSQL dump says which file is of which database also when the database properties cannot be read.
+- When a client setup fails, the panel says what happened to its old password, also after the backup server changed its address or the client timed out.
+- A new backup client can be added when the login file has no newline at its end.
+
+### Installation and operation
+
+- `ops/deploy.sh --rollback` goes back to the last deploy that changed the panel. A later run that was refused or failed to build no longer gets in the way, and it no longer replaces the `:prev` images. After a deploy that failed and went back by itself, `--rollback` changes nothing and tells which version runs; `--rollback-further` goes one version lower. When the images of the wanted version are already gone, both change nothing and tell how to deploy it.
+- quickstart stops with an explanation when COMPOSE_PROJECT_NAME or COMPOSE_FILE is set in the environment and differs from .env. A COMPOSE_FILE from the environment used to be ignored silently.
+- quickstart tells a registry that refused access (usually an old `docker login`) from one that did not answer, and neither is taken for a missing release any more.
+- quickstart says so when Docker could not be installed, and removes the half-written database dump of an upgrade that was killed.
+- The watchdog sends its alarm again when no channel confirmed it: three times in a row, then once an hour, and at once when the network was down. The recovery message follows such an alarm too. A redirect of the webhook now counts as an error.
+- The guide for moving the panel waits for the final start of PostgreSQL before restoring and deletes the copies only after your check. The troubleshooting table explains how a container gets its name back after an upgrade that was cut off.
+- Updated FastAPI, python-dotenv, Vite, the flag icons and the Go image that builds caddy.
+- `ops/panel-pgdump.sh` reports every failure, also when the disk has become read-only or the disk with the log is full.
+- quickstart updates caddy in the compose project it was started in. A caddy first started with COMPOSE_PROJECT_NAME in the environment does not get a second pair of containers.
+
+Helpers to update on the nodes: backup-setup 0.64, backupserver-setup 0.49, cron-setup 0.11, logerr-setup 0.8, queues-setup 0.19, workers-setup 0.17.
+
 ## [1.8.224] - 2026-12-26
 
 Fixes a false alert that 1.8.223 brought. After updating the panel, update backup-setup to 0.63 on the nodes: the panel update alone does not change the scripts there.
