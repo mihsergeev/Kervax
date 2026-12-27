@@ -147,10 +147,10 @@ jobs:
           KERVAX_TEST_PG: postgresql+asyncpg://kervax:kervax@localhost:5432/kervax_tests
         run: |
           sql() { PGPASSWORD=kervax psql -h localhost -U kervax -d kervax -v ON_ERROR_STOP=1 -c "$1"; }
-          # тестовой базе не нужно переживать сбой питания, а схема пересоздается на каждый тест
+          # тестовой базе не нужно переживать сбой питания, а чистится она перед каждым тестом
           for s in fsync synchronous_commit full_page_writes; do sql "alter system set $s = off"; done
           sql 'select pg_reload_conf()'
-          for i in 0 1 2 3; do sql "create database kervax_tests_gw$i"; done
+          sql 'create database kervax_tests' # от нее каждый процесс создает свою (tests/pg_schema.py)
           pytest -q -m pg -n 4
 
   # Проверка «панель не молчит»: рядом с кодом живут списки, написанные руками

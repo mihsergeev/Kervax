@@ -10,6 +10,7 @@ from app import alerts, collector, settings_store
 from app.config import Settings
 from app.db import Base, create_engine_and_factory
 from app.models import NotificationEvent, NotificationStream, Server, TgAlert
+from tests.pg_schema import fresh
 
 pytestmark = pytest.mark.pg
 
@@ -28,8 +29,9 @@ async def panel(tmp_path, monkeypatch):
     engine, factory = create_engine_and_factory(pg or f"sqlite+aiosqlite:///{(tmp_path / 'identity.db').as_posix()}")
     async with engine.begin() as connection:
         if pg:
-            await connection.run_sync(Base.metadata.drop_all)
-        await connection.run_sync(Base.metadata.create_all)
+            await fresh(connection)
+        else:
+            await connection.run_sync(Base.metadata.create_all)
     calls = []
 
     class Response:

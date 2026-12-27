@@ -13,6 +13,7 @@ from app import mute_watch as mw
 from app.alerts import full_text
 from test_alert_mode import node  # noqa: F401 - фикстура
 from test_alert_unheard import _failed_units, _trouble, _why_lifted, n  # noqa: F401
+from tests.pg_schema import fresh
 
 NOW = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
 
@@ -233,8 +234,9 @@ async def _env(tmp_path, monkeypatch, **srv):
     engine, factory = create_engine_and_factory(pg or f"sqlite+aiosqlite:///{(tmp_path / 'mw.db').as_posix()}")
     async with engine.begin() as conn:
         if pg:
-            await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
+            await fresh(conn)
+        else:
+            await conn.run_sync(Base.metadata.create_all)
     async with factory() as s:
         s.add(Server(name="node-a", token_hash="x", enabled=True, backup_not_required=True,
                      cpu_alert_percent=0, mem_alert_percent=0, disk_warn_percent=80, disk_alert_percent=90,

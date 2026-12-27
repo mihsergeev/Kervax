@@ -11,6 +11,7 @@ from sqlalchemy import select
 from app import alert_delivery, alerts, config, parents, tg_bot
 from app.db import Base, create_engine_and_factory
 from app.models import AlertEvent, Check, NotificationDelivery, NotificationEvent, Server, TgAlert, User
+from tests.pg_schema import fresh
 
 pytestmark = pytest.mark.pg
 
@@ -31,8 +32,9 @@ async def panel(tmp_path, monkeypatch):
     app = create_app()
     async with app.state.engine.begin() as connection:
         if pg:
-            await connection.run_sync(Base.metadata.drop_all)
-        await connection.run_sync(Base.metadata.create_all)
+            await fresh(connection)
+        else:
+            await connection.run_sync(Base.metadata.create_all)
     await ensure_admin(app.state.session_factory, config.get_settings())
     factory = app.state.session_factory
     now = datetime.now(timezone.utc)

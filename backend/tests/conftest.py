@@ -8,15 +8,12 @@ import httpx
 import pytest
 
 from app import config
+from tests.pg_schema import fresh, own_database
 
 # bcrypt с рабочей стоимостью - четверть секунды процессора на создание админа и столько же на вход
 # почти в каждом тесте; что панель хеширует с обычной стоимостью, проверяет test_password_cost.py
 _real_gensalt = bcrypt.gensalt
 bcrypt.gensalt = lambda rounds=4, prefix=b"2b": _real_gensalt(4, prefix)
-
-# pytest -n: у каждого процесса своя база <имя>_gw<N>, иначе они пересоздавали бы схему друг другу
-if os.environ.get("KERVAX_TEST_PG") and os.environ.get("PYTEST_XDIST_WORKER"):
-    os.environ["KERVAX_TEST_PG"] += "_" + os.environ["PYTEST_XDIST_WORKER"]
 
 
 @pytest.fixture
@@ -43,7 +40,7 @@ def _empty_sqlite(tmp_path_factory):
 async def client(tmp_path, monkeypatch, _empty_sqlite) -> AsyncIterator[httpx.AsyncClient]:
     # KERVAX_TEST_PG=postgresql+asyncpg://... - те же тесты на PostgreSQL (CI, job migrations):
     # SQLite не ловит aware datetime, JSON-операции и сдвиг sequence после вставки с явным id.
-    # База одна на процесс, и перед каждым тестом схема создается заново
+    # База перед каждым тестом пустая, с -n у каждого процесса своя (pg_schema.py)
     pg = os.environ.get("KERVAX_TEST_PG", "")
     db_path = (tmp_path / "test.db").as_posix()
     monkeypatch.setenv("KERVAX_DB_URL", pg or f"sqlite+aiosqlite:///{db_path}")
@@ -56,7 +53,6 @@ async def client(tmp_path, monkeypatch, _empty_sqlite) -> AsyncIterator[httpx.As
     config.get_settings.cache_clear()
 
     from app.bootstrap import ensure_admin
-    from app.db import Base
     from app import panel_errors
     from app.main import create_app
 
@@ -65,8 +61,7 @@ async def client(tmp_path, monkeypatch, _empty_sqlite) -> AsyncIterator[httpx.As
     app = create_app()
     if pg:
         async with app.state.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
+            await fresh(conn)
     else:
         shutil.copyfile(_empty_sqlite, db_path)
     await ensure_admin(app.state.session_factory, config.get_settings())
@@ -133,16 +128,19 @@ def _servers_added_long_ago(monkeypatch):
 @pytest.fixture(autouse=True)
 def _delivery_own_clock(request, monkeypatch):
     """Тесты доставки ведут свои часы (now в прошлом, повтор через now + 16 минут). Нижняя граница
-    реальным временем в drain (alert_delivery._wall) перенесла бы их в сегодня: выключаем ее.
+    реальным временем в drain (alert_delivery._wall) перенесла бы их в сегодня: выключаем ее. Сколько шла сама
+    отправка, к этим часам не прибавляем: на занятой машине повтор вставал бы позже, чем now + 1 с из теста.
     Тест с меткой wall_clock идет с настоящей границей (долгая стадия сборщика)."""
     if request.node.get_closest_marker("wall_clock"):
         return
     from app import alert_delivery
 
     monkeypatch.setattr(alert_delivery, "_wall", lambda: datetime(2000, 1, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(alert_delivery, "_monotonic", lambda: 0.0)
 
 
 def pytest_configure(config):
+    own_database()
     config.addinivalue_line("markers", "calm: тест с выдержкой отбоя и повторами после отбоя (collector._SETTLE_S)")
     config.addinivalue_line("markers", "wall_clock: drain с нижней границей реальным временем (alert_delivery._wall)")
 

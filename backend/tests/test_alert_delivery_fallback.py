@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from app import alert_delivery, alert_delivery_fallback as fallback, alerts, notification_store as store
 from app.db import Base, create_engine_and_factory
 from app.models import NotificationDelivery as Delivery, NotificationEvent as Event, Server
+from tests.pg_schema import fresh
 
 pytestmark = pytest.mark.pg
 
@@ -29,8 +30,9 @@ async def db(tmp_path):
         pg or f"sqlite+aiosqlite:///{(tmp_path / 'fallback.db').as_posix()}")
     async with engine.begin() as connection:
         if pg:
-            await connection.run_sync(Base.metadata.drop_all)
-        await connection.run_sync(Base.metadata.create_all)
+            await fresh(connection)
+        else:
+            await connection.run_sync(Base.metadata.create_all)
     async with factory() as session:
         session.add(Server(name="Example", token_hash="fixture-source", enabled=True, group_name="example"))
         await session.commit()
