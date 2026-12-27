@@ -150,6 +150,10 @@ class GzipRequestMiddleware:
         body = _gunzip(raw) if packed else raw
         if body is None:
             return await refuse(f"больше {_MAX_DECOMPRESSED >> 20} МБ")
+        if b"\0" in body:
+            # UTF-16 и UTF-32: json их разобрал бы, а подсчет значений ниже видит одни байты. Агент шлет UTF-8, и
+            # нулевого байта в правильном JSON в UTF-8 не бывает
+            return await JSONResponse({"detail": "Тело запроса должно быть в UTF-8"}, status_code=400)(scope, receive, send)
         if why := _too_many(path, body):
             return await refuse(why)
         if body is not raw:
