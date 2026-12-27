@@ -53,7 +53,8 @@ async def test_pg_workers_do_not_send_same_site_recovery_twice(client, monkeypat
         async with factory() as session:
             async with asyncio.timeout(5):
                 while not await session.scalar(text("SELECT EXISTS (SELECT 1 FROM pg_locks "
-                                                   "WHERE locktype = 'advisory' AND NOT granted)")):
+                                                   "WHERE locktype = 'advisory' AND NOT granted AND database = "
+                                                   "(SELECT oid FROM pg_database WHERE datname = current_database()))")):
                     await asyncio.sleep(0.01)
         assert len(sent) == 1
     finally:

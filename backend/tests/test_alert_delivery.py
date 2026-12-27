@@ -13,6 +13,7 @@ from app import alert_delivery, alerts, heartbeat, notification_store as store
 from app.db import Base, create_engine_and_factory
 from app.models import (AppSetting, AlertEvent, NotificationDelivery, NotificationEvent, NotificationStream,
                         NotificationTransport, Server, TgAlert, User)
+from tests.pg_schema import fresh
 
 pytestmark = pytest.mark.pg
 
@@ -74,8 +75,9 @@ async def database(tmp_path):
     engine, factory = create_engine_and_factory(url)
     async with engine.begin() as connection:
         if pg:
-            await connection.run_sync(Base.metadata.drop_all)
-        await connection.run_sync(Base.metadata.create_all)
+            await fresh(connection)
+        else:
+            await connection.run_sync(Base.metadata.create_all)
     # Delivery snapshots refer to real sources. Allocate normally so PostgreSQL
     # sequences also stay valid when a scenario adds another server.
     async with factory() as session:

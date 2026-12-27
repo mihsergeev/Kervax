@@ -14,6 +14,7 @@ from app.config import Settings
 from app.db import Base, create_engine_and_factory
 from app.models import AlertEvent, NotificationDelivery as Delivery, NotificationEvent as Event
 from app.models import NotificationStream as Stream
+from tests.pg_schema import fresh
 
 pytestmark = pytest.mark.pg
 
@@ -31,8 +32,9 @@ async def db(tmp_path):
     engine, factory = create_engine_and_factory(url)
     async with engine.begin() as connection:
         if pg:
-            await connection.run_sync(Base.metadata.drop_all)
-        await connection.run_sync(Base.metadata.create_all)
+            await fresh(connection)
+        else:
+            await connection.run_sync(Base.metadata.create_all)
     yield factory
     await engine.dispose()
 

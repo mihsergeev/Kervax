@@ -133,7 +133,7 @@ jobs:
           KERVAX_TEST_PG: postgresql+asyncpg://kervax:kervax@localhost:5432/kervax_tests
         run: |
           PGPASSWORD=kervax psql -h localhost -U kervax -d kervax -c 'create database kervax_tests'
-          pytest -q -m pg
+          pytest -q -m pg -n auto
 
   # Проверка «панель не молчит»: рядом с кодом живут списки, написанные руками
   # (виды алертов, подписи helper'ов, разделы, переводы). Код уходит вперёд —

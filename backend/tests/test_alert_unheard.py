@@ -73,15 +73,15 @@ async def test_trouble_gathered_under_a_held_snooze_is_told_once(n, what, word):
         n.docker = "exited"
     else:
         n.disk = 97
-    for _ in range(40):
-        quiet += await n.tick(30)
+    for _ in range(20):
+        quiet += await n.tick(60)
     n.at = until - timedelta(minutes=40)
     quiet += await n.run(90)
     assert quiet == [] and "" in (await n.state())["mute_over"]  # снуз кончился и держится сам
     n.unit = True
     out = await n.run(60)
-    for _ in range(48):
-        out += await n.tick(30)
+    for _ in range(24):
+        out += await n.tick(60)
     assert sum("app-worker.service" in x for x in out) == 1, out
     assert sum(word in x for x in out) >= 1, out
     assert len(await n.events()) == 3, await n.events()  # диск, юнит и накопленное
@@ -195,7 +195,8 @@ async def test_flapping_unit_under_a_held_snooze(n):
         out = []
         for _ in range(12):
             for n.unit in (False, True):
-                out += await n.run(57)
+                for _ in range(10):
+                    out += await n.tick(6)
         return [x for x in out if "юнит" in x or "app-worker" in x]
 
     held = await slow()
@@ -1149,8 +1150,8 @@ async def test_long_outage_ends_with_one_reminder(n, monkeypatch):
     await n.run(6)
     d.answer = lambda _t: httpx.ConnectError("x")
     n.raid, n.disk, n.docker = 1, 91, "exited"
-    for _ in range(4 * 24 * 2):
-        await n.tick(30)
+    for _ in range(4 * 12):
+        await n.tick(120)
     before = d.posts
     for _ in range(24):
         await n.tick(30)

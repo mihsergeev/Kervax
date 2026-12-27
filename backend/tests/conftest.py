@@ -7,13 +7,14 @@ import httpx
 import pytest
 
 from app import config
+from tests.pg_schema import fresh, own_database
 
 
 @pytest.fixture
 async def client(tmp_path, monkeypatch) -> AsyncIterator[httpx.AsyncClient]:
     # KERVAX_TEST_PG=postgresql+asyncpg://... - те же тесты на PostgreSQL (CI, job migrations):
     # SQLite не ловит aware datetime, JSON-операции и сдвиг sequence после вставки с явным id.
-    # База одна на прогон, поэтому без -n, и перед каждым тестом схема создается заново
+    # База перед каждым тестом пустая, с -n у каждого процесса своя (pg_schema.py)
     pg = os.environ.get("KERVAX_TEST_PG", "")
     db_path = (tmp_path / "test.db").as_posix()
     monkeypatch.setenv("KERVAX_DB_URL", pg or f"sqlite+aiosqlite:///{db_path}")
@@ -32,8 +33,9 @@ async def client(tmp_path, monkeypatch) -> AsyncIterator[httpx.AsyncClient]:
     app = create_app()
     async with app.state.engine.begin() as conn:
         if pg:
-            await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
+            await fresh(conn)
+        else:
+            await conn.run_sync(Base.metadata.create_all)
     await ensure_admin(app.state.session_factory, config.get_settings())
 
     transport = httpx.ASGITransport(app=app)
@@ -112,6 +114,7 @@ def _delivery_own_clock(request, monkeypatch):
 
 
 def pytest_configure(config):
+    own_database()
     config.addinivalue_line("markers", "calm: тест с выдержкой отбоя и повторами после отбоя (collector._SETTLE_S)")
     config.addinivalue_line("markers", "wall_clock: drain с нижней границей реальным временем (alert_delivery._wall)")
 
