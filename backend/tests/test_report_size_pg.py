@@ -370,5 +370,17 @@ async def test_open_string_is_answered_quickly(client, auth_headers, packed):
     assert r.status_code in (400, 413, 422) and time.process_time() - t0 < 5
 
 
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("code", ["utf-16", "utf-16-le", "utf-32-be"])
+async def test_only_utf8_bodies_are_counted_and_parsed(client, auth_headers, code, packed):
+    """Другую кодировку json понял бы, а подсчет значений - нет: предел был бы обойден."""
+    _, ah = await _server(client, auth_headers, "node-a")
+    head = {"Content-Type": "application/json", **ah, **({"Content-Encoding": "gzip"} if packed else {})}
+    for path, text in (("report", json.dumps(_report())), ("docker-result", '{"id": 1, "ok": true, "output": "\\"", "zz": [' + "[]," * 100_000 + "[]]}")):
+        raw = text.encode(code)
+        r = await client.post(f"/api/agent/{path}", content=gzip.compress(raw, 1) if packed else raw, headers=head)
+        assert r.status_code == 400 and "UTF-8" in r.json()["detail"], (path, r.status_code)
+
+
 def test_listeners_beyond_the_limit_are_not_a_full_list():
     assert report_shape._MAX_LIST[("listen",)] >= listen_watch.TRUNCATED
