@@ -411,6 +411,16 @@ def test_field_check_refusal_is_translated(en_result):
     assert en_result["notFound"] == "File not found"
 
 
+def test_events_not_recorded_one_by_one_are_named_in_english(en_result):
+    from app import timeline
+
+    assert en_result["moreEvents"] == [f"{label}: 1200 more, not recorded one by one" for label in (
+        "new image", "restarted or recreated", "new container", "container removed", "stopped", "started",
+        "port opened", "port closed", "other")]
+    text = (Path(__file__).resolve().parents[2] / "frontend/tests/langText.check.ts").read_text(encoding="utf-8")
+    assert all(f"'{label}'" in text for label in timeline._BEFORE_LABEL.values())
+
+
 def test_backend_field_names_have_labels():
     # поле из 422 называется своей подписью, а не именем из API: и в окне сервера с IP источников
     text = src("api.ts")

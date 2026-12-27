@@ -25,6 +25,7 @@ from app.report_data import count
 MAX_PARTS = 80
 MAX_ITEMS_PART = 600
 MAX_EVENTS = 500
+MAX_RUN = 10_000  # пакетов в одном прогоне: обновление выпуска ОС - 2-4 тысячи
 # строки журнала с паузой не больше этой - один прогон apt
 RUN_GAP = 180
 _ACT = {"install": "install", "upgrade": "upgrade", "remove": "remove", "purge": "remove"}
@@ -133,7 +134,7 @@ async def store_events(session, server, events: list, now: datetime) -> int:
             .order_by(ServerEvent.ts.desc()).limit(1)
         )).scalar_one_or_none()
         if prev is not None:
-            merged = _merge(prev.data if isinstance(prev.data, list) else [], items)
+            merged = _merge(prev.data if isinstance(prev.data, list) else [], items)[:MAX_RUN]
             prev.data, prev.text, prev.n, prev.ts = merged, _text(merged), len(merged), end
             continue
         merged = _merge([], items)

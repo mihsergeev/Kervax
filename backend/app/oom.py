@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import fixed, podnames, report_data, tg_fmt
+from app import fixed, podnames, report_data, row_limit, tg_fmt
 from app.models import OomKill, Server
 
 EXTRA_KEY = "oom"
@@ -203,6 +203,7 @@ async def store(session: AsyncSession, server: Server, extras: dict | None, now:
         session.add(OomKill(server_id=server.id, ts=datetime.fromtimestamp(r["ts"], timezone.utc),
                             key=key, kind=r["kind"], data=data))
         n += 1
+    await row_limit.trim(session, OomKill, server.id, row_limit.KILLS, n)
     _STORED[server.id] = seen
     return n
 

@@ -35,7 +35,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from zoneinfo import ZoneInfo
 
-from app import alert_mode, alerts, geoip, report_data, settings_store, tg_fmt
+from app import alert_mode, alerts, geoip, report_data, row_limit, settings_store, tg_fmt
 from app.models import AppSetting, AutobanBan, BackupCommand, Location, Server
 from app.report_data import count
 
@@ -321,6 +321,9 @@ async def store(session, srv: Server, extras: dict | None, now: datetime) -> Non
         until = r.until if r.until.tzinfo else r.until.replace(tzinfo=timezone.utc)
         r.ended_at = now
         r.end = "expired" if until <= now + timedelta(seconds=120) else (r.end or "gone")
+    # действующие баны (из блока не пропали) остаются, сколько бы их ни было
+    await row_limit.trim(session, AutobanBan, srv.id, row_limit.BANS, len(cur.keys() - have.keys()),
+                         keep=AutobanBan.ended_at.is_(None))
     # блок разобран: его повторы пропускаем. Упавший разбор повторится со следующим отчетом,
     # и пункт "часть отчета не принята" не пропадает до починки блока
     _last_ts[srv.id] = ts

@@ -21,11 +21,12 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 
 from sqlalchemy import delete, or_, select, update
 
 from app import changes as srv_changes
-from app import heartbeat, os_support, report_data, unobserved
+from app import heartbeat, os_support, report_data, row_limit, unobserved
 from app.models import Server, ServerEvent, ServerPackages, TimelineState
 
 log = logging.getLogger("kervax.timeline")
@@ -112,17 +113,20 @@ def snapshot(row, rep: dict) -> dict:
             if unobserved.lost(x) & {"state", "status", "image", "restarts"}:
                 odd.append(str(x["name"]))
                 continue
-            c[str(x["name"])] = {"i": str(x.get("image") or ""), "u": uptime(x.get("status")),
-                                 "r": _i(x.get("restarts")) or 0, "s": str(x.get("state") or "")}
+            c[str(x["name"])] = {"i": str(x.get("image") or "")[:300], "u": uptime(x.get("status")),
+                                 "r": _i(x.get("restarts")) or 0, "s": str(x.get("state") or "")[:40]}
     p = None
     if isinstance(rep.get("listen"), list):
         procs = rep.get("procs") if isinstance(rep.get("procs"), dict) else {}
+        # список сокетов обрезан: чего в нем нет, могло и не закрыться
+        if "listen" in (rep.get("lost") or ()):
+            odd.append("/")
         p = {}
         for x in rep["listen"]:
             port = _i(x.get("port")) if isinstance(x, dict) else None
             if port is None or port <= 0 or port >= _EPHEMERAL:
                 continue
-            key, proc = f"{port}/{x.get('p') or 'tcp'}", str(procs.get(str(port)) or "")
+            key, proc = f"{port}/{x.get('p') or 'tcp'}", str(procs.get(str(port)) or "")[:120]
             if _service(key, proc):
                 p[key] = proc
     upd = rep.get("os_upd") if isinstance(rep.get("os_upd"), dict) else {}
@@ -185,12 +189,19 @@ _OS_UPD = ("k", "kn", "upd", "upd_ts", "rb_ts", "rb_pkgs", "ua", "pkh")
 
 def diff(prev: dict | None, cur: dict, pend: dict) -> tuple[list[dict], dict]:
     """События между снимками и новый подтвержденный снимок. Первый снимок - точка отсчета."""
-    odd = cur.pop("odd", None)
-    if odd and isinstance(cur.get("c"), dict):
+    odd = cur.pop("odd", None) or []
+    if "/" in odd and isinstance(cur.get("p"), dict):
+        was = (prev or {}).get("p")
+        cur["p"] = {**was, **cur["p"]} if isinstance(was, dict) else None  # портов меньше _EPHEMERAL, расти некуда
+    if set(odd) - {"/"} and isinstance(cur.get("c"), dict):
         was = (prev or {}).get("c")
         if isinstance(was, dict):
-            keep = was if "" in odd else odd
-            cur["c"] = {**cur["c"], **{k: was[k] for k in keep if k in was and k not in cur["c"]}}
+            keep = [k for k in (was if "" in odd else odd) if k in was and k not in cur["c"]]
+            left = max(unobserved.HELD_MAX - len(cur["c"]), 0)
+            if len(keep) > left:  # держим не всех: кого забыли, тот не "удален"
+                gone = set(keep[left:])
+                prev = {**prev, "c": {k: v for k, v in was.items() if k not in gone}}
+            cur["c"] = {**cur["c"], **{k: was[k] for k in keep[:left]}}
         else:
             cur["c"] = None  # точка отсчета - только целый список
     if not prev:
@@ -333,6 +344,19 @@ def _dt(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
+# Столько событий одного отчета пишем по отдельности, остальные - строкой "и еще N" на вид. Выкладка на хосте с
+# сотнями контейнеров помещается целиком
+_EVENTS_MAX = 500
+
+
+def _few(events: list[dict]) -> list[dict]:
+    rest: dict[str, list[dict]] = {}
+    for e in events[_EVENTS_MAX:]:
+        rest.setdefault(_BEFORE_LABEL.get(e["kind"], "другое"), []).append(e)
+    return events[:_EVENTS_MAX] + [_ev(es[-1]["ts"], es[0]["cat"], "more", "", f"{label}: и еще {len(es)}, "
+                                       "по отдельности не записаны") for label, es in rest.items()]
+
+
 async def _store(session, sid: int, events: list[dict]) -> None:
     for e in events:
         if e["kind"] == "crash":
@@ -388,17 +412,20 @@ async def track(session_factory, now: datetime) -> int:
                 cur = snapshot(row, rep)
                 pend = dict((st or {}).get("pend") or {})
                 events, snap = diff(prev, cur, pend)
+                if events:
+                    events = _few(events)
                 new_state = {"snap": snap, "pend": pend}
                 # Состояние и события - вместе: записав только состояние, события этого отчета
                 # потеряли бы навсегда. Упало - следующий тик сравнит с прежним снимком
                 async with s.begin_nested():
-                    if st is None:
+                    if row.id not in states:
                         s.add(TimelineState(server_id=row.id, state=new_state))
                     else:
                         await s.execute(update(TimelineState).where(TimelineState.server_id == row.id)
                                         .values(state=new_state))
                     if events:
                         await _store(s, row.id, events)
+                        await row_limit.trim(s, ServerEvent, row.id, row_limit.EVENTS, len(events))
                 total += len(events)
         if _last_prune is None or now - _last_prune > timedelta(hours=1):
             _last_prune = now
@@ -427,60 +454,76 @@ _CHANGE_LABEL = {"key": "SSH-ключи", "user": "пользователи", "s
                  "unit": "юниты", "login": "вход по паролю"}
 
 
+class Before:
+    """Что менялось на сервере за окно, разложенное один раз: у упавших разом контейнеров алерт у
+    каждого свой, а события общие. more - событий было больше _BEFORE_MAX, здесь самые свежие."""
+
+    def __init__(self, events: list[dict], changes_log: list[dict], start: datetime, end: datetime,
+                 more: bool = False) -> None:
+        lo, hi = start.isoformat(), end.isoformat()
+        self.more = more
+        self.mins = max(1, round((end - start).total_seconds() / 60))
+        # подпись -> {объект: что показать}, все от свежих к старым; номер - место в общем порядке
+        self.groups: dict[str, dict[str, tuple[int, str]]] = {}
+        for n, e in enumerate(sorted(events, key=lambda x: x["ts"], reverse=True)):
+            if not (lo <= e["ts"] <= hi) or e["kind"] in _BEFORE_SKIP:
+                continue
+            obj = e.get("obj") or ""
+            label = _BEFORE_LABEL.get(e["kind"])
+            self.groups.setdefault(label or e["text"], {}).setdefault(obj, (n, obj if label else ""))
+        for n, e in enumerate(changes_log or [], len(events)):
+            if not isinstance(e, dict) or not (lo <= str(e.get("ts") or "") <= hi):
+                continue
+            label = f"изменились {_CHANGE_LABEL.get(str(e.get('kind')), 'настройки доступа')}"
+            self.groups.setdefault(label, {}).setdefault("", (n, ""))
+
+    def text(self, exclude_objs: set[str] | frozenset = frozenset(), limit: int = 4) -> str:
+        """Строка "↳ за час до этого: ..." или пусто. Однотипное сворачивается: "перезапущены: a, b
+        и еще 3"."""
+        found: list[tuple[int, str, list[str], int]] = []
+        for label, objs in self.groups.items():
+            out = sum(1 for o in exclude_objs if o and o in objs)
+            left = (v for o, v in objs.items() if not o or o not in exclude_objs)
+            head = list(islice(left, 4))
+            if head:
+                items = [item for _, item in head if item][:3]
+                found.append((head[0][0], label, items, len(objs) - out - ("" in objs)))
+        if not found:
+            return ""
+        found.sort(key=lambda x: x[0])
+        # всего событий больше, чем взяли из базы: сколько еще - известно только снизу
+        rest = "и еще больше" if self.more else "и еще"
+        parts = []
+        for _, label, items, total in found[:limit]:
+            if items:
+                parts.append(f"{label}: {', '.join(items)}" + (f" {rest} {total - 3}" if total > 3 else ""))
+            else:
+                parts.append(label)
+        if len(found) > limit:
+            parts.append(f"{rest} {len(found) - limit}")
+        head = "за час до этого" if self.mins == 60 else f"за {self.mins} мин до этого"
+        return f"↳ {head}: " + "; ".join(parts)
+
+
 def before_text(events: list[dict], changes_log: list[dict], start: datetime, end: datetime,
                 exclude_objs: set[str] | frozenset = frozenset(), limit: int = 4) -> str:
-    """Строка "↳ за час до этого: ..." или пусто. events - строки server_events (dict),
-    changes_log - servers.changes["log"]. Однотипное сворачивается: "перезапущены: a, b и еще 3"."""
-    lo, hi = start.isoformat(), end.isoformat()
-    groups: dict[str, list[str]] = {}
-    order: list[str] = []
-
-    def add(label: str, item: str) -> None:
-        if label not in groups:
-            groups[label] = []
-            order.append(label)
-        if item and item not in groups[label]:
-            groups[label].append(item)
-
-    for e in sorted(events, key=lambda x: x["ts"], reverse=True):
-        if not (lo <= e["ts"] <= hi) or e["kind"] in _BEFORE_SKIP or (e.get("obj") and e["obj"] in exclude_objs):
-            continue
-        if e["kind"] in _BEFORE_LABEL:
-            add(_BEFORE_LABEL[e["kind"]], e["obj"])
-        else:
-            add(e["text"], "")
-    for e in changes_log or []:
-        if not isinstance(e, dict) or not (lo <= str(e.get("ts") or "") <= hi):
-            continue
-        add(f"изменились {_CHANGE_LABEL.get(str(e.get('kind')), 'настройки доступа')}", "")
-    if not order:
-        return ""
-    parts = []
-    for label in order[:limit]:
-        items = groups[label]
-        if items:
-            shown = ", ".join(items[:3]) + (f" и еще {len(items) - 3}" if len(items) > 3 else "")
-            parts.append(f"{label}: {shown}")
-        else:
-            parts.append(label)
-    if len(order) > limit:
-        parts.append(f"и еще {len(order) - limit}")
-    mins = max(1, round((end - start).total_seconds() / 60))
-    head = "за час до этого" if mins == 60 else f"за {mins} мин до этого"
-    return f"↳ {head}: " + "; ".join(parts)
+    """Строка для одного алерта. events - строки server_events (dict), changes_log - servers.changes["log"]."""
+    return Before(events, changes_log, start, end).text(exclude_objs, limit)
 
 
-async def events_between(session, server_ids, start: datetime, end: datetime) -> dict[int, list[dict]]:
-    out: dict[int, list[dict]] = {}
-    ids = list(server_ids)
-    if not ids:
-        return out
-    for e in await session.scalars(
-        select(ServerEvent).where(ServerEvent.server_id.in_(ids), ServerEvent.ts >= start, ServerEvent.ts <= end)
-    ):
-        out.setdefault(e.server_id, []).append(
-            {"ts": _iso(e.ts), "cat": e.cat, "kind": e.kind, "obj": e.obj, "text": e.text})
-    return out
+# столько самых свежих событий сервера читаем для строки "перед этим"
+_BEFORE_MAX = 5000
+
+
+async def before(session, logs: dict[int, list], start: datetime, end: datetime) -> Before:
+    """logs - {сервер: его servers.changes["log"]}."""
+    E = ServerEvent
+    rows = (await session.execute(
+        select(E.ts, E.kind, E.obj, E.text).where(E.server_id.in_(list(logs)), E.ts >= start, E.ts <= end,
+                                                  E.kind.not_in(_BEFORE_SKIP))
+        .order_by(E.ts.desc(), E.id.desc()).limit(_BEFORE_MAX + 1))).all()
+    return Before([{"ts": _iso(ts), "kind": kind, "obj": obj, "text": text} for ts, kind, obj, text in rows[:_BEFORE_MAX]],
+                  [e for log_ in logs.values() for e in log_ or []], start, end, more=len(rows) > _BEFORE_MAX)
 
 
 # --- лента для карточки сервера ----------------------------------------------------------------
@@ -499,7 +542,7 @@ def _alert_line(text: str, name: str) -> str:
 async def view(session, srv, user, since: datetime, until: datetime, tz: str) -> dict:
     """Хронология сервера за [since, until]: свои события, доступ и кроны, алерты, действия в
     панели (только админу - как и сам журнал), окна обслуживания, заметка. Новые сверху."""
-    from app import maint
+    from app import alert_what, alerts, maint
     from app.models import AlertEvent, AuditLog, MaintenanceWindow
 
     out: list[dict] = []
@@ -522,7 +565,8 @@ async def view(session, srv, user, since: datetime, until: datetime, tz: str) ->
                                  AlertEvent.ts >= since, AlertEvent.ts <= until)
         .order_by(AlertEvent.ts.desc()).limit(_VIEW_MAX)
     ):
-        out.append({"ts": _iso(a.ts), "cat": "alert", "kind": a.kind, "text": _alert_line(a.text, srv.name),
+        text = alert_what.for_viewer(a.text, a.kind) if alerts.logs_closed(user) else a.text
+        out.append({"ts": _iso(a.ts), "cat": "alert", "kind": a.kind, "text": _alert_line(text, srv.name),
                     "recovery": bool(a.recovery)})
     if getattr(user, "role", "") == "admin":
         for a in await session.scalars(

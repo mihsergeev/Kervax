@@ -51,7 +51,7 @@ def _log_due(server, at: str) -> bool:
 def dropped(server, paths: list[str]) -> None:
     """Значения отчета, которые прием выбросил из-за формы (app/report_shape.py), - в журнал."""
     if paths and _log_due(server, "shape:" + ",".join(paths[:5])):
-        log.warning("сервер %s: из отчета агента выброшены поля не того вида: %s", getattr(server, "name", "?"),
+        log.warning("сервер %s: из отчета агента выброшены негодные или слишком длинные поля: %s", getattr(server, "name", "?"),
                     ", ".join(paths[:10]))
 
 

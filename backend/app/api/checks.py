@@ -148,7 +148,8 @@ def _drop_secrets_if_moved(check: Check, before: tuple, fields: dict) -> None:
 async def _get_or_404(
     check_id: int, session: SessionDep, user: User | None = None, *, lock: bool = False
 ) -> Check:
-    check = await session.get(Check, check_id, with_for_update=lock)
+    # объект уже мог быть загружен в эту сессию: замок без populate_existing вернул бы его со старыми полями
+    check = await session.get(Check, check_id, with_for_update=lock, populate_existing=lock)
     if check is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Монитор не найден")
     # Монитор вне групп учётки — отвечаем «не найден», а не «запрещено»: иначе
@@ -252,7 +253,7 @@ async def _parent_check(check: Check, session, user) -> None:
     # Serialize changes to trusted assignments with token replacement. Take the server
     # lock before flushing a check, in the same order as the agent report.
     with session.no_autoflush:
-        srv = await session.get(Server, check.parent_server_id, with_for_update=sensitive)
+        srv = await session.get(Server, check.parent_server_id, with_for_update=sensitive, populate_existing=sensitive)
     if srv is None or not group_allowed(user, srv.group_name, "servers"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Такого сервера нет")
     if sensitive:
@@ -269,7 +270,7 @@ async def _check_existing_agent_scope(check: Check, session) -> None:
     parent = probe_scope.trusted_server(check)
     if check.type == "http" and check.probe_local and parent and probe_scope.requires_trusted_server(check):
         with session.no_autoflush:
-            srv = await session.get(Server, parent, with_for_update=True)
+            srv = await session.get(Server, parent, with_for_update=True, populate_existing=True)
         if srv is not None:
             _agent_scope_check(check, srv)
 
@@ -1470,12 +1471,25 @@ async def dns_accept(
 _TAMPER_KEYS = frozenset({"empty", "title", "bot", "dom", "old", "php", "edit", "all"})
 
 
+def _tamper_servers(check: Check) -> set[int]:
+    """Серверы, на которых лежат файлы из признаков взлома этого сайта."""
+    return {int(f.get("sid") or 0) for s in ((check.tamper_state or {}).get("signs") or {}).values()
+            for f in (s.get("files") if isinstance(s, dict) else None) or []}
+
+
 @router.post("/{check_id}/tamper-accept")
 async def tamper_accept(check_id: int, body: dict, user: CurrentUser, session: SessionDep) -> dict:
     """Кнопки признаков взлома (app/tamper.py): "это наше" - домен в базу, "новая норма" -
     страница в базу, "отложить" - версия с дырой на 7 дней, all - Разобрались, все текущее
     как норма. Отбой придет следующим тиком, если признаков не осталось."""
+    # серверы запираем раньше монитора, как прием отчета и проверка изнутри: иначе запросы ждут друг друга
+    check = await _get_or_404(check_id, session, user)
+    held = {sid: await session.get(Server, sid, with_for_update=True, populate_existing=True)
+            for sid in sorted(_tamper_servers(check))}
     check = await _get_or_404(check_id, session, user, lock=True)
+    if not _tamper_servers(check) <= held.keys():
+        # пока ждали замок, проверка нашла файлы еще на одном сервере: его запирать уже поздно
+        raise HTTPException(status.HTTP_409_CONFLICT, "Признаки только что изменились. Обновите монитор и повторите")
     key, arg = str(body.get("key") or ""), str(body.get("arg") or "")
     mode = str(body.get("mode") or "")
     if key not in _TAMPER_KEYS or not check.tamper_state or mode not in ("", "later") or (mode and key == "all"):
@@ -1494,7 +1508,7 @@ async def tamper_accept(check_id: int, body: dict, user: CurrentUser, session: S
         for f in (signs.get(k) or {}).get("files") or []:
             by.setdefault((int(f.get("sid") or 0), str(f.get("root") or "")), []).append(str(f.get("p") or ""))
         for (sid, root), paths in by.items():
-            srv = await session.get(Server, sid)
+            srv = held.get(sid)
             # baseline файлов чужого сервера не трогаем: так можно было спрятать веб-шелл от его группы
             if srv is not None and group_allowed(user, srv.group_name):
                 srv.webfiles = webfiles_mod.accept(srv.webfiles, root, k, paths)

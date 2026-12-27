@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import event, func, null, select, text
+from sqlalchemy import event, func, insert, null, select, text
 
 from app import collector, retention
 from app.api import servers
@@ -149,6 +149,8 @@ async def test_metrics_endpoint_never_loads_rows_on_pg(client, auth_headers, mon
     assert touching
     if PG:
         assert all("GROUP BY" in s or "DISTINCT ON" in s for s in touching), touching
+        # окно читается из таблицы один раз, сколько бы столбцов ни было на графиках
+        assert sum(s.count("FROM server_metrics") for s in touching) == 1
 
 
 # Что прежний расчет в Python переваривал: \u0000 в имени, true/false в числе, имя-число, пустая
@@ -529,3 +531,42 @@ def test_overlap_servers_matches_pairwise():
         ref = [len({o for o, oa, ob in flat if oa < b and ob > a}) for _sid, a, b in flat]
         assert _overlap_servers(flat) == ref
     assert _overlap_servers([(1, t0, t0)]) == [0]
+
+
+async def test_period_report_reads_metrics_once(client, auth_headers):
+    """Простои за период и за прошлый такой же - из одного прохода по метрикам; числа те же, что у двух."""
+    from app.api import report
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    since, prev_since = now - timedelta(days=7), now - timedelta(days=14)
+    # часы молчания (от конца периода назад): через границу периодов, через сутки до нее, целиком в прошлом
+    quiet = {"a": [(166, 170)], "b": [(150, 200)], "c": [(20, 22), (190, 191), (300, 340)], "d": [(330, 400)], **{f"e{i}": [] for i in range(4)}}
+    async with _factory(client)() as s:
+        for name, off in quiet.items():
+            srv = Server(name=name, token_hash=name, last_seen=now, enabled=True)
+            s.add(srv)
+            await s.flush()
+            await s.execute(insert(ServerMetric), [
+                {"server_id": srv.id, "ts": now - timedelta(minutes=m)} for m in range(0, 24 * 60 * 17, 3)
+                if not any(a * 60 < m < b * 60 for a, b in off)])
+        await s.commit()
+    with _Sql(client) as sql:
+        r = await client.get("/api/report?days=7", headers=auth_headers)
+    assert r.status_code == 200, r.text
+    # каждые сутки читаются один раз: два периода и сутки до них
+    assert sum("lag(" in x for x in sql.stmts) == 15
+    async with _factory(client)() as s:
+        srvs = list(await s.scalars(select(Server)))
+        both = await report._metric_gaps(s, srvs, prev_since, now)
+        # то же, что подряд по всем точкам, в том числе через границу суток и через молчавшие целиком сутки
+        want = []
+        for srv in srvs:
+            ts = [report._aware(t) for t in await s.scalars(select(ServerMetric.ts).where(
+                ServerMetric.server_id == srv.id, ServerMetric.ts >= prev_since - timedelta(days=1), ServerMetric.ts < now).order_by(ServerMetric.ts))]
+            want += [(srv.id, a, b) for a, b in zip(ts, ts[1:]) if (b - a).total_seconds() > report._silent_after(srv)]
+        assert sorted(both) == sorted(want) and len(want) >= 5
+        for lo, hi in ((since, now), (prev_since, since)):
+            one = report._offline_gaps(await report._metric_gaps(s, srvs, lo, hi), srvs, lo, hi, now, tail=False)
+            got = report._offline_gaps(both, srvs, lo, hi, now, tail=False)
+            assert {k: sorted(v) for k, v in one[0].items()} == {k: sorted(v) for k, v in got[0].items()}
+            assert one[1] == got[1] and any(one[0].values())

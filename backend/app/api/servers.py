@@ -351,6 +351,11 @@ def _strip_logs(v, depth: int = 0):
         if isinstance(out.get("kern"), dict):
             # строка падения php из журнала ядра у helper'а PHP-FPM (fpm_pools.kern: crash_last)
             out["kern"] = {k: x for k, x in out["kern"].items() if k != "last"}
+        if isinstance(out.get("containers"), list):
+            # ошибка запуска контейнера от докера: причина остается, а команда и пути, которые он в ней цитирует, - нет
+            out["containers"] = [{**c, "err": alert_what.without_quotes(c["err"])}
+                                 if isinstance(c, dict) and isinstance(c.get("err"), str) else c
+                                 for c in out["containers"]]
         if isinstance(out.get("failed"), dict):
             # ошибка упавшей задачи у helper'а очередей (queues): текст исключения с ноды
             out["failed"] = {k: x for k, x in out["failed"].items() if k != "err"}
@@ -358,9 +363,9 @@ def _strip_logs(v, depth: int = 0):
             # ошибка запуска программы у helper'а воркеров (workers, spawnerr)
             out["progs"] = [{k: x for k, x in p.items() if k != "desc"} if isinstance(p, dict) else p
                             for p in out["progs"]]
-        if isinstance(out.get("text"), str) and out.get("kind") in alert_what.LOG_LINE_KINDS:
+        if isinstance(out.get("text"), str) and isinstance(out.get("kind"), str):
             # беда в "Что сломано": строка "↳" у ошибок в логах, упавших задач и воркеров - текст с ноды
-            out["text"] = alert_what.without_log_lines(out["text"])
+            out["text"] = alert_what.for_viewer(out["text"], out["kind"])
         return out
     if isinstance(v, list):
         return [_strip_logs(x, depth + 1) for x in v]
@@ -378,9 +383,9 @@ def _without_logs(o: ServerOut) -> ServerOut:
             setattr(o, name, _strip_logs(val))
     if isinstance(o.mute_live, dict):
         # что сейчас есть под заглушкой: тексты бед, у заглушки всего сервера ("") - всех
-        o.mute_live = {k: {**e, "w": alert_what.without_log_lines(e["w"])}
-                       if isinstance(e, dict) and isinstance(e.get("w"), str) and (k == mute_watch.SERVER or alert_what.log_lines_of(k))
-                       else e for k, e in o.mute_live.items()}
+        o.mute_live = {k: {**e, "w": alert_what.without_quotes(alert_what.without_log_lines(e["w"])) if k == mute_watch.SERVER
+                           else alert_what.for_viewer(e["w"], k)}
+                       if isinstance(e, dict) and isinstance(e.get("w"), str) else e for k, e in o.mute_live.items()}
     return o
 
 
@@ -608,7 +613,7 @@ def _docker_alerts(server: Server) -> dict[str, str]:
 async def _get_or_404(
     server_id: int, session: SessionDep, user: User | None = None, *, lock: bool = False
 ) -> Server:
-    server = await session.get(Server, server_id, with_for_update=lock)
+    server = await session.get(Server, server_id, with_for_update=lock, populate_existing=lock)
     if server is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
     # Нода вне групп учётки — отвечаем «не найден», а не «запрещено»: так по ответу
@@ -2090,7 +2095,7 @@ async def set_server_known(
 ) -> ServerOut:
     """Отметить проблему сервера известной: алерт по ней молчит, пока не станет хуже, а
     когда она уйдет сама, отметка закроется (app/known.py)."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     if kind == "offline":
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "Недоступность так не отмечается: для работ на сервере нужен снуз")
@@ -2113,7 +2118,7 @@ async def set_server_fixed(
     """Починили: алерт закрывается сейчас, счет по окну (перезапуски за сутки, OOM, 5xx) - с
     отметки. Беда по состоянию (диск полон, юнит лежит) еще видна - 409 с тем, что видно, отметки
     нет (app/fixed.py)."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     if kind not in fixed.KINDS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Этот алерт так не закрывается")
     now = datetime.now(timezone.utc)
@@ -2132,7 +2137,7 @@ async def set_server_fixed(
 async def finish_onboard(server_id: int, user: CurrentUser, session: SessionDep) -> ServerOut:
     """Закрыть подключение: что сейчас сломано, на следующем тике станет известной проблемой
     ("было при подключении"), дальше алерты как у всех (app/onboard.py)."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     now = datetime.now(timezone.utc)
     if server.onboard_done_at is None:
         server.onboard_done_at, server.onboard_by = now, user.username
@@ -2147,7 +2152,7 @@ async def drop_server_known(
     server_id: int, kind: str, user: CurrentUser, session: SessionDep
 ) -> ServerOut:
     """Снять отметку: если проблема осталась, алерт уйдет на ближайшем тике."""
-    server = await _get_or_404(server_id, session, user)
+    server = await _get_or_404(server_id, session, user, lock=True)
     cur = dict(server.known_issues or {})
     if cur.pop(kind, None) is not None:
         server.known_issues = cur or None
@@ -2266,7 +2271,7 @@ async def server_timeline(
 async def changes_ack(server_id: int, user: CurrentUser, session: SessionDep) -> ServerOut:
     """Изменения доступа на сервере сделали свои: строка "изменился доступ" уходит с главной.
     Лента остается как есть, новое изменение снова покажется и придет алертом."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     if user.role == "viewer":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Нужны права оператора")
     cur = dict(s.changes or {}) if isinstance(s.changes, dict) else {}
@@ -2283,7 +2288,7 @@ async def changes_ack(server_id: int, user: CurrentUser, session: SessionDep) ->
 async def webfiles_accept(server_id: int, body: dict, user: CurrentUser, session: SessionDep) -> ServerOut:
     """Улики в веб-корне - свои (app/webfiles.py): root - какой корень (пусто - все), key - php или
     пусто (edit - от старых версий панели). Признак уходит, следующая улика снова видна."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     if user.role == "viewer":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Нужны права оператора")
     root, key = str(body.get("root") or ""), str(body.get("key") or "")
@@ -2349,7 +2354,7 @@ async def update_server(
     server_id: int, body: ServerUpdate, user: CurrentUser, session: SessionDep
 ) -> ServerOut:
     fields = body.model_dump(exclude_unset=True)
-    server = await _get_or_404(server_id, session, user, lock="skip_kervax_updates" in fields)
+    server = await _get_or_404(server_id, session, user, lock=True)
     if fields.get("alert_mutes") is not None:
         # форма шлет список целиком: проверяются только добавленные ключи, лежащие - как есть
         fields["alert_mutes"] = mute_limits.check_added(server.alert_mutes, fields["alert_mutes"])
@@ -2717,8 +2722,11 @@ def _by_name(acc: dict | None) -> list:
 async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours: float) -> list[ServerMetricOut]:
     """То же, что _bin_metrics, но бакеты считает PostgreSQL, и в Python приходят готовые точки
     (до ~300), а не строки окна. За 30-90 дней это 43-130 тыс. строк с JSON-столбцами, их разбор
-    занимал секунды event loop, общего с приемом отчетов. SQL ниже собран только из констант."""
-    from sqlalchemy import JSON, BigInteger, text
+    занимал секунды event loop, общего с приемом отчетов. SQL ниже собран только из констант.
+
+    Окно читается из таблицы один раз (w), а все расчеты идут по прочитанному: строки одного сервера лежат
+    вперемешку с остальными, и каждый проход по месяцу - это десятки тысяч чтений с диска."""
+    from sqlalchemy import text
 
     step = _metric_step(hours)
     b = f"floor(extract(epoch FROM ts) / {step})::bigint"
@@ -2741,25 +2749,21 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     await session.execute(text("SET LOCAL jit = off"))
     # None у Python - и SQL NULL, и JSON null
     have = [f"count(*) FILTER (WHERE json_typeof({c}) <> 'null')" for c, _k, _v in _METRIC_PARTS]
-    rows = (await session.execute(text(
-        f"SELECT {b} AS b, {', '.join(f'avg({c})' for c in _METRIC_AVG)}, sum(coalesce(oom_kill, 0)), "
-        f"{', '.join(have)} FROM server_metrics WHERE {w} GROUP BY 1 ORDER BY 1"), p)).all()
-    if not rows:
-        return []
+    # у всех частей одни столбцы: что это, бакет, имя, сырой json, сколько строк, числа
+    parts = [f"SELECT '' AS src, b, NULL::text AS name, NULL::text AS raw, count(*) AS n, "
+             f"ARRAY[{', '.join(f'avg({c})' for c in _METRIC_AVG)}, sum(coalesce(oom_kill, 0)), "
+             f"{', '.join(have)}]::float8[] AS agg FROM w GROUP BY b"]
 
     # по ядрам: среднее i-го ядра по строкам с непустым списком, ядер - как в самом коротком;
     # не число среди них (Python на нем падал) - ядер у точки нет
-    cores: dict[int, list] = {}
-    for bk, _i, v, n_all, n_num in (await session.execute(text(
-        f"WITH r AS MATERIALIZED (SELECT {b} AS b, cpu_cores_pct AS a FROM server_metrics "
-        f"WHERE {w} AND json_typeof(cpu_cores_pct) = 'array'), "
-        "n AS (SELECT b, min(json_array_length(a)) AS n FROM r WHERE json_array_length(a) > 0 GROUP BY b) "
-        f"SELECT r.b, e.i, avg({val('e.v')}), count(*), count({val('e.v')}) "
-        "FROM r JOIN n ON n.b = r.b, json_array_elements(r.a) WITH ORDINALITY AS e(v, i) "
-        "WHERE e.i <= n.n GROUP BY r.b, e.i ORDER BY r.b, e.i"), p)).all():
-        cores.setdefault(bk, []).append(round(v, 1) if n_num == n_all and v is not None else None)
+    parts.append(
+        f"SELECT 'cores', r.b, e.i::text, NULL, count(*), ARRAY[avg({val('e.v')}), count({val('e.v')})]::float8[] "
+        "FROM w r JOIN (SELECT b, min(json_array_length(cpu_cores_pct)) AS n FROM w "
+        "WHERE CASE WHEN json_typeof(cpu_cores_pct) = 'array' THEN json_array_length(cpu_cores_pct) ELSE 0 END > 0 "
+        f"GROUP BY b) n ON n.b = r.b, json_array_elements({arr('r.cpu_cores_pct')}) WITH ORDINALITY AS e(v, i) "
+        "WHERE e.i <= n.n GROUP BY r.b, e.i")
 
-    # Списки по имени - одним запросом: столбец, бакет, имя сырым JSON и по каждому значению сумма
+    # Списки по имени: столбец, бакет, имя сырым JSON и по каждому значению сумма
     # и число. Не объект в списке дает пустую строку и пропускается. Имя раскодирует Python
     # (json.loads), он же сводит имена и отбрасывает пустые, как прежний расчет.
     # \u0000 PostgreSQL не переводит в text и падает на любом разборе полей объекта (json_to_record,
@@ -2768,20 +2772,16 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     width = max(len(v) for _c, _k, v, _n in _METRIC_NAMED)
     lists = [(c, k, v) for c, k, v, _n in _METRIC_NAMED] + list(_METRIC_PARTS)
     nul = "strpos(j.e::text, '\\u0000') > 0"
-    parts = []
     for col, key, vals in lists:
         aggs = []
         for v in vals:
             x = f'x."{v}"'
             aggs.append(f"sum({val(x)}), count({val(x)})")
-        aggs += ["NULL::float8, NULL::bigint"] * (width - len(vals))
         cols = ", ".join(f'"{f}" json' for f in (key, *vals))
-        # OFFSET 0: подзапрос не разворачивается, бакет считается на строку, а не на элемент
         parts.append(
-            f"SELECT '{col}' AS src, m.b, x.\"{key}\"::text AS name, CASE WHEN {nul} THEN j.e::text END AS raw, "
-            f"count(*), {', '.join(aggs)} "
-            f"FROM (SELECT {b} AS b, {col} AS c FROM server_metrics WHERE {w} OFFSET 0) m, "
-            f"json_array_elements({arr('m.c')}) AS j(e), "
+            f"SELECT '{col}', w.b, x.\"{key}\"::text, CASE WHEN {nul} THEN j.e::text END, "
+            f"count(*), ARRAY[{', '.join(aggs)}]::float8[] "
+            f"FROM w, json_array_elements({arr('w.' + col)}) AS j(e), "
             f"json_to_record(CASE WHEN json_typeof(j.e) = 'object' AND NOT {nul} THEN j.e ELSE '{{}}'::json END) "
             f"AS x({cols}) "
             f"WHERE x.\"{key}\" IS NOT NULL OR (json_typeof(j.e) = 'object' AND {nul}) GROUP BY 2, 3, 4")
@@ -2790,8 +2790,30 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
     def num(x) -> float | None:  # как val(): число, true/false - 1/0, прочее мимо
         return float(x) if isinstance(x, (int, float)) else None
 
+    # заполнение по разделам: последний непустой снимок бакета
+    parts.append(
+        "SELECT 'disks', b, NULL, disks::text, 1, NULL FROM (SELECT DISTINCT ON (b) b, disks FROM w "
+        "WHERE CASE WHEN json_typeof(disks) = 'array' THEN json_array_length(disks) ELSE 0 END > 0 "
+        "ORDER BY b, ts DESC, id DESC) d")
+    cols = ", ".join((*_METRIC_AVG, "oom_kill", "cpu_cores_pct", "disks", *spec))
+    got = (await session.execute(text(
+        f"WITH w AS MATERIALIZED (SELECT {b} AS b, id, ts, {cols} FROM server_metrics WHERE {w}) "
+        + " UNION ALL ".join(parts)), p)).all()
+
+    rows: list = []
+    cores: dict[int, list] = {}
+    disks: dict[int, list] = {}
     items: dict[tuple[str, int], dict] = {}
-    for src, bk, name_js, raw, dup, *agg in (await session.execute(text(" UNION ALL ".join(parts)), p)).all():
+    for src, bk, name_js, raw, dup, agg in got:
+        if src == "":
+            rows.append((bk, *agg))
+            continue
+        if src == "cores":
+            cores.setdefault(bk, []).append((int(name_js), agg[0] if agg[1] == dup else None))
+            continue
+        if src == "disks":
+            disks[bk] = json.loads(raw)
+            continue
         try:
             if raw is None:
                 name = json.loads(name_js)
@@ -2811,16 +2833,9 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
             if slot is not None and x is not None:
                 slot[i] += x
 
-    # заполнение по разделам: последний непустой снимок бакета
-    disks = dict((await session.execute(text(
-        f"SELECT DISTINCT ON (1) {b} AS b, disks FROM server_metrics WHERE {w} "
-        "AND CASE WHEN json_typeof(disks) = 'array' THEN json_array_length(disks) ELSE 0 END > 0 "
-        "ORDER BY 1, ts DESC, id DESC"
-    ).columns(b=BigInteger, disks=JSON), p)).all())
-
     out: list[ServerMetricOut] = []
     n_avg = len(_METRIC_AVG)
-    for bk, *vals in rows:
+    for bk, *vals in sorted(rows, key=lambda x: x[0]):
         rec: dict = {c: None if v is None else round(v, 1) for c, v in zip(_METRIC_AVG, vals)}
         rec["oom_kill"] = vals[n_avg] or None
         for col, key, names, nd in _METRIC_NAMED:
@@ -2830,7 +2845,7 @@ async def _metrics_pg(session, server_id: int, lo: datetime, hi: datetime, hours
         for (col, key, names), cnt in zip(_METRIC_PARTS, vals[n_avg + 1:]):
             rec[col] = [{key: name, **{v: round(s[2 * i] / cnt, 1) for i, v in enumerate(names)}}
                         for name, s in _by_name(items.get((col, bk)))] if cnt else None
-        cc = cores.get(bk)
+        cc = [None if v is None else round(v, 1) for _i, v in sorted(cores.get(bk, ()), key=lambda x: x[0])]
         rec["cpu_cores_pct"] = cc if cc and None not in cc else None
         out.append(ServerMetricOut(ts=datetime.fromtimestamp(bk * step, timezone.utc), disks=disks.get(bk), **rec))
     return out
@@ -2905,6 +2920,33 @@ def _mark_failed(server: Server, failed: list[str], now: datetime) -> None:
         server.last_report = uncollected.note(rep, now.timestamp())
 
 
+# Знаков на все списки одной точки графика. Интерфейсы, разделы и диски узла Kubernetes на сотни подов или
+# ZFS на тысячу датасетов - до 100 тысяч; обычный сервер - меньше тысячи
+_POINT_MAX = 192 * 1024
+
+
+def _point_list(items, room: list[int]) -> list | None:
+    """Записи по порядку, пока помещаются в room[0] знаков; не поместилось - на графике этой записи нет."""
+    out = []
+    for x in items:
+        size = len(json.dumps(x)) + 2
+        if size > room[0]:
+            break
+        room[0] -= size
+        out.append(x)
+    return out or None
+
+
+def _short(v, n: int = 300):
+    return v[:n] if isinstance(v, str) else v if isinstance(v, (int, float)) else None
+
+
+# Блок web-rate helper обновляет раз в минуту. Чаще приходит после перепроверки по кнопке: ее минуты
+# прибавляются к прошлой записи, а не пишутся строками
+_WEB_ERR_EVERY = timedelta(seconds=30)
+_WEB_ERR_LOGS = 20
+
+
 async def _store_web_errors(session, server: Server, body, now: datetime) -> None:
     """Минуты с ошибками 5xx - в историю, по логу на строку. Блок хелпер обновляет раз в
     минуту, а агент шлёт его с каждым отчётом: повтор отсекаем по ts блока на ноде."""
@@ -2917,21 +2959,26 @@ async def _store_web_errors(session, server: Server, body, now: datetime) -> Non
            if isinstance(x, dict) and report_data.count(x.get("e5")) > 0]
     if not bad or not src:
         return
-    dup = await session.scalar(
-        select(WebErrorSample.id).where(
-            WebErrorSample.server_id == server.id, WebErrorSample.src_ts == src
-        ).limit(1)
-    )
+    W = WebErrorSample
+    dup = await session.scalar(select(W.id).where(W.server_id == server.id, W.src_ts == src).limit(1))
     if dup is not None:
+        return
+    # недавние записи; опоздавший повтор старого блока в них уже учтен
+    recent = {(r.log, r.label): r for r in await session.scalars(
+        select(W).where(W.server_id == server.id, W.ts > now - _WEB_ERR_EVERY).order_by(W.id))}
+    if any(r.src_ts > src for r in recent.values()):
         return
     kube = getattr(body, "kube", None) or {}
     namespaces = {str(p["ns"]) for p in podnames.inventory({"kube": kube}) if p.get("ns")}
     workloads = kube.get("workloads")
     if isinstance(workloads, list):
         namespaces.update(str(p["ns"]) for p in workloads if isinstance(p, dict) and p.get("ns"))
-    for x in bad[:20]:
-        codes = x.get("c5") if isinstance(x.get("c5"), dict) else None
-        paths = [p for p in (x.get("p5") if isinstance(x.get("p5"), list) else []) if isinstance(p, dict)][:8] or None
+    left = _WEB_ERR_LOGS - len(recent)
+    for x in bad[:_WEB_ERR_LOGS]:
+        codes = {k: report_data.count(n) for k, n in list(x["c5"].items())[:30] if len(k) <= 16} \
+            if isinstance(x.get("c5"), dict) else None
+        paths = [{k: _short(v) for k, v in list(p.items())[:8] if len(k) <= 16}
+                 for p in (x.get("p5") if isinstance(x.get("p5"), list) else []) if isinstance(p, dict)][:8] or None
         lines = [str(v)[:500] for v in (x.get("l5") if isinstance(x.get("l5"), list) else [])
                  if isinstance(v, str)][:5] or None
         # "-" - строки, из которых домен не достался: в сводке "по доменам" это не домен
@@ -2939,13 +2986,39 @@ async def _store_web_errors(session, server: Server, body, now: datetime) -> Non
                  for h in (x.get("hosts") if isinstance(x.get("hosts"), list) else [])
                  if isinstance(h, dict) and h.get("h") and h.get("h") != "-" and report_data.count(h.get("e5")) > 0
                  ][:10] or None
-        session.add(WebErrorSample(
-            server_id=server.id, ts=now, src_ts=src,
-            log=str(x.get("log") or "")[:512], label=web_log_label(x)[:255],
-            e5=report_data.count(x.get("e5")), rpm=report_data.count(x.get("rpm")),
-            codes=codes, paths=paths, lines=lines, hosts=hosts,
-            ups=_web_ups(x, codes, lines, namespaces),
-        ))
+        log, e5 = str(x.get("log") or "")[:512], report_data.count(x.get("e5"))
+        ups, rpm = _web_ups(x, codes, lines, namespaces), report_data.count(x.get("rpm"))
+        label = web_log_label(x)[:255]
+        if was := recent.get((log, label)):
+            was.src_ts, was.e5 = src, min((was.e5 or 0) + e5, report_data.I32)
+            was.rpm = min((was.rpm or 0) + rpm, report_data.I32)
+            was.codes = _add(was.codes, codes)
+            was.paths, was.hosts = _add_named(was.paths, paths, "p", 8), _add_named(was.hosts, hosts, "h", 10)
+            was.ups = _add_named(was.ups, ups, "uk", web_upstream.UP_MAX)
+            was.lines = [*(was.lines or []), *(lines or [])][-10:] or None
+        elif left > 0:
+            left -= 1
+            session.add(W(server_id=server.id, ts=now, src_ts=src, log=log, label=label, e5=e5, rpm=rpm,
+                          codes=codes, paths=paths, lines=lines, hosts=hosts, ups=ups))
+
+
+def _add(a: dict | None, b: dict | None) -> dict | None:
+    """Сумма счетчиков по кодам."""
+    out = dict(a or {})
+    for k, n in (b or {}).items():
+        if k in out or len(out) < 30:
+            out[k] = min(report_data.count(out.get(k)) + n, report_data.I32)
+    return out or None
+
+
+def _add_named(a: list | None, b: list | None, by: str, size: int) -> list | None:
+    """Два списка [{имя, n}] в один: у одинаковых имен (поля by, по букве на поле) числа складываются."""
+    out: dict[tuple, dict] = {}
+    for it in (*(a or []), *(b or [])):
+        k = tuple(str(it.get(f)) for f in by)
+        n = report_data.count(out[k].get("n")) if k in out else 0
+        out[k] = {**out.get(k, {}), **it, "n": min(n + report_data.count(it.get("n")), report_data.I32)}
+    return sorted(out.values(), key=lambda it: -it["n"])[:size] or None
 
 
 def _web_ups(x: dict, codes, lines, namespaces: set[str]) -> list[dict] | None:
@@ -3291,7 +3364,7 @@ async def kube_expiry_ignore(
     """Срок кластера "не нужен, не следить" (старый секрет, который никто не использует) - или
     вернуть его. Отметка привязана к сроку и отпечатку из отчета: обновят секрет - снова следим.
     Сам секрет панель не трогает: она ничего не меняет в кластере."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     now = datetime.now(timezone.utc)
     k = kube_expiry.key({"kind": body.kind, "where": body.where})
     cur = dict(s.kube_expiry_ignored or {})
@@ -3321,7 +3394,7 @@ async def kube_node_ignore(
 ) -> ServerOut:
     """Нода кластера, на которой агент не нужен (чужая, временная), - или вернуть ее в
     подсказку "без агента". Нода остается в списке нод, просто не просит агента."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     names = set(s.kube_node_ignored or [])
     if body.ignored:
         if len(names) >= 1000:
@@ -3535,7 +3608,7 @@ async def custom_backup_ignore(
 ) -> ServerOut:
     """Не отслеживать найденный на ноде бэкап («это не бэкап», «старый скрипт») — или
     вернуть. Задание остаётся видимым в списке, но не алертит и не закрывает покрытие."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     ids = set(s.custom_backup_ignored or [])
     if body.ignored:
         ids.add(body.id)
@@ -3558,7 +3631,7 @@ async def backup_audit_mute(
 ) -> ServerOut:
     """Приглушить/вернуть ОДНУ находку покрытия («этот RabbitMQ бэкапить не нужно»),
     не глуша остальные. Находка остаётся видимой в свёрнутом списке."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     mutes = set(s.backup_audit_mutes or [])
     if body.muted:
         mutes.add(body.key)
@@ -3636,7 +3709,7 @@ async def backup_repo_mute(
 ) -> ServerOut:
     """Заглушить/включить репозиторий бэкап-сервера (разовые/неактуальные) — не считать
     проблемой и не алертить на устаревание."""
-    s = await _get_or_404(server_id, session, user)
+    s = await _get_or_404(server_id, session, user, lock=True)
     mutes = set(s.backup_repo_mutes or [])
     if body.muted:
         mutes.add(body.repo)
@@ -4778,6 +4851,15 @@ async def agent_report(
     if write_metric:
         server.metric_written_at = now
         web_top, web_codes = web_breakdown(body.extras, now, body.clock_unix)
+        # списки точки графика, вместе не больше _POINT_MAX: у имен своя длина, а точка пишется раз в минуту.
+        # Интерфейсы последними: у узла с тысячами виртуальных они заняли бы все место, и на графике не стало
+        # бы дисков, температур и видеокарт
+        room = [_POINT_MAX]
+        pt_disks, pt_devs = _point_list(disks_pct, room), _point_list(body.disk_devs, room)
+        pt_gpu = _point_list(gpu_mod.metric_gpu(body.extras, now, body.clock_unix) or (), room)
+        pt_llm = _point_list(gpu_mod.metric_llm(body.llm) or (), room)
+        pt_ifaces = _point_list(({k: v for k, v in i.items() if k not in _IFACE_TOTALS}
+                                 for i in body.net_ifaces if isinstance(i, dict)), room)
         session.add(
             ServerMetric(
                 server_id=server.id,
@@ -4795,7 +4877,7 @@ async def agent_report(
                 cpu_system=round(body.cpu_system, 1),
                 cpu_iowait=round(body.cpu_iowait, 1),
                 cpu_irq=round(body.cpu_irq, 1),
-                cpu_cores_pct=body.cpu_cores_pct or None,
+                cpu_cores_pct=body.cpu_cores_pct[:4096] or None,
                 cpu_freq=round(body.cpu_freq) if body.cpu_freq else None,
                 cpu_temp=round(body.cpu_temp, 1) if body.cpu_temp is not None else None,
                 cpu_throttle=body.cpu_throttle,
@@ -4807,10 +4889,9 @@ async def agent_report(
                 mem_slab=round(body.mem_slab),
                 mem_dirty=round(body.mem_dirty),
                 mem_writeback=round(body.mem_writeback),
-                disks=disks_pct or None,
-                net_ifaces=[{k: v for k, v in i.items() if k not in _IFACE_TOTALS}
-                            for i in body.net_ifaces if isinstance(i, dict)] or None,
-                disk_devs=body.disk_devs or None,
+                disks=pt_disks,
+                net_ifaces=pt_ifaces,
+                disk_devs=pt_devs,
                 conntrack_count=round(body.conntrack_count),
                 conntrack_max=round(body.conntrack_max),
                 sock_used=round(body.sock_used),
@@ -4821,8 +4902,8 @@ async def agent_report(
                 web_5xx=web_5xx_total(body.extras, now, body.clock_unix),
                 web_top=web_top,
                 web_codes=web_codes,
-                gpu=gpu_mod.metric_gpu(body.extras, now, body.clock_unix),
-                llm=gpu_mod.metric_llm(body.llm),
+                gpu=pt_gpu,
+                llm=pt_llm,
                 ts=now,
             )
         )

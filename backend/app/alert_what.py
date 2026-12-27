@@ -10,6 +10,7 @@
 репозиториев). Ключ для группировки - "что" без чисел: "диск 85%" и "диск 91%" - одна беда.
 """
 
+import html
 import re
 
 WHAT_MAX = 90
@@ -52,6 +53,40 @@ def without_log_lines(text):
         if not st.startswith("↳"):
             out.append(ln)
     return "\n".join(out)
+
+
+# Виды, в тексте которых ошибка запуска контейнера (докер, а у подов kubelet): в ней цитируют команду и пути.
+# Причину учетка без права на логи видит, цитату - нет, как и в карточке сервера
+QUOTE_KINDS = frozenset({"docker_down", "docker_restarts", "kube_pod", "kube_restarts"})
+_QUOTED = re.compile(r'''"(?:\\.|[^"\\])*+(?:"|\\?\Z)|`[^`]*+(?:`|\Z)|(?<!\w)'[^']*+(?:'|\Z)''', re.S)
+_TAG = re.compile(r"(<[^<>]{1,1000}>)")
+
+
+def without_quotes(text, markup: bool = False):
+    """Текст, где вместо процитированного - "...". markup - разметка Telegram: кавычки в тегах не трогаем, в тексте
+    они бывают и как &quot;. Не строка - как есть."""
+    if not isinstance(text, str):
+        return text
+    if not markup:
+        return _QUOTED.sub('"..."', text)
+    parts = _TAG.split(text)
+    for i in range(0, len(parts), 2):
+        plain = html.unescape(parts[i])
+        if (cut := _QUOTED.sub('"..."', plain)) != plain:
+            parts[i] = html.escape(cut, quote=False)
+    return "".join(parts)
+
+
+def quotes_of(kind: str) -> bool:
+    """В тексте вида kind (или заглушки с ключом kind, "docker_down:<имя>") бывает цитата докера."""
+    return re.split("[@:]", str(kind or ""), maxsplit=1)[0] in QUOTE_KINDS
+
+
+def for_viewer(text, kind: str, markup: bool = False):
+    """Текст алерта вида kind для учетки без права на логи: без строк лога и без команды, которую цитирует докер."""
+    if log_lines_of(kind):
+        text = without_log_lines(text)
+    return without_quotes(text, markup) if quotes_of(kind) else text
 
 
 def log_lines_of(kind: str) -> bool:

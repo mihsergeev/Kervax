@@ -1,6 +1,7 @@
 """Маскирование секретов: адреса мониторов в ответах для учетки только для просмотра и строки,
 которые присылают helper'ы ноды (команды кронов, строки логов, ошибки задач и воркеров)."""
 
+import html
 import re
 from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
@@ -258,10 +259,30 @@ def _tail(line: str, a: str, k: str, sep: str) -> tuple[str, int] | None:
     return a[:n - len(w)] + "***", n
 
 
-def _kv_all(s: str) -> str:
+# После двоеточия стоит не значение, а что с ним не так: ответ сервера ("oauth token: 401 Unauthorized") или
+# проверка поля в Kubernetes ("spec.password: Required value"). Только готовые фразы целиком: похожее - скрываем
+_SAID = re.compile(
+    r"(?:(?:4[0-9][0-9]|5[0-9][0-9]) (?:Bad Request|Unauthorized|Payment Required|Forbidden|Not Found|Method Not Allowed"
+    r"|Not Acceptable|Proxy Authentication Required|Request Timeout|Conflict|Gone|Precondition Failed|Too Many Requests"
+    r"|Unprocessable (?:Entity|Content)|Internal Server Error|Not Implemented|Bad Gateway|Service Unavailable"
+    r"|Gateway Timeout)|Required value|Internal error)(?=[,.;:)\]}\"']*(?: |$))|(?:Forbidden|Too long|Too many): ")
+# а эти фразы называют и само значение: оно закрывается, фраза остается
+_SAID_VALUE = re.compile(
+    r"""((?:Invalid|Duplicate|Unsupported) value: |Not found: )("(?:\\.|[^"\\])*+(?:"|\\?\Z)|'[^']*+'?|[{\[].*[}\]]|(?:(?!: ).)++)""", re.S)
+
+
+def _kv_all(s: str, pod: bool = False) -> str:
     out, pos = [], 0
     while m := _KV.search(s, pos):
         k, val = _kv_key(m), m.group(4)
+        if pod and k is not None and m.group(2) == ": " and _SAID.match(s, m.start(4)):
+            out.append(s[pos:m.start(4)])
+            pos = m.start(4)
+            continue
+        if pod and k is not None and m.group(2) == ": " and (v := _SAID_VALUE.match(s, m.start(4))):
+            out.append(s[pos:v.start(2)] + ('"***"' if v.group(2).startswith('"') else "***"))
+            pos = v.end()
+            continue
         # "using password: NO" у MySQL - пароля не было; ***... - уже скрыт
         bare = re.sub(r"""[\\"')}]""", "", val.lower())
         if k is None or (val != "***" and (_KV_EMPTY.match(bare) or bare.startswith("***"))):
@@ -387,12 +408,12 @@ def _flag(m: re.Match, pod: bool) -> str:
     return m.group(1) + "***" + end
 
 
-def _mask(text: Any, pod: bool = False) -> Any:
+def _mask(text: Any, pod: bool = False, limit: int = _MAX_TEXT) -> Any:
     if not isinstance(text, str) or not text:
         return text
-    s = text[:_MAX_TEXT + 1]
+    s = text[:limit + 1]
     s = _CNTRL.sub(" ", s)
-    if len(text) > _MAX_TEXT:
+    if len(text) > limit:
         i = s.rfind(" ")
         if i < 0 and (m := _CUT_SIGN.search(s)):
             i = m.start()
@@ -423,7 +444,7 @@ def _mask(text: Any, pod: bool = False) -> Any:
     s = _FLAG.sub(lambda m: _flag(m, pod), s)
     if pod:
         s = s.replace("\0 ", "")
-    s = _quote_tail(_kv_all(_digest(s)))
+    s = _quote_tail(_kv_all(_digest(s), pod))
     return s.strip(" ")
 
 
@@ -544,13 +565,74 @@ def clean_pod_last(last: Any) -> Any:
     return {k: mask_pod_text(v) if k in _POD_LAST else v for k, v in last.items()}
 
 
+# Тексты ошибок, где бы в отчете ни стояли: докер, не запустивший контейнер (в тексте бывает его команда),
+# под, Flux, база, GPU и остальные helper'ы
+_ERR_FIELDS = frozenset({"err", "error", "msg", "message", "reason", "nvrm", "stderr"})
+
+
+def _mask_errors(rep: dict) -> None:
+    """Бюджет один на отчет: блоков нода может прислать сколько угодно. Кончился - *** вместо текста: пустая
+    ошибка значила бы, что ее нет."""
+    left, seen = [4 * _MAX_ITEMS, 2 * _MAX_CHARS], {}
+    stack: list = [rep]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, list):
+            stack.extend(v for v in x if isinstance(v, (dict, list)))
+            continue
+        for k, v in x.items():
+            if isinstance(v, (dict, list)):
+                stack.append(v)
+            elif k in _ERR_FIELDS and v and isinstance(v, str):
+                if v not in seen:  # у подов одной беды текст один
+                    left[0] -= 1
+                    left[1] -= min(len(v), _MAX_TEXT + 1)
+                    seen[v] = mask_pod_text(v) if left[0] >= 0 and left[1] >= 0 else "***"
+                x[k] = seen[v]
+
+
+# без чего из этого _mask ничего не найдет: подстроки ищутся в десятки раз быстрее самих правил
+_HINTS = ("pass", "pwd", "secret", "token", "key", "auth", "cred", "dsn", "bearer", "basic", "digest", "cookie", "sig",
+          "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_", "glpat", "xox", "sk-", "sk_", "rk_", "kvx_",
+          "hooks", "eyj", "sudo", "vault", "://", "@")
+_HINT = re.compile(r" -[a-z]|[0-9]{6}:")
+
+
+def may_hide(text: str) -> bool:
+    """Стоит ли прогонять текст через маску. Для миграции 0164 - не переименовывать и не удалять."""
+    low = text.lower()
+    return any(x in low for x in _HINTS) or _HINT.search(low) is not None
+
+
+_TEXT_PARTS = re.compile(r"(<[^<>]{1,1000}>|\n)")
+
+
+def mask_message(text: Any, markup: bool = False) -> Any:
+    """Готовый текст алерта: каждая строка через маску, разбивка и теги (markup) на месте. Для миграции 0164 -
+    не переименовывать и не удалять."""
+    if not isinstance(text, str) or not may_hide(text):
+        return text
+    parts = _TEXT_PARTS.split(text) if markup else re.split(r"(\n)", text)
+    for i in range(0, len(parts), 2):  # нечетные - теги и переводы строк
+        s = html.unescape(parts[i]) if markup else parts[i]
+        if not may_hide(s):
+            continue
+        new = _mask(s, pod=True, limit=5000)
+        if new != _CNTRL.sub(" ", s).strip(" "):
+            new = s[:len(s) - len(s.lstrip(" "))] + new + s[len(s.rstrip(" ")):]
+            parts[i] = html.escape(new, quote=False) if markup else new
+    return "".join(parts)
+
+
 def clean_helper_report(rep: dict) -> None:
     """На приеме отчета агента: тексты helper'ов cron, logerr, queues и workers без секретов -
-    helper старой версии на ноде прятал не все. И прошлый запуск подов: агент до 2.83 слал его как
-    есть. Используется миграциями 0159 и 0161 - не переименовывать и не удалять."""
+    helper старой версии на ноде прятал не все. Прошлый запуск подов: агент до 2.83 слал его как
+    есть. И все тексты ошибок (_ERR_FIELDS). Используется миграциями 0159, 0161 и 0164 - не переименовывать
+    и не удалять."""
     if isinstance(rep, dict):
         _walk(rep.get("kube"), ("pods",), tuple(("last", f) for f in _POD_LAST), [_MAX_ITEMS, _MAX_CHARS],
               mask_pod_text)
+        _mask_errors(rep)
     extras = rep.get("extras") if isinstance(rep, dict) else None
     if not isinstance(extras, dict):
         return

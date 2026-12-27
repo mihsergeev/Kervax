@@ -170,6 +170,35 @@ async def test_observer_patch_and_admission_commit_together_before_post(database
     assert (await rows(factory, NotificationDelivery))[0].status == "uncertain"
 
 
+async def test_a_batch_patches_the_observer_once(database, http):
+    """Отметки источника пишутся один раз на пачку: сотни алертов одного сервера не переписывают его состояние
+    сотни раз. Устаревшее наблюдение в набор принятых не входит, сводка входит, только когда принята целиком."""
+    factory, _url = database
+    calls = []
+
+    async def patch(session, complete):
+        calls.append(set(complete))
+
+    def item(n, at=NOW):
+        one = message(1, at=at)
+        one.notice["stream"] = f"server:1:docker_down:app{n}"
+        return one
+
+    accepted = set()
+    batch = [item(n) for n in range(40)]
+    await dispatch(factory, batch, threshold=6, accepted=accepted, on_accept=patch)
+    assert calls == [set(range(40))] and accepted == set(range(40))
+    calls.clear()
+    old = NOW - timedelta(minutes=5)
+    both = item(50)
+    both.parts = [item(51), item(3, at=old)]
+    await dispatch(factory, [item(41), item(2, at=old), both], on_accept=patch)
+    assert calls == [{0}]
+    calls.clear()
+    await dispatch(factory, [item(4, at=old)], on_accept=patch)
+    assert calls == []
+
+
 async def test_connect_timeout_retries_only_after_backoff(database, http):
     factory, _url = database
 

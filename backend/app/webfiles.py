@@ -987,21 +987,29 @@ async def track(session_factory: async_sessionmaker[AsyncSession], now: datetime
     from app import tamper as tamper_mod
     from app.models import Check, Server
     async with session_factory() as s:
-        servers = list(await s.scalars(select(Server)))
+        servers = list(await s.scalars(select(Server).order_by(Server.id)))
         changed = False
         want: list[tuple[str, str, str]] = []
         blocks = {}
         for srv in servers:
             with report_data.apart(srv, STAGE):
                 b = block(srv.last_report or {}, now)
-                new = process(srv.webfiles, b, now) if b is not None else srv.webfiles
+
+                def fresh(b=b, srv=srv) -> dict | None:
+                    new = process(srv.webfiles, b, now) if b is not None else srv.webfiles
+                    if new and any(r.get("wpchk") for r in (new.get("roots") or {}).values()):
+                        new = verify(new, now)
+                    return new
+
+                new = fresh()
                 if b is not None:
                     blocks[srv.id] = b
                 if new and any(r.get("wpchk") for r in (new.get("roots") or {}).values()):
-                    new = verify(new, now)
                     want += [k for k in _want(new["roots"]) if k not in want]
                 if new != srv.webfiles:
-                    srv.webfiles = new
+                    # файлы могли принять, пока шел разбор: пишем от нынешней строки и под ее замком
+                    await s.refresh(srv, ["webfiles"], with_for_update=True)
+                    srv.webfiles = fresh()
                     changed = True
         if changed:
             await s.commit()
@@ -1018,7 +1026,8 @@ async def track(session_factory: async_sessionmaker[AsyncSession], now: datetime
         for srv in servers:
             lk = sorted(loose.get(srv.id, []))
             if srv.webfiles and (srv.webfiles.get("loose") or []) != lk:
-                srv.webfiles = {**srv.webfiles, "loose": lk}
+                await s.refresh(srv, ["webfiles"], with_for_update=True)
+                srv.webfiles = {**(srv.webfiles or {}), "loose": lk}
                 dirty = True
         for c in checks:
             want_c = by_check.get(c.id) or {}

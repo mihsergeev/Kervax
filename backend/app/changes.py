@@ -33,6 +33,9 @@ HOME_HOURS = 24
 
 def snapshot(rep: dict) -> dict | None:
     ch = ((rep or {}).get("extras") or {}).get("changes")
+    # список обрезан приемом: чего в нем нет, могло и не пропасть
+    if any(str(p).startswith("extras.changes.") for p in (rep or {}).get(report_data.INGEST_KEY) or ()):
+        return None
     if not isinstance(ch, dict) or ch.get("v") != 1 or not ch.get("ts"):
         return None
     return ch
@@ -428,7 +431,7 @@ async def track(session_factory: async_sessionmaker[AsyncSession], now: datetime
     _last_track = now
     n = 0
     async with session_factory() as s:
-        servers = list(await s.scalars(select(Server)))
+        servers = list(await s.scalars(select(Server).order_by(Server.id)))
         known: set[str] = set()
         for srv in servers:
             with report_data.apart(srv, STAGE):
@@ -443,6 +446,9 @@ async def track(session_factory: async_sessionmaker[AsyncSession], now: datetime
                 cur = srv.changes if isinstance(srv.changes, dict) else {}
                 if (cur.get("snap") or {}).get("ts") == snap.get("ts"):
                     continue
+                # "это мы" могли нажать, пока шел разбор: дальше - от нынешней строки и под ее замком
+                await s.refresh(srv, ["changes"], with_for_update=True)
+                cur = srv.changes if isinstance(srv.changes, dict) else {}
                 # ключи - до записи снимка: сохраненный кривой ронял бы и known_fps, каждый тик
                 fps = {fp for _u, fp in _keys(snap)}
                 srv.changes = apply_snapshot(cur, snap, now, known, srv)

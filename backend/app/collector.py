@@ -1451,14 +1451,17 @@ _SITE_SAID = {"flaky": "flaky_notified", "ssl": "ssl_alerted_days", "domain": "d
 
 
 async def _with_before(session_factory, msg: "alerts.Msg", s, end: datetime,
-                       exclude: frozenset = frozenset()) -> "alerts.Msg":
-    """Дописывает к алерту, что менялось на сервере за час до сбоя (app/timeline.py)."""
+                       exclude: frozenset = frozenset(), cache: dict | None = None) -> "alerts.Msg":
+    """Дописывает к алерту, что менялось на сервере за час до сбоя (app/timeline.py). cache - на тик:
+    у контейнеров, упавших разом, события одни и те же."""
     try:
-        start = end - timeline_mod.BEFORE
-        async with session_factory() as ses:
-            evs = (await timeline_mod.events_between(ses, [s.id], start, end)).get(s.id, [])
-        ch = s.changes.get("log") if isinstance(getattr(s, "changes", None), dict) else []
-        tail = timeline_mod.before_text(evs, ch or [], start, end, exclude)
+        cache = {} if cache is None else cache
+        what = cache.get((s.id, end))
+        if what is None:
+            ch = s.changes.get("log") if isinstance(getattr(s, "changes", None), dict) else []
+            async with session_factory() as ses:
+                what = cache[(s.id, end)] = await timeline_mod.before(ses, {s.id: ch or []}, end - timeline_mod.BEFORE, end)
+        tail = what.text(exclude)
     except Exception:
         log.warning("не собрал, что менялось перед сбоем на %s", getattr(s, "name", "?"), exc_info=True)
         return msg
@@ -1608,14 +1611,16 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                     try:
                         all_p = set().union(*pids_by.values())
                         b_start = now - timeline_mod.BEFORE
-                        evs = await timeline_mod.events_between(session, all_p, b_start, now)
                         chl = {sid: (ch or {}).get("log") or [] for sid, ch in (await session.execute(
                             select(Server.id, Server.changes).where(Server.id.in_(all_p)))).all()
                             if isinstance(ch, dict)}
+                        tails: dict[frozenset[int], str] = {}  # у сайтов одного сервера строка общая
                         for cid, pids in pids_by.items():
-                            tail = timeline_mod.before_text(
-                                [e for p_ in pids for e in evs.get(p_, [])],
-                                [e for p_ in pids for e in chl.get(p_, [])], b_start, now)
+                            who = frozenset(pids)
+                            if who not in tails:
+                                tails[who] = (await timeline_mod.before(
+                                    session, {p_: chl.get(p_) or [] for p_ in who}, b_start, now)).text()
+                            tail = tails[who]
                             if tail:
                                 before_by[cid] = tail
                     except Exception:
@@ -6406,6 +6411,16 @@ def alert_since(s: Server) -> dict[str, str]:
     return out
 
 
+def docker_state_slim(state: dict) -> dict:
+    """Состояние контейнеров (alert_state["docker"]) без пустых полей (и для миграции 0164). Счетчик перезапусков остается и нулевой:
+    от него считается следующий перезапуск, а без записи первый падавший под снузом был бы "новым"."""
+    out = {}
+    for name, cs in state.items():
+        if isinstance(cs, dict) and (cs := {k: v for k, v in cs.items() if v or k == "rc" and v is not None}):
+            out[name] = cs
+    return out
+
+
 def docker_since(s: Server) -> dict[str, str]:
     """С какого момента лежит каждый упавший контейнер (alert_state["docker"][имя]["down_since"])."""
     out = {}
@@ -8744,6 +8759,24 @@ async def evaluate_servers(session_factory, settings: Settings, now: datetime) -
     await alert_delivery.deferred_drain(session_factory, deferred)
 
 
+_STATE_MAX = 8 * 1024 * 1024
+
+
+def state_fit(s: Server, state: dict) -> dict:
+    """Состояние алертов сервера не тяжелее _STATE_MAX: его читает каждый тик и каждый показ списка. У настоящих
+    серверов это десятки КБ, у узла, который видит кластер на тысячи подов, - единицы МБ. Больше - самые тяжелые
+    счетчики начинаются заново, открытые алерты помнит лента. И для миграции 0164."""
+    sizes = {k: len(json.dumps(v)) for k, v in state.items() if isinstance(v, (dict, list)) and v}
+    total = sum(sizes.values())
+    for k in sorted(sizes, key=sizes.get, reverse=True):
+        if total <= _STATE_MAX:
+            break
+        log.warning("сервер %s: состояние алертов больше %s МБ, раздел %s начат заново", getattr(s, "name", "?"), _STATE_MAX >> 20, k)
+        state = {x: v for x, v in state.items() if x != k}
+        total -= sizes[k]
+    return state
+
+
 async def _evaluate_servers_serial(
     session_factory: async_sessionmaker[AsyncSession], settings: Settings, now: datetime
 ) -> None:
@@ -9043,6 +9076,7 @@ async def _evaluate_servers_serial(
     offline_level: dict[int, int] = {}  # дошло ли молчание до алерта (для app/behind.py)
 
     report_gap = _report_gap(session_factory, now)
+    before_cache: dict = {}  # что менялось перед сбоем (_with_before)
 
     def apply(sid: int, key: str, value: object) -> None:
         cur_by_id[sid][key] = value
@@ -10466,7 +10500,7 @@ async def _evaluate_servers_serial(
                         fires.append(await _with_before(session_factory, srv_fire(
                             s, "docker_down", r_down,
                             {"container": name, "state": state, "policy": policy or "no", "why": why, "_instance": name},
-                        ), s, started or now, frozenset({name})))
+                        ), s, started or now, frozenset({name}), before_cache))
                         cs["alerted_down"] = True
                 else:
                     cs["down_since"] = None
@@ -10483,9 +10517,12 @@ async def _evaluate_servers_serial(
                             inst_closed.append((s, "docker_down", name, "поднялся под заглушкой"))
                         cs["alerted_down"] = False
                 dstate[name] = cs
+            dstate = docker_state_slim(dstate)
             # контейнеры, пропавшие из списка (удалены/пересозданы) — чистим состояние
             nameless = unobserved.nameless(s.last_report or {}, "docker.containers", "name")
-            for gone in [n for n in dstate if n not in seen_names and not nameless]:
+            missing = [n for n in dstate if n not in seen_names]
+            # список неполный: остальных держим, но не без конца - имена в нем могут быть каждый раз новые
+            for gone in missing[max(unobserved.HELD_MAX - len(seen_names), 0):] if nameless else missing:
                 dstate.pop(gone, None)
             for kind, judged_n in judged_c.items():
                 gone_instances((kind,), judged_n, "контейнера больше нет",
@@ -11255,12 +11292,18 @@ async def _evaluate_servers_serial(
                                        grp=(qs.group_name or "")[:255], recovery=True,
                                        text=f"{qs.name}: {settings_store.SERVER_ALERT_KINDS.get(qk, (qk,))[0]} - "
                                             f"закрыто без отбоя, {why}"[:4000]))
+            # Все, кого тик правит, - под замком сразу и по возрастанию id, как везде: отметку, которую человек
+            # ставит в эту же секунду, запись всей колонки затерла бы
+            touched = {x[0] for part in (known_upd, known_add, mute_lift, mute_swap, fixed_upd, kexp_upd) for x in part}
+            held = {sid: await session.get(Server, sid, with_for_update=True)
+                    for sid in sorted(touched | changed_ids | onboard_closed.keys())}
             for sid in sorted(changed_ids):
-                row = await session.get(Server, sid, with_for_update=True)
+                row = held[sid]
                 if row is not None:
-                    row.alert_state = listen_watch.merge_tick(before_by_id[sid], row.alert_state or {}, cur_by_id[sid])
+                    row.alert_state = state_fit(row, listen_watch.merge_tick(
+                        before_by_id[sid], row.alert_state or {}, cur_by_id[sid]))
             for sid, kk, at, new_k, what in known_upd:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 cur = dict((row.known_issues if row is not None else None) or {})
                 if not isinstance(cur.get(kk), dict) or cur[kk].get("at") != at:
                     continue  # отметку успели поменять руками - их версия главнее
@@ -11271,7 +11314,7 @@ async def _evaluate_servers_serial(
                     cur[kk] = new_k
                 row.known_issues = cur or None
             for sid, kk, ent in known_add:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is None:
                     continue
                 cur = dict(row.known_issues or {})
@@ -11279,23 +11322,23 @@ async def _evaluate_servers_serial(
                     cur[kk] = ent
                     row.known_issues = cur
             for sid, made in onboard_closed.items():
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is not None and row.onboard_done_at is None:
                     row.onboard_done_at, row.onboard_by = now, "авто"
                     session.add(AuditLog(username="авто", action="onboard_done", target=row.name[:255],
                                          detail=", ".join(made)))
             for sid, mk, txt in mute_lift:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is not None and mk in (row.alert_mutes or []):
                     # сняли руками раньше нас - в журнал писать нечего
                     row.alert_mutes = [m for m in row.alert_mutes if m != mk]
                     session.add(AuditLog(username="авто", action="mute_lifted", target=row.name[:255], detail=txt))
             for sid, old, new in mute_swap:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 if row is not None and old in (row.alert_mutes or []):
                     row.alert_mutes = list(dict.fromkeys(new if m == old else m for m in row.alert_mutes))
             for sid, fk, at, new_f in fixed_upd:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 cur = dict((row.alert_fixed if row is not None else None) or {})
                 if not isinstance(cur.get(fk), dict) or cur[fk].get("at") != at:
                     continue  # отметку успели поставить заново - их версия главнее
@@ -11305,7 +11348,7 @@ async def _evaluate_servers_serial(
                     cur[fk] = new_f
                 row.alert_fixed = cur or None
             for sid, kk, at, new_e in kexp_upd:
-                row = await session.get(Server, sid)
+                row = held[sid]
                 cur = dict((row.kube_expiry_ignored if row is not None else None) or {})
                 if not isinstance(cur.get(kk), dict) or str(cur[kk].get("at") or "") != at:
                     continue  # отметку успели поменять руками - их версия главнее

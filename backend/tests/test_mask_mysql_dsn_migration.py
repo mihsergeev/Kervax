@@ -1,4 +1,4 @@
-"""Миграция 0163: пароль из адреса MySQL в виде user:pass@tcp(...) и secretKey: уходят из сохраненного -
+"""Миграция 0163 (идет в конце 0164): пароль из адреса MySQL в виде user:pass@tcp(...) и secretKey: уходят из сохраненного -
 из последнего отчета, причин перезапусков и ключей заглушек кронов."""
 import functools
 import importlib.util
@@ -39,7 +39,7 @@ def _migration():
 
 def _run(conn, step="upgrade"):
     with Operations.context(MigrationContext.configure(conn)):
-        getattr(_migration(), step)()
+        getattr(_migration(), "rewrite" if step == "upgrade" else step)()
 
 
 def _rows(conn):

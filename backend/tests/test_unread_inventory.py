@@ -68,7 +68,7 @@ async def test_unread_sources_keep_alerts_and_counters(tmp_path, monkeypatch, un
         assert sent[n:] == []
         assert all(s.alert_state.get(k) for k in kinds)
         assert s.alert_state["docker"]["web"]["alerted_down"] and s.alert_state["docker"]["web"]["down_since"] == down
-        assert s.alert_state["docker"]["worker"]["rc"] == 37 and not s.alert_state["docker"]["worker"]["loops"]
+        assert s.alert_state["docker"]["worker"]["rc"] == 37 and not s.alert_state["docker"]["worker"].get("loops")
         assert s.alert_state["restarts"]["docker:worker"] == {"rc": 37, "ev": []}
         assert s.alert_state["restarts"]["pod:prod/api-0"]["rc"] == 9
     finally:
