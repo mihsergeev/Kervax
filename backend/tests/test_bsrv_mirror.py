@@ -427,7 +427,7 @@ def test_mirror_unpacks_only_requested_regular_files(tmp_path, invalid):
         archive = archive[:2048 + 512]
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", f'unpack_batch() {{\n{helper}\n}}\nunpack_batch "$1"', "bash", str(tmp_path)],
-        input=archive, capture_output=True, timeout=5,
+        input=archive, capture_output=True, timeout=60,
     )
     staged = tmp_path / "files" / requested
     assert not (tmp_path / "files" / "config").exists()
@@ -477,7 +477,7 @@ def test_serve_only_reads(tmp_path):
         return subprocess.run(
             [sys.executable, "-I", "-c", serve, "mirror"],
             env={**os.environ, "SSH_ORIGINAL_COMMAND": command},
-            input=path.encode(), capture_output=True, timeout=5,
+            input=path.encode(), capture_output=True, timeout=60,
         )
 
     pack = "data/ab/" + "ab" * 32

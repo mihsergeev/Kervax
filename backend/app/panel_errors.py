@@ -314,6 +314,7 @@ async def drain() -> None:
     """Дождаться фоновых записей (тесты)."""
     while _tasks:
         await asyncio.gather(*list(_tasks), return_exceptions=True)
+        await asyncio.sleep(0)  # все уже готовы: gather не отдает управление, и discard не сработал бы никогда
 
 
 def reset() -> None:

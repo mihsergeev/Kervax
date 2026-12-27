@@ -1,6 +1,7 @@
 """Журнал ошибок панели (app/panel_errors.py, api/panel_errors.py): что пишется, что нет, как
 складываются дубли, маска секретов, сообщение человека с приложенными ошибками и права."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -482,3 +483,23 @@ def test_invalid_fields_of_cut_response():
     assert "fakep" not in str(fields)
     assert pe.invalid_fields(b'{"detail": "no"}') == ([], "no")
     assert pe.invalid_fields(b"") == ([], "")
+
+
+async def test_drain_ends_when_the_record_is_ready_but_not_forgotten_yet(monkeypatch):
+    done = asyncio.get_running_loop().create_future()
+    pe._tasks.add(done)
+    done.add_done_callback(pe._tasks.discard)
+    done.set_result(None)
+    calls, gather = [], asyncio.gather
+
+    def once(*a, **kw):
+        calls.append(1)
+        assert len(calls) < 5, "drain крутится и не отдает управление"
+        return gather(*a, **kw)
+
+    monkeypatch.setattr(asyncio, "gather", once)
+    try:
+        await pe.drain()
+    finally:
+        pe._tasks.discard(done)
+    assert not pe._tasks
