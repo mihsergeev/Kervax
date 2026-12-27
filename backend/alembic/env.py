@@ -1,9 +1,12 @@
 import asyncio
+import logging
+import time
 from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app import models  # noqa: F401 — регистрирует таблицы в metadata
@@ -16,6 +19,12 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
+
+log = logging.getLogger("alembic.runtime.migration")
+# Замок не отдали (lock_timeout) или двое ждали друг друга: обновление - одна транзакция, она откатилась, можно сначала
+_BUSY = {"55P03", "40P01"}
+_BUSY_FOR = 480  # секунд; меньше start_period в compose.scale.yml
+_PAUSE = 5
 
 
 def run_migrations_offline() -> None:
@@ -40,14 +49,23 @@ async def run_async_migrations() -> None:
     url = get_settings().db_url
     configuration["sqlalchemy.url"] = url
     # Миграция с ALTER TABLE ждет блокировку, пока старый планировщик держит транзакцию, и
-    # без потолка ждала бы вечно, а с ней и выкладка. 10 секунд и ошибка: backend упадет,
-    # docker перезапустит его, и миграция пойдет заново, когда таблицу отпустят
+    # без потолка ждала бы вечно, а с ней и выкладка. 10 секунд, откат и новая попытка здесь же: если
+    # backend упадет, docker compose up бросит ждать его и не запустит планировщик
     extra = {"server_settings": {"lock_timeout": "10s"}} if url.startswith("postgresql") else {}
     connectable = async_engine_from_config(
         configuration, prefix="sqlalchemy.", poolclass=pool.NullPool, connect_args=extra
     )
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
+    until = time.monotonic() + _BUSY_FOR
+    while True:
+        try:
+            async with connectable.connect() as connection:
+                await connection.run_sync(do_run_migrations)
+            break
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) not in _BUSY or time.monotonic() > until:
+                raise
+            log.warning("обновление базы: таблицу держит другой процесс панели, повтор через %s с", _PAUSE)
+            await asyncio.sleep(_PAUSE)
     await connectable.dispose()
 
 
