@@ -100,13 +100,15 @@ def _servers_added_long_ago(monkeypatch):
 @pytest.fixture(autouse=True)
 def _delivery_own_clock(request, monkeypatch):
     """Тесты доставки ведут свои часы (now в прошлом, повтор через now + 16 минут). Нижняя граница
-    реальным временем в drain (alert_delivery._wall) перенесла бы их в сегодня: выключаем ее.
+    реальным временем в drain (alert_delivery._wall) перенесла бы их в сегодня: выключаем ее. Сколько шла сама
+    отправка, к этим часам не прибавляем: на занятой машине повтор вставал бы позже, чем now + 1 с из теста.
     Тест с меткой wall_clock идет с настоящей границей (долгая стадия сборщика)."""
     if request.node.get_closest_marker("wall_clock"):
         return
     from app import alert_delivery
 
     monkeypatch.setattr(alert_delivery, "_wall", lambda: datetime(2000, 1, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(alert_delivery, "_monotonic", lambda: 0.0)
 
 
 def pytest_configure(config):
