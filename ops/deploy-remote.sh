@@ -243,9 +243,17 @@ rollback() {
     [ -n "$mig_before" ] || { note "no known previous migration - rollback is unsafe"; return 1; }
     if [ "$mig_now" != "$mig_before" ]; then
         note "the migration changed: $mig_before -> $mig_now. The old code does not know the new schema,"
-        note "so no automatic rollback. By hand, once it is clear what the migration did:"
-        note "  cd $DIR && docker compose $FILES run --rm --no-deps backend alembic downgrade $mig_before"
-        note "  then: sh $RD/run.sh start rollback"
+        note "so no automatic rollback. By hand, once it is clear what the migration did, as root on $(hostname)"
+        note "(one command, cut short it can be repeated from the start):"
+        # The services stop first: a backend that falls over after its migrations is restarted by docker, and its
+        # `alembic upgrade head` would take the database up again between the downgrade and the old containers.
+        # The downgrade runs in a container of its own. && and </dev/null: pasted as a whole, nothing of it
+        # goes to the stdin of that container or runs after a step that failed.
+        case " $SERVICES " in *" scheduler "*) writers="backend scheduler" ;; *) writers=backend ;; esac
+        note "  cd $DIR &&"
+        note "  docker compose $FILES stop $writers &&"
+        note "  docker compose $FILES run --rm --no-deps -T backend alembic downgrade $mig_before </dev/null &&"
+        note "  sh $RD/run.sh start rollback && sh $RD/run.sh follow rollback"
         return 1
     fi
     failed=""

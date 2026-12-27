@@ -42,7 +42,7 @@ if a[0] == 'inspect':
         from datetime import datetime, timezone
         print(datetime.fromtimestamp(time.time()-1, timezone.utc).isoformat())
         sys.exit(0)
-    if a[-1] == 'kervax-scheduler-1':
+    if a[-1] == 'kervax-scheduler-1' and mode != 'migrates':
         if mode not in ('old-scheduler', 'foreign-scheduler') or (s/'scheduler-gone').exists(): sys.exit(1)
         print('["python","-m","app.scheduler_run"]' if mode == 'old-scheduler' else '["cron","-f"]')
         sys.exit(0)
@@ -86,6 +86,17 @@ elif a[0] == 'compose':
         if mode == 'up-fail' or mode == 'first-up-fail' and n == 1: sys.exit(25)
         if mode in ('changed-schema', 'rollback-db-fail', 'rollback-db-empty'):
             (s/'health').write_text('broken')
+        if mode == 'migrates':  # the new release migrates and falls over, the old one runs only on its own schema
+            new = pathlib.Path('app.txt').read_text() == 'new application'
+            if new: (s/'schema').write_text('0142')
+            (s/'health').write_text('1.8.80' if not new and (s/'schema').read_text() == '0141' else 'broken')
+            (s/'restarting').write_text('backend' if new else '')
+    elif 'stop' in a:
+        if mode == 'migrates': (s/'restarting').write_text('')
+    elif 'run' in a:
+        sys.stdin.read()  # an attached container takes what is typed after the command
+        (s/'schema').write_text(a[-1])
+        if (s/'restarting').read_text(): (s/'schema').write_text('0142')  # docker restarted the new backend meanwhile
 elif a[0] == 'exec':
     if 'validate' in a:
         text = sys.stdin.read()
@@ -111,6 +122,7 @@ elif a[0] == 'exec':
         if mode == 'snapshot-db-fail' or mode == 'rollback-db-fail' and (s/'built').exists(): sys.exit(26)
         if mode == 'snapshot-db-empty' or mode == 'rollback-db-empty' and (s/'built').exists(): sys.exit(0)
         if mode == 'snapshot-db-multiple': print('0141\n0142')
+        elif mode == 'migrates': print((s/'schema').read_text() if (s/'schema').exists() else '0141')
         else: print('0142' if mode == 'changed-schema' and (s/'built').exists() else '0141')
     else:
         version = (s/'health').read_text() if (s/'health').exists() else '1.8.80'
@@ -348,6 +360,41 @@ def test_unknown_or_changed_schema_prevents_container_rollback(deployment, mode)
     assert_protected(deployment)
 
 
+def printed_commands(output):
+    lines = output.split('it can be repeated from the start):\n', 1)[1].splitlines()[:4]
+    assert all(line.startswith('    ') for line in lines), lines
+    return '\n'.join(line.strip() for line in lines) + '\n'
+
+
+@pytest.mark.parametrize('services', ['backend frontend', 'backend scheduler frontend'])
+@pytest.mark.parametrize('shell', ['sh', 'dash', 'bash', 'busybox sh'])
+def test_printed_commands_take_the_panel_back_after_migrations(deployment, tmp_path, shell, services):
+    # the backend that falls over after its migrations is restarted by docker and migrates again: it has to stop first
+    if shutil.which(shell.split()[0]) is None: pytest.skip(f'no {shell}')
+    panel, run, state, env, *_ = deployment
+    params = (run / 'params').read_text().replace("SERVICES='backend frontend'", f"SERVICES='{services}'")
+    (run / 'params').write_text(params)
+    result, status, _ = execute(deployment, 'migrates')
+    assert status == 'failed' and (state / 'schema').read_text() == '0142', result.stdout + result.stderr
+    commands = printed_commands(result.stdout)
+    assert ' stop ' + services.removesuffix(' frontend') + ' &&' in commands
+    fake_systemd(tmp_path / 'bin')
+
+    def paste(text):  # as into a terminal: the shell reads the commands from the stdin they share with it
+        return subprocess.run([*shell.split(), '-s'], input=text, text=True, capture_output=True, timeout=TIMEOUT,
+                              env={**env, 'DEPLOY_FIXTURE_MODE': 'migrates'})
+
+    # cut short after each step, then the whole again; and once more on the panel that is back
+    steps = commands.replace('\n', ' ').split(' && ')
+    for text in (*(' && '.join(steps[:n]) + '\n' for n in range(1, len(steps))), commands, commands):
+        done = paste(text + 'echo after\n')
+        assert done.returncode == 0 and done.stdout.endswith('after\n'), done.stdout + done.stderr
+    assert 'the panel is back on 1.8.80' in done.stdout
+    assert (run / 'rollback.status').read_text().strip() == 'rolled-back'
+    assert ((state / 'schema').read_text(), (state / 'health').read_text()) == ('0141', '1.8.80')
+    assert_old_sources(deployment)
+
+
 def test_success_and_repeat_keep_private_settings_and_report_stderr_progress(deployment):
     panel, run, _, _, _, _ = deployment
     result, status, calls = execute(deployment)
@@ -547,13 +594,19 @@ def prev_tags(state):
     return {name: image for name, image in tags.items() if name.endswith(':prev')}
 
 
+def fake_systemd(bin_dir):
+    # the unit of systemd in the foreground: the test looks at the result, not at the process
+    (bin_dir / 'systemd-run').write_text(
+        '#!/bin/sh\nfor a; do case "$a" in --property=StandardOutput=append:*) log=${a#*append:} ;; esac; done\n'
+        'while case "$1" in -*) true ;; *) false ;; esac; do shift; done\n"$@" >> "$log" 2>&1 < /dev/null\nexit 0\n')
+    (bin_dir / 'systemd-run').chmod(0o755)
+
+
 def roll_back(deployment, tmp_path, mode='', flag='--rollback'):
     panel, _, _, env, *_ = deployment
     bin_dir = tmp_path / 'bin'
-    for name, body in {'ssh': SSH, 'sudo': '#!/bin/sh\nexec "$@"\n',
-                       # the unit of systemd in the foreground: the test looks at the result, not at the process
-                       'systemd-run': '#!/bin/sh\nfor a; do case "$a" in --property=StandardOutput=append:*) log=${a#*append:} ;; esac; done\n'
-                                      'while case "$1" in -*) true ;; *) false ;; esac; do shift; done\n"$@" >> "$log" 2>&1 < /dev/null\nexit 0\n'}.items():
+    fake_systemd(bin_dir)
+    for name, body in {'ssh': SSH, 'sudo': '#!/bin/sh\nexec "$@"\n'}.items():
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     return subprocess.run(['sh', str(DEPLOY), 'panel-a', flag, '--dir', str(panel)],

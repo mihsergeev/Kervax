@@ -353,10 +353,8 @@ line must list the same files you started the panel with.
 
 To leave scale mode, remove the scheduler first (`sudo docker compose rm -sf scheduler`), then take
 `compose.scale.yml` and `compose.ghcr-scale.yml` out of `COMPOSE_FILE` and run
-`sudo docker compose up -d && sudo docker compose up -d --force-recreate frontend`. Once out of
-`COMPOSE_FILE`, the scheduler container is no longer Compose's to stop: it would stay on the old
-release and keep the new one from sending alerts. The frontend is recreated because `ops/deploy.sh`
-takes the set of files from its label: an old label would bring scale mode back.
+`sudo docker compose up -d`. Once out of `COMPOSE_FILE`, the scheduler container is no longer Compose's
+to stop: it would stay on the old release and keep the new one from sending alerts.
 
 ### 5. Check
 
@@ -637,6 +635,7 @@ deploy that fails on the new version goes back by itself. `--rollback` changes n
 which version runs now; `--rollback-further` goes one version lower. The panel keeps the images of one
 version back only: when those of the wanted version are gone, both flags change nothing and say so. Deploy
 that version as usual then, `ops/deploy.sh <host> vX.Y.Z`, as long as the database schema is still the same.
+When the deploy changed the schema, nothing goes back by itself: the script prints the command to run on the server.
 
 The `docker compose pull` is not optional without `KERVAX_VERSION`: `up -d` on its own starts the
 `latest` image already on disk, and the panel stays on the old version without saying a word.

@@ -247,25 +247,42 @@ say "Deploying $REF ($REV), version $VERSION -> $HOST:$DIR"
 # container) rather than assumed: installations differ, and an extra or missing -f recreates
 # the containers without whatever the skipped file describes.
 BEFORE=$(ssh "$HOST" "cd '$DIR' 2>/dev/null || exit 7
-    CF=\$(sudo docker inspect kervax-frontend-1 --format '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}' 2>/dev/null)
+    set_of() { sudo docker inspect \"\$1\" --format '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}' 2>/dev/null; }
+    CF=\$(set_of kervax-frontend-1)
+    BF=\$(set_of kervax-backend-1)
     DBPW=\$(sudo grep '^KERVAX_DB_PASSWORD=' .env 2>/dev/null | cut -d= -f2-)
     # The password goes over stdin: sudo drops the environment, and an argument is visible in ps
     PSQL() { printf '%s\n' \"\$DBPW\" | sudo docker exec -i kervax-db-1 sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -U kervax -d kervax -tAc \"\$1\"' sh \"\$1\"; }
     VER=\$(sudo docker exec kervax-backend-1 python -c 'import urllib.request;print(urllib.request.urlopen(\"http://localhost:8000/api/health\").read().decode())' 2>/dev/null)
     MIG=\$(PSQL 'select version_num from alembic_version' 2>/dev/null | head -1)
     CNT=\$(PSQL 'select (select count(*) from servers), (select count(*) from checks), (select count(*) from users)' 2>/dev/null | head -1)
-    printf '%s\n%s\n%s\n%s\n' \"\$CF\" \"\$VER\" \"\$MIG\" \"\$CNT\"") || die "could not reach $HOST:$DIR"
+    printf '%s\n%s\n%s\n%s\n%s\n' \"\$CF\" \"\$VER\" \"\$MIG\" \"\$CNT\" \"\$BF\"") || die "could not reach $HOST:$DIR"
 
 CONFIG_FILES=$(printf '%s' "$BEFORE" | sed -n 1p)
 VER_BEFORE=$(printf '%s' "$BEFORE" | sed -n 2p)
 MIG_BEFORE=$(printf '%s' "$BEFORE" | sed -n 3p)
 CNT_BEFORE=$(printf '%s' "$BEFORE" | sed -n 4p)
+BACKEND_FILES=$(printf '%s' "$BEFORE" | sed -n 5p)
 if [ -z "$CONFIG_FILES" ]; then
     # No frontend container - typically a run that died halfway. The set then comes from .env
     # (COMPOSE_FILE), so a broken panel can be repaired with the same command
     CONFIG_FILES=$(ssh "$HOST" "sudo sed -n 's/^COMPOSE_FILE=//p' '$DIR/.env'" 2>/dev/null | tr ':' ',' || true)
     [ -n "$CONFIG_FILES" ] || die "could not determine the compose file set on production (no running frontend and no COMPOSE_FILE in .env)"
     warn "the panel is not running - the compose set is taken from COMPOSE_FILE in .env"
+elif [ -n "$BACKEND_FILES" ]; then
+    # Compose recreates only the containers a new set changes. Scale mode is about the backend and the scheduler:
+    # switched on or off, it leaves the frontend with the label of the old set, and the deploy silently took
+    # it back. So these two files go by the backend. All the rest go by the frontend: the caddy overlays are about
+    # it, and a backend recreated by hand without them must not take the panel off its domain.
+    scale_files() { printf '%s\n' "$1" | tr ',' '\n' | grep -E '(^|/)compose\.(ghcr-)?scale\.yml$' || true; }
+    ON=$(scale_files "$BACKEND_FILES")
+    if [ "$ON" != "$(scale_files "$CONFIG_FILES")" ]; then
+        REST=$(printf '%s\n' "$CONFIG_FILES" | tr ',' '\n' | grep -vE '(^|/)compose\.(ghcr-)?scale\.yml$')
+        CONFIG_FILES=$(printf '%s\n%s\n%s\n' "$(printf '%s\n' "$REST" | sed 1q)" "$ON" "$(printf '%s\n' "$REST" | sed 1d)" |
+            grep . | tr '\n' ',' | sed 's/,$//')
+        [ -n "$ON" ] && ON=on || ON=off
+        warn "scale mode was switched $ON without recreating the frontend: the compose set goes by the backend"
+    fi
 fi
 PREV_VERSION=$(printf '%s' "$VER_BEFORE" | sed -n 's/.*"version": *"\([0-9.]*\)".*/\1/p')
 
