@@ -20,6 +20,7 @@ secret_masks.cron_key_form (как cron_watch.resolve; "<команда>" и "<�
 Повтор ничего не меняет; downgrade ничего не делает (вернуть старую маску нельзя и не нужно)."""
 
 import copy
+import functools
 import re
 from datetime import datetime, timezone
 
@@ -28,7 +29,7 @@ from alembic import op
 
 from app.backup_target import clean_report
 from app.queue_watch import where_text
-from app.secret_masks import clean_helper_report, cron_key_form
+from app.secret_masks import clean_helper_report, cron_key_form, same_mask
 
 revision = "0159"
 down_revision = "0158"
@@ -73,6 +74,24 @@ def _resolver(live: list[str]):
             return k
         c = by.get(_same(k)) or set()
         return next(iter(c)) if len(c) == 1 else _same(k)
+    return conv
+
+
+@functools.lru_cache(maxsize=20000)
+def _hides(k: str) -> bool:
+    """Есть ли в ключе что скрыть (а не только лишние кавычки и пробелы)."""
+    cmd = k.partition("|")[2]
+    return cron_key_form(cmd) != same_mask(cmd)
+
+
+def several(convs):
+    """Ключ из записи о нескольких серверах или об удаленном: как у того сервера, где есть такая задача. Ключ, в
+    котором скрывать нечего, остается как есть."""
+    def conv(k):
+        if not isinstance(k, str) or not _hides(k):
+            return k
+        same = _same(k)
+        return next((x for c in convs if (x := c(k)) != same), same)
     return conv
 
 
@@ -139,6 +158,8 @@ def _state(conv, st: dict, src: dict) -> dict:
         if (k == KIND or (isinstance(k, str) and k.startswith(PREFIX))) and isinstance(e, dict) \
                 and isinstance(e.get("sig"), list):
             return {**e, "sig": _sig(conv, e["sig"])}
+        if isinstance(e, dict) and isinstance(e.get("sigs"), dict) and KIND in e["sigs"]:  # снуз всего сервера
+            return {**e, "sigs": {**e["sigs"], KIND: _sig(conv, e["sigs"][KIND])}}
         return e
 
     if isinstance(st.get("mute_live"), dict):
@@ -155,9 +176,11 @@ def _known(conv, ki: dict) -> dict:
     return ki
 
 
-def _undo(convs: dict, sid, u: dict) -> dict:
-    """tg_alerts.undo: "keys" и "mute.keys" - по серверу алерта, "prev" и "added" - по своему серверу."""
-    conv = convs.get(sid, _as_is)
+def _undo(convs: dict, sids: list, u: dict) -> dict:
+    """tg_alerts.undo: "keys" и "mute.keys" - по серверу алерта (у общего о нескольких - по ним всем), "prev" и
+    "added" - по своему серверу."""
+    gone = several([])  # сервер удален
+    conv = convs[sids[0]] if len(sids) == 1 and sids[0] in convs else several([convs[x] for x in sids if x in convs])
     out = dict(u)
     if isinstance(u.get("keys"), list):
         out["keys"] = _uniq([_key(conv, k) for k in u["keys"]])
@@ -167,17 +190,13 @@ def _undo(convs: dict, sid, u: dict) -> dict:
         if isinstance(m.get("keys"), list):
             m["keys"] = _uniq([_key(conv, k) for k in m["keys"]])
         if isinstance(m.get("prev"), dict):
-            m["prev"] = {s: _merge(convs.get(_int(s), _as_is), p, {}) if isinstance(p, dict) else p
+            m["prev"] = {s: _merge(convs.get(_int(s), gone), p, {}) if isinstance(p, dict) else p
                          for s, p in m["prev"].items()}
         if isinstance(m.get("added"), dict):
-            m["added"] = {s: _uniq([_key(convs.get(_int(s), _as_is), k) for k in a]) if isinstance(a, list) else a
+            m["added"] = {s: _uniq([_key(convs.get(_int(s), gone), k) for k in a]) if isinstance(a, list) else a
                           for s, a in m["added"].items()}
         out["mute"] = m
     return out
-
-
-def _as_is(k):
-    return k
 
 
 def _int(v):
@@ -185,6 +204,10 @@ def _int(v):
         return int(v)
     except (TypeError, ValueError):
         return None
+
+
+def _servers(ref) -> list:
+    return [_int(x) for x in ref[len("srv:"):].split(",")] if isinstance(ref, str) and ref.startswith("srv:") else []
 
 
 def upgrade() -> None:
@@ -237,8 +260,7 @@ def upgrade() -> None:
                                            .where(tg.c.id.in_(tids[i:i + BATCH])).order_by(tg.c.id)).all():
             if not isinstance(undo, dict):
                 continue
-            sid = _int(ref[len("srv:"):]) if isinstance(ref, str) and ref.startswith("srv:") else None
-            u = _undo(convs, sid, undo)
+            u = _undo(convs, _servers(ref), undo)
             if u != undo:
                 bind.execute(sa.update(tg).where(tg.c.id == tid).values(undo=u))
 

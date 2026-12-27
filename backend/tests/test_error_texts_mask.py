@@ -215,8 +215,10 @@ def test_ready_message_keeps_its_markup():
 DDL = ("CREATE TABLE servers (id integer PRIMARY KEY, last_report json, alert_state json, alert_mutes json, "
        "alert_snoozes json, known_issues json)",
        "CREATE TABLE timeline_state (server_id integer PRIMARY KEY, state json)",
-       "CREATE TABLE notification_events (id integer PRIMARY KEY, payload json)",
+       "CREATE TABLE notification_events (id integer PRIMARY KEY, stream_key varchar(64), members json, payload json)",
        "CREATE TABLE notification_deliveries (id integer PRIMARY KEY, target json)",
+       "CREATE TABLE notification_streams (key varchar(64) PRIMARY KEY, members json)",
+       "CREATE TABLE audit_log (id integer PRIMARY KEY, action varchar(48), detail text)",
        "CREATE TABLE alert_events (id integer PRIMARY KEY, kind varchar(40), section varchar(20), text text)",
        "CREATE TABLE tg_alerts (id integer PRIMARY KEY, kind varchar(40), ref varchar(64), text text, undo json)")
 
@@ -360,7 +362,9 @@ async def test_migration_keeps_what_the_scheduler_writes_meanwhile(client, auth_
 # сборщик берет два сервера по возрастанию, хронология пишет строки как придется, чистка очереди - доставку, потом событие
 PAIRS = {"servers": ("SELECT id FROM servers WHERE id = :a FOR UPDATE", "SELECT id FROM servers WHERE id = :b FOR UPDATE"),
          "timeline": ("UPDATE timeline_state SET state = '{}' WHERE server_id = :b", "UPDATE timeline_state SET state = '{}' WHERE server_id = :a"),
-         "queue": ("SELECT id FROM notification_deliveries FOR UPDATE", "SELECT id FROM notification_events FOR UPDATE")}
+         "queue": ("SELECT id FROM notification_deliveries FOR UPDATE", "SELECT id FROM notification_events FOR UPDATE"),
+         "streams": ("SELECT key FROM notification_streams WHERE key = 't' FOR UPDATE", "UPDATE notification_streams SET level = 3 WHERE key = 's'"),
+         "admission": ("UPDATE notification_streams SET level = 3 WHERE key = 't'", "SELECT id FROM servers WHERE id = :a FOR UPDATE")}
 
 
 @pytest.mark.pg
@@ -380,7 +384,7 @@ async def test_migration_and_the_scheduler_do_not_wait_for_each_other(client, au
         (await s.get(Server, ids[0])).alert_state = {"mute_live": {"docker_down": {"on": 1, "w": ERR}}}
         big = {"snap": {"c": {str(i): {"i": "x"} for i in range(30_000)}, "p": {}}, "pend": {}}
         s.add_all([TimelineState(server_id=i, state=big) for i in ids])
-        s.add_all([NotificationStream(key="s", observed_at=now), NotificationTransport(key="t")])
+        s.add_all([*(NotificationStream(key=k, observed_at=now, members=[f"root|/srv/x --password {S}|level:1"]) for k in "st"), NotificationTransport(key="t")])
         await s.flush()
         ev = NotificationEvent(stream_key="s", seq=1, episode=1, phase="fire", level=2, members=[], occurred_at=now, updated_at=now,
                                payload={"message": {"text": ERR, "section": "servers", "kind": "docker_down"}})
