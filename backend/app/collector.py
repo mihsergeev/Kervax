@@ -9787,7 +9787,7 @@ async def _evaluate_servers_serial(
                                                      recovery=True, group=s.group_name or ""))
                 rec_apply.extend((s.id, k, v) for k, v in _closed_tail(key, st))
             if talking and report_fresh and mute_watch.SERVER in (st.get(mute_watch.OVER) or {}):
-                watch_held(s, st, mutes, blind, warm)
+                watch_held(s, st, mute_watch.SERVER, mutes, blind, warm)
             return
         # Бессрочный мьют поломки диска держится, пока диск не заменят (app/disk_mute.py). Снят -
         # в этом же тике алерт идет как без мьюта: состояние с нуля, все, что осталось сломанным
@@ -10937,25 +10937,33 @@ async def _evaluate_servers_serial(
                 apply(s.id, "queues_since", qsince or None)
 
         backup_server_alerts(s, st, mutes, blind, online_now, report_fresh, {})
+        for mk in mute_watch.NAMED_HELD:
+            if talking and report_fresh and mk in (st.get(mute_watch.OVER) or {}) \
+                    and mk not in svc_mute and mk not in (s.alert_mutes or []):
+                watch_held(s, st, mk, set(mute_watch.NAMED) - {mk}, blind, warm)
 
-    def watch_held(s: Server, st: dict, mutes: set[str], blind: set[str], warm: bool) -> None:
-        """Удержанный снуз сервера и то, что алертит по именам вне условий: репозитории бэкап-сервера, копии,
-        Job кластера. Те же проверки, что без снуза, со всеми выдержками и отбоями, но новая тревога не
-        уходит, а снимает снуз (следующим тиком, mute_watch.worse)."""
+    def watch_held(s: Server, st: dict, held_key: str, mutes: set[str], blind: set[str], warm: bool) -> None:
+        """Удержанный снуз сервера (или вида, mute_watch.NAMED_HELD) и то, что алертит по именам вне условий:
+        репозитории бэкап-сервера, копии, Job кластера. Те же проверки, что без снуза, со всеми выдержками и
+        отбоями, но новая тревога не уходит, а снимает снуз (следующим тиком, mute_watch.worse). Под снузом
+        вида и отбой ждет его конца, как до удержания. mutes - какие виды не смотреть."""
         look: dict[str, tuple[set[str] | None, list[str], dict | None]] = {}
-        at, to = len(fires), len(fire_apply)
-        kube_job_alerts(s, st, mutes, blind, warm, True, True, look)
+        at, to, back, back_to = len(fires), len(fire_apply), len(recoveries), len(rec_apply)
+        if not held_key:
+            kube_job_alerts(s, st, mutes, blind, warm, True, True, look)
         backup_server_alerts(s, st, mutes, blind, True, True, look)
         came = {m.kind for m in fires[at:]}
         del fires[at:], fire_apply[to:]
+        if held_key:
+            del recoveries[back:], rec_apply[back_to:]
         for kind in came:  # починенное забываем и рядом с тем, о чем не сказали: сломается снова - скажут
             if (keep := look[kind][2]) and keep != st.get(key := _BSRV_STATE.get(kind, kind)):
                 apply(s.id, key, keep)
         came = {k for k in came if not alert_mode.quiet(alert_mode.of(s), k, 3, {})}
         over = st[mute_watch.OVER]
-        held = mute_watch.named(over[mute_watch.SERVER], look, came)
-        if held != over[mute_watch.SERVER]:
-            apply(s.id, mute_watch.OVER, {**over, mute_watch.SERVER: held})
+        held = mute_watch.named(over[held_key], look, came, (held_key,) if held_key else mute_watch.NAMED)
+        if held != over[held_key]:
+            apply(s.id, mute_watch.OVER, {**over, held_key: held})
 
     def kube_job_alerts(s: Server, st: dict, mutes: set[str], blind: set[str], warm: bool, talking: bool,
                         report_fresh: bool, look: dict) -> None:

@@ -23,6 +23,7 @@ async def _terminate_holder(observer) -> None:
     """Рестарт базы для держателя: его сессию закрыл сервер."""
     async with observer() as session:
         pids = (await session.execute(text(
+            # pg_locks показывает и соседние базы: у каждого процесса pytest -n своя
             "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
             "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"))).scalars().all()
         assert len(pids) == 1, pids
