@@ -37,6 +37,7 @@ Fixes in the agent, the helpers, the panel, alerts, backups and installation. Af
 - Server graphs and the period report for a month open several times faster.
 - Marks set by two people at the same time (known, fixed, muted) are all kept.
 - Passwords and tokens are now hidden in container start errors, pod and Flux messages and helper errors. The update also cleans the ones already saved. With several hundred thousand saved events it can take a minute or more.
+- Passwords in cron commands are now also removed from saved notifications and the action log; an alert that was open before the update stays the same alert.
 - A viewer without access to logs still sees why a container failed, but not the command quoted in the error: on the server card, in the alert history and its search, the report, the timeline and private Telegram messages.
 - Accepting several signs of tampering at the same time no longer loses some of them.
 - Graphs of a node with thousands of network interfaces keep disks, temperatures and GPUs.
