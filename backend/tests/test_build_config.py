@@ -106,6 +106,8 @@ def test_backend_without_scale_has_no_health_check(name):
     # healthcheck дает starting, и обновление с KERVAX_AGENT_SOURCE_GUARD=1 уходит в откат
     assert "healthcheck" not in (_compose(name).get("backend") or {})
     assert "healthcheck" in _compose("compose.scale.yml")["backend"]
+    # миграция большой базы идет до первого ответа: без запаса up -d не дождался бы и не запустил планировщик
+    assert _compose("compose.scale.yml")["backend"]["healthcheck"]["start_period"] == "10m"
 
 
 def test_both_images_get_the_week_of_os_packages():

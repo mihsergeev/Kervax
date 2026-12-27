@@ -287,8 +287,10 @@ def _check(conn) -> None:
 
 @pytest.mark.pg
 @pytest.mark.skipif(not os.getenv("KERVAX_TEST_PG"), reason="PostgreSQL: KERVAX_TEST_PG")
-async def test_migration_keeps_what_the_scheduler_writes_meanwhile(client, auth_headers):
-    """Режим scale: пока обновляется база, прежний планировщик пишет. Его запись остается, и секретов в ней нет."""
+@pytest.mark.parametrize("held", ["event", "server"])
+async def test_migration_keeps_what_the_scheduler_writes_meanwhile(client, auth_headers, held):
+    """Режим scale: пока обновляется база, прежний планировщик пишет. Его запись остается, и секретов в ней нет - ни
+    в исправленных строках, ни в новых, которые стали видны, пока миграция ждала строку истории или сервер."""
     from datetime import datetime, timezone
 
     from sqlalchemy.ext.asyncio import create_async_engine
@@ -323,8 +325,13 @@ async def test_migration_keeps_what_the_scheduler_writes_meanwhile(client, auth_
     try:
         async with factory() as s:
             srv = await s.get(Server, sid, with_for_update=True)
-            fill(srv, await s.get(TimelineState, sid), await s.get(AlertEvent, eid), "fresh")
+            ev = await s.get(AlertEvent, eid) if held == "event" else AlertEvent(kind="docker_down", section="servers", ts=now)
+            fill(srv, await s.get(TimelineState, sid), ev, "fresh")
+            s.add(ev)
             await s.flush()
+            async with factory() as other:  # номер больше, а видна раньше
+                other.add(AlertEvent(kind="docker_down", section="servers", ts=now, text=f"next: {ERR}"))
+                await other.commit()
             task = asyncio.create_task(upgrade())
             await asyncio.wait([task], timeout=2)
             assert not task.done()
@@ -337,7 +344,8 @@ async def test_migration_keeps_what_the_scheduler_writes_meanwhile(client, auth_
         srv, tl = await s.get(Server, sid), await s.get(TimelineState, sid)
         texts = list(await s.scalars(sa.select(AlertEvent.text).order_by(AlertEvent.id)))
         assert srv.alert_state["mark"] == srv.last_report["hostname"] == tl.state.get("mark") == "fresh"
-        assert srv.alert_mutes[1:] == ["fresh"] and texts == [f"web fresh: {CLEAN_ERR}", f"late: {CLEAN_ERR}"]
+        assert srv.alert_mutes[1:] == ["fresh"] and texts == [
+            *([f"web : {CLEAN_ERR}"] if held == "server" else []), f"web fresh: {CLEAN_ERR}", f"next: {CLEAN_ERR}", f"late: {CLEAN_ERR}"]
         assert S not in json.dumps([srv.alert_state, srv.last_report, srv.alert_mutes, srv.alert_snoozes])
 
 

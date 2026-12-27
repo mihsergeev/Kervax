@@ -88,8 +88,9 @@ class _Column:
         self.last = None
         self.todo: dict[int, tuple[str, str]] = {}  # ключ -> (отпечаток прочитанного, новое значение)
 
-    def scan(self, bind) -> None:
-        """Прочитать строки после последней прочитанной, частями по ключу. Ничего не запирает."""
+    def scan(self, bind) -> int:
+        """Прочитать строки после последней прочитанной, частями по ключу. Ничего не запирает. Сколько прочитано."""
+        n = 0
         while True:
             q = sa.select(self.k, self.raw).where(*self.where).order_by(self.k).limit(self.batch)
             rows = bind.execute(q if self.last is None else q.where(self.k > self.last)).all()
@@ -97,18 +98,32 @@ class _Column:
                 self.last = rid
                 if (new := self._fixed(rid, text)) is not None:
                     self.todo[rid] = _print(text), new
+            n += len(rows)
             if len(rows) < self.batch:
-                return
+                return n
 
-    def write(self, bind) -> None:
+    def tail(self, bind, free: bool = False) -> None:
+        """Записать, а потом дочитывать дописанное за это время, пока новых строк не останется: запись ждет чужой замок,
+        и вместе с ним отпускают и новые строки. Проходов немного: последний читает единицы строк."""
+        for _ in range(20):
+            n = self.scan(bind)
+            if not n and not self.todo:
+                return
+            self.write(bind, free)
+
+    def again(self) -> None:
+        """Последние строки прочитать еще раз: номер строка получает раньше, чем становится видна."""
+        self.last = None if self.last is None else self.last - 1000
+
+    def write(self, bind, free: bool = False) -> None:
         """Записать. Пока шло чтение, строку мог поменять работающий планировщик: читаем ее еще раз под замком, и
-        если она уже другая, исправляем нынешнюю, а не возвращаем прежнюю."""
+        если она уже другая, исправляем нынешнюю, а не возвращаем прежнюю. free - занятые строки не ждать."""
         val = "CAST(:v AS JSON)" if self.js and bind.dialect.name == "postgresql" else ":v"
         q = sa.text(f"UPDATE {self.table} SET {self.column} = {val} WHERE {self.key} = :i")  # noqa: S608 - имена ниже, постоянные
         ids, n = sorted(self.todo), 0
         for i in range(0, len(ids), self.batch):
             now = bind.execute(sa.select(self.k, self.raw).where(self.k.in_(ids[i:i + self.batch]), *self.where)
-                               .order_by(self.k).with_for_update()).all()
+                               .order_by(self.k).with_for_update(skip_locked=free)).all()
             out = []
             for rid, text in now:
                 was, new = self.todo[rid]
@@ -140,6 +155,14 @@ def _print(text: str) -> bytes:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
 
 
+def _patience(bind) -> None:
+    """Сколько ждать чужой замок. Сборщик держит строки серверов в своих транзакциях, и обычных 10 секунд здесь мало:
+    ошибка отбросила бы минуты чтения, а под нагрузкой и следующая попытка могла бы кончиться тем же. Дольше минуты -
+    уже зависание: backend упадет, docker запустит его снова, и обновление пойдет с начала."""
+    if bind.dialect.name == "postgresql":
+        bind.execute(sa.text("SET LOCAL lock_timeout = '60s'"))
+
+
 def _saved_keys():
     spec = importlib.util.spec_from_file_location("saved_0163", Path(__file__).with_name("0163_mask_mysql_dsn.py"))
     m = importlib.util.module_from_spec(spec)
@@ -153,9 +176,7 @@ def _if(check, fix):
 
 def upgrade() -> None:
     bind = op.get_bind()
-    if bind.dialect.name == "postgresql":
-        # сборщик держит строки серверов в своих транзакциях: ждать его дольше - не выкатка, а зависание
-        bind.execute(sa.text("SET LOCAL lock_timeout = '10s'"))
+    _patience(bind)
     texts = {"kind": lambda c: c != "access_change"}
     # порядок записи - как запирает панель: сообщение, сервер, запись с кнопками. История алертов только дописывается,
     # и строк в ней больше всего: она первой, пока серверы еще свободны
@@ -171,11 +192,21 @@ def upgrade() -> None:
     ]
     for c in cols:
         c.scan(bind)
+    grow = [c for c in cols if c.table not in ("servers", "timeline_state")]  # сюда строки дописывают
     for c in cols:
-        c.scan(bind)  # что панель дописала, пока шло чтение остального
-        c.write(bind)
+        if c in grow:
+            c.tail(bind)
+        else:
+            c.scan(bind)
+            c.write(bind)
         if c.column == "alert_state":  # отчеты и состояния уже в пределах длины: проход по ним короткий
             _saved_keys().rewrite()
+            _patience(bind)  # 0161 и 0159 ставят свои 10 секунд
+    # Серверы заперты, новых сообщений почти не будет: дописанное за время ожидания. Занятых строк не ждем - их
+    # владелец сам может ждать сервер
+    for c in grow:
+        c.again()
+        c.tail(bind, free=True)
 
 
 def downgrade() -> None:
