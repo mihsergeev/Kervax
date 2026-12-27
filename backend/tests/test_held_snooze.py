@@ -228,6 +228,77 @@ async def test_silent_helper_and_kinds_that_would_not_be_told_do_not_end_the_sno
     assert out[B] == [] and await t.held(), (out, await t.why())
 
 
+@pytest.mark.parametrize("broken,updated", [(True, False), (True, True), (False, True)],
+                         ids=["new-hold", "after-update", "nothing-new"])
+@pytest.mark.parametrize("kind", ["backup_repo", "backup_lock", "backup_check", "backup_prune", "kube_job"])
+async def test_broken_after_a_hold_that_began_while_the_source_was_silent(t, kind, broken, updated):
+    """Когда удержание начиналось (или панель обновили), бэкап-сервер и кластер молчали. Объявленное раньше
+    снуз не снимает, а сломанное потом - снимает."""
+    t.box[kind], t.raid = {"a"}, 1
+    assert (kind, "fire") in [x[1:] for x in (await t.go(60))[B]]
+    full, silent = t.report, {"on": not updated}
+
+    def report() -> dict:
+        r = full()
+        if silent["on"]:
+            r["extras"].pop("backup-server")
+            r["setup_versions"] = {"backupserver-setup": "0.43"}
+            r["kube"]["jobs_complete"] = False
+        return r
+    t.report = report
+    await t.hold()
+    if updated:
+        silent["on"] = True
+        async with t.factory() as s:
+            st = (await s.get(Server, B)).alert_state
+            over = {k: v for k, v in st[mw.OVER][mw.SERVER].items() if k not in ("names", "new")}
+        await t.tick(alert_state={**st, mw.OVER: {mw.SERVER: over}})
+    out = await t.go(30)
+    if broken:
+        t.box[kind] = {"a", "b"}
+    more = await t.go(30)
+    silent["on"] = False
+    last = await t.go(60)
+    # о замолчавшем скрипте у web-a сказали отдельно (agent_blind)
+    out = {k: [x[1:] for x in out[k] + more[k] + last[k] if x[1] == kind] for k in out}
+    why = [x for x in await t.why() if "стало хуже" in x]
+    if broken:
+        assert out == {A: [(kind, "fire")], B: [(kind, "fire")]}, (out, why)
+        assert len(why) == 1 and why[0].endswith(("b)", "b))")) and "a," not in why[0], why
+    else:
+        assert out == {A: [], B: []} and await t.held(), (out, why)
+
+
+@pytest.mark.parametrize("kind", ["backup_check", "backup_mirror"])
+async def test_snooze_of_one_kind_ends_for_one_more_name(t, kind):
+    """Снуз только на проверки или копии: b сломан до него, a - под ним. Под удержанием молчат оба, а c и
+    починенный и сломанный снова a приходят, как без снуза."""
+    async def held() -> bool:
+        async with t.factory() as s:
+            return kind in ((await s.get(Server, B)).alert_state.get(mw.OVER) or {})
+
+    async def hold() -> None:
+        until = t.at + timedelta(hours=24)
+        await t.tick(alert_snoozes={kind: until.isoformat()})
+        t.box[kind] = {"a", "b"}
+        await t.go(30)
+        t.at = until - timedelta(minutes=16)
+        out = await t.go(60)
+        assert out[B] == [] and await held(), (out, await t.why())
+    t.box[kind] = {"b"}
+    await t.go(15)
+    await hold()
+    t.box["kube_job"] = {"nightly"}  # другой вид под этим снузом идет как шел
+    out = await t.go(60)
+    assert [x[1:] for x in out[A]] == [("kube_job", "fire")] and _same(out, 0) and await held(), (out, await t.why())
+    t.box[kind] = {"a", "b", "c"}
+    out = await t.go(30)
+    assert [x[1:] for x in out[A]] == [(kind, "fire")] and _same(out) and not await held(), (out, await t.why())
+    t.box[kind] = set()
+    out = await t.go(60)
+    assert [x[1:] for x in out[A]] == [(kind, "recovery")] and _same(out), out
+
+
 @pytest.mark.parametrize("what,steps", [
     ("disk", [(60, "low"), (60, "high")]),
     ("disk", [(420, "low"), (30, "high")]),

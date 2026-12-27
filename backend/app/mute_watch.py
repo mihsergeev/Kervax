@@ -342,11 +342,18 @@ def _mended(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set
     return {**out, "off": off} if off else out
 
 
-def named(snap: dict, look: dict[str, tuple], came: set[str]) -> dict:
-    """Удержание снуза сервера и то, что алертит по именам вне условий (репозитории, Job): "names" - что из
-    этого сломано с начала удержания и не чинилось, "new" - о чем сказали бы без снуза, хотя в names его нет.
-    look - collector.watch_held, came - виды, тревога которых ушла бы. Вид, которого в names нет (удержание
-    начала прежняя версия, источник прочитан впервые), сначала запоминаем: он не новость."""
+# Алертят по именам вне условий: репозитории бэкап-сервера, копии, Job
+NAMED = ("backup_repo", "backup_lock", "backup_check", "backup_prune", "backup_mirror", "backup_rotation",
+         "backup_unmonitored", "kube_job")
+# Из них снуз вида держится после срока (judge видит их в "Что сломано"), а уровня и состава в условиях нет
+NAMED_HELD = ("backup_check", "backup_mirror")
+
+
+def named(snap: dict, look: dict[str, tuple], came: set[str], kinds: tuple[str, ...] = NAMED) -> dict:
+    """Удержание снуза и то, что алертит по именам вне условий (NAMED): "names" - что из этого сломано с
+    начала удержания и не чинилось, "new" - о чем сказали бы без снуза, хотя в names его нет.
+    look - collector.watch_held, came - виды, тревога которых ушла бы, kinds - виды под этим снузом. Вид,
+    которого в names нет (удержание началось или начала его прежняя версия), сначала запоминаем: он не новость."""
     names, new = dict(snap.get("names") or {}), []
     for k, (broken, fresh, *_) in look.items():
         if k in names and k in came:
@@ -354,6 +361,8 @@ def named(snap: dict, look: dict[str, tuple], came: set[str]) -> dict:
             new += [f"{k}:{x.partition('@')[0] if k == 'kube_job' else x}" for x in fresh if x not in names[k]]
         if broken is not None:
             names[k] = sorted(broken & set(names[k]) if k in names else broken)
+    for k in kinds:  # источник в начале удержания не прочитан: помним видимое, сломанное потом - новость
+        names.setdefault(k, sorted(look[k][1]) if k in look else [])
     out = {f: v for f, v in snap.items() if f != "new"}
     return {**out, "names": names, **({"new": sorted(new)} if new else {})}
 
@@ -383,6 +392,8 @@ def worse(key: str, snap: dict, conds: dict[str, tuple[int, dict]], sure: set[st
         fresh = {t for t in {*sure, *(snap.get("new") or [])}
                  if t not in had and t not in muted and t.partition(":")[0] not in muted}
         return "новое: " + ", ".join(sorted(fresh)[:3]) if fresh else ""
+    if fresh := snap.get("new"):
+        return "новое: " + ", ".join(fresh[:3])
     if item(key) or snap.get("pending"):
         return ""
     c = conds.get(key.split("@", 1)[0])
