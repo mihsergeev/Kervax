@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from logging.config import fileConfig
 
@@ -44,6 +45,14 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
+def _what(exc: DBAPIError) -> str:
+    """Что не отдали: ошибка базы и начало запроса до условий и значений. Самих значений в журнале нет."""
+    said = str(getattr(exc.orig, "args", None) and exc.orig.args[0] or exc.orig).splitlines()[0]
+    said = said.rsplit(">: ", 1)[-1]  # впереди класс ошибки драйвера
+    table = re.search(r"\b(?:FROM|UPDATE|INTO|TABLE)\s+(?:ONLY\s+|IF (?:NOT )?EXISTS\s+)?([\w.\"]+)", exc.statement or "", re.I)
+    return f"{said[:120]}, таблица {table[1]}" if table else said[:120]
+
+
 async def run_async_migrations() -> None:
     configuration = config.get_section(config.config_ini_section) or {}
     url = get_settings().db_url
@@ -64,7 +73,7 @@ async def run_async_migrations() -> None:
         except DBAPIError as exc:
             if getattr(exc.orig, "sqlstate", None) not in _BUSY or time.monotonic() > until:
                 raise
-            log.warning("обновление базы: таблицу держит другой процесс панели, повтор через %s с", _PAUSE)
+            log.warning("обновление базы: занято другим процессом панели (%s), повтор через %s с", _what(exc), _PAUSE)
             await asyncio.sleep(_PAUSE)
     await connectable.dispose()
 

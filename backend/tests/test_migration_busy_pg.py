@@ -38,6 +38,7 @@ async def test_update_starts_over_when_a_table_was_busy():
                 while (line := await proc.stdout.readline()) and "повтор через" not in line.decode():
                     lines.append(line.decode())
         out = b"".join([line, (await asyncio.wait_for(proc.communicate(), 60))[0]]).decode()
+        assert "lock timeout" in out and "таблица alembic_version" in out, out[:500]
         assert proc.returncode == 0 and "повтор через" in out, "".join(lines)[-2000:]
         async with eng.connect() as c:
             assert await c.scalar(sa.text("SELECT version_num FROM alembic_version")) == "0002"
