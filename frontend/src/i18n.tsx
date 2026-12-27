@@ -8529,6 +8529,7 @@ const EN: Record<string, string> = {
   'Принимать нечего: ответа DNS еще не было': 'Nothing to accept: there has been no DNS answer yet',
   'Принимать нечего': 'Nothing to accept',
   'Неверный адрес для проверки': 'The address to check is not valid',
+  'Признаки только что изменились. Обновите монитор и повторите': 'The signs have just changed. Refresh the monitor and try again',
   'Настройки проверки уже изменились. Обновите монитор и повторите правку':
     'The check settings have already changed. Refresh the monitor and make the change again',
   'Сервер проверки не найден': 'The server that runs the check was not found',
