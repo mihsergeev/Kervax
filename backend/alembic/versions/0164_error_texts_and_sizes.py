@@ -123,7 +123,7 @@ class _Column:
         ids, n = sorted(self.todo), 0
         for i in range(0, len(ids), self.batch):
             now = bind.execute(sa.select(self.k, self.raw).where(self.k.in_(ids[i:i + self.batch]), *self.where)
-                               .order_by(self.k).with_for_update(skip_locked=free)).all()
+                               .order_by(self.k).with_for_update(skip_locked=free, key_share=True)).all()  # новые доставки на событие ссылаются
             out = []
             for rid, text in now:
                 was, new = self.todo[rid]
@@ -178,12 +178,12 @@ def upgrade() -> None:
     bind = op.get_bind()
     _patience(bind)
     texts = {"kind": lambda c: c != "access_change"}
-    # порядок записи - как запирает панель: сообщение, сервер, запись с кнопками. История алертов только дописывается,
-    # и строк в ней больше всего: она первой, пока серверы еще свободны
+    # порядок записи - как запирает панель: доставка, сообщение (чистка очереди), сервер, хронология, запись с кнопками.
+    # История алертов только дописывается, и строк в ней больше всего: она первой, пока серверы еще свободны
     cols = [
         _Column("alert_events", "text", mask_message, js=False, where={**texts, "section": lambda c: c != "sites"}),
-        _Column("notification_events", "payload", _if(may_hide, _payload)),
         _Column("notification_deliveries", "target", _if(lambda x: "policy_message" in x and may_hide(x), _target)),
+        _Column("notification_events", "payload", _if(may_hide, _payload)),
         _Column("servers", "last_report", lambda v, _: _report(v), batch=1),
         _Column("servers", "alert_state", lambda v, _: _state(v), batch=1),
         _Column("timeline_state", "state", lambda v, _: _timeline(v), key="server_id", batch=1),
@@ -197,7 +197,12 @@ def upgrade() -> None:
         if c in grow:
             c.tail(bind)
         else:
+            if c.column == "last_report":  # до первой записи в серверы: дальше их пишут в три прохода
+                _saved_keys().lock(bind)
             c.scan(bind)
+            if c.table == "timeline_state" and c.todo and bind.dialect.name == "postgresql":
+                # хронология пишет строки в любом порядке: построчно мы могли бы ждать друг друга
+                bind.execute(sa.text("LOCK TABLE timeline_state IN SHARE ROW EXCLUSIVE MODE"))
             c.write(bind)
         if c.column == "alert_state":  # отчеты и состояния уже в пределах длины: проход по ним короткий
             _saved_keys().rewrite()

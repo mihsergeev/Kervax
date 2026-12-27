@@ -14,7 +14,15 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from app import alert_what, alerts, collector, report_shape, unobserved
-from app.models import AlertEvent, Server, TimelineState
+from app.models import (
+    AlertEvent,
+    NotificationDelivery,
+    NotificationEvent,
+    NotificationStream,
+    NotificationTransport,
+    Server,
+    TimelineState,
+)
 from app.report_data import INGEST_KEY
 from app.secret_masks import clean_helper_report, mask_message, mask_pod_text, may_hide
 from tests.test_api_access import _report, _server
@@ -347,6 +355,61 @@ async def test_migration_keeps_what_the_scheduler_writes_meanwhile(client, auth_
         assert srv.alert_mutes[1:] == ["fresh"] and texts == [
             *([f"web : {CLEAN_ERR}"] if held == "server" else []), f"web fresh: {CLEAN_ERR}", f"next: {CLEAN_ERR}", f"late: {CLEAN_ERR}"]
         assert S not in json.dumps([srv.alert_state, srv.last_report, srv.alert_mutes, srv.alert_snoozes])
+
+
+# сборщик берет два сервера по возрастанию, хронология пишет строки как придется, чистка очереди - доставку, потом событие
+PAIRS = {"servers": ("SELECT id FROM servers WHERE id = :a FOR UPDATE", "SELECT id FROM servers WHERE id = :b FOR UPDATE"),
+         "timeline": ("UPDATE timeline_state SET state = '{}' WHERE server_id = :b", "UPDATE timeline_state SET state = '{}' WHERE server_id = :a"),
+         "queue": ("SELECT id FROM notification_deliveries FOR UPDATE", "SELECT id FROM notification_events FOR UPDATE")}
+
+
+@pytest.mark.pg
+@pytest.mark.skipif(not os.getenv("KERVAX_TEST_PG"), reason="PostgreSQL: KERVAX_TEST_PG")
+@pytest.mark.parametrize("pair", PAIRS)
+async def test_migration_and_the_scheduler_do_not_wait_for_each_other(client, auth_headers, pair):
+    from datetime import datetime, timezone
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    now = datetime.now(timezone.utc)
+    ids = sorted([(await _server(client, auth_headers, n))[0] for n in ("node-a", "node-b")])
+    factory = client._transport.app.state.session_factory  # noqa: SLF001
+    async with factory() as s:
+        # исправлять есть что: у последнего сервера отчет, у первого состояние
+        (await s.get(Server, ids[1])).last_report = _rep()
+        (await s.get(Server, ids[0])).alert_state = {"mute_live": {"docker_down": {"on": 1, "w": ERR}}}
+        big = {"snap": {"c": {str(i): {"i": "x"} for i in range(30_000)}, "p": {}}, "pend": {}}
+        s.add_all([TimelineState(server_id=i, state=big) for i in ids])
+        s.add_all([NotificationStream(key="s", observed_at=now), NotificationTransport(key="t")])
+        await s.flush()
+        ev = NotificationEvent(stream_key="s", seq=1, episode=1, phase="fire", level=2, members=[], occurred_at=now, updated_at=now,
+                               payload={"message": {"text": ERR, "section": "servers", "kind": "docker_down"}})
+        s.add(ev)
+        await s.flush()
+        s.add(NotificationDelivery(event_id=ev.id, recipient_key="r", transport_key="t", status="confirmed", next_attempt_at=now, created_at=now,
+                                   target={"policy_message": {"text": ERR, "section": "servers", "kind": "docker_down"}}))
+        await s.commit()
+    eng = create_async_engine(os.environ["KERVAX_TEST_PG"])
+
+    async def upgrade():
+        async with eng.begin() as conn:
+            await conn.run_sync(_run)
+
+    first, second = PAIRS[pair]
+    names = {"a": ids[0], "b": ids[1]}
+    try:
+        async with factory() as s:
+            await s.execute(sa.text(first), {k: v for k, v in names.items() if f":{k}" in first})
+            task = asyncio.create_task(upgrade())
+            await asyncio.wait([task], timeout=3)
+            assert not task.done()
+            await s.execute(sa.text(second), {k: v for k, v in names.items() if f":{k}" in second})
+            await s.commit()
+        await asyncio.wait_for(task, 30)
+    finally:
+        await eng.dispose()
+    async with factory() as s:
+        assert S not in json.dumps([x.last_report or x.alert_state for x in await s.scalars(sa.select(Server))])
 
 
 def test_migration_on_sqlite():

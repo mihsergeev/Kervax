@@ -30,12 +30,12 @@ def _again(name: str) -> None:
 
 
 def lock(bind) -> None:
-    """Серверы и записи с кнопками - под замком, по возрастанию номера, как везде в панели: 0161 и 0159 читают строку и
-    потом пишут ее целиком, и записанное между этим пропало бы."""
-    for table, rule in (("servers", None), ("tg_alerts", "undo")):
-        t = sa.table(table, sa.column("id"), sa.column("undo"))
-        q = sa.select(t.c.id).order_by(t.c.id).with_for_update()
-        bind.execute(q if rule is None else q.where(t.c.undo.is_not(None))).all()
+    """Все серверы и записи с кнопками - под замком, разом и по возрастанию номера, как везде в панели. 0161 и 0159
+    читают строку и потом пишут ее целиком: записанное между этим пропало бы. А возьми мы строки в другом порядке или
+    в два прохода, сборщик и обновление ждали бы друг друга."""
+    for table in ("servers", "tg_alerts"):
+        t = sa.table(table, sa.column("id"))
+        bind.execute(sa.select(t.c.id).order_by(t.c.id).with_for_update()).all()
 
 
 def rewrite() -> None:
