@@ -673,48 +673,53 @@ async def test_mute_while_the_other_channel_is_sending(n, monkeypatch):
     assert len(got["hook"]) == 2 and got["hook"][1].startswith("✅") and got["tg"] == [], got
 
 
-@pytest.mark.parametrize("how,back", [("replaced", False), ("added", False), ("token", True), ("unknown", True)])
-async def test_recovery_goes_only_where_the_alarm_was(n, monkeypatch, how, back):
-    """Чат завели или заменили между тревогой и отбоем: "восстановилось" о том, чего в нем не было, не приходит. Новый
-    токен бота в том же чате - не новый чат. О доставке тревоги записей нет - отбой уходит."""
-    def cfg(chat, token="fixture-bot-token"):
-        return Settings(alert_telegram_token=token, alert_telegram_chat=chat, alert_flood_threshold=0)
+@pytest.mark.parametrize("how,where,back", [
+    ("added", "-300", False), ("hook-added", "hook-1", False), ("replaced", "-300", True), ("moved", "-300", True),
+    ("hook-moved", "hook-2", True), ("token", "-100", True), ("unknown", "-300", True)])
+async def test_recovery_goes_where_the_alarm_was_or_to_nobody_else(n, monkeypatch, how, where, back):
+    """Получателя завели между тревогой и отбоем: "восстановилось" о том, чего он не слышал, ему не приходит. Но если
+    отбой не получил бы никто из слышавших (чат сменили, группа стала супергруппой с новым номером, сервер перенесли
+    в другую группу, у вебхука новый адрес), он уходит на новое место. О доставке тревоги записей нет - тоже."""
+    def cfg(chat="-100", token="fixture-bot-token", hook=""):
+        return Settings(alert_telegram_token=token, alert_telegram_chat=chat, alert_webhook=hook, alert_flood_threshold=0)
     got: dict[str, list[str]] = {}
 
     async def send(cfg, text, *_a, **_kw):
-        chat = cfg["telegram_chat"]
+        chat = cfg.get("webhook") or cfg["telegram_chat"]
         got.setdefault(chat, []).append(text)
         res = alerts.SendErrors()
-        res.receipts.append({"chat": chat, "id": 100 + len(got[chat])})
+        if not cfg.get("webhook"):
+            res.receipts.append({"chat": chat, "id": 100 + len(got[chat])})
         return res
+
+    async def routes(main: str, **chats: str):
+        async with n.factory() as s:
+            await settings_store.set_routes(s, {"main": main, "chats": [
+                {"name": g, "chat": chat, "server_groups": [g], "check_groups": []} for g, chat in chats.items()]})
+            await s.commit()
     monkeypatch.setattr(alerts, "send_alert", send)
-    n.cfg = cfg("-100")
-    async with n.factory() as s:
-        (await s.get(Server, 1)).group_name = "g"
-        await s.commit()
-    await n.run(6)
+    n.cfg = cfg(hook="hook-1" if how == "hook-moved" else "")
+    if how == "moved":
+        await routes("rest", g="-200", other="-300")
+    await n.run(6, group_name="g")
     n.unit = True
     await n.run(30)
-    assert [len(x) for x in got.values()] == [1]
-    if how == "replaced":
-        n.cfg = cfg("-300")
-    elif how == "added":
-        async with n.factory() as s:
-            await settings_store.set_routes(s, {"main": "all", "chats": [
-                {"name": "g", "chat": "-300", "server_groups": ["g"], "check_groups": []}]})
-            await s.commit()
-    elif how == "token":
-        n.cfg = cfg("-100", "fixture-other-token")
-    else:
+    assert sorted(got) == {"hook-moved": ["-100", "hook-1"], "moved": ["-200"]}.get(how, ["-100"])
+    assert all(len(x) == 1 for x in got.values())
+    if how == "added":
+        await routes("all", g="-300")
+    elif how == "moved":
+        await n.tick(group_name="other")
+    elif how == "unknown":
         async with n.factory() as s:
             await s.execute(delete(NotificationDelivery))
             await s.commit()
-        n.cfg = cfg("-300")
+    n.cfg = {"replaced": cfg("-300"), "unknown": cfg("-300"), "token": cfg(token="fixture-other-token"),
+             "hook-added": cfg(hook="hook-1"), "hook-moved": cfg(hook="hook-2")}.get(how, n.cfg)
     n.unit = False
     await n.run(90)
-    where = "-100" if how == "token" else "-300"
     assert (len([x for x in got.get(where, []) if x.startswith("✅")]) == 1) is back, got
-    if how == "added":
+    if how in ("added", "hook-added", "hook-moved"):
         assert len(got["-100"]) == 2, got  # прежнему чату отбой пришел
 
 

@@ -295,22 +295,56 @@ async def _episode_fires(session, row) -> tuple[list, bool]:
     return fires, said
 
 
-async def _cancelled_here(session, row) -> bool:
-    """Отбой получателю, до которого тревога не доходила, хотя до других дошла: "восстановилось" о том, чего он
-    не слышал. Ее отменили (заглушили, пока его канал лежал), или чат добавили уже после нее. Тот же чат через
-    другого бота - не новый. О доставке тревоги сведений нет - отбой уходит."""
+def _same_place(job, key: str, target: dict) -> bool:
+    """Тот же получатель: ключ, чат через другого бота или вебхук, которому сменили адрес (он один)."""
+    was = job.target or {}
+    return job.recipient_key == key or bool(target.get("chat")) and was.get("chat") == target["chat"] \
+        or target.get("type") == "webhook" and was.get("type") == "webhook"
+
+
+def _heard(jobs, key: str, target: dict) -> bool | None:
+    """Дошла ли тревога (jobs) до получателя, None - ему ее не посылали."""
+    own = [job for job in jobs if job.recipient_key == key] or [job for job in jobs if _same_place(job, key, target)]
+    return any(job.status != "superseded" or job.uncertain_count or (job.target or {}).get("superseded_by")
+               for job in own) if own else None
+
+
+async def _fire_jobs(session, row) -> list:
+    """Кому посылали тревогу, об отбое которой эта строка."""
     if not row.get("stream_key"):
-        return False
+        return []
     fires, _said = await _episode_fires(session, row)
-    jobs = list(await session.scalars(select(NotificationDelivery).where(
+    return list(await session.scalars(select(NotificationDelivery).where(
         NotificationDelivery.event_id.in_([event.id for event in fires]))))
-    chat = (row.get("target") or {}).get("chat")
-    own = [job for job in jobs if job.recipient_key == row["recipient_key"]] or [
-        job for job in jobs if chat and (job.target or {}).get("chat") == chat]
-    if not own:
-        return bool(jobs)
-    return all(job.status == "superseded" and not job.uncertain_count
-               and not (job.target or {}).get("superseded_by") for job in own)
+
+
+async def _cancelled_here(session, row) -> bool:
+    """Отбой получателю, которому тревогу отменили (заглушили, пока его канал лежал), хотя до других она
+    дошла: "восстановилось" о том, чего он не слышал. Тревогу ему и не посылали - row["newcomer"] (_told_beside).
+    Сведений о доставке нет - отбой уходит."""
+    jobs = await _fire_jobs(session, row)
+    if not jobs:
+        return False
+    heard = _heard(jobs, row["recipient_key"], row.get("target") or {})
+    row["newcomer"] = heard is None
+    return heard is False
+
+
+async def _told_beside(factory, cfg, row, message) -> bool:
+    """Получателя завели уже после тревоги. Отбой ему не нужен, если этот же отбой уходит кому-то из слышавших.
+    Не уходит никому (сервер перенесли в другую группу, чат стал супергруппой с новым номером) - пусть узнают тут."""
+    async with factory() as session:
+        jobs = await _fire_jobs(session, row)
+        beside = [job for job in await session.scalars(select(NotificationDelivery).where(
+            NotificationDelivery.event_id == row["event_id"], NotificationDelivery.id != row["id"],
+            NotificationDelivery.status.in_(("pending", "sending", "confirmed", "uncertain"))))
+            if _heard(jobs, job.recipient_key, job.target or {})]
+    for job in beside:
+        # строка есть и у прежнего получателя, которого в настройках уже нет
+        if job.status in ("confirmed", "uncertain") or await _configuration(factory, cfg, {
+                "target": job.target, "recipient_key": job.recipient_key, "transport_key": job.transport_key}, message):
+            return True
+    return False
 
 
 async def _unsaid_recovery(session, row, message, source) -> bool:
@@ -1175,6 +1209,8 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
                 continue
             message = getattr(message, "delivery_replacement", message)
             configuration = await _configuration(factory, cfg, row, message)
+            if configuration and row.get("newcomer") and await _told_beside(factory, cfg, row, message):
+                configuration = False
         except Exception as exc:  # noqa: BLE001 - одна строка не держит пачку: ее откладываем, остальные идут
             log.exception("доставка уведомлений: строка %s не подготовлена, отложена", row["id"])
             _degraded(f"строка {row['id']}")
