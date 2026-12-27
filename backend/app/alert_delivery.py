@@ -38,6 +38,8 @@ _LOGS_CLOSED = "_logs_closed"
 _BUNDLE_DELAY = 120
 # снуз, под который попало ждущее сообщение, могут снять раньше срока: перепроверяем не реже
 _DEFER_CHECK = timedelta(minutes=5)
+# тревогу заглушили, а другому получателю она уходит прямо сейчас: узнаем, дошла ли, и решим (_forget_unsaid)
+_IN_FLIGHT = timedelta(seconds=30)
 # страховка копии отказа группы в основной чат: только отказы не старше этого (_reconcile_rejected).
 # Она нужна лишь на падение процесса между записью отказа и копией: поздно настроенный основной чат
 # не получает устаревшую копию
@@ -293,6 +295,24 @@ async def _episode_fires(session, row) -> tuple[list, bool]:
     return fires, said
 
 
+async def _cancelled_here(session, row) -> bool:
+    """Отбой получателю, до которого тревога не доходила, хотя до других дошла: "восстановилось" о том, чего он
+    не слышал. Ее отменили (заглушили, пока его канал лежал), или чат добавили уже после нее. Тот же чат через
+    другого бота - не новый. О доставке тревоги сведений нет - отбой уходит."""
+    if not row.get("stream_key"):
+        return False
+    fires, _said = await _episode_fires(session, row)
+    jobs = list(await session.scalars(select(NotificationDelivery).where(
+        NotificationDelivery.event_id.in_([event.id for event in fires]))))
+    chat = (row.get("target") or {}).get("chat")
+    own = [job for job in jobs if job.recipient_key == row["recipient_key"]] or [
+        job for job in jobs if chat and (job.target or {}).get("chat") == chat]
+    if not own:
+        return bool(jobs)
+    return all(job.status == "superseded" and not job.uncertain_count
+               and not (job.target or {}).get("superseded_by") for job in own)
+
+
 async def _unsaid_recovery(session, row, message, source) -> bool:
     """Отбой, а сама беда до чата не дошла: пока ждала очереди, сервер перевели в тихий режим и ее
     отменили. Режим с тех пор могли вернуть. Отбой об аварии уходит. Так же - если тревогу отменили
@@ -328,6 +348,75 @@ async def _mark_unsaid(factory, cancelled) -> None:
                 continue
             await session.refresh(server, with_for_update=True)  # состояние тем временем пишет и сборщик
             server.alert_state = alert_mode.cancelled(server.alert_state or {}, message)
+
+
+def _names(event) -> set[str]:
+    return {str(member).rpartition("|level:")[0] or str(member) for member in event.members or []}
+
+
+async def _forget_unsaid(factory, cancelled, owner: str) -> list[int]:
+    """Тревогу заглушили насовсем, пока она ждала отправки, и о беде не узнал никто. Сборщик считает ее
+    объявленной и после снятия заглушки молчал бы, пока беда не пройдет. Возвращаем состояние до алерта: под
+    заглушкой новое не пишется, а переживет беда заглушку - придет обычной тревогой. Дошла хотя бы до одного
+    получателя - не трогаем: он ждет отбоя, а не второй тревоги. О беде сказано раньше, а не дошло только, что
+    стало хуже или сломалось еще одно, - возвращаем к сказанному.
+
+    В ответе - строки, о которых решать рано: другому получателю та же беда уходит прямо сейчас."""
+    from app import collector
+
+    mine, later = {row["id"] for row, _ in cancelled}, []
+    for row, message in cancelled:
+        if row["phase"] != "fire" or not row.get("stream_key"):
+            continue
+        async with factory() as session, session.begin():
+            # замки в том же порядке, что у приема алертов (store.admit): лента, потом источник
+            stream = await session.get(NotificationStream, row["stream_key"], with_for_update=True)
+            if stream is None or stream.phase != "fire" or stream.episode != row["episode"]:
+                continue  # эпизод уже закрыт
+            fires, _said = await _episode_fires(session, row)
+            event = next((event for event in fires if event.id == row["event_id"]), None)
+            jobs = list(await session.scalars(select(NotificationDelivery).where(
+                NotificationDelivery.event_id.in_([event.id for event in fires]))))
+            if event is None:
+                continue
+            if any(job.status == "sending" and job.lease_owner != owner for job in jobs):
+                later.append(row["id"])
+                continue
+            heard = {job.event_id for job in jobs if job.status in ("confirmed", "uncertain") or job.uncertain_count
+                     or (job.target or {}).get("superseded_by")}
+            if event.id in heard:
+                continue
+            # другие тревоги эпизода: дошли, еще уйдут (заглушат и их - решит их строка) или о доставке не известно
+            waits = {job.event_id for job in jobs if job.id not in mine and job.status in ("pending", "sending")}
+            known = {job.event_id for job in jobs}
+            kept = [other for other in fires if other.id != event.id and (
+                other.id in heard or other.id in waits or other.id not in known)]
+            notice = getattr(message, "notice", None) or {}
+            _known, source = await _source(session, message)
+            if source is None:
+                continue
+            fresh = _names(event)
+            if message.kind not in collector._NAMES_ARE_NEWS:  # noqa: SLF001 - у них в событии только новые имена
+                fresh -= {name for other in fires if other.seq < event.seq for name in _names(other)}
+            said = max((int(other.level or 0) for other in kept), default=0)
+            await session.refresh(source, with_for_update=True)  # состояние тем временем пишет и сборщик
+            if not isinstance(source, Server):
+                if not await collector.site_unannounced(session, source, notice, fresh, bool(kept)):
+                    continue
+            elif kept or message.kind == "backup_unmonitored":
+                source.alert_state = collector.partly_unannounced(
+                    source.alert_state or {}, message.kind, fresh, int(event.level or 0), said)
+            else:
+                source.alert_state = collector.unannounced(source.alert_state or {}, message.kind, notice.get("instance"))
+            if kept:
+                stream.members = [m for m in stream.members or [] if (str(m).rpartition("|level:")[0] or str(m)) not in fresh]
+                stream.level = min(int(stream.level or 0), said)
+                continue
+            store.close_row(stream)
+            for other in fires:
+                if other.phase == "fire":
+                    other.occurrence = None  # та же беда (инцидент монитора) придет новой тревогой
+    return later
 
 
 async def _source_policy(session, row, message, now):
@@ -366,10 +455,12 @@ async def _source_policy(session, row, message, now):
     if source is None:
         return True
     if recovery:
-        return not (isinstance(source, Server) and await _unsaid_recovery(session, row, message, source))
+        return not await _cancelled_here(session, row) and not (
+            isinstance(source, Server) and await _unsaid_recovery(session, row, message, source))
     kind, level = message.kind, int(row.get("level") or 0)
     permanent = set(source.alert_mutes or [])
     if collector._muted(kind, level, permanent):
+        row["mute_cancelled"] = True  # _forget_unsaid
         return False
     keys = set(getattr(message, "mutes", None) or [])
     notice = getattr(message, "notice", None) or {}
@@ -383,6 +474,7 @@ async def _source_policy(session, row, message, now):
         if prefix:
             keys.add(prefix + str(notice["instance"]))
     if keys and keys.issubset(permanent):
+        row["mute_cancelled"] = True
         return False
     # Сервисные алерты сервера молчат (app/alert_category.py): бессрочно - как мьют, на срок - как снуз.
     # В алерте есть инфраструктурный юнит (docker, kubelet, sshd) - он devops и идет. Его ищем и в
@@ -391,6 +483,7 @@ async def _source_policy(session, row, message, now):
     svc_on, svc_until = alert_category.mute(source, now) if isinstance(source, Server) else (False, None)
     svc_on = svc_on and alert_category.service(kind) and not alert_category.infra_keys(kind, keys, notice)
     if svc_on and svc_until is None:
+        row["mute_cancelled"] = True
         return False
     deadlines = [svc_until] if svc_on else []
     if until := _active_until(source.snooze_until, now):
@@ -1063,7 +1156,7 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
     claimed.sort(key=lambda row: (row["occurred_at"], row["payload"].get("batch_order", 0), row["id"]))
     if not claimed:
         return
-    allowed, rejected, obsolete, broken, unavailable, unsaid = [], [], [], [], [], []
+    allowed, rejected, obsolete, broken, unavailable, unsaid, muted = [], [], [], [], [], [], []
     deferred = defaultdict(list)
     for row in claimed:
         try:
@@ -1076,6 +1169,8 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
                 if row.get("mode_cancelled"):
                     unsaid.append((row, message))
                 else:
+                    if row.get("mute_cancelled"):
+                        muted.append((row, message))
                     obsolete.append(row["id"])
                 continue
             message = getattr(message, "delivery_replacement", message)
@@ -1103,6 +1198,12 @@ async def _post_owned(factory, cfg, rows, now, owner, stage):
         await _mark_unsaid(factory, unsaid)  # до закрытия строк: оборвется - отмена повторится
         await store.finish(factory, [row["id"] for row, _ in unsaid], owner, "superseded", checked_at,
                            target_patch={"mode_changed": True})  # для отбоя: _unsaid_recovery
+    if muted:  # тоже до закрытия строк
+        if later := await _forget_unsaid(factory, muted, owner):
+            obsolete = [i for i in obsolete if i not in later]
+            # врозь: два получателя, увидевшие отправку друг у друга, не должны встретиться снова
+            for i in later:
+                await store.defer(factory, [i], owner, checked_at, checked_at + _IN_FLIGHT + timedelta(seconds=i % 7 * 5))
     if obsolete:
         await store.finish(factory, obsolete, owner, "superseded", checked_at)
     if not allowed:

@@ -1,5 +1,6 @@
 """Жизнь заглушек (app/mute_watch.py): есть ли сейчас то, что глушит заглушка, автоснятие тихих временных,
 удержание кончившихся при живой проблеме."""
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,9 @@ import pytest
 from sqlalchemy import select
 
 from app import mute_watch as mw
+from app.alerts import full_text
+from test_alert_mode import node  # noqa: F401 - фикстура
+from test_alert_unheard import _failed_units, _trouble, _why_lifted, n  # noqa: F401
 
 NOW = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
 
@@ -151,6 +155,57 @@ def test_server_snooze_worse_by_new_kind():
     assert snap == {"kinds": {"units": 2}}
     assert mw.worse("", snap, {"units": (2, {}), "offline": (0, {})}) == ""
     assert mw.worse("", snap, {"units": (2, {}), "offline": (1, {})}) == "новое: offline"
+
+
+def test_snapshot_of_a_held_snooze_does_not_grow_with_what_was_repaired():
+    """Сотни контейнеров починили разом: отметки "с какого момента нет" живут MEND, потом снимок только меньше."""
+    names = {f"docker_down:example-long-service-name-{i:03}" for i in range(500)}
+    half_names = set(sorted(names)[:250])
+
+    def size(o) -> int:
+        return len(json.dumps(o, ensure_ascii=False))
+
+    def step(over, now_names, now, heal=None):
+        ext = over[""]["ext"]
+        return mw.plan({"": ext}, {"": {"on": 1, "t": _iso(NOW)}}, over, {"disk": (2, {})}, {"": ext}, now,
+                       things={"docker_down": now_names}, sure=now_names, heal=heal)[0]
+
+    over = {"": {"at": _iso(NOW), "ext": _iso(NOW + timedelta(hours=20)),
+                 **mw.snapshot("", {"disk": (2, {})}, things={"docker_down": names})}}
+    full = size(over)
+    half = step(over, half_names, NOW)
+    assert size(half) < full * 2 and half[""]["things"]["docker_down"] == sorted(names)
+    assert step(half, half_names, NOW + timedelta(seconds=60)) == half  # отметки не переписываются каждый тик
+    assert step(half, names, NOW + timedelta(seconds=600)) == over  # вернулось раньше срока - снимок прежний
+    done = step(half, half_names, NOW + timedelta(seconds=mw.MEND))
+    assert "off" not in done[""] and done[""]["things"]["docker_down"] == sorted(half_names) and size(done) < full
+    assert sorted(mw.forgotten(half, done)) == sorted(names - half_names) and mw.forgotten(over, half) == []
+    # вернулось после - стало хуже, удержание снято
+    back = min(names - half_names)
+    assert "" not in step(done, half_names | {back}, NOW + timedelta(seconds=1200))
+    # алерт еще открыт или о вещи сейчас не судим - не забываем, сколько бы ни прошло
+    kept = step(half, half_names, NOW + timedelta(days=1), heal=dict.fromkeys(names))
+    assert kept[""]["things"] == half[""]["things"]
+
+
+def test_kind_is_forgotten_only_when_its_alert_is_closed():
+    """Вернулась беда, алерт о которой открыт, - та же. Закрыт - новая, даже если вернулась тем же тиком."""
+    ext = _iso(NOW + timedelta(hours=20))
+    was = {"": {"at": _iso(NOW), "ext": ext, **mw.snapshot("", {"disk": (2, {}), "units": (2, {"sig": ["a", "b"]})})}}
+
+    def step(over, sig, seconds, opened=True):
+        return mw.plan({"": ext}, {"": {"on": 1, "t": _iso(NOW)}}, over,
+                       {"disk": (2, {}), "units": (2 if sig else 0, {"sig": sig})}, {"": ext},
+                       NOW + timedelta(seconds=seconds), heal={"disk": None, **({"units": None} if opened else {})})[0]
+
+    part = step(was, ["b"], 0)
+    assert part == was and step(part, ["a", "b"], 7200) == was  # один из двух ушел и вернулся, алерт открыт
+    away = step(was, [], 0)
+    assert step(away, ["a"], 7200)[""]["kinds"] == was[""]["kinds"]
+    assert "" not in step(away, ["a"], mw.MEND, opened=False)
+    gone = step(away, [], mw.MEND, opened=False)
+    assert "units" not in gone[""]["kinds"] and "units" not in gone[""]["sigs"]
+    assert "" not in step(gone, ["a"], mw.MEND + 60, opened=False)
 
 
 def test_problem_kinds_match_server_problems():
@@ -359,3 +414,110 @@ async def test_hold_release_cas_preserves_new_operator_snooze_before_post(tmp_pa
         # ждет, но перепроверяется чаще: снуз могут снять раньше срока
         assert until < mw._ts(job.next_attempt_at) <= until + timedelta(minutes=10)
     await engine.dispose()
+
+
+# --- удержанный снуз сервера: беда мигает ---
+
+async def _snooze_held_by_disk(n) -> None:
+    """Сутки снуза сервера кончаются, диск 90% держит его дальше."""
+    until = n.at + timedelta(hours=24)
+    await n.tick(snooze_until=until)
+    n.at = until - timedelta(minutes=16)
+    assert await n.run(30) == []
+    assert "" in (await n.state())["mute_over"]
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("pause", [2, 9, 11, 14])
+@pytest.mark.parametrize("what", ["raid", "unit", "container", "queue"])
+async def test_flapping_trouble_does_not_end_a_held_snooze(n, what, pause):
+    """Беда уходит на несколько минут и возвращается: алерт о ней все тот же, "стало хуже" - неправда."""
+    n.disk = 90
+    _trouble(n, what, True)
+    assert len(await n.run(60)) == 2
+    await _snooze_held_by_disk(n)
+    out = []
+    for _ in range(3):
+        _trouble(n, what, False)
+        for _ in range(pause):
+            out += await n.tick(1)
+        _trouble(n, what, True)
+        for _ in range(11):
+            out += await n.tick(1)
+    assert out == [] and "" in (await n.state())["mute_over"], (out, await _why_lifted(n))
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("every,shift", [(6, 0), (6, 5), (7, 4), (11, 8), (14, 6)])
+@pytest.mark.parametrize("what", ["unit", "container"])
+async def test_slow_loop_does_not_end_a_held_snooze(n, what, every, shift):
+    """Юнит или контейнер перезапускается все время, но реже, чем раз в пять минут: на миг цикл кажется кончившимся."""
+    n.disk, n.spins, spins = 90, 1, 1
+
+    def put(r, _ts):
+        r["docker"]["containers"][0]["restarts"] = spins if what == "container" else 0
+        r["extras"]["units"]["restarting"] = [{"unit": "app-loop.service", "n": spins}] if what == "unit" else []
+    n.extra = put
+    out = []
+    for _ in range(12):
+        spins += 1
+        out += await n.tick(3)
+    assert len(out) == 2, out
+    until = n.at + timedelta(hours=24)
+    await n.tick(1, snooze_until=until)
+    n.at, out = until - timedelta(minutes=16), []
+    spins += 200
+    for minute in range(75):
+        spins += minute % every == shift
+        out += await n.tick(1)
+    assert out == [] and "" in (await n.state())["mute_over"], (out, await _why_lifted(n))
+
+
+async def test_one_of_two_units_flaps_under_a_held_snooze(n):
+    """Лежат два юнита, один починили и он упал снова: алерт по ним не закрывался, и без снуза об этом не
+    говорят. Снуз держится."""
+    units = {"a.service", "b.service"}
+    _failed_units(n, units)
+    assert len(await n.run(30)) == 1
+    await _snooze_held_by_disk(n)
+    units.discard("a.service")
+    assert await n.run(60) == []
+    units.add("a.service")
+    assert await n.run(60) == []
+    assert "" in (await n.state())["mute_over"], await _why_lifted(n)
+
+
+@pytest.mark.calm
+async def test_repeat_after_a_recovery_does_not_end_a_held_snooze_until_it_holds(n):
+    """Массив собрали, отбой ушел, через 17 минут он развалился снова: без снуза это молчащий повтор, и снуз он не
+    снимает. Продержался три часа - скажут, как и без снуза."""
+    n.disk, n.raid = 90, 1
+    assert len(await n.run(60)) == 2
+    await _snooze_held_by_disk(n)
+    out = []
+    for _ in range(3):
+        for n.raid, minutes in ((2, 24), (1, 15)):
+            out += await n.run(minutes)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+    assert "" in (await n.state())["mute_over"], await _why_lifted(n)
+    out = await n.run(150)
+    assert out == [] and "" in (await n.state())["mute_over"], (out, await _why_lifted(n))
+    out = await n.run(60)
+    assert len(out) == 1 and "после отбоя вернулось и держится" in full_text(out[0]), (out, await _why_lifted(n))
+
+
+@pytest.mark.calm
+async def test_new_member_during_a_repeat_ends_a_held_snooze(n):
+    """Юнит вернулся после отбоя и молчит как повтор, а рядом упал еще один: это уже новое."""
+    units = {"a.service"}
+    _failed_units(n, units)
+    n.disk = 90
+    assert len(await n.run(60)) == 2
+    await _snooze_held_by_disk(n)
+    units.clear()
+    assert len(await n.run(45)) == 1
+    units.add("a.service")
+    assert await n.run(30) == [] and "" in (await n.state())["mute_over"], await _why_lifted(n)
+    units.add("b.service")
+    out = await n.run(30)
+    assert len(out) == 1 and "b.service" in out[0], (out, await _why_lifted(n))

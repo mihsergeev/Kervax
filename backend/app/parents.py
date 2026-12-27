@@ -288,11 +288,9 @@ def silent_ids(servers, now: datetime, seen_online, just_started: bool) -> set[i
     }
 
 
-def late_ids(servers, now: datetime, just_started: bool) -> set[int]:
+def late_ids(servers, now: datetime) -> set[int]:
     """Серверы, опоздавшие с отчетом дольше LATE_S (и молчащие): сбой их сайтов ждет, пока не
     станет ясно, лежит ли сам сервер. Порог не больше offline-порога сервера."""
-    if just_started:
-        return set()
     out = set()
     for s in servers:
         seen = getattr(s, "last_seen", None)

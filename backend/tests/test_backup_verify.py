@@ -7,13 +7,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
 from app import backup_verify, collector
-from app.models import Server
+from app.models import AlertEvent, Server
+from tests.test_alert_repeat import _env, _tick
 
 NOW = datetime(2026, 10, 11, 12, 0, tzinfo=timezone.utc)
 T = int(NOW.timestamp())
@@ -328,3 +330,110 @@ def test_verify_reruns_after_an_old_helper():
         if "verify_restic" in line and "| head" in line:
             assert "--no-lock" in line, line
     assert 'lock="--no-lock"' in HSRC
+
+
+def _dump(engine, ok, code="", why=""):
+    return {"engine": engine, "file": f"/backup/{engine}/x.gz", "ok": ok, "code": code, "why": why}
+
+
+LATE = ("not_checked", "read for 180 seconds, the rest was not checked")
+LAYOUT = ("not_checked", "the dumps are in directories of their own, the check does not know this layout")
+ODD = ("not_checked", "all.txt: whole, but it does not start like a dump")
+
+
+@pytest.mark.parametrize("dumps,want", [
+    ([_dump("pg@a", True), _dump("mysql", True)], ""),
+    ([_dump("pg@a", None, *LATE), _dump("mysql", True)], None),  # второй дамп прочитан, но алерт был не о нем
+    ([_dump("pg@a", None, "newer"), _dump("mysql", True)], None),
+    ([_dump("mysql", True)], None),  # не проверялся, но настроен
+    ([_dump("pg@a", None, *LAYOUT), _dump("mysql", True)], "прочитать не умеет"),
+    ([_dump("pg@a", None, *ODD)], "прочитать не умеет"),
+])
+@pytest.mark.parametrize("since", [None, NOW - timedelta(days=14)])
+def test_alert_about_a_dump_closes_by_that_dump(dumps, want, since):
+    rep = {**_rep(dumps=dumps), "backup": {"dumps": [{"engine": "pg", "container": "a"}, {"engine": "mysql"}]}}
+    got = backup_verify.verdict(rep, ["pg@a"], since, NOW)
+    assert got == want if not want else want in got, got
+
+
+def test_alert_about_a_dump_that_is_no_longer_taken_or_never_judged():
+    rep = {**_rep(dumps=[_dump("mysql", True)]), "backup": {"dumps": [{"engine": "mysql"}]}}
+    assert backup_verify.verdict(rep, ["pg@a"], None, NOW) == "дамп pg@a больше не снимается"
+    assert backup_verify.verdict({**rep, "backup": None}, ["pg@a"], None, NOW) is None  # о бэкапе сейчас не известно
+    # конфиг бэкапа пропал или битый: что настроено, неизвестно. Прочитан без дампов - их больше нет
+    for lost in ({"present": True, "manageable": False}, {"present": True, "manageable": False, "dumps": []},
+                 {"present": True}, {"manageable": True, "dumps": "?"}):
+        assert backup_verify.verdict({**rep, "backup": lost}, ["pg@a"], None, NOW) is None, lost
+    assert "не снимается" in backup_verify.verdict({**rep, "backup": {"manageable": True}}, ["pg@a"], None, NOW)
+    late = _rep(dumps=[_dump("pg@a", None, *LATE)])
+    assert "больше 15 дней" in backup_verify.verdict(late, ["pg@a"], NOW - timedelta(days=16), NOW)
+    # алерт открыт панелью, которая не помнила, о каких он дампах
+    assert backup_verify.verdict(late, [], None, NOW) is None
+    assert "не умеет" in backup_verify.verdict(_rep(dumps=[_dump("pg@a", None, *LAYOUT)]), [], None, NOW)
+    assert backup_verify.verdict(_rep(dumps=[_dump("pg@a", None, *LAYOUT), _dump("mysql", True)]), [], None, NOW) == ""
+
+
+@pytest.mark.calm  # закрытие тоже ждет _SETTLE_S
+@pytest.mark.parametrize("end,said,why", [
+    ("read", 1, ""), ("layout", 0, "прочитать не умеет"), ("removed", 0, "больше не снимается"), ("late", 0, "15 дней")])
+async def test_broken_dump_alert_ends_honestly(tmp_path, monkeypatch, end, said, why):
+    """Дамп не читался, потом проверка о нем ничего не сказала: "снова проходит" не приходит. Прочиталась -
+    отбой, прочитать не сможет никогда или дамп убрали - закрыто строкой в истории. Сломается снова - алерт."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    now = [datetime.now(timezone.utc) + timedelta(days=1)]
+
+    async def run(dumps, hours, taken=("pg", "mysql")):
+        start = len(sent)
+        for _ in range(hours * 12):
+            now[0] += timedelta(minutes=5)
+            rep = _rep(ts=int(now[0].timestamp()) - 3600, dumps=dumps)
+            rep["backup"] = {"present": False, "dumps": [
+                {"engine": e, "files": 3, "last_ts": int(now[0].timestamp()) - 3600} for e in taken]}
+            await _tick(factory, cfg, now[0], rep)
+        return [x for x in sent[start:] if "осстан" in x or "Дамп" in x or "дамп" in x]
+
+    try:
+        assert len(await run([_dump("pg", False), _dump("mysql", True)], 3)) == 1
+        assert await run([_dump("pg", None, *LATE), _dump("mysql", True)], 3) == []
+        now[0] += timedelta(days=15 if end == "late" else 2)
+        async with factory() as s:
+            assert (await s.get(Server, 1)).alert_state["backup_restore_who"] == ["pg"]
+        out = await run([_dump("pg", True) if end == "read" else _dump("pg", None, *(LATE if end == "late" else LAYOUT)),
+                         _dump("mysql", True)][end == "removed":], 3,
+                        ("mysql",) if end == "removed" else ("pg", "mysql"))
+        assert len(out) == said and all("✅" in x for x in out), out
+        async with factory() as s:
+            st = (await s.get(Server, 1)).alert_state
+            closed = [e.text for e in await s.scalars(select(AlertEvent)) if "без отбоя" in e.text]
+        assert not any(st.get(k) for k in ("backup_restore", "backup_restore_who", "backup_restore_wait")), st
+        assert len(closed) == (not said) and (said or why in closed[0]), closed
+        assert len(await run([_dump("pg", False), _dump("mysql", True)], 4)) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.calm
+@pytest.mark.parametrize("step", [1, 5])
+async def test_dump_never_read_again_closes_on_a_frequent_tick(tmp_path, monkeypatch, step):
+    """Срок ожидания дампа вышел: алерт закрывается через _SETTLE_S, хотя между тиками меньше выдержки."""
+    engine, factory, cfg, _sent = await _env(tmp_path, monkeypatch)
+    now = datetime.now(timezone.utc) + timedelta(days=1)
+
+    async def run(minutes, *dumps):
+        nonlocal now
+        for _ in range(minutes // step):
+            now += timedelta(minutes=step)
+            await _tick(factory, cfg, now, _rep(ts=int(now.timestamp()) - 3600, dumps=[*dumps, _dump("mysql", True)]))
+        async with factory() as s:
+            return dict((await s.get(Server, 1)).alert_state)
+
+    try:
+        assert (await run(30, _dump("pg", False)))["backup_restore"] == 2
+        waits = (await run(30, _dump("pg", None, *LATE)))["backup_restore_wait"]
+        now += timedelta(days=15) - timedelta(minutes=40)
+        st = await run(20, _dump("pg", None, *LATE))
+        assert st["backup_restore"] == 2 and st["backup_restore_wait"] == waits
+        st = await run(20, _dump("pg", None, *LATE))
+        assert not any(st.get(k) for k in ("backup_restore", "backup_restore_who", "backup_restore_wait")), st
+    finally:
+        await engine.dispose()

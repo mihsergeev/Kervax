@@ -6,7 +6,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app import alert_delivery, alerts, behind, collector, parents, settings_store, site_group
+from app import alert_delivery, alerts, behind, checks as checks_exec, collector, parents, settings_store, site_group
 from app.config import Settings
 from app.models import AlertEvent, Check, CheckIncident, MaintenanceWindow, NotificationEvent, Server, User
 from tests.test_alert_delivery import Response, database, http  # noqa: F401
@@ -626,3 +626,37 @@ async def test_older_summary_does_not_follow_a_newer_one(net, minutes):
             assert len(list(await s.scalars(select(AlertEvent).where(AlertEvent.text.like("%Не на связи%"))))) == 2
     finally:
         net.http.answer = None
+
+
+async def test_site_behind_a_silent_server_is_not_repeated_after_restart(net, monkeypatch):
+    """О молчащем сервере и его сайте сказали. Панель перезапустили: повтора о сайте нет. Сервер вернулся, а
+    сайт так и лежит - о нем скажут."""
+    await net.set(GW, alert_mutes=[])
+    net.down |= {GW}
+
+    async def site() -> None:
+        pending = []
+        async with net.factory() as s:
+            await collector.record_outcome(s, await s.get(Check, net.chk["site-a"]),
+                                           checks_exec.CheckOutcome("down", message="timeout"), net.at, pending)
+            await s.commit()
+        await collector._send_site_batch(net.factory, SETTINGS, pending, net.at)
+        async with net.factory() as s:
+            cfg = await settings_store.get_alert_config(s, SETTINGS)
+        await alert_delivery.drain(net.factory, cfg, net.at)
+
+    def said(start: int) -> list[str]:
+        return [p["text"] for u, p in net.http.calls[start:] if u.endswith("/sendMessage")]
+
+    for _ in range(4):
+        await net.tick()
+        await site()
+    assert any("gw" in x or GW in x for x in said(0)), said(0)
+    n = len(net.http.calls)
+    net.at += timedelta(minutes=1)
+    monkeypatch.setattr(collector, "_PANEL_STARTED", net.at)
+    await site()
+    for _ in range(3):
+        await net.tick()
+        await site()
+    assert said(n) == []

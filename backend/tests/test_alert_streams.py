@@ -129,6 +129,79 @@ async def test_repo_breaks_again_while_another_is_broken(n, what):
     assert len(got) == 1, (got, await n.state())
 
 
+async def test_skipped_cleanup_is_not_a_working_one(n):
+    """Пустая политика хранения: прогон "успешен", о пропуске говорит только блок helper'а, а он пропал.
+    Отбой - когда чистка и правда заработала."""
+    box = {"ext": True, "err": "SAFETY: every keep-* is 0 -> forget/prune SKIPPED"}
+
+    def put(r, ts):
+        r["backup_server"] = {"present": True, "repos": [{
+            "name": "a", "valid": True, "last_activity": ts - 3600, "snapshots": 5, "rotation_ts": ts - ts % 86400,
+            "rotation_ok": 1, "rotation_removed": 0}]}
+        r["setup_versions"] = {"backupserver-setup": "0.63"}
+        if box["ext"]:
+            r["extras"]["backup-server"] = {"v": 1, "ts": ts, "helper": "0.63",
+                                            "repos": {"a": {"cleaner": "script", "prune_err": box["err"]}}}
+    n.extra = put
+    assert len(await n.run(30)) == 1
+    box["ext"] = False
+    n.at += timedelta(hours=20)
+    assert await n.run(60) == []
+    box.update(ext=True, err="")
+    out = await n.run(60)
+    assert len(out) == 1 and out[0].startswith("✅"), out
+
+
+@pytest.mark.parametrize("how", ["false", "absent"])
+@pytest.mark.parametrize("back", ["same", "mended"])
+async def test_backup_server_role_removed_and_returned(n, how, back):
+    """Роль бэкап-сервера сняли при открытых алертах: они закрываются без отбоя, строкой в истории. Вернули -
+    судим заново: что сломано, о том говорим, что цело, о том молчим."""
+    box, on = {"lock": {"a"}, "check": {"b"}}, {"role": True}
+    put = _bsrv(box)
+
+    def report(r, ts):
+        put(r, ts)
+        if not on["role"]:
+            r["extras"].pop("backup-server")
+            r["backup_server"] = {"present": False}
+            if how == "absent":
+                del r["backup_server"]
+    n.extra = report
+    assert len(await n.run(30)) == 2
+    on["role"] = False
+    assert await n.run(30) == []
+    assert (await n.state())["backup_locks"]["repos"] == ["a"]  # пересоздают контейнер: алерт ждет
+    assert await n.run(60) == []
+    st = await n.state()
+    assert not any(st.get(k) for k in ("backup_locks", "backup_checks", "bsrv_gone_at")), st
+    async with n.factory() as s:
+        text = [e.text for e in await s.scalars(select(AlertEvent)) if "без отбоя" in e.text]
+    assert len(text) == 2 and all("больше не бэкап-сервер" in x for x in text), text
+    on["role"] = True
+    if back == "mended":
+        box["lock"] = box["check"] = set()
+    got = await n.run(60)
+    assert len(got) == (0 if back == "mended" else 2) and not any(x.startswith("✅") for x in got), got
+
+
+async def test_backup_server_away_for_a_minute_keeps_its_alert(n):
+    """rest-server пересоздали: алерт тот же, повтора нет, починили - отбой."""
+    box, on = {"lock": {"a"}, "check": set()}, {"role": True}
+    put = _bsrv(box)
+    n.extra = lambda r, ts: put(r, ts) if on["role"] else r.update(backup_server={"present": False})
+    assert len(await n.run(30)) == 1
+    for _ in range(3):  # пропадает раз за разом, но каждый раз ненадолго
+        on["role"] = False
+        assert await n.run(40) == []
+        on["role"] = True
+        assert await n.run(10) == []
+    assert not (await n.state()).get("bsrv_gone_at")
+    box["lock"] = set()
+    got = await n.run(30)
+    assert len(got) == 1 and got[0].startswith("✅"), got
+
+
 @pytest.mark.parametrize("how", ["archive", "mute"])
 async def test_repo_breaks_after_archive_and_back(n, how):
     stale = {"on": False}
@@ -498,3 +571,33 @@ async def test_unread_docker_does_not_close_the_alert(n):
     assert await n.run(120) == []
     n.extra = None
     assert await n.run(30) == []
+
+
+@pytest.mark.parametrize("how", ["no_access", "no_block"])
+async def test_docker_removed_leaves_no_broken_container(n, how):
+    """Docker с сервера удалили, пока контейнер лежал: через трое суток нет ни алерта, ни "лежит" в карточке.
+    Docker вернули, контейнер снова упал - новая беда."""
+    from app.api.servers import _docker_alerts
+
+    async def card() -> dict:
+        async with n.factory() as s:
+            return _docker_alerts(await s.get(Server, 1))
+
+    await n.run(3)
+    n.docker = "exited"
+    assert len(await n.run(9)) == 1
+    n.extra = lambda r, ts: r.pop("docker") if how == "no_block" else r.update(docker={"present": False, "access": False})
+    out = []
+    for _ in range(2 * 24):
+        out += await n.tick(60)
+    assert await card() == {"app": "down"}  # Docker мог просто не отвечать
+    for _ in range(26):
+        out += await n.tick(60)
+    assert not any("app" in x for x in out), out
+    st = await n.state()
+    assert await card() == {} and not st.get("docker") and not st.get("docker_lost"), st
+    n.extra, n.docker = None, "running"
+    await n.run(30)
+    n.docker = "exited"
+    got = [x for x in await n.run(9) if "app" in x]
+    assert len(got) == 1 and "Не работает контейнер" in got[0], got

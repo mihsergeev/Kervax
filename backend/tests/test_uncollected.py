@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select, update
 
-from app import disk_forecast, uncollected
+from app import collector, disk_forecast, uncollected
 from app.models import Server
 from tests.test_alert_observation_gaps import _server
 from tests.test_alert_repeat import _env, _tick
@@ -523,3 +523,54 @@ def test_dropped_fields_and_agent_version_do_not_mix():
     assert uncollected.not_back(srv(**old), {"disks"}) and not uncollected.not_back(srv(**old), {"disks", "fields"})
     assert uncollected.not_back(srv(agent_version="2.83", uncollected=["disks"]), {"disks"})
     assert not uncollected.not_back(srv(agent_version="2.83", uncollected=["disks"]), {"disks", "llm"})
+
+
+def _stopped(now, days: float, **kw):
+    ts = int(now.timestamp())
+    return {"clock_unix": ts, "agent_version": "2.90.0", "uptime_seconds": 10**6,
+            "setup_versions": {"units-setup": "0.12", "diskhealth-setup": "0.9"},
+            "extras": {"units": {"v": 1, "ts": ts - int(days * 86400), "units": []},
+                       "disk-health": {"v": 1, "ts": ts - int(days * 86400), "disks": [], "raid": []}}, **kw}
+
+
+def _rows(rep, now, **kw):
+    s = Server(id=1, name="web-a", token_hash="x", enabled=True, last_seen=now, offline_after_seconds=120,
+               last_report=rep, alert_state={}, alert_mutes=[], backup_not_required=True, **kw)
+    return [p for p in collector.server_problems(s, now) if p["kind"] == uncollected.KIND]
+
+
+def test_stopped_helper_is_shown_on_the_home_page():
+    now = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+    rows = _rows(_stopped(now, 3), now)
+    assert [r["text"] for r in rows] == [
+        "не видны упавшие юниты systemd: скрипт units-setup не обновляет данные 3 дн, "
+        "проверьте на сервере systemctl status kervax-units.timer",
+        "не видны поломки дисков и RAID: скрипт diskhealth-setup не обновляет данные 3 дн, "
+        "проверьте на сервере systemctl status kervax-disk-health.timer"]
+    assert {(r["level"], r["mute"], r["since"]) for r in rows} == {(1, "agent_blind", (now - timedelta(days=3)).isoformat())}
+    assert "данные 25 ч" in _rows(_stopped(now, 25 / 24), now)[0]["text"]
+    assert _rows(_stopped(now, 0.9), now) == []
+    # helper'а на сервере нет (сняли, а файл остался) или сервер только что включили: говорить не о чем
+    assert _rows(_stopped(now, 3, setup_versions={"backup-setup": "0.60"}), now) == []
+    assert _rows(_stopped(now, 3, setup_versions=None), now) == []
+    assert _rows(_stopped(now, 3, uptime_seconds=60), now) == []
+    s = Server(name="w", token_hash="x", last_report=_stopped(now, 3), alert_mutes=["units"])
+    assert [t.split(":")[0] for t, _at in uncollected.stopped(s, now.timestamp())] == ["не видны поломки дисков и RAID"]
+
+
+async def test_stopped_helper_sends_nothing_and_does_not_hold_a_snooze(tmp_path, monkeypatch):
+    """Ни сообщения (после обновления панели они пришли бы разом), ни снуза, который держался бы из-за строки."""
+    engine, factory, cfg, sent = await _env(tmp_path, monkeypatch)
+    try:
+        now = datetime.now(timezone.utc) + timedelta(days=1)
+        await _tick(factory, cfg, now, _stopped(now, 3))
+        async with factory() as s:
+            await s.execute(update(Server).values(snooze_until=now + timedelta(days=3), backup_not_required=True))
+            await s.commit()
+        for i in range(60):
+            now += timedelta(minutes=30)
+            await _tick(factory, cfg, now, _stopped(now, 3))
+        srv = await _server(factory)
+        assert sent == [] and srv.snooze_until is None, (sent, srv.alert_state)
+    finally:
+        await engine.dispose()

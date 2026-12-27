@@ -1588,8 +1588,9 @@ async def _send_site_batch(session_factory, settings: Settings, pending, now: da
                 pidx = await parents_mod.resolve_for(parents_mod.Index(psrv), lite)
                 # не только молчащий, но и опоздавший с отчетом: сайт упал в ту же минуту, что
                 # замолчал его сервер, - ждем, пока не станет ясно, лежит ли сервер. Лежит - сайт
-                # строкой в его "не на связи", а не отдельным сообщением раньше него
-                silent = parents_mod.late_ids(psrv, now, panel_just_started(now))
+                # строкой в его "не на связи", а не отдельным сообщением раньше него. И сразу после старта
+                # панели: живой сервер отчитается за секунды, а о сайтах лежащего уже сказали до перезапуска
+                silent = parents_mod.late_ids(psrv, now)
                 # родитель только что включился или вернулся на связь: его сайты еще поднимаются,
                 # ждем конца прогрева (app/boot_warmup.py). Не поднялся - алерт придет после
                 warm = await boot_warmup.warming_ids(session, psrv, now)
@@ -3027,6 +3028,15 @@ _GAP_SHARE = 0.6
 _GAP_SPAN = 900  # сбой приема обрывает отчеты у всех сразу, а не у одного утром и у другого вечером
 _GAP_WITH = 120  # замолчал вместе с родителем: последний отчет не позже его последнего на столько
 _gap_said: dict[str, object] = {}
+# Прием ожил, а отчеты возвращаются не разом (агент шлет раз в 15 с и реже): столько после сбоя новых
+# "недоступен" не шлем, как после старта панели. Скрыть лежащий сервер частыми сбоями пауза не может:
+# сбой считается с 210 с молчания (30 с и _OFFLINE_ALERT_EXTRA), до следующего она всегда кончается
+_GAP_AFTER = _START_GRACE_SECONDS
+
+
+def _gap_after(now: datetime) -> bool:
+    back = _gap_said.get("back")
+    return isinstance(back, datetime) and 0 <= (now - back).total_seconds() < _GAP_AFTER
 
 
 def ingest_gap(servers, now: datetime, expected: set[int] | frozenset[int] = frozenset(),
@@ -5475,6 +5485,8 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         add("gre_down", gd["level"], gd["text"], "gre", "gre_down", state.get("gre_down_since"))
     if blind := uncollected.problem(rep):
         add("agent_blind", 1, blind, "", "agent_blind")
+    for text, at in uncollected.stopped(s, now.timestamp()):
+        add("agent_blind", 1, text, "", "agent_blind", at, untold=True)
     tl, tt = traffic_mod.problem(getattr(s, "traffic_sum", None), now)
     if tl and _held_long(s, state, "traffic", now):
         add("traffic", tl, tt, "traffic", "traffic", state.get("traffic_since"))
@@ -5758,12 +5770,23 @@ def _again_of(st: dict, key: str, level: int, sig, now: datetime) -> dict | None
     if not sig and key not in _ONE_THING_KINDS:
         return None  # о ком тревога - неизвестно: не волна, а новость
     ts, first = _parse_iso(str(was.get("ts") or "")), _parse_iso(str(was.get("first") or ""))
-    if ts is None or first is None or (now - ts).total_seconds() > _AGAIN_S \
+    if ts is None or first is None or not -60 <= (now - ts).total_seconds() <= _AGAIN_S \
             or (now - first).total_seconds() > _AGAIN_MAX:
-        return None
+        return None  # отбой "из будущего" - часы панели перевели назад, давно он был или нет, неизвестно
     if level > int(was.get("lvl") or 0) or not set(sig or []) <= set(was.get("sig") or []):
         return None  # хуже, чем было, или сломалось новое - это новость
     return was
+
+
+def _repeat_of(st: dict, key: str, level: int, ctx: dict, mode: str, now: datetime) -> dict | None:
+    """Прошлый отбой, продолжением которого будет это условие, или None.
+
+    В режиме "только аварии" повтор - лишь та же авария: неаварийное там молчит и так (с отметкой), о новом разделе и
+    о памяти после зависших процессов не говорили."""
+    crit = mode == alert_mode.CRITICAL
+    if ctx.get("_new_mount") or crit and alert_mode.quiet(mode, key, level, ctx):
+        return None
+    return _again_of(st, key, level, _who(ctx) or (["thrash"] if crit and key == "pressure" else []), now)
 
 
 def _was_after(st: dict, key: str, prev: int, now: datetime, below: bool = False) -> dict:
@@ -5970,7 +5993,7 @@ def _closed_tail(key: str, st: dict) -> list[tuple[str, object]]:
     for suf, empty in (("_sig", []), ("_told", []), ("_told_lvl", None)):
         if st.get(key + suf):
             out.append((key + suf, empty))
-    for suf in ("_calm", "_hush", "_who"):
+    for suf in ("_calm", "_hush", "_who", "_wait"):
         if st.get(key + suf):
             out.append((key + suf, None))
     if st.get(key + "_ver") is not None:  # версия helper'а при открытии своего бэкапа, бывает ""
@@ -5979,6 +6002,71 @@ def _closed_tail(key: str, st: dict) -> list[tuple[str, object]]:
         out += [("offline_said", 0), ("offline_probe", None), ("offline_kids", None), ("offline_back", None),
                 ("offline_before", None)]
     return out
+
+
+def unannounced(st: dict, kind: str, name: str | None) -> dict:
+    """Состояние, как будто об этой беде еще не говорили (alert_delivery._forget_unsaid): вид целиком или одна
+    вещь из него - контейнер, юнит в цикле, очередь."""
+    if name is not None:
+        where, flag = _INST_STATE[kind]
+        box = dict(st.get(where) or {})
+        if name in box:
+            box[name] = {**(box[name] or {}), flag: False} if flag else False
+        return {**st, where: box}
+    if key := alert_mode._STATE.get(kind):  # noqa: SLF001
+        return {**st, key: 0 if key == "rotation_stale" else {}}
+    out = {**st, **dict(_closed_tail(kind, st))}
+    if (cnt := int(st.get(f"flap_{kind}_count") or 0)) and kind in _FLAP_METRIC_KINDS:
+        out |= {f"flap_{kind}_count": cnt - 1, f"flap_{kind}_muted": 0}  # иначе первое же сообщение - "скачет"
+    return out
+
+
+def partly_unannounced(st: dict, kind: str, names: set[str], level: int, said: int) -> dict:
+    """То же, когда о виде сказано, а не дошло только, что сломалось еще и names или что уровень вырос с said до
+    level."""
+    out = dict(st)
+    key = alert_mode._STATE.get(kind) or {"backup_unmonitored": "bsrv_clients"}.get(kind, kind)  # noqa: SLF001
+    rec = st.get(key)
+    if isinstance(rec, dict):  # names_step
+        out[key] = {f: [n for n in v if n not in names] if isinstance(v, list)
+                    else {n: t for n, t in v.items() if n not in names} if isinstance(v, dict) else v
+                    for f, v in rec.items()}
+    elif isinstance(rec, list):
+        out[key] = [n for n in rec if n not in names]
+    else:
+        for suf in ("_sig", "_told"):
+            if names & set(st.get(key + suf) or []):
+                out[key + suf] = [n for n in st[key + suf] if n not in names]
+                out[f"{key}_said"] = None  # иначе вернувшееся сошло бы за ту же историю (_SIG_STORY)
+        if level > said:
+            for k in (key, f"{key}_told_lvl"):
+                if int(st.get(k) or 0) > said:
+                    out[k] = said
+    return out
+
+
+async def site_unannounced(session: AsyncSession, row: Check, notice: dict, names: set[str], partly: bool) -> bool:
+    """То же для монитора. False - состояние не менялось."""
+    kind = str(notice.get("stream") or "").rpartition(":")[2]
+    if kind == "down" and not partly:
+        inc = await session.get(CheckIncident, notice.get("incident_id") or 0)
+        if inc is None or inc.ended_at is not None:
+            return False
+        inc.notified = inc.notice_queued = False
+        row.flap_state = None
+        return True
+    field = _SITE_SAID.get({"tamper": "tamper", "locpart": "locpart"}.get(kind, kind)) if not partly or kind in (
+        "tamper", "locpart") else None
+    if field is None or not getattr(row, field):
+        return False
+    if partly:
+        ids = {n.removeprefix("location:") for n in names}
+        setattr(row, field, [x for x in getattr(row, field) if str(x) not in ids])
+        return True
+    setattr(row, field, False if field == "flaky_notified" else None)
+    if kind == "flaky" and site_flap.level(row.flap_state) == "flaky":
+        row.flap_state = None
+    return True
 
 
 _OWN_GONE_WHY = "задания больше нет среди своих бэкапов ноды"
@@ -8460,9 +8548,12 @@ def _server_conditions(s: Server, now: datetime,
     # Проверка восстановления: итог недельной проверки держится до следующей, выдержка не нужна
     if online and backup_verify.block(rep) is not None:
         bv = backup_verify.problems(rep, now)
+        why = "" if bv or not state.get("backup_restore") else backup_verify.verdict(
+            rep, state.get("backup_restore_who") or [], _parse_iso(str(state.get("backup_restore_wait") or "")), now)
         # бед не видно, но и не проверено ничего (дампы новее бэкапа, пусто) - открытый алерт ждет
-        if bv or not state.get("backup_restore") or backup_verify.proven(rep):
-            out["backup_restore"] = (bv[0][0] if bv else 0, {"detail": "; ".join(t for _l, t in bv[:3]), "items": bv})
+        if why is not None:
+            out["backup_restore"] = (bv[0][0] if bv else 0, {"detail": "; ".join(t for _l, t in bv[:3]), "items": bv,
+                                                             "_unknown": why})
     # Ноды кластера: NotReady или под давлением дольше выдержки (перезагрузка ноды - минуты)
     if online and (rep.get("kube") or {}).get("access") and "nodes" not in rep["kube"]:
         # список нод не пришел (у кластера нода есть всегда): не "все ноды готовы"
@@ -8495,6 +8586,9 @@ _INST_STATE = {"docker_down": ("docker", "alerted_down"), "docker_loop": ("docke
 _INST_GONE = "inst_gone"
 _LOST_WHY = "источник молчит"
 _INST_GONE_S = 3600
+# открытые алерты бэкап-сервера о репозиториях: вид -> где состояние
+_BSRV_STATE = {"backup_repo": "backup_repos", "backup_lock": "backup_locks", "backup_check": "backup_checks",
+               "backup_prune": "backup_prunes", "backup_rotation": "rotation_stale"}
 _INST_LOST_S = unobserved.LOST
 # В алерте этих видов только новые имена: репозиторий, который починили и который сломался снова, пока
 # открыт алерт по другому, - новость, хотя лента его помнит
@@ -8614,16 +8708,37 @@ def mute_present(s: Server, now: datetime, cur: dict[str, str | None]) -> dict[s
     return out
 
 
-def snooze_things(s: Server, now: datetime, track: dict | None) -> tuple[dict[str, set[str]], set[str], dict]:
+def container_gaps(dk: dict, c: dict) -> set[str]:
+    return unobserved.lost(c) | ({"restarts"} if uninspected(dk, c) else set())
+
+
+def container_unjudged(dk: dict, c: dict) -> tuple[bool, bool]:
+    """О чем у контейнера в этом отчете не судим: (лежит ли, в цикле ли)."""
+    gaps = container_gaps(dk, c)
+    unsure = uninspected(dk, c) and str(c.get("state") or "").lower() != "running"  # остановлен руками или упал, не узнать
+    down = bool(gaps & {"state", "policy", "err", "exit"}
+                or "restarts" in gaps and str(c.get("policy") or "").lower() == "on-failure")
+    return down or unsure, "restarts" in gaps or unsure
+
+
+def snooze_things(s: Server, now: datetime, track: dict | None, known: set[str] | frozenset[str] = frozenset(),
+                  ) -> tuple[dict[str, set[str]], set[str], dict, dict[str, float | None]]:
     """Сломанное под снузом всего сервера, у которого алерт на каждую вещь: этих видов нет в условиях, а их
     состояние под снузом стоит. ({источник: ключи "<вид>:<имя>"}, из них держится дольше выдержки, что
-    помнить до следующего тика). Непрочитанного источника в ответе нет."""
+    помнить до следующего тика, сколько должны отсутствовать вещи из known, чтобы считать их алерт закрытым, -
+    None: о вещи сейчас не судим или ее алерт жив и вне снуза). Непрочитанного источника в ответе нет."""
     rep, st, track = s.last_report or {}, s.alert_state or {}, track or {}
     _ss = getattr(s, "alert_sustain_seconds", None)
     sustain_s = _SUSTAIN_DEFAULT if _ss is None else max(int(_ss), 0)
     out: dict[str, set[str]] = {}
     sure: set[str] = set()
     since, steps = {}, {}
+    heal: dict[str, float | None] = {}
+
+    def calm(kind: str, judge) -> None:
+        for key in known:
+            if key.startswith(kind + ":"):
+                heal[key] = judge(key[len(kind) + 1:])
 
     def held(key: str, hold: float) -> None:
         since[key] = (track.get("since") or {}).get(key) or now.isoformat()
@@ -8644,15 +8759,22 @@ def snooze_things(s: Server, now: datetime, track: dict | None) -> tuple[dict[st
     dk = rep.get("docker") or {}
     if dk.get("access") and (dk.get("containers") or dk.get("containers_complete")):
         out["docker_down"], out["docker_loop"] = set(), set()
+        seen: dict[str, tuple[bool, bool]] = {}
         for c in dk.get("containers") or []:
             name = (c.get("name") or "").strip()
             if not name:
                 continue
+            seen[name] = container_unjudged(dk, c)
             if docker_down_why(c) is not None:
                 out["docker_down"].add(f"docker_down:{name}")
                 held(f"docker_down:{name}", sustain_s)
             loop("docker_loop", name, _int(c.get("restarts")), ((st.get("docker") or {}).get(name) or {}).get("rc"),
                  _DOCKER_LOOP_MIN)
+        whole = dk.get("containers_complete") is not False and not unobserved.nameless(rep, "docker.containers", "name")
+        missing = _INST_GONE_S if whole else None  # контейнер удалили
+        calm("docker_down", lambda n: missing if n not in seen else None if seen[n][0] else mute_watch.MEND)
+        calm("docker_loop", lambda n: missing if n not in seen else None if (
+            seen[n][1] or steps[f"docker_loop:{n}"].get("hits")) else max(mute_watch.MEND, _DOCKER_LOOP_WINDOW))
     rs = units_restarting(rep)
     if rs is not None:
         out["unit_loop"], quiet = set(), units_muted(s, now)
@@ -8660,22 +8782,61 @@ def snooze_things(s: Server, now: datetime, track: dict | None) -> tuple[dict[st
             if u["unit"] not in quiet:
                 loop("unit_loop", str(u["unit"]), _int(u.get("n")),
                      ((st.get("unit_loops") or {}).get(str(u["unit"])) or {}).get("n"), _UNIT_LOOP_MIN)
+        listed = {str(u["unit"]): "n" in unobserved.lost(u) for u in rs}
+        nameless = unobserved.nameless(rep, "extras.units.restarting", "unit")
+        cut = max(listed) if len(listed) >= _UNITS_RESTART_MAX else None
+
+        def unit_calm(n: str) -> float | None:
+            # из списка пропал - счетчик обнулили, больше не перезапускается; дальше обрезанного не знаем
+            off = n in quiet or (listed[n] if n in listed else nameless or cut is not None and n >= cut)
+            return None if off or (steps.get(f"unit_loop:{n}") or {}).get("hits") else max(mute_watch.MEND, _UNIT_LOOP_WINDOW)
+
+        calm("unit_loop", unit_calm)
     brokers = queue_watch.brokers(rep)
     if any(b["queues"] for b in brokers):
         out["queue"], quiet = set(), queue_watch.muted_keys(s, now)
+        stale = "queue" in unobserved.uncollected_kinds(rep)
+        deep: dict[str, bool] = {}  # не ниже линии отбоя или глубина неизвестна
         for b in brokers:
             for q in b["queues"]:
                 key = queue_key(b["source"], q) if isinstance(q, dict) else ""
+                if key:
+                    deep[key] = bool(stale or b.get("lost") or unobserved.lost(q) & queue_watch.NEED
+                                     or 0 < queue_threshold(s, key) * _QUEUE_CLEAR <= queue_depth(q))
                 if key and key not in quiet and 0 < queue_threshold(s, key) <= queue_depth(q):
                     out["queue"].add(f"queue:{key}")
                     held(f"queue:{key}", _QUEUE_HOLD_S)
+        calm("queue", lambda k: (None if deep[k] else mute_watch.MEND) if k in deep else _INST_GONE_S if not stale and
+             queue_watch.absent(rep, k, queue_threshold(s, k) * _QUEUE_CLEAR, now) else None)
+    calm("oom", lambda _id: None)  # следующий OOM придет под своим номером
     ref = float(rep.get("clock_unix") or 0) or now.timestamp()
     ob = oom_mod.block(rep, ref)
     if ob is not None:
         # эпизоды, а не "OOM был": второй такой же через день - новая беда
         out["oom"] = {f"oom:{e['id']}" for e in oom_mod.episodes(oom_mod.records(ob))}
         sure |= {f"oom:{e['id']}" for e in oom_mod.episodes(oom_mod.records(ob)) if ref - e["end"] >= oom_mod.SETTLE}
-    return out, sure, {"since": since, "steps": steps}
+    return out, sure, {"since": since, "steps": steps}, heal
+
+
+def _snooze_wave(s: Server, st: dict, key: str, level: int, ctx: dict, held: dict, now: datetime) -> bool:
+    """Под удержанным снузом сервера вернулось то, о чем был отбой, и без снуза это молчащий повтор (_again_of):
+    удержание он не снимает, пока не продержался столько, что о нем сказали бы."""
+    if key in _NO_SETTLE or key in (s.known_issues or {}):
+        return False
+    if not _int(st.get(key)):
+        return _repeat_of(st, key, level, ctx, alert_mode.of(s), now) is not None
+    hush, at = _parse_iso(str(st.get(f"{key}_hush") or "")), _parse_iso(str(held.get("at") or ""))
+    if hush is None or at is None or (at - hush).total_seconds() > mute_watch.LEAD:
+        return False  # не повтор или начался до удержания
+    if level > _int(st.get(f"{key}_told_lvl")) or "sig" in ctx and not set(ctx.get("sig") or []) <= set(st.get(f"{key}_told") or []):
+        return False
+    return _held_only(ctx) or (now - hush).total_seconds() < again_tell(s, st, key)
+
+
+def again_tell(s: Server, st: dict, key: str) -> int:
+    """Сколько повтор молчит."""
+    return _AGAIN_TELL_CRIT if alert_mode.of(s) == alert_mode.CRITICAL and (st.get(f"{key}_was") or {}).get("below") \
+        else _AGAIN_TELL
 
 
 def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talking: bool,
@@ -8709,10 +8870,14 @@ def mute_life(s: Server, now: datetime, conds: dict[str, tuple[int, dict]], talk
     stored[mute_watch.SERVER] = _aware(s.snooze_until).isoformat() if s.snooze_until else None
     was = st.get(mute_watch.OVER)
     held = (was or {}).get(mute_watch.SERVER) if isinstance(was, dict) else None
-    things, sure, track = (snooze_things(s, now, (held or {}).get("track")) if talking and mute_watch.SERVER in cur
-                           else ({}, set(), None))
+    known = {str(t) for v in ((held or {}).get("things") or {}).values() for t in v or []}
+    things, sure, track, heal = (snooze_things(s, now, (held or {}).get("track"), known)
+                                 if talking and mute_watch.SERVER in cur else ({}, set(), None, {}))
+    # пока алерт вида открыт, вернувшаяся беда - та же
+    heal = {**heal, **{k: None for k in conds if _int(st.get(k)) > 0}}
+    wave = {k for k, (lvl, ctx) in conds.items() if lvl and held and _snooze_wave(s, st, k, lvl, ctx, held, now)}
     over, acts = mute_watch.plan(cur, live, was, conds, stored, now, lift=talking, unknown=unknown,
-                                 things=things, sure=sure)
+                                 things=things, sure=sure, heal=heal, wave=wave)
     if track is not None and mute_watch.SERVER in over:
         over[mute_watch.SERVER] = {**over[mute_watch.SERVER], "track": track}
     return live, over, acts
@@ -8851,6 +9016,9 @@ async def _evaluate_servers_serial(
                        or "offline" in oom_mod.mutes_now(s, now)},
         {s.id for s in servers if s.parent_id in silent},
         (gap_at or _gap_said.get("at") or now) if gap_was_announced else None)
+    if gap_was_announced and not gap_n:
+        _gap_said["back"] = now
+    gap_after = _gap_after(now)
     kids_down: dict[int, list[int]] = {}
     for _c in sorted(down_checks, key=lambda c: c.name):
         for _pid, _why in parents_mod.parents_of(_c, pidx):
@@ -9082,6 +9250,71 @@ async def _evaluate_servers_serial(
         cur_by_id[sid][key] = value
         changed_ids.add(sid)
 
+    def silent_repeat(s: Server, st: dict, key: str, level: int, ctx: dict, was: dict) -> None:
+        """Вернулось после отбоя, продолжение прежней тревоги: открыта, но молчит ("<вид>_hush")."""
+        if key == "pressure" and alert_mode.of(s) == alert_mode.CRITICAL:
+            # о чем говорили в прошлый раз: иначе каждый тик был бы новой тревогой, и
+            # отсчет до "держится уже 3 ч" начинался бы заново
+            apply(s.id, "pressure_told", sorted(was.get("sig") or []))
+        apply(s.id, key, level)
+        if st.get(alert_mode.MARK + key):
+            apply(s.id, alert_mode.MARK + key, None)  # дальше молчит как повтор сказанного
+        apply(s.id, f"{key}_hush", now.isoformat())
+        apply(s.id, f"{key}_told_lvl", int(was.get("lvl") or level))
+        if "sig" not in ctx and _who(ctx):
+            apply(s.id, f"{key}_who", _who(ctx))
+        if key == "backup_custom":
+            apply(s.id, f"{key}_ver", custom_backups.helper_version(s))
+        if "sig" in ctx:
+            # перечень сказанного - с прошлой волны: новое в нем придет новостью
+            apply(s.id, f"{key}_sig", sorted(ctx.get("sig") or []))
+            apply(s.id, f"{key}_told", sorted(set(was.get("sig") or []) | set(ctx.get("sig") or [])))
+
+    def instances_mended(s: Server, st: dict, names: list[str], off: set[str]) -> None:
+        """Вещи, починенные под удержанным снузом: алерт закрыт сейчас, иначе новая поломка сошла бы за прежнюю.
+        Отбой - как у остальных видов под снузом. off - виды, об отбое которых молчат."""
+        rep = s.last_report or {}
+        for key in names:
+            kind, _, name = key.partition(":")
+            if kind not in _INST_STATE:
+                continue
+            where, flag = _INST_STATE[kind]
+            told = alert_mode.is_open(st, key) or bool(instance_phases.get((s.id, kind, name)))
+            box = dict(st.get(where) or {})
+            if name in box:
+                clean = {"docker_down": {"down": False, "down_since": None}, "docker_loop": {"loop": False, "loops": []},
+                         "unit_loop": {"hits": []}}.get(kind)
+                box[name] = {**(box[name] or {}), **clean, flag: False} if clean else False
+                if box != st.get(where):
+                    apply(s.id, where, box)
+            if kind == "queue" and name in (st.get("queues_since") or {}):
+                apply(s.id, "queues_since", {k: v for k, v in st["queues_since"].items() if k != name} or None)
+            if not told:
+                continue
+            what = f"{name} больше не перезапускается"
+            if kind in ("docker_down", "docker_loop"):
+                c = next((c for c in (rep.get("docker") or {}).get("containers") or []
+                          if (c.get("name") or "").strip() == name), None)
+                if c is None:
+                    inst_closed.append((s, kind, name, "контейнера больше нет"))
+                    continue
+                if kind == "docker_down":
+                    what = f"контейнер {name} " + ("снова работает" if (c.get("state") or "").lower() == "running"
+                                                   else "остановлен штатно, тревога снята")
+            elif kind == "queue":
+                q = next((q for b in queue_watch.brokers(rep) for q in b["queues"]
+                          if isinstance(q, dict) and queue_key(b["source"], q) == name), None)
+                if q is None:
+                    inst_closed.append((s, kind, name, "очереди больше нет"))
+                    continue
+                what = f"очередь {q.get('name') or '?'} снова в норме, {queue_depth(q)}"
+            rule = rules.get(kind)
+            if rule and rule["enabled"] and kind not in off and _rule_scope_ok(rule, s) and name not in item_mutes(
+                    s, now, {"queue": queue_watch.MUTE_PREFIX, "unit_loop": "unit:"}.get(kind, f"{kind}:")):
+                recoveries.append(instance_back(s, kind, name, what))
+            else:
+                inst_closed.append((s, kind, name, "утих под заглушкой"))
+
     async def one_server(s: Server) -> None:
         """Все признаки одного сервера за тик. Своей функцией, чтобы исключение на одной ноде
         (неожиданное поле в отчете, новый агент) не роняло серверные алерты всего парка: раньше
@@ -9223,6 +9456,8 @@ async def _evaluate_servers_serial(
                 apply(s.id, unobserved.SINCE, None)
             if any(str(v).startswith("?") for v in (st.get(_INST_GONE) or {}).values()):
                 apply(s.id, _INST_GONE, {k: v for k, v in st[_INST_GONE].items() if not str(v).startswith("?")} or None)
+            if st.get("docker_lost"):
+                apply(s.id, "docker_lost", None)
         offline_level[s.id] = conds.get("offline", (0, {}))[0]
         if flap_calm:
             apply(s.id, "flap_muted", 0)
@@ -9342,9 +9577,11 @@ async def _evaluate_servers_serial(
         # Жизнь заглушек (app/mute_watch.py): есть ли сейчас то, что глушит каждая, тихие временные
         # снимаются, кончившиеся при живой проблеме держатся. Стало хуже - заглушка снимается в этом
         # же тике, и алерт идет как обычно
+        mended: list[str] = []
         if s.alert_mutes or s.alert_snoozes or s.snooze_until or st.get(mute_watch.OVER) \
                 or st.get(mute_watch.LIVE) != {}:
             m_live, m_over, m_acts = mute_life(s, now, conds, talking, pod_names, web_err.get(s.id))
+            mended = mute_watch.forgotten(st.get(mute_watch.OVER), m_over)
             if m_live != st.get(mute_watch.LIVE):
                 apply(s.id, mute_watch.LIVE, m_live)
             if (m_over or None) != (st.get(mute_watch.OVER) or None):
@@ -9470,13 +9707,37 @@ async def _evaluate_servers_serial(
             hv = custom_backups.helper_version(s)
             if hv and custom_backups.before_rule(hv):
                 apply(s.id, "backup_custom_ver", hv)
+        # О чьих дампах открыт алерт проверки восстановления и с какого времени о них ничего не известно
+        # (backup_verify.verdict)
+        if talking and report_fresh and int(st.get("backup_restore", 0)) and backup_verify.block(s.last_report or {}):
+            who = sorted({*(st.get("backup_restore_who") or []), *backup_verify.broken(s.last_report or {})})
+            if who != (st.get("backup_restore_who") or []):
+                apply(s.id, "backup_restore_who", who)
+            # закрытие по сроку тоже ждет _SETTLE_S: отсчет не сбрасываем, пока оно не случилось
+            waits = "backup_restore" not in conds or bool(conds["backup_restore"][1].get("_unknown"))
+            if waits != bool(st.get("backup_restore_wait")):
+                apply(s.id, "backup_restore_wait", now.isoformat() if waits else None)
         if quiet_srv:
             # Сервер в снузе или в окне обслуживания. Стало легче - уровень молча вниз; объявленное
             # ушло совсем - отбой (снуз ставят, чтобы не слышать повторов, а не чтобы не узнать, что
             # починилось). Новое не пишем: после снуза оно придет алертом
+            instances_mended(s, st, mended, own_mutes)
+            held_srv = (st.get(mute_watch.OVER) or {}).get(mute_watch.SERVER)
+            ro_lvl, ro = conds.get(fs_readonly.KIND, (0, {}))
+            if ro_lvl and (healed := set(ro.get("healed") or [])):
+                for suf in ("_sig", "_told"):  # как вне снуза: новый сбой раздела - новость
+                    if healed & set(st.get(fs_readonly.KIND + suf) or []):
+                        apply(s.id, fs_readonly.KIND + suf, sorted(set(st[fs_readonly.KIND + suf]) - healed))
             for key, (level, ctx) in conds.items():
                 if level and st.get(f"{key}_calm") and key not in _NO_SETTLE:
                     apply(s.id, f"{key}_calm", None)  # вернулось, пока ждали отбоя: та же тревога
+                if held_srv and talking and level and not int(st.get(key, 0)) and _snooze_wave(s, st, key, level, ctx, held_srv, now) \
+                        and not _muted(key, level, mutes) and report_fresh and not onb and ctx.get("_complete", True) \
+                        and not (warm and key in _BOOT_HOLD) \
+                        and (rule := rules.get(key) or _fallback_rule(key))["enabled"] and _rule_scope_ok(rule, s):
+                    # повтор после отбоя: молчит, как без снуза, а отсчет до "вернулось и держится" идет
+                    silent_repeat(s, st, key, level, ctx, _repeat_of(st, key, level, ctx, mode, now) or {})
+                    continue
                 if (not talking and key != "offline") or level >= int(st.get(key, 0)):
                     continue
                 if key != "offline" and (not report_fresh or report_epoch or not ctx.get("_complete", True)):
@@ -9711,8 +9972,9 @@ async def _evaluate_servers_serial(
             rule = rules.get(key) or _fallback_rule(key)
             if not rule["enabled"] or not _rule_scope_ok(rule, s):
                 continue  # правило выключено или сервер вне области применения
-            if key == "offline" and level > int(st.get(key, 0)) and gap_n:
-                # замолчало большинство разом: сбой приема у панели, сообщение одно (ниже)
+            if key == "offline" and level > int(st.get(key, 0)) and (gap_n or gap_after):
+                # замолчало большинство разом: сбой приема у панели, сообщение одно (ниже). И сразу после
+                # него: остальные еще возвращаются
                 continue
             if key == "offline" and level > int(st.get(key, 0)) and s.parent_id \
                     and (s.parent_id in silent or s.parent_id in maint_srv):
@@ -9794,32 +10056,11 @@ async def _evaluate_servers_serial(
                         apply(s.id, f"{key}_was", _was_after(st, key, prev, now, below))
                         continue
                 elif level and not prev:
-                    # В режиме "только аварии" повтор - лишь та же авария: неаварийное там молчит и так
-                    # (с отметкой), о новом разделе и о памяти после зависших процессов не говорили
-                    again = _who(ctx) or (["thrash"] if only_crit and key == "pressure" else [])
-                    was = None if ctx.get("_new_mount") or (only_crit and alert_mode.quiet(mode, key, level, ctx)) \
-                        else _again_of(st, key, level, again, now)
+                    was = _repeat_of(st, key, level, ctx, mode, now)
                     if was is not None:
-                        if only_crit and key == "pressure":
-                            # о чем говорили в прошлый раз: иначе каждый тик был бы новой тревогой, и
-                            # отсчет до "держится уже 3 ч" начинался бы заново
-                            apply(s.id, "pressure_told", sorted(was.get("sig") or []))
-                        apply(s.id, key, level)
-                        if unsaid:
-                            apply(s.id, alert_mode.MARK + key, None)  # дальше молчит как повтор сказанного
-                        apply(s.id, f"{key}_hush", now.isoformat())
-                        apply(s.id, f"{key}_told_lvl", int(was.get("lvl") or level))
-                        if "sig" not in ctx and _who(ctx):
-                            apply(s.id, f"{key}_who", _who(ctx))
-                        if key == "backup_custom":
-                            apply(s.id, f"{key}_ver", custom_backups.helper_version(s))
-                        if "sig" in ctx:
-                            # перечень сказанного - с прошлой волны: новое в нем придет новостью
-                            apply(s.id, f"{key}_sig", sorted(ctx.get("sig") or []))
-                            apply(s.id, f"{key}_told", sorted(set(was.get("sig") or []) | set(ctx.get("sig") or [])))
+                        silent_repeat(s, st, key, level, ctx, was)
                         continue
-                elif level and hush is not None and not _held_only(ctx) and (now - hush).total_seconds() >= (
-                        _AGAIN_TELL_CRIT if only_crit and (st.get(f"{key}_was") or {}).get("below") else _AGAIN_TELL):
+                elif level and hush is not None and not _held_only(ctx) and (now - hush).total_seconds() >= again_tell(s, st, key):
                     # повтор держится часами: это уже не волна, говорим как о новой тревоге
                     prev = 0
                     ctx["_note"] = f"после отбоя вернулось и держится уже {tg_fmt.dur((now - hush).total_seconds())}"
@@ -10420,11 +10661,10 @@ async def _evaluate_servers_serial(
                     continue
                 seen_names.add(name)
                 # выброшенное приемом или не прочитанное агентом: о том, что на нем держится, не судим
-                gaps = unobserved.lost(c) | ({"restarts"} if uninspected(dk, c) else set())
-                mute_down = bool(gaps & {"state", "policy", "err", "exit"}
-                                 or "restarts" in gaps and str(c.get("policy") or "").lower() == "on-failure")
+                gaps = container_gaps(dk, c)
                 unsure = uninspected(dk, c) and str(c.get("state") or "").lower() != "running"
-                for kind, no in (("docker_down", mute_down or unsure), ("docker_loop", "restarts" in gaps or unsure)):
+                mute_down, mute_loop = container_unjudged(dk, c)
+                for kind, no in (("docker_down", mute_down), ("docker_loop", mute_loop)):
                     if not no:
                         judged_c[kind].add(name)
                 cs = dict(dstate.get(name) or {})
@@ -10529,8 +10769,19 @@ async def _evaluate_servers_serial(
                                lambda n: n not in seen_names and dk.get("containers_complete") is not False and not nameless)
             if dstate != (st.get("docker") or {}):
                 apply(s.id, "docker", dstate)
+            if st.get("docker_lost"):
+                apply(s.id, "docker_lost", None)
         elif online_now:  # доступа к Docker нет или список не прочитан
             gone_instances(("docker_down", "docker_loop"), set(), "", lambda _n: False)
+            # Вместе с алертами кончается и "лежит" у контейнеров в карточке (api/servers._docker_alerts):
+            # Docker удалили, и снять это было бы некому. Ждет отправки алерт - ждет и состояние
+            lost_at = _parse_iso(str(st.get("docker_lost") or ""))
+            waits = any(k.startswith(("docker_down:", "docker_loop:")) for k in st.get(_INST_GONE) or {})
+            if lost_at is None and st.get("docker"):
+                apply(s.id, "docker_lost", now.isoformat())
+            elif lost_at is not None and (now - lost_at).total_seconds() >= _INST_LOST_S and not waits:
+                apply(s.id, "docker", {})
+                apply(s.id, "docker_lost", None)
 
         # Юниты systemd в цикле перезапусков (helper units-setup 0.2). Состояние - на каждый юнит
         # в alert_state["unit_loops"]: приросты счетчика за окно и отметка, что алерт ушел. Блок
@@ -10797,6 +11048,24 @@ async def _evaluate_servers_serial(
                 apply(s.id, "rotation_unseen", None)
                 quiet_closed.append((s, "backup_rotation", _LOST_WHY))
                 apply(s.id, "rotation_stale", 0)
+        # Роль бэкап-сервера сняли: судить об объявленных репозиториях больше не по чему, они висели бы открытыми,
+        # а вернувшийся через месяц сервер дал бы отбой о чужой починке или промолчал о той же беде. Закрываем
+        # молча, вернут роль - судим заново. Молчит Docker - rest-server мог и остаться: срок как у молчащего источника
+        role_gone = online_now and report_fresh and not bsrv_rot.get("present") and not bsrv_blind
+        told = [(kind, key) for kind, key in _BSRV_STATE.items() for v in (st.get(key),)
+                if (v.get("repos") if isinstance(v, dict) else v)] if role_gone else []
+        gone_at = _parse_iso(str(st.get("bsrv_gone_at") or ""))
+        if told and gone_at is None:
+            apply(s.id, "bsrv_gone_at", now.isoformat())
+        elif told and (now - gone_at).total_seconds() >= (
+                _INST_LOST_S if unobserved.docker_silent(s.last_report or {}) else _INST_GONE_S):
+            quiet_closed.extend((s, kind, "сервер больше не бэкап-сервер") for kind, _key in told)
+            for key in (*_BSRV_STATE.values(), "rotation_unseen", "rotation_over", "prune_fail", "prune_skip",
+                        "bsrv_gone_at"):
+                if st.get(key):
+                    apply(s.id, key, 0 if key == "rotation_stale" else None)
+        elif not told and gone_at is not None and (role_gone or bsrv_obs):
+            apply(s.id, "bsrv_gone_at", None)
         if bsrv_obs and bsrv_repos:
             if len(bsrv_repos) != st.get("bsrv_repos_n"):
                 apply(s.id, "bsrv_repos_n", len(bsrv_repos))
@@ -10941,8 +11210,15 @@ async def _evaluate_servers_serial(
                          if k != "failed" or now.timestamp() - fails[n] >= _PRUNE_FAIL_HOLD}
             names = sorted(shown_now)
             was = st.get("backup_prunes")
+            # Пропущенная чистка (пустая политика) для самого прогона успешна (rotation_ok 1), о пропуске говорит
+            # только блок helper'а. Блока нет - помним, кто ее пропускал: такой прогон не "снова чистится"
+            skipped = {n for n, (k, _r) in cur.items() if k == "skipped"}
+            if bsrv_wait:
+                skipped |= set(st.get("prune_skip") or []) - set(bsrv_extra(s.last_report or {}).get("repos") or {})
+            if sorted(skipped) != (st.get("prune_skip") or []):
+                apply(s.id, "prune_skip", sorted(skipped) or None)
             fine = names_mended(was, {r.get("name"): r.get("rotation_ts") or 0 for r in bsrv.get("repos") or []
-                                      if r.get("rotation_ok") == 1})
+                                      if r.get("rotation_ok") == 1 and r.get("name") not in skipped})
             names, wait = names_held(was, names, now, fine=fine) if bsrv_wait else (names, None)
             fresh, keep = names_step(st.get("backup_prunes"), names, now, wait=wait)
             if fresh and pr and pr["enabled"] and _rule_scope_ok(pr, s):
@@ -11262,7 +11538,7 @@ async def _evaluate_servers_serial(
         if rec_ok or rec_ack(sid, key):
             apply(sid, key, value)
 
-    if can_send and not gap_n and not panel_just_started(now):
+    if can_send and not gap_n and not gap_after and not panel_just_started(now):
         # молчащий сервер заглушен, а за ним лежит незаглушенное: одна сводка (app/behind.py)
         try:
             await behind.tick(session_factory, cfg, now, servers=servers, silent=silent, maint=(maint_srv, maint_chk),

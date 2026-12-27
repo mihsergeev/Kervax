@@ -104,7 +104,7 @@ async def _callback(callback, *args) -> None:
             await result
 
 
-def _close(stream: Stream) -> None:
+def close_row(stream: Stream) -> None:
     stream.phase, stream.members, stream.level = "recovery", [], 0
 
 
@@ -114,7 +114,7 @@ async def close(session, stream: str) -> bool:
     row = await session.get(Stream, _identity(stream), with_for_update=True)
     if row is None or row.phase != "fire":
         return False
-    _close(row)
+    close_row(row)
     return True
 
 
@@ -151,6 +151,9 @@ async def unheard(session) -> set[str]:
         waiting, waiting.event_id == Event.id).join(Stream, Stream.key == Event.stream_key).where(
         waiting.status.in_(("pending", "attention", "sending")), Stream.phase == "fire",
         Event.episode == Stream.episode, ~heard))) - {None}
+
+
+_CLOCK_SLACK = timedelta(minutes=1)  # настолько расходятся часы сборщика и наблюдения
 
 
 async def admit(factory, specs: list[dict], now: datetime, callback=None, done=None) -> list[int | None]:
@@ -198,11 +201,12 @@ async def admit(factory, specs: list[dict], now: datetime, callback=None, done=N
             if occurrence:
                 event = await session.scalar(select(Event).where(Event.stream_key == stream_key,
                                                                  Event.occurrence == occurrence))
-            stale = observed < _aware(stream.observed_at)
+            # отметка из будущего - часы панели перевели назад: по ней лента молчала бы, пока время ее не догонит
+            stale = observed < _aware(stream.observed_at) <= now + _CLOCK_SLACK
             if event is None and stale and stream.last_event_id:
                 event = await session.get(Event, stream.last_event_id)
             if event is None and spec.get("closed") and phase == stream.phase == "fire":
-                _close(stream)
+                close_row(stream)
             same = (not occurrence and not spec.get("news") and stream.last_event_id and phase == stream.phase
                     and set(members).issubset(stream.members or []) and level <= stream.level)
             if event is None and same:

@@ -1,4 +1,5 @@
 """Explicit source changes fence queued POSTs without pretending they were delivered."""
+import asyncio
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -532,3 +533,50 @@ async def test_personal_bot_message_id_collision_cannot_verify_common_event_ack(
     final = [job for job in await jobs(p) if job.event_id == event_id]
     assert len(p.calls) == 4 and all(job.status == "confirmed" for job in final)
     assert len(await history(p)) == 2
+
+
+@pytest.mark.skipif(not os.environ.get("KERVAX_TEST_PG"), reason="замки строк есть только в PostgreSQL")
+async def test_cancelled_alarm_beside_the_collector_and_reports(panel, caplog):
+    """Отмена недошедшей тревоги, прием алерта и прием отчета трогают один сервер разом. Взаимной блокировки
+    на PostgreSQL нет (замки: лента, потом сервер), и ни одна запись состояния не теряется."""
+    p, rounds = panel, 4
+    async with p.factory() as session:
+        (await session.get(Server, p.sid)).alert_mutes = ["disk"]
+        await session.commit()
+
+    async def cancel(i):
+        await alert_delivery.drain(p.factory, p.cfg, p.now + timedelta(minutes=i, seconds=30))
+
+    async def admit(i, held=None):
+        async def patch(session, admitted):
+            if held is not None:
+                held.set()  # замок ленты уже наш, до замка сервера успевают остальные
+                await asyncio.sleep(0.5)
+            row = await session.get(Server, p.sid, with_for_update=True)
+            await session.refresh(row)
+            row.alert_state = {**(row.alert_state or {}), "disk": 2, f"tick{i}": 1}
+        item = message(p, at=p.now + timedelta(minutes=i))
+        await alert_delivery.admit(p.factory, p.cfg, [item], 0, "HTML", p.now + timedelta(minutes=i), on_accept=patch)
+
+    async def report(i):
+        async with p.factory() as session:
+            row = await session.scalar(select(Server).where(Server.id == p.sid).with_for_update())
+            row.alert_state = {**(row.alert_state or {}), f"report{i}": 1}
+            await session.commit()
+
+    for i in range(0, 2 * rounds, 2):
+        await admit(i)
+        held = asyncio.Event()
+
+        async def later(job, held=held):
+            await held.wait()
+            await job
+
+        await asyncio.wait_for(asyncio.gather(admit(i + 1, held), later(cancel(i)), later(report(i))), 30)
+    await cancel(2 * rounds)
+    async with p.factory() as session:
+        state = (await session.get(Server, p.sid)).alert_state
+    assert not [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]  # drain ошибку пишет в лог
+    assert not state.get("disk") and p.calls == [], state
+    assert all(state.get(f"tick{i}") for i in range(2 * rounds)), state
+    assert all(state.get(f"report{i}") for i in range(0, 2 * rounds, 2)), state

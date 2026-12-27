@@ -224,8 +224,7 @@ def test_late_server_is_a_reason_to_wait():
             SimpleNamespace(id=2, enabled=True, last_seen=now - timedelta(seconds=70), offline_after_seconds=120),
             SimpleNamespace(id=3, enabled=True, last_seen=None, offline_after_seconds=120),
             SimpleNamespace(id=4, enabled=False, last_seen=now - timedelta(hours=1), offline_after_seconds=120)]
-    assert parents.late_ids(srvs, now, False) == {2}
-    assert parents.late_ids(srvs, now, True) == set()
+    assert parents.late_ids(srvs, now) == {2}
 
 
 # ---------------------------------------------------------------- сборщик
