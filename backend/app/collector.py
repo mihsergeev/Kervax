@@ -9670,7 +9670,8 @@ async def _evaluate_servers_serial(
                                          else "все, о чем был алерт, заглушено"))
                     rec_apply.extend((s.id, k, v) for k, v in _closed_tail(key, st))
                     continue
-                was = _was_after(st, key, int(st.get(key, 0)), now) if key not in _NO_SETTLE else None
+                below = bool(ctx.get("_below_crit") or st.get(f"{key}_hush") and (st.get(f"{key}_was") or {}).get("below"))
+                was = _was_after(st, key, int(st.get(key, 0)), now, below) if key not in _NO_SETTLE else None
                 if st.get(f"{key}_hush") and key not in fix_now:
                     # о повторе не говорили - и отбой ему не нужен (как вне снуза)
                     for k2, v2 in _closed_tail(key, st):

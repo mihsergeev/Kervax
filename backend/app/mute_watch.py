@@ -325,6 +325,10 @@ def _mended(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set
         return False
 
     for k in list(snap.get("kinds") or {}):
+        # режим "только аварии": об отбое сказано, а беда осталась ниже критичного порога (raw). Вырастет - новое
+        if k in conds and k not in blind and not int(conds[k][0] or 0) and heal.get(k, MEND) is not None \
+                and 0 < _lvl(conds[k]) < int(out["kinds"][k] or 0):
+            out["kinds"] = {**out["kinds"], k: _lvl(conds[k])}
         if k in conds and k not in blind and k not in (snap.get("unk") or []) and gone("kinds", k, k, bool(_lvl(conds[k]))):
             out["kinds"] = {x: v for x, v in out["kinds"].items() if x != k}
             out["sigs"] = {x: v for x, v in (out.get("sigs") or {}).items() if x != k}

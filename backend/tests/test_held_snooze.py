@@ -226,3 +226,36 @@ async def test_silent_helper_and_kinds_that_would_not_be_told_do_not_end_the_sno
     t.box["backup_lock"] = {"c"}
     out = await t.go(60)
     assert out[B] == [] and await t.held(), (out, await t.why())
+
+
+@pytest.mark.parametrize("what,steps", [
+    ("disk", [(60, "low"), (60, "high")]),
+    ("disk", [(420, "low"), (30, "high")]),
+    ("disk", [(60, "low"), (60, "ok"), (60, "high")]),
+    ("disk", [(60, "low"), (12, "high"), (60, "low"), (60, "high")]),
+    ("disk", [(60, "ok"), (210, "high")]),
+    ("inodes", [(60, "low"), (60, "high")]),
+    ("raid", [(60, "low"), (60, "ok"), (210, "high")]),
+], ids=["soon", "later", "through-the-norm", "twice", "from-the-norm", "inodes", "raid"])
+async def test_outage_back_from_below_the_critical_line(t, what, steps):
+    """Режим "только аварии": диск 97% -> 90% (отбой "ниже критичного порога") -> снова 97%."""
+    async with t.factory() as s:
+        for i in (A, B):
+            (await s.get(Server, i)).alert_mode = "critical"
+        await s.commit()
+    value = {"disk": {"high": 97, "low": 90, "ok": 40}, "inodes": {"high": 96, "low": 90, "ok": 10},
+             "raid": {"high": 0, "low": 1, "ok": 2}}[what]
+    if what == "raid":
+        t.disk = 97
+    else:
+        t.raid = 0
+    setattr(t, what, value["high"])
+    assert len((await t.go(60))[B]) == 2
+    await t.hold()
+    total = {A: [], B: []}
+    for minutes, step in steps:
+        setattr(t, what, value[step])
+        out = await t.go(minutes)
+        assert _same(out, 0), (step, out, await t.why())
+        total = {k: v + out[k] for k, v in total.items()}
+    assert total[A][-1][2] == "fire", total
