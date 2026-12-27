@@ -10,6 +10,7 @@ from app import notification_store as store
 from app.db import Base, create_engine_and_factory
 from app.models import AlertEvent, NotificationDelivery as Delivery, NotificationEvent as Event
 from app.models import NotificationStream as Stream, NotificationTransport as Transport
+from tests.pg_schema import fresh
 
 pytestmark = pytest.mark.pg
 
@@ -23,9 +24,9 @@ async def db(tmp_path):
     engine, factory = create_engine_and_factory(url)
     async with engine.begin() as connection:
         if pg:
-            # Same dedicated, serial test database convention as conftest.client.
-            await connection.run_sync(Base.metadata.drop_all)
-        await connection.run_sync(Base.metadata.create_all)
+            await fresh(connection)
+        else:
+            await connection.run_sync(Base.metadata.create_all)
     yield engine, factory, url
     await engine.dispose()
 
