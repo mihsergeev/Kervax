@@ -26,8 +26,10 @@ shift
 cmd="$*"
 S="$FAKE_SSH_STATE"
 case "$cmd" in
-  *"docker inspect kervax-frontend-1"*)
-    printf '%s\n' "/app/kervax/compose.yml" '{"status":"ok","version":"1.8.80","db":"ok"}' "0153" "1|2|3" ;;
+  *"project.config_files"*)
+    printf '%s\n' "${FAKE_FRONTEND_SET-/app/kervax/compose.yml}" '{"status":"ok","version":"1.8.80","db":"ok"}' "0153" "1|2|3" \
+        "${FAKE_BACKEND_SET-/app/kervax/compose.yml}" ;;
+  *"s/^COMPOSE_FILE=//p"*) echo compose.yml:compose.caddy.yml ;;
   *".kervax-deployed"*) cat "$S/old-manifest" ;;
   *"find frontend/src backend/app backend/alembic"*) printf '%s\n' backend/app/orphan.py backend/app/main.py ;;
   *"tar xzf -"*)
@@ -105,6 +107,40 @@ def test_ships_the_whole_tree_without_screenshots_and_landing(repo, subdir):
     params = (rd / "params").read_text()
     assert f"SRC_SHA256='{hashlib.sha256((rd / 'src.tar').read_bytes()).hexdigest()}'" in params
     assert (rd / "run.sh").read_bytes() == (ROOT / "ops/deploy-remote.sh").read_bytes()
+
+
+def files(*names):
+    return ",".join(f"/app/kervax/compose{'.' + n if n else ''}.yml" for n in names)
+
+
+@pytest.mark.parametrize("frontend,backend,expected", [
+    # the usual sets, the same on both containers
+    (files(""), files(""), files("")),
+    (files("", "caddy", "localca"), files("", "caddy", "localca"), files("", "caddy", "localca")),
+    (files("", "scale", "caddy"), files("", "scale", "caddy"), files("", "scale", "caddy")),
+    # scale mode switched on or off: compose left the frontend as it was
+    (files("", "caddy"), files("", "scale", "caddy"), files("", "scale", "caddy")),
+    (files("", "ghcr", "caddy"), files("", "scale", "ghcr", "ghcr-scale", "caddy"),
+     files("", "scale", "ghcr-scale", "ghcr", "caddy")),
+    (files("", "scale", "caddy"), files("", "caddy"), files("", "caddy")),
+    (files("", "scale"), files(""), files("")),
+    # localca is about the frontend alone, and `docker compose up -d backend` without COMPOSE_FILE is not about caddy
+    (files("", "caddy", "localca"), files("", "caddy"), files("", "caddy", "localca")),
+    (files("", "caddy"), files(""), files("", "caddy")),
+    # one of the containers is gone
+    (files("", "scale", "caddy"), "", files("", "scale", "caddy")),
+    ("", files("", "scale"), files("", "caddy")),
+])
+def test_scale_mode_goes_by_the_backend_and_the_rest_by_the_frontend(repo, frontend, backend, expected):
+    repo, state, env = repo
+    result = deploy(repo, env, FAKE_FRONTEND_SET=frontend, FAKE_BACKEND_SET=backend)
+    assert result.returncode == 0, result.stdout + result.stderr
+    params = dict(line.split("=", 1) for line in (state / "rd/params").read_text().splitlines())
+    names = expected.replace("/app/kervax/", "").split(",")
+    assert params["FILES"].strip("'").split() == [x for n in names for x in ("-f", n)]
+    assert params["SERVICES"] == ("'backend scheduler frontend'" if "scale" in expected else "'backend frontend'")
+    switched = bool(frontend and backend) and ("scale" in frontend) != ("scale" in backend)
+    assert ("without recreating the frontend" in result.stdout) == switched
 
 
 def test_cut_upload_does_not_start_the_run(repo):

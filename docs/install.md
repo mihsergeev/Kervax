@@ -353,10 +353,8 @@ line must list the same files you started the panel with.
 
 To leave scale mode, remove the scheduler first (`sudo docker compose rm -sf scheduler`), then take
 `compose.scale.yml` and `compose.ghcr-scale.yml` out of `COMPOSE_FILE` and run
-`sudo docker compose up -d && sudo docker compose up -d --force-recreate frontend`. Once out of
-`COMPOSE_FILE`, the scheduler container is no longer Compose's to stop: it would stay on the old
-release and keep the new one from sending alerts. The frontend is recreated because `ops/deploy.sh`
-takes the set of files from its label: an old label would bring scale mode back.
+`sudo docker compose up -d`. Once out of `COMPOSE_FILE`, the scheduler container is no longer Compose's
+to stop: it would stay on the old release and keep the new one from sending alerts.
 
 ### 5. Check
 

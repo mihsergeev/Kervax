@@ -108,6 +108,7 @@ Fixes in the agent, the helpers, the panel, alerts, backups and installation. Af
 
 - `ops/deploy.sh --rollback` goes back to the last deploy that changed the panel. A later run that was refused or failed to build no longer gets in the way, and it no longer replaces the `:prev` images. After a deploy that failed and went back by itself, `--rollback` changes nothing and tells which version runs; `--rollback-further` goes one version lower. When the images of the wanted version are already gone, both change nothing and tell how to deploy it.
 - When an update changed the database schema, the command that `ops/deploy.sh` prints for going back by hand stops the panel first. A release that kept failing after its migrations could change the schema again between the steps, and the old version then did not start.
+- `ops/deploy.sh` keeps scale mode as you switched it on or off in the running panel. It used to go by the frontend container, which Docker Compose does not recreate on such a switch, and silently put the old mode back.
 - quickstart stops with an explanation when COMPOSE_PROJECT_NAME or COMPOSE_FILE is set in the environment and differs from .env. A COMPOSE_FILE from the environment used to be ignored silently.
 - quickstart tells a registry that refused access (usually an old `docker login`) from one that did not answer, and neither is taken for a missing release any more.
 - quickstart says so when Docker could not be installed, and removes the half-written database dump of an upgrade that was killed.

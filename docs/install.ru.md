@@ -350,10 +350,8 @@ COMPOSE_FILE=compose.yml:compose.ghcr.yml:compose.caddy.yml
 
 Чтобы выйти из scale-режима, сначала уберите планировщик (`sudo docker compose rm -sf scheduler`),
 потом удалите `compose.scale.yml` и `compose.ghcr-scale.yml` из `COMPOSE_FILE` и выполните
-`sudo docker compose up -d && sudo docker compose up -d --force-recreate frontend`. Контейнер
-планировщика, которого уже нет в `COMPOSE_FILE`, Compose не остановит: он останется на старом
-выпуске и не даст новому отправлять алерты. Frontend пересоздаётся потому, что `ops/deploy.sh` берёт
-набор файлов из его метки: со старой меткой scale-режим вернулся бы.
+`sudo docker compose up -d`. Контейнер планировщика, которого уже нет в `COMPOSE_FILE`, Compose не
+остановит: он останется на старом выпуске и не даст новому отправлять алерты.
 
 ### 5. Проверка
 
