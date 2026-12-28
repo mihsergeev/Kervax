@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.226] - 2026-12-28
+
+Fixes in alerts, in the rollback of a failed deploy and in the quickstart instructions. The agent stays 2.84 and the helpers do not change.
+
+### Alerts
+
+- A snooze of failed Kubernetes jobs that is held past its end no longer hides a job that fails for the first time: the snooze ends and the alert comes.
+- Viewers without access to logs no longer see the pod's log line or probe answer in restart alerts, on the server card, in the alert history and its search. The exit reason stays visible.
+- A temporary cert-manager port (`cm-acme-http-solver`) no longer raises the new open port alert at once. It is reported only if it stays open for more than an hour, with a note that the certificate issue seems stuck.
+
+### Installation and operation
+
+- A deploy whose new backend keeps crashing in scale mode is rolled back after about 40 seconds instead of about 12 minutes. The deploy no longer waits out the start period meant for long migrations.
+- The commands quickstart prints for going back to the previous release now stop the scheduler too in scale mode. It kept running and could write to the database while it was being restored.
+
 ## [1.8.225] - 2026-12-27
 
 Fixes in the agent, the helpers, the panel, alerts, backups and installation. After updating the panel, update the agents to 2.84 and the helpers listed at the end; the panel update alone does not change the scripts on the nodes. Update the panel before the helpers. With several hundred thousand saved events the first start can take a minute or more: migration 0164 hides secrets in the texts saved earlier.
