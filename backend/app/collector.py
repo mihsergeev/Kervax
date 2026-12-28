@@ -10525,7 +10525,11 @@ async def _evaluate_servers_serial(
                 fire_apply.append((s.id, "access_change_at", astamp))
             else:
                 apply(s.id, "access_change_at", astamp)
-        kube_job_alerts(s, st, mutes, blind, warm, talking, report_fresh, {})
+        named_held = {k for k in mute_watch.NAMED_HELD if k in (st.get(mute_watch.OVER) or {})
+                      and k not in svc_mute and k not in (s.alert_mutes or [])}
+        # под удержанным снузом вида новое не уходит молча в kube_jobs_seen: на него смотрит watch_held
+        if "kube_job" not in named_held:
+            kube_job_alerts(s, st, mutes, blind, warm, talking, report_fresh, {})
         # OOM: эпизод из журнала ядра (helper units-setup 0.5) - кого убили, кто съел память,
         # какие юниты упали; без helper'а - по росту счетчика ядра (oom_total копится в
         # ingest'е). Событие, отбоя нет; повторы за час - одним сообщением (app/oom.py)
@@ -10938,8 +10942,7 @@ async def _evaluate_servers_serial(
 
         backup_server_alerts(s, st, mutes, blind, online_now, report_fresh, {})
         for mk in mute_watch.NAMED_HELD:
-            if talking and report_fresh and mk in (st.get(mute_watch.OVER) or {}) \
-                    and mk not in svc_mute and mk not in (s.alert_mutes or []):
+            if talking and report_fresh and mk in named_held:
                 watch_held(s, st, mk, set(mute_watch.NAMED) - {mk}, blind, warm)
 
     def watch_held(s: Server, st: dict, held_key: str, mutes: set[str], blind: set[str], warm: bool) -> None:
@@ -10949,9 +10952,11 @@ async def _evaluate_servers_serial(
         вида и отбой ждет его конца, как до удержания. mutes - какие виды не смотреть."""
         look: dict[str, tuple[set[str] | None, list[str], dict | None]] = {}
         at, to, back, back_to = len(fires), len(fire_apply), len(recoveries), len(rec_apply)
-        if not held_key:
+        # Job под своим удержанным снузом судит он: под снузом сервера упавший не считаем учтенным
+        if held_key == "kube_job" or not held_key and "kube_job" not in st[mute_watch.OVER]:
             kube_job_alerts(s, st, mutes, blind, warm, True, True, look)
-        backup_server_alerts(s, st, mutes, blind, True, True, look)
+        if held_key != "kube_job":
+            backup_server_alerts(s, st, mutes, blind, True, True, look)
         came = {m.kind for m in fires[at:]}
         del fires[at:], fire_apply[to:]
         if held_key:
@@ -12025,7 +12030,8 @@ async def request_job_logs(session_factory: async_sessionmaker[AsyncSession], no
                 if seen is None or "kube_job" in (s.alert_mutes or []):
                     continue
                 snoozed = _parse_iso((s.alert_snoozes or {}).get("kube_job") or "")
-                if snoozed is not None and snoozed > now:
+                # удержанный снуз новый упавший Job снимет: лог просим сразу, к концу выдержки пода может не быть
+                if snoozed is not None and snoozed > now and "kube_job" not in ((s.alert_state or {}).get(mute_watch.OVER) or {}):
                     continue
                 # уже спрошенные пропускаем: Job на выдержке висит непросмотренным 15 минут, и первые
                 # места заняли бы одни и те же, а лог следующих пришел бы, когда пода уже нет
