@@ -354,6 +354,65 @@ async def test_muted_failed_jobs_stay_silent(t, how):
     assert (await t.go(60))[B] == []
 
 
+async def _job_texts(t) -> list[str]:
+    async with t.factory() as s:
+        said = [e.payload["message"] for e in await s.scalars(select(NotificationEvent).order_by(NotificationEvent.id))]
+    return [str(m.get("full") or m) for m in said if m["notice"]["source_id"] == B and m["kind"] == "kube_job"]
+
+
+async def test_job_that_fails_in_the_first_tick_of_the_hold_is_told(t):
+    """c впервые виден в тот самый тик, в который началось удержание."""
+    t.box["kube_job"] = {"a"}
+    await t.go(60)
+    until = t.at + timedelta(hours=24)
+    await t.tick(alert_snoozes={"kube_job": until.isoformat()})
+    t.at = until - timedelta(minutes=22)
+    assert (await t.go(9))[B] == [] and not await _jobs_held(t)
+    t.box["kube_job"], t.failed["c"] = {"a", "c"}, t.at
+    await t.tick()
+    assert await _jobs_held(t)
+    out = await t.go(120)
+    assert [x[1:] for x in out[B]] == [("kube_job", "fire")] and "shop/a" not in (await _job_texts(t))[-1], out
+
+
+async def test_new_job_under_two_held_snoozes_is_told(t):
+    """Удержаны и снуз сервера (его держит RAID), и снуз Job: b упал до удержания, c - под ним."""
+    t.raid, t.box["kube_job"] = 1, {"a"}
+    await t.go(60)
+    until = t.at + timedelta(hours=24)
+    await t.tick(alert_snoozes={"kube_job": until.isoformat()}, snooze_until=until)
+    t.at = until - timedelta(minutes=30)
+    t.box["kube_job"], t.failed["b"] = {"a", "b"}, t.at
+    assert (await t.go(60))[B] == [] and await _jobs_held(t) and await t.held()
+    t.box["kube_job"], t.failed["c"] = {"a", "b", "c"}, t.at
+    await t.go(90)
+    await t.tick(snooze_until=None)
+    out = await t.go(90)
+    assert [x[1:] for x in out[B] if x[1] == "kube_job"] == [("kube_job", "fire")], (out, await t.why())
+    text = (await _job_texts(t))[-1]
+    assert "shop/c" in text and "shop/a" not in text and "shop/b" not in text, text
+
+
+@pytest.mark.parametrize("how", ["critical", "dev", "onboard"])
+async def test_job_that_nobody_is_told_about_keeps_the_snooze(t, how):
+    """Режим, где Job молчит, и подключение сервера: снуз на месте, а упавшее тогда не приходит и потом."""
+    await _hold_jobs(t)
+    if how == "onboard":
+        async with t.factory() as s:
+            srv = await s.get(Server, B)
+            srv.alert_state, srv.first_report_at, srv.onboard_done_at = {**srv.alert_state, "onboard": 1}, t.at, None
+            await s.commit()
+    else:
+        await t.tick(alert_mode=how)
+    t.box["kube_job"], t.failed["c"] = {"a", "b", "c"}, t.at
+    assert (await t.go(90))[B] == [] and await _jobs_held(t), await t.why()
+    await t.tick(**({"onboard_done_at": t.at} if how == "onboard" else {"alert_mode": "prod"}))
+    assert (await t.go(60))[B] == [] and await _jobs_held(t), await t.why()
+    t.box["kube_job"], t.failed["d"] = {"a", "b", "c", "d"}, t.at
+    out = await t.go(60)
+    assert [x[1:] for x in out[B]] == [("kube_job", "fire")] and "shop/c" not in (await _job_texts(t))[-1], out
+
+
 @pytest.mark.parametrize("what,steps", [
     ("disk", [(60, "low"), (60, "high")]),
     ("disk", [(420, "low"), (30, "high")]),

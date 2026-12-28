@@ -633,8 +633,9 @@ def cause_short(why: str) -> str:
         return f"не прошел {m.group(1)}-пробу"
     if w.startswith("сам вышел"):
         return "вышел сам"
-    m = re.match(r"exit (\d+)(?: \(([^)]*)\))?(?:: (.*))?$", w)
+    m = re.match(r"exit (-?\d+)(?: \(([^)]*)\))?(?:: (.*))?$", w)
     if not m:
+        w = w.partition(": ")[0]  # за двоеточием строка лога пода, а короткий текст видят и те, кому логи закрыты
         return w if len(w) <= 60 else w[:57].rstrip() + "..."
     line = m.group(3) or ""
     human = next((txt for rx, txt in _LINE_CAUSES if rx.search(line)), "")

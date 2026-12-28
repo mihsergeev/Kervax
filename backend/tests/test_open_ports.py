@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from app import collector, open_ports, report_data
+from app import collector, mute_watch, open_ports, report_data
 from app.alerts import full_text
 from app.models import Server
 
@@ -912,3 +912,87 @@ def test_first_check_with_a_certificate_port_is_the_baseline():
     again = open_ports.merge(first, [_row(22), {**row, "acme": True}], [IP], "Казахстан, Алматы",
                              NOW + timedelta(hours=6))
     assert "new" not in again and not again["ports"][1]["acme"]
+
+
+async def _put(node, **fields):
+    async with node.factory() as s:
+        srv = (await s.execute(select(Server))).scalars().one()
+        for k, v in fields.items():
+            setattr(srv, k, v)
+        await s.commit()
+
+
+async def _snooze_over(node, which, days=0):
+    """Сутки снуза (вида или сервера) прошли, и еще days дней с проверкой каждые шесть часов."""
+    until = node.now + timedelta(hours=24)
+    await _put(node, **({"alert_snoozes": {"port_new": until.isoformat()}} if which == "kind" else {"snooze_until": until}))
+    await node.tick(5)
+    for _ in range(3):
+        node.now += timedelta(hours=6)
+        await node.scan()
+        await node.tick(10)
+    node.now = until - timedelta(minutes=15)
+    await node.tick(30)
+    for _ in range(4 * days):
+        node.now += timedelta(hours=6)
+        await node.scan()
+        await node.tick(15)
+
+
+@pytest.mark.parametrize("which", ("kind", "server"))
+async def test_stuck_certificate_port_does_not_hide_other_ports_under_a_snooze(node, which):
+    """Порт cert-manager висит дольше снуза: сам он снуз сервера не держит, а новый порт приходит при любом."""
+    node.svc = [ACME]
+    await node.scan()
+    assert len(await node.tick(90)) == 1
+    await _snooze_over(node, which, days=4)
+    srv = await node.server()
+    assert mute_watch.SERVER not in (srv.alert_state.get(mute_watch.OVER) or {}), srv.alert_state
+    node.svc = [ACME, SHOP]
+    await node.scan()
+    got = await node.tick(60)
+    assert len(got) == 1 and "30080" in got[0] and "31234" not in got[0], got
+
+
+async def _hold_ports(node, which) -> str:
+    """Порт 30080 открылся под снузом (вида или сервера), сутки кончились, снуз держится сам. Ключ удержания."""
+    until = node.now + timedelta(hours=24)
+    await _put(node, **({"alert_snoozes": {"port_new": until.isoformat()}} if which == "kind" else {"snooze_until": until}))
+    await node.tick(5)
+    node.now, node.svc = until - timedelta(minutes=40), [SHOP]
+    await node.scan()
+    key = "port_new" if which == "kind" else mute_watch.SERVER
+    assert await node.tick(60) == [] and key in (await node.server()).alert_state[mute_watch.OVER]
+    return key
+
+
+@pytest.mark.parametrize("which", ("kind", "server"))
+async def test_new_port_ends_a_held_snooze(node, which):
+    """Снуз удержан из-за одного нового порта: другой его снимает."""
+    key = await _hold_ports(node, which)
+    node.svc = [SHOP, {**SHOP, "name": "api", "node_port": 30081}]
+    await node.scan()
+    got = await node.tick(15)
+    assert len(got) == 1 and "30081" in got[0] and "30080" not in got[0], got
+    assert key not in ((await node.server()).alert_state.get(mute_watch.OVER) or {})
+
+
+async def test_certificate_port_stuck_under_a_held_snooze_ends_it(node):
+    """Проверка домена началась под удержанием и застряла: через час о ней говорим, раньше - нет."""
+    await _hold_ports(node, "kind")
+    node.svc = [SHOP, ACME]
+    await node.scan()
+    assert await node.tick(55) == [] and "port_new" in (await node.server()).alert_state[mute_watch.OVER]
+    got = await node.tick(15)
+    assert len(got) == 1 and "31234" in got[0] and "застрял" in got[0], got
+
+
+async def test_new_port_in_a_quiet_mode_keeps_the_held_snooze(node):
+    """Режим "только аварии" под удержанием: порт учтен молча и после смены режима старым не приходит."""
+    await _hold_ports(node, "kind")
+    await _put(node, alert_mode="critical")
+    node.svc = [SHOP, {**SHOP, "name": "api", "node_port": 30081}]
+    await node.scan()
+    assert await node.tick(30) == []
+    await _put(node, alert_mode="prod")
+    assert await node.tick(60) == [] and "port_new" in (await node.server()).alert_state[mute_watch.OVER]
