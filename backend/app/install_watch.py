@@ -19,6 +19,8 @@ _SEEN_MAX = 4096
 _SEEN_TTL = 86400
 # server_id -> когда выбран путь через ретранслятор: helper откроет порт на следующем обращении
 _VIA: dict[int, float] = {}
+# server_id -> когда выпущена новая команда: скачанное раньше (агент обновлялся сам) к ней не относится
+_ISSUED: dict[int, float] = {}
 
 # скрипт пишет файл на каждом прогоне (крон раз в 2 минуты): старше - он не запускается
 STALE_AFTER = 600
@@ -39,8 +41,17 @@ def note(ip: str, what: str, now: float | None = None) -> None:
 
 
 def seen(ip: str, since: float = 0) -> dict[str, float]:
-    """Что нода с этого адреса скачала не раньше since (создание сервера)."""
+    """Что нода с этого адреса скачала не раньше since (создание сервера или новая команда)."""
     return {k: v for k, v in (_SEEN.get((ip or "").strip()) or {}).items() if v >= since}
+
+
+def issued(server_id: int, now: float | None = None) -> None:
+    """Токен сервера перевыпущен: дальше окно считает попытки установки с этого момента."""
+    _ISSUED[server_id] = time.time() if now is None else now
+
+
+def issued_at(server_id: int) -> float:
+    return _ISSUED.get(server_id, 0)
 
 
 def via_relay(server_id: int, now: float | None = None) -> None:

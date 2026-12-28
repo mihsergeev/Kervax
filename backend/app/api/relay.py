@@ -144,7 +144,7 @@ async def install_status(server_id: int, user: CurrentUser, session: SessionDep)
         # ни фаервол, ни скачанное ей не приписать
         out.firewall, out.fw_age = "", None
         return out
-    since = _ts(server.created_at) or 0
+    since = max(_ts(server.created_at) or 0, install_watch.issued_at(server.id))
     seen = install_watch.seen(relay_mod.address_of(server), since)
     if server.gre_enabled:
         # через туннель нода приходит со своего адреса в нем

@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.227] - 2026-12-29
+
+A way to put the agent back on a reinstalled server. The agent stays 2.84 and the helpers do not change.
+
+### Servers
+
+- The card of a server that reported before and is silent now has a "Reinstall the agent" button for administrators. It asks first, issues a new token and opens the install command. The server keeps its card, history and settings; an agent with the previous token can no longer connect. Before, the panel offered the command only until the first report.
+- The same button is on servers that have no report yet after the panel was restored from a settings export.
+
+### Installation
+
+- The install window of a server that goes through a relay starts with that relay. It started with the direct path and took the server off the relay's list as soon as it opened.
+- The install window no longer takes an agent download made before the command was issued, such as a self-update, for the new installation. It hid the state of the panel firewall for the server's address. With several backend workers (scale mode) the old download can still show up from time to time.
+- A second click on the install command button while the first request is on its way no longer issues another token and breaks the command just shown.
+
 ## [1.8.226] - 2026-12-28
 
 Fixes in alerts, in the rollback of a failed deploy and in the quickstart instructions. The agent stays 2.84 and the helpers do not change.

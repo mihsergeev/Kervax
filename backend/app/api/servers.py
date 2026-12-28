@@ -2563,6 +2563,7 @@ async def rotate_token(
     server.token_hash = hash_agent_token(token)
     server.token_site_groups = groups
     await session.commit()
+    install_watch.issued(server.id)
     await audit.record(session, user.username, "server_rotate", server.name)
     return ServerEnrollOut(
         server=_out(server, datetime.now(timezone.utc)),

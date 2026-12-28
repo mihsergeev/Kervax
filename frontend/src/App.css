@@ -7904,9 +7904,21 @@ body:has(.modal-backdrop) {
   flex-shrink: 0;
   font-size: 0.85rem;
 }
+.srv-offline-note > span:not(.srv-offline-ic) {
+  flex: 1 1 0;
+  min-width: 0;
+}
 .srv-offline-note .small-btn {
   flex-shrink: 0;
-  margin-left: auto;
+}
+/* на телефоне кнопка под текстом, иначе текст сжимался в узкий столбик */
+@media (max-width: 640px) {
+  .srv-offline-note:has(.small-btn) {
+    flex-wrap: wrap;
+  }
+  .srv-offline-note:has(.small-btn) > span:not(.srv-offline-ic) {
+    flex-basis: calc(100% - 2rem);
+  }
 }
 
 .stale-more {

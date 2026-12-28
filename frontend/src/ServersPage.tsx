@@ -6297,7 +6297,8 @@ export function InstallModal({
     : null
   // путь до панели (InstallPath): прокси ретранслятора, локации или свой - в команду; GRE - начало
   // команды, которое поднимает туннель. Серверу с GRE до панели окно сразу предлагает GRE
-  const start: InstallMode = mode ?? (enroll.server.gre_enabled ? 'gre' : 'direct')
+  // (и с путем через ретранслятор - его: старт с "напрямую" снял бы адрес сервера из списка ретранслятора)
+  const start: InstallMode = mode ?? (enroll.server.gre_enabled ? 'gre' : enroll.server.relay_via_id ? 'relay' : 'direct')
   const [path, setPath] = useState<InstallMode>(start)
   const [proxy, setProxy] = useState('')
   const [greCmd, setGreCmd] = useState<{ cmd: string; connect: string } | null>(null)
@@ -6943,12 +6944,21 @@ function ServerDetail({
     if (e instanceof ApiError && e.status === 401) return onUnauthorized()
     toastError(e)
   }
+  // второй запрос, пока первый в пути, убил бы токен, который человек уже мог скопировать
+  const reissuing = useRef(false)
+  const [reissueBusy, setReissueBusy] = useState(false)
   const reissue = async (mode?: InstallMode) => {
+    if (reissuing.current) return
+    reissuing.current = true
+    setReissueBusy(true)
     setEnrollMode(mode)
     try {
       setEnroll(await rotateServerToken(s.id))
     } catch (e) {
       actFail(e)
+    } finally {
+      reissuing.current = false
+      setReissueBusy(false)
     }
   }
   // агент уже отчитывался: старый токен может еще работать на живой ноде, поэтому с вопросом
@@ -7478,8 +7488,8 @@ function ServerDetail({
         <MaintBanner kind="server" id={s.id} />
         {s.last_report && !s.online && (
           <OfflineNote lastSeen={s.last_seen}>
-            {/* сервер переустановили или его токен утек: агент ставится заново в эту же карточку */}
-            {canReissue && <button className="small-btn" onClick={reinstall}>{t('Поставить агент заново')}</button>}
+            {/* сервер переустановили: агент ставится заново в эту же карточку */}
+            {canReissue && s.enabled && <button className="small-btn" disabled={reissueBusy} onClick={reinstall}>{t('Поставить агент заново')}</button>}
           </OfflineNote>
         )}
         {s.last_report ? (
@@ -7564,14 +7574,18 @@ function ServerDetail({
             {canReissue && !s.first_report_at && agentLate(s) && (
               <div className="install-late">
                 <span>{t('Агент не достает до панели? Поставьте его через ретранслятор, локацию или GRE.')}</span>
-                <button className="small-btn" onClick={() => reissue('relay')}>{t('Выбрать путь')}</button>
+                <button className="small-btn" disabled={reissueBusy} onClick={() => reissue('relay')}>{t('Выбрать путь')}</button>
               </div>
             )}
             {canReissue && !s.first_report_at && (
               <>
-                <button className="small-btn" onClick={() => reissue()}>{t('Команда установки')}</button>
+                <button className="small-btn" disabled={reissueBusy} onClick={() => reissue()}>{t('Команда установки')}</button>
                 <p className="muted small">{t('Панель выпустит новый токен: прежняя команда перестанет работать.')}</p>
               </>
+            )}
+            {/* отчитывался раньше, а отчета нет: панель восстановили из выгрузки настроек */}
+            {canReissue && s.first_report_at && s.enabled && (
+              <button className="small-btn" disabled={reissueBusy} onClick={reinstall}>{t('Поставить агент заново')}</button>
             )}
           </div>
         ) : (

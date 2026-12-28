@@ -164,6 +164,30 @@ async def test_install_status_sees_downloads_through_the_tunnel(client: httpx.As
         install_watch._SEEN.clear()
 
 
+async def test_new_command_forgets_what_the_agent_downloaded_before(client: httpx.AsyncClient, auth_headers):
+    """Агент обновлялся сам: его загрузка - не установка по новой команде, и окно ее не показывает."""
+    from app import install_watch
+    r = await client.post("/api/servers", json={"name": "again-a"}, headers=auth_headers)
+    sid, tok = r.json()["server"]["id"], r.json()["token"]
+    await client.post("/api/agent/report", json=REPORT,
+                      headers={"Authorization": f"Bearer {tok}", "X-Forwarded-For": "198.51.100.41, 172.18.0.1"})
+
+    async def status():
+        return (await client.get(f"/api/servers/{sid}/install-status", headers=auth_headers)).json()
+
+    try:
+        install_watch.note("198.51.100.41", "agent")
+        assert (await status())["agent_at"] is not None
+        assert (await client.post(f"/api/servers/{sid}/rotate", headers=auth_headers)).status_code == 200
+        st = await status()
+        assert st["agent_at"] is None and st["script_at"] is None
+        install_watch.note("198.51.100.41", "script")
+        assert (await status())["script_at"] is not None
+    finally:
+        install_watch._SEEN.clear()
+        install_watch._ISSUED.clear()
+
+
 # --- команда: поднять туннель, потом установщик через него ---
 
 IP_STUB = """#!/bin/sh
