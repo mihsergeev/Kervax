@@ -5584,7 +5584,7 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
         add("port_new", 2, "в интернет открылся новый порт: " + open_ports.new_text(fresh), "exposure", "port_new",
             open_ports.new_since(s))
     if stuck := open_ports.acme_stuck(s, now):
-        add("port_new", 2, open_ports.acme_text(stuck), "exposure", "port_new")
+        add("port_new", 2, open_ports.acme_text(stuck), "exposure", "port_new", untold=True)
     # веб-сервер верит CF-Connecting-IP или X-Forwarded-For от всех, а 80/443 открыты в обход
     # Cloudflare: белые списки обходятся поддельным заголовком (app/cf_realip.py)
     for lv, txt, _key in cf_realip.problems(s, now):
@@ -8591,6 +8591,9 @@ _INST_GONE_S = 3600
 # открытые алерты бэкап-сервера о репозиториях: вид -> где состояние
 _BSRV_STATE = {"backup_repo": "backup_repos", "backup_lock": "backup_locks", "backup_check": "backup_checks",
                "backup_prune": "backup_prunes", "backup_rotation": "rotation_stale"}
+# что учтено у событий с именами: где состояние -> вид
+_EVENT_STATE = {"kube_jobs_seen": "kube_job", "kube_jobs_pending": "kube_job", "kube_jobs_tick": "kube_job",
+                "port_new_at": "port_new", open_ports.ACME_STATE: "port_new"}
 _INST_LOST_S = unobserved.LOST
 # В алерте этих видов только новые имена: репозиторий, который починили и который сломался снова, пока
 # открыт алерт по другому, - новость, хотя лента его помнит
@@ -9584,6 +9587,11 @@ async def _evaluate_servers_serial(
                 or st.get(mute_watch.LIVE) != {}:
             m_live, m_over, m_acts = mute_life(s, now, conds, talking, pod_names, web_err.get(s.id))
             mended = mute_watch.forgotten(st.get(mute_watch.OVER), m_over)
+            # Что было до удержания снуза вида, знаем по учтенному до этого тика: замеченное в нем же - новость
+            for mk, had in (("kube_job", lambda: st.get("kube_jobs_pending") or ()),
+                            ("port_new", lambda: open_ports.known_names(s, st))):
+                if mk in m_over and "names" not in m_over[mk]:
+                    m_over[mk] = {**m_over[mk], "names": {mk: sorted(had())}}
             if m_live != st.get(mute_watch.LIVE):
                 apply(s.id, mute_watch.LIVE, m_live)
             if (m_over or None) != (st.get(mute_watch.OVER) or None):
@@ -9606,6 +9614,8 @@ async def _evaluate_servers_serial(
         svc_mute = alert_category.muted_kinds(s, now, conds.get("units", (0, {}))[1].get("sig") or [])
         own_mutes = set(mutes)
         mutes |= svc_mute
+        named_held = {k for k in mute_watch.NAMED_HELD if k in (st.get(mute_watch.OVER) or {})
+                      and k not in svc_mute and k not in (s.alert_mutes or [])}
         # состояние дебаунса ведём КАЖДЫЙ тик, даже без смены уровня алерта — иначе
         # оно не накопится (при level==prev цикл ниже делает continue без записи).
         # «<тип>_since» — момент начала «жарки» (по времени); throttle — «_streak».
@@ -9790,6 +9800,13 @@ async def _evaluate_servers_serial(
                 rec_apply.extend((s.id, k, v) for k, v in _closed_tail(key, st))
             if talking and report_fresh and mute_watch.SERVER in (st.get(mute_watch.OVER) or {}):
                 watch_held(s, st, mute_watch.SERVER, mutes, blind, warm)
+            elif talking and report_fresh:
+                # заглушенное и само по себе учитываем молча, как без снуза сервера: иначе после него оно сошло бы
+                # за новое и сняло удержание снуза вида
+                if "kube_job" in mutes - named_held:
+                    kube_job_alerts(s, st, mutes, blind, warm, True, True, {})
+                if "port_new" in mutes - named_held:
+                    port_new_alerts(s, st, mutes, True, True, None)
             return
         # Бессрочный мьют поломки диска держится, пока диск не заменят (app/disk_mute.py). Снят -
         # в этом же тике алерт идет как без мьюта: состояние с нуля, все, что осталось сломанным
@@ -10499,33 +10516,9 @@ async def _evaluate_servers_serial(
                 else:
                     fires.append(srv_fire(s, "reboot", rb, {"_occurrence": "reboot:" + stamp}))
                     fire_apply.append((s.id, "reboot_at", stamp))
-        # Новый порт открылся в интернет - событие на каждую проверку, нашедшую новые (new_ts).
-        # Заглушенный или выключенный алерт отметку тоже двигает: иначе после снятия мьюта
-        # пришла бы старая новость
-        pstamp = open_ports.new_since(s)
-        if pstamp and st.get("port_new_at") != pstamp:
-            pn, fresh = rules.get("port_new"), open_ports.new_ports(s, now)
-            if fresh and "port_new" not in mutes and pn and pn["enabled"] and _rule_scope_ok(pn, s):
-                fires.append(srv_fire(s, "port_new", pn, {
-                    "detail": "в интернет открылся новый порт: " + open_ports.new_text(fresh), "items": fresh,
-                    "_occurrence": "port-new:" + pstamp}))
-                fire_apply.append((s.id, "port_new_at", pstamp))
-            else:
-                apply(s.id, "port_new_at", pstamp)
-        # Временный порт cert-manager (проверка домена HTTP-01) - только если держится дольше часа
-        if talking and report_fresh:
-            pn = rules.get("port_new")
-            acme, due = open_ports.acme_step(s, st.get(open_ports.ACME_STATE), now)
-            if due and "port_new" not in mutes and pn and pn["enabled"] and _rule_scope_ok(pn, s):
-                rows = [x for v in due.values() for x in v]
-                fires.append(srv_fire(s, "port_new", pn, {
-                    "detail": open_ports.acme_text(rows), "items": rows,
-                    "_occurrence": "port-acme:" + json.dumps({p: acme[p]["t"] for p in due})}))
-                fire_apply.append((s.id, open_ports.ACME_STATE, open_ports.acme_said(acme, due)))
-            else:
-                acme = open_ports.acme_said(acme, due)
-            if (acme or None) != (st.get(open_ports.ACME_STATE) or None):
-                apply(s.id, open_ports.ACME_STATE, acme or None)
+        # под удержанным снузом вида новое не учитывается молча: на него смотрит watch_held
+        if "port_new" not in named_held:
+            port_new_alerts(s, st, mutes, talking, report_fresh, None)
         # Изменился доступ (helper changes-setup) - событие на каждый снимок с изменениями доступа.
         # Без прежней отметки говорим только о свежем: иначе после сброса состояния пришла бы
         # вся лента за три месяца
@@ -10541,8 +10534,6 @@ async def _evaluate_servers_serial(
                 fire_apply.append((s.id, "access_change_at", astamp))
             else:
                 apply(s.id, "access_change_at", astamp)
-        named_held = {k for k in mute_watch.NAMED_HELD if k in (st.get(mute_watch.OVER) or {})
-                      and k not in svc_mute and k not in (s.alert_mutes or [])}
         # под удержанным снузом вида новое не уходит молча в kube_jobs_seen: на него смотрит watch_held
         if "kube_job" not in named_held:
             kube_job_alerts(s, st, mutes, blind, warm, talking, report_fresh, {})
@@ -10963,7 +10954,7 @@ async def _evaluate_servers_serial(
 
     def watch_held(s: Server, st: dict, held_key: str, mutes: set[str], blind: set[str], warm: bool) -> None:
         """Удержанный снуз сервера (или вида, mute_watch.NAMED_HELD) и то, что алертит по именам вне условий:
-        репозитории бэкап-сервера, копии, Job кластера. Те же проверки, что без снуза, со всеми выдержками и
+        репозитории бэкап-сервера, копии, Job кластера, новые порты. Те же проверки, что без снуза, со всеми выдержками и
         отбоями, но новая тревога не уходит, а снимает снуз (следующим тиком, mute_watch.worse). Под снузом
         вида и отбой ждет его конца, как до удержания. mutes - какие виды не смотреть."""
         look: dict[str, tuple[set[str] | None, list[str], dict | None]] = {}
@@ -10971,20 +10962,64 @@ async def _evaluate_servers_serial(
         # Job под своим удержанным снузом судит он: под снузом сервера упавший не считаем учтенным
         if held_key == "kube_job" or not held_key and "kube_job" not in st[mute_watch.OVER]:
             kube_job_alerts(s, st, mutes, blind, warm, True, True, look)
-        if held_key != "kube_job":
+        if held_key == "port_new" or not held_key and "port_new" not in st[mute_watch.OVER]:
+            port_new_alerts(s, st, mutes, True, True, look)
+        if held_key not in ("kube_job", "port_new"):
             backup_server_alerts(s, st, mutes, blind, True, True, look)
-        came = {m.kind for m in fires[at:]}
+        came, said = {m.kind for m in fires[at:]}, fire_apply[to:]
         del fires[at:], fire_apply[to:]
         if held_key:
             del recoveries[back:], rec_apply[back_to:]
         for kind in came:  # починенное забываем и рядом с тем, о чем не сказали: сломается снова - скажут
             if (keep := look[kind][2]) and keep != st.get(key := _BSRV_STATE.get(kind, kind)):
                 apply(s.id, key, keep)
-        came = {k for k in came if not alert_mode.quiet(alert_mode.of(s), k, 3, {})}
+        # на подключении и в режиме, где вид молчит, снузы не снимаем, а событие учитываем, как и без снуза:
+        # иначе оно пришло бы старым после подключения или смены режима
+        hush = {k for k in came if s.id in onboarding and not onboard_mod.msg_ok(k) or alert_mode.quiet(alert_mode.of(s), k, 3, {})}
+        for sid, key, value in said:
+            if key in _EVENT_STATE and _EVENT_STATE[key] in hush:
+                apply(sid, key, value)
+        came -= hush
         over = st[mute_watch.OVER]
         held = mute_watch.named(over[held_key], look, came, (held_key,) if held_key else mute_watch.NAMED)
         if held != over[held_key]:
             apply(s.id, mute_watch.OVER, {**over, held_key: held})
+
+    def port_new_alerts(s: Server, st: dict, mutes: set[str], talking: bool, report_fresh: bool, look: dict | None) -> None:
+        """look - как у kube_job_alerts, None - снуз не удержан."""
+        # Новый порт открылся в интернет - событие на каждую проверку, нашедшую новые (new_ts).
+        # Заглушенный или выключенный алерт отметку тоже двигает: иначе после снятия мьюта
+        # пришла бы старая новость
+        pn, told = rules.get("port_new"), []
+        on = "port_new" not in mutes and pn and pn["enabled"] and _rule_scope_ok(pn, s)
+        pstamp = open_ports.new_since(s)
+        unsaid = pstamp and st.get("port_new_at") != pstamp
+        fresh = open_ports.new_ports(s, now) if unsaid or look is not None else []
+        if unsaid:
+            if fresh and on:
+                fires.append(srv_fire(s, "port_new", pn, {
+                    "detail": "в интернет открылся новый порт: " + open_ports.new_text(fresh), "items": fresh,
+                    "_occurrence": "port-new:" + pstamp}))
+                fire_apply.append((s.id, "port_new_at", pstamp))
+                told += open_ports.names_of(fresh, pstamp)
+            else:
+                apply(s.id, "port_new_at", pstamp)
+        # Временный порт cert-manager (проверка домена HTTP-01) - только если держится дольше часа
+        if talking and report_fresh:
+            acme, due = open_ports.acme_step(s, st.get(open_ports.ACME_STATE), now)
+            if due and on:
+                rows = [x for v in due.values() for x in v]
+                fires.append(srv_fire(s, "port_new", pn, {
+                    "detail": open_ports.acme_text(rows), "items": rows,
+                    "_occurrence": "port-acme:" + json.dumps({p: acme[p]["t"] for p in due})}))
+                fire_apply.append((s.id, open_ports.ACME_STATE, open_ports.acme_said(acme, due)))
+                told += open_ports.acme_names(due)
+            else:
+                acme = open_ports.acme_said(acme, due)
+            if (acme or None) != (st.get(open_ports.ACME_STATE) or None):
+                apply(s.id, open_ports.ACME_STATE, acme or None)
+            if look is not None:
+                look["port_new"] = ({*open_ports.names_of(fresh, pstamp), *open_ports.acme_names(acme)}, told, None)
 
     def kube_job_alerts(s: Server, st: dict, mutes: set[str], blind: set[str], warm: bool, talking: bool,
                         report_fresh: bool, look: dict) -> None:
@@ -11471,10 +11506,9 @@ async def _evaluate_servers_serial(
     # parse_mode=HTML: имя сервера идёт ссылкой <a href> (как у сайтов). Контент экранирован.
     # Исторические имена полей состояния, отличающиеся от вида сообщения.
     state_kinds = {
-        "kube_jobs_seen": "kube_job", "kube_jobs_pending": "kube_job",
-        "kube_jobs_tick": "kube_job", "rotation_stale": "backup_rotation",
+        **_EVENT_STATE, "rotation_stale": "backup_rotation",
         "backup_locks": "backup_lock", "backup_checks": "backup_check", "backup_prunes": "backup_prune",
-        "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo", open_ports.ACME_STATE: "port_new",
+        "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo",
     }
     state_suffixes = ("_told_lvl", "_sig", "_told", "_calm", "_hush", "_said", "_was", "_who", "_val", "_at", "_ver")
 

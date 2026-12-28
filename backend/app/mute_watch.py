@@ -15,7 +15,7 @@ mute_lifted.
 окончания. За LEAD до конца сборщик продлевает снуз шагами HOLD_STEP и помечает его в
 alert_state["mute_over"]: {ключ: {"at": исходный срок, "ext": до чего продлено, "lvl", "sig"}}
 (у снуза всего сервера - "kinds", "sigs" и "things": уровни и состав видов и то, у чего алерт на каждую
-вещь - контейнеры, юниты в цикле, очереди, OOM, и "names" - репозитории, копии, Job). На главной
+вещь - контейнеры, юниты в цикле, очереди, OOM, и "names" - репозитории, копии, Job, новые порты). На главной
 строка "заглушка кончилась, а проблема есть" с кнопками продлить, насовсем, вернуть. Держится, пока не
 стало хуже (уровень выше или новое в sig - снимается, и алерт идет как обычно; новое - и то, о чем алерт уже
 закрыт и что сломалось снова), и снимается молча, когда проблемы нет GONE. Человек поменял срок или снял снуз - это его решение, пометка уходит. Короткие снузы
@@ -158,7 +158,8 @@ def judge(key: str, conds: dict[str, tuple[int, dict]], probs: list[dict], shado
                     if p.get("kind") == "windows_service" and (key == "windows_service" or p.get("mute") == key)]
             return (True, _texts(rows)) if rows else None
     if key == SERVER:
-        # untold - строка, о которой алерта не бывает (uncollected.stopped): снуз держать не за что
+        # untold - строка, о которой алерта не бывает (uncollected.stopped) или уже не будет, а висит она неделями
+        # (open_ports.acme_stuck): снуз держать не за что
         kinds = {k for k, c in conds.items() if _lvl(c) > 0} | {str(p.get("kind")) for p in probs if not p.get("untold")}
         if not kinds and open_blind:
             return None  # открытый алерт вида, о котором панель сейчас не знает: не "тихо"
@@ -342,11 +343,11 @@ def _mended(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set
     return {**out, "off": off} if off else out
 
 
-# Алертят по именам вне условий: репозитории бэкап-сервера, копии, Job
+# Алертят по именам вне условий: репозитории бэкап-сервера, копии, Job, новые порты
 NAMED = ("backup_repo", "backup_lock", "backup_check", "backup_prune", "backup_mirror", "backup_rotation",
-         "backup_unmonitored", "kube_job")
+         "backup_unmonitored", "kube_job", "port_new")
 # Из них снуз вида держится после срока (judge видит их в "Что сломано"), а уровня и состава в условиях нет
-NAMED_HELD = ("backup_check", "backup_mirror", "kube_job")
+NAMED_HELD = ("backup_check", "backup_mirror", "kube_job", "port_new")
 
 
 def named(snap: dict, look: dict[str, tuple], came: set[str], kinds: tuple[str, ...] = NAMED) -> dict:
@@ -357,8 +358,8 @@ def named(snap: dict, look: dict[str, tuple], came: set[str], kinds: tuple[str, 
     names, new = dict(snap.get("names") or {}), []
     for k, (broken, fresh, *_) in look.items():
         if k in names and k in came:
-            # у Job в имени еще и время провала, в журнале и у заглушки его нет
-            new += [f"{k}:{x.partition('@')[0] if k == 'kube_job' else x}" for x in fresh if x not in names[k]]
+            # у Job в имени еще и время провала, у порта - время проверки, в журнале и у заглушки их нет
+            new += [f"{k}:{x.partition('@')[0] if k in ('kube_job', 'port_new') else x}" for x in fresh if x not in names[k]]
         if broken is not None:
             names[k] = sorted(broken & set(names[k]) if k in names else broken)
     for k in kinds:  # источник в начале удержания не прочитан: помним видимое, сломанное потом - новость

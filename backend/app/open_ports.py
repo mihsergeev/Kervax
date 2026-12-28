@@ -1023,6 +1023,22 @@ def acme_text(rows: list[dict]) -> str:
             "а тут больше часа: выпуск сертификата, похоже, застрял")
 
 
+def names_of(rows: list[dict], stamp: str | None) -> list[str]:
+    """Имена новых портов для удержанного снуза (mute_watch.named): порт и проверка, которая его нашла."""
+    return sorted({f"{x.get('port')}@{stamp}" for x in rows})
+
+
+def acme_names(ports) -> list[str]:
+    return [f"{p}@acme" for p in sorted(ports)]
+
+
+def known_names(srv: Server, st: dict) -> list[str]:
+    """Они же - о чем панель уже сказала или промолчала: последние новые порты и временные порты cert-manager."""
+    at = new_since(srv)
+    rows = [x for x in _seq(_ex(srv).get("new")) if isinstance(x, dict)] if at and st.get("port_new_at") == at else []
+    return [*names_of(rows, at), *acme_names(_map(st.get(ACME_STATE)))]
+
+
 def new_since(srv: Server) -> str | None:
     """Когда проверка последний раз нашла новые порты (отметка события "новый порт")."""
     return _ex(srv).get("new_ts") or None
