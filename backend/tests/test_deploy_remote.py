@@ -131,10 +131,15 @@ elif a[0] == 'compose':
         if mode == 'up-fail' or mode == 'first-up-fail' and n == 1: sys.exit(25)
         if mode.startswith('late-'):  # the new backend is in its migration and does not answer
             services = a[a.index('--no-build')+1:]
+            # the scheduler stays created until the backend is healthy
+            if '-up' not in mode and n == 1 and 'scheduler' in services: services.remove('scheduler')
             (s/'running').write_text('\n'.join(f'kervax-{x}-1' for x in services))
             if n == 1:
                 (s/'health').write_text('silent')
-                sys.exit(0 if mode.endswith('-up') else 25)
+                sys.exit(0 if '-up' in mode else 25)
+            if mode == 'late-abort-up-fail':
+                (s/'running').write_text('')
+                sys.exit(25)
             # compose stops the new backend here, if nobody did
             if mode.startswith('late-commit') and not (s/'downgraded').exists(): (s/'schema').write_text('0142')
             (s/'health').write_text('1.8.80' if not (s/'schema').exists() or (s/'schema').read_text() == '0141' else 'broken')
@@ -182,7 +187,10 @@ elif a[0] == 'exec':
         else: print('0142' if mode == 'changed-schema' and (s/'built').exists() else '0141')
     else:
         version = (s/'health').read_text() if (s/'health').exists() else '1.8.80'
-        if version == 'silent': sys.exit(1)
+        if version == 'silent':
+            with (s/'unanswered').open('a') as f: f.write('.')
+            if mode != 'late-answer' or (s/'unanswered').stat().st_size < 3: sys.exit(1)
+            version = '1.8.81'
         print(json.dumps({'version':version, 'db':'ok'}, separators=(',', ':')))
 elif a[:3] == ['rm', '-f', 'kervax-scheduler-1']:
     (s/'scheduler-gone').touch()
@@ -463,8 +471,7 @@ def test_unknown_or_changed_schema_prevents_container_rollback(deployment, mode)
     assert_protected(deployment)
 
 
-WRITERS = {'backend frontend': ['kervax-backend-1'],
-           'backend scheduler frontend': ['kervax-backend-1', 'kervax-scheduler-1']}
+NO_SCHEDULER = 'the scheduler is not running, no alerts are sent. Once the backend is healthy:'
 
 
 def set_services(run, services):
@@ -472,7 +479,7 @@ def set_services(run, services):
     (run / 'params').write_text(params)
 
 
-@pytest.mark.parametrize('services', list(WRITERS))
+@pytest.mark.parametrize('services', ['backend frontend', 'backend scheduler frontend'])
 @pytest.mark.parametrize('mode', ['late-commit', 'late-commit-up'])
 def test_migration_committed_while_the_backend_stops_refuses_the_rollback(deployment, mode, services):
     # Было: номер миграции читался при живом backend, она коммитилась до его остановки, и старый код вставал на
@@ -485,9 +492,31 @@ def test_migration_committed_while_the_backend_stops_refuses_the_rollback(deploy
     assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 1
     assert (panel / 'app.txt').read_text() == 'new application'
     # the new release is left as it was, not stopped
-    assert [a for a in calls if a[0] in ('stop', 'start')] == [['stop', *WRITERS[services]], ['start', *WRITERS[services]]]
-    assert (state / 'running').read_text().split() == WRITERS[services]
+    created = 'scheduler' in services and mode == 'late-commit'  # compose failed before it started the scheduler
+    ran = ['kervax-backend-1'] + ['kervax-scheduler-1'] * ('scheduler' in services and not created)
+    assert [a for a in calls if a[0] in ('stop', 'start')] == [['stop', *ran], ['start', *ran]]
+    assert (state / 'running').read_text().split() == ran
+    # Было: планировщик оставался created, алерты не уходили, и об этом не говорилось
+    assert (NO_SCHEDULER in result.stdout) == created
+    assert (f'  cd {panel} && docker compose -f compose.yml up -d --no-build scheduler\n' in result.stdout) == created
     assert_protected(deployment)
+
+
+def test_scheduler_is_not_started_by_itself_after_a_rollback_that_failed(deployment):
+    # Было: вместе с backend запускался и планировщик, уже прежнего выпуска, не дожидаясь здорового backend
+    set_services(deployment[1], 'backend scheduler frontend')
+    result, status, calls = execute(deployment, 'late-abort-up-fail')
+    assert result.returncode != 0 and status == 'failed', result.stdout+result.stderr
+    assert 'compose could not recreate the previous release' in result.stdout and NO_SCHEDULER in result.stdout
+    assert [a for a in calls if a[0] in ('stop', 'start')] == [
+        ['stop', 'kervax-backend-1', 'kervax-scheduler-1'], ['start', 'kervax-backend-1']]
+
+
+def test_backend_that_answers_late_is_not_stopped(deployment):
+    # Было: одного неответа (таймаут, 503) хватало, чтобы остановить работающий выпуск
+    result, status, calls = execute(deployment, 'late-answer')
+    assert status == 'rolled-back' and (deployment[2] / 'unanswered').stat().st_size == 3, result.stdout+result.stderr
+    assert not any(a[0] in ('stop', 'start') for a in calls)
 
 
 @pytest.mark.parametrize('mode', ['late-abort', 'late-abort-up'])
@@ -502,10 +531,16 @@ def test_migration_cut_short_by_the_stop_is_rolled_back(deployment, mode):
     assert_old_sources(deployment)
 
 
-def test_backend_that_could_not_be_stopped_is_not_rolled_back(deployment):
+@pytest.mark.parametrize('services', ['backend frontend', 'backend scheduler frontend'])
+def test_backend_that_could_not_be_stopped_is_not_rolled_back(deployment, services):
+    set_services(deployment[1], services)
     result, status, calls = execute(deployment, 'late-stuck')
     assert result.returncode != 0 and status == 'failed', result.stdout+result.stderr
     assert 'could not stop: kervax-backend-1' in result.stdout and 'rollback is unsafe' in result.stdout
+    # the way on begins with the stop: the script leaves the backend running
+    run = deployment[1] / 'run.sh'
+    assert (f"  cd {deployment[0]} && docker compose -f compose.yml stop {services.removesuffix(' frontend')} &&\n"
+            f'    sh {run} start rollback && sh {run} follow rollback\n') in result.stdout
     assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 1
     assert not any(a[0] == 'tag' and a[-1].endswith(':latest') for a in calls)
     assert_protected(deployment)

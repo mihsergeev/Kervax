@@ -289,28 +289,41 @@ running_writers() {
 # A backend that does not answer may be in the middle of its migrations, or be restarted by docker into them:
 # they could be committed after the migration number was read, and the old code came up on the new
 # schema. So it is stopped first (docker does not restart what was stopped). One that answers has its
-# migrations behind it and goes on working: a rollback that is refused must not take it down.
+# migrations behind it and goes on working: a rollback that is refused must not take it down, nor must
+# one answer that was late.
 hold_writers() {
-    [ -z "$(health)" ] || return 0
+    for pause in 2 2 0; do
+        [ -z "$(health)" ] || return 0
+        [ "$pause" = 0 ] || sleep "$pause"
+    done
     held=$(running_writers) || { note "cannot list the containers - rollback is unsafe"; return 1; }
     [ -n "$held" ] || return 0
     note "the backend does not answer, stopping before the migration is read:" $held
     docker stop $held > /dev/null
     left=$(running_writers) && [ -z "$left" ] && return 0
     note "could not stop:" $left
-    note "the backend may still change the schema - rollback is unsafe. Once it is stopped:"
+    note "the backend may still change the schema - rollback is unsafe. By hand, as root on $(hostname):"
+    note "  cd $DIR && docker compose $FILES stop $writers &&"
     note "  sh $RD/run.sh start rollback && sh $RD/run.sh follow rollback"
     return 1
 }
 
 rollback() {
     step "Rolling back to $PREV_VERSION"
-    held=""
+    held=""; recreated=0
+    case " $SERVICES " in *" scheduler "*) writers="backend scheduler" ;; *) writers=backend ;; esac
     if ! hold_writers || ! recreate_previous; then
-        # no rollback: what was stopped for it runs again, as it would have without the stop
+        # no rollback: what was stopped for it runs again, as it would have without the stop. After compose
+        # tried the previous release the scheduler container may be a new one, and it waits for a healthy backend
+        [ "$recreated" = 0 ] || held=$(printf '%s\n' "$held" | grep -x kervax-backend-1)
         if [ -n "$held" ]; then
             note "starting again what was stopped:" $held
             docker start $held > /dev/null || note "could not start it"
+        fi
+        # compose creates the scheduler but does not start it until the backend is healthy
+        if [ "$writers" != backend ] && now=$(running_writers) && ! printf '%s\n' "$now" | grep -qx kervax-scheduler-1; then
+            note "✗ the scheduler is not running, no alerts are sent. Once the backend is healthy:"
+            note "  cd $DIR && docker compose $FILES up -d --no-build scheduler"
         fi
         return 1
     fi
@@ -336,7 +349,6 @@ recreate_previous() {
         # `alembic upgrade head` would take the database up again between the downgrade and the old containers.
         # The downgrade runs in a container of its own. && and </dev/null: pasted as a whole, nothing of it
         # goes to the stdin of that container or runs after a step that failed.
-        case " $SERVICES " in *" scheduler "*) writers="backend scheduler" ;; *) writers=backend ;; esac
         note "  cd $DIR &&"
         note "  docker compose $FILES stop $writers &&"
         note "  docker compose $FILES run --rm --no-deps -T backend alembic downgrade $mig_before </dev/null &&"
@@ -353,6 +365,7 @@ recreate_previous() {
     # Do not recreate any container unless both parts of the rollback are usable.
     restore_images || return 1
     restore_sources || return 1
+    recreated=1
     up || { note "compose could not recreate the previous release"; return 1; }
 }
 
