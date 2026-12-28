@@ -146,15 +146,16 @@ db_image_ready() {
 # long migrations), and it waited all of it for a release whose code does not import: uvicorn starts dead
 # workers again and again, the container itself keeps running, and the panel was down for 12 minutes
 # before the rollback began. So the backend is watched meanwhile. A fall is a restart of the container or
-# 3 dead workers. 3 falls, and not healthy 30 s after the first, is a loop: compose is stopped and the
-# start has failed. A long migration has no falls and is waited for as before. The container that
-# ran before (the same id) does not count: it may be the broken one this start replaces.
+# 3 dead workers. The third fall or a later one, 30 s or more after the first and not healthy, is a loop:
+# compose is stopped and the start has failed. Only a new fall is judged: a long migration has none and
+# is waited for as before, also when it began after a few falls. The container that ran before
+# (the same id) does not count: it may be the broken one this start replaces.
 # setsid: the docker CLI runs compose as a process of its own. The whole group is stopped, and is gone
 # before the rollback starts the next compose.
 start_services() {
     old=$(docker inspect -f '{{.Id}}' kervax-backend-1 2>/dev/null)
     setsid env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --no-build $SERVICES > "$RD/$KIND-up.log" 2>&1 &
-    up_pid=$!; polls=0; loop=0
+    up_pid=$!; polls=0; last=0; loop=0
     while kill -0 "$up_pid" 2>/dev/null; do
         sleep 1
         # id, restarts, health (nothing without a healthcheck)
@@ -162,9 +163,13 @@ start_services() {
         [ "${1:-$old}" != "$old" ] && [ "${3:-}" != healthy ] || continue
         dead=$(docker logs "$1" 2>&1 | grep -c 'Child process \[[0-9]*\] died')
         falls=$((${2:-0} + dead / 3))
-        [ "$falls" -gt 0 ] || continue
-        polls=$((polls + 1))
+        [ "$last" = 0 ] || polls=$((polls + 1))
+        # against the most seen so far: a log that could not be read once is not a new fall the next time
+        [ "$falls" -gt "$last" ] || continue
+        last=$falls
         [ "$falls" -ge 3 ] && [ "$polls" -ge 30 ] || continue
+        # on a slow docker the state above is old by now: the backend may have come up while the log was read
+        [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$1" 2>/dev/null)" != healthy ] || continue
         note "the new backend falls over after every start (restarts: $2, dead workers: $dead), not waiting for it any longer"
         loop=1; i=0
         kill -TERM "-$up_pid" 2>/dev/null
@@ -272,8 +277,67 @@ unpack_failed() {
     finish failed 1
 }
 
+# The containers of this release that write to the database and run now, one a line
+running_writers() {
+    names=$(docker ps --format '{{.Names}}') || return 1
+    for svc in $SERVICES; do
+        case "$svc" in backend|scheduler) printf '%s\n' "$names" | grep -x "kervax-$svc-1" ;; esac
+    done
+    return 0
+}
+
+# A backend that does not answer may be in the middle of its migrations, or be restarted by docker into them:
+# they could be committed after the migration number was read, and the old code came up on the new
+# schema. So it is stopped first (docker does not restart what was stopped). One that answers has its
+# migrations behind it and goes on working: a rollback that is refused must not take it down, nor must
+# one answer that was late.
+hold_writers() {
+    for pause in 2 2 0; do
+        [ -z "$(health)" ] || return 0
+        [ "$pause" = 0 ] || sleep "$pause"
+    done
+    held=$(running_writers) || { note "cannot list the containers - rollback is unsafe"; return 1; }
+    [ -n "$held" ] || return 0
+    note "the backend does not answer, stopping before the migration is read:" $held
+    docker stop $held > /dev/null
+    left=$(running_writers) && [ -z "$left" ] && return 0
+    note "could not stop:" $left
+    note "the backend may still change the schema - rollback is unsafe. By hand, as root on $(hostname):"
+    note "  cd $DIR && docker compose $FILES stop $writers &&"
+    note "  sh $RD/run.sh start rollback && sh $RD/run.sh follow rollback"
+    return 1
+}
+
 rollback() {
     step "Rolling back to $PREV_VERSION"
+    held=""; recreated=0
+    case " $SERVICES " in *" scheduler "*) writers="backend scheduler" ;; *) writers=backend ;; esac
+    if ! hold_writers || ! recreate_previous; then
+        # no rollback: what was stopped for it runs again, as it would have without the stop. After compose
+        # tried the previous release the scheduler container may be a new one, and it waits for a healthy backend
+        [ "$recreated" = 0 ] || held=$(printf '%s\n' "$held" | grep -x kervax-backend-1)
+        if [ -n "$held" ]; then
+            note "starting again what was stopped:" $held
+            docker start $held > /dev/null || note "could not start it"
+        fi
+        # compose creates the scheduler but does not start it until the backend is healthy
+        if [ "$writers" != backend ] && now=$(running_writers) && ! printf '%s\n' "$now" | grep -qx kervax-scheduler-1; then
+            note "✗ the scheduler is not running, no alerts are sent. Once the backend is healthy:"
+            note "  cd $DIR && docker compose $FILES up -d --no-build scheduler"
+        fi
+        return 1
+    fi
+    if wait_version "$PREV_VERSION"; then
+        note "the panel is back on $PREV_VERSION"
+        for id in $failed; do docker rmi "$id" > /dev/null 2>&1; done
+    else
+        note "the panel did not come back on $PREV_VERSION - look at: docker compose $FILES logs --tail=50"
+        return 1
+    fi
+    return 0
+}
+
+recreate_previous() {
     mig_now=$(migration) || { note "cannot read the current migration - rollback is unsafe"; return 1; }
     mig_before=$(cat "$RD/mig-before" 2>/dev/null)
     [ -n "$mig_before" ] || { note "no known previous migration - rollback is unsafe"; return 1; }
@@ -285,7 +349,6 @@ rollback() {
         # `alembic upgrade head` would take the database up again between the downgrade and the old containers.
         # The downgrade runs in a container of its own. && and </dev/null: pasted as a whole, nothing of it
         # goes to the stdin of that container or runs after a step that failed.
-        case " $SERVICES " in *" scheduler "*) writers="backend scheduler" ;; *) writers=backend ;; esac
         note "  cd $DIR &&"
         note "  docker compose $FILES stop $writers &&"
         note "  docker compose $FILES run --rm --no-deps -T backend alembic downgrade $mig_before </dev/null &&"
@@ -302,15 +365,8 @@ rollback() {
     # Do not recreate any container unless both parts of the rollback are usable.
     restore_images || return 1
     restore_sources || return 1
+    recreated=1
     up || { note "compose could not recreate the previous release"; return 1; }
-    if wait_version "$PREV_VERSION"; then
-        note "the panel is back on $PREV_VERSION"
-        for id in $failed; do docker rmi "$id" > /dev/null 2>&1; done
-    else
-        note "the panel did not come back on $PREV_VERSION - look at: docker compose $FILES logs --tail=50"
-        return 1
-    fi
-    return 0
 }
 
 case "$MODE" in
