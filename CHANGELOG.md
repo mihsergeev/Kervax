@@ -10,13 +10,14 @@ Fixes in alerts, in the rollback of a failed deploy and in the quickstart instru
 
 ### Alerts
 
-- A snooze of failed Kubernetes jobs that is held past its end no longer hides a job that fails for the first time: the snooze ends and the alert comes.
+- A snooze of failed Kubernetes jobs or new open ports that is held past its end no longer hides a job that fails for the first time or another new port: the snooze ends and the alert comes. A held snooze of the whole server also ends for a new open port.
 - Viewers without access to logs no longer see the pod's log line or probe answer in restart alerts, on the server card, in the alert history and its search. The exit reason stays visible.
 - A temporary cert-manager port (`cm-acme-http-solver`) no longer raises the new open port alert at once. It is reported only if it stays open for more than an hour, with a note that the certificate issue seems stuck.
 
 ### Installation and operation
 
 - A deploy whose new backend keeps crashing in scale mode is rolled back after about 40 seconds instead of about 12 minutes. The deploy no longer waits out the start period meant for long migrations.
+- A rollback no longer puts the old code on a new database schema. A backend that does not answer is stopped before the migration number is read, so a migration that finishes at that moment is noticed and the rollback is refused with instructions.
 - The commands quickstart prints for going back to the previous release now stop the scheduler too in scale mode. It kept running and could write to the database while it was being restored.
 
 ## [1.8.225] - 2026-12-27
