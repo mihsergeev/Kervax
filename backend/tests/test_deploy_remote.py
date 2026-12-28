@@ -49,6 +49,7 @@ if a[0] == 'inspect':
         elif mode == 'watch-workers': print(ident, 0, 'starting')  # the container runs, uvicorn restarts its workers
         elif loop: print(ident, polls, 'unhealthy' if polls % 2 else 'starting')
         elif mode == 'watch-restarted': print(ident, 2, 'starting')
+        elif mode == 'watch-late-migration': print(ident, min(polls, 3), 'starting')  # the fourth start migrates
         elif mode == 'watch-healthy': print(ident, 5, 'healthy')
         elif mode == 'watch-no-health': print(ident, polls)
         else: print(ident, 0, 'starting')
@@ -57,7 +58,7 @@ if a[0] == 'inspect':
         from datetime import datetime, timezone
         print(datetime.fromtimestamp(time.time()-1, timezone.utc).isoformat())
         sys.exit(0)
-    if a[-1] == 'kervax-scheduler-1' and mode != 'migrates':
+    if a[-1] == 'kervax-scheduler-1' and mode != 'migrates' and not mode.startswith('late-'):
         if mode not in ('old-scheduler', 'foreign-scheduler') or (s/'scheduler-gone').exists(): sys.exit(1)
         print('["python","-m","app.scheduler_run"]' if mode == 'old-scheduler' else '["cron","-f"]')
         sys.exit(0)
@@ -70,6 +71,11 @@ elif a[:2] == ['image', 'inspect']:
     print('sha256:older-image')
 elif a[0] == 'ps':
     if mode.startswith('caddy-'): print('caddy-id')
+    if (s/'running').exists(): print('other-app-1\n' + (s/'running').read_text())
+elif a[0] in ('stop', 'start') and mode.startswith('late-') and 'kervax-backend-1' in a:
+    if mode == 'late-stuck': sys.exit(1)
+    (s/'running').write_text('\n'.join(a[1:]) if a[0] == 'start' else '')
+    if mode.startswith('late-commit'): (s/'schema').write_text('0142')  # the migration ends before the process does
 elif a[0] == 'tag':
     if mode == 'tag-fail' and a[-1].endswith(':prev'): sys.exit(23)
     tags = json.loads((s/'tags').read_text()) if (s/'tags').exists() else {}
@@ -113,6 +119,15 @@ elif a[0] == 'compose':
             while time.time() < end and not (polls.exists() and polls.stat().st_size >= 80): time.sleep(0.02)
             os._exit(1 if mode in ('watch-loop', 'watch-workers', 'watch-both-loop', 'watch-no-health') else 0)
         if mode == 'up-fail' or mode == 'first-up-fail' and n == 1: sys.exit(25)
+        if mode.startswith('late-'):  # the new backend is in its migration and does not answer
+            services = a[a.index('--no-build')+1:]
+            (s/'running').write_text('\n'.join(f'kervax-{x}-1' for x in services))
+            if n == 1:
+                (s/'health').write_text('silent')
+                sys.exit(0 if mode.endswith('-up') else 25)
+            # compose stops the new backend here, if nobody did
+            if mode.startswith('late-commit') and not (s/'downgraded').exists(): (s/'schema').write_text('0142')
+            (s/'health').write_text('1.8.80' if not (s/'schema').exists() or (s/'schema').read_text() == '0141' else 'broken')
         if mode in ('changed-schema', 'rollback-db-fail', 'rollback-db-empty'):
             (s/'health').write_text('broken')
         if mode == 'migrates':  # the new release migrates and falls over, the old one runs only on its own schema
@@ -122,10 +137,12 @@ elif a[0] == 'compose':
             (s/'restarting').write_text('backend' if new else '')
     elif 'stop' in a:
         if mode == 'migrates': (s/'restarting').write_text('')
+        if mode.startswith('late-'): (s/'running').write_text('')
     elif 'run' in a:
         sys.stdin.read()  # an attached container takes what is typed after the command
         (s/'schema').write_text(a[-1])
-        if (s/'restarting').read_text(): (s/'schema').write_text('0142')  # docker restarted the new backend meanwhile
+        (s/'downgraded').touch()
+        if mode == 'migrates' and (s/'restarting').read_text(): (s/'schema').write_text('0142')  # docker restarted the new backend meanwhile
 elif a[0] == 'exec':
     if 'validate' in a:
         text = sys.stdin.read()
@@ -151,18 +168,20 @@ elif a[0] == 'exec':
         if mode == 'snapshot-db-fail' or mode == 'rollback-db-fail' and (s/'built').exists(): sys.exit(26)
         if mode == 'snapshot-db-empty' or mode == 'rollback-db-empty' and (s/'built').exists(): sys.exit(0)
         if mode == 'snapshot-db-multiple': print('0141\n0142')
-        elif mode == 'migrates': print((s/'schema').read_text() if (s/'schema').exists() else '0141')
+        elif mode == 'migrates' or mode.startswith('late-'): print((s/'schema').read_text() if (s/'schema').exists() else '0141')
         else: print('0142' if mode == 'changed-schema' and (s/'built').exists() else '0141')
     else:
         version = (s/'health').read_text() if (s/'health').exists() else '1.8.80'
+        if version == 'silent': sys.exit(1)
         print(json.dumps({'version':version, 'db':'ok'}, separators=(',', ':')))
 elif a[:3] == ['rm', '-f', 'kervax-scheduler-1']:
     (s/'scheduler-gone').touch()
 elif a[0] == 'logs':
     if mode == 'snapshot-logs-fail': sys.exit(27)
     print('fixture service running')
-    if mode in ('watch-workers', 'watch-restarted') and a[-1] == 'sha256:container-1':
-        dead = (s/'polls-1').stat().st_size if mode == 'watch-workers' else 2
+    if mode in ('watch-workers', 'watch-restarted', 'watch-late-migration') and a[-1] == 'sha256:container-1':
+        polls = (s/'polls-1').stat().st_size
+        dead = polls if mode == 'watch-workers' else 2 if mode == 'watch-restarted' else 3 * (polls != 40)  # once no log
         for pid in range(dead): print(f'INFO:     Child process [{pid}] died', file=sys.stderr)
 '''
 
@@ -391,9 +410,10 @@ def test_restart_loop_of_the_previous_release_is_a_failed_rollback(deployment, m
     assert 'compose could not recreate the previous release' in result.stdout
 
 
-@pytest.mark.parametrize('mode', ['watch-migrates', 'watch-restarted', 'watch-healthy', 'watch-old-loop'])
+@pytest.mark.parametrize('mode', ['watch-migrates', 'watch-restarted', 'watch-late-migration', 'watch-healthy', 'watch-old-loop'])
 def test_slow_start_and_a_chance_restart_are_waited_for(deployment, mode):
-    # a long migration, two restarts, a backend that did come up, the restarts of the container being replaced
+    # a long migration, two restarts, a long migration after three falls (Было: прерывалась через 30 с после первого),
+    # a backend that did come up, the restarts of the container being replaced
     result, status, calls = execute(deployment, mode)
     assert result.returncode == 0 and status == 'ok', result.stdout+result.stderr
     assert (deployment[2] / 'polls-1').stat().st_size >= 80
@@ -423,6 +443,55 @@ def test_unknown_or_changed_schema_prevents_container_rollback(deployment, mode)
     assert result.returncode != 0 and status == 'failed'
     assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 1
     assert not any(a[0] == 'tag' and a[-1].endswith(':latest') for a in calls)
+    assert not any(a[0] == 'stop' for a in calls)  # the backend answers: it is not taken down for a refusal
+    assert_protected(deployment)
+
+
+WRITERS = {'backend frontend': ['kervax-backend-1'],
+           'backend scheduler frontend': ['kervax-backend-1', 'kervax-scheduler-1']}
+
+
+def set_services(run, services):
+    params = (run / 'params').read_text().replace("SERVICES='backend frontend'", f"SERVICES='{services}'")
+    (run / 'params').write_text(params)
+
+
+@pytest.mark.parametrize('services', list(WRITERS))
+@pytest.mark.parametrize('mode', ['late-commit', 'late-commit-up'])
+def test_migration_committed_while_the_backend_stops_refuses_the_rollback(deployment, mode, services):
+    # Было: номер миграции читался при живом backend, она коммитилась до его остановки, и старый код вставал на
+    # новую схему. С -up: compose доволен, а backend не ответил за время проверки
+    panel, run, state, *_ = deployment
+    set_services(run, services)
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode != 0 and status == 'failed', result.stdout+result.stderr
+    assert 'the migration changed: 0141 -> 0142' in result.stdout
+    assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 1
+    assert (panel / 'app.txt').read_text() == 'new application'
+    # the new release is left as it was, not stopped
+    assert [a for a in calls if a[0] in ('stop', 'start')] == [['stop', *WRITERS[services]], ['start', *WRITERS[services]]]
+    assert (state / 'running').read_text().split() == WRITERS[services]
+    assert_protected(deployment)
+
+
+@pytest.mark.parametrize('mode', ['late-abort', 'late-abort-up'])
+def test_migration_cut_short_by_the_stop_is_rolled_back(deployment, mode):
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode != 0 and status == 'rolled-back', result.stdout+result.stderr
+    stop = calls.index(['stop', 'kervax-backend-1'])
+    ups = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'up' in a]
+    reads = [i for i, a in enumerate(calls) if a[0] == 'exec' and 'psql' in a]
+    assert ups[0] < stop < reads[-1] < ups[1] and not any(ups[0] < i < stop for i in reads)
+    assert not any(a[0] == 'start' for a in calls)
+    assert_old_sources(deployment)
+
+
+def test_backend_that_could_not_be_stopped_is_not_rolled_back(deployment):
+    result, status, calls = execute(deployment, 'late-stuck')
+    assert result.returncode != 0 and status == 'failed', result.stdout+result.stderr
+    assert 'could not stop: kervax-backend-1' in result.stdout and 'rollback is unsafe' in result.stdout
+    assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 1
+    assert not any(a[0] == 'tag' and a[-1].endswith(':latest') for a in calls)
     assert_protected(deployment)
 
 
@@ -432,15 +501,15 @@ def printed_commands(output):
     return '\n'.join(line.strip() for line in lines) + '\n'
 
 
+@pytest.mark.parametrize('mode', ['migrates', 'late-commit'])
 @pytest.mark.parametrize('services', ['backend frontend', 'backend scheduler frontend'])
 @pytest.mark.parametrize('shell', ['sh', 'dash', 'bash', 'busybox sh'])
-def test_printed_commands_take_the_panel_back_after_migrations(deployment, tmp_path, shell, services):
+def test_printed_commands_take_the_panel_back_after_migrations(deployment, tmp_path, shell, services, mode):
     # the backend that falls over after its migrations is restarted by docker and migrates again: it has to stop first
     if shutil.which(shell.split()[0]) is None: pytest.skip(f'no {shell}')
     panel, run, state, env, *_ = deployment
-    params = (run / 'params').read_text().replace("SERVICES='backend frontend'", f"SERVICES='{services}'")
-    (run / 'params').write_text(params)
-    result, status, _ = execute(deployment, 'migrates')
+    set_services(run, services)
+    result, status, _ = execute(deployment, mode)
     assert status == 'failed' and (state / 'schema').read_text() == '0142', result.stdout + result.stderr
     commands = printed_commands(result.stdout)
     assert ' stop ' + services.removesuffix(' frontend') + ' &&' in commands
@@ -448,7 +517,7 @@ def test_printed_commands_take_the_panel_back_after_migrations(deployment, tmp_p
 
     def paste(text):  # as into a terminal: the shell reads the commands from the stdin they share with it
         return subprocess.run([*shell.split(), '-s'], input=text, text=True, capture_output=True, timeout=TIMEOUT,
-                              env={**env, 'DEPLOY_FIXTURE_MODE': 'migrates'})
+                              env={**env, 'DEPLOY_FIXTURE_MODE': mode})
 
     # cut short after each step, then the whole again; and once more on the panel that is back
     steps = commands.replace('\n', ' ').split(' && ')
