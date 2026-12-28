@@ -168,6 +168,8 @@ start_services() {
         [ "$falls" -gt "$last" ] || continue
         last=$falls
         [ "$falls" -ge 3 ] && [ "$polls" -ge 30 ] || continue
+        # on a slow docker the state above is old by now: the backend may have come up while the log was read
+        [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$1" 2>/dev/null)" != healthy ] || continue
         note "the new backend falls over after every start (restarts: $2, dead workers: $dead), not waiting for it any longer"
         loop=1; i=0
         kill -TERM "-$up_pid" 2>/dev/null

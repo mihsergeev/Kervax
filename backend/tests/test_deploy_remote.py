@@ -17,7 +17,7 @@ import pytest
 
 DEPLOY = Path(__file__).resolve().parents[2] / "ops/deploy.sh"
 SCRIPT = Path(__file__).resolve().parents[2] / "ops/deploy-remote.sh"
-TIMEOUT = 300  # a panel that does not answer is polled 60 times, each through a new process: 50 s on a slow machine
+TIMEOUT = 600  # a panel that does not answer is polled 60 times, each through a new process: minutes on a busy machine
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux POSIX deploy runner")
 
 
@@ -41,6 +41,7 @@ if a[0] == 'inspect':
     if mode.startswith('watch-') and a[-1] == 'kervax-backend-1' and '.Id' in a[2]:
         n = int((s/'up-count').read_text()) if (s/'up-count').exists() else 0
         ident = f'sha256:container-{n}'
+        came_up = (s/'came-up').exists()
         if 'RestartCount' not in a[2]: print(ident); sys.exit(0)
         with (s/f'polls-{n}').open('a') as f: f.write('.')
         polls = (s/f'polls-{n}').stat().st_size
@@ -49,10 +50,14 @@ if a[0] == 'inspect':
         elif mode == 'watch-workers': print(ident, 0, 'starting')  # the container runs, uvicorn restarts its workers
         elif loop: print(ident, polls, 'unhealthy' if polls % 2 else 'starting')
         elif mode == 'watch-restarted': print(ident, 2, 'starting')
+        elif mode == 'watch-slow-docker': print(ident, 0, 'healthy' if came_up else 'starting')
         elif mode == 'watch-late-migration': print(ident, min(polls, 3), 'starting')  # the fourth start migrates
         elif mode == 'watch-healthy': print(ident, 5, 'healthy')
         elif mode == 'watch-no-health': print(ident, polls)
         else: print(ident, 0, 'starting')
+        sys.exit(0)
+    if mode == 'watch-slow-docker' and 'Health.Status' in a[2]:  # asked again, by id
+        print('healthy' if (s/'came-up').exists() else 'starting')
         sys.exit(0)
     if a[2] == '{{.State.StartedAt}}':
         from datetime import datetime, timezone
@@ -110,13 +115,18 @@ elif a[0] == 'compose':
             if os.fork():
                 signal.signal(signal.SIGTERM, lambda *_: os._exit(130))
                 sys.exit(os.waitstatus_to_exitcode(os.wait()[1]))
+            polls = s/f'polls-{n}'
+            count = lambda f, what='.': f.read_text().count(what) if f.exists() else 0
             def interrupted(*_):
-                time.sleep(0.2)
+                # it ends after three more pauses of the script, or once the rollback did not wait for it
+                pauses = count(s/'calls', '["sleep", "1"]')
+                while count(s/'calls', '["sleep", "1"]') < pauses+3 and int((s/'up-count').read_text()) == n: time.sleep(0.01)
                 with (s/'calls').open('a') as f: f.write(json.dumps(['up-interrupted', n])+'\n')
                 os._exit(130)
             signal.signal(signal.SIGTERM, interrupted)
-            polls, end = s/f'polls-{n}', time.time()+20
-            while time.time() < end and not (polls.exists() and polls.stat().st_size >= 80): time.sleep(0.02)
+            # the end comes by the number of polls, however slow the machine; by the clock only if nobody polls or it hangs
+            began = time.time()
+            while count(polls) < 50 and time.time() < began+(500 if polls.exists() else 60): time.sleep(0.02)
             os._exit(1 if mode in ('watch-loop', 'watch-workers', 'watch-both-loop', 'watch-no-health') else 0)
         if mode == 'up-fail' or mode == 'first-up-fail' and n == 1: sys.exit(25)
         if mode.startswith('late-'):  # the new backend is in its migration and does not answer
@@ -179,9 +189,12 @@ elif a[:3] == ['rm', '-f', 'kervax-scheduler-1']:
 elif a[0] == 'logs':
     if mode == 'snapshot-logs-fail': sys.exit(27)
     print('fixture service running')
-    if mode in ('watch-workers', 'watch-restarted', 'watch-late-migration') and a[-1] == 'sha256:container-1':
+    if mode in ('watch-workers', 'watch-restarted', 'watch-late-migration', 'watch-slow-docker') and a[-1] == 'sha256:container-1':
         polls = (s/'polls-1').stat().st_size
         dead = polls if mode == 'watch-workers' else 2 if mode == 'watch-restarted' else 3 * (polls != 40)  # once no log
+        if mode == 'watch-slow-docker':  # the third fall is seen late: the backend came up while the log was read
+            dead = 6 if polls < 40 else 9
+            if polls >= 40: (s/'came-up').touch()
         for pid in range(dead): print(f'INFO:     Child process [{pid}] died', file=sys.stderr)
 '''
 
@@ -410,13 +423,16 @@ def test_restart_loop_of_the_previous_release_is_a_failed_rollback(deployment, m
     assert 'compose could not recreate the previous release' in result.stdout
 
 
-@pytest.mark.parametrize('mode', ['watch-migrates', 'watch-restarted', 'watch-late-migration', 'watch-healthy', 'watch-old-loop'])
+@pytest.mark.parametrize('mode', ['watch-migrates', 'watch-restarted', 'watch-late-migration', 'watch-healthy', 'watch-old-loop',
+                                  'watch-slow-docker'])
 def test_slow_start_and_a_chance_restart_are_waited_for(deployment, mode):
     # a long migration, two restarts, a long migration after three falls (Было: прерывалась через 30 с после первого),
-    # a backend that did come up, the restarts of the container being replaced
+    # a backend that did come up, the restarts of the container being replaced, a third fall noticed only when
+    # the backend is already up
     result, status, calls = execute(deployment, mode)
     assert result.returncode == 0 and status == 'ok', result.stdout+result.stderr
-    assert (deployment[2] / 'polls-1').stat().st_size >= 80
+    polls = deployment[2] / 'polls-1'
+    assert polls.exists() and polls.stat().st_size >= 50  # well past the 30 polls after which a loop is judged
     assert not any(a[0] == 'up-interrupted' for a in calls)
     assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 1
 
