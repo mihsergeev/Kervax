@@ -18,6 +18,7 @@ Fixes in alerts, in the rollback of a failed deploy and in the quickstart instru
 
 - A deploy whose new backend keeps crashing in scale mode is rolled back after about 40 seconds instead of about 12 minutes. The deploy no longer waits out the start period meant for long migrations.
 - A rollback no longer puts the old code on a new database schema. A backend that does not answer is stopped before the migration number is read, so a migration that finishes at that moment is noticed and the rollback is refused with instructions.
+- When a rollback in scale mode is refused or fails and leaves the scheduler not running, the deploy says that no alerts are sent and prints the command that starts it.
 - The commands quickstart prints for going back to the previous release now stop the scheduler too in scale mode. It kept running and could write to the database while it was being restored.
 
 ## [1.8.225] - 2026-12-27
