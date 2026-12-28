@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from app import alert_what, alerts, collector, net_guard, settings_store, web_upstream
+from app import alert_what, alerts, collector, net_guard, open_ports, settings_store, web_upstream
 from app.models import Server
 from tests.test_backup_text_front import CLI, FRONT
 
@@ -134,6 +134,19 @@ async def test_alert_settings_show_backend_errors_by_panel_language(monkeypatch,
     assert "err: backendFor(lang, state[c.chat].err)," in src
     assert "errors.map((e) => backendFor(lang, e))" in src
     assert "err: state[c.chat].err," not in src
+
+
+def test_stuck_certificate_port_is_translated(tmp_path):
+    """Временный порт cert-manager, который держится дольше часа: полный текст, главная и пояснение для чата."""
+    rows = [{"ip": "203.0.113.5", "port": 31234, "acme": True, "name": "",
+             "what": "сервис Kubernetes shop/cm-acme-http-solver-abcde (NodePort)"}]
+    why = open_ports.tg_short_new(rows)[1][1]
+    got = _translate([open_ports.acme_text(rows), why], tmp_path)
+    assert got[open_ports.acme_text(rows)] == (
+        "new port open to the internet: port 31234 (Kubernetes service shop/cm-acme-http-solver-abcde (NodePort)) on "
+        "203.0.113.5. cert-manager checks the domain this way, usually for a few minutes, but it has been over an hour: "
+        "the certificate issue seems stuck")
+    assert got[why] == "Open for over an hour: the cert-manager certificate issue seems stuck"
 
 
 # --- алерт 5xx ---

@@ -346,7 +346,7 @@ def _mended(key: str, snap: dict, conds: dict[str, tuple[int, dict]], blind: set
 NAMED = ("backup_repo", "backup_lock", "backup_check", "backup_prune", "backup_mirror", "backup_rotation",
          "backup_unmonitored", "kube_job")
 # Из них снуз вида держится после срока (judge видит их в "Что сломано"), а уровня и состава в условиях нет
-NAMED_HELD = ("backup_check", "backup_mirror")
+NAMED_HELD = ("backup_check", "backup_mirror", "kube_job")
 
 
 def named(snap: dict, look: dict[str, tuple], came: set[str], kinds: tuple[str, ...] = NAMED) -> dict:

@@ -381,9 +381,14 @@ def _without_logs(o: ServerOut) -> ServerOut:
         val = getattr(o, name, None)
         if isinstance(val, (dict, list)):
             setattr(o, name, _strip_logs(val))
+    if isinstance(o.kube_restarts, dict):
+        # чем кончился под - причина со строкой его лога (restarts.cause)
+        o.kube_restarts = {**o.kube_restarts, "pods": [{**p, "why": alert_what.without_exit_lines(p.get("why"))}
+                                                       for p in o.kube_restarts.get("pods") or []]}
     if isinstance(o.mute_live, dict):
         # что сейчас есть под заглушкой: тексты бед, у заглушки всего сервера ("") - всех
-        o.mute_live = {k: {**e, "w": alert_what.without_quotes(alert_what.without_log_lines(e["w"])) if k == mute_watch.SERVER
+        o.mute_live = {k: {**e, "w": alert_what.without_quotes(alert_what.without_exit_lines(alert_what.without_log_lines(e["w"])))
+                           if k == mute_watch.SERVER
                            else alert_what.for_viewer(e["w"], k)}
                        if isinstance(e, dict) and isinstance(e.get("w"), str) else e for k, e in o.mute_live.items()}
     return o

@@ -5583,6 +5583,8 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     if fresh:
         add("port_new", 2, "в интернет открылся новый порт: " + open_ports.new_text(fresh), "exposure", "port_new",
             open_ports.new_since(s))
+    if stuck := open_ports.acme_stuck(s, now):
+        add("port_new", 2, open_ports.acme_text(stuck), "exposure", "port_new")
     # веб-сервер верит CF-Connecting-IP или X-Forwarded-For от всех, а 80/443 открыты в обход
     # Cloudflare: белые списки обходятся поддельным заголовком (app/cf_realip.py)
     for lv, txt, _key in cf_realip.problems(s, now):
@@ -10510,6 +10512,20 @@ async def _evaluate_servers_serial(
                 fire_apply.append((s.id, "port_new_at", pstamp))
             else:
                 apply(s.id, "port_new_at", pstamp)
+        # Временный порт cert-manager (проверка домена HTTP-01) - только если держится дольше часа
+        if talking and report_fresh:
+            pn = rules.get("port_new")
+            acme, due = open_ports.acme_step(s, st.get(open_ports.ACME_STATE), now)
+            if due and "port_new" not in mutes and pn and pn["enabled"] and _rule_scope_ok(pn, s):
+                rows = [x for v in due.values() for x in v]
+                fires.append(srv_fire(s, "port_new", pn, {
+                    "detail": open_ports.acme_text(rows), "items": rows,
+                    "_occurrence": "port-acme:" + json.dumps({p: acme[p]["t"] for p in due})}))
+                fire_apply.append((s.id, open_ports.ACME_STATE, open_ports.acme_said(acme, due)))
+            else:
+                acme = open_ports.acme_said(acme, due)
+            if (acme or None) != (st.get(open_ports.ACME_STATE) or None):
+                apply(s.id, open_ports.ACME_STATE, acme or None)
         # Изменился доступ (helper changes-setup) - событие на каждый снимок с изменениями доступа.
         # Без прежней отметки говорим только о свежем: иначе после сброса состояния пришла бы
         # вся лента за три месяца
@@ -10525,7 +10541,11 @@ async def _evaluate_servers_serial(
                 fire_apply.append((s.id, "access_change_at", astamp))
             else:
                 apply(s.id, "access_change_at", astamp)
-        kube_job_alerts(s, st, mutes, blind, warm, talking, report_fresh, {})
+        named_held = {k for k in mute_watch.NAMED_HELD if k in (st.get(mute_watch.OVER) or {})
+                      and k not in svc_mute and k not in (s.alert_mutes or [])}
+        # под удержанным снузом вида новое не уходит молча в kube_jobs_seen: на него смотрит watch_held
+        if "kube_job" not in named_held:
+            kube_job_alerts(s, st, mutes, blind, warm, talking, report_fresh, {})
         # OOM: эпизод из журнала ядра (helper units-setup 0.5) - кого убили, кто съел память,
         # какие юниты упали; без helper'а - по росту счетчика ядра (oom_total копится в
         # ingest'е). Событие, отбоя нет; повторы за час - одним сообщением (app/oom.py)
@@ -10938,8 +10958,7 @@ async def _evaluate_servers_serial(
 
         backup_server_alerts(s, st, mutes, blind, online_now, report_fresh, {})
         for mk in mute_watch.NAMED_HELD:
-            if talking and report_fresh and mk in (st.get(mute_watch.OVER) or {}) \
-                    and mk not in svc_mute and mk not in (s.alert_mutes or []):
+            if talking and report_fresh and mk in named_held:
                 watch_held(s, st, mk, set(mute_watch.NAMED) - {mk}, blind, warm)
 
     def watch_held(s: Server, st: dict, held_key: str, mutes: set[str], blind: set[str], warm: bool) -> None:
@@ -10949,9 +10968,11 @@ async def _evaluate_servers_serial(
         вида и отбой ждет его конца, как до удержания. mutes - какие виды не смотреть."""
         look: dict[str, tuple[set[str] | None, list[str], dict | None]] = {}
         at, to, back, back_to = len(fires), len(fire_apply), len(recoveries), len(rec_apply)
-        if not held_key:
+        # Job под своим удержанным снузом судит он: под снузом сервера упавший не считаем учтенным
+        if held_key == "kube_job" or not held_key and "kube_job" not in st[mute_watch.OVER]:
             kube_job_alerts(s, st, mutes, blind, warm, True, True, look)
-        backup_server_alerts(s, st, mutes, blind, True, True, look)
+        if held_key != "kube_job":
+            backup_server_alerts(s, st, mutes, blind, True, True, look)
         came = {m.kind for m in fires[at:]}
         del fires[at:], fire_apply[to:]
         if held_key:
@@ -11453,7 +11474,7 @@ async def _evaluate_servers_serial(
         "kube_jobs_seen": "kube_job", "kube_jobs_pending": "kube_job",
         "kube_jobs_tick": "kube_job", "rotation_stale": "backup_rotation",
         "backup_locks": "backup_lock", "backup_checks": "backup_check", "backup_prunes": "backup_prune",
-        "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo",
+        "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo", open_ports.ACME_STATE: "port_new",
     }
     state_suffixes = ("_told_lvl", "_sig", "_told", "_calm", "_hush", "_said", "_was", "_who", "_val", "_at", "_ver")
 
@@ -12025,7 +12046,8 @@ async def request_job_logs(session_factory: async_sessionmaker[AsyncSession], no
                 if seen is None or "kube_job" in (s.alert_mutes or []):
                     continue
                 snoozed = _parse_iso((s.alert_snoozes or {}).get("kube_job") or "")
-                if snoozed is not None and snoozed > now:
+                # удержанный снуз новый упавший Job снимет: лог просим сразу, к концу выдержки пода может не быть
+                if snoozed is not None and snoozed > now and "kube_job" not in ((s.alert_state or {}).get(mute_watch.OVER) or {}):
                     continue
                 # уже спрошенные пропускаем: Job на выдержке висит непросмотренным 15 минут, и первые
                 # места заняли бы одни и те же, а лог следующих пришел бы, когда пода уже нет

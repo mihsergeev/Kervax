@@ -19,6 +19,7 @@ class Twins(Node):
     """Один отчет на оба сервера. box - что сломано: {вид: имена}, у бэкап-сервера и кластера."""
 
     box: dict
+    failed: dict  # когда упал Job, без записи - T0
 
     def report(self) -> dict:
         r, ts, box = super().report(), int(self.at.timestamp()), self.box
@@ -39,7 +40,7 @@ class Twins(Node):
         r["extras"]["backup-mirror"] = {"v": 1, "ts": ts, "copies": [
             {"src": "store", "repo": x, "enabled": True, "last_ok": ts - 3600, "frozen": hit("backup_mirror", x)} for x in REPOS]}
         r["kube"] = {"access": True, "jobs_complete": True, "failed_jobs": [
-            {"ns": "shop", "name": x, "ts": int(T0.timestamp())} for x in sorted(bad.get("kube_job", ()))]}
+            {"ns": "shop", "name": x, "ts": int(self.failed.get(x, T0).timestamp())} for x in sorted(bad.get("kube_job", ()))]}
         return r
 
     async def tick(self, minutes: int = 3, **fields) -> list[str]:
@@ -90,7 +91,7 @@ class Twins(Node):
 
 @pytest.fixture
 async def t(node):  # noqa: F811
-    node.__class__, node.box = Twins, {}
+    node.__class__, node.box, node.failed = Twins, {}, {}
     async with node.factory() as s:
         one = await s.get(Server, A)
         s.add(Server(id=B, token_hash="y", **{c.name: getattr(one, c.name) for c in Server.__table__.columns
@@ -297,6 +298,60 @@ async def test_snooze_of_one_kind_ends_for_one_more_name(t, kind):
     t.box[kind] = set()
     out = await t.go(60)
     assert [x[1:] for x in out[A]] == [(kind, "recovery")] and _same(out), out
+
+
+async def _hold_jobs(t) -> None:
+    """Снуз web-b только на упавшие Job: a упал до него, b - под ним. Сутки кончились, снуз держится сам."""
+    t.box["kube_job"] = {"a"}
+    assert ("kube_job", "fire") in [x[1:] for x in (await t.go(60))[B]]
+    until = t.at + timedelta(hours=24)
+    await t.tick(alert_snoozes={"kube_job": until.isoformat()})
+    t.at = until - timedelta(minutes=90)
+    t.box["kube_job"], t.failed["b"] = {"a", "b"}, t.at
+    out = await t.go(120)
+    assert out[B] == [] and await _jobs_held(t), (out, await t.why())
+
+
+async def _jobs_held(t) -> bool:
+    async with t.factory() as s:
+        return "kube_job" in ((await s.get(Server, B)).alert_state.get(mw.OVER) or {})
+
+
+async def test_snooze_of_failed_jobs_ends_for_a_new_job(t):
+    """Под удержанием молчат и a, и b, а впервые упавший c приходит один, как без снуза."""
+    await _hold_jobs(t)
+    t.box["kube_job"], t.failed["c"] = {"a", "b", "c"}, t.at
+    out = await t.go(60)
+    assert [x[1:] for x in out[A]] == [("kube_job", "fire")] and _same(out) and not await _jobs_held(t), (out, await t.why())
+    assert (await t.why())[-1].endswith("стало хуже (новое: kube_job:shop/c)"), await t.why()
+    async with t.factory() as s:
+        said = [e.payload["message"] for e in await s.scalars(select(NotificationEvent).order_by(NotificationEvent.id))]
+    text = [str(m) for m in said if m["notice"]["source_id"] == B][-1]
+    assert "shop/c" in text and "shop/a" not in text and "shop/b" not in text, text
+    assert (await t.go(120))[B] == []
+
+
+async def test_nothing_new_keeps_the_snooze_of_failed_jobs(t):
+    """Новых упавших нет - снуз держится, пока b видно в "Что сломано", и уходит молча."""
+    await _hold_jobs(t)
+    out = await t.go(120)
+    assert out == {A: [], B: []} and await _jobs_held(t), (out, await t.why())
+    t.at += timedelta(hours=22)
+    assert (await t.go(60))[B] == [] and not await _jobs_held(t), await t.why()
+
+
+@pytest.mark.parametrize("how", ["snooze", "forever", "service"])
+async def test_muted_failed_jobs_stay_silent(t, how):
+    """Обычный снуз, а поверх удержания - насовсем и заглушка сервисных: упавшее под ними не приходит и потом."""
+    if how == "snooze":
+        await t.tick(alert_snoozes={"kube_job": (t.at + timedelta(hours=24)).isoformat()})
+    else:
+        await _hold_jobs(t)
+        await t.tick(**({"alert_mutes": ["kube_job"]} if how == "forever" else {"services_mute": {"until": None, "by": "admin", "at": ""}}))
+    t.box["kube_job"], t.failed["c"] = {"a", "b", "c"}, t.at
+    assert (await t.go(60))[B] == []
+    await t.tick(alert_mutes=[], alert_snoozes={}, services_mute=None)
+    assert (await t.go(60))[B] == []
 
 
 @pytest.mark.parametrize("what,steps", [

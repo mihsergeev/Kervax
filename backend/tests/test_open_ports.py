@@ -3,9 +3,10 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import select
 
-from app import collector, open_ports
+from app import collector, open_ports, report_data
 from app.alerts import full_text
 from app.models import Server
 
@@ -692,3 +693,222 @@ async def test_shared_nat_counts_other_servers_behind_the_gateway(tmp_path, monk
                                           await open_ports.shared_nat(s, rows["cloud"]))
         assert "nat" in ex and ex["nat"] is None  # ключ есть всегда: по его отсутствию перепроверка
     await engine.dispose()
+
+
+# ---- временный порт cert-manager (проверка домена HTTP-01) ----
+
+IP = "203.0.113.5"
+ACME = {"ns": "shop", "name": "cm-acme-http-solver-abcde", "type": "NodePort", "port": 8089, "node_port": 31234,
+        "proto": "TCP"}
+SHOP = {"ns": "web", "name": "shop", "type": "NodePort", "port": 80, "node_port": 30080, "proto": "TCP"}
+
+
+class Node:
+    """Нода Kubernetes на планировщике: отчет агента каждые пять минут, проверка снаружи - по просьбе."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.path, self.sent = tmp_path / "acme.db", []
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.svc, self.kube, self.rep = [], {}, {}
+
+        async def fake_send(cfg, text, parse_mode=None):
+            self.sent.append(text)
+            return []
+
+        async def probe(ip, port, proxy):
+            return "open"
+
+        async def no_banner(ip, port, proxy):
+            return ""
+
+        monkeypatch.setattr("app.alerts.send_alert", fake_send)
+        monkeypatch.setattr(open_ports, "probe", probe)
+        monkeypatch.setattr(open_ports, "ssh_banner", no_banner)
+
+    async def start(self):
+        from app.config import Settings
+        from app.db import Base, create_engine_and_factory
+
+        self.cfg = Settings(alert_webhook="http://hook")
+        self.engine, self.factory = create_engine_and_factory(f"sqlite+aiosqlite:///{self.path.as_posix()}")
+        async with self.engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with self.factory() as s:
+            s.add(Server(name="node", token_hash="x", enabled=True, backup_not_required=True, last_seen=self.now,
+                         cpu_alert_percent=0, mem_alert_percent=0, last_report=self.report()))
+            await s.commit()
+        await self.scan()
+        await self.tick()
+        assert self.sent == []
+
+    def report(self):
+        return {"uptime_seconds": 100000, "clock_unix": int(self.now.timestamp()), "ips": [IP],
+                "listen": [{"p": "tcp", "ip": "0.0.0.0", "port": 22, "u": "root"}],
+                "kube": {"present": True, "access": True, "nodeports": self.svc, "nodeports_complete": True,
+                         **self.kube}, **self.rep}
+
+    async def server(self):
+        async with self.factory() as s:
+            return (await s.execute(select(Server))).scalars().one()
+
+    async def scan(self):
+        async with self.factory() as s:
+            srv = (await s.execute(select(Server))).scalars().one()
+            srv.last_report = self.report()
+            srv.exposure = await open_ports.scan_server(srv, "socks5://127.0.0.1:1080", "Казахстан, Алматы",
+                                                        self.now)
+            await s.commit()
+
+    async def tick(self, minutes=0):
+        """Прошло столько минут; что пришло про новые порты - полным текстом."""
+        n = len(self.sent)
+        for step in range(max(minutes // 5, 1)):
+            self.now += timedelta(minutes=5 if minutes else 0, seconds=0 if minutes else 10)
+            async with self.factory() as s:
+                srv = (await s.execute(select(Server))).scalars().one()
+                srv.last_seen, srv.last_report = self.now, self.report()
+                await s.commit()
+            await collector.evaluate_servers(self.factory, self.cfg, self.now)
+        return [full_text(m) for m in self.sent[n:] if getattr(m, "kind", "") == "port_new"]
+
+    async def home(self):
+        return [p["text"] for p in collector.server_problems(await self.server(), self.now) if p["kind"] == "port_new"]
+
+
+@pytest.fixture
+async def node(tmp_path, monkeypatch):
+    n = Node(tmp_path, monkeypatch)
+    await n.start()
+    yield n
+    await n.engine.dispose()
+
+
+async def test_certificate_check_port_alerts_only_after_an_hour(node):
+    node.svc = [ACME]
+    await node.scan()
+    assert await node.tick() == [] and await node.home() == []
+    assert await node.tick(55) == []
+    assert (await node.server()).alert_state[open_ports.ACME_STATE]["31234"]["t"]  # отсчет в базе, не в памяти
+    text = "\n".join(await node.tick(10))
+    assert "в интернет открылся новый порт: порт 31234 (сервис Kubernetes shop/cm-acme-http-solver-abcde (NodePort)) на " \
+           f"{IP}. Так cert-manager проверяет домен, обычно это минуты, а тут больше часа: выпуск сертификата, " \
+           "похоже, застрял" in text
+    short = [m for m in node.sent if m.kind == "port_new"]
+    assert len(short) == 1 and "выпуск сертификата cert-manager, похоже, застрял" in short[0], short
+    assert len(await node.home()) == 1 and "застрял" in (await node.home())[0]
+    # один раз, и следующая проверка через шесть часов его не повторяет
+    assert await node.tick(300) == []
+    await node.scan()
+    assert await node.tick(120) == [] and len(await node.home()) == 1
+    # закрылся: без отбоя, с главной ушел
+    node.svc = []
+    n = len(node.sent)
+    await node.tick(30)
+    assert node.sent[n:] == [] and await node.home() == []
+
+
+async def test_certificate_check_port_closed_in_time_is_silent(node):
+    node.svc = [ACME]
+    await node.scan()
+    assert await node.tick(30) == []
+    node.svc = []
+    assert await node.tick(180) == [] and await node.home() == []
+    await node.scan()
+    assert await node.tick(60) == []
+    assert not (await node.server()).alert_state[open_ports.ACME_STATE]
+    assert not [m for m in node.sent if m.kind == "port_new"]
+    # следующий выпуск на том же порту ждет свой час, а не остаток прежнего
+    node.svc = [{**ACME, "name": "cm-acme-http-solver-fghij"}]
+    await node.scan()
+    assert await node.tick(50) == []
+    assert len(await node.tick(20)) == 1
+
+
+async def test_other_new_ports_do_not_wait_for_the_certificate_check(node):
+    node.svc = [ACME, SHOP]
+    await node.scan()
+    got = await node.tick()
+    assert len(got) == 1 and "30080" in got[0] and "31234" not in got[0], got
+    assert await node.tick(50) == []
+    got = await node.tick(20)
+    assert len(got) == 1 and "31234" in got[0] and "30080" not in got[0], got
+
+
+@pytest.mark.parametrize("gap", ("kube", "partial", "kept", "lost"))
+async def test_missing_list_of_services_is_not_a_closed_port(node, gap):
+    node.svc = [ACME]
+    await node.scan()
+    assert await node.tick(30) == []
+    if gap == "kube":
+        node.rep = {"kube": {"present": True, "access": False}}
+    elif gap == "partial":
+        node.svc, node.kube = [], {"nodeports_complete": False}
+    elif gap == "kept":
+        node.kube = {"nodeports_complete": False}
+        node.rep = {"kube_kept_since": {"nodeports": node.now.timestamp()}}
+    else:
+        node.svc, node.rep = [], {report_data.INGEST_KEY: ["kube.nodeports"]}
+    assert await node.tick(60) == []  # не видно - не судим: ни алерта, ни сброса
+    node.svc, node.kube, node.rep = [ACME], {}, {}
+    assert len(await node.tick(5)) == 1  # отсчет шел с первой встречи
+
+
+async def test_port_of_a_finished_check_is_new_for_another_service(node):
+    node.svc = [ACME]
+    await node.scan()
+    await node.tick(30)
+    node.svc = [{**SHOP, "node_port": ACME["node_port"]}]
+    await node.scan()
+    got = await node.tick()
+    assert len(got) == 1 and "сервис Kubernetes web/shop" in got[0] and "cert-manager" not in got[0], got
+
+
+@pytest.mark.parametrize("rep", (
+    {"listen": [{"p": "tcp", "ip": "0.0.0.0", "port": 31234, "u": "app", "proc": "cm-acme-http-solver-abcde"}]},
+    {"listen": [{"p": "tcp", "ip": "0.0.0.0", "port": 31234,
+                 "u": "сервис Kubernetes shop/cm-acme-http-solver-abcde (NodePort)"}]},
+    {"docker": {"containers": [{"name": "cm-acme-http-solver-abcde", "image": "app:1",
+                                "ports": [{"ip": "0.0.0.0", "pub": 31234, "priv": 80, "proto": "tcp"}]}]}},
+    {"kube": {"present": True, "access": True, "nodeports": [{**ACME, "type": "LoadBalancer"}]}},
+    {"kube": {"present": True, "access": True, "nodeports": [{**ACME, "name": "my-cm-acme-http-solver-x"}]}},
+))
+async def test_only_a_service_of_the_cluster_gets_the_delay(node, rep):
+    node.rep = rep
+    await node.scan()
+    got = await node.tick()
+    assert len(got) == 1 and "31234" in got[0], got
+
+
+async def test_muted_certificate_check_port_stays_silent(node):
+    async with node.factory() as s:
+        srv = (await s.execute(select(Server))).scalars().one()
+        srv.alert_mutes = ["port_new"]
+        await s.commit()
+    node.svc = [ACME]
+    await node.scan()
+    assert await node.tick(120) == []
+
+
+async def test_undelivered_alert_about_a_stuck_check_is_repeated(node, monkeypatch):
+    node.svc = [ACME]
+    await node.scan()
+    await node.tick(55)
+    ok = collector.alerts.send_alert
+
+    async def broken(cfg, text, parse_mode=None):
+        return ["HTTP 502"]
+
+    monkeypatch.setattr("app.alerts.send_alert", broken)
+    await node.tick(10)
+    monkeypatch.setattr("app.alerts.send_alert", ok)
+    await node.tick(30)
+    assert len([m for m in node.sent if m.kind == "port_new"]) == 1
+
+
+def test_first_check_with_a_certificate_port_is_the_baseline():
+    row = {**_row(31234), "acme": True}
+    first = open_ports.merge({}, [_row(22), row], [IP], "Казахстан, Алматы", NOW)
+    assert "new" not in first and not first["ports"][1]["acme"]
+    again = open_ports.merge(first, [_row(22), {**row, "acme": True}], [IP], "Казахстан, Алматы",
+                             NOW + timedelta(hours=6))
+    assert "new" not in again and not again["ports"][1]["acme"]

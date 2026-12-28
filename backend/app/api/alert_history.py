@@ -68,6 +68,12 @@ def _quote_kind(col):
                  for k in sorted(alert_what.QUOTE_KINDS) for end in ("", "@%", ":%")))
 
 
+def _exit_kind(col):
+    """Вид, в тексте которого строка лога стоит внутри причины, тем же правилом, что alert_what.exits_of."""
+    return or_(*(col.like(like_escape(k) + end, escape=LIKE_ESCAPE)
+                 for k in sorted(alert_what.EXIT_KINDS) for end in ("", "@%", ":%")))
+
+
 def group_fires(rows, day_of=None, hide_logs: bool = False) -> list[dict]:
     """Срабатывания (ts, kind, target, section, text) по возрастанию времени - в строки "что
     именно и где": объект, вид, что, сколько раз, первый и последний раз, дни (day_of дает номер
@@ -142,8 +148,9 @@ async def alert_history(
     if q:
         base = base.where(AlertEvent.text.ilike(f"%{like_escape(q)}%", escape=LIKE_ESCAPE))
         if hide:
-            # поиск по скрытой строке "↳" или цитате докера отвечал бы "да/нет" про ее текст: такие алерты не ищутся
+            # поиск по скрытой строке "↳", строке лога в причине или цитате докера отвечал бы "да/нет" про ее текст: такие алерты не ищутся
             base = base.where(or_(~_log_kind(AlertEvent.kind), ~AlertEvent.text.contains("↳")),
+                              or_(~_exit_kind(AlertEvent.kind), ~or_(AlertEvent.text.like("%exit %: %"), AlertEvent.text.like("%-пробе (%"))),
                               or_(~_quote_kind(AlertEvent.kind), ~or_(*(AlertEvent.text.contains(c) for c in "\"`'"))))
     if only == "fires":
         base = base.where(AlertEvent.recovery.is_(False))

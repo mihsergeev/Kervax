@@ -36,6 +36,12 @@ NetworkPolicy). Открыт напрямую - Cloudflare можно обойт
 саму ноду и в контейнеры), панель запоминает адреса своей проверки (via_ips). Порт, открытый
 проверке только по белому списку с ее адресом, не считается открытым в интернет: ни нового
 порта, ни алерта, в таблице - "только белому списку".
+
+Временный порт cert-manager: проверяя домен (HTTP-01), он на минуты заводит сервис NodePort
+cm-acme-http-solver-<суффикс>. Это штатный выпуск сертификата, а не дыра: о таком порте алерт приходит,
+только если он держится дольше часа (ACME_HOLD) - выпуск, похоже, застрял. Закрылся ли он, судим по списку
+сервисов в отчете агента. Имя берется оттуда же, из API кластера: имя процесса или контейнера подделало бы
+подпись любому, но у них она начинается иначе (targets).
 """
 from __future__ import annotations
 
@@ -52,7 +58,7 @@ from urllib.parse import unquote, urlsplit
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import bg_tasks, net_guard, report_data, tg_fmt
+from app import bg_tasks, net_guard, report_data, tg_fmt, uncollected, unobserved
 from app.models import Location, Server
 
 log = logging.getLogger("kervax.open_ports")
@@ -107,6 +113,12 @@ _MAX_IPS = 4
 _TIMEOUT = 4.0
 _PARALLEL = 16
 MUTE_PREFIX = "exposed:"
+# Порт проверки домена cert-manager (см. начало файла): alert_state {порт: {"t": с какого момента ждем, "said": 1}}
+ACME_STATE = "port_new_acme"
+ACME_HOLD = 3600
+_ACME_LOST = 86400  # список сервисов не приходит, и последняя проверка порта не видит: дольше не помним
+_ACME_NAME = "cm-acme-http-solver-"
+_ACME_RE = re.compile(rf"сервис Kubernetes [^/\s]+/{_ACME_NAME}\S+ \(NodePort\)")
 # Версия правил выбора портов. Новые правила (2 - порты LoadBalancer) добавляют порты, которые и
 # раньше были открыты: первая проверка по ним - точка отсчета, а не "новый порт" на половине парка
 RULES = 2
@@ -280,6 +292,8 @@ def classify(port: int, what: str) -> tuple[str, bool]:
     known = KNOWN.get(port)
     if known and not known[1]:
         return known
+    if _ACME_RE.fullmatch(what):
+        return "", False  # namespace redis - еще не Redis: за портом под cert-manager
     low = what.lower()
     m = _RISKY_RE.search(low)
     if m and "exporter" not in low:
@@ -608,7 +622,8 @@ async def scan_server(srv: Server, proxy: str | None, via: str, now: datetime,
     async def one(ip: str, port: int) -> dict:
         async with sem:
             st = await probe(ip, port, proxy)
-        return {"ip": ip, "port": port, "state": st, "what": ports[port], **label(port, ports[port])}
+        return {"ip": ip, "port": port, "state": st, "what": ports[port], **label(port, ports[port]),
+                **({"acme": True} if _ACME_RE.fullmatch(ports[port]) else {})}
 
     rows = list(await asyncio.gather(*(one(ip, p) for ip in ips for p in ports))) if ips and ports else []
     ssh_ports = {int(p) for p in _ssh_block(srv).get("ports") or [] if re.fullmatch(r"[0-9]{1,5}", str(p))} or {22}
@@ -631,11 +646,19 @@ def merge(prev: dict, rows: list[dict], ips: list[str], via: str, now: datetime,
     в одной проверке за месяц (seen): иначе прокси, упавший на одну проверку, на следующей
     выдал бы все порты ноды за новые. Первая проверка и первая после смены правил (RULES)
     задают точку отсчета. Открытый только белому списку с адресом проверки (allow) в seen не
-    идет и из него уходит: когда его откроют всем, он придет новым портом."""
+    идет и из него уходит: когда его откроют всем, он придет новым портом. Временный порт cert-manager
+    (acme) - тоже не в new и не в seen: о нем судит acme_step, а сервис, который займет этот порт потом,
+    придет новым. acme False - порт был открыт и раньше, новостью не станет."""
     seen = dict(prev.get("seen") or {}) if isinstance(prev.get("seen"), dict) else None
     if seen is not None and int(prev.get("rules") or 1) < RULES:
         seen = None
-    opened = [x for x in rows if x["state"] == "open" and not x.get("allow")]
+    opened = [x for x in rows if x["state"] == "open" and not x.get("allow") and not x.get("acme")]
+    was = {f"{x.get('ip')}|{x.get('port')}": x.get("acme") for x in _seq(prev.get("ports"))
+           if isinstance(x, dict) and x.get("state") == "open"}
+    for x in rows:
+        if x["state"] == "open" and x.get("acme"):
+            key = f"{x['ip']}|{x['port']}"
+            x["acme"] = was.get(key) is True or seen is not None and key not in seen and was.get(key) is not False
     new = [x for x in opened if f"{x['ip']}|{x['port']}" not in seen] if seen is not None else []
     seen = {k: v for k, v in (prev.get("seen") or {}).items() if _age_ok(v, now)} \
         if isinstance(prev.get("seen"), dict) else {}
@@ -932,6 +955,74 @@ def new_ports(srv: Server, now: datetime, hours: int = 24) -> list[dict]:
             and x.get("ip") not in alien and not x.get("allow")]
 
 
+def _acme_live(rep: dict, port: int) -> bool | None:
+    """Есть ли сейчас сервис cert-manager на этом NodePort. None - не знаем: доступа к кластеру нет, список сервисов
+    не пришел, пришел не весь или в отчете прежний (uncollected.carry). Это не "закрылся"."""
+    kube = _map(rep.get("kube"))
+    if not kube.get("access") or "nodeports" in _map(rep.get(uncollected.KEPT)):
+        return None
+    ports = [n for n in _seq(kube.get("nodeports")) if isinstance(n, dict)]
+    if any(n.get("node_port") == port and n.get("type") == "NodePort" and _tcp(n.get("proto"))
+           and str(n.get("name") or "").startswith(_ACME_NAME) for n in ports):
+        return True
+    if unobserved.nameless(rep, "kube.nodeports", "ns", "name", "type", "node_port"):
+        return None
+    # агент до 2.83 о полноте не говорит: пустой список у него - и "сервисов нет", и "не прочитал"
+    return False if kube.get("nodeports_complete", bool(ports)) else None
+
+
+def _acme_open(srv: Server, now: datetime) -> dict[str, list[dict]]:
+    """Временные порты cert-manager, открытые в последней проверке: {порт: строки по адресам}."""
+    rows, ts = _seq(_ex(srv).get("ports")), scanned_at(srv)
+    if not any(isinstance(x, dict) and x.get("acme") for x in rows) or ts is None or now - ts > FRESH or from_panel(srv):
+        return {}
+    muted, alien, out = muted_ports(srv), foreign(srv), {}
+    for x in marked_rows(srv, rows):
+        if x.get("acme") and x.get("state") == "open" and not x.get("allow") and x.get("ip") not in alien \
+                and str(x["port"]) not in muted:
+            out.setdefault(str(x["port"]), []).append(x)
+    return out
+
+
+def acme_step(srv: Server, old: object, now: datetime) -> tuple[dict, dict[str, list[dict]]]:
+    """Выдержка временных портов cert-manager по свежему отчету: (новое alert_state[ACME_STATE], о каких портах
+    пора сказать). Закрывшийся забываем молча. Отсчет идет от первой встречи и лежит в базе: ни перезапуск панели,
+    ни отчет без списка сервисов его не сбрасывают, но и сказать без свежего списка нечего."""
+    rep, opened = srv.last_report or {}, _acme_open(srv, now)
+    state: dict[str, dict] = {}
+    due: dict[str, list[dict]] = {}
+    old = _map(old)
+    for p in sorted({*old, *opened}):
+        live, e = _acme_live(rep, int(p)), _map(old.get(p))
+        if live is False or not e and not live:
+            continue
+        try:
+            age = (now - datetime.fromisoformat(str(e.get("t")))).total_seconds()
+        except ValueError:
+            e, age = {"t": now.isoformat()}, 0.0
+        if live is None and p not in opened and age > _ACME_LOST:
+            continue
+        state[p] = e
+        if live and p in opened and age >= ACME_HOLD and not e.get("said"):
+            due[p] = opened[p]
+    return state, due
+
+
+def acme_said(state: dict, ports) -> dict:
+    return {p: {**e, "said": 1} if p in ports else e for p, e in state.items()}
+
+
+def acme_stuck(srv: Server, now: datetime) -> list[dict]:
+    """Временные порты cert-manager, о которых уже сказали и которые не закрылись: строка "Что сломано"."""
+    said = {p for p, e in _map(_map(srv.alert_state).get(ACME_STATE)).items() if _map(e).get("said")}
+    return [x for p, rows in _acme_open(srv, now).items() if p in said for x in rows] if said else []
+
+
+def acme_text(rows: list[dict]) -> str:
+    return (f"в интернет открылся новый порт: {new_text(rows)}. Так cert-manager проверяет домен, обычно это минуты, "
+            "а тут больше часа: выпуск сертификата, похоже, застрял")
+
+
 def new_since(srv: Server) -> str | None:
     """Когда проверка последний раз нашла новые порты (отметка события "новый порт")."""
     return _ex(srv).get("new_ts") or None
@@ -1003,7 +1094,8 @@ def tg_short_new(rows: list[dict]) -> tuple[str, list[str]] | None:
         nm = _short_name(x) or _who(str(x.get("what") or ""))
         items.append(f"{x.get('port')} {nm}" if nm else str(x.get("port")))
     what = "Открылся новый порт" if len(rows) == 1 else "Открылись новые порты"
-    return what, [tg_fmt.names(items)]
+    why = ["Держится больше часа: выпуск сертификата cert-manager, похоже, застрял"] if rows[0].get("acme") else []
+    return what, [tg_fmt.names(items), *why]
 
 
 _running: asyncio.Task | None = None

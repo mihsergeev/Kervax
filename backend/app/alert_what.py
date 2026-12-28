@@ -77,6 +77,26 @@ def without_quotes(text, markup: bool = False):
     return "".join(parts)
 
 
+# Перезапуски подов ("restarts:<под>" - поштучная заглушка): строка лога или ответ пробы стоит в самой причине
+# (restarts.cause), "exit 1 (Error): <строка>" и "убит по liveness-пробе (<ответ>)"
+EXIT_KINDS = frozenset({"kube_restarts", "restarts"})
+_EXIT = r"(?:(\bexit \d+(?: \([^()\n]*\))?)(?=: )|(\bубит по \S+-пробе)(?= \())"
+_EXIT_LINE, _EXIT_LINE_TG = re.compile(_EXIT + r"[^\n]*"), re.compile(_EXIT + r"[^\n<]*")
+
+
+def without_exit_lines(text, markup: bool = False):
+    """Текст, где от причины перезапуска осталось, чем кончился под. Строка лога - любая, поэтому режем до конца
+    строки (markup - разметка Telegram: до тега). Не строка - как есть."""
+    if not isinstance(text, str):
+        return text
+    return (_EXIT_LINE_TG if markup else _EXIT_LINE).sub(lambda m: m[1] or m[2], text)
+
+
+def exits_of(kind: str) -> bool:
+    """В тексте вида kind (или поштучной заглушки) бывает строка лога упавшего пода внутри причины."""
+    return re.split("[@:]", str(kind or ""), maxsplit=1)[0] in EXIT_KINDS
+
+
 def quotes_of(kind: str) -> bool:
     """В тексте вида kind (или заглушки с ключом kind, "docker_down:<имя>") бывает цитата докера."""
     return re.split("[@:]", str(kind or ""), maxsplit=1)[0] in QUOTE_KINDS
@@ -86,6 +106,8 @@ def for_viewer(text, kind: str, markup: bool = False):
     """Текст алерта вида kind для учетки без права на логи: без строк лога и без команды, которую цитирует докер."""
     if log_lines_of(kind):
         text = without_log_lines(text)
+    if exits_of(kind):
+        text = without_exit_lines(text, markup)
     return without_quotes(text, markup) if quotes_of(kind) else text
 
 
