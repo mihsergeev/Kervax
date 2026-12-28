@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef } from 'react'
+import { Fragment, useEffect, useRef, type ReactNode } from 'react'
 import { uiLocale, useI18n } from './i18n'
 import { fmtSpan, quietText, sinceShort, type QuietMode } from './serverUtils'
 
@@ -81,7 +81,7 @@ export function FreshChip({ since }: { since: string }) {
 
 // Карточка молчащей ноды: цифры ниже - последние известные, а не текущие. Говорим сразу под именем,
 // иначе свежие на вид проценты читались как рабочий сервер
-export function OfflineNote({ lastSeen }: { lastSeen: string | null }) {
+export function OfflineNote({ lastSeen, children }: { lastSeen: string | null; children?: ReactNode }) {
   const { t } = useI18n()
   return (
     <div className="srv-offline-note">
@@ -92,6 +92,7 @@ export function OfflineNote({ lastSeen }: { lastSeen: string | null }) {
           ? t('— агент молчит {ago}. Всё, что ниже, — последние данные, снятые тогда же.', { ago: fmtSpan(lastSeen) })
           : t('— агент ещё ни разу не выходил на связь.')}
       </span>
+      {children}
     </div>
   )
 }

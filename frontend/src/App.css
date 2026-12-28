@@ -7904,6 +7904,10 @@ body:has(.modal-backdrop) {
   flex-shrink: 0;
   font-size: 0.85rem;
 }
+.srv-offline-note .small-btn {
+  flex-shrink: 0;
+  margin-left: auto;
+}
 
 .stale-more {
   margin-top: 0.4rem;

@@ -6951,6 +6951,10 @@ function ServerDetail({
       actFail(e)
     }
   }
+  // агент уже отчитывался: старый токен может еще работать на живой ноде, поэтому с вопросом
+  const reinstall = () => {
+    if (window.confirm(t('Выпустить новый токен для {name}? Агент с прежним токеном больше не подключится: выполните на сервере новую команду установки. История и настройки сервера останутся.', { name: s.name }))) void reissue()
+  }
   const doUpdate = async (fn: () => Promise<Server[]>) => {
     setUpdBusy(true)
     try {
@@ -7472,7 +7476,12 @@ function ServerDetail({
           </div>
         </div>
         <MaintBanner kind="server" id={s.id} />
-        {s.last_report && !s.online && <OfflineNote lastSeen={s.last_seen} />}
+        {s.last_report && !s.online && (
+          <OfflineNote lastSeen={s.last_seen}>
+            {/* сервер переустановили или его токен утек: агент ставится заново в эту же карточку */}
+            {canReissue && <button className="small-btn" onClick={reinstall}>{t('Поставить агент заново')}</button>}
+          </OfflineNote>
+        )}
         {s.last_report ? (
           <div className="srv-meta srv-meta-line">
             {s.os && <span className="srv-meta-item">{s.os}</span>}

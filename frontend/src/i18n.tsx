@@ -7145,6 +7145,10 @@ const EN: Record<string, string> = {
     'The panel issues a new token: the previous command stops working.',
   'Команда установки':
     'Install command',
+  'Поставить агент заново':
+    'Reinstall the agent',
+  'Выпустить новый токен для {name}? Агент с прежним токеном больше не подключится: выполните на сервере новую команду установки. История и настройки сервера останутся.':
+    'Issue a new token for {name}? An agent with the previous token can no longer connect: run the new install command on the server. The history and settings of the server stay.',
   'адрес отвечает отказом ({where}), похоже на перезагрузку':
     'the address refuses ({where}), looks like a reboot',
   'предупреждения: {list}':
