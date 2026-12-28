@@ -934,6 +934,10 @@ db_container() {    # the db container of the panel; a failing docker compose is
     out=$(docker compose $FILES ps -q db </dev/null) || return 1
     printf '%s\n' "$out" | head -n 1
 }
+db_clients() {      # the services that write to the database: the scheduler is one of its own in scale mode
+    svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null | grep -x -e backend -e scheduler | tr '\n' ' ')
+    printf '%s\n' "${svcs% }"
+}
 pre_upgrade_dump() {
     db_user=$(env_get KERVAX_DB_USER); db_user=${db_user:-kervax}
     db_name=$(env_get KERVAX_DB_NAME); db_name=${db_name:-kervax}
@@ -1035,7 +1039,8 @@ pre_upgrade_dump() {
         [ "$f" = "$keep1" ] || [ "$f" = "$keep2" ] || rm -f -- "$f"
     done
     echo "  To go back to ${OLD_VER:-the previous release} with this data:"
-    echo "    cd $DIR && docker compose stop backend"
+    svcs=$(db_clients)
+    echo "    cd $DIR && docker compose stop ${svcs:-backend}"
     echo "    docker compose exec -T db dropdb -U $db_user --force $db_name"
     echo "    docker compose exec -T db createdb -U $db_user $db_name"
     echo "    docker compose exec -T db pg_restore -U $db_user -d $db_name --no-owner < pre-upgrade/$name"
@@ -1101,8 +1106,7 @@ db_changed() {
 }
 # shellcheck disable=SC2086  # $FILES and $svcs are lists of words
 stop_db_clients() {
-    svcs=$(docker compose $FILES config --services </dev/null 2>/dev/null | grep -x -e backend -e scheduler | tr '\n' ' ')
-    svcs=${svcs% }
+    svcs=$(db_clients)
     if [ -z "$svcs" ]; then
         say "The database definition changed: its container is recreated (compose did not list the services, nothing was stopped)"
         return 0

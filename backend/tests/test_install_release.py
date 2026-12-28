@@ -422,7 +422,8 @@ def _quickstart(name: str, tmp_path: Path, args: list[str], tags=TAGS, ancestor:
                            '        "$dom" "${LABEL_IPS-$ips}"; exit 0 ;; esac\n'
                            '    case "$*" in *" config --hash db"*) [ -z "$DB_HASH" ] || echo "db $DB_HASH" ;;\n'
                            '    *" config --services"*) [ -z "$SERVICES_FAIL" ] || exit 1\n'
-                           '      printf "db\\nbackend\\nfrontend\\n" ;;\n'
+                           '      printf "db\\nbackend\\nfrontend\\n"\n'
+                           '      case "$*" in *compose.scale.yml*) echo scheduler ;; esac ;;\n'
                            '    *" config --images db"*) echo postgres:fixture ;;\n'
                            '    *" pull"*) [ -z "$PULL_FAIL" ] || exit 1 ;;\n'
                            '    *" ps -aq backend"*) [ -z "$RUN_IMG" ] || echo backend-id ;;\n'
@@ -1151,6 +1152,22 @@ def test_quickstart_stops_when_compose_cannot_say_whether_the_database_runs(name
     r, d, log = _quickstart(name, tmp_path, [], env_extra={"DB_PS_FAIL": "1", "DB_START": "1"})
     assert r.returncode == 1 and "--no-dump" in r.stderr
     assert " up -d" not in log and not _dumps(d)
+
+
+@posix
+@pytest.mark.parametrize("name", QUICKSTARTS)
+@pytest.mark.parametrize("scale,fail,stops", [(True, "", "backend scheduler"), (False, "", "backend"), (False, "1", "backend")],
+                         ids=["scale", "usual", "no-list"])
+def test_quickstart_way_back_stops_everything_that_writes_to_the_database(name, scale, fail, stops, tmp_path):
+    # Было: в режиме масштабирования планировщик оставался запущенным и писал в базу во время
+    # dropdb и pg_restore. А имя сервиса, которого нет, compose stop не принимает
+    r, d, _ = _quickstart(name, tmp_path, [], tags=["v1.9.9"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    if scale:
+        _set_env(d, "COMPOSE_FILE", "compose.yml:compose.ghcr.yml:compose.scale.yml:compose.ghcr-scale.yml:compose.caddy.yml")
+    r, d, _ = _quickstart(name, tmp_path, [], env_extra={"DB_ID": "db-ct-fixture", "DB_REV": "0001", "SERVICES_FAIL": fail})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"    cd {d.as_posix()} && docker compose stop {stops}\n" in r.stdout
 
 
 @posix
