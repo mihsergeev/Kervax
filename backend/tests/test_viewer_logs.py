@@ -7,9 +7,10 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from sqlalchemy import update as sa_update
 
+from app import alert_what, alerts, restarts
 from app.db import create_engine_and_factory
 from app.deps import LOGS_CLOSED, VIEWER_READ_ONLY
-from app.models import DockerCommand
+from app.models import AlertEvent, DockerCommand, Server
 
 PW = "viewerpass-001"
 
@@ -204,3 +205,76 @@ async def test_impersonation_still_read_only(client, auth_headers):
     imp = {"Authorization": f"Bearer {r.json()['access_token']}"}
     r = await client.post(f"/api/servers/{sid}/docker/command", json=_docker("logs"), headers=imp)
     assert r.status_code == 403
+
+
+LINE = "panic: cannot charge card of internal-user"
+
+
+def _pod(name: str, now: datetime, **last) -> dict:
+    return {"ns": "shop", "name": name, "owner": "StatefulSet", "ctrl": name[:-2], "phase": "Running", "ready": True,
+            "restarts": 9, "last": {"c": "app", "x": 1, "t": int(now.timestamp()) - 60, **last}}
+
+
+async def test_line_of_a_restarted_pod_is_hidden_from_a_viewer_without_logs(client, auth_headers):
+    """Чем кончился под, видно всем, а строку его лога и ответ пробы - только тем, кому открыты логи: карточка,
+    "Что сломано", история, отчет, хронология, поиск, заглушки."""
+    from tests.test_api_access import _report, _server as reporting
+
+    sid, ah = await reporting(client, auth_headers, "node-a")
+    uid, vh = await _viewer(client, auth_headers)
+    now = datetime.now(timezone.utc)
+    pods = [_pod("api-0", now, r="Error", log=LINE), _pod("web-0", now, r="Error", x=137, msg=LINE),
+            _pod("bot-0", now, probe="liveness", pmsg=f"Liveness probe failed: {LINE}")]
+    kube = {"access": True, "pods_complete": True, "pods": pods}
+    r = await client.post("/api/agent/report", json=_report(agent_version="2.90.0", kube=kube), headers=ah)
+    assert r.status_code == 200, r.text
+    async with client._transport.app.state.session_factory() as s:  # noqa: SLF001
+        srv = await s.get(Server, sid)
+        srv.last_report = {**srv.last_report, "kube": kube}
+        srv.alert_state = {**(srv.alert_state or {}), "restarts": {f"pod:shop/{p['name']}": {
+            "rc": 9, "last": p["last"], "ev": [[(now - timedelta(hours=h)).isoformat(), 1, p["last"]] for h in range(7, 0, -1)]}
+            for p in pods}}
+        texts = [x["text"] for x in restarts.problems(srv, now)]
+        assert len(texts) == 3 and all(LINE in t for t in texts), texts
+        srv.alert_state = {**srv.alert_state, "mute_live": {k: {"on": 1, "t": now.isoformat(), "w": texts[0]}
+                                                            for k in ("", "kube_restarts", "restarts:pod:shop/api")}}
+        srv.alert_mutes = ["restarts:pod:shop/api"]
+        for kind in ("kube_restarts", "kube_restarts@tg"):
+            s.add(AlertEvent(kind=kind, target="node-a", section="servers", grp="", recovery=False, ts=now,
+                             text="🟠 node-a — " + "\n".join(texts)))
+        await s.commit()
+    urls = [u.replace("{server_id}", str(sid)) for u, ops in client._transport.app.openapi()["paths"].items() if "get" in ops]  # noqa: SLF001
+    urls = sorted(u for u in urls if "{" not in u) + ["/api/alert-history?days=30", f"/api/servers/{sid}/timeline?days=30",
+                                                      "/api/report?days=30", "/api/search?q=cannot+charge"]
+
+    async def shown(h) -> dict[str, str]:
+        return {u: t for u in urls if "internal-user" in (t := (await client.get(u, headers=h)).text)}
+
+    async def found(h, q: str) -> int:
+        return len((await client.get("/api/alert-history", params={"q": q}, headers=h)).json()["events"])
+
+    open_to = await shown(auth_headers)
+    assert {"/api/alert-history?days=30", f"/api/servers/{sid}/timeline?days=30", f"/api/servers/{sid}",
+            "/api/report?days=30", "/api/servers"} <= set(open_to), set(open_to)
+    assert not await shown(vh)
+    assert await found(auth_headers, "internal-user") == 2 and await found(vh, "internal-user") == 0
+    card = (await client.get(f"/api/servers/{sid}", headers=vh)).json()
+    whys = {p["name"]: p["why"] for p in card["kube_restarts"]["pods"]}
+    assert whys == {"api-0": "exit 1", "web-0": "exit 137 (SIGKILL)", "bot-0": "убит по liveness-пробе"}
+    history = (await client.get("/api/alert-history?days=30", headers=vh)).json()["events"][0]["text"]
+    for cause in ("под shop/api-0 перезапускался", ": exit 1", "exit 137 (SIGKILL)", "убит по liveness-пробе"):
+        assert cause in history, history
+    await _set_logs(client, auth_headers, uid, True)
+    assert set(await shown(vh)) >= {f"/api/servers/{sid}", "/api/alert-history?days=30"} and await found(vh, "internal-user") == 2
+
+
+def test_line_of_a_restarted_pod_is_cut_from_a_private_message():
+    text = ('🟠 <a href="https://panel.example.com/x">node-a</a>\n<b>под shop/api-0 перезапускался 7 раз за сутки: exit 1 (Error '
+            f'x): {LINE} &lt;x&gt;; exit 2: y</b>\nпод shop/web-0 перезапускался 5 раз за сутки: exit 137 (SIGKILL)')
+    out = alerts.without_log_text(alerts.Msg(text, "servers", "", "kube_restarts", full=text))
+    want = text.replace(f": {LINE} &lt;x&gt;; exit 2: y", "")
+    assert str(out) == want and out.full == want
+    for same in ("под a/b перезапускался 5 раз за сутки: OOMKilled при лимите 512Mi", "под a/b перезапускался: exit 1 (Err: x)",
+                 "поды перезапускаются пачками: 3 раза за сутки по 4 разом (a, b, c) - подвисает нода n: память 30%"):
+        assert alert_what.for_viewer(same, "kube_restarts") == same
+    assert alert_what.for_viewer("x: exit 1: y", "units") == "x: exit 1: y"

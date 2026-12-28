@@ -93,8 +93,8 @@ def logs_closed(user) -> bool:
 
 
 def without_log_text(m: str) -> str:
-    """Алерт без строк "↳" видов, где это текст с ноды (alert_what.LOG_LINE_KINDS), и без цитат докера
-    (QUOTE_KINDS) - в тексте, полном тексте и строке пачки: для личного чата учетки, которой логи закрыты (logs_closed).
+    """Алерт без строк "↳" видов, где это текст с ноды (alert_what.LOG_LINE_KINDS), без строки лога в
+    причине перезапуска (EXIT_KINDS) и без цитат докера (QUOTE_KINDS) - в тексте, полном тексте и строке пачки: для личного чата учетки, которой логи закрыты (logs_closed).
     У пачки разных видов строки "↳" убираются целиком, если в ней есть такой вид. Общие чаты и
     маршруты - настройка админа, им текст как есть. Нечего убирать - тот же объект."""
     from app import alert_what
@@ -103,6 +103,8 @@ def without_log_text(m: str) -> str:
     text, full, line = was
     if any(alert_what.log_lines_of(k) for k in kinds):
         text, full, line = (alert_what.without_log_lines(x) for x in (text, full, line))
+    if any(alert_what.exits_of(k) for k in kinds):
+        text, full, line = (alert_what.without_exit_lines(x, markup=True) for x in (text, full, line))
     if any(alert_what.quotes_of(k) for k in kinds):
         text, full, line = (alert_what.without_quotes(x, markup=True) for x in (text, full, line))
     if (text, full, line) == was:
