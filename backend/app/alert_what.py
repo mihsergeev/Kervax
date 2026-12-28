@@ -80,7 +80,7 @@ def without_quotes(text, markup: bool = False):
 # Перезапуски подов ("restarts:<под>" - поштучная заглушка): строка лога или ответ пробы стоит в самой причине
 # (restarts.cause), "exit 1 (Error): <строка>" и "убит по liveness-пробе (<ответ>)"
 EXIT_KINDS = frozenset({"kube_restarts", "restarts"})
-_EXIT = r"(?:(\bexit \d+(?: \([^()\n]*\))?)(?=: )|(\bубит по \S+-пробе)(?= \())"
+_EXIT = r"(?:(\bexit -?\d+(?: \([^()\n]*\))?)(?=: )|(\bубит по \S+-пробе)(?= \())"
 _EXIT_LINE, _EXIT_LINE_TG = re.compile(_EXIT + r"[^\n]*"), re.compile(_EXIT + r"[^\n<]*")
 
 

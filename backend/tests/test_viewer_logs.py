@@ -1,13 +1,14 @@
 """Галка "может читать логи" у учетки только для просмотра: открывает только чтение логов
 контейнеров, подов и журнала systemd. Рестарт и прочие изменения через те же эндпоинты - нет."""
 
+import itertools
 import os
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import update as sa_update
 
-from app import alert_what, alerts, restarts
+from app import alert_what, alerts, collector, restarts
 from app.db import create_engine_and_factory
 from app.deps import LOGS_CLOSED, VIEWER_READ_ONLY
 from app.models import AlertEvent, DockerCommand, Server
@@ -224,7 +225,7 @@ async def test_line_of_a_restarted_pod_is_hidden_from_a_viewer_without_logs(clie
     uid, vh = await _viewer(client, auth_headers)
     now = datetime.now(timezone.utc)
     pods = [_pod("api-0", now, r="Error", log=LINE), _pod("web-0", now, r="Error", x=137, msg=LINE),
-            _pod("bot-0", now, probe="liveness", pmsg=f"Liveness probe failed: {LINE}")]
+            _pod("bot-0", now, probe="liveness", pmsg=f"Liveness probe failed: {LINE}"), _pod("job-0", now, r="Error", x=-1, log=LINE)]
     kube = {"access": True, "pods_complete": True, "pods": pods}
     r = await client.post("/api/agent/report", json=_report(agent_version="2.90.0", kube=kube), headers=ah)
     assert r.status_code == 200, r.text
@@ -235,7 +236,7 @@ async def test_line_of_a_restarted_pod_is_hidden_from_a_viewer_without_logs(clie
             "rc": 9, "last": p["last"], "ev": [[(now - timedelta(hours=h)).isoformat(), 1, p["last"]] for h in range(7, 0, -1)]}
             for p in pods}}
         texts = [x["text"] for x in restarts.problems(srv, now)]
-        assert len(texts) == 3 and all(LINE in t for t in texts), texts
+        assert len(texts) == 4 and all(LINE in t for t in texts), texts
         srv.alert_state = {**srv.alert_state, "mute_live": {k: {"on": 1, "t": now.isoformat(), "w": texts[0]}
                                                             for k in ("", "kube_restarts", "restarts:pod:shop/api")}}
         srv.alert_mutes = ["restarts:pod:shop/api"]
@@ -260,12 +261,30 @@ async def test_line_of_a_restarted_pod_is_hidden_from_a_viewer_without_logs(clie
     assert await found(auth_headers, "internal-user") == 2 and await found(vh, "internal-user") == 0
     card = (await client.get(f"/api/servers/{sid}", headers=vh)).json()
     whys = {p["name"]: p["why"] for p in card["kube_restarts"]["pods"]}
-    assert whys == {"api-0": "exit 1", "web-0": "exit 137 (SIGKILL)", "bot-0": "убит по liveness-пробе"}
+    assert whys == {"api-0": "exit 1", "web-0": "exit 137 (SIGKILL)", "bot-0": "убит по liveness-пробе", "job-0": "exit -1"}
     history = (await client.get("/api/alert-history?days=30", headers=vh)).json()["events"][0]["text"]
     for cause in ("под shop/api-0 перезапускался", ": exit 1", "exit 137 (SIGKILL)", "убит по liveness-пробе"):
         assert cause in history, history
     await _set_logs(client, auth_headers, uid, True)
     assert set(await shown(vh)) >= {f"/api/servers/{sid}", "/api/alert-history?days=30"} and await found(vh, "internal-user") == 2
+
+
+def test_no_way_a_pod_ends_shows_its_line():
+    """Любой код выхода, в том числе отрицательный, и любая строка: в карточке, истории, личном и коротком сообщении."""
+    after = "\nпод shop/b-0 перезапускался 5 раз за сутки: exit 3"
+    for code, reason, probe, line in itertools.product(
+            (0, 1, 137, 255, -1, -1073741819, 3221225477), ("Error", "", "Completed", "StartError"), ("", "liveness", "startup"),
+            (LINE, f"a: {LINE}", f"({LINE})", f"exit 2 (x): {LINE}", f"x\ny {LINE}", f"<b>{LINE}</b> & {LINE}", f"\u2028{LINE}")):
+        why = restarts.cause({"x": code, "r": reason, "probe": probe, "pmsg" if probe else "log": line})[1]
+        text = f"под shop/a-0 перезапускался 7 раз за сутки: {why}"
+        msg = collector._server_alert_text("kube_restarts", "node-a", text + after, "https://panel.example.com/x", short=restarts.tg_short(
+            [{"key": "pod:shop/a", "kind": "pod", "name": "shop/a", "n": 7, "text": text}]))
+        out = alerts.without_log_text(msg)
+        history = alert_what.for_viewer(text + after, "kube_restarts")
+        for shown in (alert_what.without_exit_lines(why), history, str(out), out.full, out.line):
+            assert "internal-user" not in shown, (why, shown)
+        assert history.endswith(after) and "exit 3" in out.full, (why, history)
+    assert restarts.cause_short(f"exit 1 (a (b) c): {LINE}") == "exit 1 (a (b) c)"
 
 
 def test_line_of_a_restarted_pod_is_cut_from_a_private_message():
