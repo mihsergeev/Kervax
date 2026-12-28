@@ -270,7 +270,7 @@ def test_timer_and_deploy_refresh_contract():
     assert "OnUnitActiveSec=30s" in timer and "Unit=kervax-agent-proxy-peers.service" in timer
     deploy = (ROOT / "ops/deploy-remote.sh").read_text()
     up = deploy.split("up() {", 1)[1].split("\n}", 1)[0]
-    assert up.index("refresh_proxy_peers") < up.index("dc up") < up.rindex("refresh_proxy_peers")
+    assert up.index("refresh_proxy_peers") < up.index("start_services") < up.rindex("refresh_proxy_peers")
     for name in ("quickstart.sh", "quickstart-ru.sh"):
         assert (ROOT / "ops" / name).read_text(encoding="utf-8").count('sh "$DIR/ops/agent-proxy-peers-setup.sh" "$DIR"') == 2
 

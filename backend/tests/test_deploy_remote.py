@@ -38,6 +38,21 @@ if a[0] == 'inspect':
     if 'config-hash' in a[2]:
         print('db-hash')
         sys.exit(0)
+    if mode.startswith('watch-') and a[-1] == 'kervax-backend-1' and '.Id' in a[2]:
+        n = int((s/'up-count').read_text()) if (s/'up-count').exists() else 0
+        ident = f'sha256:container-{n}'
+        if 'RestartCount' not in a[2]: print(ident); sys.exit(0)
+        with (s/f'polls-{n}').open('a') as f: f.write('.')
+        polls = (s/f'polls-{n}').stat().st_size
+        loop = mode == 'watch-both-loop' or mode in ('watch-loop', 'watch-workers') and n == 1
+        if mode == 'watch-old-loop' and polls < 40: print(f'sha256:container-{n-1} {90+polls} unhealthy')
+        elif mode == 'watch-workers': print(ident, 0, 'starting')  # the container runs, uvicorn restarts its workers
+        elif loop: print(ident, polls, 'unhealthy' if polls % 2 else 'starting')
+        elif mode == 'watch-restarted': print(ident, 2, 'starting')
+        elif mode == 'watch-healthy': print(ident, 5, 'healthy')
+        elif mode == 'watch-no-health': print(ident, polls)
+        else: print(ident, 0, 'starting')
+        sys.exit(0)
     if a[2] == '{{.State.StartedAt}}':
         from datetime import datetime, timezone
         print(datetime.fromtimestamp(time.time()-1, timezone.utc).isoformat())
@@ -83,6 +98,20 @@ elif a[0] == 'compose':
         (s/'up-count').write_text(str(n))
         (s/'health').write_text('1.8.81' if pathlib.Path('app.txt').read_text() == 'new application' else '1.8.80')
         print('Container fixture-frontend recreated', file=sys.stderr)
+        if mode.startswith('watch-') and not (mode in ('watch-loop', 'watch-workers') and n > 1):
+            # the docker CLI runs compose as a process of its own: a signal ends the CLI at once, compose a bit later
+            import signal
+            if os.fork():
+                signal.signal(signal.SIGTERM, lambda *_: os._exit(130))
+                sys.exit(os.waitstatus_to_exitcode(os.wait()[1]))
+            def interrupted(*_):
+                time.sleep(0.2)
+                with (s/'calls').open('a') as f: f.write(json.dumps(['up-interrupted', n])+'\n')
+                os._exit(130)
+            signal.signal(signal.SIGTERM, interrupted)
+            polls, end = s/f'polls-{n}', time.time()+20
+            while time.time() < end and not (polls.exists() and polls.stat().st_size >= 80): time.sleep(0.02)
+            os._exit(1 if mode in ('watch-loop', 'watch-workers', 'watch-both-loop', 'watch-no-health') else 0)
         if mode == 'up-fail' or mode == 'first-up-fail' and n == 1: sys.exit(25)
         if mode in ('changed-schema', 'rollback-db-fail', 'rollback-db-empty'):
             (s/'health').write_text('broken')
@@ -132,6 +161,9 @@ elif a[:3] == ['rm', '-f', 'kervax-scheduler-1']:
 elif a[0] == 'logs':
     if mode == 'snapshot-logs-fail': sys.exit(27)
     print('fixture service running')
+    if mode in ('watch-workers', 'watch-restarted') and a[-1] == 'sha256:container-1':
+        dead = (s/'polls-1').stat().st_size if mode == 'watch-workers' else 2
+        for pid in range(dead): print(f'INFO:     Child process [{pid}] died', file=sys.stderr)
 '''
 
 
@@ -233,9 +265,9 @@ def seal(run):
     (run / 'params').write_text('\n'.join(params + [f"SRC_SHA256='{digest}'"]) + '\n')
 
 
-def execute(deployment, mode='', kind='run', **extra):
+def execute(deployment, mode='', kind='run', shell='sh', **extra):
     panel, run, state, env, *_ = deployment
-    result = subprocess.run(['sh', str(run / 'run.sh'), kind],
+    result = subprocess.run([shell, str(run / 'run.sh'), kind],
                             env={**env, 'DEPLOY_FIXTURE_MODE': mode, **extra},
                             text=True, capture_output=True, timeout=TIMEOUT)
     status = (run / f'{kind}.status').read_text().strip()
@@ -333,6 +365,40 @@ def test_failed_compose_up_is_not_hidden_by_healthy_version(deployment):
     assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 2
     assert 'compose failed to start the release' in result.stdout
     assert_old_sources(deployment)
+
+
+@pytest.mark.parametrize('mode', ['watch-loop', 'watch-workers'])
+@pytest.mark.parametrize('shell', ['sh', 'dash', 'bash'])
+def test_backend_in_a_restart_loop_is_rolled_back_without_waiting_for_its_start_period(deployment, shell, mode):
+    # Было: compose ждал здорового backend весь start_period (10 минут), и только потом начинался откат. Падает
+    # либо контейнер, либо рабочие процессы uvicorn: их он перезапускает сам, контейнер при этом работает
+    if shutil.which(shell) is None: pytest.skip(f'no {shell}')
+    result, status, calls = execute(deployment, mode, shell=shell)
+    assert result.returncode != 0 and status == 'rolled-back', result.stdout+result.stderr
+    assert 'falls over after every start' in result.stdout and 'compose failed to start the release' in result.stdout
+    ups = [i for i, a in enumerate(calls) if a[0] == 'compose' and 'up' in a]
+    # the rollback starts its compose only once the interrupted one is gone
+    assert len(ups) == 2 and ups[0] < calls.index(['up-interrupted', 1]) < ups[1]
+    assert 'Container fixture-frontend recreated' in (deployment[1] / 'run-up.log').read_text()
+    assert_old_sources(deployment)
+
+
+@pytest.mark.parametrize('mode', ['watch-both-loop', 'watch-no-health'])
+def test_restart_loop_of_the_previous_release_is_a_failed_rollback(deployment, mode):
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode != 0 and status == 'failed', result.stdout+result.stderr
+    assert [a for a in calls if a[0] == 'up-interrupted'] == [['up-interrupted', 1], ['up-interrupted', 2]]
+    assert 'compose could not recreate the previous release' in result.stdout
+
+
+@pytest.mark.parametrize('mode', ['watch-migrates', 'watch-restarted', 'watch-healthy', 'watch-old-loop'])
+def test_slow_start_and_a_chance_restart_are_waited_for(deployment, mode):
+    # a long migration, two restarts, a backend that did come up, the restarts of the container being replaced
+    result, status, calls = execute(deployment, mode)
+    assert result.returncode == 0 and status == 'ok', result.stdout+result.stderr
+    assert (deployment[2] / 'polls-1').stat().st_size >= 80
+    assert not any(a[0] == 'up-interrupted' for a in calls)
+    assert sum(a[0] == 'compose' and 'up' in a for a in calls) == 1
 
 
 def test_failed_compose_rollback_is_not_reported_as_restored(deployment):
@@ -532,6 +598,7 @@ def test_scheduler_gets_30_seconds_since_up_including_earlier_checks(deployment,
     result, status, calls = execute(deployment, DEPLOY_FIXTURE_CLOCK_STEP=str(step))
     assert result.returncode == 0 and status == 'ok', result.stdout + result.stderr
     assert 'scheduler: 1.8.81' in result.stdout
+    calls = [c for c in calls if c != ['sleep', '1']]  # the watch over a running `up`
     assert [c for c in calls if c[0] == 'sleep'] == sleeps
     # the version is read after the pause, and the pause starts after the containers are up
     read = next(i for i, c in enumerate(calls) if c[:3] == ['exec', 'kervax-scheduler-1', 'sed'])

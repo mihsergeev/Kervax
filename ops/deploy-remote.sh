@@ -142,6 +142,42 @@ db_image_ready() {
     dc pull db > "$RD/$KIND-pull.log" 2>&1
 }
 
+# Compose waits for a healthy backend as long as its start_period allows (10 minutes in scale mode, for
+# long migrations), and it waited all of it for a release whose code does not import: uvicorn starts dead
+# workers again and again, the container itself keeps running, and the panel was down for 12 minutes
+# before the rollback began. So the backend is watched meanwhile. A fall is a restart of the container or
+# 3 dead workers. 3 falls, and not healthy 30 s after the first, is a loop: compose is stopped and the
+# start has failed. A long migration has no falls and is waited for as before. The container that
+# ran before (the same id) does not count: it may be the broken one this start replaces.
+# setsid: the docker CLI runs compose as a process of its own. The whole group is stopped, and is gone
+# before the rollback starts the next compose.
+start_services() {
+    old=$(docker inspect -f '{{.Id}}' kervax-backend-1 2>/dev/null)
+    setsid env KERVAX_DEPS_EPOCH="$EPOCH" docker compose $FILES up -d --no-build $SERVICES > "$RD/$KIND-up.log" 2>&1 &
+    up_pid=$!; polls=0; loop=0
+    while kill -0 "$up_pid" 2>/dev/null; do
+        sleep 1
+        # id, restarts, health (nothing without a healthcheck)
+        set -- $(docker inspect -f '{{.Id}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' kervax-backend-1 2>/dev/null)
+        [ "${1:-$old}" != "$old" ] && [ "${3:-}" != healthy ] || continue
+        dead=$(docker logs "$1" 2>&1 | grep -c 'Child process \[[0-9]*\] died')
+        falls=$((${2:-0} + dead / 3))
+        [ "$falls" -gt 0 ] || continue
+        polls=$((polls + 1))
+        [ "$falls" -ge 3 ] && [ "$polls" -ge 30 ] || continue
+        note "the new backend falls over after every start (restarts: $2, dead workers: $dead), not waiting for it any longer"
+        loop=1; i=0
+        kill -TERM "-$up_pid" 2>/dev/null
+        while [ "$i" -lt 30 ] && kill -0 "-$up_pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+        kill -KILL "-$up_pid" 2>/dev/null
+        break
+    done
+    wait "$up_pid"
+    rc=$?
+    [ "$loop" = 0 ] || [ "$rc" != 0 ] || rc=1
+    return "$rc"
+}
+
 # A pipe to tail hides compose's exit status on POSIX sh. Keep the useful last lines,
 # but an old healthy backend must not turn a failed frontend recreation into success.
 up() {
@@ -155,7 +191,7 @@ up() {
         note "the db definition changed, compose recreates it: stopping $SERVICES first"
         dc stop $SERVICES > "$RD/$KIND-stop.log" 2>&1 || note "stop failed (see $KIND-stop.log), compose recreates them anyway"
     fi
-    dc up -d --no-build $SERVICES > "$RD/$KIND-up.log" 2>&1
+    start_services
     rc=$?
     tail -6 "$RD/$KIND-up.log"
     [ "$rc" = 0 ] || return "$rc"
