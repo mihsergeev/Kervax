@@ -1044,6 +1044,11 @@ const PHRASES: Rule[] = [
   [/выпал из массива (\S+)/g, 'dropped out of array $1'],
   // порты и доступы
   [/в интернет открылся новый порт: /g, 'new port open to the internet: '],
+  [/сервис Kubernetes (?=\S+\/\S+ \()/g, 'Kubernetes service '],
+  [/(?<=: |; )порт (\d+)(?= \(| на [\d.:a-f]+(?:[.,;]|$))/g, 'port $1'],
+  [/Так cert-manager проверяет домен, обычно это минуты, а тут больше часа: выпуск сертификата, похоже, застрял/g,
+    'cert-manager checks the domain this way, usually for a few minutes, but it has been over an hour: the certificate issue seems stuck'],
+  [/Держится больше часа: выпуск сертификата cert-manager, похоже, застрял/g, 'Open for over an hour: the cert-manager certificate issue seems stuck'],
   [/служебное открыто в интернет: /g, 'service ports open to the internet: '],
   [/открыто в интернет: /g, 'open to the internet: '],
   [/изменился доступ: /g, 'access changed: '],

@@ -5583,6 +5583,8 @@ def _server_problems(s: Server, now: datetime, pod_names: dict[str, str] | None 
     if fresh:
         add("port_new", 2, "в интернет открылся новый порт: " + open_ports.new_text(fresh), "exposure", "port_new",
             open_ports.new_since(s))
+    if stuck := open_ports.acme_stuck(s, now):
+        add("port_new", 2, open_ports.acme_text(stuck), "exposure", "port_new")
     # веб-сервер верит CF-Connecting-IP или X-Forwarded-For от всех, а 80/443 открыты в обход
     # Cloudflare: белые списки обходятся поддельным заголовком (app/cf_realip.py)
     for lv, txt, _key in cf_realip.problems(s, now):
@@ -10510,6 +10512,20 @@ async def _evaluate_servers_serial(
                 fire_apply.append((s.id, "port_new_at", pstamp))
             else:
                 apply(s.id, "port_new_at", pstamp)
+        # Временный порт cert-manager (проверка домена HTTP-01) - только если держится дольше часа
+        if talking and report_fresh:
+            pn = rules.get("port_new")
+            acme, due = open_ports.acme_step(s, st.get(open_ports.ACME_STATE), now)
+            if due and "port_new" not in mutes and pn and pn["enabled"] and _rule_scope_ok(pn, s):
+                rows = [x for v in due.values() for x in v]
+                fires.append(srv_fire(s, "port_new", pn, {
+                    "detail": open_ports.acme_text(rows), "items": rows,
+                    "_occurrence": "port-acme:" + json.dumps({p: acme[p]["t"] for p in due})}))
+                fire_apply.append((s.id, open_ports.ACME_STATE, open_ports.acme_said(acme, due)))
+            else:
+                acme = open_ports.acme_said(acme, due)
+            if (acme or None) != (st.get(open_ports.ACME_STATE) or None):
+                apply(s.id, open_ports.ACME_STATE, acme or None)
         # Изменился доступ (helper changes-setup) - событие на каждый снимок с изменениями доступа.
         # Без прежней отметки говорим только о свежем: иначе после сброса состояния пришла бы
         # вся лента за три месяца
@@ -11458,7 +11474,7 @@ async def _evaluate_servers_serial(
         "kube_jobs_seen": "kube_job", "kube_jobs_pending": "kube_job",
         "kube_jobs_tick": "kube_job", "rotation_stale": "backup_rotation",
         "backup_locks": "backup_lock", "backup_checks": "backup_check", "backup_prunes": "backup_prune",
-        "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo",
+        "bsrv_clients": "backup_unmonitored", "backup_repos": "backup_repo", open_ports.ACME_STATE: "port_new",
     }
     state_suffixes = ("_told_lvl", "_sig", "_told", "_calm", "_hush", "_said", "_was", "_who", "_val", "_at", "_ver")
 
